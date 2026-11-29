@@ -42,7 +42,8 @@ import { indexLimitViolation, indexMaximumKeyBytes } from "./index-limits.js";
  *   writer slot. Small fitting commits keep the synchronous encoding path.
  * - **Flush.** A frozen memtable whose rows and deltas are committed, durable, and not shared with
  *   a transaction that continues into the next memtable is written as a column group (page
- *   format's `GroupWriter`) plus one run per index, published in a new root through the extent
+ *   format's `GroupWriter`) plus one run per index (in continuation pieces when its fences would
+ *   pass one run's index cap), published in a new root through the extent
  *   space, and its readers are re-pointed (ruling R16.3).
  * - **Recovery** (`openWritePath`): the single log scan, truncation and replay of startup step 4.
  */
