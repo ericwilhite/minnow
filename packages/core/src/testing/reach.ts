@@ -7975,6 +7975,29 @@ export const MIXED_SOURCE_RECIPE_REACH = [
 ] as const;
 
 /** testing/upsert-repeat-differential.test.ts: a key proposed twice in one ON CONFLICT statement. */
+/** ON CONFLICT DO UPDATE's prefetched old row, beside a referenced key
+ * (next/testing/update-prefetched-row.test.ts). */
+export const UPDATE_PREFETCHED_ROW_REACH = [
+  "referenced key",
+  "unreferenced key",
+  "accepted",
+  "23505",
+  "children followed",
+  "several conflicting rows",
+] as const;
+
+/** An update that keeps a unique key skips its probe; PostgreSQL's 23505 outcome stays
+ * (next/testing/unique-probe-skip-differential.test.ts). */
+export const UNIQUE_PROBE_SKIP_REACH = [
+  "key kept, accepted",
+  "duplicate, then the key kept",
+  "key kept, then the duplicate",
+  "assigned key collides",
+  "assigned key accepted",
+  "rows past a memtable",
+  "rows compared",
+] as const;
+
 export const UPSERT_REPEAT_REACH = [
   "repeat in VALUES",
   "repeat in INSERT SELECT",

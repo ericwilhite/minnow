@@ -68,6 +68,7 @@ export class UpsertWriter implements Operator {
   /** One reusable fetch of the conflicting rows for the statement (its reader memo included). */
   readonly #fetcher: PointFetcher;
   #table: TableSnapshot | null = null;
+  readonly #columnIds: readonly number[];
   #pending: Promise<void> = Promise.resolve();
   constructor(
     readonly rel: ModifyRel,
@@ -90,6 +91,7 @@ export class UpsertWriter implements Operator {
       indexIds: new Int32Array(1),
     };
     this.#locator = context.arena.flat({ kind: "locator", tableId: table.id });
+    this.#columnIds = table.columns.map((c) => c.id);
     this.#old = new ColumnStore(
       table.columns.map((c) => c.type),
       pool,
@@ -243,9 +245,11 @@ export class UpsertWriter implements Operator {
         this.pool.trimStep();
         const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
         if (idle > 0) this.grant.release(idle);
+        // The row just fetched is the update's old version: it need not read it again.
         const updated = await this.#update.update(
           { length: 1, selection: null, columns: [locatorVector, ...writes] },
           null,
+          { locator, columnIds: this.#columnIds, values: current },
         );
         if (updated > 0) this.statement.noteFtsMutation(this.table.id, "upsert");
         this.counts.updated += updated;

@@ -66,7 +66,7 @@
  * cancellation signal between calls and `rollback()` on abort (which also aborts the statement's
  * staged writers).
  */
-import type { Batch, Selection } from "../vector/vector.js";
+import type { Batch, Selection, Vector } from "../vector/vector.js";
 import type { CatalogChange, CatalogView } from "./catalog.js";
 import type { MaybePromise } from "./key-index.js";
 import type { Snapshot } from "./snapshot.js";
@@ -164,11 +164,25 @@ export interface TableWriteOptions {
   readonly requireTrackedTargets?: boolean;
 }
 
+/**
+ * The one row an `update` targets, as its caller already read it (ON CONFLICT DO UPDATE fetches
+ * the conflicting row to evaluate its assignments): `values[c]` holds column `columnIds[c]` at
+ * row 0, for every table column in catalog order, read at `locator` in the view the update's
+ * locators come from. The update then copies it instead of reading the row again. It is used
+ * only when the batch targets exactly that locator and the columns are the table's; otherwise
+ * the update reads the row itself.
+ */
+export interface PrefetchedRow {
+  readonly locator: number;
+  readonly columnIds: readonly number[];
+  readonly values: readonly Vector[];
+}
+
 export interface TableWriter {
   readonly tableId: number;
   /** Returns the number of rows written. */
   insert(batch: Batch, written: Selection | null): MaybePromise<number>;
-  update(batch: Batch, written: Selection | null): MaybePromise<number>;
+  update(batch: Batch, written: Selection | null, prefetched?: PrefetchedRow): MaybePromise<number>;
   delete(batch: Batch, written: Selection | null): MaybePromise<number>;
   /**
    * ON CONFLICT: for each active proposed row, whether its key on one of `arbiters` (index ids,

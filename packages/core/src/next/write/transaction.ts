@@ -40,6 +40,7 @@ import {
   MAX_WRITE_BATCH_ROWS,
   UniqueViolationError,
   type ConflictOutput,
+  type PrefetchedRow,
   type Statement,
   type StatementOptions,
   type TableRules,
@@ -1914,6 +1915,8 @@ export class TableWriterImpl implements TableWriter {
     rows: Uint16Array | null,
     count = rows?.length ?? 0,
     inserted?: (rowId: number, count: number) => void,
+    /** Unique indexes whose keys these rows keep from the versions they replace (`#update`). */
+    sameKeys?: ReadonlySet<number>,
   ): MaybePromise<void> {
     this.statement.checkLegacyWrite();
     const advances: Array<MaybePromise<void>> = [];
@@ -1943,7 +1946,7 @@ export class TableWriterImpl implements TableWriter {
       }
     return settle(all(advances), () =>
       settle(this.#prepareKeyLimits(this.def.indexes, columns, rows, 0, count), () =>
-        this.#insertPreparedRows(columns, rows, count, inserted),
+        this.#insertPreparedRows(columns, rows, count, inserted, sameKeys),
       ),
     );
   }
@@ -1953,6 +1956,7 @@ export class TableWriterImpl implements TableWriter {
     rows: Uint16Array | null,
     count: number,
     inserted?: (rowId: number, count: number) => void,
+    sameKeys?: ReadonlySet<number>,
   ): MaybePromise<void> {
     if (count <= MEMORY_CHUNK_ROWS) {
       const plan: RowPlan = { rows, from: 0, count },
@@ -1964,7 +1968,7 @@ export class TableWriterImpl implements TableWriter {
             () => this.#stepCharge(columns, plan),
             this.statement.memoryWait(),
           ),
-          () => this.#insertRows(columns, plan, false, inserted),
+          () => this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
         );
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
@@ -1990,7 +1994,10 @@ export class TableWriterImpl implements TableWriter {
               () => this.#stepCharge(columns, plan),
               this.statement.memoryWait(),
             ),
-            () => this.statement.guard(() => this.#insertRows(columns, plan, false, inserted)),
+            () =>
+              this.statement.guard(() =>
+                this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+              ),
           );
           if (pending instanceof Promise) return pending.then(next);
         }
@@ -2219,6 +2226,7 @@ export class TableWriterImpl implements TableWriter {
     command = false,
     inserted?: (rowId: number, count: number) => void,
     commandId = 0,
+    sameKeys?: ReadonlySet<number>,
   ): MaybePromise<void> {
     const tx = this.statement.tx,
       seq = this.statement.seq;
@@ -2291,6 +2299,7 @@ export class TableWriterImpl implements TableWriter {
           plan.from + done,
           take,
           command,
+          sameKeys,
         );
         done += take;
         if (put instanceof Promise) return put.then(next);
@@ -2396,6 +2405,7 @@ export class TableWriterImpl implements TableWriter {
     from: number,
     count: number,
     command = false,
+    sameKeys?: ReadonlySet<number>,
   ): MaybePromise<void> {
     const tx = this.statement.tx;
     const seq = this.statement.seq;
@@ -2455,6 +2465,9 @@ export class TableWriterImpl implements TableWriter {
       if (added === 0) continue;
       if (command) continue; // Accepted image registry owns deferred command uniqueness.
       if (!index.unique) continue;
+      // An update's new version keeps this key, and its old version was tombstoned in the same
+      // step: the key has the live holders it had before (`#update`), so the probe is skipped.
+      if (sameKeys?.has(index.id) === true) continue;
       const check =
         added === 1
           ? this.#suspectOne(index, delta, first)
@@ -2636,7 +2649,11 @@ export class TableWriterImpl implements TableWriter {
     return settle(visit(0), () => ({ rows: Uint16Array.from(kept), rowIds }));
   }
 
-  update(batch: Batch, written: Selection | null): MaybePromise<number> {
+  update(
+    batch: Batch,
+    written: Selection | null,
+    prefetched?: PrefetchedRow,
+  ): MaybePromise<number> {
     checkBatchRows(batch);
     return this.statement.guard(() => {
       this.statement.checkLegacyWrite();
@@ -2652,8 +2669,52 @@ export class TableWriterImpl implements TableWriter {
           vector: need(batch.columns[k + 1]),
           rows,
         }));
-        return settle(this.#update(rowIds, this.#assigned, sources, false), () => rowIds.length);
+        const old = this.#prefetchedOld(batch, rows, prefetched);
+        return settle(
+          this.#update(rowIds, this.#assigned, sources, false, old),
+          () => rowIds.length,
+        );
       });
+    });
+  }
+
+  /**
+   * The caller's read of the one row this update targets (`PrefetchedRow`), used as the old
+   * version an update tombstones, compares and keeps unassigned values from, as `readRows` would
+   * return it. Undefined, so the row is read, unless the batch
+   * targets exactly the prefetched locator (the view the locators come from, `#targets`, is the one
+   * it was read in; a row this statement already rewrote is a repeat, refused there) and the
+   * values are this table's columns in catalog order. The caller's vectors must stay unchanged until
+   * the update settles; they are copied only when the table has referenced keys (below).
+   */
+  #prefetchedOld(
+    batch: Batch,
+    rows: Uint16Array,
+    prefetched: PrefetchedRow | undefined,
+  ): FlatVector[] | undefined {
+    if (prefetched === undefined || rows.length !== 1) return undefined;
+    const locators = batch.columns[0];
+    if (locators?.form !== "flat" || locators.data.layout !== "f64") return undefined;
+    if (locators.data.values[rows[0] ?? 0] !== prefetched.locator) return undefined;
+    const columns = this.def.columns;
+    if (
+      prefetched.columnIds.length !== columns.length ||
+      prefetched.values.length !== columns.length ||
+      columns.some((column, c) => prefetched.columnIds[c] !== column.id)
+    )
+      return undefined;
+    // Nothing keeps the old row past the step unless a referenced key changes: then parent-key
+    // checks keep the new row's vectors (`#parentChecksForChange`), which reuse unassigned old
+    // ones, until the statement ends. Borrow otherwise; the caller's buffers live until the
+    // update settles.
+    const values = prefetched.values;
+    if (this.#referenced.size === 0 && values.every((vector) => vector.form === "flat"))
+      return values as FlatVector[];
+    const one = new Uint16Array(1);
+    return columns.map((column, c) => {
+      const chunk = new ColumnChunk(column.type);
+      chunk.append(need(values[c]), one, 0, 1);
+      return chunk.view();
     });
   }
 
@@ -2700,10 +2761,12 @@ export class TableWriterImpl implements TableWriter {
     columnIds: readonly number[],
     sources: ReadonlyArray<{ readonly vector: Vector; readonly rows: Uint16Array }>,
     generate: boolean,
+    /** The old rows when the caller read them already (`#prefetchedOld`). */
+    prefetched?: FlatVector[],
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
-    return settle(readRows(table, rowIds), (old) => {
+    return settle(prefetched ?? readRows(table, rowIds), (old) => {
       const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
       const one = new Uint16Array(1);
       const columns: FlatVector[] = this.def.columns.map((column, c) => {
@@ -2757,6 +2820,7 @@ export class TableWriterImpl implements TableWriter {
             : (first, count) => {
                 for (let i = 0; i < count; i++) nextRowIds.push(first + i);
               },
+          this.#sameKeys(columnIds, generate),
         );
         this.#parentChecksForChange(old, columns, rowIds.length);
         const work = settle(all_(removed, added), () => {
@@ -2771,6 +2835,29 @@ export class TableWriterImpl implements TableWriter {
         throw error;
       }
     });
+  }
+
+  /**
+   * The unique indexes an update assigning `columnIds` cannot change: none of their key columns is
+   * assigned, or recomputed as a generated column (`generate`). Its new versions keep those keys,
+   * and their old versions are tombstoned in the same step, so each key keeps the live holders it
+   * had before the step. Probing it again (`#suspect`) could only find a duplicate an earlier step
+   * created, and that step recorded the key as a suspect, which the statement's end verifies; a
+   * pre-existing duplicate cannot exist once a statement has verified. Plain UPDATEs of non-key
+   * columns and ON CONFLICT DO UPDATE (whose arbiter key cannot be assigned) skip the probe.
+   */
+  #sameKeys(columnIds: readonly number[], generate: boolean): ReadonlySet<number> | undefined {
+    let same: Set<number> | undefined;
+    for (const index of this.def.indexes) {
+      if (!index.unique) continue;
+      const changed = index.columnIds.some(
+        (id) =>
+          columnIds.includes(id) ||
+          (generate && this.def.columns[this.#columnIndex(id)]?.generatedSql != null),
+      );
+      if (!changed) (same ??= new Set()).add(index.id);
+    }
+    return same;
   }
 
   delete(batch: Batch, written: Selection | null): MaybePromise<number> {
