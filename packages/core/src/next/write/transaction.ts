@@ -846,6 +846,23 @@ export class StatementImpl implements Statement {
     return this.tx.hooks.writerHoldings?.() ?? null;
   }
 
+  /**
+   * What this statement keeps held while one of its holder waits is pending (a range cursor's
+   * growth through its view, an identity migration's scan, a native root's step): the executing
+   * query's holdings when one runs it (`waitHoldings`), with the writer's lent holdings, which
+   * every statement of a write transaction keeps; else the writer's alone, beside what the
+   * statement's view keeps from release.
+   */
+  waitingHoldings(): WaitingHoldings {
+    const writer = this.writerHoldings();
+    const query = this.waitHoldings?.();
+    if (query !== undefined)
+      return query.lent !== undefined || writer === null ? query : { ...query, lent: writer };
+    const view = this.#view;
+    const pinned = () => (view === null || view.released ? 0 : view.blockedBytes());
+    return writer === null ? { grants: [], pinned } : { grants: [], lent: writer, pinned };
+  }
+
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
    * executing query keeps held meanwhile, and the statement's cancellation. */
   memoryWait(): RowsWait | undefined {
@@ -943,6 +960,7 @@ export class StatementImpl implements Statement {
       shared: this.tx.hooks.shared,
       label: `${this.tx.hooks.label()}/statement#${String(this.ordinal)}`,
       statementView: true,
+      holdings: () => this.waitingHoldings(),
     });
     return this.#view;
   }

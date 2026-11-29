@@ -79,6 +79,9 @@ export async function openNativeOwnerEngine(
         minimumBytes: 8 << 20,
         spillable: true,
         holdsCredit: reopening,
+        // Its scratch control is a registered permanent holding, which every bound counts already:
+        // the wait keeps nothing else.
+        holdings: () => ({ grants: [] }),
       });
     } finally {
       reopening.close();

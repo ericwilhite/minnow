@@ -15,6 +15,7 @@ import { missingScalar, missingVector } from "./missing-value.js";
 import { planIndexRange, prepareResidentIndexRange } from "./range-plan.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import type { Held } from "../format/reachable.js";
+import type { WaitingHoldings } from "../memory/governor.js";
 import type { CatalogView, ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import {
   IndexUnavailableError,
@@ -1012,6 +1013,11 @@ export interface SnapshotParts {
   readonly label: string;
   /** Statement views are released by their statement only. */
   readonly statementView: boolean;
+  /**
+   * A statement view's: what its statement keeps held while a wait made through the view (a
+   * write index range cursor's holder growth) is pending (`NativeGrantGroupOptions.holdings`).
+   */
+  readonly holdings?: () => WaitingHoldings;
   /** Internal statement-owned prefix pins retire their owner's strong reference on release. */
   readonly onRelease?: () => void;
   /** Optional phase fence for current-write-prefix pins, never used for locator liveness. */
@@ -1029,6 +1035,8 @@ export class SnapshotImpl implements Snapshot {
   readonly #pin: SpacePin;
   readonly #reader: number;
   readonly #statementView: boolean;
+  /** `SnapshotParts.holdings`: null for every view but a statement's. */
+  readonly holdings: (() => WaitingHoldings) | null;
   #released = false;
   #onRelease: (() => void) | undefined;
   #checkRead: (() => void) | undefined;
@@ -1048,6 +1056,7 @@ export class SnapshotImpl implements Snapshot {
     this.#pin = parts.shared.pinState(parts.state, parts.label);
     this.#reader = parts.shared.readers.open();
     this.#statementView = parts.statementView;
+    this.holdings = parts.holdings ?? null;
     this.#onRelease = parts.onRelease;
     this.#checkRead = parts.checkRead;
   }

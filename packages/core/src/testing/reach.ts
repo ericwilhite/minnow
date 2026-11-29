@@ -14005,4 +14005,10 @@ export const SERVABLE_QUEUE_REACH = [
   "statement's pin inside the owner's account",
   "a queued holder naming nothing",
   "refused behind a holder naming nothing",
+  // #71 r5: a queued holder of every kind a holder may report by (memory/holder-reports.test-support.ts).
+  "a queued holder reporting owner work",
+  "a queued holder reporting held grants and a lent owner",
+  "a queued holder reporting kept bytes",
+  "a queued holder reporting permanent only",
+  "a queued holder reporting nameless",
 ] as const;

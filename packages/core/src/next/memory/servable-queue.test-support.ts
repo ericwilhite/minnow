@@ -2,7 +2,7 @@
  * Shared by the `servableNow` queue suites (servable-queue.test.ts, its generated twin): an owner
  * lending its holdings to a statement, with its own work queued as holder growth.
  */
-import type { Governor, Grant, HolderChain } from "./governor.js";
+import type { Governor, Grant, HolderChain, WaitingHoldings } from "./governor.js";
 
 export const take = (governor: Governor, label: string, bytes: number, spillable = false) =>
   governor.admit({ label, minimumBytes: bytes, spillable });
@@ -84,6 +84,9 @@ export class Owner {
       readonly onLeave?: () => void;
       /** false: it names neither its returns nor its owner (credit nobody named). */
       readonly named?: boolean;
+      /** A statement step's report instead (`holdings`): it keeps what it grows and returns
+       * nothing of the owner's accounts; the owner's holdings are lent to its statement. */
+      readonly holdings?: () => WaitingHoldings;
     } = {},
   ): Promise<string> {
     const returns = options.returns ?? [];
@@ -107,13 +110,17 @@ export class Owner {
         // one figure a statement holding the turn counts it by.
         ...(options.named === false
           ? {}
-          : {
-              owner: this.lent,
-              returns: () =>
-                returns
-                  .filter((grant) => ![...this.#running].some((running) => running.includes(grant)))
-                  .map((grant) => ({ grant, bytes: this.returnable(grant) })),
-            }),
+          : options.holdings !== undefined
+            ? { holdings: options.holdings }
+            : {
+                owner: this.lent,
+                returns: () =>
+                  returns
+                    .filter(
+                      (grant) => ![...this.#running].some((running) => running.includes(grant)),
+                    )
+                    .map((grant) => ({ grant, bytes: this.returnable(grant) })),
+              }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         onLeave: () => {
           // Served (not withdrawn): its work runs from now on.

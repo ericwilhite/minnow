@@ -3,6 +3,9 @@ export interface NativeWriteStepBoundary {
   /** The writer's holder chain: a root funded under this boundary grows inside it
    * (GOVERNOR-WAIT-POLICY point 6, checked by the governor). */
   readonly holderChain: import("../memory/governor.js").HolderChain;
+  /** What the funded statement keeps held while the root's growth waits
+   * (`StatementImpl.waitingHoldings`); the root adds its retained base. */
+  holdings(): import("../memory/governor.js").WaitingHoldings;
   /** Native writer accounts plus non-evictable extent-storage slabs/metadata,
    * counted once after representation relief. Excludes temporary foreign cache/read pressure. */
   readonly protectedWriteBytes: number;

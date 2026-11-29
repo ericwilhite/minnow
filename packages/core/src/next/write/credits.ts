@@ -378,7 +378,11 @@ export class WriteCredits {
     const grants = await governor.admitGroup({
       label: "write owner minimum",
       // The owner keeps its permanent holdings (scratch control) through this wait: holder growth.
-      ...(holdings !== undefined && holdings() > 0 ? { holdsCredit: chain } : {}),
+      // They are registered permanent holdings, which every bound counts already: the wait keeps
+      // nothing else (memory/README.md "Holder inventory").
+      ...(holdings !== undefined && holdings() > 0
+        ? { holdsCredit: chain, holdings: () => ({ grants: [] }) }
+        : {}),
       grants: [
         { label: "write path", minimumBytes: minimum.rows, spillable: true },
         { label: "write path metadata", minimumBytes: minimum.metadata, spillable: true },

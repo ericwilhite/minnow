@@ -108,6 +108,9 @@ export default tseslint.config(
       "packages/core/src/next/exec/call-spreads.test.ts",
       // Reads only repository sources to guard the shared UTF8 encoder. Test only.
       "packages/core/src/next/testing/utf8-source.test.ts",
+      // Reads only repository sources (holder sites, the memory README) for the holder
+      // inventory. Test only.
+      "packages/core/src/next/testing/holder-inventory.test.ts",
       // Exact native byte oracle in a Node-only pool test; no production module imports it.
       "packages/core/src/next/storage/one-pass-pool.test.ts",
       // Node-only source inventory; no browser or production module imports this fixture.

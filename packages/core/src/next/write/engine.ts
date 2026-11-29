@@ -792,6 +792,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       charge: grant,
       governor: input.governor,
       holderChain: credits.holderChain,
+      holdings: (owner) => {
+        if (!(owner instanceof StatementImpl))
+          throw new TransactionStateError("Foreign native funding statement");
+        return owner.waitingHoldings();
+      },
       check: (owner) => this.#checkNativeStep(owner),
       protectedBytes: () => this.#protectedNativeBytes(),
       stabilize: (owner, bytes, capacity, signal) =>

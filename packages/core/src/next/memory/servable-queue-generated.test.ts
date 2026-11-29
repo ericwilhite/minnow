@@ -22,8 +22,9 @@ import fc from "fast-check";
 import { afterEach, expect, it } from "vitest";
 import { createReach, SERVABLE_QUEUE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { Governor, type Grant, type Loan } from "./governor.js";
+import { Governor, holderChain, type Grant, type Loan, type WaitingHoldings } from "./governor.js";
 import { Owner, failure, take, turn } from "./servable-queue.test-support.js";
+import { HOLDER_REPORTS, type HolderReport } from "./holder-reports.test-support.js";
 
 const UNIT = 1 << 19; // half a MiB
 /** The cap and its reserve (`reserveFor`: an eighth), in units. */
@@ -65,6 +66,14 @@ interface History {
   readonly lifetime?: number;
   readonly pinned?: number;
   readonly unnamed?: number | null;
+  /**
+   * #71 r5: how the job at `unnamed` reports what it keeps, drawn from every kind a holder may
+   * report by (`HOLDER_REPORTS`; absent: "nameless"). "held grants and a lent owner" is a
+   * statement step beside the owner's lent holdings; "kept bytes" and "permanent only" add a
+   * holder of their own just ahead of that job, on an owner chain (a snapshot load's retained
+   * input, a startup step beside permanent holdings), and that job stays the owner's work.
+   */
+  readonly report?: HolderReport;
   readonly cancel:
     | { readonly kind: "none" }
     | { readonly kind: "before"; readonly job: number }
@@ -174,8 +183,9 @@ const r3History: fc.Arbitrary<History> = fc
     lifetime: fc.integer({ min: 0, max: 3 }),
     pinned: fc.integer({ min: 0, max: 3 }),
     unnamed: fc.option(fc.nat(2), { nil: null }),
+    report: fc.constantFrom(...HOLDER_REPORTS),
   })
-  .map(({ base, lifetime, pinned, unnamed }) => {
+  .map(({ base, lifetime, pinned, unnamed, report }) => {
     const first = base.accounts[0] ?? 0;
     const inside = Math.min(first, lifetime + pinned);
     const life = Math.min(lifetime, inside);
@@ -184,6 +194,7 @@ const r3History: fc.Arbitrary<History> = fc
       lifetime: life,
       pinned: inside - life,
       unnamed: unnamed !== null && unnamed < base.jobs.length ? unnamed : null,
+      report,
     };
   });
 
@@ -313,6 +324,10 @@ function predict(h: History): Predicted {
 
 // ---- the real run ----
 
+/** What a history's own holder ("kept bytes") keeps before it queues, in units. */
+const standaloneUnits = (h: History) =>
+  h.unnamed !== null && h.unnamed !== undefined && h.report === "kept bytes" ? 1 : 0;
+
 /** Whether a history stays in the dimensions the shadow model covers (`predict`). */
 const modelled = (h: History) =>
   h.turn !== false &&
@@ -354,40 +369,98 @@ async function run(
   let decidedYet = false;
   let cancelledBefore = false;
   const cancelReason = () => new Error("cancelled");
-  // The job that names nothing: whether it left its queue, and whether, when the step was
-  // refused, it was queued and did not fit beside what was held then (the conservative default
-  // refuses what waits behind it, #71 r3 P2).
-  let unnamedLeft = false;
+  // The job that names nothing, and which jobs left their queue. When the step was refused:
+  // whether a job still queued at or before the nameless one did not fit beside what was held
+  // then (the conservative default judges every holder up to a nameless one beside what is held
+  // now and refuses what waits behind it, #71 r3 P2 and r4 E2).
+  const left = new Set<number>();
   let unnamedBlocked = false;
   // What the governor held when it last checked the step (its holdings are read synchronously,
-  // just before each decision): the refusal's moment.
-  let atCheck = { used: 0, unnamedQueued: false };
-  const unnamedSpec = h.unnamed === null || h.unnamed === undefined ? undefined : h.jobs[h.unnamed];
+  // just before each decision), and the jobs still queued then: the refusal's moment.
+  let atCheck: { used: number; queued: readonly number[] } = { used: 0, queued: [] };
+  const report: HolderReport = h.report ?? "nameless";
+  const unnamedAt = h.unnamed ?? null;
+  // A holder of its own (`report` "kept bytes" or "permanent only"), on an owner chain.
+  const standaloneChain = holderChain(governor, "standalone holder");
+  const standalone: Array<Promise<string>> = [];
+  // Its retained input, taken before any holder queues (an admission waits behind them).
+  const keptInput =
+    unnamedAt !== null && report === "kept bytes" ? await take(governor, "kept input", UNIT) : null;
+  const queueStandalone = (kind: "kept bytes" | "permanent only", spec: Job) => {
+    const bytes = kind === "kept bytes" ? keptInput : null;
+    standalone.push(
+      governor
+        .admitGroup({
+          label: `standalone ${kind}`,
+          grants: [{ label: kind, minimumBytes: UNIT, spillable: false }],
+          holdsCredit: standaloneChain,
+          ...(spec.progress ? { includesProgress: true } : {}),
+          holdings: () =>
+            bytes === null ? { grants: [] } : { grants: [], pinned: () => bytes.held },
+        })
+        .then(
+          (grants) => {
+            for (const grant of grants) grant.close();
+            bytes?.close();
+            return "served";
+          },
+          (error: unknown) => {
+            bytes?.close();
+            return failure(error);
+          },
+        ),
+    );
+  };
+  // How the job at `unnamed` reports, for every kind (typed: a new kind needs its builder here).
+  const reportBy: Record<
+    HolderReport,
+    (spec: Job) => { named?: false; holdings?: () => WaitingHoldings }
+  > = {
+    "owner work": () => ({}),
+    nameless: () => ({ named: false }),
+    "held grants and a lent owner": () => ({
+      holdings: () => ({ grants: [], lent: owner.lent }),
+    }),
+    "kept bytes": (spec) => {
+      queueStandalone("kept bytes", spec);
+      return {};
+    },
+    "permanent only": (spec) => {
+      queueStandalone("permanent only", spec);
+      return {};
+    },
+  };
   const loanedNow = (h.loan + (h.lentLoan ?? 0)) * UNIT;
   const unnamedFits = (spec: Job, used: number) =>
     used + spec.ask * UNIT <= CAP &&
     (spec.progress || used - loanedNow + spec.ask * UNIT <= CAP - R * UNIT);
-  const jobs = h.jobs.map((spec, job) => {
+  const jobs: Array<Promise<string>> = [];
+  for (const [job, spec] of h.jobs.entries()) {
     const cancel = h.cancel;
-    return owner.job(`job ${String(job)}`, spec.ask * UNIT, {
-      progress: spec.progress,
-      // Without the turn, the owner's work holds all its accounts while it waits, as the real
-      // writer's names all four.
-      returns:
-        h.turn === false
-          ? accounts
-          : spec.returns.map((index) => accounts[index]).filter((grant) => grant !== undefined),
-      signal: (stops[job] ?? new AbortController()).signal,
-      ...(h.unnamed === job ? { named: false } : {}),
-      onLeave: () => {
-        if (h.unnamed === job) unnamedLeft = true;
-        if (cancel.kind === "during" && cancel.trigger === job && cancel.job !== job) {
-          if (!decidedYet && stops[cancel.job]?.signal.aborted === false) cancelledBefore = true;
-          stops[cancel.job]?.abort(cancelReason());
-        }
-      },
-    });
-  });
+    const reported = job === unnamedAt ? reportBy[report](spec) : {};
+    jobs.push(
+      owner.job(`job ${String(job)}`, spec.ask * UNIT, {
+        progress: spec.progress,
+        // Without the turn, the owner's work holds all its accounts while it waits, as the real
+        // writer's names all four.
+        returns:
+          reported.holdings !== undefined
+            ? []
+            : h.turn === false
+              ? accounts
+              : spec.returns.map((index) => accounts[index]).filter((grant) => grant !== undefined),
+        signal: (stops[job] ?? new AbortController()).signal,
+        ...reported,
+        onLeave: () => {
+          left.add(job);
+          if (cancel.kind === "during" && cancel.trigger === job && cancel.job !== job) {
+            if (!decidedYet && stops[cancel.job]?.signal.aborted === false) cancelledBefore = true;
+            stops[cancel.job]?.abort(cancelReason());
+          }
+        },
+      }),
+    );
+  }
   await turn();
   await turn();
   if (h.cancel.kind === "before") {
@@ -403,7 +476,10 @@ async function run(
       ...(bounded
         ? {
             holdings: () => {
-              atCheck = { used: governor.usedBytes, unnamedQueued: !unnamedLeft };
+              atCheck = {
+                used: governor.usedBytes,
+                queued: h.jobs.map((_, job) => job).filter((job) => !left.has(job)),
+              };
               const pin = (h.pinned ?? 0) * UNIT;
               const pinned = pin > 0 ? { pinned: () => pin } : {};
               return h.turn === false
@@ -420,9 +496,13 @@ async function run(
       },
       (error: unknown) => {
         if (
-          unnamedSpec !== undefined &&
-          atCheck.unnamedQueued &&
-          !unnamedFits(unnamedSpec, atCheck.used)
+          report === "nameless" &&
+          unnamedAt !== null &&
+          atCheck.queued.includes(unnamedAt) &&
+          atCheck.queued.some((job) => {
+            const spec = h.jobs[job];
+            return job <= unnamedAt && spec !== undefined && !unnamedFits(spec, atCheck.used);
+          })
         )
           unnamedBlocked = true;
         return failure(error);
@@ -462,6 +542,8 @@ async function run(
   await turn();
   for (const stop of stops) stop.abort(cancelReason());
   await Promise.all(jobs);
+  await Promise.all(standalone);
+  standaloneChain.close();
   owner.close();
   // Reach: from the model's inputs and the observed outcome.
   const queued = predicted.queued.map((job) => h.jobs[job]).filter((job) => job !== undefined);
@@ -484,8 +566,10 @@ async function run(
     if ((h.floor ?? 0) > 0) reach.reach("owner keeps floors");
     if ((h.lifetime ?? 0) > 0) reach.reach("lifetime holding inside the owner's account");
     if ((h.pinned ?? 0) > 0) reach.reach("statement's pin inside the owner's account");
-    if (h.unnamed !== null && h.unnamed !== undefined && predicted.queued.includes(h.unnamed))
-      reach.reach("a queued holder naming nothing");
+    if (h.unnamed !== null && h.unnamed !== undefined && predicted.queued.includes(h.unnamed)) {
+      if (report === "nameless") reach.reach("a queued holder naming nothing");
+      reach.reach(`a queued holder reporting ${report}`);
+    }
   }
   return {
     predicted: predicted.outcome,
@@ -507,13 +591,15 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
         const feasible =
           h.statement +
             h.accounts.reduce((a, b) => a + b, 0) +
-            h.finite.reduce((a, b) => a + b, 0) <=
+            h.finite.reduce((a, b) => a + b, 0) +
+            standaloneUnits(h) <=
             C - R &&
           h.statement +
             h.loan +
             (h.lentLoan ?? 0) +
             h.accounts.reduce((a, b) => a + b, 0) +
-            h.finite.reduce((a, b) => a + b, 0) <=
+            h.finite.reduce((a, b) => a + b, 0) +
+            standaloneUnits(h) <=
             C;
         fc.pre(feasible);
         reach.beginHistory();

@@ -44,6 +44,7 @@ for (const seed of seedsFor("next-native-write-owner-credit", [0xb715, 0xb716]))
               scope = {
                 governor,
                 holderChain: credits.holderChain,
+                holdings: () => ({ grants: [] }),
                 check: (s: object) => {
                   expect(s).toBe(owner);
                 },

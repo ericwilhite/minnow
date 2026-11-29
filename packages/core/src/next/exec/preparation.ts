@@ -240,7 +240,7 @@ export class PreparationGovernor implements MemoryGovernor {
     const grant = this.tryAdmit(options);
     if (grant !== null) return Promise.resolve(grant);
     if (this.#holdsNothing()) {
-      const beside = this.#beside;
+      const beside = options.holdings ?? this.#beside;
       // Served, it is adopted a turn later: a cancel in between returns the grant, never hands it
       // to a caller that stopped waiting.
       const adopt = (admitted: Grant | undefined): Grant => {

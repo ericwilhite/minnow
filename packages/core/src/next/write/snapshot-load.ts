@@ -270,7 +270,10 @@ export async function loadSnapshot(
     try {
       grants = await governor.admitGroup({
         label: "portable snapshot load",
-        ...(chain === undefined ? {} : { holdsCredit: chain }),
+        // What it keeps while it waits is that retained input, outside any grant it names.
+        ...(chain === undefined
+          ? {}
+          : { holdsCredit: chain, holdings: () => ({ grants: [], pinned: retainedBytes }) }),
         includesProgress: true,
         grants: [{ label: "snapshot complete step", minimumBytes: minimum, spillable: false }],
         ...(options.signal === undefined ? {} : { signal: options.signal }),

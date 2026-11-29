@@ -139,6 +139,12 @@ export interface Statement {
    * closes. Without it, a write step refuses rather than wait.
    */
   waitHoldings?: (() => WaitingHoldings) | null;
+  /**
+   * What this statement keeps held while one of its holder waits is pending (an identity
+   * migration's scan, a range cursor's growth): `waitHoldings` with the writer's holdings, or the
+   * writer's alone when no query runs it. Optional for statements without a native writer.
+   */
+  waitingHoldings?(): WaitingHoldings;
   /** The executing query's cancellation, set and restored with `waitHoldings`: a write step's
    * memory wait ends with it. */
   waitSignal?: AbortSignal | null;

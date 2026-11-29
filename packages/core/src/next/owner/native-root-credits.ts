@@ -275,11 +275,17 @@ export class NativeRootCredits {
             minimumBytes: Math.max(0, (targets[i] ?? 0) - this.#grants[role].held),
             spillable: true,
           }));
+          const roles = ROLES.map((role) => this.#grants[role]);
           provisional = await this.scope.governor.admitGroup({
             label: "native root step",
             // The root holds its retained base (bindings, rules, parameters) through this wait,
-            // inside the writer's chain: its boundary is the writer's funding witness.
+            // inside the writer's chain: its boundary is the writer's funding witness. The wait
+            // carries both, beside what its statement keeps (memory/README.md "Holder inventory").
             holdsCredit: boundary.holderChain,
+            holdings: () => {
+              const statement = boundary.holdings();
+              return { ...statement, grants: [...statement.grants, ...roles] };
+            },
             grants: delta,
             includesProgress: this.scope.includesProgress === true,
             signal: AbortSignal.any([stop, boundary.invalidated]),

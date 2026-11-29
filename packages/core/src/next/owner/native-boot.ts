@@ -148,6 +148,8 @@ async function openResources(
         scratchControl = await governor.admit({
           label: "shared scratch control",
           holdsCredit: boot,
+          // What it keeps: the open write path's holdings, by the writer's one figure.
+          holdings: () => ({ grants: [], lent: openedPath.writerHoldings() }),
           minimumBytes: SCRATCH_CONTROL_BYTES,
           spillable: false,
           ...(options.signal === undefined ? {} : { signal: options.signal }),

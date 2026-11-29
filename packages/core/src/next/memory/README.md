@@ -165,10 +165,16 @@ release.
   is served and its work returns those bytes: per grant the most any served work names, never the
   sum. The writer's holdings, and any other grant a holder names, are free whole once the last
   queued holder holding them is served (unless the statement holds the writer's turn). A queued
-  holder that names neither `returns` nor `owner` (a range cursor, a native root's, a snapshot
-  load, a catalog migration) holds credit nobody named: nothing behind it counts until it fits
-  beside what is held now. A statement may then be refused that waiting would have served, never
-  left waiting (`testing/servable-holder-keeps.test.ts`). Growth that never fits blocks every
+  holder that waits for its statement (a range cursor, a native root's step, an identity
+  migration) names what its statement keeps instead (`holdings`): its grants and pin count until
+  it is served, its lent owner by the owner's one figure, and it is itself bounded by them. Every
+  engine holder reports by one of these forms (the "Holder inventory" below). A queued holder
+  that names none of `returns`, `owner` and `holdings` (only an external or unknown one) holds
+  credit nobody named: every holder up to it, and it, must fit beside what is held now, less the
+  waiting statement's own spillable grants whose reclaim is not asked yet, before anything behind
+  them counts. A statement may then be refused that waiting would have served, never left waiting
+  (`testing/servable-holder-keeps.test.ts`, `testing/holder-kinds-r4.test.ts`). A pin comes out
+  of an owner's figure only when one owner is counted: beside two, the pin counts on top of both. Growth that never fits blocks every
   request behind it: the value is 0 or less. A `holdings`, `returns`, `owner` or `onLeave`
   callback that throws refuses only its own request, typed (`GovernorCallbackError`, SQLSTATE
   XX000, unless what it threw has a SQLSTATE), and the drain goes on; in `servableNow` (which has
@@ -181,6 +187,32 @@ release.
   number of waiting statements.
 - Left out always: other statements' grants, evictable cache entries. Each is released by its
   own holder.
+
+## Holder inventory
+
+Every holder site of the engine (holder growth: `holdsCredit`) and how it reports what it keeps
+while it waits. The kinds are `memory/holder-reports.test-support.ts`; `testing/holder-inventory.test.ts`
+fails on a site without a row here, and checks each row through the engine: the request reports
+its kind and what the engine keeps, and, made to wait under pressure, a turn-less reader queued
+beside it still has room. The servable-queue generator builds a queued holder of every kind.
+
+| Holder (label)                                                  | Site                         | Chain          | Keeps while it waits                                                                                      | Reports (kind)                                                                                                                              | When served                               | The bound counts                                                                                                                                                                                                            |
+| --------------------------------------------------------------- | ---------------------------- | -------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `write index range` (a statement view's cursor)                 | write/range-cursor.ts        | writer         | its statement's holdings: the query's grants, the view's pin, the writer's holdings                       | `holdings` from `SnapshotImpl.holdings` (`StatementImpl.waitingHoldings`): held grants and a lent owner                                     | keeps its scratch until the cursor closes | the statement's grants and pin until served, the writer by its one figure; the cursor itself is refused above its bound. A read snapshot's cursor never queues, and a statement view without holdings is an invariant error |
+| `migration/identity`                                            | owner/catalog-migration.ts   | writer         | its statement's holdings: the writer's, the view's pin                                                    | `holdings` (`Statement.waitingHoldings`): held grants and a lent owner                                                                      | keeps its scan grant until the scan ends  | as the cursor                                                                                                                                                                                                               |
+| `native root step`                                              | owner/native-root-credits.ts | writer         | the root's retained base (its metadata, source, rules and parameters grants) and its statement's holdings | `holdings` (the boundary's `holdings` plus the root's grants): held grants and a lent owner; inside a preparation it is forwarded unchanged | its growth moves into the root's grants   | the root's grants, the statement's, the writer by its figure                                                                                                                                                                |
+| `complete grow …` (the writer's own work: a flush's, a merge's) | write/credits.ts `#growTo`   | writer         | the writer's accounts                                                                                     | `owner` (`writerHoldings`) and `returns` (each account above its floor): owner work                                                         | returns what `returns` names              | the owner once by its figure, what each served job returns                                                                                                                                                                  |
+| `complete grow …` (a statement's step)                          | write/credits.ts `#growTo`   | writer         | the statement's holdings (the executing query's, with the writer's lent)                                  | `holdings`: held grants and a lent owner                                                                                                    | keeps what it grows                       | as the cursor                                                                                                                                                                                                               |
+| `write owner minimum` (open with owner holdings)                | write/credits.ts `open`      | writer at open | the owner's permanent holdings (scratch control)                                                          | `holdings` naming nothing: permanent only                                                                                                   | keeps its minimum for the path's life     | permanent holdings, as every bound does                                                                                                                                                                                     |
+| `portable snapshot load` (with retained input)                  | write/snapshot-load.ts       | owner          | its retained input, outside any grant it names                                                            | `holdings` with `pinned` = the retained bytes: kept bytes                                                                                   | keeps its step until the load ends        | the retained bytes until served                                                                                                                                                                                             |
+| `shared scratch control`                                        | owner/native-boot.ts         | owner          | the open write path's holdings                                                                            | `holdings` with the writer lent: held grants and a lent owner                                                                               | permanent once served                     | the writer by its figure                                                                                                                                                                                                    |
+| `native owner startup`                                          | owner/native.ts              | owner          | the owner's scratch control (a permanent holding)                                                         | `holdings` naming nothing: permanent only                                                                                                   | released after open                       | permanent holdings                                                                                                                                                                                                          |
+
+`exec/preparation.ts` forwards its caller's holder growth (its report included) and adds its
+statement's holdings (`besides`) only to a request that names none. Spill and recovery queue no
+holder growth of their own: spill draws on its scratch control, recovery runs inside the write
+owner minimum. An external holder that reports nothing ("nameless") is counted conservatively, as
+above.
 
 An execution's fixed buffers, a preparation restart's credit, and every admission a preparation
 makes while it holds nothing (a source recipe, parameter or read-step sizing, a dictionary probe,
