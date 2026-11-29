@@ -403,6 +403,40 @@ export class MemoryReads {
     if (this.source.summary === undefined) return null;
     return this.#during(context, (ctx, check) => this.#summary(request, ctx, check));
   }
+  /**
+   * One row, sized and filled under one routed read (`MemorySegment.readRow`): `#hint`, the
+   * caller's `prepare` of the outputs it sizes, then `#chunk` per column. The same steps as a
+   * `hint` and one `chunk` per column, without routing, validating and charging each call: a point
+   * read (ON CONFLICT DO UPDATE's) pays that per conflicting row.
+   */
+  row(
+    request: MemoryReadRequest,
+    context: MemoryReadContext,
+    prepare: (needs: readonly MemoryOutputNeed[]) => readonly ChunkOutput[],
+  ): MaybePromise<readonly ChunkResult[] | null> {
+    if (request.maxRows !== 1) throw new RangeError("A row read reads one row");
+    this.#validate(request);
+    return this.#during(context, (ctx, check) => this.#row(request, ctx, check, prepare));
+  }
+
+  *#row(
+    request: MemoryReadRequest,
+    context: RoutedRead,
+    check: () => void,
+    prepare: (needs: readonly MemoryOutputNeed[]) => readonly ChunkOutput[],
+  ): Generator<Promise<unknown>, readonly ChunkResult[] | null, unknown> {
+    const hint = yield* this.#hint(request, context, check);
+    if (hint.rowCount === 0) return null;
+    const out = prepare(hint.outputs);
+    const results: ChunkResult[] = [];
+    for (const [c, columnId] of hint.request.columns.entries()) {
+      const target = out[c];
+      if (target === undefined) throw new RangeError("Missing row output");
+      results.push(yield* this.#chunk(columnId, target, hint, context, check));
+    }
+    return results;
+  }
+
   chunk(
     columnId: number,
     chunk: number,

@@ -11,7 +11,8 @@
  * Memory: the memo is charged to `memoBudget` (the statement grant's charge, outside the pool's
  * step room, so it never holds a progress loan open) and given back by `close`, which the writer
  * calls at statement end, on abort and on error. A fetch the memo's budget refuses closes the memo
- * and reads again without it. The one-row outputs are charged to `budget` for one fetch only.
+ * and reads again without it. The one-row outputs are kept across fetches on the same charge
+ * (their buffers are reused while a row fits) and given back by `close` too.
  * A row of a group segment keeps the one-row scan.
  */
 import { MemoDeclinedError, ReaderMemo } from "../access/reader-memo.js";
@@ -56,6 +57,12 @@ export interface PointFetcherOptions {
 export class PointFetcher {
   readonly memo: ReaderMemo;
   readonly #vectors: Vector[];
+  /**
+   * The one-row outputs, kept across fetches: `MemoryOutputs.prepare` reuses its buffers while a
+   * row fits them, so consecutive rows allocate nothing. A row is copied into the caller's store
+   * (`#append`) before the next fetch prepares them again. Charged as the memo is, until `close`.
+   */
+  #outputs: MemoryOutputs | null = null;
   /** Fetches read with the memory contract, and those the memo's budget refused. */
   memoryFetches = 0;
   declines = 0;
@@ -87,9 +94,13 @@ export class PointFetcher {
       budget: this.options.pool,
       signal: this.options.signal,
     };
-    const outputs = new MemoryOutputs(this.options.types, this.options.pool);
+    // Kept across steps, so charged where the memo is (outside the pool's step room).
+    const outputs = (this.#outputs ??= new MemoryOutputs(
+      this.options.types,
+      this.options.memoBudget ?? this.options.pool.charge,
+    ));
+    let vectors: readonly Vector[];
     try {
-      let vectors: readonly Vector[];
       if (this.memo.closed) vectors = await this.#read(source, chunk, row, plain, outputs);
       else
         try {
@@ -101,10 +112,18 @@ export class PointFetcher {
           this.memo.close();
           vectors = await this.#read(source, chunk, row, plain, outputs);
         }
-      await this.#append(vectors, null, 0, into);
-    } finally {
-      outputs.close();
+    } catch (error) {
+      // A failed read may leave its buffers half filled: the next fetch prepares new ones.
+      this.#closeOutputs();
+      throw error;
     }
+    await this.#append(vectors, null, 0, into);
+  }
+
+  #closeOutputs(): void {
+    const outputs = this.#outputs;
+    this.#outputs = null;
+    outputs?.close();
   }
 
   async #read(
@@ -115,6 +134,24 @@ export class PointFetcher {
     outputs: MemoryOutputs,
   ): Promise<readonly Vector[]> {
     const ids = this.options.columns;
+    const vectors = this.#vectors;
+    if (source.readRow !== undefined) {
+      // Sized and filled in one step (`MemorySegment.readRow`).
+      const pending = source.readRow(
+        { columns: ids, chunk, startRow: row, maxRows: 1, targetBytes: POINT_TARGET_BYTES },
+        context,
+        (needs) => outputs.prepare(needs),
+      );
+      const results = isPromise(pending) ? await pending : pending;
+      if (results?.length !== ids.length) throw new RangeError("Conflict row disappeared");
+      for (let c = 0; c < ids.length; c++) {
+        const result = results[c];
+        if (result?.firstRow !== row || result.rowCount !== 1)
+          throw new RangeError("Conflict row disappeared");
+        vectors[c] = result.vector;
+      }
+      return vectors;
+    }
     const pending = source.readHint(
       { columns: ids, chunk, startRow: row, maxRows: 1, targetBytes: POINT_TARGET_BYTES },
       context,
@@ -122,7 +159,6 @@ export class PointFetcher {
     const hint = isPromise(pending) ? await pending : pending;
     if (hint.rowCount !== 1) throw new RangeError("Conflict row disappeared");
     const out = outputs.prepare(hint.outputs);
-    const vectors = this.#vectors;
     for (let c = 0; c < ids.length; c++) {
       const target = out[c];
       if (target === undefined) throw new RangeError("Missing point output");
@@ -196,8 +232,10 @@ export class PointFetcher {
     }
   }
 
-  /** Gives back everything the memo holds; later fetches read without it. Idempotent. */
+  /** Gives back everything the memo and the kept outputs hold; later fetches read without the
+   * memo. Idempotent. */
   close(): void {
     this.memo.close();
+    this.#closeOutputs();
   }
 }

@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_UPSERT_POINT_REACH } from "../../testing/reach.js";
 import { currentEngine } from "../../testing/differential-current.js";
+import type { MaybePromise } from "../access/key-index.js";
 import { MemoryReads } from "../write/memory-read.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -51,19 +52,22 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
               if (tableId === undefined) throw new Error("missing target");
               // eslint-disable-next-line @typescript-eslint/unbound-method -- Receiver supplied below.
               const original = MemoryReads.prototype.hint;
+              // eslint-disable-next-line @typescript-eslint/unbound-method -- Receiver supplied below.
+              const originalRow = MemoryReads.prototype.row;
               let hints = 0,
                 moved = false;
-              const spy = vi.spyOn(MemoryReads.prototype, "hint").mockImplementation(function (
-                this: MemoryReads,
-                request,
-                context,
-              ) {
+              // The point fetch sizes its row with `hint`, or with `row` (sized and filled in one
+              // step): either way it reads one row, and a publication may land before it.
+              const before = <T>(
+                reads: MemoryReads,
+                request: { maxRows: number; columns: readonly number[]; chunk: number },
+                read: () => MaybePromise<T>,
+              ): MaybePromise<T> => {
                 hints++;
                 expect(
                   request.maxRows,
                   "conflict fetch must not decode unrelated physical rows",
                 ).toBe(1);
-                const read = () => original.call(this, request, context);
                 if (!published || moved) return read();
                 moved = true;
                 return (async () => {
@@ -73,10 +77,33 @@ it.each(seedsFor("next-upsert-point", [0xb5d3]))(
                   previous.measure();
                   core.harness.path.liveMemtable(tableId, 1);
                   await core.harness.path.quiesce();
-                  expect(this.source.resident(request.columns[0] ?? -1, request.chunk)).toBeNull();
-                  return read();
+                  expect(reads.source.resident(request.columns[0] ?? -1, request.chunk)).toBeNull();
+                  return await read();
                 })();
+              };
+              const hintSpy = vi.spyOn(MemoryReads.prototype, "hint").mockImplementation(function (
+                this: MemoryReads,
+                request,
+                context,
+              ) {
+                return before(this, request, () => original.call(this, request, context));
               });
+              const rowSpy = vi.spyOn(MemoryReads.prototype, "row").mockImplementation(function (
+                this: MemoryReads,
+                request,
+                context,
+                prepare,
+              ) {
+                return before(this, request, () =>
+                  originalRow.call(this, request, context, prepare),
+                );
+              });
+              const spy = {
+                mockRestore: () => {
+                  hintSpy.mockRestore();
+                  rowSpy.mockRestore();
+                },
+              };
               const sql = `INSERT INTO point_ups VALUES(${String(id)},7,'!') ON CONFLICT(id) DO UPDATE SET v=point_ups.v+EXCLUDED.v,note=point_ups.note RETURNING *`;
               try {
                 const actual = await core.execute(sql);

@@ -35,6 +35,7 @@ import {
   UnknownTableError,
   type ChunkOutput,
   type ChunkResult,
+  type MemoryOutputNeed,
   type DeletionVector,
   type GroupSegment,
   type MemorySegment,
@@ -430,6 +431,15 @@ class MemorySegmentImpl implements MemorySegment {
     context: MemoryReadContext,
   ): MaybePromise<MemoryReadSummary | null> {
     return this.#bounded().summary(request, context);
+  }
+
+  readRow(
+    request: MemoryReadRequest,
+    context: MemoryReadContext,
+    prepare: (needs: readonly MemoryOutputNeed[]) => readonly ChunkOutput[],
+  ): MaybePromise<readonly ChunkResult[] | null> {
+    this.view.snapshot.checkRead();
+    return this.#bounded().row(request, context, prepare);
   }
 
   constructor(

@@ -395,6 +395,18 @@ export interface MemorySegment extends SegmentBase {
     context: MemoryReadContext,
   ): MaybePromise<MemoryReadSummary | null>;
   /**
+   * One row in one step: the `readHint` of `request` (`maxRows` 1), then `prepare` with its
+   * output needs (the caller allocates and charges the outputs, as for `chunk`'s bounded path),
+   * then the bounded `chunk` of each requested column into them, under one read context. Returns
+   * the columns' results in request order, or null when the row is gone (the hint's `rowCount`
+   * is 0). Optional: callers otherwise call `readHint` and `chunk` themselves.
+   */
+  readRow?(
+    request: MemoryReadRequest,
+    context: MemoryReadContext,
+    prepare: (needs: readonly MemoryOutputNeed[]) => readonly ChunkOutput[],
+  ): MaybePromise<readonly ChunkResult[] | null>;
+  /**
    * Rows of chunk `chunk` (rows `chunk × MEMORY_CHUNK_ROWS …`, at most `rowCount`) of `columnId`,
    * in its exact physical type, from chunk-relative row `startRow` (default 0) on.
    * - **Resident** (the normal case): a borrowed, immutable flat or dictionary vector of the whole

@@ -1563,7 +1563,11 @@ and the owner import it directly.
   layouts, publication, row/byte continuation, multi-blob values and cancellation.
 - **Point reads can keep their published readers.** ON CONFLICT DO UPDATE reads each conflicting
   row with one point fetcher per statement (`exec/point-fetch.ts`): the segment's bounded
-  `readHint`/`chunk`, not a one-row scan. Its `ReaderMemo` (`access/reader-memo.ts`, passed as
+  `readRow` (`readHint`, the caller's charged outputs, then `chunk` per column, under one routed
+  read), not a one-row scan. The fetcher keeps its one-row outputs across rows (charged as the
+  memo is), and the update takes the fetched row as its old version (`TableWriter.update`'s
+  `PrefetchedRow`) instead of reading it again; it copies it only when the table has a referenced
+  key, whose parent-key checks keep the new row's vectors until the statement ends. Its `ReaderMemo` (`access/reader-memo.ts`, passed as
   `MemoryReadContext.readers`) keeps the group root and column readers of the published memtable
   it last read, each reader with at most one page loaded (the one it read last), so consecutive
   rows of one page cost no load and rows of another page one load per column. An entry is reused
@@ -1597,7 +1601,12 @@ and the owner import it directly.
   columns, CHECK (through `TableRules`, which the executor's `compileTableRules` provides) and
   RETURNING (spooled until the owner acknowledges the commit) belong to the executor. NOT NULL,
   unique, foreign keys and their actions, and "row affected twice" belong to the write path. Unique
-  and foreign keys are checked at `Statement.end()`; ON CONFLICT probes immediately.
+  and foreign keys are checked at `Statement.end()`; ON CONFLICT probes immediately. A write step
+  records each unique key it gives a second live holder (a suspect, verified at statement end).
+  An update skips that probe for the unique indexes none of whose key columns it assigns or
+  regenerates (`TableWriterImpl.#sameKeys`): the new version keeps the key and the old one is
+  tombstoned in the same step, so the key keeps its holders, and a duplicate the probe could
+  find was recorded by the earlier step that created it.
 - **Statements are atomic.** After any error the only call is `rollback()`, which undoes the
   statement.
 - **`openWritePath` does the single log scan.** It scans, truncates and replays the log itself,
