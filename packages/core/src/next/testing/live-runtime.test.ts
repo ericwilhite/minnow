@@ -126,6 +126,9 @@ describe("native live-query runtime and MessageChannel transport", () => {
           if (step % 7 === 0) {
             await client.query("ROLLBACK");
             reach.reach("rollback");
+            // Wait out deliveries the ROLLBACK itself could cause: they are dispatched a task after
+            // the reply, so checking at the reply would never see them.
+            await settled();
             expect(subscriptions.map((s) => s.deliveries)).toEqual(before);
           } else {
             await client.query("COMMIT");

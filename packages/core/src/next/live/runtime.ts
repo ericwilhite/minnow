@@ -189,7 +189,7 @@ export class LiveRuntime {
     (this.#poll as unknown as { unref?: () => void }).unref?.();
   }
   /**
-   * The newest commit LSN whose notification this runtime has consumed. The feed publishes a
+   * The newest commit LSN this runtime has consumed, by notification or by its poll. The feed publishes a
    * commit's LSN at once (`ChangeFeed.probe()`) and dispatches its notification on a later task,
    * so the two are equal only once the runtime has heard of every commit (tests wait for that
    * before they attribute a delivery to a later transaction).
