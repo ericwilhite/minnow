@@ -527,8 +527,9 @@ function unify(
     ? comparisonType(values, state.parameters, what)
     : commonType(values, what);
   const type = compared ? baseType(common) : common;
-  // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators): a later use as
-  // text is 42P08, as PostgreSQL's `$1 IN (ch, s)`.
+  // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators). PostgreSQL's
+  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule, which next/ doesn't have yet
+  // (divergence `in-list-over-columns`).
   const param = compared && isChar(common) ? CHAR : type;
   return values.map((value) =>
     coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),

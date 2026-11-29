@@ -701,6 +701,16 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     await compare(sql, undefined, true, true);
 });
 
+it("keeps ARRAY's 42804 for a condition pushed into a derived table or CTE", async () => {
+  // Round 10 review (P3-a): the derived-table pushdown (0.x `rewriteForInner`) copies the
+  // ARRAY constructor's mark; without that copy the condition runs and returns every row.
+  for (const sql of [
+    "SELECT x.id FROM (SELECT * FROM t) AS x WHERE '1' = ANY (ARRAY[x.i, true]) ORDER BY x.id",
+    "WITH x AS (SELECT * FROM t) SELECT x.id FROM x WHERE '1' = ANY (ARRAY[x.i, true]) ORDER BY x.id",
+  ])
+    await compare(sql, undefined, true, true);
+});
+
 it("types NULLIF's untyped parameter from its other argument, as PostgreSQL does", async () => {
   // Round 8 (P2): the arguments are coerced to their common type before either settles, so an
   // untyped `$1` takes it (character, varchar, integer, numeric): settled first, it was text,

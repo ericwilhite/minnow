@@ -669,7 +669,9 @@ export const JSON_TO_JSONB_IMPLICIT_CAST = {
  * numeric 2^53 + 1, bigint 2^53 and a float compares all three as float8 and finds the row
  * PostgreSQL does not; an untyped literal beside a column takes the list's type, not the left
  * side's (`i IN (n52, '1.2345')` runs where PostgreSQL refuses '1.2345' as integer, 22P02). A list
- * of constants only, or without a common type, is PostgreSQL's. Rounds 5-9 split the items by
+ * of constants only, or without a common type, is PostgreSQL's. The same rule is why `$1 IN
+ * (ch, s)` with an untyped `$1` runs here, where PostgreSQL's item-by-item typing gives 42P08.
+ * Rounds 5-9 split the items by
  * marks the 0.x optimizer threaded through its rewrites, which four more rewrites lost; the
  * follow-up classifies references from next/'s own scope analysis before those rewrites
  * (plan: handoff/next-scope-analysis.md, with the round 5-9 cases as its acceptance set).
