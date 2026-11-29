@@ -2191,6 +2191,7 @@ export const OPERATOR_SQLSTATE_REACH = [
   "natural join",
   "merged column compared",
   "outer in list",
+  "outer exists in list",
   "window in list",
 ] as const;
 

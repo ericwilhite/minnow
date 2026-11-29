@@ -95,6 +95,7 @@ const FORMS = [
   // Round 6: an IN list over an outer query's columns (constants to the subquery, PostgreSQL's
   // contain_vars_of_level), and one beside a window function without arguments.
   "outer in list",
+  "outer exists in list",
   "window in list",
 ] as const;
 type Form = (typeof FORMS)[number];
@@ -151,6 +152,10 @@ function statement(form: Form, operator: Operator, l: string, rs: readonly strin
       return `SELECT 1 FROM t WHERE ${l} SIMILAR TO ${r}`;
     case "outer in list":
       return `SELECT id, (SELECT ${qualify("t", l)} IN (${rs.map((x) => qualify("t", x)).join(", ")}) FROM u WHERE u.id = 1) AS r FROM t ORDER BY id`;
+    case "outer exists in list":
+      // The optimizer pushes this predicate into the correlation probe block over t, beside
+      // copies of the outer block's own conditions: its columns stay the outer query's values.
+      return `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE ${qualify("t", l)} IN (${rs.map((x) => qualify("t", x)).join(", ")})) ORDER BY id`;
     case "window in list":
       return `SELECT id, ${l} IN (row_number() OVER (ORDER BY id), ${rs.join(", ")}) AS r FROM t ORDER BY id`;
   }
@@ -713,6 +718,10 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     "SELECT id FROM t WHERE vc IN ('aaaaaaaaaaX', '1') ORDER BY id",
     // P2-1: an outer query's columns are constants to a subquery (contain_vars_of_level 0).
     "SELECT id, (SELECT t.n IN (t.g, t.f) FROM u WHERE u.id = 1) AS r FROM t ORDER BY id",
+    // ... and in an EXISTS, whose predicate the optimizer pushes into the probe block over t.
+    "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.n IN (t.g, t.f)) ORDER BY id",
+    "SELECT id FROM t WHERE i > 0 AND EXISTS (SELECT 1 FROM u WHERE t.n IN (t.g, t.f)) ORDER BY id",
+    "SELECT id FROM t WHERE n IN (g, f) AND EXISTS (SELECT 1 FROM u WHERE u.k > t.i) ORDER BY id",
     // P3-1: an aggregate or window function without a column argument is no column.
     "SELECT 9007199254740993 IN (count(*) + 9007199254740991, 0.5::float8) AS r FROM t GROUP BY g ORDER BY g",
     "SELECT count(*) FROM t GROUP BY g HAVING 9007199254740993 IN (count(*) + 9007199254740991, 0.5::float8)",
@@ -826,6 +835,8 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           if (source !== "t" && sql.includes(source) && [left, ...rights].includes("id"))
             reach.reach("merged column compared");
           if (form === "outer in list" && rights.length > 1) reach.reach("outer in list");
+          if (form === "outer exists in list" && rights.length > 1)
+            reach.reach("outer exists in list");
           if (form === "window in list") {
             // Main's gap, not this change's: the front end moves an untyped constant beside a
             // window below it, where it settles as text (`'1' IN (row_number() OVER w, i)` is
@@ -836,13 +847,15 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           const negated = not ? negate(sql) : null;
           if (negated !== null) {
             reach.reach("negated");
-            // Stated limit: a USING / NATURAL join's merged column inside a rewrite into several
-            // conditions (BETWEEN) loses the negation's marks (the merge rebuilds both the operand
-            // and the conditions), so a refusal names the complement: its SQLSTATE is compared,
-            // not the operator it names.
-            const merged =
-              source !== "t" && [left, ...rights].includes("id") && form.includes("between");
-            await compare(negated, reach, list, false, !merged);
+            // Stated limits: a USING / NATURAL join's merged column inside a rewrite into several
+            // conditions (BETWEEN), and a condition the optimizer pushes into a correlation
+            // probe block (an EXISTS over outer columns), lose the negation's marks (the merge or
+            // the pushdown rebuilds both the operand and the condition), so a refusal names the
+            // complement: its SQLSTATE is compared, not the operator it names.
+            const rebuilt =
+              (source !== "t" && [left, ...rights].includes("id") && form.includes("between")) ||
+              form === "outer exists in list";
+            await compare(negated, reach, list, false, !rebuilt);
             // Agreed (compare throws otherwise) where PostgreSQL names the operator it lacks.
             if ((await authority(negated)).state === "42883") reach.reach("negated refusal");
             return;

@@ -537,6 +537,12 @@ function unify(
   );
 }
 
+/** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
+const TRUTH: RewriteForm = 1,
+  ARRAY_LIST: RewriteForm = 2,
+  NEGATED: RewriteForm = 3,
+  OUTER: RewriteForm = 4;
+
 /** The form the front end rewrote an operand from (engine/json-call-sources.ts `RewriteForm`). */
 function rewriteOf(expression: Expression): RewriteForm | undefined {
   return rewriteSource(expression);
@@ -605,7 +611,7 @@ export function lowerPredicate(
   state: ExpressionState,
 ): Typed {
   const written =
-    rewriteSource(node) === "negated" || (notDepth === 0 && rewriteSource(node.left) === "negated")
+    rewriteSource(node) === NEGATED || (notDepth === 0 && rewriteSource(node.left) === NEGATED)
       ? WRITTEN.get(node.operator)
       : undefined;
   if (written === undefined)
@@ -727,11 +733,7 @@ export function lowerCondition(
       const l = lowerExpression(left, scope, state);
       // `x IS [NOT] TRUE|FALSE`, which the front end writes as IS [NOT] DISTINCT FROM a boolean
       // (`rewrite`): PostgreSQL requires a boolean argument (42804), before any operator.
-      if (
-        rewriteOf(right) === "truth" &&
-        l.pending === undefined &&
-        l.expr.type.kind !== BOOL.kind
-      ) {
+      if (rewriteOf(right) === TRUTH && l.pending === undefined && l.expr.type.kind !== BOOL.kind) {
         const truth = right.kind === "literal" && right.value === true ? "TRUE" : "FALSE";
         const not = operator === "IS DISTINCT FROM" ? "NOT " : "";
         throw new PlanningError(
@@ -791,13 +793,13 @@ export function lowerCondition(
       // NOT IN list (`rewrite`): PostgreSQL builds the array first, so its items need a common
       // type ("ARRAY types integer and boolean cannot be matched", 42804), and the test is one
       // operator over it; no per-item comparison.
-      const array = rewriteOf(right) === "array";
+      const array = rewriteOf(right) === ARRAY_LIST;
       const built = array ? arrayItems(items, state, unresolved) : null;
       const list = built?.list ?? items;
       // One operator against the array's element type: its refusal names that type (character
       // varying), not an item's base (text).
       if (built !== null) comparisonType([arg, typedAs(built.element)], state.parameters, cmp);
-      if (!array) return lowerInList(arg, items, operator, scope, state);
+      if (!array) return lowerInList(arg, items, right.items, operator, scope, state);
       const [first, ...rest] = unify([arg, ...list], state, cmp, true);
       if (first === undefined) throw new PlanningError("IN needs a value", "42601");
       return {
@@ -1354,6 +1356,7 @@ export function lowerExpression(
 function lowerInList(
   arg: Typed,
   items: readonly Typed[],
+  written: readonly Expression[],
   operator: "IN" | "NOT IN",
   scope: Scope,
   state: ExpressionState,
@@ -1380,7 +1383,10 @@ function lowerInList(
   }
   const constants: Typed[] = [],
     columns: Typed[] = [];
-  for (const item of items) (referencesVar(item.expr, scope) ? columns : constants).push(item);
+  items.forEach((item, index) => {
+    const variable = referencesVar(item.expr, scope) && !outerValues(written[index]);
+    (variable ? columns : constants).push(item);
+  });
   const common = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
   const terms: Typed[] = [];
   if (common !== null) {
@@ -1427,6 +1433,26 @@ function lowerInList(
     nullable: terms.some((term) => term.nullable),
     big: false,
   };
+}
+
+/**
+ * Whether an IN item reads only an enclosing query's values the 0.x front end moved into a
+ * decorrelated subquery's probe block (engine/optimizer.ts `outerProbeBlockForExpressions` marks
+ * them "outer", and a predicate pushed down there copies them): constants to the subquery, though
+ * the probe block reads them as its own columns.
+ */
+function outerValues(item: Expression | undefined): boolean {
+  let outer = false;
+  const visit = (value: unknown): boolean => {
+    if (typeof value !== "object" || value === null) return true;
+    if (Array.isArray(value)) return value.every(visit);
+    const kind = (value as { readonly kind?: unknown }).kind;
+    if (kind === "subquery" || kind === "exists") return false;
+    if (rewriteSource(value) === OUTER) return (outer = true);
+    if (kind === "column") return false;
+    return Object.values(value).every(visit);
+  };
+  return item !== undefined && visit(item) && outer;
 }
 
 /**

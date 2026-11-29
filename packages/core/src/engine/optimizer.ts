@@ -911,10 +911,7 @@ function negated(expression: Expression): Expression | undefined {
   // next/ names the operator as written in its errors, as PostgreSQL does: side-table marks on
   // the condition and on its left operand, one of which every later rebuild keeps (only under
   // compileWithDeclaredTypes).
-  if (declaredTypesActive()) {
-    rememberRewrite(rewritten.left, "negated");
-    rememberRewrite(rewritten, "negated");
-  }
+  if (declaredTypesActive()) rememberRewrite(3 /* negated */, rewritten.left, rewritten);
   return rewritten;
 }
 
@@ -2814,6 +2811,9 @@ function outerProbeBlockForExpressions(
 ): CompiledQuery {
   const prefix = outerProbePrefix(block, outerExpressions, resolvedNames);
   const expressions = outerExpressions.map((expression) => clonePlanTree(expression));
+  // next/ reads these, and their copies in predicates pushed down here, as an enclosing query's
+  // values: constants to the subquery (a side table, only under compileWithDeclaredTypes).
+  if (declaredTypesActive()) rememberRewrite(4 /* outer */, ...expressions);
   return {
     sql: "(correlation probes)",
     base: clonePlanTree(block.base),
@@ -3519,9 +3519,7 @@ function foldExpression(expression: Expression): Expression {
     return rewritten;
   }
   if (expression.kind === "list") {
-    const folded: Expression = { ...expression, items: expression.items.map(foldExpression) };
-    copyJsonCall(expression, folded);
-    return folded;
+    return { ...expression, items: expression.items.map(foldExpression) };
   }
   if (expression.kind === "window") {
     return {

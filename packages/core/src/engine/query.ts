@@ -7585,7 +7585,7 @@ function quantifiedArrayCondition(
   if (array.kind === "call" && array.name === "ARRAY") {
     const right: Expression = { kind: "list", items: array.arguments };
     // next/'s lowering keeps PostgreSQL's ARRAY typing for the list (a side table, json-call-sources.ts).
-    if (recordDeclaredTypes) rememberRewrite(right, "array");
+    if (recordDeclaredTypes) rememberRewrite(2 /* array */, right);
     if (operator === "=" && !all) return { kind: "condition", operator: "IN", left, right };
     if ((operator === "<>" || operator === "!=") && all) {
       return { kind: "condition", operator: "NOT IN", left, right };
@@ -11913,7 +11913,7 @@ class Parser {
         this.#keyword(truth ? "TRUE" : "FALSE");
         const right: Expression = { kind: "literal", value: truth };
         // next/'s lowering names PostgreSQL's IS TRUE errors (a side table, json-call-sources.ts).
-        if (recordDeclaredTypes) rememberRewrite(right, "truth");
+        if (recordDeclaredTypes) rememberRewrite(1 /* truth */, right);
         return {
           kind: "condition",
           operator: negatedIs ? "IS DISTINCT FROM" : "IS NOT DISTINCT FROM",

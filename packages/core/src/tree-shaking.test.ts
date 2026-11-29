@@ -67,7 +67,9 @@ const SQL_ENGINE_MODULES =
 // once by 1.75 KiB and gzip by 768.
 // #63 PostgreSQL SQLSTATE parity in the shared front end (rewrite and negation side tables, NOT
 // BETWEEN as PostgreSQL writes it): rebased on 6e73cd77 its round 4 measured 1,182,347 raw (139
-// over), round 5 1,182,427. Raise raw once by 512; gzip and isolation caps stay.
+// over), round 5 1,182,427. Raise raw once by 512; gzip and isolation caps stay. Round 6 (the
+// EXISTS probe mark, numeric rewrite marks, one fold copy fewer): 1,182,404 raw / 354,812 gzip,
+// within both caps.
 const COMPLETE_ENTRY_RAW_BUDGET = 1155 * 1024;
 const COMPLETE_ENTRY_GZIP_BUDGET = 346.5 * 1024;
 // The engine with the larger durable adapter, OPFS.

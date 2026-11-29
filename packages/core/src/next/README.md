@@ -3526,7 +3526,9 @@ not require a home cache directory.
   results are 42804, as in PostgreSQL. An IN list is built as PostgreSQL's `transformAExprIn`
   builds it (`lowerInList`): its items that reference no variable of the query level (constants,
   parameters, an enclosing query's columns, aggregates and window functions without a column
-  argument: `referencesVar`, `Scope.varFree`, PostgreSQL's `contain_vars_of_level(…, 0)`) are one
+  argument: `referencesVar`, `Scope.varFree`, PostgreSQL's `contain_vars_of_level(…, 0)`; a
+  decorrelated subquery's outer values carry the 0.x front end's "outer" mark, also into the
+  probe block its predicates are pushed into: `outerValues`) are one
   `= ANY` over their and the left side's common type, without a length or scale, when there are
   two or more and one exists;
   every other item, a column above all, is compared with the left side on its own, by its own
@@ -3543,7 +3545,7 @@ not require a home cache directory.
   42804 "argument of IS TRUE must be type boolean"; `x = ANY | <> ALL (ARRAY[...])` (written as
   an IN / NOT IN list) keeps the array's common-type 42804 and is one comparison, never per item;
   and the 0.x negation pass's `NOT (x op y)` → `x op' y` marks the condition and its left operand
-  `negated`. Lowering (`lowerPredicate`) lowers the rewritten form; only when it fails does it
+  `negated` (the marks are numbers, `RewriteForm`: they ship in the size-capped 0.x bundle). Lowering (`lowerPredicate`) lowers the rewritten form; only when it fails does it
   lower the written operator (`WRITTEN`) over the same, current operands, from the parameter
   types as they were, for PostgreSQL's error naming it. A statement that succeeds pays nothing. LIKE, ILIKE and SIMILAR TO over a non-text operand are 42883 (`~~`, `~~*`,
   `~`); json has no comparison operator (42883 at lowering). Divergences
