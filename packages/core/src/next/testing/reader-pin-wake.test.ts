@@ -22,6 +22,7 @@ import {
   ints,
   tableInput,
 } from "../write/test-support.js";
+import { ReaderRegistry } from "../write/state.js";
 
 const MiB = 1 << 20;
 
@@ -203,4 +204,63 @@ it("reads no directory for a pin of the current state", async () => {
     await harness.close();
   }
   expect(harness.governor.usedBytes).toBe(0);
+});
+
+it("adds no wake for a reader's close that runs no hold (r2 nit)", async () => {
+  // A long-lived older reader keeps a hold; 1,000 short readers open and close after it. None of
+  // their closes runs the hold, so none changes what a waiting request's bound sees: no wake each.
+  const governor = new Governor(64 * MiB);
+  const harness = new Harness("strict", "memory");
+  Object.defineProperty(harness, "governor", { value: governor });
+  const path = await harness.open();
+  try {
+    await path.quiesce();
+    let wakes = 0;
+    const give = governor.give.bind(governor);
+    governor.give = (bytes: number) => {
+      if (bytes === 0) wakes++;
+      give(bytes);
+    };
+    const readers = path.shared.readers;
+    const cycle = async (n: number) => {
+      wakes = 0;
+      for (let k = 0; k < n; k++) {
+        readers.close(readers.open());
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      return wakes;
+    };
+    const without = await cycle(1_000);
+    const older = readers.open();
+    readers.holdUntilOlderClose(
+      () => undefined,
+      () => 1,
+    );
+    await turn();
+    const beside = await cycle(1_000);
+    readers.close(older);
+    expect(beside).toBeLessThanOrEqual(without);
+  } finally {
+    await harness.close();
+  }
+});
+
+it("signals a release only for a close that runs a hold, or a new hold", () => {
+  let released = 0;
+  const readers = new ReaderRegistry(undefined, () => {
+    released += 1;
+  });
+  for (let k = 0; k < 100; k++) readers.close(readers.open());
+  expect(released, "no hold: no release signal").toBe(0);
+  const older = readers.open();
+  readers.holdUntilOlderClose(
+    () => undefined,
+    () => 1,
+  );
+  expect(released, "a hold added").toBe(1);
+  for (let k = 0; k < 100; k++) readers.close(readers.open());
+  expect(released, "closes newer than the hold run nothing").toBe(1);
+  readers.close(older);
+  expect(released, "the older reader's close runs the hold").toBe(2);
 });

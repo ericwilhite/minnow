@@ -262,6 +262,13 @@ export interface LentHoldings {
   retained(pinned: number): number;
 }
 
+/** One grant queued holder growth holds, and what of it its work returns (`returns`). */
+export interface WorkReturn {
+  readonly grant: Grant;
+  /** At most what the grant holds. */
+  readonly bytes: number;
+}
+
 /** Named parts of one complete minimum. Each part remains a normal native grant. */
 export interface NativeGrantGroupOptions {
   /** Shared idle native credit, usable by every earlier FIFO admission head. */
@@ -296,12 +303,13 @@ export interface NativeGrantGroupOptions {
    */
   readonly holdsCredit?: HolderChain;
   /**
-   * Holder growth only: the grants whose credit this growth's work returns once it is served and
-   * finishes (a flush's or merge's accounts). `servableNow` credits each grant once however many
-   * queued requests name it, and only grants a waiting statement counts as kept
-   * (`LentHoldings.grants`). Without it the work returns nothing it is counted for.
+   * Holder growth only: the grants this growth's work holds while it waits (it cannot release
+   * them before it is served) and, of each, the bytes it returns once it is served and finishes
+   * (a flush's or merge's accounts, above the floors the owner keeps). `servableNow` counts what
+   * every queued holder holds as kept until it is served, and credits each grant once however
+   * many queued requests name it. Without it the work holds and returns nothing it is counted for.
    */
-  readonly returns?: () => readonly Grant[];
+  readonly returns?: () => readonly WorkReturn[];
   /**
    * Called synchronously when the request leaves its queue (served, cancelled, refused or its
    * grant closed), before the drain goes on and before its promise settles: an owner's record of
@@ -310,6 +318,26 @@ export interface NativeGrantGroupOptions {
    * the request's own reason stands.
    */
   readonly onLeave?: () => void;
+}
+
+/**
+ * A caller's governor callback (`holdings`, `returns`, `onLeave`) threw inside the drain: its own
+ * request is refused with this (SQLSTATE XX000, the error it threw as `cause`), unless what it
+ * threw already carries a SQLSTATE, which is kept. The drain goes on.
+ */
+export class GovernorCallbackError extends Error {
+  readonly code = "MINNOW_GOVERNOR_CALLBACK";
+  readonly sqlState = "XX000";
+  constructor(label: string, callback: string, cause: unknown) {
+    super(`The ${callback} callback of "${label}" threw`, { cause });
+    this.name = "GovernorCallbackError";
+  }
+}
+
+function callbackFault(label: string, callback: string, error: unknown): unknown {
+  return typeof (error as { sqlState?: unknown } | null)?.sqlState === "string"
+    ? error
+    : new GovernorCallbackError(label, callback, error);
 }
 
 export class ValueTooLargeError extends Error {
@@ -389,7 +417,7 @@ interface Request {
   /** `NativeGrantGroupOptions.holdings`: its bound is checked while it waits. */
   readonly holdings: (() => WaitingHoldings) | null;
   /** `NativeGrantGroupOptions.returns`. */
-  readonly returns?: () => readonly Grant[];
+  readonly returns?: () => readonly WorkReturn[];
   /** `NativeGrantGroupOptions.onLeave`. */
   readonly onLeave?: () => void;
 }
@@ -798,9 +826,41 @@ export class Governor implements MemoryGovernor {
         loaned += grant.loan;
       }
     const pinned = own.pinned?.() ?? 0;
-    // What the lent owner keeps beyond what the statement pins inside its grants (counted once).
+    // What the lent owner keeps beyond what the statement pins inside its grants (counted once),
+    // and the loans inside it: loans never count against the ordinary limit, as in the drain.
     let lent = own.lent === undefined ? 0 : Math.max(0, own.lent.retained(pinned));
     used += pinned + lent;
+    const lentGrants = new Set<Grant>(own.lent?.grants ?? []);
+    let lentLoans = 0;
+    for (const grant of lentGrants)
+      if (grant instanceof GrantImpl && grant.governor === this && !grant.closed)
+        lentLoans += grant.loan;
+    loaned += Math.min(lentLoans, lent);
+    const counted = new Set<Grant>([...own.grants, ...lentGrants]);
+    // Every queued holder holds what its work holds until it is served (hold-and-wait): kept,
+    // whoever the statement is. Each grant once.
+    const holders = [...this.#holders];
+    const returnsOf = new Map<Request, readonly WorkReturn[]>();
+    // Queued holders holding each such grant: it is free only once the last of them is served.
+    const holding = new Map<Grant, number>();
+    for (const holder of holders) {
+      const returns = this.#returnsOf(holder);
+      returnsOf.set(holder, returns);
+      for (const { grant } of returns) {
+        if (lentGrants.has(grant) || own.grants.includes(grant)) continue;
+        holding.set(grant, (holding.get(grant) ?? 0) + 1);
+        if (
+          !counted.has(grant) &&
+          grant instanceof GrantImpl &&
+          grant.governor === this &&
+          !grant.closed
+        ) {
+          counted.add(grant);
+          used += grant.held;
+          loaned += grant.loan;
+        }
+      }
+    }
     const state = { used, loaned, idle: 0 };
     const most = () =>
       includesProgress
@@ -810,27 +870,71 @@ export class Governor implements MemoryGovernor {
             this.capBytes - this.reserveBytes - (state.used - state.loaned),
           );
     // Holder growth is served before any admission, FIFO (GOVERNOR-WAIT-POLICY): a head that
-    // never fits blocks every request behind it, this one included. One that fits is served, its
-    // work finishes and returns the lent credit it names, each grant once.
-    const lentGrants = own.lent === undefined ? null : new Set<Grant>(own.lent.grants);
-    const credited = new Set<Grant>();
-    const credit = (returns: (() => readonly Grant[]) | undefined) => {
-      if (lentGrants === null || returns === undefined) return;
-      for (const grant of returns()) {
-        if (!lentGrants.has(grant) || credited.has(grant)) continue;
-        credited.add(grant);
-        const back = Math.min(lent, grant.held);
-        lent -= back;
-        state.used -= back;
-      }
-    };
-    for (const ahead of this.#holders) {
+    // never fits blocks every request behind it, this one included. One that fits is served and
+    // its work finishes, returning of each grant it holds the bytes it names: per grant the most
+    // any served work names, never their sum (two jobs naming one account return it once). A
+    // lent grant returns no more than the lent owner keeps for the statement; any other grant is
+    // free whole once the last queued holder holding it is served (nothing holds it then).
+    const credited = new Map<Grant, number>();
+    for (const ahead of holders) {
       if (ahead === request) break;
+      if (!this.#holders.includes(ahead)) continue;
       if (roomShortfall(this, state, ahead.bytes, ahead.includesProgress) > 0)
         return Math.min(0, most());
-      credit(ahead.returns);
+      for (const { grant, bytes } of returnsOf.get(ahead) ?? []) {
+        if (!(grant instanceof GrantImpl) || grant.governor !== this || grant.closed) continue;
+        const so = credited.get(grant) ?? 0;
+        const lentGrant = lentGrants.has(grant);
+        if (!lentGrant && !counted.has(grant)) continue;
+        let add = Math.max(0, Math.min(bytes, grant.held) - so);
+        if (lentGrant) add = Math.min(add, lent);
+        else {
+          const left = (holding.get(grant) ?? 0) - 1;
+          holding.set(grant, left);
+          // The last queued holder of it is served: the rest of it is free too, its loan with it.
+          if (left === 0) {
+            add = grant.held - so;
+            state.loaned -= grant.loan;
+          }
+        }
+        if (lentGrant) lent -= add;
+        credited.set(grant, so + add);
+        state.used -= add;
+      }
     }
     return most();
+  }
+
+  /** A holder's `returns`, contained: a throw refuses that request (typed) and counts nothing. */
+  #returnsOf(holder: Request): readonly WorkReturn[] {
+    if (holder.returns === undefined) return [];
+    try {
+      return holder.returns();
+    } catch (error) {
+      this.#refuseFaulted(holder, error, "returns");
+      return [];
+    }
+  }
+
+  /** A request's `holdings`, contained: a throw refuses that request (typed); null then. */
+  #holdingsOf(request: Request): WaitingHoldings | null {
+    if (request.holdings === null) return null;
+    try {
+      return request.holdings();
+    } catch (error) {
+      this.#refuseFaulted(request, error, "holdings");
+      return null;
+    }
+  }
+
+  /** A caller's callback threw inside the drain: that request is refused with a typed error, the
+   * drain goes on, and nothing escapes through whichever release ran the drain. */
+  #refuseFaulted(request: Request, error: unknown, callback: string): void {
+    for (const queue of [this.#loans, this.#reads, this.#holders, this.#admissions])
+      if (queue.includes(request)) {
+        this.#reject(queue, request, callbackFault(request.label, callback, error));
+        return;
+      }
   }
 
   registerPermanent(bytes: () => number, label = "owner lifetime holdings"): () => void {
@@ -871,7 +975,13 @@ export class Governor implements MemoryGovernor {
     for (const queue of [this.#holders, this.#admissions])
       for (const request of [...queue]) {
         if (request.holdings === null || request.pending.size > 0) continue;
-        const most = this.#servable(request.holdings(), request.includesProgress, true, request);
+        const holdings = this.#holdingsOf(request);
+        if (holdings === null) {
+          refused = true;
+          continue;
+        }
+        const most = this.#servable(holdings, request.includesProgress, true, request);
+        if (!queue.includes(request)) continue;
         if (request.bytes <= most) continue;
         this.#reject(
           queue,
@@ -1240,7 +1350,11 @@ export class Governor implements MemoryGovernor {
           }
           // GOVERNOR-WAIT-POLICY point 5, again as holdings settle: never served while it waits.
           // Not while a reclaim it asked for is pending: its own holdings may still shrink.
-          const holdings = request.pending.size === 0 ? request.holdings?.() : undefined;
+          const holdings =
+            request.pending.size === 0 && request.holdings !== null
+              ? this.#holdingsOf(request)
+              : undefined;
+          if (holdings === null) continue;
           const most =
             holdings === undefined
               ? undefined
@@ -1267,7 +1381,7 @@ export class Governor implements MemoryGovernor {
       // was taken yet, and the error (its SQLSTATE) is the request's, never the drain's caller's.
       const fault = this.#leave(request);
       if (fault !== NO_FAULT) {
-        request.reject(fault);
+        request.reject(callbackFault(request.label, "onLeave", fault));
         continue;
       }
       const wanted = demand();

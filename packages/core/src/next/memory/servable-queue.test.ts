@@ -180,7 +180,7 @@ it("drops a withdrawn job's owner record before the drain its withdrawal starts"
       grants: [{ label: "B growth", minimumBytes: 3 * MiB, spillable: false }],
       holdsCredit: chain,
       includesProgress: true,
-      returns: () => [owner],
+      returns: () => [{ grant: owner, bytes: owner.held }],
       signal: stop.signal,
       onLeave: () => records.delete("B"),
     })
@@ -296,7 +296,7 @@ it("looks at each queued holder once per bound (one pass)", async () => {
           signal: stop.signal,
           returns: () => {
             calls += 1;
-            return [owner];
+            return [{ grant: owner, bytes: owner.held }];
           },
         })
         .catch(() => undefined),
@@ -307,5 +307,166 @@ it("looks at each queued holder once per bound (one pass)", async () => {
   await Promise.all(jobs);
   for (const grant of [blocker, owner]) grant.close();
   chain.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("counts what queued holder growth holds for a statement that does not hold the turn (r2 N1)", async () => {
+  // #71 r2 P2: the writer holds 8 and queues 5 of growth (a background flush's); a statement that
+  // does not hold the turn keeps 8 and asks 1. The writer cannot release its 8 before its growth
+  // is served, and 8 + 8 + 5 > 20: the growth never fits beside the statement, so neither does
+  // anything the statement asks. The bound took the writer's 8 for finite: a wait, then a stall.
+  Governor.stallAfterMs = 2_000;
+  const governor = new Governor(CAP);
+  const chain = governor.openHolderChain("writer", "writer");
+  const account = await take(governor, "writer account", 8 * MiB);
+  const statement = await take(governor, "statement", 8 * MiB);
+  const growth = governor
+    .admitGroup({
+      label: "flush growth",
+      grants: [{ label: "flush growth", minimumBytes: 5 * MiB, spillable: false }],
+      holdsCredit: chain,
+      returns: () => [{ grant: account, bytes: account.held }],
+    })
+    .then(
+      (grants) => {
+        for (const grant of grants) grant.close();
+        return "served";
+      },
+      (error: unknown) => (error as { sqlState?: string }).sqlState ?? String(error),
+    );
+  expect(await settled(growth)).toBe("pending");
+  const holdings = () => ({ grants: [statement] });
+  expect(governor.servableNow(holdings())).toBeLessThanOrEqual(0);
+  expect(await settled(step(governor, MiB, holdings, false)), "refused at once").toBe("53200");
+  statement.close();
+  expect(await growth).toBe("served");
+  account.close();
+  chain.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("counts a loan inside the lent writer's grants as a loan (r2 N3, N3b)", async () => {
+  // #71 r2 P3: the lent writer account carries a reserve loan. The drain leaves loans out of the
+  // ordinary limit; the bound counted the lent bytes as used but not their loan as loaned.
+  const governor = new Governor(CAP);
+  const account = await take(governor, "writer account", 4 * MiB);
+  const loan = await account.borrow(governor.reserveBytes);
+  const statement = await take(governor, "statement", 4 * MiB);
+  const lent = { grants: [account], retained: () => account.held };
+  const holdings = () => ({ grants: [statement], lent });
+  // 10.5 used, 2.5 of it loaned: ordinary room 17.5 − 8 = 9.5, physical 9.5.
+  const bound = 9.5 * MiB;
+  expect(governor.servableNow(holdings(), false)).toBe(bound);
+  expect(governor.canAdmitNow(bound, false)).toBe(true);
+  const finite = await take(governor, "independent holder", 2 * MiB);
+  const request = step(governor, 8 * MiB, holdings, false);
+  expect(await settled(request), "waits for the finite holder").toBe("pending");
+  finite.close();
+  expect(await request).toBe("served");
+  loan.repay();
+  for (const grant of [account, statement]) grant.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("refuses only the request whose holdings or returns throw, typed, the drain going on (r2 N2, N4, N4b)", async () => {
+  const governor = new Governor(CAP);
+  const chain = governor.openHolderChain("writer", "writer");
+  const blocker = await take(governor, "blocker", 15 * MiB);
+  const other = await take(governor, "unrelated", MiB);
+  const account = await take(governor, "account", MiB);
+  let armed = false;
+  const holdingsFault = governor
+    .admitGroup({
+      label: "statement step",
+      grants: [{ label: "statement step", minimumBytes: 5 * MiB, spillable: false }],
+      holdings: () => {
+        if (armed) throw new TypeError("holdings bug");
+        return { grants: [] };
+      },
+    })
+    .then(
+      () => "served",
+      (error: unknown) => error,
+    );
+  const returnsFault = governor
+    .admitGroup({
+      label: "growth",
+      grants: [{ label: "growth", minimumBytes: 2 * MiB, spillable: false }],
+      holdsCredit: chain,
+      returns: () => {
+        if (armed) throw new TypeError("returns bug");
+        return [{ grant: account, bytes: account.held }];
+      },
+    })
+    .then(
+      () => "served",
+      (error: unknown) => error,
+    );
+  // A statement waiting beside the growth: its bound reads the growth's returns.
+  const beside = step(
+    governor,
+    MiB,
+    () => ({ grants: [], lent: { grants: [account], retained: () => account.held } }),
+    false,
+  );
+  expect(await settled(returnsFault)).toBe("pending");
+  expect(await settled(beside)).toBe("pending");
+  armed = true;
+  expect(() => {
+    other.close();
+  }, "nothing escapes through an unrelated release").not.toThrow();
+  for (const [fault, callback] of [
+    [await holdingsFault, "holdings"],
+    [await returnsFault, "returns"],
+  ] as const)
+    expect(fault, callback).toMatchObject({
+      name: "GovernorCallbackError",
+      code: "MINNOW_GOVERNOR_CALLBACK",
+      sqlState: "XX000",
+    });
+  const hook = governor
+    .admitGroup({
+      label: "hook",
+      grants: [{ label: "hook", minimumBytes: MiB, spillable: false }],
+      onLeave: () => {
+        throw new TypeError("hook bug");
+      },
+    })
+    .then(
+      () => "served",
+      (error: unknown) => error,
+    );
+  blocker.close();
+  expect(await beside).toBe("served");
+  expect(await hook, "an untyped hook error is wrapped typed").toMatchObject({
+    sqlState: "XX000",
+    cause: { message: "hook bug" },
+  });
+  account.close();
+  chain.close();
+  expect(governor.usedBytes).toBe(0);
+});
+
+it("frees a grant no statement keeps once the last queued work holding it is served", async () => {
+  // An owner whose holdings no statement keeps (no turn): its one queued job holds its 8 MiB
+  // account and returns 5 of it (the owner keeps a 3 MiB floor). Once that job is served the
+  // owner holds nothing waiting: its 3 are finite too (it releases them idle). The statement keeps
+  // 8 and asks 11: 8 + 11 ≤ 20.
+  const governor = new Governor(CAP);
+  const owner = new Owner(governor, 3 * MiB, true);
+  const statement = await take(governor, "statement", 8 * MiB);
+  const account = await owner.account("owner account", 8 * MiB);
+  const finite = await take(governor, "independent holder", MiB);
+  const growth = owner.job("owner growth", 4 * MiB, { progress: true, returns: [account] });
+  expect(await settled(growth)).toBe("pending");
+  const holdings = () => ({ grants: [statement] });
+  expect(governor.servableNow(holdings(), true)).toBe(CAP - 8 * MiB);
+  const request = step(governor, 11 * MiB, holdings);
+  expect(await settled(request)).toBe("pending");
+  finite.close();
+  expect(await growth).toBe("served");
+  expect(await request).toBe("served");
+  statement.close();
+  owner.close();
   expect(governor.usedBytes).toBe(0);
 });

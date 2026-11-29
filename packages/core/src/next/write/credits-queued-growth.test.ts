@@ -139,3 +139,50 @@ it("drops a withdrawn growth's record before the drain its withdrawal starts", a
   credits.close();
   expect(governor.usedBytes).toBe(0);
 });
+
+it("bounds a statement without the writer turn by what the writer's queued growth holds (r2 N1b)", async () => {
+  // #71 r2 P2 with the real owner: the writer holds 8 MiB of rows and queues 5 of metadata growth
+  // (its own work: it names its accounts); a statement that does not hold the turn keeps 8 and
+  // asks 1. The growth never fits beside the statement (8 + 8 + 5 > 20), and the writer cannot
+  // release its rows before it is served: refused at once, never a stall.
+  Governor.stallAfterMs = 2_000;
+  try {
+    const governor = new Governor(CAP);
+    const credits = await WriteCredits.open(governor, {
+      rows: 8 * MiB,
+      metadata: 0,
+      commits: 0,
+      merge: 0,
+    });
+    expect(credits.rows.allocate(8 * MiB)).toBe(true);
+    const statement = await governor.admit({
+      label: "statement",
+      minimumBytes: 8 * MiB,
+      spillable: false,
+    });
+    const stop = new AbortController();
+    const grew = credits.growTo(credits.metadata, 5 * MiB, stop.signal, false).then(
+      () => "served",
+      (error: unknown) => (error as { sqlState?: string }).sqlState ?? (error as Error).message,
+    );
+    expect(await Promise.race([grew, turn()])).toBe("pending");
+    const answer = await governor
+      .admitGroup({
+        label: "statement step",
+        grants: [{ label: "statement step", minimumBytes: MiB, spillable: false }],
+        holdings: () => ({ grants: [statement] }),
+      })
+      .then(
+        () => "served",
+        (error: unknown) => (error as { sqlState?: string }).sqlState ?? (error as Error).name,
+      );
+    expect(answer).toBe("53200");
+    statement.close();
+    expect(await grew).toBe("served");
+    credits.rows.free(8 * MiB);
+    credits.close();
+    expect(governor.usedBytes).toBe(0);
+  } finally {
+    Governor.stallAfterMs = null;
+  }
+});

@@ -155,10 +155,16 @@ release.
   holder growth, served before every admission, so the bound runs the governor's own holder
   queue ahead of the request as the drain runs it: FIFO, with the drain's room rule
   (`roomShortfall`: every request fits the cap; an ordinary one also fits `cap − reserve`, where
-  loans and idle credit do not count), from the state the statement could reach. Growth that
-  fits is served, and its work returns the credit it names (`NativeGrantGroupOptions.returns`:
-  the writer's accounts), each grant once however many queued requests name it. Growth that never
-  fits blocks every request behind it: the value is 0 or less. Bound and drain share one predicate
+  loans and idle credit do not count), from the state the statement could reach. Every queued
+  holder holds what its work holds until it is served (`NativeGrantGroupOptions.returns`: the
+  writer's accounts), whether or not the statement holds the writer turn, so that counts as kept;
+  loans inside lent grants count as loans. Growth that fits is served, and its work returns the
+  bytes it names of each grant (what the writer's accounts hold above the floors it keeps): per
+  grant the most any served work names, never the sum. A grant no statement keeps is free whole
+  once the last queued holder holding it is served. Growth that never fits blocks every request
+  behind it: the value is 0 or less. A `holdings`, `returns` or `onLeave` callback that throws
+  refuses only its own request, typed (`GovernorCallbackError`, SQLSTATE XX000, unless what it
+  threw has a SQLSTATE), and the drain goes on. Bound and drain share one predicate
   and one order, so they cannot disagree (`memory/servable-queue.test.ts`, generated in
   `memory/servable-queue-generated.test.ts`). The writer's record of its queued growth leaves the
   moment its request leaves the queue (`NativeGrantGroupOptions.onLeave`: served, withdrawn or

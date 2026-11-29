@@ -13996,4 +13996,8 @@ export const SERVABLE_QUEUE_REACH = [
   "shared account named twice",
   "cancel before the decision",
   "cancel during a drain",
+  "statement without the turn beside queued growth",
+  "loan on a lent grant",
+  "owner keeps floors",
+  "refusal confirmed by an unbounded replay",
 ] as const;

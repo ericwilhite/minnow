@@ -788,9 +788,19 @@ export class WriteCredits {
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),
           signal: stop,
-          // Once served and finished, this work returns what its accounts hold (`servableNow`
-          // credits each account once across the owner's queued work).
-          returns: () => accounts,
+          // The owner's own work holds its accounts while it waits and, once served and finished,
+          // returns what they hold above the floors the owner keeps (`servableNow` credits each
+          // account once across the owner's queued work). A statement's step keeps what it grows:
+          // it names nothing.
+          ...(holdings === undefined
+            ? {
+                returns: () =>
+                  accounts.map((account, i) => ({
+                    grant: account,
+                    bytes: Math.max(0, account.held - (floors[i] ?? 0)),
+                  })),
+              }
+            : {}),
           onLeave: leave,
         });
       } finally {

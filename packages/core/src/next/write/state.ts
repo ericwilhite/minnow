@@ -112,10 +112,10 @@ export class ReaderRegistry {
 
   /**
    * `changed` on any change (a reader opened or closed, a hold added); `released` when what live
-   * readers keep from release changed (a hold added, or a reader closed while holds exist): a
-   * waiting request's bound (`blockedBytes`) and its holders' reclaim move with it. With no hold,
-   * a reader's close keeps nothing back that it did not free itself: no wake (point reads open and
-   * close a reader per statement).
+   * readers keep from release changed (a hold added, or a reader's close ran a hold): a waiting
+   * request's bound (`blockedBytes`) and its holders' reclaim move with it. A close that runs no
+   * hold changes nothing another reader keeps: no wake (point reads open and close a reader per
+   * statement).
    */
   constructor(
     readonly changed?: () => void,
@@ -131,10 +131,10 @@ export class ReaderRegistry {
 
   close(id: number): void {
     if (!this.#live.delete(id)) return;
-    const held = this.#pins.length > 0;
-    this.#drain();
+    const released = this.#drain();
     this.changed?.();
-    if (held) this.released?.();
+    // Only a close that released a hold changes what live readers keep from release.
+    if (released > 0) this.released?.();
   }
 
   get count(): number {
@@ -172,7 +172,9 @@ export class ReaderRegistry {
     return this.#pins.length;
   }
 
-  #drain(): void {
+  /** Runs every hold no live reader is older than; returns how many ran. */
+  #drain(): number {
+    let ran = 0;
     let oldest = Infinity;
     for (const id of this.#live) {
       oldest = id;
@@ -183,7 +185,9 @@ export class ReaderRegistry {
       if (first === undefined || first.before > oldest) break;
       this.#pins.shift();
       first.release();
+      ran += 1;
     }
+    return ran;
   }
 }
 
