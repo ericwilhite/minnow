@@ -151,3 +151,51 @@ it.each(seedsFor("next-unique-probe-skip", [0x23505, 0x23506]))(
   },
   180_000,
 );
+
+/**
+ * The other half of `#sameKeys`: an update that assigns none of a unique index's columns still
+ * changes its key when the index covers a generated column the step regenerates. Here an FK action
+ * moves a child's `pk`, which regenerates its unique `g`. A step that skipped that probe would
+ * commit two children with one `g`. PostgreSQL's reference spells the parent-key follow as
+ * `ON UPDATE CASCADE`; next/ follows a referenced key's update without it.
+ */
+it("probes a unique generated key that an FK action regenerates", async () => {
+  const pg = new PGlite();
+  await pg.waitReady;
+  const core = await new StorageCore(MEMTABLE_ROWS).open();
+  try {
+    const setup = [
+      "CREATE TABLE p (id INTEGER PRIMARY KEY, k INTEGER UNIQUE, s TEXT)",
+      "CREATE TABLE c (id INTEGER PRIMARY KEY, pk INTEGER REFERENCES p (k) ON UPDATE CASCADE, g INTEGER GENERATED ALWAYS AS (pk % 10) STORED UNIQUE)",
+      "INSERT INTO p VALUES (1, 1, 'a'), (2, 12, 'b')",
+      "INSERT INTO c (id, pk) VALUES (1, 1), (2, 12)",
+    ];
+    for (const sql of setup) {
+      await core.execute(sql.replace(" ON UPDATE CASCADE", ""));
+      await pg.exec(sql);
+    }
+    // Each moves child 1's pk from 1 to 22 or 32, regenerating g = 2 beside child 2's g = 2.
+    for (const sql of [
+      "INSERT INTO p VALUES (1, 0, 'x') ON CONFLICT (id) DO UPDATE SET k = 22",
+      "UPDATE p SET k = 32 WHERE id = 1",
+    ]) {
+      const actual = await core.execute(sql).then(
+        () => null,
+        (error: unknown) => (error as { sqlState?: string }).sqlState ?? String(error),
+      );
+      const expected = await pg.query(sql).then(
+        () => null,
+        (error: unknown) => (error as { code?: string }).code ?? String(error),
+      );
+      expect(expected, sql).toBe("23505");
+      expect(actual, sql).toBe(expected);
+      const select = "SELECT id, pk, g FROM c ORDER BY id";
+      const table = await core.execute(select);
+      if (!("batches" in table)) throw new Error("rows");
+      expect(oracleRows(table), sql).toEqual((await pg.query(select)).rows);
+    }
+  } finally {
+    await core.close();
+    await pg.close();
+  }
+}, 60_000);
