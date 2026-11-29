@@ -2193,17 +2193,35 @@ export const OPERATOR_SQLSTATE_REACH = [
   "outer in list",
   "outer exists in list",
   "window in list",
-  // #63 round 8: the outer query's t as a derived table or CTE, in each of its shapes.
-  "outer exists over derived",
-  "in list over derived",
+] as const;
+
+/** #63 round 9: an IN item through each 0.x rewrite that moves it across a scope boundary
+ * (next/testing/operator-sqlstate-pglite.test.ts `rewriteStatement`). */
+export const OPERATOR_REWRITE_REACH = [
+  "plain own",
+  "fromless outer",
+  "fromless own",
+  "scalar derived outer",
+  "scalar derived own",
+  "derived outer",
+  "derived own",
+  "exists outer",
+  "exists own",
+  "correlated outer",
+  "correlated own",
+  "scalar derived nested",
+  "case constant definitions",
+  "under not in",
+  "under not",
+  "constant definitions",
   "derived columns",
   "derived star",
   "derived distinct",
   "derived nested",
   "derived cte",
   "derived joined",
-  "derived constants",
-  "precision operands",
+  "precise operands",
+  "rows compared",
 ] as const;
 
 /** PG per-attribute mode transitions, statement attempts, savepoints and transaction cleanup. */

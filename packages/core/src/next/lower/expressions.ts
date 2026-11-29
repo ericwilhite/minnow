@@ -1,6 +1,7 @@
 import {
   jsonCallSource,
   rewriteSource,
+  scopeSource,
   rowFieldSource,
   rowObjectSource,
   type RewriteForm,
@@ -1390,7 +1391,9 @@ function lowerInList(
     columns: Typed[] = [];
   items.forEach((item, index) => {
     const marks = pushedMarks(written[index]);
-    const variable = (referencesVar(item.expr, scope) || marks.variable) && !marks.outer;
+    const variable =
+      (referencesVar(item.expr, scope) || (marks & VARIABLE_VALUE) !== 0) &&
+      (marks & OUTER_VALUES) === 0;
     (variable ? columns : constants).push(item);
   });
   const common = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
@@ -1441,32 +1444,51 @@ function lowerInList(
   };
 }
 
+/** `pushedMarks`: the item reads only an enclosing query's values. */
+const OUTER_VALUES = 1;
+/** `pushedMarks`: the item holds a variable a rewrite put in place of a column. */
+const VARIABLE_VALUE = 2;
+
 /**
- * The 0.x front end's marks on an IN item, as written before it moved:
- * - `outer`: it reads only an enclosing query's values, moved into a decorrelated subquery's
- *   probe block (engine/optimizer.ts `outerProbeBlockForExpressions` marks them "outer", and a
- *   predicate pushed down from there copies them): constants to the subquery, though the probe
- *   block reads them as its own columns.
- * - `variable`: it holds a derived table's column definition, pushed down in place of the column
- *   (engine/optimizer.ts `rewriteForInner`): a variable to the predicate, as the column was, even
- *   when the definition is a constant (`n IN (c, 0.5)` with `c` a derived `1::bigint`).
+ * The 0.x front end's scope marks on an IN item (engine/json-call-sources.ts `scopeSource`;
+ * engine/optimizer.ts `substitute` lists the rewrites that set them), as PostgreSQL sees the
+ * item where it was written:
+ * - `OUTER_VALUES`: every column it reads is an enclosing query's value that a rewrite moved into
+ *   this block (a decorrelated subquery's probe block, a FROM-less subquery's expression): a
+ *   constant to the subquery, though this block reads it as its own.
+ * - `VARIABLE_VALUE`: it holds a derived table's or CTE's column definition put in place of the
+ *   column: a variable, as the column was, even when the definition is a constant
+ *   (`n IN (c, 0.5)` with `c` a derived `1::bigint`).
+ * A literal or parameter has no column: its own mark is all it can carry (no walk).
  */
-function pushedMarks(item: Expression | undefined): { outer: boolean; variable: boolean } {
-  let outer = false,
-    variable = false;
-  const visit = (value: unknown): boolean => {
-    if (typeof value !== "object" || value === null) return true;
-    if (Array.isArray(value)) return value.every(visit);
-    const kind = (value as { readonly kind?: unknown }).kind;
-    if (kind === "subquery" || kind === "exists") return false;
-    const form = rewriteSource(value);
-    if (form === OUTER) return (outer = true);
-    if (form === VARIABLE) variable = true;
-    if (kind === "column") return false;
-    return Object.values(value).every(visit);
-  };
-  outer = item !== undefined && visit(item) && outer;
-  return { outer, variable };
+function pushedMarks(item: Expression | undefined): number {
+  if (item === undefined) return 0;
+  const own = scopeSource(item);
+  if (item.kind === "literal" || item.kind === "parameter")
+    return own === VARIABLE ? VARIABLE_VALUE : 0;
+  const found = { variable: false };
+  const outer = outerOnly(item, found) && !found.variable;
+  return (outer ? OUTER_VALUES : 0) | (found.variable ? VARIABLE_VALUE : 0);
+}
+
+/** Whether every column below `value` is an enclosing query's value (`pushedMarks`), visiting
+ * all of it so a variable mark after an unmarked column is still seen. */
+function outerOnly(value: unknown, found: { variable: boolean }): boolean {
+  if (typeof value !== "object" || value === null) return true;
+  let all = true;
+  if (Array.isArray(value)) {
+    for (const element of value as unknown[]) if (!outerOnly(element, found)) all = false;
+    return all;
+  }
+  const kind = (value as { readonly kind?: unknown }).kind;
+  if (kind === "subquery" || kind === "exists") return false;
+  const scope = scopeSource(value);
+  if (scope === OUTER) return true;
+  if (scope === VARIABLE) found.variable = true;
+  if (kind === "column") return false;
+  for (const key in value)
+    if (!outerOnly((value as Record<string, unknown>)[key], found)) all = false;
+  return all;
 }
 
 /**

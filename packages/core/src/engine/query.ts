@@ -4597,15 +4597,17 @@ export function mapChildExpressions(
   expression: Expression,
   map: (child: Expression) => Expression,
 ): Expression {
-  if (expression.kind === "binary" || expression.kind === "condition") {
-    return { ...expression, left: map(expression.left), right: map(expression.right) };
-  }
-  if (expression.kind === "logical") {
-    return { ...expression, left: map(expression.left), right: map(expression.right) };
-  }
-  if (expression.kind === "not") return { ...expression, operand: map(expression.operand) };
-  if (expression.kind === "call") {
-    const mapped: Expression = {
+  let mapped: Expression;
+  if (
+    expression.kind === "binary" ||
+    expression.kind === "condition" ||
+    expression.kind === "logical"
+  ) {
+    mapped = { ...expression, left: map(expression.left), right: map(expression.right) };
+  } else if (expression.kind === "not") {
+    mapped = { ...expression, operand: map(expression.operand) };
+  } else if (expression.kind === "call") {
+    mapped = {
       ...expression,
       arguments: expression.arguments.map(map),
       ...(expression.aggregateOrderBy === undefined
@@ -4617,17 +4619,11 @@ export function mapChildExpressions(
             })),
           }),
     };
-    copyJsonCall(expression, mapped);
     copyDatePart(expression, mapped);
-    return mapped;
-  }
-  if (expression.kind === "list") {
-    const mapped: Expression = { ...expression, items: expression.items.map(map) };
-    copyJsonCall(expression, mapped);
-    return mapped;
-  }
-  if (expression.kind === "case") {
-    return {
+  } else if (expression.kind === "list") {
+    mapped = { ...expression, items: expression.items.map(map) };
+  } else if (expression.kind === "case") {
+    mapped = {
       ...expression,
       branches: expression.branches.map((branch) => ({
         when: map(branch.when),
@@ -4635,8 +4631,10 @@ export function mapChildExpressions(
       })),
       ...(expression.otherwise === undefined ? {} : { otherwise: map(expression.otherwise) }),
     };
-  }
-  return expression;
+  } else return expression;
+  // Every rebuilt node keeps its side-table data (json-call-sources.ts: rewrite marks too).
+  copyJsonCall(expression, mapped);
+  return mapped;
 }
 
 /**
