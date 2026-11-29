@@ -38,16 +38,6 @@ export interface LoweredRel {
    * A set operation resolves it against the other side (lower/from.ts `lowerSetOperation`).
    */
   readonly pending?: ReadonlyArray<Typed | undefined>;
-  /**
-   * Output columns that hold no variable of the block's level, for a windowed source and the
-   * block below it: window functions whose arguments have none (`row_number()`), and the items
-   * with none the front end moved below the window. An IN list over them treats them as constants
-   * (`Scope.varFree`). A derived table's columns are always variables, so only a windowed source
-   * reports this; an outer predicate the front end pushed down with their definitions in their
-   * place (a constant, a window result) keeps them variables by its mark (lower/expressions.ts
-   * `pushedMarks`).
-   */
-  readonly varFree?: ReadonlySet<number>;
 }
 
 /**

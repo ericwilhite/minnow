@@ -3,7 +3,6 @@ import {
   jsonCallSource,
   rememberRewrite,
   rowFieldSource,
-  scopeSource,
 } from "./json-call-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
 import { dateIsoString } from "../date-value.js";
@@ -524,7 +523,7 @@ function replaceOuterReferences(
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(expression.reference);
-      return replacement === undefined ? expression : substitute(expression, replacement);
+      return replacement === undefined ? expression : clonePlanTree(replacement);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
       replaceOuterReferences(expression.block, alias, replacements);
@@ -810,7 +809,7 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
             ? pair.outer
             : undefined;
       if (target === undefined) continue;
-      const replacement = substitute(column, { kind: "column", reference: target });
+      const replacement: Expression = { kind: "column", reference: target };
       const mirrored: Predicate =
         side === "right"
           ? { ...predicate, left: replacement, right: clonePlanTree(predicate.right) }
@@ -822,7 +821,7 @@ function propagateJoinKeyConstants(block: CompiledQuery): void {
     }
     for (const hint of hinted) {
       if (column.reference !== hint.outer) continue;
-      const replacement = substitute(column, { kind: "column", reference: hint.inner });
+      const replacement: Expression = { kind: "column", reference: hint.inner };
       (hint.join.inputHints ??= []).push(
         side === "right"
           ? { ...predicate, left: replacement, right: clonePlanTree(predicate.right) }
@@ -890,53 +889,6 @@ const complementaryOperators = new Map<PredicateOperator, PredicateOperator>([
   ["IS NOT DISTINCT FROM", "IS DISTINCT FROM"],
 ]);
 
-/**
- * The scope next/ reads an expression in, kept through every rewrite that copies, rebuilds or
- * substitutes one (#63 round 9; marks in json-call-sources.ts `RewriteForm`, set only under
- * `compileWithDeclaredTypes`). PostgreSQL types an IN list on the query as written, so a column
- * stays what it was where it was written: a variable of its own query, or an enclosing query's
- * value (a constant there). A rewrite that moves an expression across that boundary marks it:
- *
- * | Rewrite | What it copies | Mark |
- * |---|---|---|
- * | `clonePlanTree` (query.ts), `mapChildExpressions` | the same node, rebuilt | kept (`copyJsonCall`) |
- * | `simplifyNegations`, `negated` | the condition, rebuilt as its complement | kept; 3 added |
- * | `rewriteForInner` (`pushPredicatesIntoDerived`, `pushdownTarget`) | a derived column's definition in its place | `substitute`, default 5 |
- * | `inlineDerivedProjection` (`scalarShape`) | the same, into a scalar subquery's expression | `substitute`, default 5 |
- * | `scalarPassthrough` | a FROM-less subquery's expression into its enclosing block | every column 4 (`outerColumns`) |
- * | `outerProbeBlockForExpressions` | an enclosing query's values, as a probe block's columns | 4 |
- * | `replaceOuterReferences`, `replaceExpressionReferences`, `substituteColumns`, implied equalities | one reference for another of the same value | `substitute`, the reference's |
- * | `scalarOrderExpression` | an ORDER BY alias's select expression | `substitute`, the reference's |
- * | `foldExpression` | constants folded | none: it runs only without declared types |
- *
- * Precedence (`substitute`): the replaced reference's scope, else the definition's own, else
- * the rewrite's default. A scope never replaces a node's form (1-3), nor a form its scope.
- */
-function substitute(reference: Expression, definition: Expression, scope?: 4 | 5): Expression {
-  const copy = clonePlanTree(definition);
-  const mark = scopeSource(reference) ?? scopeSource(copy) ?? scope;
-  if (mark !== undefined && declaredTypesActive()) rememberRewrite(mark, copy);
-  return copy;
-}
-
-/** `target`, a rebuild of `source`, with `source`'s side-table data (its marks among them). */
-function rebuilt<T extends object>(source: object, target: T): T {
-  copyJsonCall(source, target);
-  return target;
-}
-
-/** `expression` with each column it reads marked an enclosing query's value (4), below any
- * subquery of its own: a FROM-less subquery reads no column of its own. */
-function outerColumns(expression: Expression): Expression {
-  if (expression.kind === "column") {
-    if (!scopeSource(expression)) rememberRewrite(4, expression);
-    return expression;
-  }
-  return expression.kind === "subquery" || expression.kind === "exists"
-    ? expression
-    : mapChildExpressions(expression, outerColumns);
-}
-
 /** Rewrites `NOT x` into an equivalent form without the NOT, or undefined when x has none. */
 function negated(expression: Expression): Expression | undefined {
   if (expression.kind === "not") return simplifyNegations(expression.operand);
@@ -969,13 +921,30 @@ function simplifyNegations(expression: Expression): Expression {
       negated(expression.operand) ?? { kind: "not", operand: simplifyNegations(expression.operand) }
     );
   }
-  if (
-    expression.kind === "logical" ||
-    expression.kind === "condition" ||
-    expression.kind === "list" ||
-    expression.kind === "case"
-  )
-    return mapChildExpressions(expression, simplifyNegations);
+  if (expression.kind === "logical" || expression.kind === "condition") {
+    return {
+      ...expression,
+      left: simplifyNegations(expression.left),
+      right: simplifyNegations(expression.right),
+    };
+  }
+  if (expression.kind === "list") {
+    const list: Expression = { kind: "list", items: expression.items.map(simplifyNegations) };
+    copyJsonCall(expression, list);
+    return list;
+  }
+  if (expression.kind === "case") {
+    return {
+      ...expression,
+      branches: expression.branches.map((branch) => ({
+        when: simplifyNegations(branch.when),
+        then: simplifyNegations(branch.then),
+      })),
+      ...(expression.otherwise === undefined
+        ? {}
+        : { otherwise: simplifyNegations(expression.otherwise) }),
+    };
+  }
   return expression;
 }
 
@@ -2025,8 +1994,7 @@ function scalarPassthrough(inner: CompiledQuery): Expression | undefined {
   ) {
     return undefined;
   }
-  const copy = clonePlanTree(item.expression);
-  return declaredTypesActive() ? outerColumns(copy) : copy;
+  return clonePlanTree(item.expression);
 }
 
 interface ScalarShape {
@@ -2079,7 +2047,7 @@ function inlineDerivedProjection(
       if (parts.length === 2 && parts[0] !== alias) return node;
       const name = parts.length === 2 ? (parts[1] ?? "") : (parts[0] ?? "");
       const matches = derived.select.filter((item) => item.alias === name);
-      if (matches.length === 1) return substitute(node, matches[0]?.expression ?? node, 5);
+      if (matches.length === 1) return clonePlanTree(matches[0]?.expression ?? node);
       return node;
     }
     return mapChildExpressions(node, rewrite);
@@ -2093,10 +2061,9 @@ function scalarOrderExpression(expression: Expression, rows: CompiledQuery): Exp
     return clonePlanTree(expression);
   }
   const matches = rows.select.filter((item) => item.alias === expression.reference);
-  return substitute(
-    expression,
-    matches.length === 1 ? (matches[0]?.expression ?? expression) : expression,
-  );
+  return matches.length === 1
+    ? clonePlanTree(matches[0]?.expression ?? expression)
+    : clonePlanTree(expression);
 }
 
 /** The value a scalar aggregate expression produces for an empty correlated input. */
@@ -2798,7 +2765,7 @@ function replaceExpressionReferences(
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const replacement = replacements.get(expression.reference);
-      return replacement == null ? expression : substitute(expression, replacement);
+      return replacement == null ? expression : clonePlanTree(replacement);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") {
       replacePlanReferences(expression.block, replacements);
@@ -2844,9 +2811,6 @@ function outerProbeBlockForExpressions(
 ): CompiledQuery {
   const prefix = outerProbePrefix(block, outerExpressions, resolvedNames);
   const expressions = outerExpressions.map((expression) => clonePlanTree(expression));
-  // next/ reads these, and their copies in predicates pushed down here, as an enclosing query's
-  // values: constants to the subquery (a side table, only under compileWithDeclaredTypes).
-  if (declaredTypesActive()) rememberRewrite(4 /* outer */, ...expressions);
   return {
     sql: "(correlation probes)",
     base: clonePlanTree(block.base),
@@ -3016,7 +2980,7 @@ function substituteColumns(
 ): Expression | undefined {
   if (expression.kind === "column") {
     const replacement = substitutions.get(expression.reference);
-    return replacement === undefined ? undefined : substitute(expression, replacement);
+    return replacement === undefined ? undefined : clonePlanTree(replacement);
   }
   if (expression.kind === "literal" || expression.kind === "parameter") {
     return clonePlanTree(expression);
@@ -3721,7 +3685,14 @@ function rewriteForInner(
         return undefined;
       }
     }
-    return substitute(expression, item.expression, 5);
+    return clonePlanTree(item.expression);
+  }
+  if (expression.kind === "binary") {
+    const left = rewriteForInner(expression.left, source, derived, singleSource);
+    if (left === undefined) return undefined;
+    const right = rewriteForInner(expression.right, source, derived, singleSource);
+    if (right === undefined) return undefined;
+    return { ...expression, left, right };
   }
   if (expression.kind === "call") {
     if (containsAggregateOrWindow(expression)) return undefined;
@@ -3731,7 +3702,9 @@ function rewriteForInner(
       if (rewritten === undefined) return undefined;
       rewrittenArguments.push(rewritten);
     }
-    return rebuilt(expression, { ...expression, arguments: rewrittenArguments });
+    const rewritten = { ...expression, arguments: rewrittenArguments };
+    copyJsonCall(expression, rewritten);
+    return rewritten;
   }
   if (expression.kind === "list") {
     const rewrittenItems: Expression[] = [];
@@ -3740,22 +3713,20 @@ function rewriteForInner(
       if (rewritten === undefined) return undefined;
       rewrittenItems.push(rewritten);
     }
-    return rebuilt(expression, { ...expression, items: rewrittenItems });
+    const rewritten: Expression = { ...expression, items: rewrittenItems };
+    copyJsonCall(expression, rewritten);
+    return rewritten;
   }
-  if (
-    expression.kind === "binary" ||
-    expression.kind === "condition" ||
-    expression.kind === "logical"
-  ) {
+  if (expression.kind === "condition" || expression.kind === "logical") {
     const left = rewriteForInner(expression.left, source, derived, singleSource);
     if (left === undefined) return undefined;
     const right = rewriteForInner(expression.right, source, derived, singleSource);
     if (right === undefined) return undefined;
-    return rebuilt(expression, { ...expression, left, right });
+    return { ...expression, left, right };
   }
   if (expression.kind === "not") {
     const operand = rewriteForInner(expression.operand, source, derived, singleSource);
-    return operand === undefined ? undefined : rebuilt(expression, { ...expression, operand });
+    return operand === undefined ? undefined : { ...expression, operand };
   }
   if (expression.kind === "case") {
     const branches: Array<{ when: Expression; then: Expression }> = [];
@@ -3770,11 +3741,7 @@ function rewriteForInner(
       otherwise = rewriteForInner(expression.otherwise, source, derived, singleSource);
       if (otherwise === undefined) return undefined;
     }
-    return rebuilt(expression, {
-      ...expression,
-      branches,
-      ...(otherwise === undefined ? {} : { otherwise }),
-    });
+    return { ...expression, branches, ...(otherwise === undefined ? {} : { otherwise }) };
   }
   // A full-text document is defined against its own scan source; never push it inward.
   if (expression.kind === "fts") return undefined;

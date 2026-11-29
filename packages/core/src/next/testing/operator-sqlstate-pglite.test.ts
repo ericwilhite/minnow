@@ -13,11 +13,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
-import {
-  createReach,
-  OPERATOR_REWRITE_REACH,
-  OPERATOR_SQLSTATE_REACH,
-} from "../../testing/reach.js";
+import { createReach, OPERATOR_SQLSTATE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { ReferenceUnsupportedError } from "./ir-reference.js";
 import { LoweredDatabase } from "./lowering-harness.js";
@@ -96,11 +92,9 @@ const FORMS = [
   "like",
   "ilike",
   "similar to",
-  // Round 6: an IN list over an outer query's columns (constants to the subquery, PostgreSQL's
-  // contain_vars_of_level), and one beside a window function without arguments.
-  "outer in list",
-  "outer exists in list",
-  "window in list",
+  // Round 10: the forms rounds 6-9 added for IN lists over an outer query's columns, an EXISTS's
+  // probe block and a window are the follow-up's (plan: next-scope-analysis.md), with the
+  // item-by-item rule they test.
 ] as const;
 type Form = (typeof FORMS)[number];
 
@@ -154,14 +148,6 @@ function statement(form: Form, operator: Operator, l: string, rs: readonly strin
       return `SELECT 1 FROM t WHERE ${l} ILIKE ${r}`;
     case "similar to":
       return `SELECT 1 FROM t WHERE ${l} SIMILAR TO ${r}`;
-    case "outer in list":
-      return `SELECT id, (SELECT ${qualify("t", l)} IN (${rs.map((x) => qualify("t", x)).join(", ")}) FROM u WHERE u.id = 1) AS r FROM t ORDER BY id`;
-    case "outer exists in list":
-      // The optimizer pushes this predicate into the correlation probe block over t, beside
-      // copies of the outer block's own conditions: its columns stay the outer query's values.
-      return `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE ${qualify("t", l)} IN (${rs.map((x) => qualify("t", x)).join(", ")})) ORDER BY id`;
-    case "window in list":
-      return `SELECT id, ${l} IN (row_number() OVER (ORDER BY id), ${rs.join(", ")}) AS r FROM t ORDER BY id`;
   }
 }
 
@@ -178,159 +164,6 @@ function joined(sql: string, source: Source): string {
     ? sql
     : sql.replace(/^(SELECT .*? FROM )t( WHERE | ORDER BY )/u, `$1${source}$2`);
 }
-
-/**
- * The 0.x optimizer's rewrites that move an IN item across a scope boundary (#63 round 9;
- * engine/optimizer.ts `substitute` lists them). PostgreSQL types an IN list where it was written:
- * a column of the query reading it is a variable there (compared item by item), and an enclosing
- * query's column a constant (in one common type with the others), whatever a rewrite does to
- * either. Each shape reads the compared columns `outer`ly (an enclosing query's) or as the
- * block's `own` (a table's or derived table's):
- * - `plain`: no rewrite (own only);
- * - `fromless`: a FROM-less scalar subquery (`scalarPassthrough`); own: one over its own table;
- * - `scalar derived`: a scalar subquery over a derived table (`inlineDerivedProjection`), one
- *   level or two (`wrap` nested: the second level rebuilds what the first substituted);
- * - `correlated`: a scalar subquery correlated by a key (`u.id = t.id`), which the optimizer
- *   rewrites into a join (`replaceExpressionReferences`, `substituteColumns`); own: over a
- *   derived table of t's columns;
- * - `derived`: a derived table or CTE the predicate is pushed into (`rewriteForInner`); outer:
- *   an EXISTS over it, pushed into its probe block and on (`outerProbeBlockForExpressions`);
- * - `exists`: an EXISTS's probe block; own: the subquery's own table.
- * `negation` puts the list under NOT IN or NOT (the negation pass rebuilds it).
- */
-const REWRITES = [
-  "plain",
-  "fromless",
-  "scalar derived",
-  "correlated",
-  "derived",
-  "exists",
-] as const;
-type Rewrite = (typeof REWRITES)[number];
-const NEGATIONS = ["in", "not in", "not"] as const;
-type Negation = (typeof NEGATIONS)[number];
-/** How a `derived` shape's table is written (round 8's dimension). */
-const WRAPS = ["columns", "star", "distinct", "nested", "cte", "joined"] as const;
-type Wrap = (typeof WRAPS)[number];
-
-/** Columns whose constants `+ 0` keeps a number of a type next/ names as PostgreSQL does. Not
- * real: `real + 0` is float8 in PostgreSQL and float4 in next/, on main too (reported apart; the
- * message differs, not the rows), so a real constant is a CASE. */
-const NUMERIC_COLUMNS = new Set(["i", "g", "si", "n", "n52", "f"]);
-
-/** A constant of each column's type, for a derived table whose columns are constants. */
-const CONSTANT: Record<string, string> = {
-  // Row 4's g: a constant 2^53 tells an exact comparison with n (2^53 + 1) from a float8 one.
-  g: "9007199254740992",
-  b: "true",
-  d: "2020-01-01",
-  ts: "2020-01-01 00:00:00",
-  iv: "1 day",
-  tm: "00:00:00",
-  tz: "2020-01-01 00:00:00+00",
-  u: "00000000-0000-0000-0000-000000000000",
-  n52: "1.5",
-};
-
-/**
- * One IN list over `left` and `rights` through `rewrite`, `outer` or own. `constants` defines a
- * derived table's right-hand columns as constants of their types (`CAST('1' AS bigint) AS g`),
- * the left one staying a column, as a literal cast or (`caseConstants`) an expression over one
- * (`+ 0` for a number, else a CASE), so the definition's top node is no column, literal or call;
- * `wrap` writes a `derived` shape's table (nested: over a derived table of t's columns, so the
- * predicate is pushed twice and the second push rebuilds the first one's definitions).
- */
-function rewriteStatement(
-  rewrite: Rewrite,
-  outer: boolean,
-  negation: Negation,
-  left: string,
-  rights: readonly string[],
-  constants: boolean,
-  wrap: Wrap,
-  caseConstants = false,
-): string {
-  const at = (alias: string | null, operand: string) =>
-    alias === null ? operand : qualify(alias, operand);
-  const list = (alias: string | null) => {
-    const l = at(alias, left),
-      rs = rights.map((r) => at(alias, r)).join(", ");
-    return negation === "in"
-      ? `${l} IN (${rs})`
-      : negation === "not in"
-        ? `${l} NOT IN (${rs})`
-        : `NOT (${l} IN (${rs}))`;
-  };
-  const names = [
-    ...new Set(
-      [left, ...rights].map((c) => c.toLowerCase()).filter((c) => c in TYPE_OF && c !== "id"),
-    ),
-  ];
-  /** The derived table's select list over `from`'s columns (qualified by `alias`). */
-  const defs = (alias: string | null) =>
-    [
-      at(alias, "id"),
-      ...names.map((c) =>
-        constants && c !== left.toLowerCase()
-          ? caseConstants
-            ? NUMERIC_COLUMNS.has(c)
-              ? `CAST('${CONSTANT[c] ?? "1"}' AS ${typeOf(c)}) + 0 AS ${c}`
-              : `CASE WHEN true THEN CAST('${CONSTANT[c] ?? "1"}' AS ${typeOf(c)}) END AS ${c}`
-            : `CAST('${CONSTANT[c] ?? "1"}' AS ${typeOf(c)}) AS ${c}`
-          : at(alias, c),
-      ),
-    ].join(", ");
-  switch (rewrite) {
-    case "plain":
-      return `SELECT id, ${list(null)} AS r FROM t ORDER BY id`;
-    case "fromless":
-      return outer
-        ? `SELECT id, (SELECT ${list("t")}) AS r FROM t ORDER BY id`
-        : `SELECT id, (SELECT ${list("s")} FROM t AS s WHERE s.id = t.id) AS r FROM t ORDER BY id`;
-    case "scalar derived": {
-      const rows =
-        wrap === "nested"
-          ? `(SELECT ${defs("e")} FROM (SELECT * FROM t AS s WHERE s.id = t.id) AS e) AS d`
-          : `(SELECT ${defs("s")} FROM t AS s WHERE s.id = t.id) AS d`;
-      return outer
-        ? `SELECT id, (SELECT ${list("t")} FROM (SELECT s.id FROM t AS s WHERE s.id = t.id) AS d) AS r FROM t ORDER BY id`
-        : `SELECT id, (SELECT ${list("d")} FROM ${rows}) AS r FROM t ORDER BY id`;
-    }
-    case "correlated":
-      return outer
-        ? `SELECT id, (SELECT ${list("t")} FROM u WHERE u.id = t.id) AS r FROM t ORDER BY id`
-        : `SELECT id, (SELECT ${list("d")} FROM (SELECT ${defs(null)} FROM t) AS d WHERE d.id = t.id) AS r FROM t ORDER BY id`;
-    case "exists":
-      return outer
-        ? `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE ${list("t")}) ORDER BY id`
-        : `SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.id = t.id AND ${list("s")}) ORDER BY id`;
-    case "derived": {
-      // DISTINCT needs equality, which json lacks (42883 either way, not this question).
-      const inner =
-        wrap === "star" && !constants
-          ? "SELECT * FROM t"
-          : wrap === "distinct" && !names.includes("j")
-            ? `SELECT DISTINCT ${defs(null)} FROM t`
-            : wrap === "nested"
-              ? `SELECT ${defs(null)} FROM (SELECT id, ${names.join(", ")} FROM t) AS t0`
-              : `SELECT ${defs(null)} FROM t`;
-      const from =
-        wrap === "cte"
-          ? "x"
-          : wrap === "joined"
-            ? `(${inner}) AS x JOIN (SELECT id AS uid FROM u) AS uj ON uj.uid = x.id`
-            : `(${inner}) AS x`;
-      const where = outer ? `EXISTS (SELECT 1 FROM u WHERE ${list("x")})` : list("x");
-      const read = `SELECT x.id FROM ${from} WHERE ${where} ORDER BY x.id`;
-      return wrap === "cte" ? `WITH x AS (${inner}) ${read}` : read;
-    }
-  }
-}
-
-/** Column names of t, to tell them from untyped literals. */
-const TYPE_OF: Record<string, true> = Object.fromEntries(
-  Object.values(COLUMNS).map((name) => [name, true]),
-);
 
 /**
  * A compared column's name in upper case (round 6): PostgreSQL folds an unquoted name, and
@@ -756,19 +589,10 @@ it("answers every form Neon's round 4 of #63 (9326c7a4) named, as PostgreSQL doe
 it("answers every form the round 4 review of #63 (74b63d1d) named, as PostgreSQL does", async () => {
   // Every refusal's message is compared, not only its SQLSTATE.
   for (const sql of [
-    // P1: an IN list's columns are compared one by one, never in the list's common type
-    // (transformAExprIn): row 4 holds numeric 2^53 + 1 beside bigint 2^53 and a NULL float8.
-    "SELECT id FROM t WHERE n IN (g, f) ORDER BY id",
-    "SELECT id, n IN (g, f) FROM t ORDER BY id",
-    "SELECT id FROM t WHERE g IN (n, f) ORDER BY id",
-    "SELECT id FROM t WHERE n NOT IN (g, f) ORDER BY id",
-    "SELECT id FROM t WHERE '1' IN ('12345', b) ORDER BY id",
-    "SELECT id FROM t WHERE '1' IN (i, '1.2345') ORDER BY id",
-    "SELECT id FROM t WHERE n IN (g, 9007199254740993, 1) ORDER BY id",
-    "SELECT id FROM t WHERE $1 IN ($2, i) ORDER BY id",
+    // Round 10: the item-by-item rule for an IN list's columns (transformAExprIn) is the
+    // follow-up's (next-scope-analysis.md); these keep their SQLSTATEs and messages.
     // P2: json in an IN list names its common type, json.
     "SELECT id FROM t WHERE j IN ('1', '1') ORDER BY id",
-    "SELECT id FROM t WHERE j NOT IN ('1', '1', i) ORDER BY id",
     "SELECT id FROM t WHERE j IN (NULL, NULL) ORDER BY id",
     "SELECT 1 FROM t WHERE j IN ($1, $2)",
     // P2: under NOT, the operator as written.
@@ -873,49 +697,6 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     "SELECT id FROM t WHERE v3 IN ('abcd', 'xyz', s) ORDER BY id",
     "SELECT id FROM t WHERE c3 IN ('a  zz', 'q') ORDER BY id",
     "SELECT id FROM t WHERE vc IN ('aaaaaaaaaaX', '1') ORDER BY id",
-    // P2-1: an outer query's columns are constants to a subquery (contain_vars_of_level 0).
-    "SELECT id, (SELECT t.n IN (t.g, t.f) FROM u WHERE u.id = 1) AS r FROM t ORDER BY id",
-    // ... and in an EXISTS, whose predicate the optimizer pushes into the probe block over t.
-    "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.n IN (t.g, t.f)) ORDER BY id",
-    "SELECT id FROM t WHERE i > 0 AND EXISTS (SELECT 1 FROM u WHERE t.n IN (t.g, t.f)) ORDER BY id",
-    "SELECT id FROM t WHERE n IN (g, f) AND EXISTS (SELECT 1 FROM u WHERE u.k > t.i) ORDER BY id",
-    // P3-1: an aggregate or window function without a column argument is no column.
-    "SELECT 9007199254740993 IN (count(*) + 9007199254740991, 0.5::float8) AS r FROM t GROUP BY g ORDER BY g",
-    "SELECT count(*) FROM t GROUP BY g HAVING 9007199254740993 IN (count(*) + 9007199254740991, 0.5::float8)",
-    "SELECT id, n IN (row_number() OVER (ORDER BY id) + 9007199254740988, 0.5::float8) AS r FROM t ORDER BY id",
-    // ... and one with a column argument is one.
-    "SELECT 9007199254740993 IN (count(g) + 9007199254740991, 0.5::float8) AS r FROM t GROUP BY g ORDER BY g",
-    // P3: 42P08 is exact for CHAR: `$1` takes bpchar from ch, then cannot be text for s.
-    "SELECT 1 FROM t WHERE $1 IN (ch, s)",
-    // Round 8, P1: an EXISTS over a derived table or CTE. The optimizer pushes the probe block's
-    // predicate on into the derived block, in place of each column its definition: the outer
-    // query's values still (they compared item by item, and row 4 was lost).
-    "SELECT id FROM (SELECT id, n, g, f FROM t) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
-    "WITH x AS (SELECT id, n, g, f FROM t) SELECT id FROM x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
-    "SELECT id FROM (SELECT id, n, g, f FROM (SELECT * FROM t) AS y) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
-    "SELECT id FROM (SELECT DISTINCT id, n, g, f FROM t) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
-    "SELECT id FROM (SELECT id, n + 0 AS n, g, f FROM t) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
-    "SELECT x.id FROM (SELECT id, n, g, f FROM t) AS x JOIN u AS j ON j.id = x.id WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY x.id",
-    "SELECT id FROM (SELECT id, n, g, f FROM t) AS x WHERE NOT EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
-    // Round 8, item 3: a derived table's column is a variable to the block reading it, though
-    // its definition is a constant, a parameter or a window result, and the optimizer pushes
-    // the predicate down with the definition in its place (main compared in one common type).
-    "SELECT id FROM (SELECT id, n, 9007199254740992::bigint AS c FROM t) AS x WHERE n IN (c, 0.5::float8) ORDER BY id",
-    "WITH x AS (SELECT id, n, 9007199254740992::bigint AS c FROM t) SELECT id FROM x WHERE n IN (c, 0.5::float8) ORDER BY id",
-    "SELECT id FROM (SELECT id, n, 9007199254740992::bigint AS c, 0.5::float8 AS h FROM t) AS x WHERE n IN (c, h) ORDER BY id",
-    "SELECT id FROM (SELECT id, n, 9007199254740992::bigint AS c FROM t) AS x WHERE n NOT IN (c, 0.5::float8) ORDER BY id",
-    "SELECT id FROM (SELECT id, n, count(*) OVER () AS c FROM t) AS x WHERE n IN (c + 9007199254740988, 0.5::float8) ORDER BY id",
-    "SELECT x.id FROM (SELECT id, n, 9007199254740992::bigint AS c FROM t) AS x JOIN u ON u.id = x.id WHERE x.n IN (x.c, 0.5::float8) ORDER BY x.id",
-    // Round 9, P1: a FROM-less scalar subquery reads only its enclosing query's columns:
-    // constants there (scalarPassthrough marks them), compared in one common type with 0.5.
-    "SELECT id, (SELECT t.n IN (t.g, t.f)) AS r FROM t ORDER BY id",
-    "SELECT id FROM t WHERE (SELECT t.n IN (t.g, t.f)) ORDER BY id",
-    "SELECT id FROM t WHERE NOT (SELECT t.n IN (t.g, t.f)) ORDER BY id",
-    "SELECT id, (SELECT x.n IN (x.c, x.h)) AS r FROM (SELECT id, n, 9007199254740992::bigint AS c, 0.5::float8 AS h FROM t) AS x ORDER BY id",
-    // Round 9, P2: a scalar subquery over a derived table (inlineDerivedProjection): its constant
-    // column is a variable of the subquery.
-    "SELECT id, (SELECT d.dn IN (d.c, 0.5::float8) FROM (SELECT p2.n AS dn, 9007199254740992::bigint AS c FROM t AS p2 WHERE p2.id = t.id) AS d) AS r FROM t ORDER BY id",
-    "SELECT id FROM t WHERE (SELECT d.dn IN (d.c, 0.5::float8) FROM (SELECT p2.n AS dn, 9007199254740992::bigint AS c FROM t AS p2 WHERE p2.id = t.id) AS d) ORDER BY id",
   ])
     await compare(sql, undefined, true, true);
 });
@@ -1026,26 +807,34 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
             form === "any array" ||
             form === "all array";
           if (list && rights.length > 1) reach.reach("multi-item list");
-          // Rows too for the forms over an outer query's values (round 8: an EXISTS over a
-          // derived table returned wrong rows; its SQLSTATE agreed).
+          // Rows where PostgreSQL compares the list in one common type: an ARRAY's, one of
+          // constants, one of one item. It compares an item that reads a column on its own
+          // (transformAExprIn), which next/ does not yet (round 10: next-parity-gaps.md); the
+          // SQLSTATE and message are compared there.
           const rowsOf =
-            list ||
-            form === "outer in list" ||
-            form === "outer exists in list" ||
-            form === "window in list";
+            form === "any array" ||
+            form === "all array" ||
+            (list &&
+              (rights.length <= 1 ||
+                rights.every((right) => (UNTYPED as readonly string[]).includes(right))));
           const untyped = (UNTYPED as readonly string[]).includes(left);
           // Divergence `simple-case-untyped-test`: PostgreSQL types an untyped CASE test as
           // text; next/'s front end desugars CASE x WHEN v before lowering sees the test.
           if (untyped && form === "case when") return;
           if (untyped) reach.reach("untyped left");
           const literals = rights.filter((right) => (UNTYPED as readonly string[]).includes(right));
-          if (literals.length > 0) reach.reach("untyped right");
+          // Round 10: an IN list that holds a column beside an untyped value (an item, or the left
+          // side) is the follow-up's: PostgreSQL types the column items apart (transformAExprIn),
+          // so even its SQLSTATE can differ (`i IN (n52, '1.2345')` and `'1.2345' IN (i, n)`
+          // refuse '1.2345' as an integer; next/ compares the list as numeric). Divergence
+          // `in-list-over-columns`.
           if (
             (form === "in list" || form === "not in list") &&
-            literals.length >= 2 &&
-            literals.length < rights.length
+            literals.length < rights.length &&
+            (literals.length > 0 || untyped)
           )
-            reach.reach("columns beside constants");
+            return;
+          if (literals.length > 0) reach.reach("untyped right");
           const sql = joined(
             statement(
               form,
@@ -1060,27 +849,15 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
           if (sql.includes(" NATURAL JOIN ")) reach.reach("natural join");
           if (source !== "t" && sql.includes(source) && [left, ...rights].includes("id"))
             reach.reach("merged column compared");
-          if (form === "outer in list" && rights.length > 1) reach.reach("outer in list");
-          if (form === "outer exists in list" && rights.length > 1)
-            reach.reach("outer exists in list");
-          if (form === "window in list") {
-            // Main's gap, not this change's: the front end moves an untyped constant beside a
-            // window below it, where it settles as text (`'1' IN (row_number() OVER w, i)` is
-            // 42883 "text = bigint"; PostgreSQL types it from the item).
-            if (untyped || literals.length > 0) return;
-            reach.reach("window in list");
-          }
           const negated = not ? negate(sql) : null;
           if (negated !== null) {
             reach.reach("negated");
-            // Stated limits: a USING / NATURAL join's merged column inside a rewrite into several
-            // conditions (BETWEEN), and a condition the optimizer pushes into a correlation
-            // probe block (an EXISTS over outer columns), lose the negation's marks (the merge or
-            // the pushdown rebuilds both the operand and the condition), so a refusal names the
-            // complement: its SQLSTATE is compared, not the operator it names.
+            // Stated limit: a USING / NATURAL join's merged column inside a rewrite into several
+            // conditions (BETWEEN) loses the negation's marks (the merge rebuilds both the operand
+            // and the condition), so a refusal names the complement: its SQLSTATE is compared,
+            // not the operator it names.
             const rebuilt =
-              (source !== "t" && [left, ...rights].includes("id") && form.includes("between")) ||
-              form === "outer exists in list";
+              source !== "t" && [left, ...rights].includes("id") && form.includes("between");
             await compare(negated, reach, rowsOf, false, !rebuilt);
             // Agreed (compare throws otherwise) where PostgreSQL names the operator it lacks.
             if ((await authority(negated)).state === "42883") reach.reach("negated refusal");
@@ -1094,102 +871,3 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
     );
     reach.assertReached();
   }, 120_000);
-
-/** IN lists over row 4's exact pair beside a float, a float constant or each other: an item
- * compared on its own (exact) and one in a common type with them (float8) give different rows. */
-const PRECISE: ReadonlyArray<readonly [string, readonly string[]]> = [
-  ["n", ["g", "f"]],
-  ["g", ["n", "f"]],
-  ["n", ["g", "r"]],
-  ["n", ["g", "0.5::float8"]],
-  ["g", ["n", "1"]],
-  ["n", ["g", "n52"]],
-];
-
-for (const seed of seedsFor("next-operator-rewrites", [0x6521, 0x6522]))
-  it(`types an IN item where it was written, through every rewrite (seed ${String(seed)})`, async () => {
-    // #63 round 9: each rewrite that moves an IN item across a scope boundary (engine/
-    // optimizer.ts `substitute`), its columns an enclosing query's or the block's own, with the
-    // list under NOT or not, and a derived table's columns as columns or constants. Rows are
-    // compared: a lost mark compares an item in the wrong type, and row 4 tells.
-    const reach = createReach("operator rewrites", OPERATOR_REWRITE_REACH);
-    await freshAuthority();
-    await fc.assert(
-      fc.asyncProperty(
-        fc.constantFrom(...REWRITES),
-        fc.boolean(),
-        fc.constantFrom(...NEGATIONS),
-        fc.oneof(
-          { weight: 2, arbitrary: fc.constantFrom(...PRECISE) },
-          {
-            weight: 1,
-            arbitrary: fc.tuple(
-              fc.constantFrom(...TYPES).map((type) => COLUMNS[type] as string),
-              fc.array(
-                fc.oneof(
-                  {
-                    weight: 3,
-                    arbitrary: fc.constantFrom(...TYPES).map((type) => COLUMNS[type] as string),
-                  },
-                  { weight: 1, arbitrary: fc.constantFrom<string>(...UNTYPED) },
-                ),
-                { minLength: 2, maxLength: 3 },
-              ),
-            ),
-          },
-        ),
-        fc.boolean(),
-        fc.constantFrom(...WRAPS),
-        fc.boolean(),
-        async (rewrite, outer0, negation, [left, rights], constants0, wrap, caseConstants) => {
-          reach.beginHistory();
-          // No rewrite has no enclosing query; only a derived table has columns to define.
-          const outer = rewrite !== "plain" && outer0;
-          const constants =
-            constants0 &&
-            (rewrite === "derived" ||
-              ((rewrite === "scalar derived" || rewrite === "correlated") && !outer));
-          const sql = rewriteStatement(
-            rewrite,
-            outer,
-            negation,
-            left,
-            rights,
-            constants,
-            wrap,
-            caseConstants,
-          );
-          reach.reach(outer ? `${rewrite} outer` : `${rewrite} own`);
-          if (negation !== "in") reach.reach(`under ${negation}`);
-          if (constants)
-            reach.reach(caseConstants ? "case constant definitions" : "constant definitions");
-          if (rewrite === "scalar derived" && !outer && wrap === "nested")
-            reach.reach("scalar derived nested");
-          if (rewrite === "derived") reach.reach(`derived ${wrap}`);
-          if (PRECISE.some(([l, rs]) => l === left && rs === rights))
-            reach.reach("precise operands");
-          // Under NOT, a rewritten condition names its complement in a refusal (stated limit):
-          // the SQLSTATE is compared, not the operator.
-          // compare's own states (refusals, execution) are the other property's.
-          const rowsOnly = {
-            reach: (state: string) => {
-              if (state === "rows compared") reach.reach(state);
-            },
-          } as unknown as Parameters<typeof compare>[1];
-          await compare(sql, rowsOnly, true, false, negation !== "not" || rewrite === "plain");
-        },
-      ),
-      {
-        seed,
-        numRuns: 600,
-        examples: [
-          // A derived table over another, its constants `+ 0`: the second push rebuilds the
-          // first one's definitions (rewriteForInner's binary rebuild must keep their marks).
-          ["derived", false, "in", ["n", ["g", "f"]], true, "nested", true],
-          // A scalar subquery over two derived levels, CASE constants (mapChildExpressions).
-          ["scalar derived", false, "in", ["n", ["g", "f"]], true, "nested", true],
-        ],
-      },
-    );
-    reach.assertReached();
-  }, 180_000);

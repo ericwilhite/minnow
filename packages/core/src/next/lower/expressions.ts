@@ -1,7 +1,6 @@
 import {
   jsonCallSource,
   rewriteSource,
-  scopeSource,
   rowFieldSource,
   rowObjectSource,
   type RewriteForm,
@@ -33,6 +32,7 @@ import {
   coerce,
   commonType,
   comparisonType,
+  listCommonType,
   nameOf,
   operandName,
   resolveFunction,
@@ -40,7 +40,6 @@ import {
   type ParameterTypes,
   type Typed,
   arrayElementType,
-  listCommonType,
   typedAs,
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
@@ -96,12 +95,6 @@ export interface Scope {
    * returns the attached column. Absent: the plan builder's `ExpressionState.subquery` decides.
    */
   subquery?(request: SubqueryRequest, scope: Scope): Typed;
-  /**
-   * Whether the column at `index` holds no variable of this query level, as PostgreSQL's
-   * `contain_vars_of_level(…, 0)` sees it: an outer query's column, or an aggregate or window
-   * function whose arguments have none (`count(*)`, `row_number()`). Absent: every column is one.
-   */
-  varFree?(index: number): boolean;
 }
 
 /** State shared by every expression of one statement. */
@@ -542,12 +535,47 @@ function unify(
   );
 }
 
+/** Whether the values have a common type (no 42804 from `commonType`). */
+function hasCommonType(values: readonly Typed[]): boolean {
+  try {
+    commonType(values, "IN");
+    return true;
+  } catch (error) {
+    // No common type: another category (42804), or one of its category it cannot be converted
+    // from (42846). PostgreSQL's IN list then compares item by item (transformAExprIn).
+    if (
+      error instanceof PlanningError &&
+      (error.sqlState === "42804" || error.sqlState === "42846")
+    )
+      return false;
+    throw error;
+  }
+}
+
+/** Whether `expr` reads a column (of any query level: the 0.x front end moves an enclosing
+ * query's values into the block reading them, so none is told apart here). */
+function readsColumn(expr: ScalarExpr): boolean {
+  if (expr.op === "column") return true;
+  for (const value of Object.values(expr) as unknown[]) {
+    if (Array.isArray(value)) {
+      for (const element of value as unknown[])
+        if (typeof element === "object" && element !== null) {
+          if ("op" in element && readsColumn(element as ScalarExpr)) return true;
+          if ("when" in element) {
+            const branch = element as { when: ScalarExpr; then: ScalarExpr };
+            if (readsColumn(branch.when) || readsColumn(branch.then)) return true;
+          }
+        }
+    } else if (typeof value === "object" && value !== null && "op" in value && "type" in value)
+      if (readsColumn(value as ScalarExpr)) return true;
+  }
+  return false;
+}
+
 /** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
 const TRUTH: RewriteForm = 1,
   ARRAY_LIST: RewriteForm = 2,
-  NEGATED: RewriteForm = 3,
-  OUTER: RewriteForm = 4,
-  VARIABLE: RewriteForm = 5;
+  NEGATED: RewriteForm = 3;
 
 /** The form the front end rewrote an operand from (engine/json-call-sources.ts `RewriteForm`). */
 function rewriteOf(expression: Expression): RewriteForm | undefined {
@@ -805,7 +833,57 @@ export function lowerCondition(
       // One operator against the array's element type: its refusal names that type (character
       // varying), not an item's base (text).
       if (built !== null) comparisonType([arg, typedAs(built.element)], state.parameters, cmp);
-      if (!array) return lowerInList(arg, items, right.items, operator, scope, state);
+      // PostgreSQL (transformAExprIn): one comparison with the list in the list's common type;
+      // without one, each item compared on its own, OR-ed (AND-ed for NOT IN) in list order, so
+      // an item without an operator is that pair's 42883 ("operator does not exist").
+      // PostgreSQL also compares an item that reads a column of this query on its own when a
+      // common type exists; next/ does not yet (next-parity-gaps.md "IN lists over columns").
+      // A list of constants only (no item reads a column) is compared in its common type
+      // without a length or scale (select_common_type without a context, `listCommonType`): the
+      // array PostgreSQL builds, whose refusal names that type (`j IN ('1', '1')` is json = json).
+      const common =
+        !array && items.length > 1 && !items.some((item) => readsColumn(item.expr))
+          ? listCommonType([arg, ...items])
+          : null;
+      if (common !== null) {
+        const coerced = items.map((item) => coerce(item, common, "implicit", state.parameters));
+        const type = comparisonType([arg, typedAs(common)], state.parameters, cmp);
+        const left = coerce(arg, type, "implicit", state.parameters);
+        const each = coerced.map((item) => coerce(item, type, "implicit", state.parameters));
+        return {
+          expr: {
+            op: "inList",
+            negated: operator === "NOT IN",
+            arg: left.expr,
+            list: each.map((item) => item.expr),
+            collation: collationOf([arg, ...items]),
+            type: BOOL,
+          },
+          nullable: left.nullable || each.some((item) => item.nullable),
+          big: false,
+        };
+      }
+      if (!array && !hasCommonType([arg, ...items])) {
+        const each = items.map((item) => {
+          const [a, b] = unify([arg, item], state, cmp, true) as [Typed, Typed];
+          return {
+            expr: {
+              op: "compare",
+              cmp,
+              left: a.expr,
+              right: b.expr,
+              collation: collationOf([arg, item]),
+              type: BOOL,
+            } satisfies ScalarExpr,
+            nullable: a.nullable || b.nullable,
+          };
+        });
+        return {
+          expr: { op: operator === "IN" ? "or" : "and", args: each.map((c) => c.expr), type: BOOL },
+          nullable: each.some((c) => c.nullable),
+          big: false,
+        };
+      }
       const [first, ...rest] = unify([arg, ...list], state, cmp, true);
       if (first === undefined) throw new PlanningError("IN needs a value", "42601");
       return {
@@ -1348,174 +1426,3 @@ export function lowerExpression(
       throw unsupported("fullTextSearch", "full-text search in this scope");
   }
 }
-
-/**
- * `arg [NOT] IN (items)` as PostgreSQL's transformAExprIn builds it. The items that reference no
- * column of this query (constants, parameters, expressions of them) become one `= ANY` (`<> ALL`)
- * over their and `arg`'s common type when there are two or more and one exists (select_common_type
- * without a context: `listCommonType`); each item coerced to it in order. Every other item is
- * compared with `arg` on its own, in list order, by its own operator: a column is never compared
- * in the list's common type (`n IN (g, f)` compares numeric with bigint, then with float8), and an
- * untyped item beside it never takes another item's type (`'1' IN ('12345', b)`). The results are
- * OR-ed (AND-ed for NOT IN), the array's first.
- */
-function lowerInList(
-  arg: Typed,
-  items: readonly Typed[],
-  written: readonly Expression[],
-  operator: "IN" | "NOT IN",
-  scope: Scope,
-  state: ExpressionState,
-): Typed {
-  const cmp = operator === "IN" ? "=" : "<>";
-  // One item is its own pair, by its own operator (`j IN ('x')` names json = unknown); it and an
-  // empty caller-sized list keep the list node.
-  if (items.length <= 1) {
-    const typed = unify([arg, ...items], state, cmp, true);
-    const [first, ...rest] = typed;
-    if (first === undefined) throw new PlanningError("IN needs a value", "42601");
-    return {
-      expr: {
-        op: "inList",
-        negated: operator === "NOT IN",
-        arg: first.expr,
-        list: rest.map((item) => item.expr),
-        collation: collationOf([arg, ...items]),
-        type: BOOL,
-      },
-      nullable: typed.some((item) => item.nullable),
-      big: false,
-    };
-  }
-  const constants: Typed[] = [],
-    columns: Typed[] = [];
-  items.forEach((item, index) => {
-    const marks = pushedMarks(written[index]);
-    const variable =
-      (referencesVar(item.expr, scope) || (marks & VARIABLE_VALUE) !== 0) &&
-      (marks & OUTER_VALUES) === 0;
-    (variable ? columns : constants).push(item);
-  });
-  const common = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
-  const terms: Typed[] = [];
-  if (common !== null) {
-    const coerced = constants.map((item) => coerce(item, common, "implicit", state.parameters));
-    const type = comparisonType([arg, typedAs(common)], state.parameters, cmp);
-    const left = coerce(arg, type, "implicit", state.parameters);
-    const list = coerced.map((item) => coerce(item, type, "implicit", state.parameters));
-    terms.push({
-      expr: {
-        op: "inList",
-        negated: operator === "NOT IN",
-        arg: left.expr,
-        list: list.map((item) => item.expr),
-        collation: collationOf([arg, ...constants]),
-        type: BOOL,
-      },
-      nullable: left.nullable || list.some((item) => item.nullable),
-      big: false,
-    });
-  }
-  for (const item of common === null ? items : columns) {
-    const [a, b] = unify([arg, item], state, cmp, true) as [Typed, Typed];
-    terms.push({
-      expr: {
-        op: "compare",
-        cmp,
-        left: a.expr,
-        right: b.expr,
-        collation: collationOf([arg, item]),
-        type: BOOL,
-      },
-      nullable: a.nullable || b.nullable,
-      big: false,
-    });
-  }
-  const [only] = terms;
-  if (terms.length === 1 && only !== undefined) return only;
-  return {
-    expr: {
-      op: operator === "IN" ? "or" : "and",
-      args: terms.map((term) => term.expr),
-      type: BOOL,
-    },
-    nullable: terms.some((term) => term.nullable),
-    big: false,
-  };
-}
-
-/** `pushedMarks`: the item reads only an enclosing query's values. */
-const OUTER_VALUES = 1;
-/** `pushedMarks`: the item holds a variable a rewrite put in place of a column. */
-const VARIABLE_VALUE = 2;
-
-/**
- * The 0.x front end's scope marks on an IN item (engine/json-call-sources.ts `scopeSource`;
- * engine/optimizer.ts `substitute` lists the rewrites that set them), as PostgreSQL sees the
- * item where it was written:
- * - `OUTER_VALUES`: every column it reads is an enclosing query's value that a rewrite moved into
- *   this block (a decorrelated subquery's probe block, a FROM-less subquery's expression): a
- *   constant to the subquery, though this block reads it as its own.
- * - `VARIABLE_VALUE`: it holds a derived table's or CTE's column definition put in place of the
- *   column: a variable, as the column was, even when the definition is a constant
- *   (`n IN (c, 0.5)` with `c` a derived `1::bigint`).
- * A literal or parameter has no column: its own mark is all it can carry (no walk).
- */
-function pushedMarks(item: Expression | undefined): number {
-  if (item === undefined) return 0;
-  const own = scopeSource(item);
-  if (item.kind === "literal" || item.kind === "parameter")
-    return own === VARIABLE ? VARIABLE_VALUE : 0;
-  const found = { variable: false };
-  const outer = outerOnly(item, found) && !found.variable;
-  return (outer ? OUTER_VALUES : 0) | (found.variable ? VARIABLE_VALUE : 0);
-}
-
-/** Whether every column below `value` is an enclosing query's value (`pushedMarks`), visiting
- * all of it so a variable mark after an unmarked column is still seen. */
-function outerOnly(value: unknown, found: { variable: boolean }): boolean {
-  if (typeof value !== "object" || value === null) return true;
-  let all = true;
-  if (Array.isArray(value)) {
-    for (const element of value as unknown[]) if (!outerOnly(element, found)) all = false;
-    return all;
-  }
-  const kind = (value as { readonly kind?: unknown }).kind;
-  if (kind === "subquery" || kind === "exists") return false;
-  const scope = scopeSource(value);
-  if (scope === OUTER) return true;
-  if (scope === VARIABLE) found.variable = true;
-  if (kind === "column") return false;
-  for (const key in value)
-    if (!outerOnly((value as Record<string, unknown>)[key], found)) all = false;
-  return all;
-}
-
-/**
- * Whether `expr` references a variable of `scope`'s query level (PostgreSQL's
- * `contain_vars_of_level(…, 0)`): a column the scope does not call var-free (`Scope.varFree`).
- * Without a scope, any column.
- */
-export function referencesVar(expr: ScalarExpr, scope?: Scope): boolean {
-  if (expr.op === "column") return scope?.varFree?.(expr.index) !== true;
-  for (const value of Object.values(expr) as unknown[]) {
-    if (isScalar(value)) {
-      if (referencesVar(value, scope)) return true;
-    } else if (Array.isArray(value)) {
-      for (const element of value as unknown[]) {
-        if (isScalar(element) && referencesVar(element, scope)) return true;
-        if (
-          isBranch(element) &&
-          (referencesVar(element.when, scope) || referencesVar(element.then, scope))
-        )
-          return true;
-      }
-    }
-  }
-  return false;
-}
-
-const isScalar = (value: unknown): value is ScalarExpr =>
-  typeof value === "object" && value !== null && "op" in value && "type" in value;
-const isBranch = (value: unknown): value is { when: ScalarExpr; then: ScalarExpr } =>
-  typeof value === "object" && value !== null && "when" in value && "then" in value;

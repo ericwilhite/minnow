@@ -3523,27 +3523,19 @@ not require a home cache directory.
   42703 column, 42883 function or operator, 42704 type, …) or an `UnsupportedPlanError` (0A000).
   Comparing types without a comparison operator is 42883 "operator does not exist: integer =
   boolean" in every comparison form (`comparisonType`); mismatched UNION columns and CASE
-  results are 42804, as in PostgreSQL. An IN list is built as PostgreSQL's `transformAExprIn`
-  builds it (`lowerInList`): its items that reference no variable of the query level (constants,
-  parameters, an enclosing query's columns, aggregates and window functions without a column
-  argument: `referencesVar`, `Scope.varFree`, PostgreSQL's `contain_vars_of_level(…, 0)`; an
-  enclosing query's value that a 0.x rewrite moved into this block, a probe block's or a FROM-less
-  subquery's, carries the front end's "outer" scope mark: `pushedMarks`) are one
-  `= ANY` over their and the left side's common type, without a length or scale, when there are
-  two or more and one exists;
-  every other item, a column above all, is compared with the left side on its own, by its own
-  operator (`n IN (g, f)` compares numeric with bigint, then with float8), OR-ed (AND-ed with
-  `<>` for NOT IN) in list order. A derived table's column is a variable whatever its
-  definition: where a rewrite puts the definition in its place, it carries the "variable" scope
-  mark. Every 0.x optimizer pass that copies, rebuilds or substitutes an expression keeps these
-  marks through one helper (engine/optimizer.ts `substitute`, whose comment lists the passes and
-  their precedence); a scope mark is kept apart from a node's rewrite form (TRUTH, ARRAY,
-  NEGATED), so neither replaces the other. NULLIF coerces both arguments to their common type before
+  results are 42804, as in PostgreSQL. An IN list of constants only (no item reads a column) is one
+  `= ANY` over their and the left side's common type, without a length or scale
+  (`listCommonType`); a list whose items have no common type compares each with the left side on
+  its own, by its own operator, OR-ed (AND-ed with `<>` for NOT IN) in list order, as
+  PostgreSQL's `transformAExprIn` does. A list that holds a column is compared in one common type
+  (main's rule): PostgreSQL compares such an item on its own, a known divergence
+  (testing/divergences.ts `in-list-over-columns`; the follow-up classifies references from
+  next/'s own scope analysis). NULLIF coerces both arguments to their common type before
   either settles, so an untyped `$n` takes it. Common types (`matchTypes`) treat an untyped `$n` lowered
   before its type was deduced as unknown, enums as category E and json beside jsonb as
   unconvertible (42846); an untyped `$n` coerced to another type than the one deduced since is
   42P08, even where a cast exists; one compared with CHAR is CHAR (bpchar has its own
-  operators), so `$1 IN (ch, s)` is 42P08. Set operations keep a member's untyped `$n` unknown until
+  operators). Set operations keep a member's untyped `$n` unknown until
   their columns are matched, and name themselves as PostgreSQL does (VALUES; UNION, INTERSECT,
   EXCEPT without ALL; COALESCE, GREATEST, LEAST in upper case). Three rewrites of the shared
   front end are recorded in a side table, never on the AST (engine/json-call-sources.ts):

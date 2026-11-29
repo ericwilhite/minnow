@@ -25,7 +25,7 @@ import type {
 } from "../../plan/model.js";
 import { baseType, coerce, type Typed } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
-import { lowerExpression, referencesVar } from "./expressions.js";
+import { lowerExpression } from "./expressions.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
 import { floatLiteral, integerLiteral, nullLiteral } from "./literals.js";
 import {
@@ -217,7 +217,7 @@ export function lowerWindowed(
   lowerInner: BlockLowerer,
   outer: OuterResolver | undefined,
 ): LoweredRel {
-  const inner = lowerInner(windowed.block, builder, outer, { windowInput: true });
+  const inner = lowerInner(windowed.block, builder, outer);
   const position = (alias: string): number => {
     const index = inner.columns.findIndex((col) => col.name === alias);
     if (index === -1) throw new PlanningError(`window column "${alias}" vanished`, "XX000");
@@ -231,12 +231,6 @@ export function lowerWindowed(
   let rel = inner.rel;
   let columns: RelColumn[] = [...inner.columns];
   const results = new Map<WindowSpec, number>();
-  const varFree = new Set<WindowSpec>();
-  // A window's arguments are the block's columns: variables unless that block says otherwise.
-  const belowFree = {
-    column: () => undefined,
-    varFree: (index: number) => inner.varFree?.has(index) === true,
-  };
   for (const specs of groups.values()) {
     const [first] = specs;
     if (first === undefined) continue;
@@ -348,7 +342,6 @@ export function lowerWindowed(
         "cume_dist",
         "ntile",
       ].includes(result.fn);
-      if (!args.some((arg) => referencesVar(arg, belowFree))) varFree.add(spec);
       functions.push({
         fn: result.fn,
         args,
@@ -385,14 +378,9 @@ export function lowerWindowed(
       return column(index, columns[index]?.type ?? { kind: "text" });
     }),
   ];
-  const free = new Set([
-    ...(inner.varFree ?? []),
-    ...windowed.windows.flatMap((spec, k) => (varFree.has(spec) ? [inner.columns.length + k] : [])),
-  ]);
   return {
     rel: { op: "project", id: builder.id(), input: rel, exprs, output: outputColumns(visible) },
     columns: visible,
     ...(inner.rows === undefined ? {} : { rows: inner.rows }),
-    ...(free.size === 0 ? {} : { varFree: free }),
   };
 }

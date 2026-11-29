@@ -2180,48 +2180,15 @@ export const OPERATOR_SQLSTATE_REACH = [
   "refused at execution",
   "untyped input refused",
   // #63 round 5: NOT around a predicate (the 0.x negation pass rewrites it; errors name the
-  // operator as written), and IN lists mixing columns with constants (transformAExprIn).
+  // operator as written).
   "negated",
   "negated refusal",
-  "columns beside constants",
   // #63 round 6: next/'s front-end passes beneath NOT (upper-case names folded, USING and
-  // NATURAL joins merged), outer references and window functions in IN lists.
+  // NATURAL joins merged).
   "upper-case names",
   "using join",
   "natural join",
   "merged column compared",
-  "outer in list",
-  "outer exists in list",
-  "window in list",
-] as const;
-
-/** #63 round 9: an IN item through each 0.x rewrite that moves it across a scope boundary
- * (next/testing/operator-sqlstate-pglite.test.ts `rewriteStatement`). */
-export const OPERATOR_REWRITE_REACH = [
-  "plain own",
-  "fromless outer",
-  "fromless own",
-  "scalar derived outer",
-  "scalar derived own",
-  "derived outer",
-  "derived own",
-  "exists outer",
-  "exists own",
-  "correlated outer",
-  "correlated own",
-  "scalar derived nested",
-  "case constant definitions",
-  "under not in",
-  "under not",
-  "constant definitions",
-  "derived columns",
-  "derived star",
-  "derived distinct",
-  "derived nested",
-  "derived cte",
-  "derived joined",
-  "precise operands",
-  "rows compared",
 ] as const;
 
 /** PG per-attribute mode transitions, statement attempts, savepoints and transaction cleanup. */

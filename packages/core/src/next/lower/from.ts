@@ -99,12 +99,9 @@ export type BlockLowerer = (
   block: CompiledQuery,
   builder: PlanBuilder,
   outer?: OuterResolver,
-  /**
-   * `setOperand`: a set operation's member, whose untyped `$n` stay unknown for the column
-   * matching. `windowInput`: the block below a windowed source, which reports its select items
-   * with no variable (LoweredRel `varFree`).
-   */
-  options?: { readonly setOperand?: boolean; readonly windowInput?: boolean },
+  /** `setOperand`: a set operation's member, whose untyped `$n` stay unknown for the column
+   * matching. */
+  options?: { readonly setOperand?: boolean },
 ) => LoweredRel;
 
 /** A relation of the join tree: its columns' virtual indexes (`layout`) and estimate. */
@@ -122,11 +119,6 @@ type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 interface Resolved {
   readonly label?: string;
   readonly record?: true;
-  /**
-   * No variable of the level reading it (`Scope.varFree`): a window function with none in its
-   * arguments (LoweredRel `varFree`), or a decorrelated subquery's outer reference.
-   */
-  readonly varFree?: true;
   readonly local: number;
   readonly type: PhysicalType;
   readonly nullable: boolean;
@@ -179,14 +171,6 @@ function conjunctsOf(typed: Typed): Typed[] {
 }
 
 const HIDDEN = "\u0000";
-/**
- * A decorrelated subquery's outer reference: the 0.x front end rebinds `p.n` to a column of this
- * name of a derived source of the subquery's distinct outer values (engine/optimizer.ts
- * `correlationProbeAlias`). An outer query's value there, never a variable of the subquery's
- * level (`Scope.varFree`).
- */
-const CORRELATION_PROBE = `${HIDDEN}correlation_probe_`;
-
 /** A lowered relation as a FROM entry (derived tables, set operations, recursion, windows). */
 function relationEntry(
   source: number,
@@ -210,9 +194,6 @@ function relationEntry(
           big: found.big,
           ...(found.record ? { record: true as const } : {}),
           ...(found.collation === undefined ? {} : { collation: found.collation }),
-          ...(inner.varFree?.has(local) === true || found.name.startsWith(CORRELATION_PROBE)
-            ? { varFree: true as const }
-            : {}),
         };
   };
   return {
@@ -422,20 +403,13 @@ export function lowerFrom(
   });
   const byQualifier = (qualifier: string) =>
     entries.filter((entry) => entry.qualifiers.includes(qualifier));
-  // Columns with no variable of this level (`Scope.varFree`): var-free window results and a
-  // decorrelated subquery's outer references.
-  const varFree = new Set<number>();
-  const typedOf = (entry: Entry, found: Resolved): Typed => {
-    const index = virtual(entry.source, found.local);
-    if (found.varFree === true) varFree.add(index);
-    return {
-      expr: column(index, found.type),
-      nullable: found.nullable || entry.nullSupplied,
-      big: found.big,
-      ...(found.record ? { record: true as const } : {}),
-      ...(found.collation === undefined ? {} : { collation: found.collation }),
-    };
-  };
+  const typedOf = (entry: Entry, found: Resolved): Typed => ({
+    expr: column(virtual(entry.source, found.local), found.type),
+    nullable: found.nullable || entry.nullSupplied,
+    big: found.big,
+    ...(found.record ? { record: true as const } : {}),
+    ...(found.collation === undefined ? {} : { collation: found.collation }),
+  });
   const attachments: Attachment[] = [];
 
   const rowMarkers = new Set<number>();
@@ -503,7 +477,6 @@ export function lowerFrom(
         throw new PlanningError(`column reference "${reference}" is ambiguous`, "42702");
       return matches[0] ?? options.outer?.(reference);
     },
-    varFree: (index) => varFree.has(index),
     knowsQualifier: (qualifier) =>
       byQualifier(qualifier).length > 0 || (options.outer?.knowsQualifier?.(qualifier) ?? false),
     subquery: (request) => attachSubquery(request),

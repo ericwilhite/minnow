@@ -72,7 +72,9 @@ const SQL_ENGINE_MODULES =
 // within both caps. Round 8 (the probe mark copied through a derived table, and the variable
 // mark on a pushed-down definition): 1,182,482 raw / 354,814 gzip, within both caps. Round 9
 // (one mark-preserving substitute helper, scope marks apart from forms, every rebuild keeping
-// side-table data): 1,182,329 raw / 354,816 gzip, at the gzip cap; no cap changes.
+// side-table data): 1,182,329 raw / 354,816 gzip, at the gzip cap; no cap changes. Round 10
+// (the outer/variable scope marks removed, IN lists over columns back to main's rule):
+// 1,182,386 raw / 354,803 gzip.
 const COMPLETE_ENTRY_RAW_BUDGET = 1155 * 1024;
 const COMPLETE_ENTRY_GZIP_BUDGET = 346.5 * 1024;
 // The engine with the larger durable adapter, OPFS.
