@@ -15,7 +15,7 @@
  * every request of it (`servableNow` runs the holder queue ahead of the request).
  */
 import { afterEach, expect, it } from "vitest";
-import { Governor, type Grant } from "../memory/governor.js";
+import { Governor, type Grant, type LentHoldings } from "../memory/governor.js";
 import { WriteCredits } from "../write/credits.js";
 import {
   autocommit,
@@ -55,6 +55,14 @@ async function history(second: "free" | "reclaim", pin = false): Promise<readonl
   const h = new Harness("strict", "memory", 2, undefined, { merges: { mode: "manual", fanIn: 2 } });
   const governor = new Governor(32 * MiB);
   Object.defineProperty(h, "governor", { value: governor });
+  // The owners the writer's queued growth names (#71 r3 P1: the engine's one figure).
+  const owners: LentHoldings[] = [];
+  const admitGroup = governor.admitGroup.bind(governor);
+  governor.admitGroup = (options) => {
+    if (options.holdsCredit !== undefined && options.owner !== undefined)
+      owners.push(options.owner);
+    return admitGroup(options);
+  };
   let merging = false,
     waits: string[] = [];
   WriteCredits.observeComplete = (step) => {
@@ -125,6 +133,10 @@ async function history(second: "free" | "reclaim", pin = false): Promise<readonl
       for (let i = 0; i < 300 && waits.length === 0; i++)
         await new Promise((resolve) => setTimeout(resolve, 10));
       expect(waits, "the merge waits in the governor").not.toEqual([]);
+      // Its growth names the writer's holdings by the figure the turn holder counts them by.
+      const named = owners.at(-1);
+      expect(named, "the queued growth names its owner").toBeDefined();
+      expect(named?.retained(0)).toBe(path.writerHoldings().retained(0));
       expect(await within(merge, 200), "the merge waits for its credit").toBe(PENDING);
       if (view !== null) {
         // #71 review P1: what the reader pins lies inside the writer's grants, which the writer

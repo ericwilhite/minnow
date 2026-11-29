@@ -2,7 +2,13 @@
  * The write owner's native accounts. A step receives already admitted credit, not a wrapper
  * allocation counter: storage may transfer a real buffer out through native takeFrom.
  */
-import type { Grant, HolderChain, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
+import type {
+  Grant,
+  HolderChain,
+  LentHoldings,
+  MemoryGovernor,
+  WaitingHoldings,
+} from "../memory/governor.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
 import { GrantClosedError, MemoryAdmissionError } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -205,6 +211,19 @@ export class WriteCredits {
    * feasibility includes them. Independently releasable query memory is not one of them. */
   bindOwnerHoldings(holdings: () => number): void {
     this.#ownerHoldings = holdings;
+  }
+
+  #owner: (() => LentHoldings) | null = null;
+  /**
+   * The owner's holdings as it lends them to a statement holding its turn (the engine's
+   * `writerHoldings`): its own queued growth names them (`NativeGrantGroupOptions.owner`), so a
+   * statement without the turn counts them by the same figure, beyond the owner's lifetime holding
+   * and the statement's pins (#71 r3 P1). Unbound, the growth names its accounts only.
+   */
+  bindOwner(owner: () => LentHoldings): void {
+    this.#owner = owner;
+    // Every holder growth of its chain holds them (a range cursor, a native root's growth).
+    this.holderChain.holdings = owner;
   }
 
   /** The bound permanent owner holdings, now (observation). */
@@ -794,6 +813,7 @@ export class WriteCredits {
           // it names nothing.
           ...(holdings === undefined
             ? {
+                ...(this.#owner === null ? {} : { owner: this.#owner() }),
                 returns: () =>
                   accounts.map((account, i) => ({
                     grant: account,

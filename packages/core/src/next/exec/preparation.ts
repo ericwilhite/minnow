@@ -331,6 +331,7 @@ export class PreparationGovernor implements MemoryGovernor {
         ...(options.signal === undefined ? {} : { signal: options.signal }),
         ...(options.holdsCredit === undefined ? {} : { holdsCredit: options.holdsCredit }),
         ...(options.returns === undefined ? {} : { returns: options.returns }),
+        ...(options.owner === undefined ? {} : { owner: options.owner }),
         ...(options.onLeave === undefined ? {} : { onLeave: options.onLeave }),
         ...(options.holdings === undefined
           ? this.#beside === null

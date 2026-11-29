@@ -80,6 +80,13 @@ export interface HolderChain {
   readonly kind: "writer" | "owner";
   /** Writer chain only: a writing transaction is open (set by the write engine). */
   transactionOpen: boolean;
+  /**
+   * The owner's holdings its holder growth holds while it waits, by the one figure it lends them
+   * by (`LentHoldings`; the write engine binds its `writerHoldings`). A queued holder of this chain
+   * that names no `owner` of its own counts them (a range cursor, a native root's or a statement
+   * step's growth); unbound, such a holder holds credit nobody named.
+   */
+  holdings?: () => LentHoldings;
   /** Ends the chain; its later holder growth is an invariant error. Idempotent. */
   close(): void;
 }
@@ -262,6 +269,48 @@ export interface LentHoldings {
   retained(pinned: number): number;
 }
 
+/** A queued holder as `Governor.#servable` reads it (`#holderSnapshot`). */
+interface HolderView {
+  readonly request: Request;
+  /** null: it named no `returns` (or its callback threw). */
+  readonly returns: readonly WorkReturn[] | null;
+  readonly owner: LentHoldings | null;
+}
+
+interface HolderSnapshot {
+  readonly holders: readonly HolderView[];
+  /** Each holder's place in `holders`. */
+  readonly index: ReadonlyMap<Request, number>;
+  /** Grants named by queued holders that no holder's owner covers: how many holders hold each. */
+  readonly named: ReadonlyMap<Grant, number>;
+  /** Each owner's `retained(pinned)`, by pin, read once per pass (null: it threw). */
+  readonly retained: Map<LentHoldings, Map<number, number | null>>;
+  /** Every grant a queued holder names or its owner holds. */
+  readonly covered: ReadonlySet<Grant>;
+  /** The walks of the queue (`Governor.#walk`) for statements that add only their own grants. */
+  readonly walks: Map<string, HolderWalk>;
+  /** Whether a throwing callback refuses its holder (the drain) or only counts it as unnamed. */
+  readonly refuse: boolean;
+}
+
+/** The state before one queued holder in a walk of the queue, without the statement's grants. */
+interface HolderStep {
+  readonly used: number;
+  readonly loaned: number;
+  readonly bytes: number;
+  readonly whole: boolean;
+  /** It holds credit nobody named and does not fit beside what is held now. */
+  readonly blockedNow: boolean;
+}
+
+/** A walk of the holder queue ahead of one request (`Governor.#walk`). */
+interface HolderWalk {
+  readonly steps: readonly HolderStep[];
+  /** After the last holder ahead. */
+  readonly used: number;
+  readonly loaned: number;
+}
+
 /** One grant queued holder growth holds, and what of it its work returns (`returns`). */
 export interface WorkReturn {
   readonly grant: Grant;
@@ -306,16 +355,26 @@ export interface NativeGrantGroupOptions {
    * Holder growth only: the grants this growth's work holds while it waits (it cannot release
    * them before it is served) and, of each, the bytes it returns once it is served and finishes
    * (a flush's or merge's accounts, above the floors the owner keeps). `servableNow` counts what
-   * every queued holder holds as kept until it is served, and credits each grant once however
-   * many queued requests name it. Without it the work holds and returns nothing it is counted for.
+   * a queued holder holds as kept until it is served, and credits each grant once however many
+   * queued requests name it. A holder that names neither this nor `owner` holds credit nobody
+   * named: `servableNow` lets nothing behind it count until it fits beside what is held now.
    */
   readonly returns?: () => readonly WorkReturn[];
+  /**
+   * Holder growth only: the owner's holdings its work holds while it waits, as the owner lends
+   * them to a statement holding its turn (`LentHoldings`: its grants, and `retained(pinned)`, what
+   * they keep beyond the owner's registered lifetime holding and a waiting statement's pins
+   * inside them). A waiting statement counts each owner once by that one figure, whether the
+   * owner is lent to it or holds it only through its queued growth (#71 r3 P1: the whole grants
+   * counted the lifetime holding and the pin twice).
+   */
+  readonly owner?: LentHoldings;
   /**
    * Called synchronously when the request leaves its queue (served, cancelled, refused or its
    * grant closed), before the drain goes on and before its promise settles: an owner's record of
    * its queued work leaves with it. If it throws when the request is served, the request is
-   * refused with that error (nothing was taken) and the drain goes on; when it leaves otherwise,
-   * the request's own reason stands.
+   * refused, typed (`GovernorCallbackError`; nothing was taken) and the drain goes on; when it
+   * leaves otherwise, the request's own reason stands.
    */
   readonly onLeave?: () => void;
 }
@@ -418,6 +477,10 @@ interface Request {
   readonly holdings: (() => WaitingHoldings) | null;
   /** `NativeGrantGroupOptions.returns`. */
   readonly returns?: () => readonly WorkReturn[];
+  /** `NativeGrantGroupOptions.owner`. */
+  readonly owner?: LentHoldings;
+  /** The holder chain of holder growth (`holdsCredit`). */
+  readonly chain?: HolderChain;
   /** `NativeGrantGroupOptions.onLeave`. */
   readonly onLeave?: () => void;
 }
@@ -795,8 +858,58 @@ export class Governor implements MemoryGovernor {
       );
   }
 
+  /**
+   * Has no side effects: a holder callback (`returns`, `owner.retained`) that throws here counts
+   * that holder as one that named nothing (conservative); the drain refuses it, typed.
+   */
   servableNow(own: WaitingHoldings, includesProgress = false, unasked = false): number {
-    return this.#servable(own, includesProgress, unasked, null);
+    return this.#servable(own, includesProgress, unasked, null, this.#holderSnapshot(false));
+  }
+
+  /**
+   * The queued holders as `#servable` reads them, once per pass over the waiting statements
+   * (#71 r3: reading every holder's callbacks again for each waiter cost the drain ten times
+   * more). `refuse`: a throwing callback refuses its holder (typed), as in the drain; else it
+   * counts as naming nothing.
+   */
+  #holderSnapshot(refuse: boolean): HolderSnapshot {
+    const holders: HolderView[] = [];
+    for (const request of [...this.#holders]) {
+      if (!this.#holders.includes(request)) continue;
+      let returns: readonly WorkReturn[] | null = null;
+      if (request.returns !== undefined)
+        try {
+          returns = request.returns();
+        } catch (error) {
+          if (refuse) {
+            this.#refuseFaulted(request, error, "returns");
+            continue;
+          }
+        }
+      // Its own owner, else its chain's (`HolderChain.holdings`).
+      let owner: LentHoldings | null = request.owner ?? null;
+      if (owner === null && request.chain?.holdings !== undefined)
+        try {
+          owner = request.chain.holdings();
+        } catch (error) {
+          if (refuse) {
+            this.#refuseFaulted(request, error, "holdings");
+            continue;
+          }
+        }
+      holders.push({ request, returns, owner });
+    }
+    const ownerGrants = new Set<Grant>();
+    for (const { owner } of holders)
+      for (const grant of owner?.grants ?? []) ownerGrants.add(grant);
+    // Grants named by queued holders that no owner covers, with the number of holders holding each.
+    const named = new Map<Grant, number>();
+    for (const { returns } of holders)
+      for (const { grant } of returns ?? [])
+        if (!ownerGrants.has(grant)) named.set(grant, (named.get(grant) ?? 0) + 1);
+    const covered = new Set<Grant>([...named.keys(), ...ownerGrants]);
+    const index = new Map(holders.map((view, at) => [view.request, at]));
+    return { holders, index, named, covered, retained: new Map(), walks: new Map(), refuse };
   }
 
   /**
@@ -804,116 +917,209 @@ export class Governor implements MemoryGovernor {
    * One pass over the holder growth queued ahead of it, in the drain's order and by the drain's
    * room rule (`roomShortfall`), from the state the statement could reach: every finite holder
    * released, and only the lifetime holdings and what the statement keeps still held.
+   *
+   * An owner's holdings (lent to the statement, or held by its queued growth: `owner`) count once,
+   * by the one figure the owner gives, `retained(pinned)`: its grants beyond its registered
+   * lifetime holding and beyond the statement's pins inside them, the loans inside it as loans. A
+   * served holder's work returns what it names of them; once the last queued holder of an owner
+   * the statement does not hold the turn of is served, the rest is free. A queued holder that
+   * names neither `returns` nor `owner` holds credit nobody named: nothing behind it counts until
+   * it fits beside what is held now (#71 r3 P2; a statement may be refused that would have been
+   * served, never left waiting).
    */
   #servable(
     own: WaitingHoldings,
     includesProgress: boolean,
     unasked: boolean,
     request: Request | null,
+    snapshot: HolderSnapshot,
   ): number {
-    let used = this.permanentBytes,
-      loaned = 0;
+    let ownUsed = 0,
+      ownLoaned = 0;
     for (const grant of new Set(own.grants))
       if (
-        grant instanceof GrantImpl &&
-        grant.governor === this &&
-        !grant.closed &&
+        this.#open(grant) &&
         !(unasked && grant.spillable) &&
         // Idle credit is not kept: the drain lets any request adopt it.
         !this.#idleCredit.has(grant)
       ) {
-        used += grant.held;
-        loaned += grant.loan;
+        ownUsed += grant.held;
+        ownLoaned += grant.loan;
       }
     const pinned = own.pinned?.() ?? 0;
-    // What the lent owner keeps beyond what the statement pins inside its grants (counted once),
-    // and the loans inside it: loans never count against the ordinary limit, as in the drain.
-    let lent = own.lent === undefined ? 0 : Math.max(0, own.lent.retained(pinned));
-    used += pinned + lent;
-    const lentGrants = new Set<Grant>(own.lent?.grants ?? []);
-    let lentLoans = 0;
-    for (const grant of lentGrants)
-      if (grant instanceof GrantImpl && grant.governor === this && !grant.closed)
-        lentLoans += grant.loan;
-    loaned += Math.min(lentLoans, lent);
-    const counted = new Set<Grant>([...own.grants, ...lentGrants]);
-    // Every queued holder holds what its work holds until it is served (hold-and-wait): kept,
-    // whoever the statement is. Each grant once.
-    const holders = [...this.#holders];
-    const returnsOf = new Map<Request, readonly WorkReturn[]>();
-    // Queued holders holding each such grant: it is free only once the last of them is served.
-    const holding = new Map<Grant, number>();
-    for (const holder of holders) {
-      const returns = this.#returnsOf(holder);
-      returnsOf.set(holder, returns);
-      for (const { grant } of returns) {
-        if (lentGrants.has(grant) || own.grants.includes(grant)) continue;
-        holding.set(grant, (holding.get(grant) ?? 0) + 1);
-        if (
-          !counted.has(grant) &&
-          grant instanceof GrantImpl &&
-          grant.governor === this &&
-          !grant.closed
-        ) {
-          counted.add(grant);
-          used += grant.held;
-          loaned += grant.loan;
-        }
+    // Without a lent owner, and keeping no grant a queued holder names, a statement only adds
+    // its own grants to the one walk of the holder queue its pin gives: read once per pass.
+    let walk: HolderWalk;
+    if (own.lent === undefined && !own.grants.some((grant) => snapshot.covered.has(grant))) {
+      const key = `${String(pinned)}:${String(request === null ? -1 : (snapshot.index.get(request) ?? -1))}`;
+      let known = snapshot.walks.get(key);
+      if (known === undefined) {
+        known = this.#walk(snapshot, pinned, undefined, [], request);
+        snapshot.walks.set(key, known);
       }
-    }
-    const state = { used, loaned, idle: 0 };
-    const most = () =>
+      walk = known;
+    } else walk = this.#walk(snapshot, pinned, own.lent, own.grants, request);
+    const most = (used: number, loaned: number) =>
       includesProgress
-        ? this.capBytes - state.used
-        : Math.min(
-            this.capBytes - state.used,
-            this.capBytes - this.reserveBytes - (state.used - state.loaned),
-          );
+        ? this.capBytes - used
+        : Math.min(this.capBytes - used, this.capBytes - this.reserveBytes - (used - loaned));
+    for (const step of walk.steps) {
+      const used = step.used + ownUsed,
+        loaned = step.loaned + ownLoaned;
+      if (
+        step.blockedNow ||
+        roomShortfall(this, { used, loaned, idle: 0 }, step.bytes, step.whole) > 0
+      )
+        return Math.min(0, most(used, loaned));
+    }
+    return most(walk.used + ownUsed, walk.loaned + ownLoaned);
+  }
+
+  #open(grant: Grant): grant is GrantImpl {
+    return grant instanceof GrantImpl && grant.governor === this && !grant.closed;
+  }
+
+  /**
+   * The walk of the holder queue ahead of `request` (`#servable`), without the statement's own
+   * grants (`ownGrants` are only left out of what the holders hold): the state before each
+   * holder, whether it holds credit nobody named and cannot fit beside what is held now, and the
+   * state after the last one.
+   */
+  #walk(
+    snapshot: HolderSnapshot,
+    pinned: number,
+    lent: LentHoldings | undefined,
+    ownGrants: readonly Grant[],
+    request: Request | null,
+  ): HolderWalk {
+    const open = (grant: Grant): grant is GrantImpl => this.#open(grant);
+    let used = this.permanentBytes + pinned,
+      loaned = 0;
+    // Each owner once: what it keeps beyond its lifetime holding and the statement's pins.
+    interface OwnerKept {
+      kept: number;
+      readonly loans: number;
+      loanedPart: number;
+      readonly lent: boolean;
+      holders: number;
+    }
+    const owners = new Map<object, OwnerKept>();
+    const ownerOfGrant = new Map<Grant, OwnerKept>();
+    const keyOf = (owner: LentHoldings): object => owner.grants[0] ?? owner;
+    const addOwner = (owner: LentHoldings, kept: number, isLent: boolean): OwnerKept => {
+      let loans = 0;
+      for (const grant of new Set(owner.grants)) if (open(grant)) loans += grant.loan;
+      const entry: OwnerKept = {
+        kept: Math.max(0, kept),
+        loans,
+        loanedPart: Math.min(loans, Math.max(0, kept)),
+        lent: isLent,
+        holders: 0,
+      };
+      owners.set(keyOf(owner), entry);
+      for (const grant of owner.grants) ownerOfGrant.set(grant, entry);
+      used += entry.kept;
+      loaned += entry.loanedPart;
+      return entry;
+    };
+    if (lent !== undefined) addOwner(lent, lent.retained(pinned), true);
+    const holderOwner = new Map<Request, OwnerKept>();
+    // A holder whose owner's figure threw: counted as one that named nothing.
+    const unnamed = new Set<Request>();
+    for (const { request: holder, owner } of snapshot.holders) {
+      if (owner === null) continue;
+      let entry = owners.get(keyOf(owner));
+      if (entry === undefined) {
+        let byPin = snapshot.retained.get(owner);
+        if (byPin === undefined)
+          snapshot.retained.set(owner, (byPin = new Map<number, number | null>()));
+        let kept = byPin.get(pinned);
+        if (kept === undefined) {
+          try {
+            kept = owner.retained(pinned);
+          } catch (error) {
+            kept = null;
+            if (snapshot.refuse) this.#refuseFaulted(holder, error, "owner");
+          }
+          byPin.set(pinned, kept);
+        }
+        if (kept === null) {
+          unnamed.add(holder);
+          continue;
+        }
+        entry = addOwner(owner, kept, false);
+      }
+      entry.holders += 1;
+      holderOwner.set(holder, entry);
+    }
+    // Named grants of no owner: held whole until the last queued holder holding them is served.
+    const counted = new Set<Grant>(ownGrants);
+    let holding: Map<Grant, number> | null = null;
+    for (const [grant] of snapshot.named) {
+      if (ownerOfGrant.has(grant) || counted.has(grant) || !open(grant)) continue;
+      counted.add(grant);
+      used += grant.held;
+      loaned += grant.loan;
+    }
     // Holder growth is served before any admission, FIFO (GOVERNOR-WAIT-POLICY): a head that
     // never fits blocks every request behind it, this one included. One that fits is served and
     // its work finishes, returning of each grant it holds the bytes it names: per grant the most
-    // any served work names, never their sum (two jobs naming one account return it once). A
-    // lent grant returns no more than the lent owner keeps for the statement; any other grant is
-    // free whole once the last queued holder holding it is served (nothing holds it then).
+    // any served work names, never their sum (two jobs naming one account return it once).
+    const steps: HolderStep[] = [];
     const credited = new Map<Grant, number>();
-    for (const ahead of holders) {
+    const now = { used: this.usedBytes, loaned: this.#loaned, idle: 0 };
+    for (const { request: ahead, returns, owner } of snapshot.holders) {
       if (ahead === request) break;
       if (!this.#holders.includes(ahead)) continue;
-      if (roomShortfall(this, state, ahead.bytes, ahead.includesProgress) > 0)
-        return Math.min(0, most());
-      for (const { grant, bytes } of returnsOf.get(ahead) ?? []) {
-        if (!(grant instanceof GrantImpl) || grant.governor !== this || grant.closed) continue;
+      steps.push({
+        used,
+        loaned,
+        bytes: ahead.bytes,
+        whole: ahead.includesProgress,
+        // It holds credit nobody named: it must fit beside what is held now.
+        blockedNow:
+          ((returns === null && owner === null) || unnamed.has(ahead)) &&
+          roomShortfall(this, now, ahead.bytes, ahead.includesProgress) > 0,
+      });
+      for (const { grant, bytes } of returns ?? []) {
+        if (!open(grant)) continue;
         const so = credited.get(grant) ?? 0;
-        const lentGrant = lentGrants.has(grant);
-        if (!lentGrant && !counted.has(grant)) continue;
-        let add = Math.max(0, Math.min(bytes, grant.held) - so);
-        if (lentGrant) add = Math.min(add, lent);
-        else {
-          const left = (holding.get(grant) ?? 0) - 1;
-          holding.set(grant, left);
-          // The last queued holder of it is served: the rest of it is free too, its loan with it.
-          if (left === 0) {
-            add = grant.held - so;
-            state.loaned -= grant.loan;
-          }
+        const entry = ownerOfGrant.get(grant);
+        if (entry !== undefined) {
+          const add = Math.min(Math.max(0, Math.min(bytes, grant.held) - so), entry.kept);
+          entry.kept -= add;
+          credited.set(grant, so + add);
+          used -= add;
+          // The loans inside what is still kept stay loans (#71 r3 P3: they lowered only `used`).
+          const part = Math.min(entry.loans, entry.kept);
+          loaned -= entry.loanedPart - part;
+          entry.loanedPart = part;
+          continue;
         }
-        if (lentGrant) lent -= add;
+        if (!counted.has(grant) || ownGrants.includes(grant)) continue;
+        let add = Math.max(0, Math.min(bytes, grant.held) - so);
+        holding ??= new Map(snapshot.named);
+        const left = (holding.get(grant) ?? 0) - 1;
+        holding.set(grant, left);
+        // The last queued holder of it is served: the rest of it is free too, its loan with it.
+        if (left === 0) {
+          add = grant.held - so;
+          loaned -= grant.loan;
+        }
         credited.set(grant, so + add);
-        state.used -= add;
+        used -= add;
+      }
+      // The last queued holder of an owner the statement does not hold the turn of: the rest of
+      // what it keeps is free.
+      const entry = holderOwner.get(ahead);
+      if (entry !== undefined && !entry.lent && --entry.holders === 0) {
+        used -= entry.kept;
+        loaned -= entry.loanedPart;
+        entry.kept = 0;
+        entry.loanedPart = 0;
       }
     }
-    return most();
-  }
-
-  /** A holder's `returns`, contained: a throw refuses that request (typed) and counts nothing. */
-  #returnsOf(holder: Request): readonly WorkReturn[] {
-    if (holder.returns === undefined) return [];
-    try {
-      return holder.returns();
-    } catch (error) {
-      this.#refuseFaulted(holder, error, "returns");
-      return [];
-    }
+    return { steps, used, loaned };
   }
 
   /** A request's `holdings`, contained: a throw refuses that request (typed); null then. */
@@ -972,15 +1178,20 @@ export class Governor implements MemoryGovernor {
    */
   #refuseAboveBound(): boolean {
     let refused = false;
+    // Read once, when a waiter with holdings is checked.
+    let snapshot: HolderSnapshot | null = null;
     for (const queue of [this.#holders, this.#admissions])
       for (const request of [...queue]) {
         if (request.holdings === null || request.pending.size > 0) continue;
         const holdings = this.#holdingsOf(request);
         if (holdings === null) {
           refused = true;
+          // A refusal changes the queue: the walks are read again.
+          snapshot = null;
           continue;
         }
-        const most = this.#servable(holdings, request.includesProgress, true, request);
+        snapshot ??= this.#holderSnapshot(true);
+        const most = this.#servable(holdings, request.includesProgress, true, request, snapshot);
         if (!queue.includes(request)) continue;
         if (request.bytes <= most) continue;
         this.#reject(
@@ -989,6 +1200,7 @@ export class Governor implements MemoryGovernor {
           new MemoryAdmissionError(request.label, request.bytes, Math.max(0, most)),
         );
         refused = true;
+        snapshot = null;
       }
     return refused;
   }
@@ -1358,7 +1570,13 @@ export class Governor implements MemoryGovernor {
           const most =
             holdings === undefined
               ? undefined
-              : this.#servable(holdings, request.includesProgress, false, request);
+              : this.#servable(
+                  holdings,
+                  request.includesProgress,
+                  false,
+                  request,
+                  this.#holderSnapshot(true),
+                );
           if (most !== undefined && demand() > most) {
             this.#reject(
               queue,
@@ -1609,6 +1827,7 @@ export class Governor implements MemoryGovernor {
         grant: null,
         label: options.label,
         spillable: options.spillable,
+        ...(options.holdsCredit === undefined ? {} : { chain: options.holdsCredit }),
       },
       options.signal,
     );
@@ -1669,6 +1888,8 @@ export class Governor implements MemoryGovernor {
         includesProgress: includesProgress === true,
         holdings: options.holdings ?? null,
         ...(options.returns === undefined ? {} : { returns: options.returns }),
+        ...(options.owner === undefined ? {} : { owner: options.owner }),
+        ...(options.holdsCredit === undefined ? {} : { chain: options.holdsCredit }),
         ...(options.onLeave === undefined ? {} : { onLeave: options.onLeave }),
       },
       signal,

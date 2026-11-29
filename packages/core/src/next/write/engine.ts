@@ -767,6 +767,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     },
   ) {
     this.#credits = credits;
+    // The owner's queued growth names its holdings by the figure a statement holding the turn
+    // counts them by: one function for what the writer keeps (#71 r3 P1).
+    credits.bindOwner(() => this.writerHoldings());
     this.#commitBuffers = commitBuffers;
     this.#columns = new ByteWriter(64 * 1024, commitBuffers, SMALL_COMMIT_BYTES);
     this.#body = new ByteWriter(64 * 1024, commitBuffers, SMALL_COMMIT_BYTES);

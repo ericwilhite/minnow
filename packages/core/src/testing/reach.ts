@@ -14000,4 +14000,9 @@ export const SERVABLE_QUEUE_REACH = [
   "loan on a lent grant",
   "owner keeps floors",
   "refusal confirmed by an unbounded replay",
+  // #71 r3: what the owner's one figure leaves out, and a holder naming nothing.
+  "lifetime holding inside the owner's account",
+  "statement's pin inside the owner's account",
+  "a queued holder naming nothing",
+  "refused behind a holder naming nothing",
 ] as const;

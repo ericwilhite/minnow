@@ -57,6 +57,14 @@ interface History {
   readonly turn?: boolean;
   readonly lentLoan?: number;
   readonly floor?: number;
+  /**
+   * #71 r3 dimensions: the owner's registered lifetime holding and the statement's pin, both
+   * inside the owner's first account (the owner's one figure leaves them out), and a job that
+   * names neither its returns nor its owner (credit nobody named).
+   */
+  readonly lifetime?: number;
+  readonly pinned?: number;
+  readonly unnamed?: number | null;
   readonly cancel:
     | { readonly kind: "none" }
     | { readonly kind: "before"; readonly job: number }
@@ -159,10 +167,31 @@ const r2History: fc.Arbitrary<History> = fc
     floor,
   }));
 
+/** #71 r3 dimensions on top of the r2 ones: lifetime and pin inside the first account, an unnamed job. */
+const r3History: fc.Arbitrary<History> = fc
+  .record({
+    base: r2History,
+    lifetime: fc.integer({ min: 0, max: 3 }),
+    pinned: fc.integer({ min: 0, max: 3 }),
+    unnamed: fc.option(fc.nat(2), { nil: null }),
+  })
+  .map(({ base, lifetime, pinned, unnamed }) => {
+    const first = base.accounts[0] ?? 0;
+    const inside = Math.min(first, lifetime + pinned);
+    const life = Math.min(lifetime, inside);
+    return {
+      ...base,
+      lifetime: life,
+      pinned: inside - life,
+      unnamed: unnamed !== null && unnamed < base.jobs.length ? unnamed : null,
+    };
+  });
+
 const history: fc.Arbitrary<History> = fc.oneof(
   { weight: 3, arbitrary: anyHistory },
   { weight: 1, arbitrary: cancelShaped },
   { weight: 3, arbitrary: r2History },
+  { weight: 3, arbitrary: r3History },
 );
 
 // ---- the shadow model (in units) ----
@@ -286,7 +315,12 @@ function predict(h: History): Predicted {
 
 /** Whether a history stays in the dimensions the shadow model covers (`predict`). */
 const modelled = (h: History) =>
-  h.turn !== false && (h.lentLoan ?? 0) === 0 && (h.floor ?? 0) === 0;
+  h.turn !== false &&
+  (h.lentLoan ?? 0) === 0 &&
+  (h.floor ?? 0) === 0 &&
+  (h.lifetime ?? 0) === 0 &&
+  (h.pinned ?? 0) === 0 &&
+  (h.unnamed ?? null) === null;
 
 async function run(
   h: History,
@@ -295,7 +329,13 @@ async function run(
 ) {
   const predicted = predict(h);
   const governor = new Governor(CAP);
-  const owner = new Owner(governor, (h.floor ?? 0) * UNIT, h.turn === false);
+  const owner = new Owner(
+    governor,
+    (h.floor ?? 0) * UNIT,
+    h.turn === false,
+    (h.lifetime ?? 0) * UNIT,
+    (h.pinned ?? 0) * UNIT,
+  );
   const statement = await take(governor, "statement", h.statement * UNIT);
   let loan: Loan | null = null;
   if (h.loan > 0) loan = await statement.borrow(h.loan * UNIT);
@@ -314,6 +354,19 @@ async function run(
   let decidedYet = false;
   let cancelledBefore = false;
   const cancelReason = () => new Error("cancelled");
+  // The job that names nothing: whether it left its queue, and whether, when the step was
+  // refused, it was queued and did not fit beside what was held then (the conservative default
+  // refuses what waits behind it, #71 r3 P2).
+  let unnamedLeft = false;
+  let unnamedBlocked = false;
+  // What the governor held when it last checked the step (its holdings are read synchronously,
+  // just before each decision): the refusal's moment.
+  let atCheck = { used: 0, unnamedQueued: false };
+  const unnamedSpec = h.unnamed === null || h.unnamed === undefined ? undefined : h.jobs[h.unnamed];
+  const loanedNow = (h.loan + (h.lentLoan ?? 0)) * UNIT;
+  const unnamedFits = (spec: Job, used: number) =>
+    used + spec.ask * UNIT <= CAP &&
+    (spec.progress || used - loanedNow + spec.ask * UNIT <= CAP - R * UNIT);
   const jobs = h.jobs.map((spec, job) => {
     const cancel = h.cancel;
     return owner.job(`job ${String(job)}`, spec.ask * UNIT, {
@@ -325,15 +378,14 @@ async function run(
           ? accounts
           : spec.returns.map((index) => accounts[index]).filter((grant) => grant !== undefined),
       signal: (stops[job] ?? new AbortController()).signal,
-      ...(cancel.kind === "during" && cancel.trigger === job && cancel.job !== job
-        ? {
-            onLeave: () => {
-              if (!decidedYet && stops[cancel.job]?.signal.aborted === false)
-                cancelledBefore = true;
-              stops[cancel.job]?.abort(cancelReason());
-            },
-          }
-        : {}),
+      ...(h.unnamed === job ? { named: false } : {}),
+      onLeave: () => {
+        if (h.unnamed === job) unnamedLeft = true;
+        if (cancel.kind === "during" && cancel.trigger === job && cancel.job !== job) {
+          if (!decidedYet && stops[cancel.job]?.signal.aborted === false) cancelledBefore = true;
+          stops[cancel.job]?.abort(cancelReason());
+        }
+      },
     });
   });
   await turn();
@@ -350,17 +402,32 @@ async function run(
       // Unbounded (the refusal oracle's replay): it waits until served, or stalls.
       ...(bounded
         ? {
-            holdings: () =>
-              h.turn === false
-                ? { grants: [statement] }
-                : { grants: [statement], lent: owner.lent },
+            holdings: () => {
+              atCheck = { used: governor.usedBytes, unnamedQueued: !unnamedLeft };
+              const pin = (h.pinned ?? 0) * UNIT;
+              const pinned = pin > 0 ? { pinned: () => pin } : {};
+              return h.turn === false
+                ? { grants: [statement], ...pinned }
+                : { grants: [statement], lent: owner.lent, ...pinned };
+            },
           }
         : {}),
     })
-    .then((grants) => {
-      for (const grant of grants) grant.close();
-      return "served";
-    }, failure);
+    .then(
+      (grants) => {
+        for (const grant of grants) grant.close();
+        return "served";
+      },
+      (error: unknown) => {
+        if (
+          unnamedSpec !== undefined &&
+          atCheck.unnamedQueued &&
+          !unnamedFits(unnamedSpec, atCheck.used)
+        )
+          unnamedBlocked = true;
+        return failure(error);
+      },
+    );
   const decided = await Promise.race([step, turn()]);
   decidedYet = true;
   for (const grant of finite) {
@@ -394,7 +461,7 @@ async function run(
   statement.close();
   await turn();
   for (const stop of stops) stop.abort(cancelReason());
-  const jobOutcomes = await Promise.all(jobs);
+  await Promise.all(jobs);
   owner.close();
   // Reach: from the model's inputs and the observed outcome.
   const queued = predicted.queued.map((job) => h.jobs[job]).filter((job) => job !== undefined);
@@ -415,14 +482,17 @@ async function run(
     if (h.turn === false) reach.reach("statement without the turn beside queued growth");
     if ((h.lentLoan ?? 0) > 0 && h.turn !== false) reach.reach("loan on a lent grant");
     if ((h.floor ?? 0) > 0) reach.reach("owner keeps floors");
+    if ((h.lifetime ?? 0) > 0) reach.reach("lifetime holding inside the owner's account");
+    if ((h.pinned ?? 0) > 0) reach.reach("statement's pin inside the owner's account");
+    if (h.unnamed !== null && h.unnamed !== undefined && predicted.queued.includes(h.unnamed))
+      reach.reach("a queued holder naming nothing");
   }
   return {
     predicted: predicted.outcome,
     actual,
     used: governor.usedBytes,
-    // A request the stall guard ended: without it, it would have waited forever.
-    stalled: [final, ...jobOutcomes].some((answer) => /stall/iu.test(answer)),
     cancelledBefore,
+    unnamedBlocked,
   };
 }
 
@@ -431,7 +501,6 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
     const reach = createReach("servable queue", SERVABLE_QUEUE_REACH);
     const quiet = createReach("servable queue (replays)", SERVABLE_QUEUE_REACH);
     quiet.beginHistory();
-    let replays = 0;
     Governor.stallAfterMs = 2_000;
     await fc.assert(
       fc.asyncProperty(history, async (h) => {
@@ -450,14 +519,17 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
         reach.beginHistory();
         const result = await run(h, reach);
         const context = JSON.stringify(h);
-        // Liveness: the step settles once the finite holders release.
-        expect(result.actual, `${context}: never left waiting`).not.toBe("still waiting");
+        // Liveness: the step settles once the finite holders release: served or refused (53200),
+        // never left waiting or ended by the stall guard.
+        expect(result.actual, `${context}: served or refused, never left waiting`).toMatch(
+          /^(served at once|served after release|refused at once|refused after a cancel)$/u,
+        );
         if (modelled(h)) expect(result.actual, context).toBe(result.predicted);
         // Zero false refusal, by replay (no shadow model): the same history with the step
         // unbounded must never be served; served, the refusal was false.
-        if (result.actual.startsWith("refused") && replays < 30) {
-          replays += 1;
-          Governor.stallAfterMs = 300;
+        if (result.actual.startsWith("refused")) {
+          // Every refusal is replayed (#71 r3), with no stall guard: served is served.
+          Governor.stallAfterMs = null;
           // The state the refusal judged: before a later cancel (refused at once), or with the
           // cancel that preceded it already made (refused after a cancel).
           const judged: History =
@@ -468,12 +540,15 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
               : h;
           const replay = await run(judged, quiet, false);
           Governor.stallAfterMs = 2_000;
-          // Served unbounded only after something stalled (the knot the refusal broke) still
-          // confirms it.
-          expect(
-            replay.stalled || !replay.actual.startsWith("served"),
-            `${context}: refused, yet served unbounded (${replay.actual})`,
-          ).toBe(true);
+          // Behind a holder that names nothing and did not fit beside what was held then, the
+          // refusal is the conservative default's (#71 r3 P2): a wait could have served it.
+          if (replay.actual.startsWith("served") && result.unnamedBlocked)
+            reach.reach("refused behind a holder naming nothing");
+          else
+            expect(
+              replay.actual.startsWith("served"),
+              `${context}: refused, yet served unbounded (${replay.actual})`,
+            ).toBe(false);
           reach.reach("refusal confirmed by an unbounded replay");
         }
         expect(result.used, "every byte returned").toBe(0);
@@ -481,4 +556,4 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
       { seed, numRuns: 1000 },
     );
     reach.assertReached();
-  }, 300_000);
+  }, 1_200_000);
