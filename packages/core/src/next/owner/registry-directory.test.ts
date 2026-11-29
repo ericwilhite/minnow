@@ -472,7 +472,13 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
         expect(deniedBuffers).toBe(0);
         reach.reach("denied before allocation");
       }),
-      { seed, numRuns: 12, examples: [[1], [2], [3], [4], [5], [6], [7], [8], [9]] },
+      {
+        seed,
+        // Examples count toward numRuns: every allocation construction makes, then 12 drawn
+        // from the seed (PR #55 review r2; at numRuns 12 allocations 13-17 were never failed).
+        numRuns: 1 + REGISTRY_DIRECTORY_LEAVES + 12,
+        examples: Array.from({ length: 1 + REGISTRY_DIRECTORY_LEAVES }, (_, k) => [k + 1]),
+      },
     );
     reach.assertReached();
   },
@@ -481,23 +487,25 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
 
 /**
  * The directory's charge is what it retains (memory/governor.ts "Accounting": bytes plus
- * OBJECT_OVERHEAD_BYTES per retained object; PR #55 review, P2): its control, and for each buffer
- * construction makes a Uint8Array view and its ArrayBuffer, plus one record per resident leaf. The
- * buffers are the path and one per leaf, the count the allocation property above walks.
+ * OBJECT_OVERHEAD_BYTES per retained object; PR #55 review, P2): its control, every view made
+ * while constructing it (Uint8Array or DataView), each distinct backing buffer, and one record per
+ * resident leaf. Views are counted where they are made, not inferred from the buffer count, so a
+ * view retained beside a leaf's bytes changes the expected charge (PR #55 review r2).
  */
 it("charges every buffer, view and leaf record it retains", () => {
-  const native = globalThis.Uint8Array;
-  const sizes: number[] = [];
-  vi.stubGlobal(
-    "Uint8Array",
+  const nativeBytes = globalThis.Uint8Array,
+    nativeView = globalThis.DataView;
+  const views: ArrayBufferView[] = [];
+  const counting = <T extends abstract new (...args: never[]) => ArrayBufferView>(native: T) =>
     new Proxy(native, {
       construct(target, args, newTarget) {
-        const made = Reflect.construct(target, args, newTarget) as Uint8Array;
-        sizes.push(made.byteLength);
+        const made = Reflect.construct(target, args, newTarget) as ArrayBufferView;
+        views.push(made);
         return made;
       },
-    }),
-  );
+    });
+  vi.stubGlobal("Uint8Array", counting(nativeBytes));
+  vi.stubGlobal("DataView", counting(nativeView));
   let directory: RegistryDirectory;
   try {
     directory = new RegistryDirectory(
@@ -507,14 +515,16 @@ it("charges every buffer, view and leaf record it retains", () => {
       new AbortController().signal,
     );
   } finally {
-    vi.stubGlobal("Uint8Array", native);
+    vi.stubGlobal("Uint8Array", nativeBytes);
+    vi.stubGlobal("DataView", nativeView);
   }
-  expect(sizes, "the path buffer and one buffer per resident leaf").toHaveLength(
+  const buffers = new Set(views.map((view) => view.buffer));
+  expect(buffers.size, "the path buffer and one buffer per resident leaf").toBe(
     1 + REGISTRY_DIRECTORY_LEAVES,
   );
   const retained =
-    sizes.reduce((sum, bytes) => sum + bytes, 0) +
-    OBJECT_OVERHEAD_BYTES * (2 * sizes.length + REGISTRY_DIRECTORY_LEAVES);
+    [...buffers].reduce((sum, buffer) => sum + buffer.byteLength, 0) +
+    OBJECT_OVERHEAD_BYTES * (views.length + buffers.size + REGISTRY_DIRECTORY_LEAVES);
   expect(REGISTRY_DIRECTORY_BYTES).toBe(REGISTRY_CONTROL_BYTES + retained);
   void directory.close();
 });

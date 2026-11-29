@@ -42,6 +42,8 @@ it("a trigger UPDATE's registry work per row stays within the resident leaves", 
     ) as Record<keyof typeof REGISTRY_DIRECTORY_WORK, number>;
     // The trigger really ran through the registry.
     expect(perRow.flushes, "the statement used the registry directory").toBeGreaterThan(0);
+    // The update touches more blocks than stay resident, so some misses read a written block back.
+    expect(perRow.leafRereads, "evicted written blocks are read back").toBeGreaterThan(0);
     expect((await db.query("SELECT count(*) AS n FROM mirror WHERE v LIKE 'y%'")).rows()).toEqual([
       { n: updated },
     ]);

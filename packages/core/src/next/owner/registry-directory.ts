@@ -38,7 +38,7 @@ interface Leaf {
 export const REGISTRY_DIRECTORY_WORK = {
   /** A record block whose leaf was not resident. */
   leafMisses: 0,
-  /** Misses of a block resident before and evicted (the rest are blocks used for the first time). */
+  /** Misses read back from the spill file: the block was written out before it was evicted. */
   leafRereads: 0,
   /** Dirty leaves written out (each appends the leaf and its root-to-leaf path). */
   flushes: 0,
