@@ -69,6 +69,13 @@ export type EngineInput = OpenWritePathInput & {
   /** Permanent grants the owner already holds beside this engine (scratch control). Bound
    * before the write minimum is admitted, so open, load and recovery growth count them. */
   readonly ownerHoldings?: () => number;
+  /**
+   * Grants the caller keeps through the owner minimum's wait and drops after open (an import's
+   * funding during its reopen): the minimum's precheck counts them and its bound names them.
+   */
+  readonly ownerKept?: () => readonly Grant[];
+  /** Ends the owner minimum's wait when it aborts; an admission that fits at once is served. */
+  readonly waitSignal?: AbortSignal;
   readonly tuning?: {
     readonly memtableRows?: number;
     /** Tests: actual buffer ownership, independent of the governor charge. */
@@ -264,6 +271,7 @@ import {
   GroupDeletes,
   groupDeletions,
   ReaderRegistry,
+  ViewPinSpace,
   type Shared,
   type TableView,
   type WriteState,
@@ -539,6 +547,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly ledger: RequestLedger;
   readonly sequences: Sequences;
   readonly shared: Shared;
+  /** What views' pins keep, by identity (`Shared.pins`): the writer's holdings name it. */
+  #pins!: ViewPinSpace;
   readonly keys: KeyBatch;
   /** Reused per commit: inserted column bytes, then the encoded body. */
   readonly #columns: ByteWriter;
@@ -870,22 +880,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.sequences.restore(sequenceId, reservedThrough, root.globalLsn);
     this.keys = new KeyBatch(grant);
     const space = input.space;
+    // A reader closing can release what only older readers kept (a dropped table's memtables,
+    // retired run readers): wake reclaim for it, as any transition that frees credit does.
+    const readers = new ReaderRegistry(
+      () => {
+        this.#nativeProgress();
+        this.#reclaimable();
+      },
+      // What readers keep from release changed (one closed, or a hold was added): a waiting
+      // request's bound changed with it, whatever the writer is doing (`#readersChanged`).
+      () => this.#readersChanged(),
+    );
     this.shared = {
       governor: input.governor,
       holderChain: credits.holderChain,
       space,
       budget: grant,
-      // A reader closing can release what only older readers kept (a dropped table's memtables,
-      // retired run readers): wake reclaim for it, as any transition that frees credit does.
-      readers: new ReaderRegistry(
-        () => {
-          this.#nativeProgress();
-          this.#reclaimable();
-        },
-        // What readers keep from release changed (one closed, or a hold was added): a waiting
-        // request's bound changed with it, whatever the writer is doing (`#readersChanged`).
-        () => this.#readersChanged(),
-      ),
+      readers,
+      pins: (this.#pins = new ViewPinSpace(readers, (states) => this.#blockedStateBytes(states))),
       pinState: (state, label) => this.#pinState(state, label),
       blockedStateBytes: (states) => this.#blockedStateBytes(states),
       runReader: (ref) => this.#runReader(ref),
@@ -971,6 +983,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       },
       input.options.signal,
       holdings,
+      undefined,
+      {
+        ...(input.ownerKept === undefined ? {} : { kept: input.ownerKept }),
+        ...(input.waitSignal === undefined ? {} : { waitSignal: input.waitSignal }),
+      },
     );
     const grant = credits.rows;
     const metadataGrant = credits.metadata;
@@ -3330,6 +3347,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   writerHoldings(): LentHoldings {
     const credits = this.#credits;
     return {
+      // Its readers' holds and state pins are retired rows, run readers and roots it holds.
+      pins: this.#pins,
       grants: credits.grants(),
       retained: (pinned) => {
         const queued = credits.queuedGrowth;

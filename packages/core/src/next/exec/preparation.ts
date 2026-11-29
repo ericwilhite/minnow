@@ -61,6 +61,27 @@ export class PreparationWouldWait extends Error {
   }
 }
 
+/**
+ * Whether a request reports what it keeps, so the facade may add the statement's holdings
+ * (`besides`) to it: any admission, or holder growth naming `returns`, `owner` or `nameless`.
+ * Holder growth that reports nothing goes to the governor as it is, where test builds refuse it
+ * (`MINNOW_REQUIRE_HOLDER_REPORTS`, #71 r6 P3: supplied with the query's holdings, the check
+ * never saw it).
+ */
+function reportsItself(options: {
+  readonly holdsCredit?: unknown;
+  readonly returns?: unknown;
+  readonly owner?: unknown;
+  readonly nameless?: true;
+}): boolean {
+  return (
+    options.holdsCredit === undefined ||
+    options.returns !== undefined ||
+    options.owner !== undefined ||
+    options.nameless === true
+  );
+}
+
 export class PreparationGovernor implements MemoryGovernor {
   #credit: Grant | null = null;
   #preparing = true;
@@ -240,7 +261,7 @@ export class PreparationGovernor implements MemoryGovernor {
     const grant = this.tryAdmit(options);
     if (grant !== null) return Promise.resolve(grant);
     if (this.#holdsNothing()) {
-      const beside = options.holdings ?? this.#beside;
+      const beside = options.holdings ?? (reportsItself(options) ? this.#beside : null);
       // Served, it is adopted a turn later: a cancel in between returns the grant, never hands it
       // to a caller that stopped waiting.
       const adopt = (admitted: Grant | undefined): Grant => {
@@ -335,7 +356,7 @@ export class PreparationGovernor implements MemoryGovernor {
         ...(options.owner === undefined ? {} : { owner: options.owner }),
         ...(options.onLeave === undefined ? {} : { onLeave: options.onLeave }),
         ...(options.holdings === undefined
-          ? this.#beside === null
+          ? this.#beside === null || !reportsItself(options)
             ? {}
             : { holdings: this.#beside }
           : { holdings: options.holdings }),
@@ -430,6 +451,9 @@ export class PreparationGovernor implements MemoryGovernor {
   /** The reservation is installed: release the unused credit and pass admissions through. */
   finish(): void {
     this.#preparing = false;
+    // Never read again (a finished facade passes every request through): what it reaches, its
+    // whole execution, must not live as long as whatever still holds the facade (#71 r6 perf).
+    this.#beside = null;
     this.#forget();
     this.#credit?.close();
     this.#credit = null;

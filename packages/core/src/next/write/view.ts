@@ -74,7 +74,13 @@ import type { GroupDirectory } from "./groups.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
 import type { KeyDelta } from "./key-hash.js";
 import type { RunEntry, RunReader } from "./runs.js";
-import { groupDeletions, type Shared, type TableView, type WriteState } from "./state.js";
+import {
+  groupDeletions,
+  type Shared,
+  type TableView,
+  type ViewPins,
+  type WriteState,
+} from "./state.js";
 import { need, byteString } from "./bytes.js";
 
 const settle = <T, R>(
@@ -1161,6 +1167,16 @@ export class SnapshotImpl implements Snapshot {
       this.shared.readers.blockedBytes([this.#reader]) +
       (this.shared.blockedStateBytes?.([this.state]) ?? 0)
     );
+  }
+  /** `Snapshot.pinSet`: its reader and its state, in its engine's pin space. */
+  pinSet(): ViewPins {
+    return this.#pinReleased
+      ? this.shared.pins.of([], [])
+      : this.shared.pins.of([this.#reader], [this.state]);
+  }
+  /** Its pin is released: it keeps nothing from release any more. */
+  get pinReleased(): boolean {
+    return this.#pinReleased;
   }
   #releasePin(): void {
     if (this.#pinReleased) return;

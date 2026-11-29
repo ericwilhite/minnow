@@ -45,16 +45,22 @@ export class Owner {
     readonly idleRelease = false,
     /** Its registered lifetime holding (`registerPermanent`), inside its first grant. */
     readonly lifetime = 0,
-    /** A waiting statement's pin inside its first grant (rows kept for the statement's snapshot). */
-    readonly pinned = 0,
+    /** The waiting statements' pins inside its first grant (rows kept for their snapshots). */
+    pinned = 0,
   ) {
+    this.#pinned = pinned;
     this.chain = governor.openHolderChain("writer", "writer");
     this.#unregister =
       lifetime > 0 ? governor.registerPermanent(() => lifetime, "owner lifetime") : null;
   }
-  /** What its first grant keeps whatever its work does: the lifetime holding and the pin. */
+  /** The pins inside its first grant: a statement holder's goes once it leaves (`job`'s `pin`). */
+  #pinned: number;
+  get pinned(): number {
+    return this.#pinned;
+  }
+  /** What its first grant keeps whatever its work does: the lifetime holding and the pins. */
   #keep(grant: Grant): number {
-    return grant === this.grants[0] ? this.lifetime + this.pinned : 0;
+    return grant === this.grants[0] ? this.lifetime + this.#pinned : 0;
   }
   async account(label: string, bytes: number): Promise<Grant> {
     const grant = await take(this.governor, label, bytes);
@@ -87,11 +93,15 @@ export class Owner {
       /** A statement step's report instead (`holdings`): it keeps what it grows and returns
        * nothing of the owner's accounts; the owner's holdings are lent to its statement. */
       readonly holdings?: () => WaitingHoldings;
+      /** Its statement's pin inside the first grant: retired once it leaves (its statement goes
+       * on and closes its snapshot, or ends). */
+      readonly pin?: number;
     } = {},
   ): Promise<string> {
     const returns = options.returns ?? [];
     this.#pending += 1;
     const settled = () => {
+      this.#pinned -= options.pin ?? 0;
       this.#pending -= 1;
       if (this.idleRelease && this.#pending === 0)
         for (const grant of this.grants)

@@ -2,7 +2,13 @@
  * Replacement runs only under OwnerServer's exclusive snapshot barrier. */
 import type { StorageBackend, OwnerLease, StoreSession } from "../storage/contract.js";
 import { DATA_ALIGN } from "../storage/contract.js";
-import { holderChain, type MemoryGovernor, type Grant } from "../memory/governor.js";
+import {
+  endWaitOn,
+  holderChain,
+  MemoryAdmissionError,
+  type MemoryGovernor,
+  type Grant,
+} from "../memory/governor.js";
 import type { ExtentSpace } from "../storage/extents.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
@@ -19,6 +25,19 @@ import { composeEngine, type CatalogOwnerEngine } from "./compose.js";
 import type { StatementPlanner } from "./planner.js";
 import { SNAPSHOT_TRANSFER_BYTES } from "./snapshot-api.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
+
+/**
+ * The snapshot was published, but its caller cancelled while the owner's reopen waited for memory
+ * (SQLSTATE 53200): the owner steps down unopened, and a fresh open sees the imported database.
+ */
+function publishedUnopened(cause: unknown): MemoryAdmissionError {
+  const error = new MemoryAdmissionError("native owner reopen after a published import", 0, 0);
+  error.message =
+    "The snapshot import was published, but it was cancelled while the owner's reopen waited " +
+    "for memory: open the database again to see the imported data";
+  Object.defineProperty(error, "cause", { value: cause, configurable: true, writable: true });
+  return error;
+}
 
 export interface NativeOwnerOptions {
   readonly backend: StorageBackend;
@@ -67,23 +86,30 @@ export async function openNativeOwnerEngine(
       await io?.close();
     }
   };
-  /** `kept`: grants the caller still holds through the startup wait (an import's transport). */
-  const reopen = async (kept: readonly Grant[] = []) => {
+  /**
+   * `kept`: grants the caller still holds through both startup waits (an import's funding: its
+   * transport, and its spool copy and source credit until the spool owns them). `signal` ends a
+   * wait, never an admission that fits at once (`endWaitOn`).
+   */
+  const reopen = async (kept: readonly Grant[] = [], signal?: AbortSignal) => {
     await closeStorage();
     session = await backend.open(lease);
     // The owner's scratch control grant stays held through this wait. Reopen is exclusive owner
     // work (the old write path is closed): an owner holder chain.
     const reopening = holderChain(governor, "native owner startup");
     try {
-      startup = await governor.admit({
-        label: "native owner startup",
-        minimumBytes: 8 << 20,
-        spillable: true,
-        holdsCredit: reopening,
-        // Its scratch control is a registered permanent holding, which every bound counts already:
-        // the wait keeps nothing else but what its caller holds (an import's transport grant).
-        holdings: () => ({ grants: kept }),
-      });
+      startup = await endWaitOn(signal, (wait) =>
+        governor.admit({
+          label: "native owner startup",
+          minimumBytes: 8 << 20,
+          spillable: true,
+          holdsCredit: reopening,
+          // Its scratch control is a registered permanent holding, which every bound counts
+          // already: the wait keeps nothing else but what its caller holds (`kept`).
+          holdings: () => ({ grants: kept }),
+          ...(wait === undefined ? {} : { signal: wait }),
+        }),
+      );
     } finally {
       reopening.close();
     }
@@ -100,6 +126,8 @@ export async function openNativeOwnerEngine(
       options: input.options ?? { durability: "strict" },
       // The owner's scratch control is held before and during open and recovery.
       ownerHoldings: () => spillCredit.held,
+      ownerKept: () => kept,
+      ...(signal === undefined ? {} : { waitSignal: signal }),
     });
     startup.release(startup.held - startup.allocated - startup.loaned);
     path = await opening;
@@ -129,6 +157,7 @@ export async function openNativeOwnerEngine(
       // Server has drained all sessions, pins and output pools. Close maintenance too.
       const previousId = path.databaseId;
       let archive: Awaited<ReturnType<typeof spoolSnapshotInput>> | undefined;
+      let published = false;
       let failure: { error: unknown } | undefined;
       let recoveryFailure: { error: unknown } | undefined;
       let cleanupFailure: { error: unknown } | undefined;
@@ -173,6 +202,7 @@ export async function openNativeOwnerEngine(
               FIXED_CACHE_BYTES,
           },
         );
+        published = true;
       } catch (error) {
         failure = { error };
       } finally {
@@ -189,12 +219,17 @@ export async function openNativeOwnerEngine(
         } finally {
           // Publication failure is indeterminate. Read physical slots; never keep the old path.
           try {
-            // The import's transport grant is still held through this reopen's wait.
-            await reopen([funding.transport]);
+            // The import's funding is still held through this reopen's waits (#71 r6 P1): its
+            // transport, and its spool credit if the spool never took it. After publication a
+            // cancellation ends a wait there, never a reopen that fits at once; before it, the
+            // reopen recovers the old data in place, whatever the signal.
+            await reopen([funding.transport, ...funding.work], published ? signal : undefined);
           } catch (error) {
+            // Cancelled while the reopen waited for memory, after publication: typed, saying so.
+            const ended = published && signal.aborted ? publishedUnopened(error) : error;
             operations.fatal = true;
-            operations.fatalError = error;
-            recoveryFailure = { error };
+            operations.fatalError = ended;
+            recoveryFailure = { error: ended };
           }
         }
       }

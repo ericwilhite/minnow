@@ -13981,6 +13981,22 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
 ] as const;
 
 /**
+ * The serving-order property (next/memory/serving-orders-generated.test.ts, #71 r6 review): two
+ * queued holders and two waiting statements over a writer account whose pins are sets of
+ * regions, checked against an exact FIFO oracle.
+ */
+export const SERVING_ORDER_REACH = [
+  "the FIFO order finishes",
+  "the FIFO order finishes beside two owners",
+  "the FIFO order finishes with one region in both pins",
+  "a holder's pin retired at its service, the owner's work queued",
+  "a holder's sole pin retired at its service, its owner freed",
+  "pins reported as figures, exactly",
+  "the FIFO order does not finish",
+  "a statement refused",
+] as const;
+
+/**
  * GOVERNOR-WAIT-POLICY point 5 over the governor's real holder queue
  * (next/memory/servable-queue-generated.test.ts): the step's four outcomes, and the queue shapes
  * #71's review found unreached by synthetic work records.
@@ -14013,4 +14029,6 @@ export const SERVABLE_QUEUE_REACH = [
   "a queued holder reporting nameless",
   // #71 r5 X1: a statement holder's pin inside the owner's account, beside the owner's queued work.
   "a statement holder's pin inside the owner beside its queued work",
+  // #71 r6 P1: an import's reopen keeping its funding through its wait, at the fit boundary.
+  "a reopen holder keeping its caller's grant at the boundary",
 ] as const;

@@ -81,6 +81,14 @@ interface History {
    */
   readonly holderGrant?: number;
   readonly holderPin?: number;
+  /**
+   * #71 r6 P1, the import's reopen: the "permanent only" holder's caller keeps a grant through
+   * its wait (`keptGrant`, in units: an import's transport and spool credit), named by its
+   * holdings and released once it is served, and the holder asks `standaloneAsk` units (default
+   * 1), at the boundary of what fits beside that grant.
+   */
+  readonly keptGrant?: number;
+  readonly standaloneAsk?: number;
   readonly cancel:
     | { readonly kind: "none" }
     | { readonly kind: "before"; readonly job: number }
@@ -257,8 +265,46 @@ const x1Shaped: fc.Arbitrary<History> = fc
     } satisfies History;
   });
 
+/**
+ * #71 r6 P1 import-shaped (units, ordinary C − R = 35): a reopen holder on an owner chain keeping
+ * its caller's grant (`keptGrant`), asking what fits beside it exactly (`over` 0) or one unit
+ * more (`over` 1), behind a finite holder; the owner's work and the statement's step behind it.
+ * One unit more never fits while the grant is kept: the step behind it is refused, never left
+ * waiting. Exactly at the boundary, both are served once the finite holder goes.
+ */
+const importShaped: fc.Arbitrary<History> = fc
+  .record({
+    account: fc.integer({ min: 1, max: 4 }),
+    statement: fc.integer({ min: 1, max: 3 }),
+    kept: fc.integer({ min: 1, max: 3 }),
+    over: fc.integer({ min: 0, max: 1 }),
+    step: fc.integer({ min: -1, max: 1 }),
+  })
+  .map(({ account, statement, kept, over, step }) => {
+    const ask = C - R - statement - account - kept + over;
+    return {
+      statement,
+      loan: 0,
+      accounts: [account],
+      finite: [Math.max(1, C - R - statement - account - kept - ask + 1)],
+      jobs: [{ ask: 1, progress: false, returns: [0] }],
+      step: { bytes: C - R - statement - account + step, progress: false },
+      cancel: { kind: "none" },
+      turn: true,
+      lentLoan: 0,
+      floor: 0,
+      lifetime: 0,
+      pinned: 0,
+      unnamed: 0,
+      report: "permanent only",
+      keptGrant: kept,
+      standaloneAsk: ask,
+    } satisfies History;
+  });
+
 const history: fc.Arbitrary<History> = fc.oneof(
   { weight: 1, arbitrary: x1Shaped },
+  { weight: 1, arbitrary: importShaped },
   { weight: 3, arbitrary: anyHistory },
   { weight: 1, arbitrary: cancelShaped },
   { weight: 3, arbitrary: r2History },
@@ -387,7 +433,8 @@ function predict(h: History): Predicted {
 /** What a history's own holder ("kept bytes") keeps before it queues, in units. */
 const standaloneUnits = (h: History) =>
   (h.unnamed !== null && h.unnamed !== undefined && h.report === "kept bytes" ? 1 : 0) +
-  (h.holderGrant ?? 0);
+  (h.holderGrant ?? 0) +
+  (h.keptGrant ?? 0);
 
 /** Whether a history stays in the dimensions the shadow model covers (`predict`). */
 const modelled = (h: History) =>
@@ -453,26 +500,36 @@ async function run(
       : null;
   const keptInput =
     unnamedAt !== null && report === "kept bytes" ? await take(governor, "kept input", UNIT) : null;
+  // The reopen's caller's grant (an import's funding), kept through the holder's wait.
+  const keptGrant =
+    unnamedAt !== null && report === "permanent only" && (h.keptGrant ?? 0) > 0
+      ? await take(governor, "caller's kept grant", (h.keptGrant ?? 0) * UNIT)
+      : null;
   const queueStandalone = (kind: "kept bytes" | "permanent only", spec: Job) => {
     const bytes = kind === "kept bytes" ? keptInput : null;
+    const kept = kind === "permanent only" ? keptGrant : null;
     standalone.push(
       governor
         .admitGroup({
           label: `standalone ${kind}`,
-          grants: [{ label: kind, minimumBytes: UNIT, spillable: false }],
+          grants: [{ label: kind, minimumBytes: (h.standaloneAsk ?? 1) * UNIT, spillable: false }],
           holdsCredit: standaloneChain,
           ...(spec.progress ? { includesProgress: true } : {}),
           holdings: () =>
-            bytes === null ? { grants: [] } : { grants: [], pinned: () => bytes.held },
+            bytes !== null
+              ? { grants: [], pinned: () => bytes.held }
+              : { grants: kept === null ? [] : [kept] },
         })
         .then(
           (grants) => {
             for (const grant of grants) grant.close();
             bytes?.close();
+            kept?.close();
             return "served";
           },
           (error: unknown) => {
             bytes?.close();
+            kept?.close();
             return failure(error);
           },
         ),
@@ -481,13 +538,15 @@ async function run(
   // How the job at `unnamed` reports, for every kind (typed: a new kind needs its builder here).
   const reportBy: Record<
     HolderReport,
-    (spec: Job) => { named?: false; holdings?: () => WaitingHoldings }
+    (spec: Job) => { named?: false; holdings?: () => WaitingHoldings; pin?: number }
   > = {
     "owner work": () => ({}),
     nameless: () => ({ named: false }),
     "held grants and a lent owner": () => {
       const pin = (h.holderPin ?? 0) * UNIT;
       return {
+        // Its statement's pin leaves the owner's account once it leaves.
+        ...(pin > 0 ? { pin } : {}),
         holdings: () => ({
           grants: holderGrant === null ? [] : [holderGrant],
           lent: owner.lent,
@@ -645,6 +704,8 @@ async function run(
   if (h.cancel.kind === "during" && predicted.queued.includes(h.cancel.trigger))
     reach.reach("cancel during a drain");
   for (const state of SERVABLE_QUEUE_REACH) if (state === actual) reach.reach(state);
+  if ((h.keptGrant ?? 0) > 0 && report === "permanent only" && h.finite.length > 0)
+    reach.reach("a reopen holder keeping its caller's grant at the boundary");
   if (queued.length > 0) {
     if (h.turn === false) reach.reach("statement without the turn beside queued growth");
     if ((h.lentLoan ?? 0) > 0 && h.turn !== false) reach.reach("loan on a lent grant");

@@ -1691,7 +1691,9 @@ and the owner import it directly.
   commit, with neither able to move. Test: `testing/holder-chain-invariant.test.ts`. Readers are not holders: query preparation waits only while holding
   nothing (the preparation credit, below), since readers each retaining a source recipe while
   waiting could otherwise wait on each other. A statement never waits for what it could never get
-  beside its own holdings and what its writer keeps while it holds the turn: its fixed buffers
+  beside its own holdings (its grants, and the pins of every live view it made, `view`,
+  `current()` and `readOwn()`, counted by identity) and what its writer keeps while it holds the
+  turn, with the queue ahead of it served FIFO: its fixed buffers
   and a preparation restart carry that bound (`servableNow`, `NativeGrantGroupOptions.holdings`)
   and are refused with 53200 above it, before they wait or when the writer's own work ends and
   its holdings are exact, and a restart waits for its measured need, never a doubled credit
@@ -5288,7 +5290,10 @@ transactions, and spools one-shot input to exclusive scratch. The replayable nat
 publishes only after the footer and checksums. Scratch, frames and native metadata stay
 charged. It recovers the physical root slots before answering, including after cancellation,
 quota or an indeterminate publication error. A recovered new incarnation proves publication;
-late cancellation can therefore finish successfully. Failed unpublished imports preserve the
+late cancellation can therefore finish successfully. Cancellation still ends a reopen that waits
+for memory: after publication that ends with SQLSTATE 53200 saying the snapshot was published, and
+a fresh open sees it. The reopen keeps the import's funding through its waits and counts it, so
+one that could never fit is refused at once (memory/README.md "Holder inventory"). Failed unpublished imports preserve the
 old data. Unrecoverable native recovery steps the owner down and releases its lease.
 
 Successful replacement ends every old connection with `MINNOW_DATABASE_REPLACED`; open a

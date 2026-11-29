@@ -14,6 +14,7 @@ import type { Held } from "../format/reachable.js";
 import type { ByteBudget } from "../storage/extents.js";
 import type { Memtable } from "./memtable.js";
 import type { RunReader } from "./runs.js";
+import type { PinSet, PinSpace } from "../memory/governor.js";
 
 /**
  * Deletions of rows in durable groups: group id → position → seq. One instance per table for the
@@ -191,6 +192,49 @@ export class ReaderRegistry {
   }
 }
 
+/** Views' pins by identity (`ViewPinSpace`): their readers and their pinned states. */
+export interface ViewPins extends PinSet {
+  readonly readers: readonly number[];
+  readonly states: readonly WriteState[];
+}
+
+/**
+ * One write engine's pins as a governor `PinSpace`: what its readers' holds and its state pins
+ * keep from release, each held object once, however many views keep it
+ * (`ReaderRegistry.blockedBytes`, `Shared.blockedStateBytes`). The writer's holdings name it
+ * (`LentHoldings.pins`): its readers' holds and state pins are memory the writer's accounts hold.
+ */
+export class ViewPinSpace implements PinSpace {
+  constructor(
+    readonly readers: ReaderRegistry,
+    readonly stateBytes: ((states: Iterable<WriteState>) => number) | undefined,
+  ) {}
+
+  of(readers: readonly number[], states: readonly WriteState[]): ViewPins {
+    return { space: this, readers, states };
+  }
+
+  /** Several sets of this space as one (a statement's views); sets of another space are left out. */
+  join(sets: Iterable<PinSet | undefined>): ViewPins {
+    const readers: number[] = [];
+    const states: WriteState[] = [];
+    for (const set of sets) {
+      if (set?.space !== this) continue;
+      const pins = set as ViewPins;
+      for (const reader of pins.readers) readers.push(reader);
+      for (const state of pins.states) states.push(state);
+    }
+    return this.of(readers, states);
+  }
+
+  union(sets: readonly PinSet[]): number {
+    const pins =
+      sets.length === 1 && sets[0]?.space === this ? (sets[0] as ViewPins) : this.join(sets);
+    if (pins.readers.length === 0 && pins.states.length === 0) return 0;
+    return this.readers.blockedBytes(pins.readers) + (this.stateBytes?.(pins.states) ?? 0);
+  }
+}
+
 /** What snapshots and readers share: the space, caches of decoded metadata, the write path's budget. */
 export interface Shared {
   readonly governor: import("../memory/governor.js").MemoryGovernor;
@@ -200,6 +244,8 @@ export interface Shared {
   /** The write path's own budget for resident metadata and short leases. */
   readonly budget: ByteBudget;
   readonly readers: ReaderRegistry;
+  /** What views' pins keep, by identity (`ViewPinSpace`). */
+  readonly pins: ViewPinSpace;
   /**
    * An extent-space pin on the root of `state`, shared by every view of that state (refcounted:
    * the space pin is taken once per state and released with the last view).

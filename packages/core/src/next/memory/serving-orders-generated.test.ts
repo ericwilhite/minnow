@@ -1,0 +1,326 @@
+/**
+ * Generated serving orders against an exact oracle (#71 r6 review, the reviewer's brute force
+ * `orders.test.ts` as a seeded property): two queued holders and two waiting statements over a
+ * writer account of eight 1 MiB regions, each pin a set of regions.
+ *
+ * Law (GOVERNOR-WAIT-POLICY points 5–6, memory/README.md "Holder inventory"): a statement above
+ * its bound is refused 53200, and its bound is what it could get once everything finite is
+ * released and the queue ahead is served FIFO. So no statement is refused when the FIFO serving
+ * order finishes: here, every request is served.
+ *
+ * The oracle is physical and independent of the governor: what each live request holds, region
+ * by region, in the FIFO order (holders first: H, then J; then R, then S). Each must fit beside
+ * what the live ones hold (cap − reserve). The writer account W stays whole while H holds the
+ * writer's turn, or while J (its own queued work) waits; once both are gone it keeps only the
+ * regions a live pin keeps. With two owners, J is another owner's work (account B), and W is
+ * freed once H is served.
+ *
+ * - H: a statement holding the writer's turn (lent W), its cursor's growth queued as holder
+ *   growth, its snapshot pinning `hPins`.
+ * - J: owner work (W's, or B's with two owners), returning nothing.
+ * - R: a statement keeping `rHeld` and a snapshot pinning `rPins`; S: one keeping `sHeld`.
+ *
+ * Pins are reported by identity (`WaitingHoldings.pins` in W's `PinSpace`), or as figures
+ * (`pinned`), which are exact only when the pins are disjoint and one owner is counted (beside
+ * two owners a figure cannot say which holds it): the law is checked where the reports can carry
+ * it; elsewhere every request still settles and everything drains to zero.
+ */
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import { createReach, SERVING_ORDER_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import {
+  Governor,
+  type Grant,
+  type LentHoldings,
+  type PinSet,
+  type PinSpace,
+  type WaitingHoldings,
+} from "./governor.js";
+
+const M = 1 << 20;
+const HALF = M / 2;
+/** Ordinary room at a 20 MiB cap: cap − reserve (2.5 MiB). */
+const ORDINARY = 17.5 * M;
+const REGIONS = 8;
+
+interface Case {
+  readonly two: boolean;
+  readonly identity: boolean;
+  readonly hPins: readonly number[];
+  readonly rPins: readonly number[];
+  /** Each request's ask, in half MiB. */
+  readonly h: number;
+  readonly j: number;
+  readonly r: number;
+  readonly s: number;
+  /** What R and S keep while they wait, in half MiB. */
+  readonly rHeld: number;
+  readonly sHeld: number;
+}
+
+const names = ["H", "J", "R", "S"] as const;
+type Name = (typeof names)[number];
+
+const ask = (c: Case, n: Name) => HALF * { H: c.h, J: c.j, R: c.r, S: c.s }[n];
+
+/** What the live requests hold, region by region (the oracle). */
+function physical(c: Case, live: readonly Name[]): number {
+  const regions = new Set<number>();
+  if (live.includes("H")) for (const r of c.hPins) regions.add(r);
+  if (live.includes("R")) for (const r of c.rPins) regions.add(r);
+  const whole = live.includes("H") || (!c.two && live.includes("J"));
+  const w = (whole ? REGIONS : regions.size) * M;
+  const b = c.two && live.includes("J") ? 2 * M : 0;
+  return (
+    w + b + (live.includes("R") ? c.rHeld * HALF : 0) + (live.includes("S") ? c.sHeld * HALF : 0)
+  );
+}
+
+/**
+ * The exact bound of a waiting statement (`servableNow`, GOVERNOR-WAIT-POLICY point 5): from the
+ * state it could reach (the finite holder and the other waiting statement released), the holders
+ * served FIFO, each fitting beside what the live requests hold; then what is left beside the
+ * statement alone. At most 0 when a holder cannot fit.
+ */
+function exactBound(c: Case, waiter: "R" | "S"): number {
+  // H is a statement holder bounded by what it keeps (the writer's account and its pin) and by
+  // what J, queued behind it and served only after it, keeps: above that it is refused as it
+  // queues (or as J queues), and gone.
+  const refused = ask(c, "H") > ORDINARY - physical(c, ["H", "J"]);
+  let live: Name[] = refused ? ["J", waiter] : ["H", "J", waiter];
+  for (const n of refused ? (["J"] as const) : (["H", "J"] as const)) {
+    if (physical(c, live) + ask(c, n) > ORDINARY) return 0;
+    live = live.filter((k) => k !== n);
+  }
+  return ORDINARY - physical(c, live);
+}
+
+/** Whether the FIFO order (H, J, R, S) serves every request. */
+function fifoFinishes(c: Case): boolean {
+  let live: Name[] = [...names];
+  for (const n of names) {
+    if (physical(c, live) + ask(c, n) > ORDINARY) return false;
+    live = live.filter((k) => k !== n);
+  }
+  return true;
+}
+
+/** W's regions as a pin space: a set's union counts each region once. */
+class Regions implements PinSpace {
+  union(sets: readonly PinSet[]): number {
+    const all = new Set<number>();
+    for (const set of sets) for (const r of (set as RegionSet).regions) all.add(r);
+    return all.size * M;
+  }
+}
+interface RegionSet extends PinSet {
+  readonly regions: readonly number[];
+}
+
+const turns = async () => {
+  for (let i = 0; i < 6; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+};
+
+async function replay(c: Case, bounded: boolean) {
+  const g = new Governor(20 * M);
+  const take = (label: string, bytes: number) =>
+    g.admit({ label, minimumBytes: bytes, spillable: false });
+  const W = await take("W", REGIONS * M);
+  const B = c.two ? await take("B", 2 * M) : null;
+  const RH = c.rHeld > 0 ? await take("R holds", c.rHeld * HALF) : null;
+  const SH = c.sHeld > 0 ? await take("S holds", c.sHeld * HALF) : null;
+  const F = await take("finite", ORDINARY - g.usedBytes);
+  const space = new Regions();
+  const w: LentHoldings = {
+    grants: [W],
+    pins: space,
+    retained: (p) => Math.max(0, W.held - p),
+  };
+  const b: LentHoldings | null =
+    B === null ? null : { grants: [B], retained: (p) => Math.max(0, B.held - p) };
+  const pins = (regions: readonly number[]): Pick<WaitingHoldings, "pins" | "pinned"> =>
+    regions.length === 0
+      ? {}
+      : c.identity
+        ? // The figure too, which a governor that reads no identity counts (the same bytes).
+          { pins: () => ({ space, regions }) as RegionSet, pinned: () => regions.length * M }
+        : { pinned: () => regions.length * M };
+  const chain = g.openHolderChain("writer", "writer");
+  const other = c.two ? g.openHolderChain("other owner", "owner") : chain;
+  const stop = new AbortController();
+  const live = new Set<Name>(names);
+  const outcomes = new Map<Name, string>();
+  const finish = (n: Name) => {
+    live.delete(n);
+    if (n === "R") RH?.close();
+    if (n === "S") SH?.close();
+    // The writer keeps only what live pins keep once its turn and its own work are gone.
+    if (!live.has("H") && (c.two || !live.has("J"))) {
+      const keep = new Set([...(live.has("R") ? c.rPins : []), ...(live.has("H") ? c.hPins : [])])
+        .size;
+      if (W.held > keep * M) W.release(W.held - keep * M);
+    }
+    if (c.two && !live.has("J")) B?.close();
+  };
+  const own = (grant: Grant | null, regions: readonly number[]) => (): WaitingHoldings => ({
+    grants: grant === null ? [] : [grant],
+    ...pins(regions),
+  });
+  const jobs: Array<Promise<void>> = [];
+  // Each statement's bound as it queues, behind the holders and the finite holder.
+  const bounds = { R: 0, S: 0 };
+  for (const n of names) {
+    if (n === "R") bounds.R = g.servableNow(own(RH, c.rPins)());
+    if (n === "S") bounds.S = g.servableNow(own(SH, [])());
+    const options =
+      n === "H"
+        ? {
+            holdsCredit: chain,
+            holdings: (): WaitingHoldings => ({ grants: [], lent: w, ...pins(c.hPins) }),
+          }
+        : n === "J"
+          ? { holdsCredit: other, owner: b ?? w, returns: () => [] }
+          : bounded
+            ? { holdings: n === "R" ? own(RH, c.rPins) : own(SH, []) }
+            : {};
+    jobs.push(
+      g
+        .admitGroup({
+          label: n,
+          grants: [{ label: n, minimumBytes: ask(c, n), spillable: false }],
+          signal: stop.signal,
+          ...options,
+        })
+        .then(
+          (grants) => {
+            outcomes.set(n, "served");
+            for (const grant of grants) grant.close();
+            finish(n);
+          },
+          (error: unknown) => {
+            outcomes.set(n, String((error as { sqlState?: string }).sqlState ?? error));
+            finish(n);
+          },
+        ),
+    );
+  }
+  await turns();
+  F.close();
+  await turns();
+  const settled = names.map((n) => outcomes.get(n) ?? "pending");
+  stop.abort(new Error("cleanup"));
+  await Promise.all(jobs);
+  W.close();
+  B?.close();
+  RH?.close();
+  SH?.close();
+  chain.close();
+  if (other !== chain) other.close();
+  return { settled, bounds, used: g.usedBytes };
+}
+
+const region = fc.integer({ min: 0, max: REGIONS - 1 });
+const pinsOf = fc.uniqueArray(region, { maxLength: 6 }).map((r) => [...r].sort((a, b) => a - b));
+const cases: fc.Arbitrary<Case> = fc.record({
+  two: fc.boolean(),
+  identity: fc.boolean(),
+  hPins: pinsOf,
+  rPins: pinsOf,
+  h: fc.integer({ min: 1, max: 20 }),
+  j: fc.integer({ min: 1, max: 16 }),
+  r: fc.integer({ min: 1, max: 22 }),
+  s: fc.integer({ min: 1, max: 14 }),
+  rHeld: fc.integer({ min: 0, max: 6 }),
+  sHeld: fc.integer({ min: 0, max: 3 }),
+});
+
+/** Figures carry the law only where they are exact: disjoint pins, one owner. */
+const exact = (c: Case) => c.identity || (!c.two && !c.hPins.some((r) => c.rPins.includes(r)));
+
+/** The reviewer's grid (orders.test.ts): 576 cases a report kind, each pin of 2 or 4 regions. */
+it("refuses none of the reviewer's grid when the FIFO order finishes", async () => {
+  let finishes = 0;
+  const refused: string[] = [];
+  for (const identity of [true, false])
+    for (const two of [false, true])
+      for (const overlap of [false, true])
+        for (const pin of [2, 4])
+          for (const h of [3, 5, 7, 9])
+            for (const j of [3, 5, 7])
+              for (const r of [1, 6, 10])
+                for (const s of [1, 6]) {
+                  const hPins = [...Array(pin).keys()];
+                  const rPins = overlap ? hPins : hPins.map((k) => REGIONS - pin + k);
+                  const c: Case = {
+                    two,
+                    identity,
+                    hPins,
+                    rPins,
+                    h: 2 * h,
+                    j: 2 * j,
+                    r: 2 * r,
+                    s: 2 * s,
+                    rHeld: 4,
+                    sHeld: 2,
+                  };
+                  const bounded = await replay(c, true);
+                  expect(bounded.used).toBe(0);
+                  if (!fifoFinishes(c)) continue;
+                  if (identity) finishes += 1;
+                  if (exact(c) && bounded.settled.some((outcome) => outcome !== "served"))
+                    refused.push(JSON.stringify({ c, settled: bounded.settled }));
+                }
+  // 168 of the 576 finish in FIFO order (the reviewer's count).
+  expect(finishes).toBe(168);
+  expect(refused).toEqual([]);
+}, 180_000);
+
+for (const seed of seedsFor("next-serving-orders", [0x71b1, 0x71b2]))
+  it(`refuses no statement when the FIFO serving order finishes (${String(seed)})`, async () => {
+    const reach = createReach("serving orders", SERVING_ORDER_REACH);
+    await fc.assert(
+      fc.asyncProperty(cases, async (c) => {
+        reach.beginHistory();
+        const context = JSON.stringify(c);
+        const fifo = fifoFinishes(c);
+        const bounded = await replay(c, true);
+        expect(bounded.used, `${context}: drains to zero`).toBe(0);
+        // Each bound is exact where the reports carry it: no more (never left waiting for what
+        // it could not get) and no less (never refused what it could).
+        if (exact(c))
+          for (const waiter of ["R", "S"] as const) {
+            const want = exactBound(c, waiter);
+            const got = bounded.bounds[waiter];
+            if (want <= 0) expect(got, `${context}: ${waiter}'s bound`).toBeLessThanOrEqual(0);
+            else expect(got, `${context}: ${waiter}'s bound`).toBe(want);
+          }
+        if (fifo) {
+          // The oracle agrees with the governor's own unbounded replay.
+          const unbounded = await replay(c, false);
+          expect(unbounded.settled, `${context}: unbounded FIFO`).toEqual(
+            names.map(() => "served"),
+          );
+          reach.reach("the FIFO order finishes");
+          if (exact(c)) {
+            expect(bounded.settled, `${context}: no false refusal`).toEqual(
+              names.map(() => "served"),
+            );
+            if (c.two) reach.reach("the FIFO order finishes beside two owners");
+            if (c.hPins.some((r) => c.rPins.includes(r)))
+              reach.reach("the FIFO order finishes with one region in both pins");
+            if (c.hPins.length > 0 && !c.two)
+              reach.reach("a holder's pin retired at its service, the owner's work queued");
+            if (c.hPins.length > 0 && c.two)
+              reach.reach("a holder's sole pin retired at its service, its owner freed");
+            if (!c.identity) reach.reach("pins reported as figures, exactly");
+          }
+        } else {
+          reach.reach("the FIFO order does not finish");
+          if (bounded.settled.includes("53200")) reach.reach("a statement refused");
+        }
+      }),
+      { seed, numRuns: 400 },
+    );
+    reach.assertReached();
+  }, 180_000);

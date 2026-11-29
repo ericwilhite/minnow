@@ -73,6 +73,14 @@ interface Reservation {
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 /** A modification's input row, composed column by column (exec/plan.ts): the bytes of every
  * column a rule sizes, and whether any column has none. `source` is a table column's bound. */
+
+/** What a view keeps from release while its statement waits: by identity where it can say. */
+function pinsOf(view: Snapshot | undefined): Pick<WaitingHoldings, "pinned" | "pins"> {
+  const pinned = () => view?.blockedBytes?.() ?? 0;
+  if (view?.pinSet === undefined) return { pinned };
+  return { pinned, pins: view.pinSet.bind(view) };
+}
+
 export type ModifyRowBound = (
   slots: readonly number[],
   largest: number,
@@ -1216,10 +1224,10 @@ export class QueryRuntime {
     const writer = writerOf(this.request);
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
-    const pinned = () => this.view.blockedBytes?.() ?? 0;
+    const pins = pinsOf(this.view);
     return writer === null
-      ? { grants: this.#grants, pinned }
-      : { grants: this.#grants, lent: writer, pinned };
+      ? { grants: this.#grants, ...pins }
+      : { grants: this.#grants, lent: writer, ...pins };
   }
 
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
@@ -1624,10 +1632,7 @@ export class QueryExecution implements Execution {
     if (statement !== null) {
       const outer = statement.waitHoldings ?? null;
       const own = (): WaitingHoldings => {
-        const holdings = this.#runtime?.waitingHoldings() ?? {
-          grants: [],
-          pinned: () => view.blockedBytes?.() ?? 0,
-        };
+        const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
         return this.#result === null
           ? holdings
           : { ...holdings, grants: [...holdings.grants, this.#result] };
@@ -1855,8 +1860,8 @@ export class QueryExecution implements Execution {
   #beside(view = this.#runtime?.view): WaitingHoldings {
     const writer = writerOf(this.request);
     const grants = this.#result === null ? [] : [this.#result];
-    const pinned = () => view?.blockedBytes?.() ?? 0;
-    return writer === null ? { grants, pinned } : { grants, lent: writer, pinned };
+    const pins = pinsOf(view);
+    return writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins };
   }
 
   /** Connects a (fresh) runtime to this execution's result grant and sink. */

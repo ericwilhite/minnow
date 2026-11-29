@@ -10,7 +10,7 @@ import type {
   WaitingHoldings,
 } from "../memory/governor.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
-import { GrantClosedError, MemoryAdmissionError } from "../memory/governor.js";
+import { endWaitOn, GrantClosedError, MemoryAdmissionError } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
 
@@ -35,6 +35,16 @@ export interface CompleteMinimumStep {
   readonly label: string;
   readonly complete: number;
   readonly capacity: number;
+}
+
+const withSignal = (signal: AbortSignal | undefined) => (signal === undefined ? {} : { signal });
+
+/** How the owner minimum's wait is bounded by its caller (`EngineInput.ownerKept`, `waitSignal`). */
+export interface OwnerMinimumWait {
+  /** Grants the caller keeps through the wait: counted by the precheck, named by the bound. */
+  readonly kept?: () => readonly Grant[];
+  /** Ends the wait when it aborts; an admission that fits at once is served all the same. */
+  readonly waitSignal?: AbortSignal;
 }
 
 export class WriteCredits {
@@ -344,15 +354,16 @@ export class WriteCredits {
     signal?: AbortSignal,
     holdings?: () => number,
     chain?: HolderChain,
+    wait: OwnerMinimumWait = {},
   ): Promise<WriteCredits> {
     minimum = { ...minimum };
     if (chain !== undefined)
-      return WriteCredits.#open(governor, minimum, chain, false, signal, holdings);
+      return WriteCredits.#open(governor, minimum, chain, false, signal, holdings, wait);
     if (governor.openHolderChain === undefined)
       throw new TypeError("Write credits need a governor that checks holder chains");
     const own = governor.openHolderChain("write engine", "writer");
     try {
-      return await WriteCredits.#open(governor, minimum, own, true, signal, holdings);
+      return await WriteCredits.#open(governor, minimum, own, true, signal, holdings, wait);
     } catch (error) {
       own.close();
       throw error;
@@ -366,31 +377,44 @@ export class WriteCredits {
     ownsChain: boolean,
     signal?: AbortSignal,
     holdings?: () => number,
+    wait: OwnerMinimumWait = {},
   ): Promise<WriteCredits> {
+    // What the caller keeps through this wait beside the owner's holdings (an import's funding,
+    // held until its reopen ends): counted here and named in the bound (#71 r6 P1).
+    const kept = () => wait.kept?.() ?? [];
+    let keptBytes = 0;
+    for (const grant of kept()) keptBytes += grant.held;
     // The owner's permanent holdings stay beside this minimum: above capacity together,
     // the admission could never be served.
     if (holdings !== undefined) {
-      const total = minimum.rows + minimum.metadata + minimum.commits + minimum.merge + holdings();
+      const total =
+        minimum.rows + minimum.metadata + minimum.commits + minimum.merge + holdings() + keptBytes;
       const capacity = governor.capBytes - governor.reserveBytes;
       WriteCredits.observeComplete?.({ label: "write owner minimum", complete: total, capacity });
       if (total > capacity) throw new MemoryAdmissionError("write owner minimum", total, capacity);
     }
-    const grants = await governor.admitGroup({
-      label: "write owner minimum",
-      // The owner keeps its permanent holdings (scratch control) through this wait: holder growth.
-      // They are registered permanent holdings, which every bound counts already: the wait keeps
-      // nothing else (memory/README.md "Holder inventory").
-      ...(holdings !== undefined && holdings() > 0
-        ? { holdsCredit: chain, holdings: () => ({ grants: [] }) }
-        : {}),
-      grants: [
-        { label: "write path", minimumBytes: minimum.rows, spillable: true },
-        { label: "write path metadata", minimumBytes: minimum.metadata, spillable: true },
-        { label: "write commit buffers", minimumBytes: minimum.commits, spillable: false },
-        { label: "write merge credit", minimumBytes: minimum.merge, spillable: false },
-      ],
-      ...(signal === undefined ? {} : { signal }),
-    });
+    const grants = await endWaitOn(wait.waitSignal, (waitSignal) =>
+      governor.admitGroup({
+        label: "write owner minimum",
+        // The owner keeps its permanent holdings (scratch control) through this wait: holder
+        // growth. They are registered permanent holdings, which every bound counts already: the
+        // wait keeps nothing else but what its caller keeps (memory/README.md "Holder inventory").
+        ...((holdings !== undefined && holdings() > 0) || keptBytes > 0
+          ? { holdsCredit: chain, holdings: () => ({ grants: kept() }) }
+          : {}),
+        grants: [
+          { label: "write path", minimumBytes: minimum.rows, spillable: true },
+          { label: "write path metadata", minimumBytes: minimum.metadata, spillable: true },
+          { label: "write commit buffers", minimumBytes: minimum.commits, spillable: false },
+          { label: "write merge credit", minimumBytes: minimum.merge, spillable: false },
+        ],
+        ...withSignal(
+          signal === undefined || waitSignal === undefined
+            ? (signal ?? waitSignal)
+            : AbortSignal.any([signal, waitSignal]),
+        ),
+      }),
+    );
     try {
       signal?.throwIfAborted();
       const credits = new WriteCredits(governor, minimum, signal, grants, chain, ownsChain);

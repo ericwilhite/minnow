@@ -119,6 +119,7 @@ import type { CatalogView, ColumnDef } from "./catalog.js";
 import type { IndexReader, MaybePromise } from "./key-index.js";
 import type { ReaderMemo } from "./reader-memo.js";
 import type { ByteBudget, SpaceReader } from "./space.js";
+import type { PinSet } from "../memory/governor.js";
 
 /** Largest LSN; LSNs are safe integers below the pending range. */
 export const MAX_LSN = 2 ** 52 - 1;
@@ -189,6 +190,11 @@ export interface Snapshot {
    * a statement waiting while it holds this view keeps all of it.
    */
   blockedBytes?(): number;
+  /**
+   * The same memory by identity (`WaitingHoldings.pins`): the views of one write engine count
+   * together, each held object once. Keeps nothing once the view's pin is released.
+   */
+  pinSet?(): PinSet;
 }
 
 export interface TableReadOptions {
