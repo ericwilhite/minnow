@@ -43,7 +43,9 @@ export interface LoweredRel {
    * block below it: window functions whose arguments have none (`row_number()`), and the items
    * with none the front end moved below the window. An IN list over them treats them as constants
    * (`Scope.varFree`). A derived table's columns are always variables, so only a windowed source
-   * reports this.
+   * reports this; an outer predicate the front end pushed down with their definitions in their
+   * place (a constant, a window result) keeps them variables by its mark (lower/expressions.ts
+   * `pushedMarks`).
    */
   readonly varFree?: ReadonlySet<number>;
 }

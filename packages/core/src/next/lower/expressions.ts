@@ -453,6 +453,13 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
   if (first === undefined || second === undefined || args.length !== 2)
     throw new PlanningError("nullif takes two arguments", "42883");
   const common = comparisonType(args, state.parameters, "=");
+  // Coerced before settled: an untyped placeholder takes the common type, as PostgreSQL's
+  // NULLIF types it (settled first, `NULLIF($1, ch)` typed $1 as text, then could not make it
+  // character: 42P08).
+  const coerced = [
+    coerce(first, common, "implicit", state.parameters).expr,
+    coerce(second, common, "implicit", state.parameters).expr,
+  ];
   const a = settle(first, state.parameters);
   const b = settle(second, state.parameters);
   const left = a.pending === undefined ? sqlTypeOf(a.expr.type) : null;
@@ -467,10 +474,7 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
     expr: {
       op: "call",
       fn: "nullif",
-      args: [
-        coerce(first, common, "implicit", state.parameters).expr,
-        coerce(second, common, "implicit", state.parameters).expr,
-      ],
+      args: coerced,
       type: common,
     },
     nullable: true,
@@ -541,7 +545,8 @@ function unify(
 const TRUTH: RewriteForm = 1,
   ARRAY_LIST: RewriteForm = 2,
   NEGATED: RewriteForm = 3,
-  OUTER: RewriteForm = 4;
+  OUTER: RewriteForm = 4,
+  VARIABLE: RewriteForm = 5;
 
 /** The form the front end rewrote an operand from (engine/json-call-sources.ts `RewriteForm`). */
 function rewriteOf(expression: Expression): RewriteForm | undefined {
@@ -1384,7 +1389,8 @@ function lowerInList(
   const constants: Typed[] = [],
     columns: Typed[] = [];
   items.forEach((item, index) => {
-    const variable = referencesVar(item.expr, scope) && !outerValues(written[index]);
+    const marks = pushedMarks(written[index]);
+    const variable = (referencesVar(item.expr, scope) || marks.variable) && !marks.outer;
     (variable ? columns : constants).push(item);
   });
   const common = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
@@ -1436,23 +1442,31 @@ function lowerInList(
 }
 
 /**
- * Whether an IN item reads only an enclosing query's values the 0.x front end moved into a
- * decorrelated subquery's probe block (engine/optimizer.ts `outerProbeBlockForExpressions` marks
- * them "outer", and a predicate pushed down there copies them): constants to the subquery, though
- * the probe block reads them as its own columns.
+ * The 0.x front end's marks on an IN item, as written before it moved:
+ * - `outer`: it reads only an enclosing query's values, moved into a decorrelated subquery's
+ *   probe block (engine/optimizer.ts `outerProbeBlockForExpressions` marks them "outer", and a
+ *   predicate pushed down from there copies them): constants to the subquery, though the probe
+ *   block reads them as its own columns.
+ * - `variable`: it holds a derived table's column definition, pushed down in place of the column
+ *   (engine/optimizer.ts `rewriteForInner`): a variable to the predicate, as the column was, even
+ *   when the definition is a constant (`n IN (c, 0.5)` with `c` a derived `1::bigint`).
  */
-function outerValues(item: Expression | undefined): boolean {
-  let outer = false;
+function pushedMarks(item: Expression | undefined): { outer: boolean; variable: boolean } {
+  let outer = false,
+    variable = false;
   const visit = (value: unknown): boolean => {
     if (typeof value !== "object" || value === null) return true;
     if (Array.isArray(value)) return value.every(visit);
     const kind = (value as { readonly kind?: unknown }).kind;
     if (kind === "subquery" || kind === "exists") return false;
-    if (rewriteSource(value) === OUTER) return (outer = true);
+    const form = rewriteSource(value);
+    if (form === OUTER) return (outer = true);
+    if (form === VARIABLE) variable = true;
     if (kind === "column") return false;
     return Object.values(value).every(visit);
   };
-  return item !== undefined && visit(item) && outer;
+  outer = item !== undefined && visit(item) && outer;
+  return { outer, variable };
 }
 
 /**

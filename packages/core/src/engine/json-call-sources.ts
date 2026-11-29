@@ -19,11 +19,13 @@ interface Provenance {
  *   `x <> y`; engine/optimizer.ts `negated`), and its left operand;
  * - 4, outer: an enclosing query's value in a decorrelated subquery's probe block
  *   (engine/optimizer.ts `outerProbeBlockForExpressions`), and its copies in predicates pushed
- *   down there.
+ *   down there;
+ * - 5, variable: a derived table's column definition an outer predicate was pushed down with
+ *   (engine/optimizer.ts `rewriteForInner`): a variable to that predicate, even when constant.
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3 | 4;
+export type RewriteForm = 1 | 2 | 3 | 4 | 5;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);

@@ -2,6 +2,7 @@ import {
   copyJsonCall,
   jsonCallSource,
   rememberRewrite,
+  rewriteSource,
   rowFieldSource,
 } from "./json-call-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
@@ -3688,7 +3689,13 @@ function rewriteForInner(
         return undefined;
       }
     }
-    return clonePlanTree(item.expression);
+    const inner = clonePlanTree(item.expression);
+    // next/ reads the definition as the column it replaces: an enclosing query's value (4) when
+    // the column is one, else as its own mark (a probe block's outer value) or a variable of the
+    // block reading it (5), though it may be a constant (only under compileWithDeclaredTypes).
+    if (declaredTypesActive())
+      rememberRewrite(rewriteSource(expression) === 4 ? 4 : (rewriteSource(inner) ?? 5), inner);
+    return inner;
   }
   if (expression.kind === "binary") {
     const left = rewriteForInner(expression.left, source, derived, singleSource);

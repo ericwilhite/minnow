@@ -176,6 +176,95 @@ function joined(sql: string, source: Source): string {
 }
 
 /**
+ * The outer query's t as a derived table or CTE (#63 round 8): the 0.x optimizer pushes an outer
+ * predicate into it with each column's definition in its place, and a probe block's predicate on
+ * through it. PostgreSQL analyses the predicate first, where every such column is a variable of
+ * the outer query (an enclosing query's value to an EXISTS), whatever its definition.
+ */
+const DERIVED = [
+  "none",
+  "columns",
+  "star",
+  "distinct",
+  "nested",
+  "cte",
+  "joined",
+  "constants",
+] as const;
+type Derived = (typeof DERIVED)[number];
+
+/** A constant of each column's type, for the `constants` derived table. */
+const CONSTANT: Record<string, string> = {
+  // Row 4's g: a constant 2^53 tells an exact comparison with n (2^53 + 1) from a float8 one.
+  g: "9007199254740992",
+  b: "true",
+  d: "2020-01-01",
+  ts: "2020-01-01 00:00:00",
+  iv: "1 day",
+  tm: "00:00:00",
+  tz: "2020-01-01 00:00:00+00",
+  u: "00000000-0000-0000-0000-000000000000",
+  n52: "1.5",
+};
+
+/**
+ * `sql`, whose outer query reads `FROM t`, reading t's compared columns through `derived` under
+ * the name t instead. `columns` are the compared operands; `left` the first. `constants` defines
+ * each right operand other than `left` as a constant of its type (`CAST('1' AS bigint) AS g`).
+ */
+function derivedFrom(
+  sql: string,
+  derived: Derived,
+  left: string,
+  columns: readonly string[],
+): string {
+  if (derived === "none") return sql;
+  const names = [
+    ...new Set(columns.map((c) => c.toLowerCase()).filter((c) => c in TYPE_OF && c !== "id")),
+  ];
+  const list = ["id", ...names].join(", ");
+  const constants = [
+    "id",
+    ...names.map((c) =>
+      c === left.toLowerCase() ? c : `CAST('${CONSTANT[c] ?? "1"}' AS ${typeOf(c)}) AS ${c}`,
+    ),
+  ].join(", ");
+  // DISTINCT needs equality, which json lacks (PostgreSQL 42883 either way, not this question).
+  const inner =
+    derived === "star"
+      ? "SELECT * FROM t"
+      : derived === "distinct" && !names.includes("j")
+        ? `SELECT DISTINCT ${list} FROM t`
+        : derived === "nested"
+          ? `SELECT ${list} FROM (SELECT * FROM t) AS t0`
+          : derived === "constants"
+            ? `SELECT ${constants} FROM t`
+            : `SELECT ${list} FROM t`;
+  const from =
+    derived === "cte"
+      ? "d AS t"
+      : derived === "joined"
+        ? `(${inner}) AS t JOIN (SELECT id AS uid FROM u) AS uj ON uj.uid = t.id`
+        : `(${inner}) AS t`;
+  const read = sql.replace(/^(SELECT .*? FROM )t( WHERE | ORDER BY )/u, `$1${from}$2`);
+  return derived === "cte" ? `WITH d AS (${inner}) ${read}` : read;
+}
+
+/** IN lists over row 4's exact pair (n, g) beside a float, a float constant or each other. */
+const PRECISION: ReadonlyArray<readonly [string, readonly string[]]> = [
+  ["n", ["g", "f"]],
+  ["g", ["n", "f"]],
+  ["n", ["g", "r"]],
+  ["n", ["g", "0.5::float8"]],
+  ["g", ["n", "1"]],
+];
+
+/** Column names of t, to tell them from untyped literals. */
+const TYPE_OF: Record<string, true> = Object.fromEntries(
+  Object.values(COLUMNS).map((name) => [name, true]),
+);
+
+/**
  * A compared column's name in upper case (round 6): PostgreSQL folds an unquoted name, and
  * next/'s NOT handling skipped the fold. Only the operands, and not a join's merged `id`: main's
  * next/ refuses an upper-case name for a USING or NATURAL join's merged column, NOT or not
@@ -339,7 +428,7 @@ async function compare(
     expect(`${actual.state} ${actual.message}`, sql).toBe(`${expected.state} ${expected.message}`);
   // A value PostgreSQL refuses while it analyses (an untyped '1' as a timestamptz, 22007),
   // next/ refuses when it runs the statement: the outcome is compared, not its stage.
-  if (actual.state === "00000" && expected.state !== "00000" && sql.startsWith("SELECT")) {
+  if (actual.state === "00000" && expected.state !== "00000" && /^(SELECT|WITH) /u.test(sql)) {
     const run = await executed(sql);
     if (run.state !== "00000") {
       actual = run;
@@ -384,7 +473,7 @@ async function compare(
   else if (expected.state === "42804") reach?.reach("kept 42804");
   else if (expected.state === "00000") reach?.reach("compared");
   // What lowering accepts, the engine runs (an executor gap is 0A000, said so).
-  if (expected.state === "00000" && sql.startsWith("SELECT")) {
+  if (expected.state === "00000" && /^(SELECT|WITH) /u.test(sql)) {
     const run = await executed(sql);
     if (run.state !== "0A000") {
       expect(run.state, `${sql}: executed: ${run.message}`).toBe("00000");
@@ -730,8 +819,58 @@ it("answers every form the round 5 review of #63 (f964d3a1) named, as PostgreSQL
     "SELECT 9007199254740993 IN (count(g) + 9007199254740991, 0.5::float8) AS r FROM t GROUP BY g ORDER BY g",
     // P3: 42P08 is exact for CHAR: `$1` takes bpchar from ch, then cannot be text for s.
     "SELECT 1 FROM t WHERE $1 IN (ch, s)",
+    // Round 8, P1: an EXISTS over a derived table or CTE. The optimizer pushes the probe block's
+    // predicate on into the derived block, in place of each column its definition: the outer
+    // query's values still (they compared item by item, and row 4 was lost).
+    "SELECT id FROM (SELECT id, n, g, f FROM t) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
+    "WITH x AS (SELECT id, n, g, f FROM t) SELECT id FROM x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
+    "SELECT id FROM (SELECT id, n, g, f FROM (SELECT * FROM t) AS y) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
+    "SELECT id FROM (SELECT DISTINCT id, n, g, f FROM t) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
+    "SELECT id FROM (SELECT id, n + 0 AS n, g, f FROM t) AS x WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
+    "SELECT x.id FROM (SELECT id, n, g, f FROM t) AS x JOIN u AS j ON j.id = x.id WHERE EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY x.id",
+    "SELECT id FROM (SELECT id, n, g, f FROM t) AS x WHERE NOT EXISTS (SELECT 1 FROM u WHERE x.n IN (x.g, x.f)) ORDER BY id",
+    // Round 8, item 3: a derived table's column is a variable to the block reading it, though
+    // its definition is a constant, a parameter or a window result, and the optimizer pushes
+    // the predicate down with the definition in its place (main compared in one common type).
+    "SELECT id FROM (SELECT id, n, 9007199254740992::bigint AS c FROM t) AS x WHERE n IN (c, 0.5::float8) ORDER BY id",
+    "WITH x AS (SELECT id, n, 9007199254740992::bigint AS c FROM t) SELECT id FROM x WHERE n IN (c, 0.5::float8) ORDER BY id",
+    "SELECT id FROM (SELECT id, n, 9007199254740992::bigint AS c, 0.5::float8 AS h FROM t) AS x WHERE n IN (c, h) ORDER BY id",
+    "SELECT id FROM (SELECT id, n, 9007199254740992::bigint AS c FROM t) AS x WHERE n NOT IN (c, 0.5::float8) ORDER BY id",
+    "SELECT id FROM (SELECT id, n, count(*) OVER () AS c FROM t) AS x WHERE n IN (c + 9007199254740988, 0.5::float8) ORDER BY id",
+    "SELECT x.id FROM (SELECT id, n, 9007199254740992::bigint AS c FROM t) AS x JOIN u ON u.id = x.id WHERE x.n IN (x.c, 0.5::float8) ORDER BY x.id",
   ])
     await compare(sql, undefined, true, true);
+});
+
+it("types NULLIF's untyped parameter from its other argument, as PostgreSQL does", async () => {
+  // Round 8 (P2): the arguments are coerced to their common type before either settles, so an
+  // untyped `$1` takes it (character, varchar, integer, numeric): settled first, it was text,
+  // and then 42P08 beside CHAR, 42804 beside integer or numeric(5,2).
+  const outcome = async (run: () => Promise<Array<Record<string, unknown>>>) => {
+    try {
+      return { state: "00000", rows: (await run()).map((row) => Object.values(row).map(String)) };
+    } catch (error) {
+      const e = error as { code?: string; sqlState?: string };
+      return { state: e.sqlState ?? e.code ?? String(error) };
+    }
+  };
+  for (const [sql, params] of [
+    ["SELECT NULLIF($1, ch) AS r FROM t ORDER BY id", ["1"]],
+    ["SELECT id FROM t WHERE NULLIF($1, ch) IS NULL ORDER BY id", ["1"]],
+    ["SELECT NULLIF($1, c3) AS r FROM t ORDER BY id", ["a"]],
+    ["SELECT NULLIF($1, 'x'::char(3)) AS r", ["x"]],
+    ["SELECT NULLIF($1, vc) AS r FROM t ORDER BY id", ["1"]],
+    ["SELECT NULLIF($1, v3) AS r FROM t ORDER BY id", ["1"]],
+    ["SELECT NULLIF($1, i) AS r FROM t ORDER BY id", ["1"]],
+    ["SELECT NULLIF($1, n52) AS r FROM t ORDER BY id", ["1.5"]],
+    ["SELECT NULLIF($1, ch) AS r, $1 = s AS e FROM t ORDER BY id", ["1"]],
+  ] as const) {
+    const expected = await outcome(
+      async () => (await pg.query<Record<string, unknown>>(sql, [...params])).rows,
+    );
+    const actual = await outcome(() => Promise.resolve(next.execute(sql, [...params])));
+    expect(actual, sql).toEqual(expected);
+  }
 });
 
 it("types a set operation's untyped parameter from its partner, as PostgreSQL does", async () => {
@@ -799,14 +938,43 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
         // Round 6: t joined by USING or NATURAL JOIN, and column names in upper case.
         fc.constantFrom(...SOURCES),
         fc.boolean(),
-        async (form, operator, left, rights, not, source, upper) => {
+        // Round 8: the outer query's t as a derived table or CTE, three times in four where it
+        // applies (IN lists and the outer EXISTS).
+        fc.oneof(
+          { weight: 1, arbitrary: fc.constant<Derived>("none") },
+          { weight: 3, arbitrary: fc.constantFrom(...DERIVED.slice(1)) },
+        ),
+        // Round 8: a third of the time, operands whose rows tell an IN list compared item by
+        // item from one compared in a common type (row 4: n = 2^53 + 1, g = 2^53; float8 rounds
+        // them equal). Random columns meet them too rarely to see a wrong row.
+        fc.oneof(
+          { weight: 2, arbitrary: fc.constant(null) },
+          { weight: 1, arbitrary: fc.constantFrom(...PRECISION) },
+        ),
+        async (form, operator, left0, rights0, not, source, upper, derivedSource, precision) => {
+          const precise =
+            precision !== null &&
+            (form === "in list" ||
+              form === "not in list" ||
+              form === "outer in list" ||
+              form === "outer exists in list");
+          const left = precise ? precision[0] : left0;
+          const rights = precise ? precision[1] : rights0;
           reach.beginHistory();
+          if (precise) reach.reach("precision operands");
           const list =
             form === "in list" ||
             form === "not in list" ||
             form === "any array" ||
             form === "all array";
           if (list && rights.length > 1) reach.reach("multi-item list");
+          // Rows too for the forms over an outer query's values (round 8: an EXISTS over a
+          // derived table returned wrong rows; its SQLSTATE agreed).
+          const rowsOf =
+            list ||
+            form === "outer in list" ||
+            form === "outer exists in list" ||
+            form === "window in list";
           const untyped = (UNTYPED as readonly string[]).includes(left);
           // Divergence `simple-case-untyped-test`: PostgreSQL types an untyped CASE test as
           // text; next/'s front end desugars CASE x WHEN v before lowering sees the test.
@@ -820,16 +988,40 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
             literals.length < rights.length
           )
             reach.reach("columns beside constants");
-          const sql = joined(
-            statement(
-              form,
-              operator,
-              spelled(left, upper, source),
-              rights.map((right) => spelled(right, upper, source)),
+          // A derived t for the forms whose outer query reads t alone: IN lists and the outer
+          // EXISTS (round 8), not beside a USING / NATURAL join.
+          const derived: Derived =
+            form === "in list" || form === "not in list" || form === "outer exists in list"
+              ? derivedSource
+              : "none";
+          // A derived t reads t alone (it takes the place of a USING / NATURAL join).
+          if (derived !== "none") source = "t";
+          // Main's gap, not this change's: an upper-case name of a derived table's column is
+          // 42703 on main, with or without NOT (reported apart).
+          const folded = upper && derived === "none";
+          const sql = derivedFrom(
+            joined(
+              statement(
+                form,
+                operator,
+                spelled(left, folded, source),
+                rights.map((right) => spelled(right, folded, source)),
+              ),
+              source,
             ),
-            source,
+            derived,
+            left,
+            [left, ...rights],
           );
-          if (upper) reach.reach("upper-case names");
+          if (derived !== "none" && rights.length > 1) {
+            reach.reach(
+              form === "outer exists in list"
+                ? "outer exists over derived"
+                : "in list over derived",
+            );
+            reach.reach(`derived ${derived}`);
+          }
+          if (folded) reach.reach("upper-case names");
           if (sql.includes(" USING (id)")) reach.reach("using join");
           if (sql.includes(" NATURAL JOIN ")) reach.reach("natural join");
           if (source !== "t" && sql.includes(source) && [left, ...rights].includes("id"))
@@ -852,15 +1044,17 @@ for (const seed of seedsFor("next-operator-sqlstate", [0x6501, 0x6502]))
             // probe block (an EXISTS over outer columns), lose the negation's marks (the merge or
             // the pushdown rebuilds both the operand and the condition), so a refusal names the
             // complement: its SQLSTATE is compared, not the operator it names.
+            // A condition pushed into a derived table is rebuilt the same way (round 8).
             const rebuilt =
               (source !== "t" && [left, ...rights].includes("id") && form.includes("between")) ||
-              form === "outer exists in list";
-            await compare(negated, reach, list, false, !rebuilt);
+              form === "outer exists in list" ||
+              derived !== "none";
+            await compare(negated, reach, rowsOf, false, !rebuilt);
             // Agreed (compare throws otherwise) where PostgreSQL names the operator it lacks.
             if ((await authority(negated)).state === "42883") reach.reach("negated refusal");
             return;
           }
-          await compare(sql, reach, list);
+          await compare(sql, reach, rowsOf);
         },
       ),
       // Round 6: 1,000 runs (was 400), so the added dimensions still reach every state per seed.

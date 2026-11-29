@@ -3528,12 +3528,16 @@ not require a home cache directory.
   parameters, an enclosing query's columns, aggregates and window functions without a column
   argument: `referencesVar`, `Scope.varFree`, PostgreSQL's `contain_vars_of_level(…, 0)`; a
   decorrelated subquery's outer values carry the 0.x front end's "outer" mark, also into the
-  probe block its predicates are pushed into: `outerValues`) are one
+  probe block its predicates are pushed into and on through a derived table: `pushedMarks`) are
+  one
   `= ANY` over their and the left side's common type, without a length or scale, when there are
   two or more and one exists;
   every other item, a column above all, is compared with the left side on its own, by its own
   operator (`n IN (g, f)` compares numeric with bigint, then with float8), OR-ed (AND-ed with
-  `<>` for NOT IN) in list order. Common types (`matchTypes`) treat an untyped `$n` lowered
+  `<>` for NOT IN) in list order. A derived table's column is a variable whatever its
+  definition: where the front end pushes a predicate down with the definition in its place, it
+  marks it "variable" (`pushedMarks`). NULLIF coerces both arguments to their common type before
+  either settles, so an untyped `$n` takes it. Common types (`matchTypes`) treat an untyped `$n` lowered
   before its type was deduced as unknown, enums as category E and json beside jsonb as
   unconvertible (42846); an untyped `$n` coerced to another type than the one deduced since is
   42P08, even where a cast exists; one compared with CHAR is CHAR (bpchar has its own
