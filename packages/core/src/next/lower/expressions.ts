@@ -1,6 +1,5 @@
 import {
   jsonCallSource,
-  negationSource,
   rewriteSource,
   rowFieldSource,
   rowObjectSource,
@@ -29,6 +28,7 @@ import { parseDate, timestampFromDate } from "../temporal.js";
 import { parseTimestampLiteral } from "./timestamp-literals.js";
 import {
   baseType,
+  isChar,
   coerce,
   commonType,
   comparisonType,
@@ -95,6 +95,12 @@ export interface Scope {
    * returns the attached column. Absent: the plan builder's `ExpressionState.subquery` decides.
    */
   subquery?(request: SubqueryRequest, scope: Scope): Typed;
+  /**
+   * Whether the column at `index` holds no variable of this query level, as PostgreSQL's
+   * `contain_vars_of_level(…, 0)` sees it: an outer query's column, or an aggregate or window
+   * function whose arguments have none (`count(*)`, `row_number()`). Absent: every column is one.
+   */
+  varFree?(index: number): boolean;
 }
 
 /** State shared by every expression of one statement. */
@@ -148,6 +154,7 @@ const QUANTIFIED: Readonly<
 export type Collated = Typed & { readonly collation?: string };
 
 const BOOL: PhysicalType = { kind: "bool" };
+const CHAR: PhysicalType = { kind: "text", fixed: true };
 const TIMESTAMPTZ: PhysicalType = { kind: "timestamp", zoned: true };
 
 /** Front-end scalar function → IR function (ir/functions.ts). */
@@ -522,7 +529,12 @@ function unify(
     ? comparisonType(values, state.parameters, what)
     : commonType(values, what);
   const type = compared ? baseType(common) : common;
-  return values.map((value) => coerce(value, type, "implicit", state.parameters));
+  // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators): a later use as
+  // text is 42P08, as PostgreSQL's `$1 IN (ch, s)`.
+  const param = compared && isChar(common) ? CHAR : type;
+  return values.map((value) =>
+    coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
+  );
 }
 
 /** The form the front end rewrote an operand from (engine/json-call-sources.ts `RewriteForm`). */
@@ -571,12 +583,16 @@ const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">
 
 /**
  * A front-end condition node (an expression's, or a WHERE / HAVING / ON predicate) as a bool
- * expression. Where the 0.x negation pass rewrote `NOT (x op y)` into `x op' y`
- * (`negationSource`), the condition as written is resolved first: PostgreSQL resolves the
- * operator written, so its errors name it ("integer = text" under NOT, not "integer <> text"),
- * in its order (`NOT (i BETWEEN 1 AND true)` fails at `<=`). Its result is dropped; the rewritten
- * form, the same types and parameters, is what runs. Not when the written form holds a subquery:
- * resolving it twice would plan the subquery twice.
+ * expression. The 0.x negation pass rewrites `NOT (x op y)` into `x op' y` and marks the condition
+ * and its left operand (`rewriteSource` "negated"): a rebuild after a subquery's second pass keeps
+ * the operand, a USING join's merge of the operand keeps the condition. The operand's mark counts
+ * only outside a NOT: a De Morgan rewrite that fails on another branch (`NOT (i = s AND b)`) keeps
+ * the NOT and the original condition, whose operand it already marked. PostgreSQL resolves the operator as written, so its errors name
+ * it ("integer = text" under NOT, not "integer <> text") in its order (`NOT (i BETWEEN 1 AND true)`
+ * fails at `<=`). A complement resolves exactly when its operator does (same operands, same
+ * types), so the rewritten form is lowered first, and only when it fails is the written operator
+ * (`WRITTEN`, over the same, current operands) lowered, from the parameter types as they were, for
+ * its error. Not when the condition holds a subquery: that would plan it twice.
  */
 export function lowerPredicate(
   node: {
@@ -588,10 +604,50 @@ export function lowerPredicate(
   scope: Scope,
   state: ExpressionState,
 ): Typed {
-  const written = negationSource(node) as Extract<Expression, { kind: "condition" }> | undefined;
-  if (written !== undefined && !holdsSubquery(written)) lowerPredicate(written, scope, state);
-  return lowerCondition(node.operator, node.left, node.right, node.escape, scope, state);
+  const written =
+    rewriteSource(node) === "negated" || (notDepth === 0 && rewriteSource(node.left) === "negated")
+      ? WRITTEN.get(node.operator)
+      : undefined;
+  if (written === undefined)
+    return lowerCondition(node.operator, node.left, node.right, node.escape, scope, state);
+  const parameters = state.parameters.snapshot();
+  try {
+    return lowerCondition(node.operator, node.left, node.right, node.escape, scope, state);
+  } catch (error) {
+    if (!(error instanceof PlanningError) || holdsSubquery(node)) throw error;
+    state.parameters.restore(parameters);
+    try {
+      lowerCondition(written, node.left, node.right, node.escape, scope, state);
+    } catch (asWritten) {
+      if (asWritten instanceof PlanningError) throw asWritten;
+    }
+    throw error;
+  }
 }
+
+/** How many NOT expressions enclose the one being lowered (`lowerPredicate`). */
+let notDepth = 0;
+
+/** The operator a negated condition was written with (engine/optimizer.ts complementaryOperators). */
+const WRITTEN = new Map<PredicateOperator, PredicateOperator>([
+  ["!=", "="],
+  ["<>", "="],
+  ["=", "<>"],
+  ["<=", ">"],
+  ["<", ">="],
+  [">=", "<"],
+  [">", "<="],
+  ["NOT IN", "IN"],
+  ["IN", "NOT IN"],
+  ["NOT LIKE", "LIKE"],
+  ["LIKE", "NOT LIKE"],
+  ["NOT ILIKE", "ILIKE"],
+  ["ILIKE", "NOT ILIKE"],
+  ["IS NOT NULL", "IS NULL"],
+  ["IS NULL", "IS NOT NULL"],
+  ["IS NOT DISTINCT FROM", "IS DISTINCT FROM"],
+  ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"],
+]);
 
 /** Whether an AST value holds a subquery or EXISTS anywhere below it. */
 function holdsSubquery(value: unknown): boolean {
@@ -741,7 +797,7 @@ export function lowerCondition(
       // One operator against the array's element type: its refusal names that type (character
       // varying), not an item's base (text).
       if (built !== null) comparisonType([arg, typedAs(built.element)], state.parameters, cmp);
-      if (!array) return lowerInList(arg, items, operator, state);
+      if (!array) return lowerInList(arg, items, operator, scope, state);
       const [first, ...rest] = unify([arg, ...list], state, cmp, true);
       if (first === undefined) throw new PlanningError("IN needs a value", "42601");
       return {
@@ -1219,7 +1275,14 @@ export function lowerExpression(
       return { expr: { op: expression.operator, args, type: BOOL }, nullable, big: false };
     }
     case "not": {
-      const operand = asBool(lowerExpression(expression.operand, scope, state), state);
+      // A left operand marked "negated" under a NOT is a stray mark (`lowerPredicate`).
+      notDepth++;
+      let operand: Typed;
+      try {
+        operand = asBool(lowerExpression(expression.operand, scope, state), state);
+      } finally {
+        notDepth--;
+      }
       return {
         expr: { op: "not", arg: operand.expr, type: BOOL },
         nullable: operand.nullable,
@@ -1292,6 +1355,7 @@ function lowerInList(
   arg: Typed,
   items: readonly Typed[],
   operator: "IN" | "NOT IN",
+  scope: Scope,
   state: ExpressionState,
 ): Typed {
   const cmp = operator === "IN" ? "=" : "<>";
@@ -1316,7 +1380,7 @@ function lowerInList(
   }
   const constants: Typed[] = [],
     columns: Typed[] = [];
-  for (const item of items) (referencesColumn(item.expr) ? columns : constants).push(item);
+  for (const item of items) (referencesVar(item.expr, scope) ? columns : constants).push(item);
   const common = constants.length > 1 ? listCommonType([arg, ...constants]) : null;
   const terms: Typed[] = [];
   if (common !== null) {
@@ -1365,16 +1429,23 @@ function lowerInList(
   };
 }
 
-/** Whether `expr` references a column of this query's input (contain_vars_of_level 0). */
-function referencesColumn(expr: ScalarExpr): boolean {
-  if (expr.op === "column") return true;
+/**
+ * Whether `expr` references a variable of `scope`'s query level (PostgreSQL's
+ * `contain_vars_of_level(…, 0)`): a column the scope does not call var-free (`Scope.varFree`).
+ * Without a scope, any column.
+ */
+export function referencesVar(expr: ScalarExpr, scope?: Scope): boolean {
+  if (expr.op === "column") return scope?.varFree?.(expr.index) !== true;
   for (const value of Object.values(expr) as unknown[]) {
     if (isScalar(value)) {
-      if (referencesColumn(value)) return true;
+      if (referencesVar(value, scope)) return true;
     } else if (Array.isArray(value)) {
       for (const element of value as unknown[]) {
-        if (isScalar(element) && referencesColumn(element)) return true;
-        if (isBranch(element) && (referencesColumn(element.when) || referencesColumn(element.then)))
+        if (isScalar(element) && referencesVar(element, scope)) return true;
+        if (
+          isBranch(element) &&
+          (referencesVar(element.when, scope) || referencesVar(element.then, scope))
+        )
           return true;
       }
     }

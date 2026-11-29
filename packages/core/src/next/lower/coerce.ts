@@ -46,6 +46,8 @@ export interface Typed {
     | { readonly kind: "param"; readonly index: number };
 }
 
+const NO_TYPES: ReadonlyArray<PhysicalType | null> = [];
+
 /** Placeholder types by `$n` index, fixed by the first position that types each one. */
 export class ParameterTypes {
   readonly #types: Array<PhysicalType | null>;
@@ -66,6 +68,14 @@ export class ParameterTypes {
     this.#types[index] = type;
     return type;
   }
+  /** The types fixed so far, for `restore`. */
+  snapshot(): ReadonlyArray<PhysicalType | null> {
+    return this.#types.length === 0 ? NO_TYPES : [...this.#types];
+  }
+  /** Back to a `snapshot`: the types a failed lowering fixed are unfixed. */
+  restore(snapshot: ReadonlyArray<PhysicalType | null>): void {
+    for (let i = 0; i < this.#types.length; i++) this.#types[i] = snapshot[i] ?? null;
+  }
   /** Every placeholder's type; one nothing fixed is `text`. */
   settled(): PhysicalType[] {
     return this.#types.map((type) => type ?? { kind: "text" });
@@ -77,6 +87,11 @@ export function baseType(type: PhysicalType): PhysicalType {
   if (type.kind === "decimal") return { kind: "decimal", precision: null, scale: null };
   if (type.kind === "text") return { kind: "text" };
   return type;
+}
+
+/** CHAR(n) or CHAR: a type of its own to PostgreSQL (bpchar), beside text and varchar. */
+export function isChar(type: PhysicalType): boolean {
+  return type.kind === "text" && type.fixed === true;
 }
 
 function sameBase(left: PhysicalType, right: PhysicalType): boolean {
@@ -224,7 +239,7 @@ export function coerce(
     // the one deduced since, it is "inconsistent types deduced for parameter $n" (42P08), even
     // where a cast exists (PostgreSQL's variable_coerce_param_hook compares the types exactly).
     const deduced = parameters.type(pending.index);
-    if (deduced !== null && !sameBase(deduced, type))
+    if (deduced !== null && (!sameBase(deduced, type) || isChar(deduced) !== isChar(type)))
       throw new PlanningError(
         "inconsistent types deduced for parameter $" + String(pending.index + 1),
         "42P08",
@@ -356,6 +371,13 @@ function withoutNumericModifier(type: PhysicalType): PhysicalType {
   return type.kind === "decimal" ? baseType(type) : type;
 }
 
+/** The type with typmod -1: numeric without its scale, text and CHAR without their length. */
+function withoutModifier(type: PhysicalType): PhysicalType {
+  if (type.kind === "text" && type.maxLength !== undefined)
+    return type.fixed === true ? { kind: "text", fixed: true } : { kind: "text" };
+  return withoutNumericModifier(type);
+}
+
 /** A Typed standing for a value of `type` (for `commonType`'s checks only). */
 export function typedAs(type: PhysicalType): Typed {
   return {
@@ -462,8 +484,10 @@ export function listCommonType(values: readonly Typed[]): PhysicalType | null {
   if (json.size > 1) return null;
   try {
     const common = matchTypes(values, "IN", operandName);
-    // coerce_to_common_type takes the type without a modifier (typmod -1).
-    return common.unconvertible.size > 0 ? null : withoutNumericModifier(common.type);
+    // coerce_to_common_type takes the type without a modifier (typmod -1): numeric without its
+    // scale, varchar(n) and char(n) without their length (`v3 IN ('abcd', 'xyz')` never cuts
+    // 'abcd' to 'abc'). CHAR stays CHAR.
+    return common.unconvertible.size > 0 ? null : withoutModifier(common.type);
   } catch (error) {
     if (error instanceof PlanningError && error.sqlState === "42804") return null;
     throw error;

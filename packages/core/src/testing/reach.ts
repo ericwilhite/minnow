@@ -2184,6 +2184,14 @@ export const OPERATOR_SQLSTATE_REACH = [
   "negated",
   "negated refusal",
   "columns beside constants",
+  // #63 round 6: next/'s front-end passes beneath NOT (upper-case names folded, USING and
+  // NATURAL joins merged), outer references and window functions in IN lists.
+  "upper-case names",
+  "using join",
+  "natural join",
+  "merged column compared",
+  "outer in list",
+  "window in list",
 ] as const;
 
 /** PG per-attribute mode transitions, statement attempts, savepoints and transaction cleanup. */

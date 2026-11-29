@@ -21,6 +21,7 @@ import {
   lowerPredicate,
   lowerExpression,
   lowerJsonValue,
+  referencesVar,
   type Collated,
   type Scope,
 } from "./expressions.js";
@@ -526,6 +527,18 @@ class Grouping {
       ...(this.source.knowsQualifier === undefined
         ? {}
         : { knowsQualifier: this.source.knowsQualifier.bind(this.source) }),
+      // A key or an aggregate with no variable of the grouped rows' level (`count(*)`).
+      varFree: (index) => {
+        const key = this.keys[index];
+        if (key !== undefined) return !referencesVar(key.expr, this.source);
+        const draft = this.aggregates[index - this.keys.length];
+        return (
+          draft !== undefined &&
+          !draft.args.some((arg) => referencesVar(arg.expr, this.source)) &&
+          !draft.orderBy.some((order) => referencesVar(order.typed.expr, this.source)) &&
+          (draft.filter === undefined || !referencesVar(draft.filter.expr, this.source))
+        );
+      },
       column: (reference) => {
         const resolved = this.source.column(reference);
         if (resolved === undefined) return undefined;
@@ -689,7 +702,7 @@ export function lowerBlock(
   block: CompiledQuery,
   builder: PlanBuilder,
   outer?: OuterResolver,
-  options?: { readonly setOperand?: boolean },
+  options?: { readonly setOperand?: boolean; readonly windowInput?: boolean },
 ): LoweredRel & { readonly pointRead?: boolean } {
   builder.catalogDeclarations?.(block, outer);
   builder.rowLocking = strongestRowLock([builder.rowLocking, block.rowLocking]);
@@ -735,6 +748,15 @@ export function lowerBlock(
       ? typed
       : undefined,
   );
+  // Below a windowed source, the items with no variable of this level: the front end moves an
+  // expression's constants here beside the window (`n IN (row_number() OVER w + 1, 0.5)`), and
+  // PostgreSQL sees them as constants of the same level (`Scope.varFree`).
+  const varFree =
+    options?.windowInput === true
+      ? new Set(
+          raw.flatMap((typed, index) => (referencesVar(typed.expr, outputScope) ? [] : [index])),
+        )
+      : undefined;
   const names = select.map((item) => item.alias);
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
@@ -885,6 +907,7 @@ export function lowerBlock(
     rows: limited,
     pointRead: base.pointRead && grouping === null && order.length === 0,
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
+    ...(varFree === undefined || varFree.size === 0 ? {} : { varFree }),
   };
 }
 

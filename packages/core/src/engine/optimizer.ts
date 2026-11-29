@@ -1,7 +1,7 @@
 import {
   copyJsonCall,
   jsonCallSource,
-  rememberNegation,
+  rememberRewrite,
   rowFieldSource,
 } from "./json-call-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
@@ -902,15 +902,19 @@ function negated(expression: Expression): Expression | undefined {
   if (expression.kind !== "condition") return undefined;
   const complement = complementaryOperators.get(expression.operator);
   if (complement === undefined) return undefined;
-  const rewritten: Expression = {
+  const rewritten = {
     ...expression,
     operator: complement,
     left: simplifyNegations(expression.left),
     right: simplifyNegations(expression.right),
   };
-  // next/ resolves the operator as written (PostgreSQL names it in its errors): the written
-  // condition rides along in a side table, only under compileWithDeclaredTypes.
-  if (declaredTypesActive()) rememberNegation(rewritten, expression);
+  // next/ names the operator as written in its errors, as PostgreSQL does: side-table marks on
+  // the condition and on its left operand, one of which every later rebuild keeps (only under
+  // compileWithDeclaredTypes).
+  if (declaredTypesActive()) {
+    rememberRewrite(rewritten.left, "negated");
+    rememberRewrite(rewritten, "negated");
+  }
   return rewritten;
 }
 

@@ -9,15 +9,16 @@ interface Provenance {
   readonly field?: RowField;
   readonly row?: string;
   readonly rewrite?: RewriteForm;
-  readonly negation?: object;
 }
 /**
  * The PostgreSQL form the front end rewrote a node from, for next/'s lowering: `truth` for the
  * boolean of IS [NOT] TRUE|FALSE (written as IS [NOT] DISTINCT FROM it), `array` for the list
- * of `= ANY` / `<> ALL` over an ARRAY constructor (written as IN / NOT IN). A side table, never a
- * property: the AST's own keys (its query identity, 0.x's plans) stay unchanged.
+ * of `= ANY` / `<> ALL` over an ARRAY constructor (written as IN / NOT IN), `negated` for a
+ * condition the negation pass replaced by its complement (`NOT (x = y)` as `x <> y`;
+ * engine/optimizer.ts `negated`) and for its left operand. A side table, never a property: the AST's own keys
+ * (its query identity, 0.x's plans) stay unchanged.
  */
-export type RewriteForm = "truth" | "array";
+export type RewriteForm = "truth" | "array" | "negated";
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);
@@ -55,17 +56,6 @@ export function rewriteSource(value: object): RewriteForm | undefined {
 }
 export function rememberRewrite(value: object, form: RewriteForm): void {
   remember(value, { rewrite: form });
-}
-/**
- * The condition as written before the negation pass replaced `NOT (x op y)` by `x op' y`
- * (engine/optimizer.ts `negated`): PostgreSQL resolves the operator as written, so next/'s
- * lowering resolves this one first and its errors name it. A side table, as `rewriteSource`.
- */
-export function negationSource(value: object): object | undefined {
-  return get(value)?.negation;
-}
-export function rememberNegation(value: object, written: object): void {
-  remember(value, { negation: written });
 }
 /** Clone hooks preserve call identity, record labels and exact field bindings together. */
 export function copyJsonCall(source: object, target: object): void {
