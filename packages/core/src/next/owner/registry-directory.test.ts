@@ -17,6 +17,11 @@ import {
   REGISTRY_DIRECTORY_BYTES,
   REGISTRY_RECORD_BYTES,
 } from "./registry-directory.js";
+import { REGISTRY_CONTROL_BYTES, REGISTRY_DIRECTORY_LEAVES } from "../exec/row-image-layout.js";
+import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
+
+/** Blocks that fill every resident leaf; the next block evicts one (a flush, a path walk). */
+const FULL = REGISTRY_DIRECTORY_LEAVES;
 
 class Budget {
   used = 0;
@@ -230,11 +235,11 @@ it.each(seedsFor("next-registry-directory-io", [0xb5d7]))(
           };
           const directory = new RegistryDirectory(budget, spill, 1, controller.signal);
           const bytes = new Uint8Array(REGISTRY_RECORD_BYTES);
-          for (let i = 0; i < (phase === "read" ? 24 : 8); i++)
+          for (let i = 0; i < (phase === "read" ? 3 * FULL : FULL); i++)
             await directory.put(0, i * 16, bytes);
           armed = true;
           const pending =
-            phase === "read" ? directory.get(0, 0, bytes) : directory.put(0, 128, bytes);
+            phase === "read" ? directory.get(0, 0, bytes) : directory.put(0, FULL * 16, bytes);
           void pending.catch(() => undefined);
           await started;
           if (cancel) controller.abort(new Error("cancelled registry"));
@@ -351,9 +356,9 @@ it.each(seedsFor("next-registry-directory-faults", [0xb5d8]))(
           const directory = new RegistryDirectory(budget, spill, 1, new AbortController().signal);
           const bytes = new Uint8Array(REGISTRY_RECORD_BYTES);
           const read = phase === "read" || phase === "checksum" || phase === "structure";
-          for (let i = 0; i < (read ? 24 : 8); i++) await directory.put(0, i * 16, bytes);
+          for (let i = 0; i < (read ? 3 * FULL : FULL); i++) await directory.put(0, i * 16, bytes);
           armed = true;
-          const pending = read ? directory.get(0, 0, bytes) : directory.put(0, 128, bytes);
+          const pending = read ? directory.get(0, 0, bytes) : directory.put(0, FULL * 16, bytes);
           let failure: unknown;
           try {
             await pending;
@@ -403,7 +408,8 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
   async (seed) => {
     const reach = createReach("registry construction", REGISTRY_DIRECTORY_ALLOCATION_REACH);
     await fc.assert(
-      fc.asyncProperty(fc.integer({ min: 1, max: 9 }), async (nth) => {
+      // Construction allocates the path buffer and one buffer per resident leaf.
+      fc.asyncProperty(fc.integer({ min: 1, max: 1 + REGISTRY_DIRECTORY_LEAVES }), async (nth) => {
         reach.beginHistory();
         const budget = new Budget(),
           spill = new MemorySpillService();
@@ -466,9 +472,59 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
         expect(deniedBuffers).toBe(0);
         reach.reach("denied before allocation");
       }),
-      { seed, numRuns: 12, examples: [[1], [2], [3], [4], [5], [6], [7], [8], [9]] },
+      {
+        seed,
+        // Examples count toward numRuns: every allocation construction makes, then 12 drawn
+        // from the seed (PR #55 review r2; at numRuns 12 allocations 13-17 were never failed).
+        numRuns: 1 + REGISTRY_DIRECTORY_LEAVES + 12,
+        examples: Array.from({ length: 1 + REGISTRY_DIRECTORY_LEAVES }, (_, k) => [k + 1]),
+      },
     );
     reach.assertReached();
   },
   60000,
 );
+
+/**
+ * The directory's charge is what it retains (memory/governor.ts "Accounting": bytes plus
+ * OBJECT_OVERHEAD_BYTES per retained object; PR #55 review, P2): its control, every view made
+ * while constructing it (Uint8Array or DataView), each distinct backing buffer, and one record per
+ * resident leaf. Views are counted where they are made, not inferred from the buffer count, so a
+ * view retained beside a leaf's bytes changes the expected charge (PR #55 review r2).
+ */
+it("charges every buffer, view and leaf record it retains", () => {
+  const nativeBytes = globalThis.Uint8Array,
+    nativeView = globalThis.DataView;
+  const views: ArrayBufferView[] = [];
+  const counting = <T extends abstract new (...args: never[]) => ArrayBufferView>(native: T) =>
+    new Proxy(native, {
+      construct(target, args, newTarget) {
+        const made = Reflect.construct(target, args, newTarget) as ArrayBufferView;
+        views.push(made);
+        return made;
+      },
+    });
+  vi.stubGlobal("Uint8Array", counting(nativeBytes));
+  vi.stubGlobal("DataView", counting(nativeView));
+  let directory: RegistryDirectory;
+  try {
+    directory = new RegistryDirectory(
+      new Budget(),
+      new MemorySpillService(),
+      1,
+      new AbortController().signal,
+    );
+  } finally {
+    vi.stubGlobal("Uint8Array", nativeBytes);
+    vi.stubGlobal("DataView", nativeView);
+  }
+  const buffers = new Set(views.map((view) => view.buffer));
+  expect(buffers.size, "the path buffer and one buffer per resident leaf").toBe(
+    1 + REGISTRY_DIRECTORY_LEAVES,
+  );
+  const retained =
+    [...buffers].reduce((sum, buffer) => sum + buffer.byteLength, 0) +
+    OBJECT_OVERHEAD_BYTES * (views.length + buffers.size + REGISTRY_DIRECTORY_LEAVES);
+  expect(REGISTRY_DIRECTORY_BYTES).toBe(REGISTRY_CONTROL_BYTES + retained);
+  void directory.close();
+});
