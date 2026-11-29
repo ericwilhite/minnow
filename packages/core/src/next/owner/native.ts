@@ -67,7 +67,8 @@ export async function openNativeOwnerEngine(
       await io?.close();
     }
   };
-  const reopen = async () => {
+  /** `kept`: grants the caller still holds through the startup wait (an import's transport). */
+  const reopen = async (kept: readonly Grant[] = []) => {
     await closeStorage();
     session = await backend.open(lease);
     // The owner's scratch control grant stays held through this wait. Reopen is exclusive owner
@@ -80,8 +81,8 @@ export async function openNativeOwnerEngine(
         spillable: true,
         holdsCredit: reopening,
         // Its scratch control is a registered permanent holding, which every bound counts already:
-        // the wait keeps nothing else.
-        holdings: () => ({ grants: [] }),
+        // the wait keeps nothing else but what its caller holds (an import's transport grant).
+        holdings: () => ({ grants: kept }),
       });
     } finally {
       reopening.close();
@@ -162,6 +163,8 @@ export async function openNativeOwnerEngine(
           {
             signal,
             replace: true,
+            // The spill credit is a registered permanent holding (counted by every bound).
+            permanentBytes: () => spillCredit.held,
             retainedBytes: () =>
               funding.transport.held +
               spillCredit.held +
@@ -186,7 +189,8 @@ export async function openNativeOwnerEngine(
         } finally {
           // Publication failure is indeterminate. Read physical slots; never keep the old path.
           try {
-            await reopen();
+            // The import's transport grant is still held through this reopen's wait.
+            await reopen([funding.transport]);
           } catch (error) {
             operations.fatal = true;
             operations.fatalError = error;

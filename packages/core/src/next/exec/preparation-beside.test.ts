@@ -135,6 +135,7 @@ it("keeps a bounded preparation admission in the holder queue it names (holdsCre
       minimumBytes: 3 * MiB,
       spillable: false,
       holdsCredit: chain,
+      nameless: true,
       signal: stop.signal,
     }),
   );

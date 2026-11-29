@@ -169,7 +169,7 @@ export class StreamingRangeCursor implements IndexCursor {
         if (owned === null && snapshot.holdings === null)
           throw new HolderChainInvariantError(
             options.label,
-            "would wait from a statement view that names no holdings",
+            "would wait from a statement-bound view that names no holdings",
           );
         owned ??= (yield shared.governor.admit({
           ...options,

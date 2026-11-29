@@ -109,7 +109,7 @@ export class Owner {
         // return (the owner reports per-work release; that work is finite); and its owner, by the
         // one figure a statement holding the turn counts it by.
         ...(options.named === false
-          ? {}
+          ? { nameless: true as const }
           : options.holdings !== undefined
             ? { holdings: options.holdings }
             : {

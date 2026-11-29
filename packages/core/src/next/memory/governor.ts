@@ -66,6 +66,8 @@ export interface AdmitOptions {
   /** What the requesting statement keeps held while this waits (see
    * NativeGrantGroupOptions.holdings): its bound, and what a request queued behind it counts. */
   readonly holdings?: () => WaitingHoldings;
+  /** Holder growth that reports nothing of what it keeps (see NativeGrantGroupOptions.nameless). */
+  readonly nameless?: true;
 }
 
 /**
@@ -100,6 +102,17 @@ export function holderChain(governor: MemoryGovernor, label: string): HolderChai
     throw new TypeError(`Holder growth "${label}" needs a governor that checks holder chains`);
   return governor.openHolderChain(label, "owner");
 }
+
+/**
+ * Whether holder growth must report what it keeps (`NativeGrantGroupOptions.nameless`): test
+ * builds, `MINNOW_REQUIRE_HOLDER_REPORTS=1` in a Node environment (vitest.config.ts), or
+ * `globalThis.__MINNOW_REQUIRE_HOLDER_REPORTS__ === true`. Read once, at module load.
+ */
+const REQUIRE_HOLDER_REPORTS =
+  (globalThis as { __MINNOW_REQUIRE_HOLDER_REPORTS__?: unknown })
+    .__MINNOW_REQUIRE_HOLDER_REPORTS__ === true ||
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.MINNOW_REQUIRE_HOLDER_REPORTS === "1";
 
 /** Holder growth outside the checked holder-chain invariant (GOVERNOR-WAIT-POLICY point 6): a
  * programming error in the caller, raised before anything queues. */
@@ -300,8 +313,6 @@ interface HolderSnapshot {
   readonly covered: ReadonlySet<Grant>;
   /** The walks of the queue (`Governor.#walk`) for statements that add only their own grants. */
   readonly walks: Map<string, HolderWalk>;
-  /** Whether any queued holder has an owner (then a pin enters the walk through its figure). */
-  readonly owned: boolean;
   /** Whether a throwing callback refuses its holder (the drain) or only counts it as unnamed. */
   readonly refuse: boolean;
 }
@@ -312,6 +323,10 @@ interface HolderStep {
   readonly loaned: number;
   readonly bytes: number;
   readonly whole: boolean;
+  /** The one owner's state here (`HolderWalk.single`): credit its served work returned so far
+   * (raw: per grant the most any served work names), and whether it was freed. */
+  readonly ownerCredit: number;
+  readonly ownerFreed: boolean;
   /**
    * It is at or ahead of a holder that names nothing (#71 r4 P2): it must also fit beside what is
    * held now, since what that holder keeps may be what it needs.
@@ -325,6 +340,20 @@ interface HolderWalk {
   /** After the last holder ahead. */
   readonly used: number;
   readonly loaned: number;
+  readonly ownerCredit: number;
+  readonly ownerFreed: boolean;
+  /**
+   * A walk shared by waiters with different pins (`#servable`): its one owner, whose figure takes
+   * the waiter's pin (`retained(pins + waiter's pin)`), with the pins it was walked at; each
+   * waiter's pin then changes only that figure, step by step. Null when no single owner counts.
+   */
+  readonly single: {
+    readonly owner: LentHoldings;
+    readonly pins: number;
+    readonly loans: number;
+    /** Its figure at `pins` (what the walk counted before any credit). */
+    readonly kept: number;
+  } | null;
 }
 
 /** One grant queued holder growth holds, and what of it its work returns (`returns`). */
@@ -376,6 +405,14 @@ export interface NativeGrantGroupOptions {
    * named: `servableNow` lets nothing behind it count until it fits beside what is held now.
    */
   readonly returns?: () => readonly WorkReturn[];
+  /**
+   * Holder growth that reports nothing of what it keeps, on purpose (an external holder): it holds
+   * credit nobody named, counted conservatively. Test builds (`MINNOW_REQUIRE_HOLDER_REPORTS=1`,
+   * set for every suite) refuse holder growth that reports nothing without saying so, as an
+   * invariant error, so the suite proves every engine holder reports (memory/README.md "Holder
+   * inventory").
+   */
+  readonly nameless?: true;
   /**
    * Holder growth only: the owner's holdings its work holds while it waits, as the owner lends
    * them to a statement holding its turn (`LentHoldings`: its grants, and `retained(pinned)`, what
@@ -862,8 +899,19 @@ export class Governor implements MemoryGovernor {
     return chain;
   }
 
-  /** The checked holder-chain invariant (GOVERNOR-WAIT-POLICY point 6). */
-  #checkHolder(label: string, chain: HolderChain): void {
+  /** The checked holder-chain invariant (GOVERNOR-WAIT-POLICY point 6), and, in test builds, that
+   * holder growth reports what it keeps (`REQUIRE_HOLDER_REPORTS`). */
+  #checkHolder(
+    options: {
+      readonly label: string;
+      readonly holdings?: unknown;
+      readonly returns?: unknown;
+      readonly owner?: unknown;
+      readonly nameless?: true;
+    },
+    chain: HolderChain,
+  ): void {
+    const label = options.label;
     if (!this.#chains.has(chain))
       throw new HolderChainInvariantError(label, "names no open holder chain of this governor");
     if (chain.kind !== "writer" && this.#writerChain?.transactionOpen === true)
@@ -871,6 +919,17 @@ export class Governor implements MemoryGovernor {
         label,
         `grows in ${chain.kind} chain "${chain.label}" while the writer chain ` +
           `"${this.#writerChain.label}" has a writing transaction open`,
+      );
+    if (
+      REQUIRE_HOLDER_REPORTS &&
+      options.holdings === undefined &&
+      options.returns === undefined &&
+      options.owner === undefined &&
+      options.nameless !== true
+    )
+      throw new HolderChainInvariantError(
+        label,
+        "reports nothing of what it keeps (holdings, or owner and returns); an external holder says `nameless`",
       );
   }
 
@@ -938,7 +997,8 @@ export class Governor implements MemoryGovernor {
           if (owner === null && holdings.lent !== undefined) owner = holdings.lent;
         }
       }
-      const nameless = returns === null && request.owner === undefined && request.holdings === null;
+      // Its holdings threw (`servableNow`, refuse off): it reports nothing either (#71 r5 X5).
+      const nameless = returns === null && request.owner === undefined && keeps === null;
       holders.push({ request, returns, owner, keeps, nameless });
     }
     const ownerGrants = new Set<Grant>();
@@ -952,7 +1012,6 @@ export class Governor implements MemoryGovernor {
     const covered = new Set<Grant>([...named.keys(), ...ownerGrants]);
     for (const { keeps } of holders) for (const grant of keeps?.grants ?? []) covered.add(grant);
     const index = new Map(holders.map((view, at) => [view.request, at]));
-    const owned = holders.some((view) => view.owner !== null);
     return {
       holders,
       index,
@@ -960,7 +1019,6 @@ export class Governor implements MemoryGovernor {
       covered,
       retained: new Map(),
       walks: new Map(),
-      owned,
       refuse,
     };
   }
@@ -1010,18 +1068,41 @@ export class Governor implements MemoryGovernor {
       throw callbackFault(request?.label ?? "servableNow", "pinned", error);
     }
     // Without a lent owner, and keeping no grant a queued holder names, a statement only adds its
-    // own grants and its pin to the one walk of the queue: read once per pass. The pin enters the
-    // walk only through an owner's figure, so without an owner one walk serves every pin (#71 r4).
+    // own grants and its pin to the one walk of the queue: walked once per pass, at pin 0. Its pin
+    // enters only the one owner's figure (none beside two owners), so each step changes by that
+    // figure's difference: one `retained` per distinct pin, not a walk (#71 r4 and r5 perf).
     let walk: HolderWalk;
+    // The one owner's figure at the walked pins (k0) and with this statement's pin (kp): each
+    // step's state changes by kept(kp) − kept(k0), kept(k) = max(0, k − credit) unless freed.
+    let k0 = 0,
+      kp = 0,
+      loans = 0,
+      adjusted = false;
     if (own.lent === undefined && !own.grants.some((grant) => snapshot.covered.has(grant))) {
       const at = request === null ? -1 : (snapshot.index.get(request) ?? -1);
-      const key = `${String(snapshot.owned ? pinned : 0)}:${String(at)}`;
+      const key = String(at);
       let known = snapshot.walks.get(key);
       if (known === undefined) {
-        known = this.#walk(snapshot, snapshot.owned ? pinned : 0, undefined, [], request);
+        known = this.#walk(snapshot, 0, undefined, [], request);
         snapshot.walks.set(key, known);
       }
       walk = known;
+      const single = walk.single;
+      if (single !== null && pinned > 0) {
+        // Distinct pins rarely repeat: read the figure directly (a throw keeps the walked one).
+        let at2: number | null;
+        try {
+          at2 = single.owner.retained(single.pins + pinned);
+        } catch {
+          at2 = null;
+        }
+        if (at2 !== null) {
+          k0 = single.kept;
+          kp = Math.max(0, at2);
+          loans = single.loans;
+          adjusted = kp !== k0;
+        }
+      }
     } else walk = this.#walk(snapshot, pinned, own.lent, own.grants, request);
     ownUsed += pinned;
     const most = (used: number, loaned: number) =>
@@ -1030,16 +1111,27 @@ export class Governor implements MemoryGovernor {
         : Math.min(this.capBytes - used, this.capBytes - this.reserveBytes - (used - loaned));
     // What is held now, less this statement's own reclaimable grants.
     const now = { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
+    const state = { used: 0, loaned: 0, idle: 0 };
+    const place = (used: number, loaned: number, credit: number, freed: boolean) => {
+      state.used = used + ownUsed;
+      state.loaned = loaned + ownLoaned;
+      if (adjusted && !freed) {
+        const after0 = Math.max(0, k0 - credit),
+          afterP = Math.max(0, kp - credit);
+        state.used += afterP - after0;
+        state.loaned += Math.min(loans, afterP) - Math.min(loans, after0);
+      }
+    };
     for (const step of walk.steps) {
-      const used = step.used + ownUsed,
-        loaned = step.loaned + ownLoaned;
+      place(step.used, step.loaned, step.ownerCredit, step.ownerFreed);
       if (
-        roomShortfall(this, { used, loaned, idle: 0 }, step.bytes, step.whole) > 0 ||
+        roomShortfall(this, state, step.bytes, step.whole) > 0 ||
         (step.judgedNow && roomShortfall(this, now, step.bytes, step.whole) > 0)
       )
-        return Math.min(0, most(used, loaned));
+        return Math.min(0, most(state.used, state.loaned));
     }
-    return most(walk.used + ownUsed, walk.loaned + ownLoaned);
+    place(walk.used, walk.loaned, walk.ownerCredit, walk.ownerFreed);
+    return most(state.used, state.loaned);
   }
 
   #open(grant: Grant): grant is GrantImpl {
@@ -1083,7 +1175,27 @@ export class Governor implements MemoryGovernor {
     if (lent !== undefined) distinct.add(keyOf(lent));
     for (const view of snapshot.holders)
       if (view.owner !== null && view.request !== request) distinct.add(keyOf(view.owner));
-    const ownerPin = distinct.size === 1 ? pinned : 0;
+    // Every pin lies in an owner's accounts ("which these grants hold too"): a queued holder's
+    // statement pin in the owner it reports, the statement's own in its lent owner, else, lending
+    // none, in the one owner counted (#71 r4 E3: beside two, no figure can say). Each owner's
+    // figure leaves out all of them (#71 r5 X1), and each pin is counted once on its own, for the
+    // whole walk: what pins a hold is the snapshot, which outlives the holder's service.
+    const pinsIn = new Map<object, number>();
+    let holderPins = 0;
+    for (const view of snapshot.holders)
+      if (view.request !== request && view.owner !== null && (view.keeps?.pinned ?? 0) > 0) {
+        const key = keyOf(view.owner);
+        const pin = view.keeps?.pinned ?? 0;
+        pinsIn.set(key, (pinsIn.get(key) ?? 0) + pin);
+        holderPins += pin;
+      }
+    const [only] = distinct;
+    const waiterKey =
+      lent !== undefined ? keyOf(lent) : distinct.size === 1 && only !== undefined ? only : null;
+    const pinOf = (owner: LentHoldings) => {
+      const key = keyOf(owner);
+      return (pinsIn.get(key) ?? 0) + (key === waiterKey ? pinned : 0);
+    };
     const owners = new Map<object, OwnerKept>();
     const ownerOfGrant = new Map<Grant, OwnerKept>();
     const addOwner = (owner: LentHoldings, kept: number, isLent: boolean): OwnerKept => {
@@ -1102,10 +1214,11 @@ export class Governor implements MemoryGovernor {
       loaned += entry.loanedPart;
       return entry;
     };
+    used += holderPins;
     if (lent !== undefined) {
       let kept: number;
       try {
-        kept = lent.retained(ownerPin);
+        kept = lent.retained(pinOf(lent));
       } catch (error) {
         throw callbackFault(request?.label ?? "servableNow", "lent retained", error);
       }
@@ -1121,15 +1234,16 @@ export class Governor implements MemoryGovernor {
         let byPin = snapshot.retained.get(owner);
         if (byPin === undefined)
           snapshot.retained.set(owner, (byPin = new Map<number, number | null>()));
-        let kept = byPin.get(ownerPin);
+        const pin = pinOf(owner);
+        let kept = byPin.get(pin);
         if (kept === undefined) {
           try {
-            kept = owner.retained(ownerPin);
+            kept = owner.retained(pin);
           } catch (error) {
             kept = null;
             if (snapshot.refuse) this.#refuseFaulted(holder, error, "owner");
           }
-          byPin.set(ownerPin, kept);
+          byPin.set(pin, kept);
         }
         if (kept === null) {
           unnamed.add(holder);
@@ -1151,9 +1265,10 @@ export class Governor implements MemoryGovernor {
     }
     // Holders' statements: their grants (each once) and pins, until each is served.
     const keptBy = new Map<Request, { used: number; loaned: number }>();
-    for (const { request: holder, keeps } of snapshot.holders) {
+    for (const { request: holder, keeps, owner } of snapshot.holders) {
       if (keeps === null || holder === request) continue;
-      let u = keeps.pinned,
+      // A pin inside an owner is counted above, for the whole walk.
+      let u = owner === null ? keeps.pinned : 0,
         l = 0;
       for (const grant of keeps.grants)
         if (!counted.has(grant) && !ownerOfGrant.has(grant)) {
@@ -1176,6 +1291,16 @@ export class Governor implements MemoryGovernor {
     // any served work names, never their sum (two jobs naming one account return it once).
     const steps: HolderStep[] = [];
     const credited = new Map<Grant, number>();
+    // The one owner a shared walk adjusts per pin (`HolderWalk.single`): its raw credit so far.
+    const singleOwner =
+      lent === undefined && distinct.size === 1 && only !== undefined
+        ? owners.get(only)
+        : undefined;
+    const initialKept = singleOwner?.kept ?? 0;
+    const raw = new Map<Grant, number>();
+    let ownerCredit = 0;
+    const ownerFreed = () =>
+      singleOwner !== undefined && !singleOwner.lent && singleOwner.holders === 0;
     for (const [at, { request: ahead, returns }] of snapshot.holders.entries()) {
       if (ahead === request) break;
       if (!this.#holders.includes(ahead)) continue;
@@ -1185,11 +1310,19 @@ export class Governor implements MemoryGovernor {
         bytes: ahead.bytes,
         whole: ahead.includesProgress,
         judgedNow: at <= lastNameless,
+        ownerCredit,
+        ownerFreed: ownerFreed(),
       });
       for (const { grant, bytes } of returns ?? []) {
         if (!open(grant)) continue;
         const so = credited.get(grant) ?? 0;
         const entry = ownerOfGrant.get(grant);
+        if (entry !== undefined && entry === singleOwner) {
+          const before = raw.get(grant) ?? 0;
+          const most = Math.max(before, Math.min(Math.max(0, bytes), grant.held));
+          raw.set(grant, most);
+          ownerCredit += most - before;
+        }
         if (entry !== undefined) {
           const add = Math.min(Math.max(0, Math.min(bytes, grant.held) - so), entry.kept);
           entry.kept -= add;
@@ -1231,7 +1364,20 @@ export class Governor implements MemoryGovernor {
         entry.loanedPart = 0;
       }
     }
-    return { steps, used, loaned };
+    let single: HolderWalk["single"] = null;
+    if (singleOwner !== undefined) {
+      const owner = [...snapshot.holders].find(
+        (view) => view.owner !== null && keyOf(view.owner) === only,
+      )?.owner;
+      if (owner !== undefined && owner !== null)
+        single = {
+          owner,
+          pins: pinsIn.get(keyOf(owner)) ?? 0,
+          loans: singleOwner.loans,
+          kept: initialKept,
+        };
+    }
+    return { steps, used, loaned, ownerCredit, ownerFreed: ownerFreed(), single };
   }
 
   /** A request's `holdings`, contained: a throw refuses that request (typed); null then. */
@@ -1945,7 +2091,7 @@ export class Governor implements MemoryGovernor {
 
   async admit(options: AdmitOptions): Promise<Grant> {
     this.assertMutable();
-    if (options.holdsCredit !== undefined) this.#checkHolder(options.label, options.holdsCredit);
+    if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
     if (options.minimumBytes > this.usableCapacity(false))
       throw new MemoryAdmissionError(
         options.label,
@@ -1969,7 +2115,7 @@ export class Governor implements MemoryGovernor {
 
   async admitGroup(options: NativeGrantGroupOptions): Promise<readonly Grant[]> {
     this.assertMutable();
-    if (options.holdsCredit !== undefined) this.#checkHolder(options.label, options.holdsCredit);
+    if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
     const { label, signal, includesProgress } = options;
     // Copy before waiting: the caller cannot change the named minima after admission queues.
     const parts = options.grants.map(({ label, minimumBytes, spillable }) => ({

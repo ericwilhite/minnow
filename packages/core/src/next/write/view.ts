@@ -1014,8 +1014,9 @@ export interface SnapshotParts {
   /** Statement views are released by their statement only. */
   readonly statementView: boolean;
   /**
-   * A statement view's: what its statement keeps held while a wait made through the view (a
-   * write index range cursor's holder growth) is pending (`NativeGrantGroupOptions.holdings`).
+   * A view bound to a statement (above every LSN: its view, `readOwn()`, `current()`): what that
+   * statement keeps held while a wait made through the view (a write index range cursor's holder
+   * growth) is pending (`NativeGrantGroupOptions.holdings`).
    */
   readonly holdings?: () => WaitingHoldings;
   /** Internal statement-owned prefix pins retire their owner's strong reference on release. */

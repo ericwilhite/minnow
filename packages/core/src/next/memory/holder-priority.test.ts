@@ -99,7 +99,7 @@ for (const seed of seedsFor("next-governor-holder-priority", [50101, 50102]))
                   label,
                   grants: [{ label, minimumBytes: bytes, spillable: false }],
                   ...rest,
-                  ...(chain === undefined ? {} : { holdsCredit: chain }),
+                  ...(chain === undefined ? {} : { holdsCredit: chain, nameless: true }),
                 });
               } finally {
                 chain?.close();

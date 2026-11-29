@@ -14011,4 +14011,6 @@ export const SERVABLE_QUEUE_REACH = [
   "a queued holder reporting kept bytes",
   "a queued holder reporting permanent only",
   "a queued holder reporting nameless",
+  // #71 r5 X1: a statement holder's pin inside the owner's account, beside the owner's queued work.
+  "a statement holder's pin inside the owner beside its queued work",
 ] as const;

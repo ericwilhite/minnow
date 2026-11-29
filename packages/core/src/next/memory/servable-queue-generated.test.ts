@@ -74,6 +74,13 @@ interface History {
    * input, a startup step beside permanent holdings), and that job stays the owner's work.
    */
   readonly report?: HolderReport;
+  /**
+   * #71 r5 X1: the "held grants and a lent owner" holder's statement keeps a grant of its own
+   * (`holderGrant`, in units) and a pin inside the owner's first account (`holderPin`), as an
+   * engine statement step beside the writer's own queued work does.
+   */
+  readonly holderGrant?: number;
+  readonly holderPin?: number;
   readonly cancel:
     | { readonly kind: "none" }
     | { readonly kind: "before"; readonly job: number }
@@ -184,21 +191,74 @@ const r3History: fc.Arbitrary<History> = fc
     pinned: fc.integer({ min: 0, max: 3 }),
     unnamed: fc.option(fc.nat(2), { nil: null }),
     report: fc.constantFrom(...HOLDER_REPORTS),
+    holderGrant: fc.integer({ min: 0, max: 1 }),
+    holderPin: fc.integer({ min: 0, max: 2 }),
   })
-  .map(({ base, lifetime, pinned, unnamed, report }) => {
+  .map(({ base, lifetime, pinned, unnamed, report, holderGrant, holderPin }) => {
     const first = base.accounts[0] ?? 0;
     const inside = Math.min(first, lifetime + pinned);
     const life = Math.min(lifetime, inside);
+    const holder = unnamed !== null && unnamed < base.jobs.length ? unnamed : null;
+    const statementHolder = holder !== null && report === "held grants and a lent owner";
     return {
       ...base,
       lifetime: life,
       pinned: inside - life,
-      unnamed: unnamed !== null && unnamed < base.jobs.length ? unnamed : null,
+      unnamed: holder,
       report,
+      // Its pin lies inside the owner's first account, beside the lifetime holding and the pin.
+      holderGrant: statementHolder ? holderGrant : 0,
+      holderPin: statementHolder ? Math.min(holderPin, first - inside) : 0,
     };
   });
 
+/**
+ * #71 r5 X1-shaped (units, ordinary C − R = 35): a turn-less step beside a statement holder of
+ * the owner's chain whose pin lies in the owner's one account. The holder waits for a finite
+ * holder, then fits; counted twice, its pin would make it never fit, and the step refused. The
+ * owner's own work may queue behind it.
+ */
+const x1Shaped: fc.Arbitrary<History> = fc
+  .record({
+    account: fc.integer({ min: 4, max: 10 }),
+    statement: fc.integer({ min: 1, max: 6 }),
+    pin: fc.integer({ min: 1, max: 3 }),
+    slack: fc.integer({ min: 0, max: 2 }),
+    extra: fc.integer({ min: 0, max: 2 }),
+    grant: fc.integer({ min: 0, max: 1 }),
+    // The owner's own work queued behind it (the review's "C then J").
+    work: fc.boolean(),
+  })
+  .map(({ account, statement, pin, slack, extra, grant, work }) => {
+    const p = Math.min(pin, account);
+    // It fits once the finite holder goes, within less than its pin: counted twice it never fits.
+    const ask = C - R - account - statement - grant - Math.min(slack, p - 1);
+    const finite = C - R - (account + statement + grant + ask) + 1 + extra;
+    return {
+      statement,
+      loan: 0,
+      accounts: [account],
+      finite: [finite],
+      jobs: [
+        { ask, progress: false, returns: [0] },
+        ...(work ? [{ ask: 1, progress: false, returns: [0] }] : []),
+      ],
+      step: { bytes: 1, progress: false },
+      cancel: { kind: "none" },
+      turn: false,
+      lentLoan: 0,
+      floor: 0,
+      lifetime: 0,
+      pinned: 0,
+      unnamed: 0,
+      report: "held grants and a lent owner",
+      holderGrant: grant,
+      holderPin: p,
+    } satisfies History;
+  });
+
 const history: fc.Arbitrary<History> = fc.oneof(
+  { weight: 1, arbitrary: x1Shaped },
   { weight: 3, arbitrary: anyHistory },
   { weight: 1, arbitrary: cancelShaped },
   { weight: 3, arbitrary: r2History },
@@ -326,7 +386,8 @@ function predict(h: History): Predicted {
 
 /** What a history's own holder ("kept bytes") keeps before it queues, in units. */
 const standaloneUnits = (h: History) =>
-  h.unnamed !== null && h.unnamed !== undefined && h.report === "kept bytes" ? 1 : 0;
+  (h.unnamed !== null && h.unnamed !== undefined && h.report === "kept bytes" ? 1 : 0) +
+  (h.holderGrant ?? 0);
 
 /** Whether a history stays in the dimensions the shadow model covers (`predict`). */
 const modelled = (h: History) =>
@@ -349,7 +410,8 @@ async function run(
     (h.floor ?? 0) * UNIT,
     h.turn === false,
     (h.lifetime ?? 0) * UNIT,
-    (h.pinned ?? 0) * UNIT,
+    // The waiting statement's pin and the statement holder's, both inside the first account.
+    ((h.pinned ?? 0) + (h.holderPin ?? 0)) * UNIT,
   );
   const statement = await take(governor, "statement", h.statement * UNIT);
   let loan: Loan | null = null;
@@ -384,6 +446,11 @@ async function run(
   const standaloneChain = holderChain(governor, "standalone holder");
   const standalone: Array<Promise<string>> = [];
   // Its retained input, taken before any holder queues (an admission waits behind them).
+  // The statement holder's own grant, taken before any holder queues.
+  const holderGrant =
+    (h.holderGrant ?? 0) > 0
+      ? await take(governor, "holder statement", (h.holderGrant ?? 0) * UNIT)
+      : null;
   const keptInput =
     unnamedAt !== null && report === "kept bytes" ? await take(governor, "kept input", UNIT) : null;
   const queueStandalone = (kind: "kept bytes" | "permanent only", spec: Job) => {
@@ -418,9 +485,16 @@ async function run(
   > = {
     "owner work": () => ({}),
     nameless: () => ({ named: false }),
-    "held grants and a lent owner": () => ({
-      holdings: () => ({ grants: [], lent: owner.lent }),
-    }),
+    "held grants and a lent owner": () => {
+      const pin = (h.holderPin ?? 0) * UNIT;
+      return {
+        holdings: () => ({
+          grants: holderGrant === null ? [] : [holderGrant],
+          lent: owner.lent,
+          ...(pin > 0 ? { pinned: () => pin } : {}),
+        }),
+      };
+    },
     "kept bytes": (spec) => {
       queueStandalone("kept bytes", spec);
       return {};
@@ -439,26 +513,37 @@ async function run(
     const cancel = h.cancel;
     const reported = job === unnamedAt ? reportBy[report](spec) : {};
     jobs.push(
-      owner.job(`job ${String(job)}`, spec.ask * UNIT, {
-        progress: spec.progress,
-        // Without the turn, the owner's work holds all its accounts while it waits, as the real
-        // writer's names all four.
-        returns:
-          reported.holdings !== undefined
-            ? []
-            : h.turn === false
-              ? accounts
-              : spec.returns.map((index) => accounts[index]).filter((grant) => grant !== undefined),
-        signal: (stops[job] ?? new AbortController()).signal,
-        ...reported,
-        onLeave: () => {
-          left.add(job);
-          if (cancel.kind === "during" && cancel.trigger === job && cancel.job !== job) {
-            if (!decidedYet && stops[cancel.job]?.signal.aborted === false) cancelledBefore = true;
-            stops[cancel.job]?.abort(cancelReason());
-          }
-        },
-      }),
+      // The statement holder's statement ends once its step is served (or refused).
+      (job === unnamedAt && holderGrant !== null
+        ? (promise: Promise<string>) =>
+            promise.finally(() => {
+              holderGrant.close();
+            })
+        : (promise: Promise<string>) => promise)(
+        owner.job(`job ${String(job)}`, spec.ask * UNIT, {
+          progress: spec.progress,
+          // Without the turn, the owner's work holds all its accounts while it waits, as the real
+          // writer's names all four.
+          returns:
+            reported.holdings !== undefined
+              ? []
+              : h.turn === false
+                ? accounts
+                : spec.returns
+                    .map((index) => accounts[index])
+                    .filter((grant) => grant !== undefined),
+          signal: (stops[job] ?? new AbortController()).signal,
+          ...reported,
+          onLeave: () => {
+            left.add(job);
+            if (cancel.kind === "during" && cancel.trigger === job && cancel.job !== job) {
+              if (!decidedYet && stops[cancel.job]?.signal.aborted === false)
+                cancelledBefore = true;
+              stops[cancel.job]?.abort(cancelReason());
+            }
+          },
+        }),
+      ),
     );
   }
   await turn();
@@ -569,6 +654,8 @@ async function run(
     if (h.unnamed !== null && h.unnamed !== undefined && predicted.queued.includes(h.unnamed)) {
       if (report === "nameless") reach.reach("a queued holder naming nothing");
       reach.reach(`a queued holder reporting ${report}`);
+      if ((h.holderPin ?? 0) > 0 && queued.length >= 2)
+        reach.reach("a statement holder's pin inside the owner beside its queued work");
     }
   }
   return {

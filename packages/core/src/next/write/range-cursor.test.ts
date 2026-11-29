@@ -983,3 +983,61 @@ for (const seed of seedsFor("next-write-stream-memory-cancel", [0xb3cf]))
       { seed, numRuns: 6 },
     );
   }, 120_000);
+
+/**
+ * #71 r5 review X2: `readOwn()` and `current()` views are bound to their statement (above every
+ * LSN) as its `view` is. An unfunded cursor on one that is not granted at once waits as the
+ * statement's holder, with its holdings, and is served once pressure releases; never an
+ * invariant error (XX000).
+ */
+it.each(["view", "readOwn", "current"] as const)(
+  "waits as its statement's holder on a statement-bound %s view",
+  async (which) => {
+    const h = new Harness("strict", "memory"),
+      p = await h.open();
+    try {
+      let t = 0;
+      await autocommit(p, async (st) => {
+        t =
+          (
+            await st.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false)]),
+            })
+          ).id ?? 0;
+      });
+      await autocommit(p, (st) => st.table(t).insert(batch(ints([1, 2])), null));
+      await p.quiesce();
+      const tx = await p.begin(),
+        statement = tx.statement({ rules });
+      const view =
+        which === "view"
+          ? statement.view
+          : which === "readOwn"
+            ? statement.readOwn()
+            : statement.current();
+      // Pressure: everything free taken, released a turn after the cursor queues.
+      const g = h.governor;
+      const pressure = await g.admit({
+        label: "pressure",
+        minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes,
+        spillable: false,
+      });
+      const cursor = view.index(t, p.catalog.table(t)?.primaryKey ?? 0).range(ALL, "asc");
+      setImmediate(() => {
+        pressure.close();
+      });
+      try {
+        expect(await cursor.next(new Float64Array(4))).toBe(2);
+      } finally {
+        cursor.close();
+        if (which !== "view") view.release();
+        tx.rollback();
+      }
+      await p.quiesce();
+    } finally {
+      await h.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  },
+);

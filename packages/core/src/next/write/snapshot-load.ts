@@ -86,6 +86,9 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   /** Caller-owned irreducible credit in this governor, outside the attempt. Excludes the
    * source's retainedBytes. Read again after unwind: transport may have released payload. */
   readonly retainedBytes?: () => number;
+  /** The part of `retainedBytes` held as a registered permanent holding (the owner's spill
+   * credit): every bound counts it already, so what the load keeps while it waits leaves it out. */
+  readonly permanentBytes?: () => number;
 }
 
 export function validateSnapshotScope(catalog: Catalog): void {
@@ -273,7 +276,13 @@ export async function loadSnapshot(
         // What it keeps while it waits is that retained input, outside any grant it names.
         ...(chain === undefined
           ? {}
-          : { holdsCredit: chain, holdings: () => ({ grants: [], pinned: retainedBytes }) }),
+          : {
+              holdsCredit: chain,
+              holdings: () => ({
+                grants: [],
+                pinned: () => Math.max(0, retainedBytes() - (options.permanentBytes?.() ?? 0)),
+              }),
+            }),
         includesProgress: true,
         grants: [{ label: "snapshot complete step", minimumBytes: minimum, spillable: false }],
         ...(options.signal === undefined ? {} : { signal: options.signal }),

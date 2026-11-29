@@ -68,6 +68,7 @@ it.each([
         minimumBytes: 1 << 20,
         spillable: false,
         holdsCredit: chain,
+        nameless: true,
       });
       let armed = !multi;
       prepareCommit.mockImplementation(function (this: WriteCredits, signal) {
@@ -79,6 +80,7 @@ it.each([
             .admitGroup({
               label: "earlier holder",
               holdsCredit: chain,
+              nameless: true,
               grants: [{ label: "growth", minimumBytes: want, spillable: false }],
               signal: stop.signal,
             })
@@ -126,6 +128,7 @@ it.each([
         minimumBytes: 1 << 20,
         spillable: false,
         holdsCredit: chain,
+        nameless: true,
       });
       after.close();
     } finally {
@@ -157,12 +160,19 @@ it("refuses holder growth that names no open chain of the governor", async () =>
   };
   for (const chain of [foreign, closed, forged]) {
     await expect(
-      governor.admit({ label: "holder", minimumBytes: 1, spillable: false, holdsCredit: chain }),
+      governor.admit({
+        label: "holder",
+        minimumBytes: 1,
+        spillable: false,
+        holdsCredit: chain,
+        nameless: true,
+      }),
     ).rejects.toMatchObject({ code: "MINNOW_HOLDER_CHAIN_INVARIANT" });
     await expect(
       governor.admitGroup({
         label: "holder group",
         holdsCredit: chain,
+        nameless: true,
         grants: [{ label: "part", minimumBytes: 1, spillable: false }],
       }),
     ).rejects.toThrow(/names no open holder chain/u);

@@ -1129,6 +1129,9 @@ export class StatementImpl implements Statement {
       shared: this.tx.hooks.shared,
       label: `${this.tx.hooks.label()}/checks`,
       statementView: false,
+      // Bound to the statement (above every LSN): a range cursor on it waits as the statement's
+      // holder, with its holdings (#71 r5 X2).
+      holdings: () => this.waitingHoldings(),
       ...(onRelease === undefined ? {} : { onRelease }),
       ...(checkRead === undefined ? {} : { checkRead }),
     });

@@ -168,7 +168,13 @@ it("B1 holder growth without returns (range-cursor shape) beside a turn-less sta
   // A write statement's range cursor waits as holder growth (it holds the writer's floors and its
   // statement's rows); 8 + 8 + 5 > 20.
   const cursor = g
-    .admit({ label: "range cursor", minimumBytes: 5 * M, spillable: false, holdsCredit: writer })
+    .admit({
+      label: "range cursor",
+      minimumBytes: 5 * M,
+      spillable: false,
+      holdsCredit: writer,
+      nameless: true,
+    })
     .then(
       (grant) => {
         grant.close();

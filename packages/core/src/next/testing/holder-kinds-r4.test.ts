@@ -101,6 +101,7 @@ async function e1(bounded: boolean, wiring: "pure" | "credits", chainBound: bool
       minimumBytes: 5 * M,
       spillable: false,
       holdsCredit: chain,
+      nameless: true,
       signal: stopCursor.signal,
     })
     .then(
@@ -188,7 +189,12 @@ async function e2(bounded: boolean) {
     }),
   );
   const h2 = outcome(
-    g.admitGroup({ ...group("H2 nameless", 1 * M), holdsCredit: b, signal: stop.signal }),
+    g.admitGroup({
+      ...group("H2 nameless", 1 * M),
+      holdsCredit: b,
+      nameless: true,
+      signal: stop.signal,
+    }),
   );
   const queued = [await Promise.race([h1, turn()]), await Promise.race([h2, turn()])];
   const holdings = (): WaitingHoldings => ({ grants: [S] });
@@ -243,7 +249,7 @@ async function f1(bounded: boolean) {
   const S = await g.admit({ label: "read-only statement", minimumBytes: 4 * M, spillable: false });
   const F = await g.admit({ label: "finite", minimumBytes: 8 * M, spillable: false });
   const holder = outcome(
-    g.admitGroup({ ...group("snapshot complete step", 6 * M), holdsCredit: load }),
+    g.admitGroup({ ...group("snapshot complete step", 6 * M), holdsCredit: load, nameless: true }),
   );
   const queued = await Promise.race([holder, turn()]);
   const step = outcome(
@@ -295,7 +301,9 @@ it("F1 a waiting statement's own unasked spillable grant counts nothing beside w
     }, 50);
   });
   const F = await g.admit({ label: "finite", minimumBytes: 8 * M, spillable: false });
-  const holder = outcome(g.admitGroup({ ...group("nameless holder", 6 * M), holdsCredit: load }));
+  const holder = outcome(
+    g.admitGroup({ ...group("nameless holder", 6 * M), holdsCredit: load, nameless: true }),
+  );
   const queued = await Promise.race([holder, turn()]);
   const step = outcome(
     g.admitGroup({ ...group("reader step", 1 * M), holdings: () => ({ grants: [X] }) }),
@@ -429,7 +437,13 @@ it("H1 a throwing owner.retained / chain.holdings: servableNow side-effect free,
         `${(e as Failure).name}/${(e as Failure).sqlState ?? "-"}/${(e as Error).message}`,
     );
   const nameless = g
-    .admit({ label: "cursor", minimumBytes: 1 * M, spillable: false, holdsCredit: chain })
+    .admit({
+      label: "cursor",
+      minimumBytes: 1 * M,
+      spillable: false,
+      holdsCredit: chain,
+      nameless: true,
+    })
     .then(
       () => "served",
       (e: unknown) =>

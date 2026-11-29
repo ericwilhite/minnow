@@ -16,6 +16,7 @@ import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { SERVABLE_QUEUE_REACH } from "../../testing/reach.js";
 import {
   Governor,
+  HolderChainInvariantError,
   type AdmitOptions,
   type Grant,
   type NativeGrantGroupOptions,
@@ -88,7 +89,12 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     label: "shared scratch control",
     reports: ["held grants and a lent owner"],
   },
-  { file: "owner/native.ts", label: "native owner startup", reports: ["permanent only"] },
+  {
+    file: "owner/native.ts",
+    label: "native owner startup",
+    // Inside an import, it keeps the import's transport grant.
+    reports: ["permanent only", "held grants and a lent owner"],
+  },
 ];
 
 /** Sites that forward their caller's holder growth unchanged (its report included). */
@@ -140,6 +146,39 @@ it("lists every row in the README's holder inventory, by a known kind", () => {
   }
 });
 
+/**
+ * The suite itself proves the inventory complete (#71 r5): every suite runs with
+ * `MINNOW_REQUIRE_HOLDER_REPORTS=1`, where holder growth that reports nothing of what it keeps,
+ * and does not say `nameless`, is an invariant error before it queues. A site the scan above
+ * cannot see (a shorthand `holdsCredit`, a shared spread) still fails wherever it runs.
+ */
+it("refuses holder growth that reports nothing, in every suite", async () => {
+  expect(process.env.MINNOW_REQUIRE_HOLDER_REPORTS).toBe("1");
+  const g = new Governor(4 << 20);
+  const chain = g.openHolderChain("writer", "writer");
+  const holdsCredit = chain;
+  await expect(
+    g.admit({ label: "shorthand holder", minimumBytes: 1024, spillable: false, holdsCredit }),
+  ).rejects.toBeInstanceOf(HolderChainInvariantError);
+  await expect(
+    g.admitGroup({
+      label: "spread holder",
+      grants: [{ label: "spread holder", minimumBytes: 1024, spillable: false }],
+      ...{ holdsCredit },
+    }),
+  ).rejects.toBeInstanceOf(HolderChainInvariantError);
+  const named = await g.admit({
+    label: "external holder",
+    minimumBytes: 1024,
+    spillable: false,
+    holdsCredit,
+    nameless: true,
+  });
+  named.close();
+  chain.close();
+  expect(g.usedBytes).toBe(0);
+});
+
 it("generates a queued holder of every kind", () => {
   for (const report of HOLDER_REPORTS)
     expect(SERVABLE_QUEUE_REACH).toContain(`a queued holder reporting ${report}`);
@@ -153,6 +192,8 @@ interface Seen {
   readonly report: HolderReport;
   readonly holdings: WaitingHoldings | null;
   readonly permanent: number;
+  /** What the governor held when it was made. */
+  readonly used: number;
   /** Made to wait under pressure: whether it queued, and a turn-less reader's bound beside it. */
   readonly probe: { readonly queued: boolean; readonly bound: number } | null;
 }
@@ -179,12 +220,13 @@ function recordHolders(onSeen?: (request: Seen) => void): Seen[] {
     const report = holderReportOf(options);
     const holdings = options.holdings?.() ?? null;
     const permanent = governor.permanentBytes;
+    const used = governor.usedBytes;
     // The writer's own work is probed outside a writing transaction: under pressure inside one,
     // its growth's release of idle credit can deny the running statement's next metadata read
     // (a separate finding, reported with #71 r5), which is not what this row checks.
     const inside = label === "complete grow" && options.holdsCredit.transactionOpen;
     if (probed.has(label) || inside) {
-      const request = { label, governor, report, holdings, permanent, probe: null };
+      const request = { label, governor, report, holdings, permanent, used, probe: null };
       seen.push(request);
       onSeen?.(request);
       return forward();
@@ -205,7 +247,15 @@ function recordHolders(onSeen?: (request: Seen) => void): Seen[] {
     const result = forward();
     const queued = !governor.canAdmitNow(0, true);
     const bound = governor.servableNow({ grants: [] });
-    const request = { label, governor, report, holdings, permanent, probe: { queued, bound } };
+    const request = {
+      label,
+      governor,
+      report,
+      holdings,
+      permanent,
+      used,
+      probe: { queued, bound },
+    };
     seen.push(request);
     onSeen?.(request);
     setImmediate(() => {
@@ -436,7 +486,14 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       const seen = recordHolders();
       await into.importSnapshot(archive);
       const [request] = checkRow(seen, row("portable snapshot load"));
-      expect(request?.holdings?.pinned?.() ?? 0).toBeGreaterThan(0);
+      const kept = request?.holdings?.pinned?.() ?? 0;
+      expect(kept).toBeGreaterThan(0);
+      // Each byte once: its kept bytes beside the permanent holdings (the owner's spill credit is
+      // one, not kept bytes too) fit in what was held (#71 r5).
+      expect(kept + (request?.permanent ?? 0)).toBeLessThanOrEqual(request?.used ?? 0);
+      // The reopen inside the import keeps the import's transport grant (#71 r5).
+      const startup = seen.filter((entry) => entry.label === "native owner startup");
+      expect(startup.some((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
     } finally {
       await source.close();
       await target.close();
