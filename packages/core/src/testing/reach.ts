@@ -2191,6 +2191,20 @@ export const OPERATOR_SQLSTATE_REACH = [
   "merged column compared",
 ] as const;
 
+/** Index runs over wide keys (next/testing/wide-index-keys-generated.test.ts): a flush and a
+ * merge split a run whose fences pass the blob cap, and the pieces survive a reopen and audit. */
+export const WIDE_INDEX_KEYS_REACH = [
+  "flush split",
+  "merge split",
+  "merged",
+  "keys past 2 KiB",
+  "popular keys",
+  "deleted",
+  "updated",
+  "reopened and audited",
+  "index built over rows",
+] as const;
+
 /** PG per-attribute mode transitions, statement attempts, savepoints and transaction cleanup. */
 export const OWNER_TRANSACTION_MODE_STATES = [
   "read-only begin",

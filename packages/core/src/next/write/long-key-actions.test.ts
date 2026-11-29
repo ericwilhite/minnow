@@ -85,7 +85,7 @@ for (const seed of seedsFor("next-long-live-range", [0xb515]))
             );
             await h.path.quiesce();
             const ref = need(
-              old.internalTable(t).tableView.memtables[0]?.published?.runs.get(index.def.id),
+              old.internalTable(t).tableView.memtables[0]?.published?.runs.get(index.def.id)?.[0],
             );
             expect(ref.encoding).toBe(2);
             expect(ref.keyStorage?.maxKeyBytes).toBe(

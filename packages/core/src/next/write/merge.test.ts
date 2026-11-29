@@ -20,7 +20,7 @@ import { createReach } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
 import type { WritePathImpl } from "./engine.js";
-import { mergeRuns, planMerge, sortedRuns, yieldTask } from "./merge.js";
+import { levelZero, mergeRuns, planMerge, sortedRuns, yieldTask } from "./merge.js";
 import { encodeRun, RunReader, runRef, type RunEntry } from "./runs.js";
 import {
   autocommit,
@@ -627,4 +627,14 @@ describe("merge slices (ruling R23)", () => {
     view.release();
     await harness.close();
   }, 300_000);
+});
+
+it("counts a flush's run pieces as one level-0 run (backpressure, stats)", () => {
+  // A flush writes a run of wide keys in pieces (engine.ts encodeDelta): the stall threshold
+  // counts sorted runs, as the merge planner's fan-in does (sortedRuns), not pieces.
+  const run = (level: number, continues = false) =>
+    ({ level, ...(continues ? { continues: true } : {}) }) as unknown as RunRef;
+  const runs = [run(0), run(0, true), run(0, true), run(0), run(1), run(1, true)];
+  expect(levelZero(runs)).toBe(2);
+  expect(sortedRuns(runs, 0, 4)).toBe(2);
 });
