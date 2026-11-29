@@ -1593,7 +1593,11 @@ and the owner import it directly.
 - **Index runs are tiered.** A level of 8 sorted runs merges into one at the next level, so a
   point read probes at most 7 runs per level once merges catch up (7·L for L = 1 + ⌈log₈(N / M)⌉
   levels over N entries and M per flush), and at most 23 + 7·(L − 1) while they lag (writers wait
-  at 24 level-0 runs). Each entry is written L times.
+  at 24 level-0 runs). Each entry is written L times. A run is written in pieces when its block
+  index or fences would pass one blob (a run's fences hold each block's first key, so a run of
+  2 KiB keys fills them after about 1,000 entries): a merge's output, and a flush's, staging's or
+  index build's run (`RunBuilder` `splitBytes`). The pieces are one sorted run (`RunRef.continues`),
+  counted once toward the fan-in and the level-0 wait.
 - **Indexes resolve by tombstones.** Entries are `(key, rowId, put | tombstone)` in layers, newest
   first. A delete tombstones every index, so a lookup never reads a deletion bitmap
   (`resolveVersions`).

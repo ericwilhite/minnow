@@ -136,10 +136,12 @@ export function planMerge(runs: readonly RunRef[], fanIn: number): MergePlan | n
   return null;
 }
 
-/** Level-0 runs of a list (backpressure and stats). */
+/** Level-0 runs of a list (backpressure and stats): sorted runs, a run's continuation pieces
+ * (a flush splits a run of wide keys) counted with it, as `sortedRuns` counts them. */
 export function levelZero(runs: readonly RunRef[]): number {
   let count = 0;
-  while (count < runs.length && need(runs[count]).level === 0) count += 1;
+  for (let at = 0; at < runs.length && need(runs[at]).level === 0; at++)
+    if (need(runs[at]).continues !== true) count += 1;
   return count;
 }
 

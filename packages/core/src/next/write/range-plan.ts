@@ -25,28 +25,27 @@ export function planIndexRange(
   let resident = 1024,
     keyBytes = 2048,
     io = false;
-  // A flush writes at most one run per index per memtable. Staging writes one own-put
-  // run plus a residual delta (#writeStaged); replay can already hold multiple staged runs.
+  // A flush writes one run per index per memtable, in pieces when its keys are wide (each
+  // piece a slot, as a staged run is). Staging writes one own-put run (its pieces) plus a
+  // residual delta (#writeStaged); replay can already hold multiple staged runs.
   // Reserve both representations, even for empty/invisible inputs and out-of-range fences.
   // Neither later writes (invisible at this bound) nor publication can add a memtable to
   // this immutable TableView. Truncating a staged run cannot increase its run count.
   for (const memtable of table.tableView.memtables) {
     const delta = memtable.deltas.get(id),
-      published = memtable.published?.runs.get(id);
-    const width = Math.max(
+      published = memtable.published?.runs.get(id) ?? [];
+    let width = Math.max(
       delta?.maxKeyBytes ?? 0,
       memtable.state === "live" ? indexMaximumKeyBytes(index.def, table.def) : 0,
-      published === undefined ? 0 : runKeyBytes(published),
     );
+    for (const run of published) width = Math.max(width, runKeyBytes(run));
     keyBytes = Math.max(keyBytes, width);
     const staged = memtable.staged?.runs.get(id) ?? [];
-    const slots = 1 + Math.max(1, staged.length);
+    const slots = Math.max(1, published.length) + Math.max(1, staged.length);
     resident += slots * (512 + 4096 + 512);
     const possible = width > 2048 ? overflowCapacityBytes(width) : 0;
-    resident += Math.max(
-      possible,
-      published === undefined ? 0 : rangeRunBytes(published, sign) - 4608,
-    );
+    for (const run of published) resident += Math.max(possible, rangeRunBytes(run, sign) - 4608);
+    if (published.length === 0) resident += possible;
     for (const run of staged) {
       keyBytes = Math.max(keyBytes, runKeyBytes(run));
       resident += Math.max(possible, rangeRunBytes(run, sign) - 4608);

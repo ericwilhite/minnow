@@ -22,7 +22,7 @@ import {
 } from "./snapshot-stage.js";
 import { KeyDelta, type DeltaVisitor } from "./key-hash.js";
 import { indexLimitViolation, indexMaximumKeyBytes } from "./index-limits.js";
-import { RunBuilder, type RunSummary } from "./runs.js";
+import { RunBuilder, RUN_SPLIT_BYTES, type RunSummary } from "./runs.js";
 import { RunSink } from "./run-output.js";
 import { mergeSortedRuns, runExtent, DEFAULT_MERGE_POLICY } from "./merge.js";
 import { RunRangeInput, rangeRunBytes } from "./range-input.js";
@@ -204,9 +204,9 @@ class NativeIndex {
     let builder: RunBuilder | undefined,
       adopted = false;
     try {
-      builder = new RunBuilder(false, false, this.budget, 2);
+      builder = new RunBuilder(false, false, this.budget, 2, RUN_SPLIT_BYTES);
       const encoded = builder,
-        sink = new RunSink(encoded, this.writer, Math.max(65536, delta.chargedBytes));
+        sink = new RunSink(encoded, this.writer, Math.max(65536, delta.chargedBytes), summaries);
       const visit: DeltaVisitor = (arena, from, to, rowId, tombstone, hash, bloomHash) =>
         encoded.addRange(arena, from, to, rowId, tombstone, hash, bloomHash);
       visit.flush = () => sink.drain();
@@ -217,9 +217,9 @@ class NativeIndex {
         () => this.work.signal?.throwIfAborted(),
         this.budget,
       );
-      const ref = await sink.finish(summaries);
-      snapshotCheck(ref !== null, "Empty rebuilt nonempty index delta");
-      const owned = this.#keep([ref], () => {
+      const pieces = await sink.finish();
+      snapshotCheck(pieces.length > 0, "Empty rebuilt nonempty index delta");
+      const owned = this.#keep(pieces, () => {
         for (const summary of summaries) summary.release();
       });
       adopted = true;

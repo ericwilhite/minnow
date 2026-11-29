@@ -1199,8 +1199,8 @@ export function otherIndexLayersEndBefore(
       if (compareRunBound(run, "max", key) >= 0) return false;
     const published = memtable.published;
     if (published !== null && memtable.deltasDropped) {
-      const run = published.runs.get(indexId);
-      if (run !== undefined && compareRunBound(run, "max", key) >= 0) return false;
+      for (const run of published.runs.get(indexId) ?? NO_RUNS)
+        if (compareRunBound(run, "max", key) >= 0) return false;
       continue;
     }
     const delta = memtable.deltas.get(indexId);
@@ -1307,8 +1307,8 @@ export class ViewIndex implements IndexReader {
     for (const run of this.table.tableView.runs.get(this.def.id) ?? NO_RUNS)
       if (outside(run)) (skip ??= new Set()).add(run);
     for (const memtable of this.table.tableView.memtables) {
-      const run = memtable.published?.runs.get(this.def.id);
-      if (run !== undefined && outside(run)) (skip ??= new Set()).add(run);
+      for (const run of memtable.published?.runs.get(this.def.id) ?? NO_RUNS)
+        if (outside(run)) (skip ??= new Set()).add(run);
       for (const staged of memtable.staged?.runs.get(this.def.id) ?? NO_RUNS)
         if (outside(staged)) (skip ??= new Set()).add(staged);
     }
@@ -1333,8 +1333,8 @@ export class ViewIndex implements IndexReader {
         if (!runOutsideKeys(run, low, high)) return true;
       const published = memtable.published;
       if (published !== null && memtable.deltasDropped) {
-        const run = published.runs.get(this.def.id);
-        if (run !== undefined && !runOutsideKeys(run, low, high)) return true;
+        for (const run of published.runs.get(this.def.id) ?? NO_RUNS)
+          if (!runOutsideKeys(run, low, high)) return true;
         continue;
       }
       const delta = memtable.deltas.get(this.def.id);
@@ -1346,9 +1346,10 @@ export class ViewIndex implements IndexReader {
   }
 
   /**
-   * Resolution from layer `from`, sub-layer `sub`. A memtable is one layer: sub-layer 0 is its
-   * delta (or, once published and its deltas dropped, its published run), sub-layer j ≥ 1 its
-   * staged run j − 1, whose entries count only for rows the view sees (runs carry no seq).
+   * Resolution from layer `from`, sub-layer `sub`. A memtable is one layer: its first `head`
+   * sub-layers are its delta (one), or, once published and its deltas dropped, its published
+   * run's pieces (`encodeDelta` splits a run of wide keys); sub-layer `head + j` is its staged run
+   * j, whose entries count only for rows the view sees (runs carry no seq).
    */
   #resolveFrom(
     bytes: Uint8Array,
@@ -1366,27 +1367,30 @@ export class ViewIndex implements IndexReader {
     for (let layer = from; layer < layers; layer++, sub = 0) {
       if (layer < memtables.length) {
         const memtable = need(memtables[memtables.length - 1 - layer]);
-        if (sub === 0) {
-          const published = memtable.published;
-          // Retained deltas answer for readers older than the publication (ruling 2).
-          if (published === null || !memtable.deltasDropped) {
-            if (this.#deltaLayer(memtable, bytes, start, end, bound) && unique) return;
-          } else {
-            const run = published.runs.get(this.def.id);
-            if (run !== undefined && this.#skip?.has(run) !== true) {
-              const pending = this.#runLayer(run, key(), layer, 1, Infinity);
-              if (pending !== null) return pending;
-              if (unique && this.#hitCount > 0) return;
-            }
+        const published = memtable.published;
+        // Retained deltas answer for readers older than the publication (ruling 2).
+        const own =
+          published === null || !memtable.deltasDropped
+            ? null
+            : (published.runs.get(this.def.id) ?? NO_RUNS);
+        const head = own === null ? 1 : Math.max(1, own.length);
+        if (own === null) {
+          if (sub === 0 && this.#deltaLayer(memtable, bytes, start, end, bound) && unique) return;
+        } else
+          for (let k = sub; k < own.length; k++) {
+            const run = need(own[k]);
+            if (this.#skip?.has(run) === true) continue;
+            const pending = this.#runLayer(run, key(), layer, k + 1, Infinity);
+            if (pending !== null) return pending;
+            if (unique && this.#hitCount > 0) return;
           }
-        }
         const staged = memtable.staged?.runs.get(this.def.id);
         if (staged === undefined) continue;
         const limit = memtable.visibleRowIdEnd(bound);
-        for (let k = Math.max(0, sub - 1); k < staged.length; k++) {
+        for (let k = Math.max(0, sub - head); k < staged.length; k++) {
           const run = need(staged[k]);
           if (this.#skip?.has(run) === true) continue;
-          const pending = this.#runLayer(run, key(), layer, k + 2, limit);
+          const pending = this.#runLayer(run, key(), layer, head + k + 1, limit);
           if (pending !== null) return pending;
           if (unique && this.#hitCount > 0) return;
         }
@@ -1614,8 +1618,7 @@ export class ViewIndex implements IndexReader {
       }
       const published = memtable.published;
       if (published !== null && memtable.deltasDropped) {
-        const run = published.runs.get(this.def.id);
-        if (run !== undefined) {
+        for (const run of published.runs.get(this.def.id) ?? NO_RUNS) {
           const reader = await shared.runReader(run);
           await reader.scan(shared.space, shared.budget, accept, (key) => add(key));
         }

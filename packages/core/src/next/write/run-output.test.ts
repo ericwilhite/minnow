@@ -71,7 +71,7 @@ for (const seed of seedsFor("next-write-run-output", [0xb5a4]))
             new DataView(bytes.buffer).setUint32(0, i);
             builder.add(bytes, i, false);
           }
-          const sink = new RunSink(builder, writer, 1024);
+          const sink = new RunSink(builder, writer, 1024, outputs);
           const before = paid;
           pending = Promise.resolve(sink.drain(true));
           expect(paid, "append must retain the caller's charges before acknowledgement").toBe(
@@ -87,8 +87,9 @@ for (const seed of seedsFor("next-write-run-output", [0xb5a4]))
           } else {
             await pending;
             expect(paid).toBeLessThan(held);
-            const ref = await sink.finish(outputs);
+            const [ref, ...more] = await sink.finish();
             expect(ref?.entryCount).toBe(count);
+            expect(more).toEqual([]);
             expect(paid).toBe(2 * (129 + 192));
             reach.reach("append acknowledgement");
             reach.reach("boundary ownership");

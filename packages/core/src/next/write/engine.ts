@@ -236,7 +236,13 @@ import {
 import { manifestReader, MetadataReader, bindMetadataCaches } from "../format/metadata-reader.js";
 import { createDirectoryCache } from "../page/directory-cache.js";
 import { readRows } from "./rows.js";
-import { RunBuilder, RunReader, RUN_ENCODER_MINIMUM, type RunSummary } from "./runs.js";
+import {
+  RunBuilder,
+  RunReader,
+  RUN_ENCODER_MINIMUM,
+  RUN_SPLIT_BYTES,
+  type RunSummary,
+} from "./runs.js";
 import { Sequences } from "./sequences.js";
 import {
   DEFAULT_MERGE_POLICY,
@@ -4629,16 +4635,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const newGroups: GroupRef[] = [];
       const published = new Map<
         Memtable,
-        { group: GroupRef; root: GroupRoot; runs: Map<number, RunRef> }
+        { group: GroupRef; root: GroupRoot; runs: Map<number, RunRef[]> }
       >();
       let nextGroupId = state.nextGroupId;
       /** Runs of memtables without rows (a recycle flushes their tombstones). */
-      const rowless = new Map<Memtable, Map<number, RunRef>>();
+      const rowless = new Map<Memtable, Map<number, RunRef[]>>();
       /** Staging ids whose staged memtables this flush folds into the table's groups. */
       const foldedStagings = new Set<number>();
       for (const memtable of set) {
         if (memtable.rowCount === 0) {
-          const runs = new Map<number, RunRef>();
+          const runs = new Map<number, RunRef[]>();
           for (const index of def.indexes) {
             const delta = memtable.deltas.get(index.id);
             if (delta === undefined || delta.entryCount === 0) continue;
@@ -4651,7 +4657,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               writer,
               outputs,
             );
-            if (run === null) continue;
+            if (run.length === 0) continue;
             runs.set(index.id, run);
           }
           if (runs.size > 0) rowless.set(memtable, runs);
@@ -4690,7 +4696,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             liveRowCount: part.group.liveRowCount - deleted.length,
             deletions,
           };
-          const runs = new Map<number, RunRef>();
+          const runs = new Map<number, RunRef[]>();
           for (const index of def.indexes) {
             const delta = memtable.deltas.get(index.id);
             if (delta === undefined) continue;
@@ -4703,7 +4709,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               writer,
               outputs,
             );
-            if (run === null) continue;
+            if (run.length === 0) continue;
             runs.set(index.id, run);
           }
           // Staged runs of an index dropped since staging do not fold: they are retired here.
@@ -4730,7 +4736,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           root: rootBlob,
           deletions,
         };
-        const runs = new Map<number, RunRef>();
+        const runs = new Map<number, RunRef[]>();
         for (const index of def.indexes) {
           const delta = memtable.deltas.get(index.id);
           if (delta === undefined) continue;
@@ -4743,7 +4749,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             writer,
             outputs,
           );
-          if (run === null) continue;
+          if (run.length === 0) continue;
           runs.set(index.id, run);
         }
         newGroups.push(group);
@@ -4853,19 +4859,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (this.#merging) this.maintenance.flushesDuringMerge += 1;
       const runs = new Map<number, readonly RunRef[]>();
       for (const index of def.indexes) {
-        // One run per memtable that had entries, in memtable order (oldest first).
+        // One run per memtable that had entries, in memtable order (oldest first); a run may be
+        // several pieces (`encodeDelta`), which stay in key order when the list turns newest first.
         const fresh = set.flatMap((memtable) => {
           const own =
-            published.get(memtable)?.runs.get(index.id) ?? rowless.get(memtable)?.get(index.id);
+            published.get(memtable)?.runs.get(index.id) ??
+            rowless.get(memtable)?.get(index.id) ??
+            [];
           // A folded memtable's staged puts are older than the entries it kept. Only a memtable
           // this flush folds (a dropped staged memtable's runs are retired, not the table's).
           const staged =
             memtable.staged !== null && published.has(memtable)
               ? (memtable.staged.runs.get(index.id) ?? [])
               : [];
-          return own === undefined ? [...staged] : [...staged, own];
+          return [...staged, ...own];
         });
-        runs.set(index.id, [...fresh.reverse(), ...(state.view.runs.get(index.id) ?? [])]);
+        runs.set(index.id, [...newestFirst(fresh), ...(state.view.runs.get(index.id) ?? [])]);
       }
       let nextRowId = Math.max(state.nextRowId, state.root?.nextRowId ?? 0);
       for (const group of newGroups) nextRowId = Math.max(nextRowId, group.lastRowId + 1);
@@ -4953,10 +4962,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         ...[...published.values()].map((entry) => entry.runs),
         ...rowless.values(),
       ])
-        for (const run of runs.values()) {
-          this.maintenance.flushRunBytes += runExtent(run).length;
-          this.maintenance.flushRunEntries += run.entryCount;
-        }
+        for (const pieces of runs.values())
+          for (const run of pieces) {
+            this.maintenance.flushRunBytes += runExtent(run).length;
+            this.maintenance.flushRunEntries += run.entryCount;
+          }
       const live = this.#tables.get(state.tableId) === state;
       if (live) {
         if (growth < 0) this.#chargeMetadata(growth);
@@ -5554,9 +5564,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
         writer,
         outputs,
       );
-      if (run !== null) {
+      if (run.length > 0) {
         this.#check();
-        runs.set(indexId, [run]);
+        runs.set(indexId, run);
       }
       const next = memtable.newDelta();
       owned.deltas.push(next);
@@ -5635,12 +5645,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const runs = new Map<number, RunRef[]>();
     for (const [indexId, list] of part.runs) {
       const kept: RunRef[] = [];
+      // Whether a piece of the run being filtered was kept: a later piece continues it only then
+      // (a filtered-out first piece leaves the next one first).
+      let continued = false;
       for (const run of list) {
         old.push(runExtent(run));
+        if (run.continues !== true) continued = false;
         const reader = await this.#runReader(run);
         this.#check();
+        // No split: a filtered piece holds at most what the piece did, which fit.
         const builder = new RunBuilder(false, false, this.#metadataBudget, run.encoding ?? 1);
-        const sink = new RunSink(builder, writer, runExtent(run).length);
+        const sink = new RunSink(builder, writer, runExtent(run).length, outputs);
         try {
           await reader.cursor(
             this.#space,
@@ -5653,8 +5668,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
             () => sink.drain(),
           );
           this.#check();
-          const encoded = await sink.finish(outputs);
-          if (encoded !== null) kept.push(encoded);
+          for (const encoded of await sink.finish()) {
+            kept.push(continued ? { ...encoded, continues: true } : encoded);
+            continued = true;
+          }
         } finally {
           builder.close();
         }
@@ -7064,7 +7081,21 @@ function quietTable(state: TableState): boolean {
   );
 }
 
-/** Streams a retained delta into bounded, charged output batches. */
+/** `runs`, oldest first, newest first: each run's continuation pieces stay after its first. */
+function newestFirst(runs: readonly RunRef[]): RunRef[] {
+  const groups: RunRef[][] = [];
+  for (const run of runs)
+    if (run.continues === true && groups.length > 0) need(groups[groups.length - 1]).push(run);
+    else groups.push([run]);
+  return groups.reverse().flat();
+}
+
+/**
+ * Streams a retained delta into bounded, charged output batches: one run, or several in key
+ * order when its block index or fences would pass the blob cap (wide keys: the fences hold each
+ * block's first key), each after the first continuing it (`RunRef.continues`). Empty when the
+ * delta holds no entry within `bound` and `keep`.
+ */
 async function encodeDelta(
   delta: KeyDelta,
   bound: number,
@@ -7073,9 +7104,15 @@ async function encodeDelta(
   workspace: ByteBudget,
   writer: ExtentWriter,
   outputs: RunSummary[],
-): Promise<RunRef | null> {
-  const builder = new RunBuilder(false, true, workspace, delta.maxKeyBytes > 2048 ? 2 : 1);
-  const sink = new RunSink(builder, writer, delta.bytes);
+): Promise<RunRef[]> {
+  const builder = new RunBuilder(
+    false,
+    true,
+    workspace,
+    delta.maxKeyBytes > 2048 ? 2 : 1,
+    RUN_SPLIT_BYTES,
+  );
+  const sink = new RunSink(builder, writer, delta.bytes, outputs);
   const release = delta.retain();
   try {
     const visit: DeltaVisitor = (arena, start, end, rowId, tombstone, hash, bloomHash, single) => {
@@ -7086,7 +7123,7 @@ async function encodeDelta(
       builder.addSingleBatch(data, from, to, maximum, predicate);
     visit.flush = () => sink.drain();
     await delta.forEachSorted(bound, visit, keep, check, workspace);
-    return await sink.finish(outputs);
+    return await sink.finish();
   } finally {
     builder.close();
     release();

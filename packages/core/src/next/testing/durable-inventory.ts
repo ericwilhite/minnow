@@ -347,7 +347,7 @@ export const DURABLE_EMISSIONS: Readonly<
   "write/log.ts:LogAppender.#writeHeader:this.#session.writeLogHeader -> StoreSession.writeLogHeader":
     { count: 1, kinds: ["logHeader"] },
   "write/merge.ts:drain:target.append -> ExtentBuilder.append": { count: 1, kinds: RUN },
-  "write/run-output.ts:RunSink.drain:target.append -> ExtentBuilder.append": {
+  "write/run-output.ts:RunSink.#append:target.append -> ExtentBuilder.append": {
     count: 1,
     kinds: RUN,
   },

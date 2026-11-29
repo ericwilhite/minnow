@@ -97,8 +97,7 @@ export class StreamingRangeCursor implements IndexCursor {
     for (const memtable of table.tableView.memtables) {
       const published = memtable.published;
       if (published !== null && memtable.deltasDropped) {
-        const run = published.runs.get(id);
-        if (run !== undefined) stored(run, Infinity);
+        for (const run of published.runs.get(id) ?? []) stored(run, Infinity);
       } else {
         const delta = memtable.deltas.get(id);
         if (delta !== undefined && delta.entryCount > 0) visit(delta, null, Infinity, false);

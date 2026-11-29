@@ -18,8 +18,12 @@
  *   `varuint length, key` per block.
  * - **Bloom directory** (`RunRef.bloom`): `varuint partitionBlocks, varuint count`, then per
  *   partition `varuint offset, varuint length, u32 checksum`.
- * The block index and fences hold about 25 bytes per block, so one run holds at most about 40,000
- * blocks (≈ 8M entries) before they would pass the blob cap (`RangeError` at write).
+ * The block index holds about 9 bytes per block and the fences each block's first key, so a run of
+ * short keys holds tens of thousands of blocks before either passes the blob cap, and one of 2 KiB
+ * keys about 500 (about 1,000 entries). A writer splits its output before then: a merge past
+ * `SPLIT_BYTES` (merge.ts), a flush, staging or index build past `RUN_SPLIT_BYTES` (`RunBuilder`
+ * `splitBytes`); each piece after the first is marked `RunRef.continues`. An encoder past the
+ * cap still refuses at finish (`RangeError`): no writer reaches it.
  *
  * ## Reading
  * A `RunReader` holds the fences, block refs and Bloom partitions resident (≈ 1.4 B per key: the
@@ -914,47 +918,111 @@ export class RunEncoder {
   }
 }
 
-/** Collects encoded parts until finish or a bounded consumer takes and releases them. */
+/**
+ * A run builder's split bound: past it, a run ends before its next entry and a new run starts
+ * (`RunBuilder` `splitBytes`). Below the blob cap (`MAX_INDEX_BYTES`) by more than one key batch
+ * can add before the next check: at most `SPLIT_BATCH_KEYS` keys of at most `MAX_KEY_BYTES`, each
+ * in a block of its own, plus their block-index entries.
+ */
+export const RUN_SPLIT_BYTES = 640 * 1024;
+/** Keys a split builder adds through one direct batch before it checks its bound again. */
+const SPLIT_BATCH_KEYS = 16;
+
+/**
+ * Collects encoded parts until finish or a bounded consumer takes and releases them. With
+ * `splitBytes`, the output is a sequence of runs (index runs whose keys are wide pass the blob
+ * cap long before their entries do: fences hold each block's first key, 2 KiB of fence for a
+ * 2 KiB key): past the bound, the run ends before the next entry it may end before
+ * (`RunEncoder.canEndBefore`), its summary is queued after its parts (`takeCut`), and a new run
+ * starts. A consumer seals each run's parts into its own extent (`RunSink`).
+ */
 export class RunBuilder {
-  readonly #parts: Uint8Array[] = [];
-  readonly #encoder: RunEncoder;
+  /** Parts in stored order, and after each run but the last its summary (a cut). */
+  readonly #queue: Array<Uint8Array | RunSummary> = [];
+  /** Which encoder's output owns a part (a cut run's parts outlive its encoder). */
+  readonly #owners = new WeakMap<Uint8Array, RunEncoder>();
+  #encoder: RunEncoder;
   #queuedBytes = 0;
   #transferred = false;
 
   constructor(
-    dropTombstones = false,
-    borrowKeys = false,
-    budget: ByteBudget = UNCHARGED,
-    encoding: RunEncoding = 1,
+    readonly dropTombstones = false,
+    readonly borrowKeys = false,
+    readonly budget: ByteBudget = UNCHARGED,
+    readonly encoding: RunEncoding = 1,
+    readonly splitBytes: number | null = null,
   ) {
-    this.#encoder = new RunEncoder(
+    this.#encoder = this.#makeEncoder();
+  }
+
+  #makeEncoder(): RunEncoder {
+    const encoder: RunEncoder = new RunEncoder(
       (part) => {
-        this.#parts.push(part);
+        this.#queue.push(part);
+        this.#owners.set(part, encoder);
         this.#queuedBytes += part.length;
       },
-      dropTombstones,
-      borrowKeys,
-      budget,
-      encoding,
+      this.dropTombstones,
+      this.borrowKeys,
+      this.budget,
+      this.encoding,
     );
+    return encoder;
+  }
+
+  /** Ends the current run before `(bytes[start … end), rowId)` when past the split bound. */
+  #split(bytes: Uint8Array, start: number, end: number, rowId: number): void {
+    if (
+      this.splitBytes === null ||
+      this.#encoder.indexBytes <= this.splitBytes ||
+      !this.#encoder.canEndBefore(bytes, start, end, rowId)
+    )
+      return;
+    const encoder = this.#encoder;
+    try {
+      const summary = encoder.finish();
+      if (summary !== null) this.#queue.push(summary);
+    } finally {
+      encoder.close();
+    }
+    this.#encoder = this.#makeEncoder();
   }
 
   get queuedBytes(): number {
     return this.#queuedBytes;
   }
 
-  /** Bounded streaming consumer; returned buffers stay charged until releasePart after append. */
+  /** Whether a finished run's summary waits in the queue (`takeCut`). */
+  get cutPending(): boolean {
+    return this.#queue.some((item) => !(item instanceof Uint8Array));
+  }
+
+  /** Bounded streaming consumer; returned buffers stay charged until releasePart after append.
+   * Takes the parts before the next cut only: they end one run. */
   takeParts(): Uint8Array[] {
-    this.#queuedBytes = 0;
-    return this.#parts.splice(0);
+    let count = 0;
+    while (count < this.#queue.length && this.#queue[count] instanceof Uint8Array) count++;
+    const parts = this.#queue.splice(0, count) as Uint8Array[];
+    for (const part of parts) this.#queuedBytes -= part.length;
+    return parts;
+  }
+
+  /** The summary of the run whose parts `takeParts` just returned, when it ended at a cut. The
+   * caller owns it (its boundary keys) from here. */
+  takeCut(): RunSummary | undefined {
+    const first = this.#queue[0];
+    if (first === undefined || first instanceof Uint8Array) return undefined;
+    this.#queue.shift();
+    return first;
   }
 
   releasePart(part: Uint8Array): void {
-    this.#encoder.releasePart(part);
+    (this.#owners.get(part) ?? this.#encoder).releasePart(part);
   }
 
   /** Adds one entry; `key` is copied. Entries must come in (key, rowId) order. */
   add(key: Uint8Array, rowId: number, tombstone: boolean): void {
+    this.#split(key, 0, key.length, rowId);
     this.#encoder.add(key, 0, key.length, rowId, tombstone);
   }
 
@@ -965,7 +1033,17 @@ export class RunBuilder {
     bound: number,
     keep: ((rowId: number, tombstone: boolean) => boolean) | null = null,
   ): number {
-    return this.#encoder.addSingleBatch(data, from, to, bound, keep);
+    if (this.splitBytes === null) return this.#encoder.addSingleBatch(data, from, to, bound, keep);
+    // A batch adds keys without the per-entry check: bound it, and stop past the split bound
+    // (the caller adds the next key through `addUniqueRange` or `addRange`, which split).
+    let at = from;
+    while (at < to && this.#encoder.indexBytes <= this.splitBytes) {
+      const stop = Math.min(at + SPLIT_BATCH_KEYS, to);
+      const reached = this.#encoder.addSingleBatch(data, at, stop, bound, keep);
+      if (reached < stop) return reached;
+      at = stop;
+    }
+    return at;
   }
 
   /** Caller retains immutable input to finish/close; this key occurs only once in the run. */
@@ -977,13 +1055,16 @@ export class RunBuilder {
     hash: number,
     bloomHash: number,
   ): void {
+    this.#split(bytes, start, end, rowId);
     this.#encoder.addUniqueRange(bytes, start, end, rowId, hash, bloomHash);
   }
 
   close(): void {
     this.#encoder.close();
     if (!this.#transferred) {
-      this.#parts.length = 0;
+      // Runs cut and never taken were never published: their output is released here.
+      for (const item of this.#queue) if (!(item instanceof Uint8Array)) item.release();
+      this.#queue.length = 0;
       this.#queuedBytes = 0;
     }
   }
@@ -998,6 +1079,7 @@ export class RunBuilder {
     hash?: number,
     bloomHash?: number,
   ): void {
+    this.#split(bytes, start, end, rowId);
     this.#encoder.add(bytes, start, end, rowId, tombstone, hash, bloomHash);
   }
 
@@ -1005,12 +1087,15 @@ export class RunBuilder {
     return this.#encoder.entryCount;
   }
 
-  /** The finished run, or null when nothing remains. */
+  /** The finished run, or null when nothing remains. With `splitBytes`, the last run: the ones
+   * cut before it were taken through `takeCut` (an in-memory consumer keeps no split). */
   finish(): EncodedRun | null {
     try {
       const summary = this.#encoder.finish();
       this.#transferred = summary !== null;
-      return summary === null ? null : { parts: this.#parts, ...summary };
+      return summary === null
+        ? null
+        : { parts: this.#queue.filter((item) => item instanceof Uint8Array), ...summary };
     } finally {
       this.#encoder.close();
     }

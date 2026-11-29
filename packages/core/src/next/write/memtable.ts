@@ -188,8 +188,9 @@ export interface StagedPart {
 export interface Published {
   readonly group: GroupRef;
   readonly groupRoot: GroupRootRef;
-  /** The run each index's delta became (absent: the delta was empty). */
-  readonly runs: ReadonlyMap<number, RunRef>;
+  /** The run each index's delta became, in pieces when its keys were wide (`encodeDelta`; absent:
+   * the delta was empty). */
+  readonly runs: ReadonlyMap<number, readonly RunRef[]>;
   /** Held for re-pointed readers; released when no reader can still reach this memtable. */
   readonly pin: SpacePin;
 }
