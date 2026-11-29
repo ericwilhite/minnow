@@ -17,7 +17,8 @@ import {
   REGISTRY_DIRECTORY_BYTES,
   REGISTRY_RECORD_BYTES,
 } from "./registry-directory.js";
-import { REGISTRY_DIRECTORY_LEAVES } from "../exec/row-image-layout.js";
+import { REGISTRY_CONTROL_BYTES, REGISTRY_DIRECTORY_LEAVES } from "../exec/row-image-layout.js";
+import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
 
 /** Blocks that fill every resident leaf; the next block evicts one (a flush, a path walk). */
 const FULL = REGISTRY_DIRECTORY_LEAVES;
@@ -407,7 +408,8 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
   async (seed) => {
     const reach = createReach("registry construction", REGISTRY_DIRECTORY_ALLOCATION_REACH);
     await fc.assert(
-      fc.asyncProperty(fc.integer({ min: 1, max: 9 }), async (nth) => {
+      // Construction allocates the path buffer and one buffer per resident leaf.
+      fc.asyncProperty(fc.integer({ min: 1, max: 1 + REGISTRY_DIRECTORY_LEAVES }), async (nth) => {
         reach.beginHistory();
         const budget = new Budget(),
           spill = new MemorySpillService();
@@ -476,3 +478,43 @@ it.each(seedsFor("next-registry-directory-allocation", [0xb5d9]))(
   },
   60000,
 );
+
+/**
+ * The directory's charge is what it retains (memory/governor.ts "Accounting": bytes plus
+ * OBJECT_OVERHEAD_BYTES per retained object; PR #55 review, P2): its control, and for each buffer
+ * construction makes a Uint8Array view and its ArrayBuffer, plus one record per resident leaf. The
+ * buffers are the path and one per leaf, the count the allocation property above walks.
+ */
+it("charges every buffer, view and leaf record it retains", () => {
+  const native = globalThis.Uint8Array;
+  const sizes: number[] = [];
+  vi.stubGlobal(
+    "Uint8Array",
+    new Proxy(native, {
+      construct(target, args, newTarget) {
+        const made = Reflect.construct(target, args, newTarget) as Uint8Array;
+        sizes.push(made.byteLength);
+        return made;
+      },
+    }),
+  );
+  let directory: RegistryDirectory;
+  try {
+    directory = new RegistryDirectory(
+      new Budget(),
+      new MemorySpillService(),
+      1,
+      new AbortController().signal,
+    );
+  } finally {
+    vi.stubGlobal("Uint8Array", native);
+  }
+  expect(sizes, "the path buffer and one buffer per resident leaf").toHaveLength(
+    1 + REGISTRY_DIRECTORY_LEAVES,
+  );
+  const retained =
+    sizes.reduce((sum, bytes) => sum + bytes, 0) +
+    OBJECT_OVERHEAD_BYTES * (2 * sizes.length + REGISTRY_DIRECTORY_LEAVES);
+  expect(REGISTRY_DIRECTORY_BYTES).toBe(REGISTRY_CONTROL_BYTES + retained);
+  void directory.close();
+});

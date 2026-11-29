@@ -3485,8 +3485,10 @@ not require a home cache directory.
 - A native command root's registry directory (`owner/registry-directory.ts`) keeps
   `REGISTRY_DIRECTORY_LEAVES` (16) record blocks resident and spills the rest behind a 29-level
   radix directory. Its charge, `REGISTRY_DIRECTORY_BYTES`, is derived from that count
-  (`exec/row-image-layout.ts`). Eight leaves thrashed under a trigger body's per-row working set;
-  `testing/registry-directory-work.test.ts` bounds the misses, page reads and appends per row.
+  (`exec/row-image-layout.ts`: bytes plus one object header per retained object). Eight leaves
+  thrashed under a trigger body's per-row working set (9.6 misses per updated row); 16 miss about
+  3.9, about half of them re-reads of evicted blocks. `testing/registry-directory-work.test.ts`
+  bounds the misses, re-reads, page reads and appends per row.
 
 ### IR (`ir/`)
 

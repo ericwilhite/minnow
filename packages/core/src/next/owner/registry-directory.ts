@@ -38,6 +38,8 @@ interface Leaf {
 export const REGISTRY_DIRECTORY_WORK = {
   /** A record block whose leaf was not resident. */
   leafMisses: 0,
+  /** Misses of a block resident before and evicted (the rest are blocks used for the first time). */
+  leafRereads: 0,
   /** Dirty leaves written out (each appends the leaf and its root-to-leaf path). */
   flushes: 0,
   /** Directory node and leaf pages read back from the spill file. */
@@ -268,6 +270,7 @@ export class RegistryDirectory {
       if (ref) {
         if (!this.#file || ref.length !== LEAF_BYTES)
           throw new SpillCorruptionError("Invalid registry leaf size");
+        REGISTRY_DIRECTORY_WORK.leafRereads++;
         REGISTRY_DIRECTORY_WORK.pageReads++;
         await this.#file.readInto(ref, leaf.bytes);
         this.#check();

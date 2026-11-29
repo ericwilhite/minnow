@@ -5,8 +5,9 @@
  * resident; a statement whose per-row working set fits them misses only the blocks it opens for the
  * first time. With 8 resident leaves, each updated row of a trigger UPDATE missed 9.6 leaves and
  * paid 368 directory page reads and 174 spill appends (C1's profile, 2026-11-22); with 16 it misses
- * 3.8 and pays about 111 reads and 60 appends. The bounds below sit just above the 16-leaf counts,
- * so a working set that outgrows the resident leaves again fails here, not only in a benchmark.
+ * about 3.9, about half of them re-reads of evicted blocks (1.9), and pays about 112 reads and 62
+ * appends. The bounds below sit just above the 16-leaf counts, so a working set that outgrows the
+ * resident leaves again fails here, not only in a benchmark.
  */
 import { expect, it } from "vitest";
 import { REGISTRY_DIRECTORY_WORK } from "../owner/registry-directory.js";
@@ -15,7 +16,7 @@ import { publicOwner } from "./public-owner.test.fixture.js";
 
 const ROWS = 400;
 /** Per updated row: at most this much directory work. */
-const BOUNDS = { leafMisses: 4.5, pageReads: 130, appends: 70 };
+const BOUNDS = { leafMisses: 4.5, leafRereads: 2.3, pageReads: 130, appends: 70 };
 
 it("a trigger UPDATE's registry work per row stays within the resident leaves", async () => {
   const owner = await publicOwner({ capBytes: 64 << 20 });
