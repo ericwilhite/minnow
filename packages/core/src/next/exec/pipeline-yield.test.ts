@@ -9,11 +9,13 @@
 import { describe, expect, it } from "vitest";
 import {
   TIMER_TURN_MS,
+  TaskClock,
   YIELD_INTERVAL_MS,
   createYieldTask,
   yieldTask,
   type TaskHost,
 } from "./pipeline.js";
+import { Slice, runSliced, type SlicedJob } from "./slices.js";
 
 /** A virtual-time event loop: messages first (FIFO), then due timers (by due time, FIFO). */
 class ModelLoop {
@@ -174,4 +176,43 @@ describe("on Node, a yield resumes after the timers and messages due before it",
       }
       expect(new Set(seen)).toEqual(new Set(["timer ran, message ran"]));
     });
+});
+
+describe("a sliced job resumed from a resolved promise keeps its deadline (R23.4)", () => {
+  const spin = (ms: number) => {
+    const start = performance.now();
+    while (performance.now() - start < ms);
+  };
+  /**
+   * The job spends a whole slice, queues an immediate, then blocks on an already-resolved
+   * Promise (a downstream's `ready()` that is resolved when asked). Resuming it is a microtask,
+   * not a task: if the slice is due, the runner must still take a task yield before the job's
+   * next step, and any task yield runs an immediate queued before it. Phase order decides this,
+   * not timing: without the yield the job resumes with the immediate still queued.
+   */
+  async function resumedAfterImmediate(slice: Slice): Promise<boolean> {
+    const ran = { immediate: false };
+    let seen: boolean | undefined;
+    function* job(): SlicedJob<void> {
+      spin(YIELD_INTERVAL_MS + 1);
+      setImmediate(() => (ran.immediate = true));
+      yield Promise.resolve();
+      seen = ran.immediate;
+    }
+    await runSliced(job(), slice, () => undefined);
+    if (seen === undefined) throw new Error("the job did not resume");
+    return seen;
+  }
+  it("a due slice: the job resumes after a task yield", async () => {
+    for (let round = 0; round < 20; round++) {
+      const clock = new TaskClock(() => performance.now());
+      expect(await resumedAfterImmediate(new Slice(YIELD_INTERVAL_MS, clock))).toBe(true);
+    }
+  });
+  it("a slice not due: the job resumes at once (no task yield it does not need)", async () => {
+    for (let round = 0; round < 20; round++) {
+      const clock = new TaskClock(() => performance.now());
+      expect(await resumedAfterImmediate(new Slice(Infinity, clock))).toBe(false);
+    }
+  });
 });

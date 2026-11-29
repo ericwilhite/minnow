@@ -45,8 +45,10 @@ export type SlicedJob<T> = Generator<Promise<void> | void, T, void>;
 /**
  * Runs a sliced job: synchronously while it neither blocks nor runs out of slice (the result,
  * no Promise). A due slice gets a task yield (`yieldTask`, never a resolved Promise) and a fresh
- * slice; a blocked job awaits its Promise. `between()` (the abort check) runs at every
- * resumption.
+ * slice; a blocked job awaits its Promise, then takes a task yield if its slice is due by then.
+ * A Promise that is already resolved (a downstream's `ready()` when its backpressure cleared in
+ * this task) resumes the job in a microtask of the same task (R23.4), so the deadline still
+ * holds there. `between()` (the abort check) runs at every resumption.
  */
 export function runSliced<T>(job: SlicedJob<T>, slice: Slice, between: () => void): T | Promise<T> {
   let step = job.next();
@@ -54,11 +56,12 @@ export function runSliced<T>(job: SlicedJob<T>, slice: Slice, between: () => voi
   return (async () => {
     for (;;) {
       const blocked = step.value;
-      if (blocked === undefined) {
+      if (blocked !== undefined) await blocked;
+      if (blocked === undefined || slice.due()) {
         // The yield begins a task (it stamps the worker's clock; a test clock begins here).
         await yieldTask();
         afterYield(slice.clock);
-      } else await blocked;
+      }
       between();
       step = job.next();
       if (step.done === true) return step.value;

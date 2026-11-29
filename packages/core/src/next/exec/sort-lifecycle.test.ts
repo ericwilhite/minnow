@@ -314,6 +314,39 @@ describe("R23.2/R23.3: finish runs in task-yielding slices", () => {
       await pushAll(op, c.types, c.rows());
       await timerBeforeFinish(op, sink, c.oneOutput === true);
     }, 60_000);
+  /**
+   * The same law by phase order, not by timer delay: the first push takes a whole slice and
+   * queues an immediate, so the next boundary is due and must be a task yield. Any task yield
+   * runs an immediate queued before it (task.ts `createYieldTask`); a boundary that resumes from
+   * the downstream's resolved `ready()` alone (a microtask) reaches the second push with the
+   * immediate still queued, however fast or slow the host.
+   */
+  for (const c of cases.filter((c) => c.oneOutput !== true))
+    it(`an immediate queued at the first push runs before the second: ${c.name}, downstream blocked with a resolved ready (R23.4)`, async () => {
+      const { context: ctx } = await context(c.types, c.slack);
+      const sink = new ResolvedBlockSink();
+      const op = c.make(ctx, sink);
+      await pushAll(op, c.types, c.rows());
+      let queued = false;
+      let ran = false;
+      let atSecond: boolean | undefined;
+      const push = sink.push.bind(sink);
+      sink.push = (batch) => {
+        if (sink.pushes === 0) {
+          spinSlice();
+          queued = true;
+          setImmediate(() => {
+            ran = true;
+          });
+        } else if (sink.pushes === 1) atSecond = ran;
+        return push(batch);
+      };
+      await op.finish();
+      expect(queued).toBe(true);
+      expect(atSecond, "the second push came").toBeDefined();
+      expect(atSecond, "a task yield came between the pushes").toBe(true);
+      expect(sink.finished).toBe(true);
+    }, 60_000);
   for (const c of cases)
     it(`a zero-delay timer runs before finish completes: ${c.name}`, async () => {
       const { context: ctx } = await context(c.types, c.slack);
