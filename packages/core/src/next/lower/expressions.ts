@@ -1,4 +1,10 @@
-import { jsonCallSource, rowFieldSource, rowObjectSource } from "../../engine/json-call-sources.js";
+import {
+  jsonCallSource,
+  rewriteSource,
+  rowFieldSource,
+  rowObjectSource,
+  type RewriteForm,
+} from "../../engine/json-call-sources.js";
 import { isDatePart } from "../../engine/date-part-sources.js";
 import { identifierSource } from "../../engine/identifier-sources.js";
 /**
@@ -22,12 +28,19 @@ import { parseDate, timestampFromDate } from "../temporal.js";
 import { parseTimestampLiteral } from "./timestamp-literals.js";
 import {
   baseType,
+  isChar,
   coerce,
   commonType,
+  comparisonType,
+  listCommonType,
+  nameOf,
+  operandName,
   resolveFunction,
   settle,
   type ParameterTypes,
   type Typed,
+  arrayElementType,
+  typedAs,
 } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
@@ -52,6 +65,8 @@ export type SubqueryRequest =
       readonly test: Collated;
       readonly cmp: "=" | "<>" | "<" | "<=" | ">" | ">=";
       readonly quantifier: "any" | "all";
+      /** The operator PostgreSQL's 42883 names: NOT IN (subquery) is NOT (x = ANY (subquery)). */
+      readonly named?: "=";
     };
 
 /** How names (and, in a grouped block, whole expressions) resolve. */
@@ -106,10 +121,13 @@ function requestSubquery(request: SubqueryRequest, scope: Scope, state: Expressi
 }
 
 const QUANTIFIED: Readonly<
-  Record<string, { cmp: "=" | "<>" | "<" | "<=" | ">" | ">="; quantifier: "any" | "all" }>
+  Record<
+    string,
+    { cmp: "=" | "<>" | "<" | "<=" | ">" | ">="; quantifier: "any" | "all"; named?: "=" }
+  >
 > = {
   IN: { cmp: "=", quantifier: "any" },
-  "NOT IN": { cmp: "<>", quantifier: "all" },
+  "NOT IN": { cmp: "<>", quantifier: "all", named: "=" },
   "= ANY": { cmp: "=", quantifier: "any" },
   "!= ANY": { cmp: "<>", quantifier: "any" },
   "<> ANY": { cmp: "<>", quantifier: "any" },
@@ -130,6 +148,7 @@ const QUANTIFIED: Readonly<
 export type Collated = Typed & { readonly collation?: string };
 
 const BOOL: PhysicalType = { kind: "bool" };
+const CHAR: PhysicalType = { kind: "text", fixed: true };
 const TIMESTAMPTZ: PhysicalType = { kind: "timestamp", zoned: true };
 
 /** Front-end scalar function → IR function (ir/functions.ts). */
@@ -427,7 +446,14 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
   const [first, second] = args;
   if (first === undefined || second === undefined || args.length !== 2)
     throw new PlanningError("nullif takes two arguments", "42883");
-  const common = commonType(args, state.parameters, "NULLIF");
+  const common = comparisonType(args, state.parameters, "=");
+  // Coerced before settled: an untyped placeholder takes the common type, as PostgreSQL's
+  // NULLIF types it (settled first, `NULLIF($1, ch)` typed $1 as text, then could not make it
+  // character: 42P08).
+  const coerced = [
+    coerce(first, common, "implicit", state.parameters).expr,
+    coerce(second, common, "implicit", state.parameters).expr,
+  ];
   const a = settle(first, state.parameters);
   const b = settle(second, state.parameters);
   const left = a.pending === undefined ? sqlTypeOf(a.expr.type) : null;
@@ -442,10 +468,7 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
     expr: {
       op: "call",
       fn: "nullif",
-      args: [
-        coerce(first, common, "implicit", state.parameters).expr,
-        coerce(second, common, "implicit", state.parameters).expr,
-      ],
+      args: coerced,
       type: common,
     },
     nullable: true,
@@ -499,9 +522,94 @@ function unify(
   what: string,
   compared = false,
 ): Typed[] {
-  const common = commonType(values, state.parameters, what);
+  // Comparison operands name PostgreSQL's operator in their refusal (42883); `what` is it.
+  const common = compared
+    ? comparisonType(values, state.parameters, what)
+    : commonType(values, what);
   const type = compared ? baseType(common) : common;
-  return values.map((value) => coerce(value, type, "implicit", state.parameters));
+  // An untyped `$n` compared with CHAR is CHAR (bpchar has its own operators). PostgreSQL's
+  // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule, which next/ doesn't have yet
+  // (divergence `in-list-over-columns`).
+  const param = compared && isChar(common) ? CHAR : type;
+  return values.map((value) =>
+    coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
+  );
+}
+
+/** Whether the values have a common type (no 42804 from `commonType`). */
+function hasCommonType(values: readonly Typed[]): boolean {
+  try {
+    commonType(values, "IN");
+    return true;
+  } catch (error) {
+    // No common type: another category (42804), or one of its category it cannot be converted
+    // from (42846). PostgreSQL's IN list then compares item by item (transformAExprIn).
+    if (
+      error instanceof PlanningError &&
+      (error.sqlState === "42804" || error.sqlState === "42846")
+    )
+      return false;
+    throw error;
+  }
+}
+
+/** Whether `expr` reads a column (of any query level: the 0.x front end moves an enclosing
+ * query's values into the block reading them, so none is told apart here). */
+function readsColumn(expr: ScalarExpr): boolean {
+  if (expr.op === "column") return true;
+  for (const value of Object.values(expr) as unknown[]) {
+    if (Array.isArray(value)) {
+      for (const element of value as unknown[])
+        if (typeof element === "object" && element !== null) {
+          if ("op" in element && readsColumn(element as ScalarExpr)) return true;
+          if ("when" in element) {
+            const branch = element as { when: ScalarExpr; then: ScalarExpr };
+            if (readsColumn(branch.when) || readsColumn(branch.then)) return true;
+          }
+        }
+    } else if (typeof value === "object" && value !== null && "op" in value && "type" in value)
+      if (readsColumn(value as ScalarExpr)) return true;
+  }
+  return false;
+}
+
+/** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
+const TRUTH: RewriteForm = 1,
+  ARRAY_LIST: RewriteForm = 2,
+  NEGATED: RewriteForm = 3;
+
+/** The form the front end rewrote an operand from (engine/json-call-sources.ts `RewriteForm`). */
+function rewriteOf(expression: Expression): RewriteForm | undefined {
+  return rewriteSource(expression);
+}
+
+/** An untyped NULL literal (PostgreSQL's `exprIsNullConstant`): a typed one is a cast. */
+function isNullLiteral(expression: Expression): boolean {
+  return expression.kind === "literal" && expression.value === null;
+}
+
+/**
+ * An ARRAY constructor's items, built as PostgreSQL builds the array (transformArrayExpr): their
+ * element type (`arrayElementType`), then each item coerced to it in order. An item of the
+ * type's category it cannot be converted from is 42846 there ("ARRAY could not convert type
+ * jsonb to json"), after any earlier item's own input error (22P02). Coerced to the element's
+ * base type, as a comparison's operands (`unify`): an untyped literal is never cut or rounded to
+ * a column's modifier (varchar(3), numeric(5,2)); typed items keep their own.
+ */
+function arrayItems(
+  items: readonly Typed[],
+  state: ExpressionState,
+  unresolved: ReadonlySet<Typed>,
+): { readonly element: PhysicalType; readonly list: Typed[] } {
+  const { type, named, unconvertible } = arrayElementType(items, state.parameters, unresolved);
+  const element = type;
+  const base = baseType(element);
+  const list = items.map((item, index) => {
+    const refused = unconvertible.get(index);
+    if (refused !== undefined) throw new PlanningError(refused, "42846");
+    return coerce(item, base, "implicit", state.parameters);
+  });
+  return { element: named, list };
 }
 
 const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">> = {
@@ -513,6 +621,83 @@ const COMPARISONS: Readonly<Record<string, "=" | "<>" | "<" | "<=" | ">" | ">=">
   ">": ">",
   ">=": ">=",
 };
+
+/**
+ * A front-end condition node (an expression's, or a WHERE / HAVING / ON predicate) as a bool
+ * expression. The 0.x negation pass rewrites `NOT (x op y)` into `x op' y` and marks the condition
+ * and its left operand (`rewriteSource` "negated"): a rebuild after a subquery's second pass keeps
+ * the operand, a USING join's merge of the operand keeps the condition. The operand's mark counts
+ * only outside a NOT: a De Morgan rewrite that fails on another branch (`NOT (i = s AND b)`) keeps
+ * the NOT and the original condition, whose operand it already marked. PostgreSQL resolves the operator as written, so its errors name
+ * it ("integer = text" under NOT, not "integer <> text") in its order (`NOT (i BETWEEN 1 AND true)`
+ * fails at `<=`). A complement resolves exactly when its operator does (same operands, same
+ * types), so the rewritten form is lowered first, and only when it fails is the written operator
+ * (`WRITTEN`, over the same, current operands) lowered, from the parameter types as they were, for
+ * its error. Not when the condition holds a subquery: that would plan it twice.
+ */
+export function lowerPredicate(
+  node: {
+    readonly operator: PredicateOperator;
+    readonly left: Expression;
+    readonly right: Expression;
+    readonly escape?: string | undefined;
+  },
+  scope: Scope,
+  state: ExpressionState,
+): Typed {
+  const written =
+    rewriteSource(node) === NEGATED || (notDepth === 0 && rewriteSource(node.left) === NEGATED)
+      ? WRITTEN.get(node.operator)
+      : undefined;
+  if (written === undefined)
+    return lowerCondition(node.operator, node.left, node.right, node.escape, scope, state);
+  const parameters = state.parameters.snapshot();
+  try {
+    return lowerCondition(node.operator, node.left, node.right, node.escape, scope, state);
+  } catch (error) {
+    if (!(error instanceof PlanningError) || holdsSubquery(node)) throw error;
+    state.parameters.restore(parameters);
+    try {
+      lowerCondition(written, node.left, node.right, node.escape, scope, state);
+    } catch (asWritten) {
+      if (asWritten instanceof PlanningError) throw asWritten;
+    }
+    throw error;
+  }
+}
+
+/** How many NOT expressions enclose the one being lowered (`lowerPredicate`). */
+let notDepth = 0;
+
+/** The operator a negated condition was written with (engine/optimizer.ts complementaryOperators). */
+const WRITTEN = new Map<PredicateOperator, PredicateOperator>([
+  ["!=", "="],
+  ["<>", "="],
+  ["=", "<>"],
+  ["<=", ">"],
+  ["<", ">="],
+  [">=", "<"],
+  [">", "<="],
+  ["NOT IN", "IN"],
+  ["IN", "NOT IN"],
+  ["NOT LIKE", "LIKE"],
+  ["LIKE", "NOT LIKE"],
+  ["NOT ILIKE", "ILIKE"],
+  ["ILIKE", "NOT ILIKE"],
+  ["IS NOT NULL", "IS NULL"],
+  ["IS NULL", "IS NOT NULL"],
+  ["IS NOT DISTINCT FROM", "IS DISTINCT FROM"],
+  ["IS DISTINCT FROM", "IS NOT DISTINCT FROM"],
+]);
+
+/** Whether an AST value holds a subquery or EXISTS anywhere below it. */
+function holdsSubquery(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (Array.isArray(value)) return value.some(holdsSubquery);
+  const kind = (value as { readonly kind?: unknown }).kind;
+  if (kind === "subquery" || kind === "exists") return true;
+  return Object.values(value).some(holdsSubquery);
+}
 
 /** A front-end condition (`left operator right`) as a bool expression. */
 export function lowerCondition(
@@ -536,7 +721,7 @@ export function lowerCondition(
   if (cmp !== undefined) {
     const l = lowerExpression(left, scope, state);
     const r = lowerExpression(right, scope, state);
-    const [a, b] = unify([l, r], state, "comparison", true) as [Typed, Typed];
+    const [a, b] = unify([l, r], state, cmp, true) as [Typed, Typed];
     return {
       expr: {
         op: "compare",
@@ -562,12 +747,39 @@ export function lowerCondition(
     }
     case "IS DISTINCT FROM":
     case "IS NOT DISTINCT FROM": {
-      const [a, b] = unify(
-        [lowerExpression(left, scope, state), lowerExpression(right, scope, state)],
-        state,
-        "IS DISTINCT FROM",
-        true,
-      ) as [Typed, Typed];
+      // PostgreSQL (transformAExprDistinct): against an untyped NULL literal, either side (the
+      // right first), it is IS [NOT] NULL of the other operand, with no operator to find
+      // (`j IS DISTINCT FROM NULL` for json, which has no `=`). A typed NULL (`NULL::json`) is no
+      // NULL literal.
+      const nullSide = isNullLiteral(right) ? left : isNullLiteral(left) ? right : null;
+      if (nullSide !== null) {
+        const arg = settle(lowerExpression(nullSide, scope, state), state.parameters);
+        return {
+          expr: {
+            op: "isNull",
+            negated: operator === "IS DISTINCT FROM",
+            arg: arg.expr,
+            type: BOOL,
+          },
+          nullable: false,
+          big: false,
+        };
+      }
+      const l = lowerExpression(left, scope, state);
+      // `x IS [NOT] TRUE|FALSE`, which the front end writes as IS [NOT] DISTINCT FROM a boolean
+      // (`rewrite`): PostgreSQL requires a boolean argument (42804), before any operator.
+      if (rewriteOf(right) === TRUTH && l.pending === undefined && l.expr.type.kind !== BOOL.kind) {
+        const truth = right.kind === "literal" && right.value === true ? "TRUE" : "FALSE";
+        const not = operator === "IS DISTINCT FROM" ? "NOT " : "";
+        throw new PlanningError(
+          `argument of IS ${not}${truth} must be type boolean, not type ${operandName(l.expr.type)}`,
+          "42804",
+        );
+      }
+      const [a, b] = unify([l, lowerExpression(right, scope, state)], state, "=", true) as [
+        Typed,
+        Typed,
+      ];
       return {
         expr: {
           op: "distinctFrom",
@@ -602,8 +814,78 @@ export function lowerCondition(
           `${operator} over ${right.kind === "subquery" ? "a subquery" : right.kind}`,
         );
       const arg = lowerExpression(left, scope, state);
-      const items = right.items.map((item) => lowerExpression(item, scope, state));
-      const [first, ...rest] = unify([arg, ...items], state, "IN", true);
+      // A parameter still unresolved when its own item is lowered is UNKNOWN to an ARRAY's
+      // element type, whatever a later item fixes it to (`arrayElementType`).
+      const unresolved = new Set<Typed>();
+      const items = right.items.map((item) => {
+        const typed = lowerExpression(item, scope, state);
+        if (typed.pending?.kind === "param" && state.parameters.type(typed.pending.index) === null)
+          unresolved.add(typed);
+        return typed;
+      });
+      const cmp = operator === "IN" ? "=" : "<>";
+      // `x = ANY (ARRAY[...])` / `x <> ALL (ARRAY[...])`, which the front end writes as an IN /
+      // NOT IN list (`rewrite`): PostgreSQL builds the array first, so its items need a common
+      // type ("ARRAY types integer and boolean cannot be matched", 42804), and the test is one
+      // operator over it; no per-item comparison.
+      const array = rewriteOf(right) === ARRAY_LIST;
+      const built = array ? arrayItems(items, state, unresolved) : null;
+      const list = built?.list ?? items;
+      // One operator against the array's element type: its refusal names that type (character
+      // varying), not an item's base (text).
+      if (built !== null) comparisonType([arg, typedAs(built.element)], state.parameters, cmp);
+      // PostgreSQL (transformAExprIn): one comparison with the list in the list's common type;
+      // without one, each item compared on its own, OR-ed (AND-ed for NOT IN) in list order, so
+      // an item without an operator is that pair's 42883 ("operator does not exist").
+      // PostgreSQL also compares an item that reads a column of this query on its own when a
+      // common type exists; next/ does not yet (next-parity-gaps.md "IN lists over columns").
+      // A list of constants only (no item reads a column) is compared in its common type
+      // without a length or scale (select_common_type without a context, `listCommonType`): the
+      // array PostgreSQL builds, whose refusal names that type (`j IN ('1', '1')` is json = json).
+      const common =
+        !array && items.length > 1 && !items.some((item) => readsColumn(item.expr))
+          ? listCommonType([arg, ...items])
+          : null;
+      if (common !== null) {
+        const coerced = items.map((item) => coerce(item, common, "implicit", state.parameters));
+        const type = comparisonType([arg, typedAs(common)], state.parameters, cmp);
+        const left = coerce(arg, type, "implicit", state.parameters);
+        const each = coerced.map((item) => coerce(item, type, "implicit", state.parameters));
+        return {
+          expr: {
+            op: "inList",
+            negated: operator === "NOT IN",
+            arg: left.expr,
+            list: each.map((item) => item.expr),
+            collation: collationOf([arg, ...items]),
+            type: BOOL,
+          },
+          nullable: left.nullable || each.some((item) => item.nullable),
+          big: false,
+        };
+      }
+      if (!array && !hasCommonType([arg, ...items])) {
+        const each = items.map((item) => {
+          const [a, b] = unify([arg, item], state, cmp, true) as [Typed, Typed];
+          return {
+            expr: {
+              op: "compare",
+              cmp,
+              left: a.expr,
+              right: b.expr,
+              collation: collationOf([arg, item]),
+              type: BOOL,
+            } satisfies ScalarExpr,
+            nullable: a.nullable || b.nullable,
+          };
+        });
+        return {
+          expr: { op: operator === "IN" ? "or" : "and", args: each.map((c) => c.expr), type: BOOL },
+          nullable: each.some((c) => c.nullable),
+          big: false,
+        };
+      }
+      const [first, ...rest] = unify([arg, ...list], state, cmp, true);
       if (first === undefined) throw new PlanningError("IN needs a value", "42601");
       return {
         expr: {
@@ -625,13 +907,28 @@ export function lowerCondition(
     case "SIMILAR TO":
     case "NOT SIMILAR TO": {
       const text: PhysicalType = { kind: "text" };
-      const arg = coerce(lowerExpression(left, scope, state), text, "implicit", state.parameters);
-      const pattern = coerce(
-        lowerExpression(right, scope, state),
-        text,
-        "implicit",
-        state.parameters,
-      );
+      const l = lowerExpression(left, scope, state);
+      const r = lowerExpression(right, scope, state);
+      let arg: Typed, pattern: Typed;
+      try {
+        arg = coerce(l, text, "implicit", state.parameters);
+        pattern = coerce(r, text, "implicit", state.parameters);
+      } catch (error) {
+        // PostgreSQL resolves LIKE, ILIKE and SIMILAR TO as operators (~~, ~~*, ~ over
+        // similar_to_escape's text): a non-text operand is "operator does not exist" (42883).
+        if (!(error instanceof PlanningError) || error.sqlState !== "42804") throw error;
+        const similar = operator.endsWith("SIMILAR TO");
+        const symbol =
+          (operator.startsWith("NOT ") ? "!" : "") +
+          (similar ? "~" : operator.endsWith("ILIKE") ? "~~*" : "~~");
+        // SIMILAR TO compares with similar_to_escape's result, which is text.
+        const rightName =
+          similar && (r.pending !== undefined || r.expr.type.kind === "text") ? "text" : nameOf(r);
+        throw new PlanningError(
+          `operator does not exist: ${nameOf(l)} ${symbol} ${rightName}`,
+          "42883",
+        );
+      }
       return {
         expr: {
           op: "like",
@@ -1047,14 +1344,7 @@ export function lowerExpression(
     case "call":
       return lowerCall(expression, scope, state);
     case "condition":
-      return lowerCondition(
-        expression.operator,
-        expression.left,
-        expression.right,
-        expression.escape,
-        scope,
-        state,
-      );
+      return lowerPredicate(expression, scope, state);
     case "logical": {
       const args: ScalarExpr[] = [];
       let nullable = false;
@@ -1072,7 +1362,14 @@ export function lowerExpression(
       return { expr: { op: expression.operator, args, type: BOOL }, nullable, big: false };
     }
     case "not": {
-      const operand = asBool(lowerExpression(expression.operand, scope, state), state);
+      // A left operand marked "negated" under a NOT is a stray mark (`lowerPredicate`).
+      notDepth++;
+      let operand: Typed;
+      try {
+        operand = asBool(lowerExpression(expression.operand, scope, state), state);
+      } finally {
+        notDepth--;
+      }
       return {
         expr: { op: "not", arg: operand.expr, type: BOOL },
         nullable: operand.nullable,
@@ -1088,7 +1385,13 @@ export function lowerExpression(
         expression.otherwise === undefined
           ? null
           : lowerExpression(expression.otherwise, scope, state);
-      const results = unify(otherwise === null ? thens : [...thens, otherwise], state, "CASE");
+      // PostgreSQL resolves the ELSE result first (transformCaseExpr), then the THEN results.
+      const ordered = unify(otherwise === null ? thens : [otherwise, ...thens], state, "CASE");
+      const [resolvedElse] = ordered;
+      const results =
+        otherwise === null || resolvedElse === undefined
+          ? ordered
+          : [...ordered.slice(1), resolvedElse];
       const values = otherwise === null ? results : results.slice(0, -1);
       const last = otherwise === null ? null : (results.at(-1) ?? null);
       const type = results[0]?.expr.type ?? { kind: "text" };

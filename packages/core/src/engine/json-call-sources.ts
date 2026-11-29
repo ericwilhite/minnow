@@ -8,7 +8,19 @@ interface Provenance {
   readonly name?: string;
   readonly field?: RowField;
   readonly row?: string;
+  readonly rewrite?: RewriteForm;
 }
+/**
+ * The PostgreSQL form the front end rewrote a node from, for next/'s lowering (numbers, not
+ * names: they ship in the 0.x bundle, whose size is capped; next/lower/expressions.ts names them):
+ * - 1, truth: the boolean of IS [NOT] TRUE|FALSE (written as IS [NOT] DISTINCT FROM it);
+ * - 2, array: the list of `= ANY` / `<> ALL` over an ARRAY constructor (written as IN / NOT IN);
+ * - 3, negated: a condition the negation pass replaced by its complement (`NOT (x = y)` as
+ *   `x <> y`; engine/optimizer.ts `negated`), and its left operand.
+ * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
+ * unchanged.
+ */
+export type RewriteForm = 1 | 2 | 3;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);
@@ -40,6 +52,12 @@ export function rowObjectSource(value: object): string | undefined {
 }
 export function rememberRowObject(value: object, qualifier: string): void {
   remember(value, { row: qualifier });
+}
+export function rewriteSource(value: object): RewriteForm | undefined {
+  return get(value)?.rewrite;
+}
+export function rememberRewrite(form: RewriteForm, ...values: object[]): void {
+  for (const value of values) remember(value, { rewrite: form });
 }
 /** Clone hooks preserve call identity, record labels and exact field bindings together. */
 export function copyJsonCall(source: object, target: object): void {

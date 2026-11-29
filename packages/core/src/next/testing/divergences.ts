@@ -632,3 +632,54 @@ export const FAILED_PREPARE_KEEPS_TRANSACTION = {
   authority:
     "PostgreSQL exec_parse_message: an error during Parse aborts the transaction (25P02 after), observed in PGlite",
 } as const;
+
+/**
+ * Found by #63's generator (Neon's review), not changed by it: a simple CASE whose test is an
+ * untyped literal (`CASE '1' WHEN i THEN 1 END`, `CASE NULL WHEN 1 ...`) is typed text by
+ * PostgreSQL's transformCaseExpr, so a non-text WHEN is "operator does not exist: text =
+ * integer" (42883). The shared front end desugars CASE x WHEN v into `x = v` before next/'s
+ * lowering sees the test, which then takes the WHEN value's type and runs. Fixing it needs the
+ * desugar to mark its test (engine/query.ts, the 0.x bundles).
+ */
+export const SIMPLE_CASE_UNTYPED_TEST = {
+  id: "simple-case-untyped-test",
+  ruling: "lead 2026-11-23 (#63 review): register; not widened into #63",
+  authority: "PostgreSQL transformCaseExpr: an unknown-type CASE test is coerced to text (PGlite)",
+} as const;
+
+/**
+ * Found by #63's review (Neon), narrowed by it: next/'s coercion has an implicit json -> jsonb
+ * cast (ir/functions.ts IMPLICIT_CASTS, used by lower/coerce.ts) PostgreSQL does not.
+ * Comparisons over json are refused as PostgreSQL does (42883, `comparisonType`), and every
+ * common type refuses json beside jsonb (42846, lower/coerce.ts `resultCast`: UNION, VALUES,
+ * CASE, COALESCE, GREATEST, LEAST, ARRAY). The cast itself, which a function argument may still
+ * take, is a follow-up.
+ */
+export const JSON_TO_JSONB_IMPLICIT_CAST = {
+  id: "json-to-jsonb-implicit-cast",
+  ruling: "lead 2026-11-23 (#63 review): register and list as a follow-up",
+  authority: "PostgreSQL pg_cast: json -> jsonb is an assignment/explicit cast only (PGlite 42846)",
+} as const;
+
+/**
+ * Main's, kept by #63 (round 10, the lead's decision on the round-9 review): PostgreSQL's
+ * transformAExprIn compares an IN item that reads a column of the query level on its own, and
+ * only the other items in one common type. next/ compares a list that holds a column in one
+ * common type with the left side, as main does (lower/expressions.ts IN), so `n IN (g, f)` over
+ * numeric 2^53 + 1, bigint 2^53 and a float compares all three as float8 and finds the row
+ * PostgreSQL does not; an untyped literal beside a column takes the list's type, not the left
+ * side's (`i IN (n52, '1.2345')` runs where PostgreSQL refuses '1.2345' as integer, 22P02). A list
+ * of constants only, or without a common type, is PostgreSQL's. The same rule is why `$1 IN
+ * (ch, s)` with an untyped `$1` runs here, where PostgreSQL's item-by-item typing gives 42P08.
+ * Rounds 5-9 split the items by
+ * marks the 0.x optimizer threaded through its rewrites, which four more rewrites lost; the
+ * follow-up classifies references from next/'s own scope analysis before those rewrites
+ * (plan: handoff/next-scope-analysis.md, with the round 5-9 cases as its acceptance set).
+ */
+export const IN_LIST_OVER_COLUMNS = {
+  id: "in-list-over-columns",
+  ruling:
+    "lead 2026-11-29 (#63 round 10): keep main's common-type IN list; scope analysis follow-up",
+  authority:
+    "PostgreSQL transformAExprIn: contain_vars_of_level(item, 0) items compared on their own (PGlite)",
+} as const;

@@ -1,4 +1,9 @@
-import { copyJsonCall, jsonCallSource, rowFieldSource } from "./json-call-sources.js";
+import {
+  copyJsonCall,
+  jsonCallSource,
+  rememberRewrite,
+  rowFieldSource,
+} from "./json-call-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
 import { dateIsoString } from "../date-value.js";
 import { crossJoinPlan } from "../plan/model.js";
@@ -897,12 +902,17 @@ function negated(expression: Expression): Expression | undefined {
   if (expression.kind !== "condition") return undefined;
   const complement = complementaryOperators.get(expression.operator);
   if (complement === undefined) return undefined;
-  return {
+  const rewritten = {
     ...expression,
     operator: complement,
     left: simplifyNegations(expression.left),
     right: simplifyNegations(expression.right),
   };
+  // next/ names the operator as written in its errors, as PostgreSQL does: side-table marks on
+  // the condition and on its left operand, one of which every later rebuild keeps (only under
+  // compileWithDeclaredTypes).
+  if (declaredTypesActive()) rememberRewrite(3 /* negated */, rewritten.left, rewritten);
+  return rewritten;
 }
 
 function simplifyNegations(expression: Expression): Expression {
@@ -919,7 +929,9 @@ function simplifyNegations(expression: Expression): Expression {
     };
   }
   if (expression.kind === "list") {
-    return { kind: "list", items: expression.items.map(simplifyNegations) };
+    const list: Expression = { kind: "list", items: expression.items.map(simplifyNegations) };
+    copyJsonCall(expression, list);
+    return list;
   }
   if (expression.kind === "case") {
     return {
@@ -954,12 +966,14 @@ function expandPredicate(predicate: Predicate, output: Predicate[]): void {
     return;
   }
   if (inner.kind === "condition") {
-    output.push({
+    const condition: Predicate = {
       left: inner.left,
       operator: inner.operator,
       right: inner.right,
       ...(inner.escape === undefined ? {} : { escape: inner.escape }),
-    });
+    };
+    copyJsonCall(inner, condition);
+    output.push(condition);
     return;
   }
   output.push(predicate);
@@ -3699,7 +3713,9 @@ function rewriteForInner(
       if (rewritten === undefined) return undefined;
       rewrittenItems.push(rewritten);
     }
-    return { ...expression, items: rewrittenItems };
+    const rewritten: Expression = { ...expression, items: rewrittenItems };
+    copyJsonCall(expression, rewritten);
+    return rewritten;
   }
   if (expression.kind === "condition" || expression.kind === "logical") {
     const left = rewriteForInner(expression.left, source, derived, singleSource);
