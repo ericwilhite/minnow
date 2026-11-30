@@ -8,7 +8,7 @@
  * never left waiting for its own pin.
  */
 import { expect, it } from "vitest";
-import { Governor } from "../memory/governor.js";
+import { Governor, type WaitingHoldings } from "../memory/governor.js";
 import {
   Harness,
   INT,
@@ -23,6 +23,11 @@ import {
 } from "./test-support.js";
 
 const M = 1 << 20;
+/** What a statement's holdings report its snapshots keep, by identity (`StatementHoldings`). */
+const pinnedBy = (holdings: WaitingHoldings): number => {
+  const set = holdings.pins?.();
+  return set === undefined ? 0 : set.space.union([set]);
+};
 const deferred = () => {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -56,10 +61,10 @@ for (const which of VIEWS)
       const holdings = view.holdings;
       if (holdings === null) throw new Error("a statement view carries its holdings");
       // Before: `current()` and `readOwn()` reported 0.
-      expect(holdings().pinned?.()).toBe(view.blockedBytes());
+      expect(pinnedBy(holdings())).toBe(view.blockedBytes());
       expect(view.blockedBytes()).toBe(8 * M);
       const stop = new AbortController();
-      const ask = g.servableNow({ ...holdings(), pinned: () => view.blockedBytes() }, true) + 1;
+      const ask = g.servableNow(holdings(), true) + 1;
       const work = g
         .admitGroup({
           label: "bounded statement holder",
@@ -130,7 +135,9 @@ for (const which of VIEWS)
       while (view.blockedBytes() === 0 && performance.now() < until)
         await new Promise((resolve) => setTimeout(resolve, 4));
       expect(view.blockedBytes()).toBeGreaterThan(0);
-      expect(view.holdings?.().pinned?.()).toBe(view.blockedBytes());
+      const holdings = view.holdings;
+      if (holdings === null) throw new Error("a statement view carries its holdings");
+      expect(pinnedBy(holdings())).toBe(view.blockedBytes());
     } finally {
       resume.resolve();
       tx?.rollback();

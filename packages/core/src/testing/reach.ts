@@ -13981,6 +13981,18 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
 ] as const;
 
 /**
+ * The holder-grants property (next/memory/holder-grants-generated.test.ts, #71 r7 review): three
+ * owners, three to five statement holders sharing or not their outer statement's grant, identity
+ * pins and a withdrawal, checked against an exact FIFO oracle.
+ */
+export const HOLDER_GRANTS_REACH = [
+  "a statement grant two queued holders keep",
+  "a shared grant kept after a holder keeping it is withdrawn or served",
+  "a holder's pin in another owner's space",
+  "the FIFO order finishes after a withdrawal",
+] as const;
+
+/**
  * The serving-order property (next/memory/serving-orders-generated.test.ts, #71 r6 review): two
  * queued holders and two waiting statements over a writer account whose pins are sets of
  * regions, checked against an exact FIFO oracle.

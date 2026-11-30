@@ -10,7 +10,7 @@ export const HOLDER_REPORTS = [
   /** `holdings` with the grants it keeps and/or a lent owner (a statement's holder, or owner work
    * beside the open write path). */
   "held grants and a lent owner",
-  /** `holdings` naming only bytes it keeps outside any grant (`pinned`): a snapshot load's
+  /** `holdings` naming only bytes it keeps outside any grant (`retainedInput`): a snapshot load's
    * retained input. */
   "kept bytes",
   /** `holdings` naming nothing: it keeps only registered permanent holdings. */
@@ -28,7 +28,7 @@ export function holderReportOf(options: {
   readonly holdings?: () => {
     readonly grants: readonly unknown[];
     readonly lent?: unknown;
-    readonly pinned?: () => number;
+    readonly retainedInput?: () => number;
   };
 }): HolderReport {
   if (options.returns !== undefined) return "owner work";
@@ -37,5 +37,5 @@ export function holderReportOf(options: {
   const holdings = options.holdings();
   if (holdings.lent !== undefined || holdings.grants.length > 0)
     return "held grants and a lent owner";
-  return holdings.pinned === undefined ? "permanent only" : "kept bytes";
+  return holdings.retainedInput === undefined ? "permanent only" : "kept bytes";
 }

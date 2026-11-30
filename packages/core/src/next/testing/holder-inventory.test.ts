@@ -365,7 +365,7 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       await migrate(schema([table("t", { id: column.integer().unique().autoIncrement() })]));
       const [request] = checkRow(seen, row("migration/identity"));
       sameGrants(request?.holdings?.lent?.grants, writerOf(core.harness.path));
-      expect(typeof request?.holdings?.pinned).toBe("function");
+      expect(typeof request?.holdings?.pins).toBe("function");
     } finally {
       await core.close();
     }
@@ -486,7 +486,7 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       const seen = recordHolders();
       await into.importSnapshot(archive);
       const [request] = checkRow(seen, row("portable snapshot load"));
-      const kept = request?.holdings?.pinned?.() ?? 0;
+      const kept = request?.holdings?.retainedInput?.() ?? 0;
       expect(kept).toBeGreaterThan(0);
       // Each byte once: its kept bytes beside the permanent holdings (the owner's spill credit is
       // one, not kept bytes too) fit in what was held (#71 r5).

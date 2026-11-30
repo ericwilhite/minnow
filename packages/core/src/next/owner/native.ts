@@ -2,6 +2,7 @@
  * Replacement runs only under OwnerServer's exclusive snapshot barrier. */
 import type { StorageBackend, OwnerLease, StoreSession } from "../storage/contract.js";
 import { DATA_ALIGN } from "../storage/contract.js";
+import { decodeRootSlot } from "../storage/root-slot.js";
 import {
   endWaitOn,
   holderChain,
@@ -25,6 +26,20 @@ import { composeEngine, type CatalogOwnerEngine } from "./compose.js";
 import type { StatementPlanner } from "./planner.js";
 import { SNAPSHOT_TRANSFER_BYTES } from "./snapshot-api.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
+
+/**
+ * The highest sequence of the store's two root slots (each publish writes the next), or null
+ * when the session cannot read them.
+ */
+async function rootSequence(session: StoreSession | undefined): Promise<number | null> {
+  if (session?.readRootSlot === undefined) return null;
+  let most = -1;
+  for (const slot of [0, 1] as const) {
+    const value = decodeRootSlot(await session.readRootSlot(slot), true);
+    if (value !== null && value.sequence > most) most = value.sequence;
+  }
+  return most;
+}
 
 /**
  * The snapshot was published, but its caller cancelled while the owner's reopen waited for memory
@@ -157,12 +172,15 @@ export async function openNativeOwnerEngine(
       // Server has drained all sessions, pins and output pools. Close maintenance too.
       const previousId = path.databaseId;
       let archive: Awaited<ReturnType<typeof spoolSnapshotInput>> | undefined;
-      let published = false;
       let failure: { error: unknown } | undefined;
+      // The stored root's slot sequence once the old path has closed: a higher one later means
+      // this import published, whatever its acknowledgement said (#71 r7 P1).
+      let rootBefore: number | null = null;
       let recoveryFailure: { error: unknown } | undefined;
       let cleanupFailure: { error: unknown } | undefined;
       try {
         await path.close();
+        rootBefore = await rootSequence(session);
         const currentLsn = path.appliedLsn;
         await spill.sweep();
         archive = await spoolSnapshotInput(
@@ -202,7 +220,6 @@ export async function openNativeOwnerEngine(
               FIXED_CACHE_BYTES,
           },
         );
-        published = true;
       } catch (error) {
         failure = { error };
       } finally {
@@ -218,15 +235,30 @@ export async function openNativeOwnerEngine(
           operations.fatalError = error;
         } finally {
           // Publication failure is indeterminate. Read physical slots; never keep the old path.
+          // What an import that failed before its spool finished no longer needs is released
+          // before the reopen, so recovery fits where the old owner did (#71 r7 P2): spool credit
+          // the spool never took, and input it never read (its transport payload; a spool that
+          // stopped part way has ended it already).
+          if (archive === undefined) {
+            for (const grant of funding.work) grant.close();
+            await source[Symbol.asyncIterator]().return?.();
+          }
           try {
-            // The import's funding is still held through this reopen's waits (#71 r6 P1): its
-            // transport, and its spool credit if the spool never took it. After publication a
-            // cancellation ends a wait there, never a reopen that fits at once; before it, the
-            // reopen recovers the old data in place, whatever the signal.
-            await reopen([funding.transport, ...funding.work], published ? signal : undefined);
+            // What the import still holds is held through this reopen's waits (#71 r6 P1), and
+            // its cancellation ends a wait there, never a reopen that fits at once (`endWaitOn`).
+            await reopen([funding.transport, ...funding.work], signal);
           } catch (error) {
-            // Cancelled while the reopen waited for memory, after publication: typed, saying so.
-            const ended = published && signal.aborted ? publishedUnopened(error) : error;
+            // The cancellation withdrew a reopen admission: decide what to answer from what the
+            // store holds, not from the acknowledgement (one may be lost after a durable publish).
+            // Any other failure (a storage fault) is answered as itself (#71 r7 P2).
+            let ended: unknown = error;
+            if (signal.aborted && error === signal.reason) {
+              const after = await rootSequence(session).catch(() => null);
+              ended =
+                after !== null && rootBefore !== null && after > rootBefore
+                  ? publishedUnopened(error)
+                  : error;
+            }
             operations.fatal = true;
             operations.fatalError = ended;
             recoveryFailure = { error: ended };

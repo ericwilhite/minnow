@@ -13,7 +13,12 @@ import { readTable } from "./read-table.js";
 import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
+import type {
+  Grant,
+  LentHoldings,
+  MemoryGovernor,
+  StatementHoldings,
+} from "../memory/governor.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
   ExecutionError,
@@ -74,11 +79,11 @@ type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 /** A modification's input row, composed column by column (exec/plan.ts): the bytes of every
  * column a rule sizes, and whether any column has none. `source` is a table column's bound. */
 
-/** What a view keeps from release while its statement waits: by identity where it can say. */
-function pinsOf(view: Snapshot | undefined): Pick<WaitingHoldings, "pinned" | "pins"> {
-  const pinned = () => view?.blockedBytes?.() ?? 0;
-  if (view?.pinSet === undefined) return { pinned };
-  return { pinned, pins: view.pinSet.bind(view) };
+/** What a view keeps from release while its statement waits, by identity (`StatementHoldings`):
+ * a view without a pin set (a test double) keeps no engine pin. */
+function pinsOf(view: Snapshot | undefined): Pick<StatementHoldings, "pins"> {
+  if (view?.pinSet === undefined) return {};
+  return { pins: view.pinSet.bind(view) };
 }
 
 export type ModifyRowBound = (
@@ -1220,7 +1225,7 @@ export class QueryRuntime {
    * (reserved shares are inside them) and, while it holds the writer turn, the writer's
    * (`MemoryGovernor.servableNow`).
    */
-  waitingHoldings(): WaitingHoldings {
+  waitingHoldings(): StatementHoldings {
     const writer = writerOf(this.request);
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
@@ -1631,7 +1636,7 @@ export class QueryExecution implements Execution {
     const statement = request.statement;
     if (statement !== null) {
       const outer = statement.waitHoldings ?? null;
-      const own = (): WaitingHoldings => {
+      const own = (): StatementHoldings => {
         const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
         return this.#result === null
           ? holdings
@@ -1857,7 +1862,7 @@ export class QueryExecution implements Execution {
    * snapshot keeps from release, and, while it holds the writer turn, the writer's
    * (exec/preparation.ts `besides`).
    */
-  #beside(view = this.#runtime?.view): WaitingHoldings {
+  #beside(view = this.#runtime?.view): StatementHoldings {
     const writer = writerOf(this.request);
     const grants = this.#result === null ? [] : [this.#result];
     const pins = pinsOf(view);

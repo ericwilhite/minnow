@@ -1692,7 +1692,8 @@ and the owner import it directly.
   nothing (the preparation credit, below), since readers each retaining a source recipe while
   waiting could otherwise wait on each other. A statement never waits for what it could never get
   beside its own holdings (its grants, and the pins of every live view it made, `view`,
-  `current()` and `readOwn()`, counted by identity) and what its writer keeps while it holds the
+  `current()` and `readOwn()`, counted by identity, on every write step it waits in: its row
+  growth too) and what its writer keeps while it holds the
   turn, with the queue ahead of it served FIFO: its fixed buffers
   and a preparation restart carry that bound (`servableNow`, `NativeGrantGroupOptions.holdings`)
   and are refused with 53200 above it, before they wait or when the writer's own work ends and
@@ -5289,11 +5290,15 @@ and cleanup still owned by disconnected clients, cancels other work and exports,
 transactions, and spools one-shot input to exclusive scratch. The replayable native loader validates and builds an unpublished generation, then
 publishes only after the footer and checksums. Scratch, frames and native metadata stay
 charged. It recovers the physical root slots before answering, including after cancellation,
-quota or an indeterminate publication error. A recovered new incarnation proves publication;
-late cancellation can therefore finish successfully. Cancellation still ends a reopen that waits
-for memory: after publication that ends with SQLSTATE 53200 saying the snapshot was published, and
-a fresh open sees it. The reopen keeps the import's funding through its waits and counts it, so
-one that could never fit is refused at once (memory/README.md "Holder inventory"). Failed unpublished imports preserve the
+quota or an indeterminate publication error. A recovered new incarnation proves publication,
+whatever the publish call answered (its acknowledgement may be lost after a durable write); late
+cancellation can therefore finish successfully. Cancellation still ends a reopen that waits for
+memory, never one that fits at once. Before publication the import then rejects with the caller's
+own abort reason; after it, with SQLSTATE 53200 saying the snapshot was published, and a fresh open
+sees it. A storage fault during the reopen is answered as itself, cancelled or not. The reopen
+keeps the import's funding through its waits and counts it, so one that could never fit is refused
+at once; spool credit and input the import never used are released first (memory/README.md
+"Holder inventory"). Failed unpublished imports preserve the
 old data. Unrecoverable native recovery steps the owner down and releases its lease.
 
 Successful replacement ends every old connection with `MINNOW_DATABASE_REPLACED`; open a

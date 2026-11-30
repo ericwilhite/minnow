@@ -97,7 +97,12 @@ import {
 } from "./view.js";
 import { need, MemtableMemoryError, byteString, memoryRefusal } from "./bytes.js";
 import type { PreparedWriteCredit } from "./credits.js";
-import type { LentHoldings, PinSet, WaitingHoldings } from "../memory/governor.js";
+import type {
+  LentHoldings,
+  PinSet,
+  StatementHoldings,
+  WaitingHoldings,
+} from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
@@ -824,7 +829,7 @@ export class StatementImpl implements Statement {
   readonly tx: TransactionImpl;
   readonly #rules: (tableId: number) => TableRules;
   #signal: AbortSignal | undefined;
-  waitHoldings: (() => WaitingHoldings) | null = null;
+  waitHoldings: (() => StatementHoldings) | null = null;
   waitSignal: AbortSignal | null = null;
   readonly #start: number;
   #state: "open" | "failed" | "ended" = "open";
@@ -853,7 +858,7 @@ export class StatementImpl implements Statement {
    * every statement of a write transaction keeps; else the writer's alone, beside what the
    * statement's view keeps from release.
    */
-  waitingHoldings(): WaitingHoldings {
+  waitingHoldings(): StatementHoldings {
     const writer = this.writerHoldings();
     const query = this.waitHoldings?.();
     const lent = query?.lent ?? writer ?? undefined;
@@ -861,17 +866,10 @@ export class StatementImpl implements Statement {
     // Every live view of the statement keeps its pin while it waits: its view, its `current()`
     // view (and one it replaced that a cursor still holds), its `readOwn()` prefix pins, and the
     // executing query's, each held object once (#71 r6 P2: only the statement view counted).
+    // By identity only (`StatementHoldings`, #71 r7): a figure could not say two keep one hold.
     const space = this.tx.hooks.shared.pins;
-    const figure = query !== undefined && query.pins === undefined ? query.pinned : undefined;
     const pins = () => space.join([query?.pins?.(), ...this.#viewPins()]);
-    // A query that reports a figure only: its figure on top (counted as disjoint).
-    const pinned = () => space.union([pins()]) + (figure?.() ?? 0);
-    return {
-      grants,
-      ...(lent === undefined ? {} : { lent }),
-      pinned,
-      ...(figure === undefined ? { pins } : {}),
-    };
+    return { grants, ...(lent === undefined ? {} : { lent }), pins };
   }
 
   /** Every view this statement made whose pin is not released yet. */
@@ -888,7 +886,9 @@ export class StatementImpl implements Statement {
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
    * executing query keeps held meanwhile, and the statement's cancellation. */
   memoryWait(): RowsWait | undefined {
-    const holdings = this.waitHoldings ?? undefined;
+    // The statement's holdings, its every live view's pins with the query's (#71 r7 P2: the
+    // query's alone left out a prefix view opened before it).
+    const holdings = this.waitHoldings === null ? undefined : () => this.waitingHoldings();
     const signals = [this.#signal, this.waitSignal].filter(
       (signal): signal is AbortSignal => signal !== undefined && signal !== null,
     );

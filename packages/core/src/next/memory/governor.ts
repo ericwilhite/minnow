@@ -246,6 +246,19 @@ export interface MemoryGovernor {
    * jumps a queued admission or loan and never asks other grants to reclaim.
    */
   tryAdmit(options: Omit<AdmitOptions, "signal">): Grant | null;
+  /**
+   * Checks holder growth (`holdsCredit`) as an admission would, before a facade serves it from
+   * credit of its own: the holder-chain invariant and, in test builds, that it reports what it
+   * keeps (`REQUIRE_HOLDER_REPORTS`). Throws `HolderChainInvariantError`.
+   */
+  checkHolderGrowth?(options: {
+    readonly label: string;
+    readonly holdsCredit?: HolderChain;
+    readonly holdings?: unknown;
+    readonly returns?: unknown;
+    readonly owner?: unknown;
+    readonly nameless?: true;
+  }): void;
   registerCache(cache: EvictableCache): {
     charge(bytes: number): boolean;
     release(bytes: number): void;
@@ -267,13 +280,30 @@ export interface WaitingHoldings {
   readonly lent?: LentHoldings;
   /** Memory the statement's own snapshots keep from release (`Snapshot.blockedBytes`): none of
    * it returns while they stay open, so it stays while the statement waits. A figure: two
-   * statements' figures count as disjoint. Not read when `pins` is given. */
+   * statements' figures count as disjoint. Not read when `pins` is given. For holders outside the
+   * engine and tests: an engine statement reports its snapshots by identity
+   * (`StatementHoldings`). */
   readonly pinned?: () => number;
+  /**
+   * Bytes the statement keeps outside any grant and any snapshot that no other statement shares
+   * (a portable snapshot load's exclusive retained input): counted on their own, in no owner.
+   */
+  readonly retainedInput?: () => number;
   /**
    * The same memory by identity (`PinSet`): pins of one space count together, each held object
    * once, however many waiting statements keep it (#71 r6: two snapshots keeping one hold).
    */
   readonly pins?: () => PinSet;
+}
+
+/**
+ * What an engine statement keeps while it waits (`StatementImpl.waitingHoldings`,
+ * `QueryRuntime.waitingHoldings`): its snapshots' pins by identity only, never a figure, so the
+ * governor counts a hold two statements keep once (#71 r7: a figure there could not say so).
+ */
+export interface StatementHoldings extends WaitingHoldings {
+  readonly pinned?: never;
+  readonly retainedInput?: never;
 }
 
 /**
@@ -322,7 +352,12 @@ interface HolderView {
   /** Its own owner, else its chain's (`HolderChain.holdings`). */
   readonly owner: LentHoldings | null;
   /** What its statement keeps while it waits (`holdings`), read once: null when it has none. */
-  readonly keeps: { readonly grants: readonly GrantImpl[]; readonly pin: PinEntry | null } | null;
+  readonly keeps: {
+    readonly grants: readonly GrantImpl[];
+    readonly pin: PinEntry | null;
+    /** `WaitingHoldings.retainedInput`, read once. */
+    readonly input: number;
+  } | null;
   /**
    * It reports nothing of its own (no `returns`, no own `owner`, no `holdings`): it holds credit
    * nobody named, whatever its chain carries (#71 r4 P1).
@@ -341,7 +376,7 @@ interface HolderSnapshot {
   /** Every grant a queued holder names or its owner holds. */
   readonly covered: ReadonlySet<Grant>;
   /** The walks of the queue (`Governor.#walk`) for statements that add only their own grants. */
-  readonly walks: Map<string, HolderWalk>;
+  readonly walks: Map<number, HolderWalk>;
   /** Whether a throwing callback refuses its holder (the drain) or only counts it as unnamed. */
   readonly refuse: boolean;
 }
@@ -606,9 +641,16 @@ function bucketHolds(
  * `cap − reserve`, where loans and idle credit do not count. `servableNow` applies the same rule
  * to the state a waiting statement could reach, so its bound and the drain cannot disagree.
  */
+/** What a room check reads: held bytes, the loans among them, unused private idle credit. */
+interface RoomState {
+  readonly used: number;
+  readonly loaned: number;
+  readonly idle: number;
+}
+
 function roomShortfall(
   governor: { readonly capBytes: number; readonly reserveBytes: number },
-  state: { readonly used: number; readonly loaned: number; readonly idle: number },
+  state: RoomState,
   bytes: number,
   whole: boolean,
 ): number {
@@ -631,12 +673,23 @@ export function endWaitOn<T>(
 ): Promise<T> {
   if (signal === undefined) return start(undefined);
   const wait = new AbortController();
-  // The governor serves an admission that fits while `start` runs, before this aborts it.
+  // The governor serves an admission that fits while `start` runs. The abort is passed on a
+  // macrotask later, so one served at once has resolved to its caller by then (a group's
+  // admission unwinds a cancellation that reaches it after service: #71 r7 P1, a reopen's minimum
+  // was served and then refused), and one still queued is withdrawn at once after it.
+  let settled = false;
+  const end = () => {
+    setTimeout(() => {
+      if (!settled) wait.abort(signal.reason);
+    }, 0);
+  };
   const promise = start(wait.signal);
-  const end = () => wait.abort(signal.reason);
   if (signal.aborted) end();
   else signal.addEventListener("abort", end, { once: true });
-  return promise.finally(() => signal.removeEventListener("abort", end));
+  return promise.finally(() => {
+    settled = true;
+    signal.removeEventListener("abort", end);
+  });
 }
 
 function abortReason(signal: AbortSignal | undefined): Error {
@@ -1122,8 +1175,10 @@ export class Governor implements MemoryGovernor {
           if (refuse) continue;
         } else {
           let pin: PinEntry | null = null;
+          let input = 0;
           try {
             pin = pinEntry(holdings);
+            input = Math.max(0, holdings.retainedInput?.() ?? 0);
           } catch (error) {
             if (refuse) {
               this.#refuseFaulted(request, error, "pinned");
@@ -1135,6 +1190,7 @@ export class Governor implements MemoryGovernor {
           keeps = {
             grants: holdings.grants.filter((grant) => this.#open(grant)),
             pin,
+            input,
           };
           // Its lent owner (the writer whose turn its statement holds) counts as its owner.
           if (owner === null && holdings.lent !== undefined) owner = holdings.lent;
@@ -1193,7 +1249,11 @@ export class Governor implements MemoryGovernor {
     let ownUsed = 0,
       ownLoaned = 0,
       ownSpillable = 0;
-    for (const grant of new Set(own.grants))
+    const grants = own.grants;
+    for (let i = 0; i < grants.length; i++) {
+      const grant = grants[i];
+      // Each grant once (a statement's few grants: no set to build).
+      if (grant === undefined || grants.indexOf(grant) !== i) continue;
       if (this.#open(grant) && !this.#idleCredit.has(grant)) {
         // Its spillable grants count once their reclaim was asked (`unasked`): until then that
         // reclaim would return them, here and beside what is held now (#71 r4 F1).
@@ -1204,11 +1264,14 @@ export class Governor implements MemoryGovernor {
         ownUsed += grant.held;
         ownLoaned += grant.loan;
       }
+    }
     // The statement's own callbacks, guarded as every other (#71 r4 H2): a throw is this
     // request's typed refusal (`GovernorCallbackError`), never an escape through the drain.
     let pin: PinEntry | null;
     try {
       pin = pinEntry(own);
+      // Retained input outside any grant and any snapshot: its own, in no owner.
+      ownUsed += Math.max(0, own.retainedInput?.() ?? 0);
     } catch (error) {
       throw callbackFault(request?.label ?? "servableNow", "pinned", error);
     }
@@ -1217,93 +1280,113 @@ export class Governor implements MemoryGovernor {
     // Its pin enters one bucket (`#walk`), so each step changes by that bucket's difference: one
     // union and one figure per live set of that bucket's pins, not a walk (#71 r4 and r5 perf).
     let walk: HolderWalk | null = null;
-    let adjust: ((at: number) => void) | null | undefined = null;
-    const state = { used: 0, loaned: 0, idle: 0 };
-    if (own.lent === undefined && !own.grants.some((grant) => snapshot.covered.has(grant))) {
+    let shared = false;
+    let covered = false;
+    for (const grant of grants) if (snapshot.covered.has(grant)) covered = true;
+    if (own.lent === undefined && !covered) {
       const at = request === null ? -1 : (snapshot.index.get(request) ?? -1);
-      const key = String(at);
-      let known = snapshot.walks.get(key);
+      let known = snapshot.walks.get(at);
       if (known === undefined) {
         known = this.#walk(snapshot, null, undefined, [], request);
-        snapshot.walks.set(key, known);
+        snapshot.walks.set(at, known);
       }
       walk = known;
-      if (pin !== null) adjust = this.#pinAdjust(walk, pin, state, snapshot);
+      shared = true;
     }
-    // A figure that threw at this statement's pin: the walk with its pin reads it as unknown.
-    if (walk === null || adjust === undefined)
-      walk = this.#walk(snapshot, pin, own.lent, own.grants, request);
-    const most = (used: number, loaned: number) =>
-      includesProgress
-        ? this.capBytes - used
-        : Math.min(this.capBytes - used, this.capBytes - this.reserveBytes - (used - loaned));
-    // What is held now, less this statement's own reclaimable grants.
-    const now = { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
-    const place = (used: number, loaned: number, at: number) => {
-      state.used = used + ownUsed;
-      state.loaned = loaned + ownLoaned;
-      adjust?.(at);
-    };
-    for (const [at, step] of walk.steps.entries()) {
-      place(step.used, step.loaned, at);
-      if (
-        roomShortfall(this, state, step.bytes, step.whole) > 0 ||
-        (step.judgedNow && roomShortfall(this, now, step.bytes, step.whole) > 0)
-      )
-        return Math.min(0, most(state.used, state.loaned));
+    // The pin's bucket in a shared walk, and its union and its owner's figure per live set of
+    // the bucket's holder pins (`BucketState.from`), read before any step so a throw is seen
+    // first (#71 r7 perf: no map, no closure, no object per step).
+    let b = -1,
+      loans = 0;
+    let unions: number[] | null = null,
+      figures: number[] | null = null;
+    // No holder pin in its bucket (the common case): one union, this pin, and one figure.
+    let single = false,
+      singleUnion = 0,
+      singleFigure = 0;
+    if (walk !== null && pin !== null) {
+      const loose = walk.bins.length - 1;
+      // By identity: in its space's owner, else in none (never in another space's owner). A
+      // figure lends none here: in the one owner counted, else in none.
+      b = pin.set === null ? (walk.only ?? loose) : (walk.bySpace.get(pin.set.space) ?? loose);
+      const bin = walk.bins[b];
+      if (bin === undefined) shared = false;
+      else if (bin.pins.length === 0) {
+        loans = bin.loans;
+        const owner = bin.owner;
+        single = true;
+        singleUnion = pin.bytes;
+        let live = false;
+        for (let i = 0; i <= walk.steps.length && !live; i++)
+          live = (i < walk.steps.length ? walk.steps[i]?.buckets[b] : walk.buckets[b])?.live === true;
+        if (owner !== null && live) {
+          const value = this.#figure(snapshot, owner, singleUnion);
+          if (typeof value !== "number") shared = false;
+          else singleFigure = value;
+        }
+      } else {
+        loans = bin.loans;
+        const owner = bin.owner;
+        unions = [];
+        figures = [];
+        for (let i = 0; i <= walk.steps.length && shared; i++) {
+          const state = i < walk.steps.length ? walk.steps[i]?.buckets[b] : walk.buckets[b];
+          if (state === undefined || unions[state.from] !== undefined) continue;
+          const union = bin.pins.length === 0 ? pin.bytes : unionOf(bin.pins, state.from, pin);
+          let figure = 0;
+          if (owner !== null && state.live) {
+            const value = this.#figure(snapshot, owner, union);
+            // A figure that threw at this statement's pin: the walk with its pin reads it.
+            if (typeof value !== "number") shared = false;
+            else figure = value;
+          }
+          unions[state.from] = union;
+          figures[state.from] = figure;
+        }
+      }
     }
-    place(walk.used, walk.loaned, walk.steps.length);
-    return most(state.used, state.loaned);
+    if (walk === null || !shared) {
+      walk = this.#walk(snapshot, pin, own.lent, grants, request);
+      b = -1;
+    }
+    // What is held now, less this statement's own reclaimable grants (read only if a step must
+    // also fit beside it).
+    let now: RoomState | null = null;
+    const state = { used: 0, loaned: 0, idle: 0 };
+    const steps = walk.steps;
+    for (let i = 0; i <= steps.length; i++) {
+      const step = i < steps.length ? steps[i] : undefined;
+      state.used = (step === undefined ? walk.used : step.used) + ownUsed;
+      state.loaned = (step === undefined ? walk.loaned : step.loaned) + ownLoaned;
+      if (b >= 0 && (single || (unions !== null && figures !== null))) {
+        const s = step === undefined ? walk.buckets[b] : step.buckets[b];
+        if (s !== undefined) {
+          const union = single ? singleUnion : (unions?.[s.from] ?? s.union),
+            figure = single ? singleFigure : (figures?.[s.from] ?? s.figure);
+          const before = s.live ? Math.max(0, s.figure - s.credit) : 0,
+            after = s.live ? Math.max(0, figure - s.credit) : 0;
+          state.used += after + union - (before + s.union);
+          state.loaned += Math.min(loans, after) - Math.min(loans, before);
+        }
+      }
+      if (step === undefined) break;
+      if (roomShortfall(this, state, step.bytes, step.whole) > 0)
+        return Math.min(0, this.#most(state, includesProgress));
+      if (step.judgedNow) {
+        now ??= { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
+        if (roomShortfall(this, now, step.bytes, step.whole) > 0)
+          return Math.min(0, this.#most(state, includesProgress));
+      }
+    }
+    return this.#most(state, includesProgress);
   }
 
-  /**
-   * How a statement's pin changes each state of a shared walk (`#servable`): it lies in one
-   * bucket (its space's owner, else the one owner counted, else none), and changes that bucket's
-   * union, and so its owner's figure, step by step. Undefined when the owner's figure throws at
-   * its pin: the walk with the pin reads that owner as unknown (#71 r6 P3).
-   */
-  #pinAdjust(
-    walk: HolderWalk,
-    pin: PinEntry,
-    state: { used: number; loaned: number },
-    snapshot: HolderSnapshot,
-  ): ((at: number) => void) | null | undefined {
-    const loose = walk.bins.length - 1;
-    // By identity: in its space's owner, else in none (never in another space's owner). A figure
-    // lends none here: in the one owner counted, else in none.
-    const b = pin.set === null ? (walk.only ?? loose) : (walk.bySpace.get(pin.set.space) ?? loose);
-    const bin = walk.bins[b];
-    if (bin === undefined) return undefined;
-    // Per live set of the bucket's holder pins (`BucketState.from`): its union with this pin and
-    // the owner's figure there, read before any step so a throw is seen first.
-    const unions = new Map<number, { union: number; figure: number }>();
-    const read = (s: BucketState): boolean => {
-      if (unions.has(s.from)) return true;
-      const union = unionOf(bin.pins, s.from, pin);
-      let figure = 0;
-      if (bin.owner !== null && s.live) {
-        const value = this.#figure(snapshot, bin.owner, union);
-        if (typeof value !== "number") return false;
-        figure = value;
-      }
-      unions.set(s.from, { union, figure });
-      return true;
-    };
-    for (const step of walk.steps) {
-      const s = step.buckets[b];
-      if (s !== undefined && !read(s)) return undefined;
-    }
-    const last = walk.buckets[b];
-    if (last !== undefined && !read(last)) return undefined;
-    return (at) => {
-      const s = (at < walk.steps.length ? walk.steps[at]?.buckets : walk.buckets)?.[b];
-      const next = s === undefined ? undefined : unions.get(s.from);
-      if (s === undefined || next === undefined) return;
-      const before = bucketHolds(s, s.union, s.figure, bin.loans);
-      const after = bucketHolds(s, next.union, next.figure, bin.loans);
-      state.used += after.used - before.used;
-      state.loaned += after.loaned - before.loaned;
-    };
+  /** The most one request may get beside `state` (the drain's room rule, `roomShortfall`). */
+  #most(state: RoomState, includesProgress: boolean): number {
+    const free = this.capBytes - state.used;
+    return includesProgress
+      ? free
+      : Math.min(free, this.capBytes - this.reserveBytes - (state.used - state.loaned));
   }
 
   /** An owner's figure at `pinned`, read once per pass (`{ error }`: it threw). */
@@ -1497,14 +1580,20 @@ export class Governor implements MemoryGovernor {
       loaned += grant.loan;
     }
     // Holders' statements: their grants (each once), until each is served (their pins are in
-    // the buckets).
+    // the buckets). A grant several holders keep is kept until the last of them is served: it is
+    // counted with that one (#71 r7 P2: counted with the first, it went when the first did).
+    const lastKeeper = new Map<Grant, Request>();
+    for (const { request: holder, keeps } of snapshot.holders)
+      if (keeps !== null && holder !== request)
+        for (const grant of keeps.grants) lastKeeper.set(grant, holder);
     const keptBy = new Map<Request, { used: number; loaned: number }>();
     for (const { request: holder, keeps } of snapshot.holders) {
       if (keeps === null || holder === request) continue;
-      let u = 0,
+      // Its retained input goes with it when it is served.
+      let u = keeps.input,
         l = 0;
       for (const grant of keeps.grants)
-        if (!counted.has(grant) && !ownerOfGrant.has(grant)) {
+        if (lastKeeper.get(grant) === holder && !counted.has(grant) && !ownerOfGrant.has(grant)) {
           counted.add(grant);
           u += grant.held;
           l += grant.loan;
@@ -2553,8 +2642,14 @@ export class Governor implements MemoryGovernor {
     return true;
   }
 
+  checkHolderGrowth(options: Parameters<NonNullable<MemoryGovernor["checkHolderGrowth"]>>[0]): void {
+    if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
+  }
+
   tryAdmit(options: Omit<AdmitOptions, "signal">): Grant | null {
     this.assertMutable();
+    // Immediate holder growth is checked as queued growth is (#71 r7 P3).
+    if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
     if (options.minimumBytes > this.capBytes - this.reserveBytes)
       throw new MemoryAdmissionError(
         options.label,
@@ -2618,6 +2713,8 @@ export class Governor implements MemoryGovernor {
       },
       charge: (bytes: number): boolean => {
         this.assertMutable();
+        // An unregistered cache takes nothing: no eviction could return it (#71 r7 P3).
+        if (!active) return false;
         if (
           this.#loans.length > 0 ||
           this.#reads.length > 0 ||

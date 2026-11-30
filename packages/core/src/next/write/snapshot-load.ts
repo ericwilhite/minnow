@@ -280,7 +280,8 @@ export async function loadSnapshot(
               holdsCredit: chain,
               holdings: () => ({
                 grants: [],
-                pinned: () => Math.max(0, retainedBytes() - (options.permanentBytes?.() ?? 0)),
+                retainedInput: () =>
+                  Math.max(0, retainedBytes() - (options.permanentBytes?.() ?? 0)),
               }),
             }),
         includesProgress: true,

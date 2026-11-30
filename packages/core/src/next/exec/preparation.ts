@@ -248,6 +248,8 @@ export class PreparationGovernor implements MemoryGovernor {
    */
   tryAdmit(options: Omit<AdmitOptions, "signal">): Grant | null {
     if (!this.#preparing) return this.governor.tryAdmit(options);
+    // Holder growth served from the credit is checked as the governor checks it (#71 r7 P3).
+    this.governor.checkHolderGrowth(options);
     if (options.minimumBytes > this.usableCapacity(false)) return null;
     const room = this.#room();
     if (this.#credit !== null && room > 0 && room >= options.minimumBytes)
@@ -258,7 +260,12 @@ export class PreparationGovernor implements MemoryGovernor {
   admit(options: AdmitOptions): Promise<Grant> {
     if (!this.#preparing) return this.governor.admit(options);
     options.signal?.throwIfAborted();
-    const grant = this.tryAdmit(options);
+    let grant: Grant | null;
+    try {
+      grant = this.tryAdmit(options);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     if (grant !== null) return Promise.resolve(grant);
     if (this.#holdsNothing()) {
       const beside = options.holdings ?? (reportsItself(options) ? this.#beside : null);
@@ -299,6 +306,11 @@ export class PreparationGovernor implements MemoryGovernor {
   }
   admitGroup(options: NativeGrantGroupOptions): Promise<readonly Grant[]> {
     if (!this.#preparing) return this.governor.admitGroup(options);
+    try {
+      this.governor.checkHolderGrowth(options);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     const total = options.grants.reduce((sum, part) => sum + part.minimumBytes, 0);
     // A zero-byte group never queues (the governor installs it at once), so it passes through.
     // That includes registering a phase idle pool with no parts.
