@@ -56,7 +56,10 @@ interface Inputs {
 }
 
 /**
- * A governor of 40 MiB (35 MiB ordinary) with an owner's 4 MiB account, a holder of that owner
+ * A governor of 40 MiB (35 MiB ordinary) with an owner's 7 MiB account, of which its figure keeps
+ * 4 MiB (beside the pins in it) to begin with: room inside the account for each change below, as
+ * `LentHoldings.retained`'s contract requires (a figure never exceeds the owner's grants; test
+ * builds throw `OwnerFigureContractError`, #71 r10), a holder of that owner
  * asking 28 MiB queued behind a finite blocker, and a waiter asking 1 MiB below its bound, which
  * fits nowhere now: it waits. The holder fits beside the owner (3 MiB of figure, 1 MiB of the
  * waiter's pin) and the waiter's own 2 MiB with 1 MiB to spare, so each change of 3 MiB below
@@ -66,7 +69,7 @@ async function fixture(inputs: Inputs): Promise<Fixture> {
   const g = new Governor(40 * M);
   const take = (label: string, bytes: number) =>
     g.admit({ label, minimumBytes: bytes, spillable: false });
-  const account = await take("owner account", 4 * M);
+  const account = await take("owner account", 7 * M);
   inputs.grants.push(await take("waiter's own", 2 * M));
   const spare = await take("spare", 3 * M);
   const blocker = await take("finite", g.capBytes - g.reserveBytes - g.usedBytes - 6 * M);
@@ -76,7 +79,7 @@ async function fixture(inputs: Inputs): Promise<Fixture> {
     grants: [account],
     pins: space,
     retained: (p) =>
-      Math.max(0, account.held - (inputs.figureLeavesPins ? p : 0)) +
+      Math.max(0, 4 * M - (inputs.figureLeavesPins ? p : 0)) +
       inputs.figure +
       (p > 0 ? inputs.figureAtPin : 0),
   };
@@ -200,4 +203,64 @@ it("follows the holder's walk", async () => {
     inputs.figure += 3 * M;
   });
   await f.close();
+});
+
+// The #71 r9 review's N14 witness: two owners' figures change in opposite directions, the walked
+// total stays, and only the per-bucket figure comparison (`sameWalk`) tells the walks apart.
+it("follows opposite changes in two owners' figures that leave the walked total", async () => {
+  const g = new Governor(20 * M);
+  const stop = new AbortController();
+  const take = (name: string, n: number) =>
+    g.admit({ label: name, minimumBytes: n * M, spillable: false });
+  const a = await take("account A", 6),
+    b = await take("account B", 6),
+    finite = await take("finite", 5.5);
+  const spaceA: PinSpace = { union: () => 2 * M },
+    spaceB: PinSpace = { union: () => 2 * M };
+  const setA: PinSet = { space: spaceA },
+    setB: PinSet = { space: spaceB };
+  let changed = false;
+  const first: LentHoldings = {
+    grants: [a],
+    pins: spaceA,
+    retained: (p) => (changed ? 5 : 4) * M - p,
+  };
+  const second: LentHoldings = {
+    grants: [b],
+    pins: spaceB,
+    retained: (p) => Math.min(4 * M, (changed ? 5 : 6) * M - p),
+  };
+  const chain = g.openHolderChain("work", "owner");
+  const queue = (label: string, need: number, options: object) =>
+    g
+      .admitGroup({
+        label,
+        holdsCredit: chain,
+        signal: stop.signal,
+        grants: [{ label, minimumBytes: need * M, spillable: false }],
+        ...options,
+      })
+      .then(
+        (grants) => {
+          for (const grant of grants) grant.close();
+        },
+        () => undefined,
+      );
+  const h1 = queue("first", 7, { holdings: () => ({ grants: [], lent: first, pins: () => setB }) });
+  const h2 = queue("second", 1, { owner: second });
+  const own = { grants: [], pins: () => setA };
+  try {
+    const initial = g.servableNow(own);
+    changed = true;
+    const next = g.servableNow(own);
+    expect([initial / M, next / M]).toEqual([15.5, 15.5]);
+  } finally {
+    stop.abort();
+    await Promise.all([h1, h2]);
+    chain.close();
+    a.close();
+    b.close();
+    finite.close();
+    expect(g.usedBytes).toBe(0);
+  }
 });

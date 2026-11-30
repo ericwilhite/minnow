@@ -427,10 +427,15 @@ export class WriteCredits {
 
   /** Every grant the owner holds now: its four accounts and an active merge step. */
   grants(): readonly Grant[] {
-    const grants = [this.rows, this.metadata, this.commits, this.merge];
-    if (this.#mergeActive !== null) grants.push(this.#mergeActive);
-    return grants;
+    // One array while the merge step stays (#71 r10 perf: the governor reads it on every walk).
+    if (this.#grantList === null) {
+      const grants = [this.rows, this.metadata, this.commits, this.merge];
+      if (this.#mergeActive !== null) grants.push(this.#mergeActive);
+      this.#grantList = grants;
+    }
+    return this.#grantList;
   }
+  #grantList: readonly Grant[] | null = null;
 
   /**
    * The bytes this owner keeps, beyond its registered lifetime holding, however long a writable
@@ -1034,6 +1039,7 @@ export class WriteCredits {
       if (!this.governor.transferCredit(this.merge, grant, bytes - returned))
         throw new Error("Prepaid merge credit did not fund the step");
       this.#mergeActive = grant;
+      this.#grantList = null;
       this.reclaimRows();
       this.#changed?.();
       return grant;
@@ -1052,6 +1058,7 @@ export class WriteCredits {
     if (!this.governor.transferCredit(grant, this.merge, grant.held))
       throw new Error("Native merge credit was not returned");
     this.#mergeActive = null;
+    this.#grantList = null;
     this.#mergeMetadataFunding = 0;
     grant.close();
     // A completed step cannot keep an oversized future forecast while another

@@ -99,6 +99,8 @@ export function prepareOwnerExport(
     durability: "strict",
     // A read-only fixture has no write growth to count holdings against.
     retainOwnerHoldings: () => () => undefined,
+    // No writer: nothing lent to a waiting statement.
+    writerHoldings: () => ({ grants: [], retained: () => 0 }),
     appliedLsn: 0,
     durableLsn: 0,
     catalog: catalog.view,

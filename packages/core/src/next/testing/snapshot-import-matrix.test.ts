@@ -388,8 +388,16 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           if (reopensInPlace)
             expect(served, `${context}: the old owner still serves`).toEqual([[-1]]);
           expect(waitedForRelease, `${context}: no wait`).toBe(false);
-        } else if (ioStage) expect(error?.message, context).toMatch(/root read I\/O/);
-        else if (
+        } else if (ioStage) {
+          // Published (acknowledged), and the reopen failed with a storage fault: the typed 53200
+          // saying so, with the fault as its cause; a bare storage error always means the old
+          // database stands (#71 r9 review P1 1, lead ruling: never a bare storage error).
+          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.message, context).toMatch(/published/);
+          expect(String((error?.cause as Error | undefined)?.message), context).toMatch(
+            /root read I\/O/,
+          );
+        } else if (
           stage === "the publish" ||
           stage === "control" ||
           stage === "cleanup after publication" ||

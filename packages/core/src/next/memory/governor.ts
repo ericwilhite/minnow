@@ -343,7 +343,9 @@ export interface LentHoldings {
    * The bytes of `grants`, beyond the owner's registered lifetime holding and beyond `pinned`
    * (the statement's `WaitingHoldings.pinned`, which these grants hold too: retired rows and run
    * readers kept for its snapshots), that stay held however long the statement waits. The rest is
-   * finite: a flush, a snapshot's close or the owner's reclaim frees it. Never more than stays.
+   * finite: a flush, a snapshot's close or the owner's reclaim frees it. Never more than stays,
+   * and never more than `grants` hold (test builds throw `OwnerFigureContractError` on a figure
+   * above them).
    * The owner's own work queued as holder growth (a flush's, a merge's) is not finite by itself:
    * `servableNow` runs the queue, and that work returns credit only once served
    * (`NativeGrantGroupOptions.returns`).
@@ -392,6 +394,8 @@ interface HolderSnapshot {
   readonly covered: ReadonlySet<Grant>;
   /** The walks of the queue (`Governor.#walk`) for statements that add only their own grants. */
   readonly walks: Map<number, HolderWalk>;
+  /** The same, for statements lending one owner (by identity) and keeping none of its grants. */
+  readonly lentWalks: Map<LentHoldings, Map<number, HolderWalk>>;
   /** Whether a throwing callback refuses its holder (the drain) or only counts it as unnamed. */
   readonly refuse: boolean;
 }
@@ -736,6 +740,10 @@ interface Request {
   readonly onLeave?: () => void;
   /** Its last bound (`#servable`), reused while every input to it is unchanged. */
   bound: BoundMemo | null;
+  /** Its signal aborted, outside the first attempt an `endsWaitOnly` admission gets. */
+  readonly aborted: () => boolean;
+  /** Withdraws it with its signal's reason. */
+  readonly withdraw: () => void;
 }
 
 /**
@@ -776,6 +784,17 @@ export class StaleBoundError extends Error {
       `A memoized bound is stale for ${label}: ${String(memoized)} bytes memoized, ${String(actual)} read again`,
     );
     this.name = "StaleBoundError";
+  }
+}
+
+/** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
+export class OwnerFigureContractError extends Error {
+  readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
+  constructor(figure: number, held: number) {
+    super(
+      `An owner's figure keeps ${String(figure)} bytes, above the ${String(held)} its grants hold`,
+    );
+    this.name = "OwnerFigureContractError";
   }
 }
 
@@ -1339,6 +1358,7 @@ export class Governor implements MemoryGovernor {
       covered,
       figure: { owner: null, pinned: 0, value: 0 },
       walks: new Map(),
+      lentWalks: new Map(),
       refuse,
     };
   }
@@ -1401,6 +1421,23 @@ export class Governor implements MemoryGovernor {
     } catch (error) {
       throw callbackFault(request?.label ?? "servableNow", "pinned", error);
     }
+    // A statement lending an owner, with no queued holder and no named grant (a query inside a
+    // writable transaction waiting beside finite work alone): the walk has no step, and its total
+    // is the lent owner's bucket and the pin (#71 r10 perf). One lending none keeps the shared walk
+    // and its memoized bound. Test builds walk too and compare.
+    if (own.lent !== undefined && snapshot.holders.length === 0 && snapshot.named.size === 0) {
+      const entry = pinBytes > 0 ? { set: pinSet, bytes: pinBytes } : null;
+      const quiet = this.#quietTotals(snapshot, entry, own.lent, grants, request);
+      if (VERIFY_BOUND_MEMO) {
+        const walked = this.#walk(snapshot, entry, own.lent, grants, request);
+        if (walked.used !== quiet.used || walked.loaned !== quiet.loaned)
+          throw new StaleBoundError(request?.label ?? "servableNow", quiet.used, walked.used);
+      }
+      return this.#most(
+        { used: quiet.used + ownUsed, loaned: quiet.loaned + ownLoaned, idle: 0 },
+        includesProgress,
+      );
+    }
     // Without a lent owner, and keeping no grant a queued holder names, a statement only adds its
     // own grants and its pin to the one walk of the queue: walked once per pass, without its pin.
     // Its pin enters one bucket (`#walk`), so each step changes by that bucket's difference: one
@@ -1413,20 +1450,38 @@ export class Governor implements MemoryGovernor {
         covered = true;
         break;
       }
-    if (own.lent === undefined && !covered) {
+    // A statement lending an owner shares the walk of every statement lending that owner (one
+    // object while its holdings are: the engine's writer), unless it keeps one of the owner's own
+    // grants (#71 r10 perf: 100 queries in writable transactions each walked on every drain).
+    const lent = own.lent;
+    let ownInLent = false;
+    if (lent !== undefined)
+      for (const grant of grants)
+        if (lent.grants.includes(grant)) {
+          ownInLent = true;
+          break;
+        }
+    if (!covered && !ownInLent) {
       // Only queued holders have a place in the holder walk; every other request is behind all.
       const at = request?.chain === undefined ? -1 : (snapshot.index.get(request) ?? -1);
-      let known = snapshot.walks.get(at);
+      let walks = snapshot.walks;
+      if (lent !== undefined) {
+        const byOwner = snapshot.lentWalks.get(lent);
+        if (byOwner === undefined)
+          snapshot.lentWalks.set(lent, (walks = new Map<number, HolderWalk>()));
+        else walks = byOwner;
+      }
+      let known = walks.get(at);
       if (known === undefined) {
-        known = this.#walk(snapshot, null, undefined, [], request);
+        known = this.#walk(snapshot, null, lent, [], request);
         // The walk every request behind all holders shares: the last pass's when equal by value,
         // so a waiter's memoized bound (`BoundMemo`) is found by identity.
-        if (at === -1) {
+        if (at === -1 && lent === undefined) {
           const last = this.#lastWalk;
           if (last !== null && sameWalk(last, known)) known = last;
           else this.#lastWalk = known;
         }
-        snapshot.walks.set(at, known);
+        walks.set(at, known);
       }
       walk = known;
       shared = true;
@@ -1447,8 +1502,14 @@ export class Governor implements MemoryGovernor {
     if (walk !== null && hasPin) {
       const loose = walk.bins.length - 1;
       // By identity: in its space's owner, else in none (never in another space's owner). A
-      // figure lends none here: in the one owner counted, else in none.
-      b = pinSet === null ? (walk.only ?? loose) : (walk.bySpace.get(pinSet.space) ?? loose);
+      // figure lies in the lent owner (the walk's first bucket), else in the one owner counted,
+      // else in none.
+      b =
+        pinSet === null
+          ? lent !== undefined
+            ? 0
+            : (walk.only ?? loose)
+          : (walk.bySpace.get(pinSet.space) ?? loose);
       const bin = walk.bins[b];
       if (bin === undefined) shared = false;
       else if (bin.pins.length === 0) {
@@ -1566,7 +1627,74 @@ export class Governor implements MemoryGovernor {
         capBytes: this.capBytes,
         most,
       };
+    // Test builds walk with the statement's pin and grants too: a shared walk (its pin added to one
+    // bucket) gives the bound of the walk it stands for, or throws.
+    if (VERIFY_BOUND_MEMO && shared) {
+      const full = this.#walk(
+        snapshot,
+        hasPin ? { set: pinSet, bytes: pinBytes } : null,
+        own.lent,
+        grants,
+        request,
+      );
+      const again = this.#stepBound(
+        full,
+        -1,
+        false,
+        0,
+        0,
+        0,
+        null,
+        null,
+        ownUsed,
+        ownLoaned,
+        ownSpillable,
+        includesProgress,
+      );
+      if (again !== most) throw new StaleBoundError(request?.label ?? "servableNow", most, again);
+    }
     return most;
+  }
+
+  /**
+   * `#walk`'s total when no holder is queued and no grant is named: what the permanent holdings
+   * and the statement's lent owner keep (its figure, less its grants the statement keeps, beside
+   * the pin in it), and a pin in no owner whole.
+   */
+  #quietTotals(
+    snapshot: HolderSnapshot,
+    pin: PinEntry | null,
+    lent: LentHoldings | undefined,
+    ownGrants: readonly Grant[],
+    request: Request | null,
+  ): { used: number; loaned: number } {
+    let used = this.permanentBytes,
+      loaned = 0;
+    // Where the pin lies: by identity in the lent owner's space, or a figure (in the lent owner,
+    // the one owner counted); else in none.
+    const inLent =
+      pin !== null && lent !== undefined && (pin.set === null || lent.pins === pin.set.space);
+    if (pin !== null && !inLent) used += pin.bytes;
+    if (lent !== undefined) {
+      const union = inLent ? pin.bytes : 0;
+      let held = 0,
+        loans = 0,
+        elsewhere = 0;
+      for (const grant of new Set(lent.grants))
+        if (this.#open(grant)) {
+          held += grant.held;
+          loans += grant.loan;
+          if (ownGrants.includes(grant)) elsewhere += grant.held;
+        }
+      const value = this.#figure(snapshot, lent, union);
+      if (typeof value !== "number")
+        throw callbackFault(request?.label ?? "servableNow", "lent retained", value.error);
+      if (VERIFY_BOUND_MEMO && value > held) throw new OwnerFigureContractError(value, held);
+      const kept = Math.max(0, value - elsewhere);
+      used += kept + union;
+      loaned += Math.min(loans, kept);
+    }
+    return { used, loaned };
   }
 
   /** `#servable`'s pass over the steps of `walk`, with the statement's pin in bucket `b`. */
@@ -1775,6 +1903,13 @@ export class Governor implements MemoryGovernor {
             throw callbackFault(request?.label ?? "servableNow", "lent retained", value.error);
           bin.unknown = value;
           break;
+        }
+        // Test builds hold every owner to `LentHoldings.retained`'s contract: never more than its
+        // grants hold.
+        if (VERIFY_BOUND_MEMO) {
+          let held = 0;
+          for (const grant of new Set(owner.grants)) if (this.#open(grant)) held += grant.held;
+          if (value > held) throw new OwnerFigureContractError(value, held);
         }
         figures[b]?.set(from, value);
       }
@@ -2355,6 +2490,11 @@ export class Governor implements MemoryGovernor {
         // After serving: only a group still waiting is checked, so none that fits now is refused.
         // A refused group may have blocked the ones behind it: serve again then.
       } while (this.#refuseAboveBound() || this.#releasedDuringDrain());
+      // Nothing waits: no walk is kept for later (#71 r9 review P3, the last walk kept a finished
+      // owner's graph alive).
+      if (this.#holders.length === 0 && this.#admissions.length === 0) {
+        this.#lastWalk = null;
+      }
     } finally {
       this.#draining = false;
     }
@@ -2471,6 +2611,13 @@ export class Governor implements MemoryGovernor {
       // Or queued a higher-priority request (reclaim and eviction callouts can enqueue): grant
       // nothing from this queue then; the drain serves the higher queue first.
       if (this.#preempted(queue)) return;
+      // Its signal aborted, and its own listener has not run yet (an earlier listener of that
+      // signal released what it waited for, and this drain ran inside it): withdrawn, never served
+      // (#71 r9 review P2). An already-aborted `endsWaitOnly` admission's first attempt is not.
+      if (request.aborted()) {
+        request.withdraw();
+        continue;
+      }
       this.#progress++;
       queue.shift();
       // Its owner's record leaves in this drain. A throwing hook refuses this request only: nothing
@@ -2547,6 +2694,8 @@ export class Governor implements MemoryGovernor {
       | "parts"
       | "bound"
       | "holdings"
+      | "aborted"
+      | "withdraw"
     > & { includesProgress?: boolean; holdings?: (() => WaitingHoldings) | null },
     signal?: AbortSignal,
     readRoom: number | null = null,
@@ -2556,6 +2705,8 @@ export class Governor implements MemoryGovernor {
   ): Promise<GrantImpl> {
     if (signal?.aborted === true && !endsWaitOnly) return Promise.reject(abortReason(signal));
     return new Promise((resolve, reject) => {
+      // The one attempt an already-aborted `endsWaitOnly` admission gets (below).
+      let first = false;
       const cancel = () => {
         const index = queue.indexOf(entry);
         if (index >= 0) queue.splice(index, 1);
@@ -2579,12 +2730,19 @@ export class Governor implements MemoryGovernor {
         detach: () => {
           signal?.removeEventListener("abort", cancel);
         },
+        aborted: () => signal?.aborted === true && !first,
+        withdraw: cancel,
       };
       queue.push(entry);
       this.#progress++;
       if (signal?.aborted === true) {
         // Already aborted (`endsWaitOnly`): served only if it fits now, else withdrawn at once.
-        this.#drain();
+        first = true;
+        try {
+          this.#drain();
+        } finally {
+          first = false;
+        }
         if (queue.includes(entry)) cancel();
         return;
       }

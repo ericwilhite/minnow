@@ -266,6 +266,7 @@ import {
   type MergePolicy,
 } from "./merge.js";
 import { taskClock, yieldTask } from "../task.js";
+import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
 import {
@@ -1293,6 +1294,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             decodeTableStatistics(statisticsBytes, this.#metadataBudget),
           );
           state.metadataBytes += parsed.charge;
+          residentChanged();
           if (parsed.value.groupCount !== table.groupCount)
             throw new ManifestCorruptionError(
               `Table ${String(table.tableId)}'s statistics cover ${String(parsed.value.groupCount)} of ${String(table.groupCount)} groups`,
@@ -2770,6 +2772,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             for (const memtable of state.view.memtables) memtable.releaseAll();
             this.#chargeMetadata(-state.metadataBytes);
             state.metadataBytes = 0;
+            residentChanged();
             this.#dropRunReaders([...state.view.runs.values()].flat());
           };
           const flushing = this.#flushing.get(state);
@@ -2832,13 +2835,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const current = this.#state;
     // One state (a view's): memoized while no state is pinned or released and the current state
     // stays (#71 r8 perf). A directory's and a chunk's charges are fixed once retained.
-    let one: WriteState | null = null,
-      count = 0;
-    for (const state of states) {
-      one = state;
-      if (++count > 1) break;
-    }
-    if (count === 1 && one !== null) {
+    // Read once: the caller may pass any iterable, an iterator included (#71 r9 review P3).
+    const list: readonly WriteState[] = Array.isArray(states)
+      ? (states as readonly WriteState[])
+      : [...states];
+    const one = list.length === 1 ? (list[0] ?? null) : null;
+    if (one !== null) {
       if (this.#stateBytesMemo.version !== this.#stateBytesVersion)
         this.#stateBytesMemo = { version: this.#stateBytesVersion, bytes: new Map() };
       const known = this.#stateBytesMemo.bytes.get(one);
@@ -2849,7 +2851,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#stateBytesMemo.bytes.set(one, bytes);
       return bytes;
     }
-    return this.#stateBytesOf(states, current);
+    return this.#stateBytesOf(list, current);
   }
 
   /** Bumped whenever a state is pinned or released, or the current state changes. */
@@ -3381,12 +3383,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#reclaimable();
   }
 
+  /**
+   * The writer's holdings, one object for the engine's life (#71 r10 perf: a statement's memo of
+   * what it keeps, and the governor's walks, compare owners by identity; a query inside a writable
+   * transaction got a new object per call and never memoized). Its grants are read live.
+   */
   writerHoldings(): LentHoldings {
+    return (this.#writerHoldings ??= this.#makeWriterHoldings());
+  }
+  #writerHoldings: LentHoldings | null = null;
+
+  #makeWriterHoldings(): LentHoldings {
     const credits = this.#credits;
+    // Its readers' holds and state pins are retired rows, run readers and roots it holds (read
+    // live: this object may be made before the space is).
+    const space = () => this.#pins;
     return {
-      // Its readers' holds and state pins are retired rows, run readers and roots it holds.
-      pins: this.#pins,
-      grants: credits.grants(),
+      get pins() {
+        return space();
+      },
+      get grants() {
+        return credits.grants();
+      },
       retained: (pinned) => {
         const queued = credits.queuedGrowth;
         if (queued.ordinary + queued.progress === 0)
@@ -4465,6 +4483,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // A drop while it opened took the entry away: give the charge back.
           if (this.#runReaders.get(key) === pending) {
             this.#runReaders.set(key, reader);
+            residentChanged();
             this.#rememberReader(ref, reader);
           } else this.#chargeMetadata(-reader.bytes);
           return reader;
@@ -4475,10 +4494,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#nativeProgress();
         });
       this.#runReaders.set(key, pending);
-      pending.catch(() => this.#runReaders.delete(key));
+      pending.catch(() => {
+        this.#runReaders.delete(key);
+        residentChanged();
+      });
       return pending;
     }
     this.#runReaders.set(key, opened);
+    residentChanged();
     this.#rememberReader(ref, opened);
     return opened;
   }
@@ -5087,6 +5110,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (live) {
         if (growth < 0) this.#chargeMetadata(growth);
         state.metadataBytes = metadataBytes;
+        residentChanged();
         this.#summaries.set(state.tableId, totals);
       } else this.#chargeMetadata(-positiveGrowth);
       // Re-point readers in the same step the publish resolves (ruling R16.3).
@@ -6625,6 +6649,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const reader = this.#runReaders.get(key);
       if (reader === undefined) continue;
       this.#runReaders.delete(key);
+      residentChanged();
       // One still opening returns its charge when it resolves (#runReader sees it gone).
       if (!(reader instanceof Promise)) this.#chargeMetadata(-reader.bytes);
     }

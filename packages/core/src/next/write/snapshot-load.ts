@@ -95,6 +95,9 @@ export interface SnapshotLoadOptions extends SnapshotWork {
    * funds that read here, and throws to refuse the publication.
    */
   readonly beforePublish?: (rootBytes: number) => void;
+  /** Called once the store acknowledged the publication (it resolved): durable from then on
+   * (storage/contract.ts guarantee 1), whatever fails after. */
+  readonly afterPublish?: () => void;
 }
 
 export function validateSnapshotScope(catalog: Catalog): void {
@@ -630,6 +633,7 @@ async function loadAttempt(
       budget,
       ...options,
     });
+    options.afterPublish?.();
     target.changes?.replace(lsn);
     list.commit(1, sequence);
     listPrepared = false;

@@ -5294,19 +5294,24 @@ quota or an indeterminate publication error. A recovered new incarnation proves 
 whatever the publish call answered (its acknowledgement may be lost after a durable write); late
 cancellation can therefore finish successfully. Cancellation ends a reopen that waits for memory,
 never one that fits when it is made; the governor decides at the moment the abort arrives. When
-the reopen is withdrawn or refused for memory, the root slots decide the answer:
+the reopen is withdrawn, refused for memory, or fails, how far publication got decides the answer:
 
 - **Nothing published:** the import rejects with the caller's own abort reason (or the memory
   refusal, if it did not cancel), and the old data stays.
 - **Published:** it rejects with SQLSTATE 53200 saying the snapshot was published, and a fresh open
   sees it.
-- **Unknown** (the slots could not be read): it rejects with `ImportOutcomeUnknownError`
-  (SQLSTATE 40003, code `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the storage or memory
-  error, and its message says that opening the database again shows which database is live.
+- **Unknown** (the publish was attempted, its acknowledgement was lost, and the slots could not be
+  read): it rejects with `ImportOutcomeUnknownError` (SQLSTATE 40003, code
+  `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the storage or memory error, and its message
+  says that opening the database again shows which database is live.
 
-A publish that fails as the caller cancels is answered with the caller's reason once recovery
-proves the old database is still stored. Any other storage fault during the reopen is answered as
-itself, cancelled or not. The reopen holds the import's remaining funding through its waits and
+The slots are read only when a publish was attempted and not acknowledged: an import that never
+tried to publish keeps the old database, and an acknowledged publish is durable. The same answers
+hold when the reopen fails with a storage fault: published, the 53200 refusal with that fault as
+its `cause`; unknown, 40003. A publish that fails as the caller cancels is answered with the
+caller's reason once recovery proves the old database is still stored. A storage fault in the
+reopen of an unpublished import is answered as itself, cancelled or not, so a bare storage error
+from an import always means the old database stands. The reopen holds the import's remaining funding through its waits and
 counts it, so one that could never fit is refused at once. Spool credit and input the import never
 used are released first, and the slot reads that decide publication are funded too
 (memory/README.md "Holder inventory"). Failed unpublished imports preserve the old data.

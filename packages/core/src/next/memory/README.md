@@ -195,7 +195,13 @@ release.
   holder is served (its statement goes on and closes its snapshot), and its owner's figure is
   read again at the pins left: what the owner still keeps for its queued work stays counted, a
   hold only the served holder's snapshot kept does not (#71 r6). An owner freed (its last queued
-  holder served, not lent) keeps only the pins still in it. Waiters that differ only in their pin
+  holder served, not lent) keeps only the pins still in it. An owner's figure is never more than
+  its grants hold (`LentHoldings.retained`; test builds throw `OwnerFigureContractError`). A pin
+  is counted whole beside a grant the statement keeps, even when its bytes lie inside that grant
+  (#71 r9 review P2, left open): the owner's report names a space and its accounts, not which
+  account holds which pinned bytes, and the engine's pins are not all inside the writer's
+  accounts (a reader hold can keep a grant of its own, `write/statement-view-pins.test.ts`), so
+  capping a pin at any account could count too little. The cost is a refusal FIFO would not make. Waiters that differ only in their pin
   share one walk; a pin changes only its bucket, step by step (`memory/serving-orders-generated.test.ts`
   checks the order against an exact oracle of the memory each request holds). Growth that never fits blocks every
   request behind it: the value is 0 or less. A `holdings`, `returns`, `owner` or `onLeave`
@@ -225,8 +231,16 @@ release.
     walk with a step judged beside what is held now (behind a holder that names nothing) is not
     kept: what is held now changes with every grant.
 
+  - statements that lend one owner (the engine's writer holdings, one object for the engine's
+    life) share one walk per pass, as statements that lend none do; with no holder queued and no
+    grant named, such a statement's total is read directly (#71 r10).
+
   Test builds read every memoized figure again and throw on a difference
-  (`MINNOW_VERIFY_CACHED_BYTES=1`, set for every Vitest suite).
+  (`MINNOW_VERIFY_CACHED_BYTES=1`, set for every Node Vitest suite and the regular browser build).
+  They also walk each statement in full beside a shared walk or the direct total and throw on a
+  different bound, and hold every owner's figure to its grants. Two browser lanes turn this off with
+  the cached-byte checks, to keep checksum work out of their timings: the export benchmark and the
+  owner-reopen bundles (`vite.library.config.ts`). Nothing else is verified there.
 
 - Left out always: other statements' grants, evictable cache entries. Each is released by its
   own holder.
@@ -260,6 +274,7 @@ owner's queued work.
 | `portable snapshot load` (with retained input)                                                                                       | write/snapshot-load.ts       | owner          | its retained input, outside any grant it names, less the owner's spill credit (a registered permanent holding) | `holdings` with `retainedInput` = the retained bytes (in no owner): kept bytes                                                              | keeps its step until the load ends        | the retained bytes until served                                                                                                                                                                                                                                      |
 | `shared scratch control`                                                                                                             | owner/native-boot.ts         | owner          | the open write path's holdings                                                                                 | `holdings` with the writer lent: held grants and a lent owner                                                                               | permanent once served                     | the writer by its figure                                                                                                                                                                                                                                             |
 | `native owner startup`                                                                                                               | owner/native.ts              | owner          | the owner's scratch control (a permanent holding); inside an import, its funding too (transport, spool credit) | `holdings` naming the import's funding inside its reopen (held grants), else nothing: permanent only                                        | released after open                       | permanent holdings and the funding named                                                                                                                                                                                                                             |
+| `snapshot publication check`                                                                                                         | owner/native.ts              | owner          | the import's funding (transport, spool credit)                                                                 | `holdings` naming that funding (held grants)                                                                                                | held through the reopen                   | the funding named                                                                                                                                                                                                                                                    |
 
 `exec/preparation.ts` forwards its caller's holder growth (its report included) and adds its
 statement's holdings (`besides`) only to a request that names no `holdings` of its own: an
@@ -281,7 +296,16 @@ The publication check is funded like any other reopen memory (#71 r8 review P2).
 has closed, a `snapshot publication check` grant is admitted for the larger stored root slot. It
 is grown to the new root's size before that root is published (`SnapshotLoadOptions.beforePublish`);
 if it cannot grow at once, the import is refused before publication. The grant is held through the
-reopen, so reading the slots never goes past the cap.
+reopen, so reading a valid slot never goes past the cap. It is admitted as owner work beside the
+import's own funding, which it reports (`holdsCredit`, `holdings`): it never queues behind an
+admission that waits for the import's own grants (#71 r9 review P1 2), and the load reports it
+among what it keeps (P1 3).
+
+One exception remains: a slot torn by an interrupted publish has no decoded root to size from, and
+reading it materializes it whole (at most 1 MiB beyond `ROOT_SLOT_OVERHEAD`, the adapters' slot
+limit) beyond the check's credit (#71 r9 review P2, left open: bounding it needs a slot-sequence read
+the IndexedDB adapter cannot do without loading the slot, or funding that maximum for every import).
+The slots are read only when a publish was attempted and its acknowledgement was lost.
 
 Cancellation ends a reopen wait, never an admission that fits (`waitOnly`, `AdmitOptions.endsWaitOnly`;
 lead ruling 2026-11-30). The governor decides at the moment the abort arrives, with no timer:
@@ -290,10 +314,12 @@ lead ruling 2026-11-30). The governor decides at the moment the abort arrives, w
 - one served before the abort arrives is kept;
 - one still queued when it arrives is withdrawn with the caller's reason.
 
-What the caller gets is decided from what the store holds, not from the publish call's
-acknowledgement (which may be lost after a durable write). The deciding read is the root slots'
-sequence, compared with the one read before the load. It is read when the reopen is withdrawn by
-the cancellation, or refused for memory at once by its precheck, or refused in its wait:
+What the caller gets is decided from how far publication got (#71 r9 review P1 1, P2): never
+attempted (the old database stands; nothing is read), acknowledged (durable, storage/contract.ts
+guarantee 1; nothing is read), or attempted without an acknowledgement (which may be lost after a
+durable write). Only then the root slots decide: their sequence, compared with the one read before
+the load. This holds whatever ended the reopen: withdrawn by the cancellation, refused for memory
+(at once by its precheck, or in its wait), or failed (a storage fault):
 
 - **Unchanged (nothing published):** the import rejects with the caller's own abort reason when it
   cancelled, else with the memory refusal. The old data stays. The owner keeps serving it when
@@ -301,15 +327,17 @@ the cancellation, or refused for memory at once by its precheck, or refused in i
   fails with `OwnerUnreachableError` (`MINNOW_OWNER_UNREACHABLE`), whose message says to reconnect.
   Reconnecting starts a new owner over the old database (`testing/import-step-down-host.test.ts`).
 - **Advanced (published):** the import succeeds when the reopen fits. Otherwise it ends at once
-  with SQLSTATE 53200 saying the snapshot was published, and a fresh open sees it.
+  with SQLSTATE 53200 saying the snapshot was published, and a fresh open sees it; a storage fault
+  in the reopen is that refusal's `cause`.
 - **Unknown (the deciding read failed):** the import rejects with `ImportOutcomeUnknownError`
   (SQLSTATE 40003, `MINNOW_IMPORT_OUTCOME_UNKNOWN`), whose `cause` is the read's storage or memory
-  error. Its message says that opening the database again shows which database is live
-  (#71 r8 review P1).
+  error, or the reopen's storage fault when that ended it. Its message says that opening the
+  database again shows which database is live (#71 r8 review P1, #71 r9 review P1 1).
 
 A publish that fails as the caller cancels is answered with the caller's reason once recovery
-proves the old database is still the one stored (#71 r8 review P2). Any other failure of the
-reopen (a storage fault) is answered as itself, cancelled or not
+proves the old database is still the one stored (#71 r8 review P2). A storage fault in the reopen
+of an unpublished import is answered as itself, cancelled or not: a bare storage error from an
+import always means the old database stands
 (`testing/snapshot-import-matrix.test.ts`, `testing/snapshot-import-abort-steps.test.ts`).
 
 Spill and recovery queue no holder growth of their own: spill draws on its scratch control,

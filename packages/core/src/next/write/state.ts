@@ -16,6 +16,7 @@ import type { Memtable } from "./memtable.js";
 import type { RunReader } from "./runs.js";
 import type { PinSet, PinSpace } from "../memory/governor.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
+import { residentEpoch } from "./resident-epoch.js";
 
 /**
  * Deletions of rows in durable groups: group id → position → seq. One instance per table for the
@@ -106,8 +107,9 @@ export class ReaderRegistry {
   /** Bumped on every change (a reader opened or closed, a hold added or run): `blockedBytes`'s
    * memo is valid while it stays (#71 r8 perf: every waiter was re-read on every drain). */
   #version = 0;
-  #memo: { version: number; readonly bytes: Map<number, number> } = {
+  #memo: { version: number; epoch: number; readonly bytes: Map<number, number> } = {
     version: -1,
+    epoch: -1,
     bytes: new Map(),
   };
   readonly #live = new Set<number>();
@@ -180,9 +182,11 @@ export class ReaderRegistry {
     for (const id of ids) if (this.#live.has(id) && id < oldest) oldest = id;
     if (oldest === Infinity) return 0;
     // Depends on the oldest live reader alone: memoized by it until anything changes. A hold's
-    // bytes are what it retired, fixed once registered.
-    if (this.#memo.version !== this.#version)
-      this.#memo = { version: this.#version, bytes: new Map() };
+    // bytes are a live figure (a memtable's charge, open run readers, a state's metadata): the
+    // memo is kept under the resident epoch too, which each of those moves (resident-epoch.ts).
+    const epoch = residentEpoch();
+    if (this.#memo.version !== this.#version || this.#memo.epoch !== epoch)
+      this.#memo = { version: this.#version, epoch, bytes: new Map() };
     const known = this.#memo.bytes.get(oldest);
     if (known !== undefined && !VERIFY_CACHED_BYTES) return known;
     let bytes = 0;
@@ -250,7 +254,10 @@ export class ViewPinSpace implements PinSpace {
    * this space may change. Both counters only grow, so their sum changes when either does.
    */
   #version(): number | null {
-    return this.stateVersion === undefined ? null : this.readers.version + this.stateVersion();
+    // Three counters that only grow: their sum changes when any does.
+    return this.stateVersion === undefined
+      ? null
+      : this.readers.version + this.stateVersion() + residentEpoch();
   }
 
   /** Several sets of this space as one (a statement's views); sets of another space are left out. */

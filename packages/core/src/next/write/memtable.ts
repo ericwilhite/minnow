@@ -38,6 +38,7 @@ import { layoutOf } from "../types.js";
 import { KeyDelta } from "./key-hash.js";
 import { charged, UNCHARGED, type Charge } from "./bytes.js";
 import { need } from "./bytes.js";
+import { residentChanged } from "./resident-epoch.js";
 
 export const MEMTABLE_ROWS = 65_536;
 /** Memtable bytes that freeze it early (wide rows). */
@@ -55,17 +56,22 @@ class Counter implements Charge {
   }
   reuseBytes(bytes: number): Uint8Array | undefined {
     const buffer = this.pool?.take(bytes);
-    if (buffer !== undefined) this.bytes += buffer.byteLength;
+    if (buffer !== undefined) {
+      this.bytes += buffer.byteLength;
+      residentChanged();
+    }
     return buffer;
   }
   allocate(bytes: number): boolean {
     if (!this.grant.allocate(bytes)) return false;
     this.bytes += bytes;
+    residentChanged();
     return true;
   }
   free(bytes: number): void {
     this.grant.free(bytes);
     this.bytes -= bytes;
+    residentChanged();
   }
 }
 
@@ -318,6 +324,7 @@ export class Memtable {
     const arena = chunk.arena;
     if (arena !== null && this.pool?.put(arena)) {
       this.#counter.bytes -= arena.byteLength;
+      residentChanged();
       chunk.chargedBytes -= arena.byteLength;
       chunk.arena = null;
     }

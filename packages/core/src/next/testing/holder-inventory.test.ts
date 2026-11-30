@@ -95,6 +95,12 @@ export const HOLDER_INVENTORY: readonly Row[] = [
     // Inside an import, it keeps the import's transport grant.
     reports: ["permanent only", "held grants and a lent owner"],
   },
+  {
+    file: "owner/native.ts",
+    label: "snapshot publication check",
+    // The import's funding (transport, spool credit), held while the check waits (#71 r9 P1 2).
+    reports: ["held grants and a lent owner"],
+  },
 ];
 
 /** Sites that forward their caller's holder growth unchanged (its report included). */
@@ -409,7 +415,13 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       // A statement's step hands its statement's holdings to the growth, which passes them
       // unchanged into its request (write/credits.ts `#growTo`; queued only when no idle account
       // funds it: testing/servable-holder-keeps.test.ts B2 makes it wait).
-      const steps: Array<{ holdings: WaitingHoldings; writer: readonly Grant[] }> = [];
+      // The writer's holdings are one live object (#71 r10): what the step lends is read at the
+      // step, beside the writer's grants then.
+      const steps: Array<{
+        holdings: WaitingHoldings;
+        lent: readonly Grant[] | undefined;
+        writer: readonly Grant[];
+      }> = [];
       // eslint-disable-next-line @typescript-eslint/unbound-method -- Rebound below.
       const prepare = WriteCredits.prototype.prepareMetadata;
       const spy = vi.spyOn(WriteCredits.prototype, "prepareMetadata").mockImplementation(function (
@@ -419,8 +431,14 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
         progress,
         holdings,
       ) {
-        if (holdings !== undefined)
-          steps.push({ holdings: holdings(), writer: writerOf(core.harness.path) });
+        if (holdings !== undefined) {
+          const held = holdings();
+          steps.push({
+            holdings: held,
+            lent: held.lent === undefined ? undefined : [...held.lent.grants],
+            writer: [...writerOf(core.harness.path)],
+          });
+        }
         return prepare.call(this, bytes, signal, progress, holdings);
       });
       onTestFinished(() => {
@@ -434,9 +452,9 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       const mine = checkRow(seen, row("complete grow"));
       for (const request of mine) expect(request.report).toBe("owner work");
       expect(steps.length, "a statement step's growth").toBeGreaterThan(0);
-      for (const { holdings, writer } of steps) {
+      for (const { holdings, lent, writer } of steps) {
         expect(holderReportOf({ holdings: () => holdings })).toBe("held grants and a lent owner");
-        sameGrants(holdings.lent?.grants, writer);
+        sameGrants(lent, writer);
       }
     } finally {
       await core.close();
@@ -494,6 +512,26 @@ const ROW_TESTS: Readonly<Record<string, () => Promise<void>>> = {
       // The reopen inside the import keeps the import's transport grant (#71 r5).
       const startup = seen.filter((entry) => entry.label === "native owner startup");
       expect(startup.some((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
+    } finally {
+      await source.close();
+      await target.close();
+    }
+  },
+
+  async "snapshot publication check"() {
+    const source = await snapshotOwner("OPFS", "inventory-check-source"),
+      target = await snapshotOwner("OPFS", "inventory-check-target");
+    try {
+      const from = await source.current.connect(),
+        into = await target.current.connect();
+      await from.query("CREATE TABLE t (v INT)");
+      await from.query("INSERT INTO t VALUES (1)");
+      const archive = await from.exportSnapshot();
+      const seen = recordHolders();
+      await into.importSnapshot(archive);
+      // It names the import's funding (its transport grant at least), held while it waits.
+      const mine = checkRow(seen, row("snapshot publication check"));
+      expect(mine.some((entry) => (entry.holdings?.grants.length ?? 0) > 0)).toBe(true);
     } finally {
       await source.close();
       await target.close();
