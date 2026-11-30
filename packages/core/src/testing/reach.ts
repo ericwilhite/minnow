@@ -13993,6 +13993,7 @@ export const HOLDER_GRANTS_REACH = [
   // #71 r8 review P2: one grant in two roles counts once.
   "the outer statement's grant in an owner's accounts while a statement keeps it",
   "a holder returns none of a grant another holder keeps",
+  "the waiting statement's own grant in an owner's accounts",
 ] as const;
 
 /**

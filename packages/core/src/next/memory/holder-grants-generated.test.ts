@@ -4,7 +4,9 @@
  * seeded property). Holders may share their outer statement's grant: it stays held until the last
  * holder keeping it is served. The grant may also be named in other roles (#71 r8 review P2): one
  * owner may list it in its accounts (its figure counts it), and a holder may name it in `returns`,
- * giving none of it back. Each grant counts once, by identity, whatever role names it.
+ * giving none of it back, and the waiting reader may keep it too (the #77 r3 review's
+ * F-shared-account: a statement's own grant an owner lists). Each grant counts once, by identity,
+ * whatever role names it.
  *
  * Law (GOVERNOR-WAIT-POLICY points 5–6, `MemoryGovernor.servableNow`): a waiting statement's bound
  * is what it could get once everything finite is released and the holders ahead are served FIFO,
@@ -56,6 +58,8 @@ interface History {
   readonly withdrawn: number;
   /** The owner that also lists the outer statement's grant in its accounts, or none. */
   readonly commonOwner: number | null;
+  /** The waiting reader keeps the outer statement's grant too: it stays for the whole history. */
+  readonly readerKeeps: boolean;
 }
 
 const history: fc.Arbitrary<History> = fc
@@ -75,6 +79,7 @@ const history: fc.Arbitrary<History> = fc
       holders: fc.constant(holders),
       withdrawn: fc.integer({ min: 0, max: holders.length - 1 }),
       commonOwner: fc.constantFrom<number | null>(null, 0, 1, 2),
+      readerKeeps: fc.boolean(),
     }),
   );
 
@@ -84,6 +89,7 @@ const history: fc.Arbitrary<History> = fc
  * a holder names is free whole once the last queued holder holding it is served).
  */
 const commonKept = (h: History, live: readonly Holder[]): boolean =>
+  h.readerKeeps ||
   live.some((holder) => holder.shared || holder.returns || holder.owner === h.commonOwner);
 
 /** The holders at `ids`, in that order. */
@@ -206,7 +212,7 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
             ),
         );
         const reader = {
-          grants: [readerGrant],
+          grants: h.readerKeeps ? [readerGrant, common] : [readerGrant],
           pins: () => ({ space: spaceOf(1), mask: 1 }) as MaskSet,
         };
         const check = (ids: readonly number[], stage: string) => {
@@ -273,6 +279,8 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
           h.holders.some((holder) => holder.shared && !holder.returns)
         )
           reach.reach("a holder returns none of a grant another holder keeps");
+        if (h.readerKeeps && h.commonOwner !== null)
+          reach.reach("the waiting statement's own grant in an owner's accounts");
       }),
       { seed, numRuns: 400 },
     );
