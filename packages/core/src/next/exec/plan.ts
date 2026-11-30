@@ -1740,6 +1740,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                       }),
                   ...(scanDemand === undefined ? {} : { rowsNeeded: scanDemand }),
                 });
+                // Its read in flight when the execution ends is waited for before its grant
+                // retires (TableScan `closed`). Only the fence: the pipeline aborts the scan as
+                // before, for a consumer may still borrow its output after the run is cancelled
+                // (an FTS append over a scan batch: testing/fts-cancel.test.ts).
+                context.ownOperator?.({
+                  abort: () => undefined,
+                  get closed() {
+                    return scan.closed;
+                  },
+                });
                 return fts.scan(runtime, rel, scan, countedSink, stops);
               }),
           );

@@ -107,7 +107,8 @@
  *   storage errors (constraint violations, corruption) pass through unchanged.
  *
  * Native `settled()` is a separate resource fence for owner retirement. It also drains
- * deferred launch/program and sizing work after cancellation. It does not delay or change
+ * deferred launch/program and sizing work after cancellation, and a table scan's read in flight
+ * when it was cancelled (the plan's resources wait for the scan's `closed`). It does not delay or change
  * executed/delivered outcomes; cancellation still reaches admission and IO immediately.
  * The fence is allocated only when requested.
  *
