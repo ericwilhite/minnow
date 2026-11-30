@@ -10,7 +10,7 @@ import type {
   WaitingHoldings,
 } from "../memory/governor.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
-import { endWaitOn, GrantClosedError, MemoryAdmissionError } from "../memory/governor.js";
+import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
 
@@ -393,28 +393,27 @@ export class WriteCredits {
       WriteCredits.observeComplete?.({ label: "write owner minimum", complete: total, capacity });
       if (total > capacity) throw new MemoryAdmissionError("write owner minimum", total, capacity);
     }
-    const grants = await endWaitOn(wait.waitSignal, (waitSignal) =>
-      governor.admitGroup({
-        label: "write owner minimum",
-        // The owner keeps its permanent holdings (scratch control) through this wait: holder
-        // growth. They are registered permanent holdings, which every bound counts already: the
-        // wait keeps nothing else but what its caller keeps (memory/README.md "Holder inventory").
-        ...((holdings !== undefined && holdings() > 0) || keptBytes > 0
-          ? { holdsCredit: chain, holdings: () => ({ grants: kept() }) }
-          : {}),
-        grants: [
-          { label: "write path", minimumBytes: minimum.rows, spillable: true },
-          { label: "write path metadata", minimumBytes: minimum.metadata, spillable: true },
-          { label: "write commit buffers", minimumBytes: minimum.commits, spillable: false },
-          { label: "write merge credit", minimumBytes: minimum.merge, spillable: false },
-        ],
-        ...withSignal(
-          signal === undefined || waitSignal === undefined
-            ? (signal ?? waitSignal)
-            : AbortSignal.any([signal, waitSignal]),
-        ),
-      }),
-    );
+    const waitSignal = wait.waitSignal;
+    const grants = await governor.admitGroup({
+      label: "write owner minimum",
+      // The owner keeps its permanent holdings (scratch control) through this wait: holder
+      // growth. They are registered permanent holdings, which every bound counts already: the
+      // wait keeps nothing else but what its caller keeps (memory/README.md "Holder inventory").
+      ...((holdings !== undefined && holdings() > 0) || keptBytes > 0
+        ? { holdsCredit: chain, holdings: () => ({ grants: kept() }) }
+        : {}),
+      grants: [
+        { label: "write path", minimumBytes: minimum.rows, spillable: true },
+        { label: "write path metadata", minimumBytes: minimum.metadata, spillable: true },
+        { label: "write commit buffers", minimumBytes: minimum.commits, spillable: false },
+        { label: "write merge credit", minimumBytes: minimum.merge, spillable: false },
+      ],
+      // The wait signal ends only a wait (`waitOnly`: an import's reopen after its caller
+      // cancelled); the owner's own signal ends it outright. The import passes only the first.
+      ...(signal === undefined
+        ? waitOnly(waitSignal)
+        : withSignal(waitSignal === undefined ? signal : AbortSignal.any([signal, waitSignal]))),
+    });
     try {
       signal?.throwIfAborted();
       const credits = new WriteCredits(governor, minimum, signal, grants, chain, ownsChain);

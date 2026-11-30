@@ -83,6 +83,26 @@ export class OutcomeUnknownError extends Error {
 }
 
 /**
+ * Whether a snapshot import replaced the database cannot be known now: it was cancelled or could
+ * not reopen, and the owner could not tell from the store whether the replacement was published
+ * (its deciding read failed). `cause` is the storage or memory error. The owner stepped down: a
+ * fresh open (reconnect) reads whichever database is live, the old one or the imported one, so
+ * check before importing again (SQLSTATE 40003, PostgreSQL's statement_completion_unknown).
+ */
+export class ImportOutcomeUnknownError extends Error {
+  readonly code = "MINNOW_IMPORT_OUTCOME_UNKNOWN";
+  readonly sqlState = "40003";
+  override readonly name = "ImportOutcomeUnknownError";
+  constructor(options?: ErrorOptions) {
+    super(
+      "Whether the snapshot import replaced the database is unknown: the owner could not read " +
+        "which root is published. Open the database again: it opens whichever database is live",
+      options,
+    );
+  }
+}
+
+/**
  * Stopped by cancellation, with no effect. A caller that cancelled through an `AbortSignal` gets
  * the signal's reason instead (as `fetch` does); this class is what crosses the wire.
  */
@@ -284,6 +304,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["SessionLostError", SessionLostError],
   ["CommittedWithoutResultError", CommittedWithoutResultError],
   ["OutcomeUnknownError", OutcomeUnknownError],
+  ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
   ["RequestExpiredError", RequestExpiredError],
   ["CancelledError", CancelledError],
   ["SupersededError", SupersededError],

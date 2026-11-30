@@ -89,6 +89,12 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   /** The part of `retainedBytes` held as a registered permanent holding (the owner's spill
    * credit): every bound counts it already, so what the load keeps while it waits leaves it out. */
   readonly permanentBytes?: () => number;
+  /**
+   * Called with the new root's byte length just before it is published: a caller that must read
+   * the published root slots back afterwards (to decide whether a lost acknowledgement published)
+   * funds that read here, and throws to refuse the publication.
+   */
+  readonly beforePublish?: (rootBytes: number) => void;
 }
 
 export function validateSnapshotScope(catalog: Catalog): void {
@@ -615,6 +621,7 @@ async function loadAttempt(
     account.take(4 * 1024 * 1024);
     const rootBytes = encodeManifestRoot(root);
     await snapshotPace(options);
+    options.beforePublish?.(rootBytes.length);
     await target.space.publish(rootBytes, {
       writers: [writer],
       retired: [],

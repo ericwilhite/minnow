@@ -13990,6 +13990,9 @@ export const HOLDER_GRANTS_REACH = [
   "a shared grant kept after a holder keeping it is withdrawn or served",
   "a holder's pin in another owner's space",
   "the FIFO order finishes after a withdrawal",
+  // #71 r8 review P2: one grant in two roles counts once.
+  "the outer statement's grant in an owner's accounts while a statement keeps it",
+  "a holder returns none of a grant another holder keeps",
 ] as const;
 
 /**

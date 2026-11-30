@@ -5292,14 +5292,30 @@ publishes only after the footer and checksums. Scratch, frames and native metada
 charged. It recovers the physical root slots before answering, including after cancellation,
 quota or an indeterminate publication error. A recovered new incarnation proves publication,
 whatever the publish call answered (its acknowledgement may be lost after a durable write); late
-cancellation can therefore finish successfully. Cancellation still ends a reopen that waits for
-memory, never one that fits at once. Before publication the import then rejects with the caller's
-own abort reason; after it, with SQLSTATE 53200 saying the snapshot was published, and a fresh open
-sees it. A storage fault during the reopen is answered as itself, cancelled or not. The reopen
-keeps the import's funding through its waits and counts it, so one that could never fit is refused
-at once; spool credit and input the import never used are released first (memory/README.md
-"Holder inventory"). Failed unpublished imports preserve the
-old data. Unrecoverable native recovery steps the owner down and releases its lease.
+cancellation can therefore finish successfully. Cancellation ends a reopen that waits for memory,
+never one that fits when it is made; the governor decides at the moment the abort arrives. When
+the reopen is withdrawn or refused for memory, the root slots decide the answer:
+
+- **Nothing published:** the import rejects with the caller's own abort reason (or the memory
+  refusal, if it did not cancel), and the old data stays.
+- **Published:** it rejects with SQLSTATE 53200 saying the snapshot was published, and a fresh open
+  sees it.
+- **Unknown** (the slots could not be read): it rejects with `ImportOutcomeUnknownError`
+  (SQLSTATE 40003, code `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the storage or memory
+  error, and its message says that opening the database again shows which database is live.
+
+A publish that fails as the caller cancels is answered with the caller's reason once recovery
+proves the old database is still stored. Any other storage fault during the reopen is answered as
+itself, cancelled or not. The reopen holds the import's remaining funding through its waits and
+counts it, so one that could never fit is refused at once. Spool credit and input the import never
+used are released first, and the slot reads that decide publication are funded too
+(memory/README.md "Holder inventory"). Failed unpublished imports preserve the old data.
+
+When a cancelled reopen cannot fit at once, or native recovery cannot finish, the owner steps down
+unopened and releases its lease. The next call on that connection then fails with
+`OwnerUnreachableError` (code `MINNOW_OWNER_UNREACHABLE`); its `effect` says whether that request
+may have run, and its message says to reconnect. Reconnecting, or opening the database again,
+starts a new owner over whichever database is live: the old one when nothing was published.
 
 Successful replacement ends every old connection with `MINNOW_DATABASE_REPLACED`; open a
 new client, including after the importing client succeeds. Failed imports reset connections

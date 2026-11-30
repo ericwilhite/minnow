@@ -3,9 +3,10 @@
  * scan's query roots.
  *
  * Laws:
- * - `endWaitOn` (memory/governor.ts; lead ruling 2026-11-29 on late cancellation): a signal ends
- *   a wait only. An admission that fits when it is made is served and kept, single or grouped,
- *   even when the signal has already aborted.
+ * - `AdmitOptions.endsWaitOnly` (`waitOnly`; lead rulings 2026-11-29 and 2026-11-30): a signal
+ *   ends a wait only. An admission that fits when it is made is served and kept, single or
+ *   grouped, even when the signal has already aborted; the governor tells one served before the
+ *   abort arrives (kept) from one still queued (withdrawn at that moment), with no grace period.
  * - memory/README.md "Holder inventory" (`REQUIRE_HOLDER_REPORTS`): in test builds, holder growth
  *   that reports nothing it keeps is refused XX000 on every entry point, served at once or queued.
  * - `WriteCredits.open`: the owner minimum's precheck counts the grants its caller keeps beside it
@@ -22,7 +23,7 @@
 import { afterEach, expect, it } from "vitest";
 import { preparationGovernor, PreparationWouldWait } from "../exec/preparation.js";
 import { encodeGroupRoot } from "../format/manifest-codec.js";
-import { endWaitOn, Governor, type Grant, type StatementHoldings } from "../memory/governor.js";
+import { Governor, waitOnly, type Grant, type StatementHoldings } from "../memory/governor.js";
 import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { QueryRoots } from "../page/query-roots.js";
 import { WriteCredits } from "../write/credits.js";
@@ -33,45 +34,74 @@ afterEach(() => {
   WriteCredits.observeComplete = null;
 });
 
+const admitWaitOnly = (
+  g: Governor,
+  kind: "single" | "group",
+  bytes: number,
+  signal: AbortSignal,
+) => {
+  const part = { label: "owner minimum", minimumBytes: bytes, spillable: false };
+  return (
+    kind === "group"
+      ? g.admitGroup({ label: "owner minimum", grants: [part], ...waitOnly(signal) })
+      : g.admit({ ...part, ...waitOnly(signal) }).then((grant) => [grant])
+  ).then(
+    (grants) => {
+      for (const grant of grants) grant.close();
+      return "served";
+    },
+    (error: unknown) => error,
+  );
+};
+
 it.each(["single", "group"] as const)(
   "serves and keeps an immediate %s admission whose signal has already aborted",
   async (kind) => {
     const g = new Governor(64 * M),
       stop = new AbortController();
     stop.abort(new Error("cancelled by the caller"));
-    const part = { label: "owner minimum", minimumBytes: 16_384, spillable: false };
-    expect(g.canAdmitNow(part.minimumBytes, false)).toBe(true);
-    const answer = await endWaitOn(stop.signal, (signal) =>
-      kind === "group"
-        ? g.admitGroup({ label: "owner minimum", grants: [part], ...(signal ? { signal } : {}) })
-        : g.admit({ ...part, ...(signal ? { signal } : {}) }).then((grant) => [grant]),
-    ).then(
-      (grants) => {
-        for (const grant of grants) grant.close();
-        return "served";
-      },
-      (error: unknown) => String(error),
-    );
-    expect(answer).toBe("served");
+    expect(g.canAdmitNow(16_384, false)).toBe(true);
+    expect(await admitWaitOnly(g, kind, 16_384, stop.signal)).toBe("served");
     expect(g.usedBytes).toBe(0);
   },
 );
+
+// #71 r8 review P2: the governor decides at the moment the abort arrives, with no grace period. A
+// signal already aborted at an admission that cannot fit then withdraws it at once, even if room
+// frees a microtask later; one served before the abort arrives is kept.
+for (const kind of ["single", "group"] as const) {
+  it(`${kind}: withdrawn when aborted before it could be served, though room frees just after`, async () => {
+    const g = new Governor(20 * M),
+      stop = new AbortController(),
+      reason = new Error("cancelled by the caller");
+    const other = await g.admit({ label: "other", minimumBytes: 17 * M, spillable: false });
+    stop.abort(reason);
+    const answer = admitWaitOnly(g, kind, 2 * M, stop.signal);
+    queueMicrotask(() => {
+      other.close();
+    });
+    expect(await answer).toBe(reason);
+    expect(g.usedBytes).toBe(0);
+  });
+  it(`${kind}: kept when served before the abort arrives`, async () => {
+    const g = new Governor(20 * M),
+      stop = new AbortController(),
+      reason = new Error("cancelled by the caller");
+    const other = await g.admit({ label: "other", minimumBytes: 17 * M, spillable: false });
+    const answer = admitWaitOnly(g, kind, 2 * M, stop.signal);
+    other.close();
+    stop.abort(reason);
+    expect(await answer).toBe("served");
+    expect(g.usedBytes).toBe(0);
+  });
+}
 
 it("withdraws a queued admission when its signal aborts", async () => {
   const g = new Governor(20 * M),
     stop = new AbortController(),
     reason = new Error("cancelled by the caller");
   const filler = await g.admit({ label: "finite", minimumBytes: 17 * M, spillable: false });
-  const answer = endWaitOn(stop.signal, (signal) =>
-    g.admitGroup({
-      label: "owner minimum",
-      grants: [{ label: "owner minimum", minimumBytes: 2 * M, spillable: false }],
-      ...(signal ? { signal } : {}),
-    }),
-  ).then(
-    () => "served",
-    (error: unknown) => error,
-  );
+  const answer = admitWaitOnly(g, "group", 2 * M, stop.signal);
   stop.abort(reason);
   expect(await answer).toBe(reason);
   filler.close();

@@ -13,12 +13,7 @@ import { readTable } from "./read-table.js";
 import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
-import type {
-  Grant,
-  LentHoldings,
-  MemoryGovernor,
-  StatementHoldings,
-} from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
   ExecutionError,
@@ -1227,13 +1222,24 @@ export class QueryRuntime {
    */
   waitingHoldings(): StatementHoldings {
     const writer = writerOf(this.request);
+    // The same object while the writer's holdings are (#71 r8 perf: each waiter was rebuilt on
+    // every drain of an unchanged queue): its grants array and its view's pin are read live.
+    const memo = this.#holdingsMemo;
+    if (memo !== null && memo.writer === writer) return memo.value;
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
     const pins = pinsOf(this.view);
-    return writer === null
-      ? { grants: this.#grants, ...pins }
-      : { grants: this.#grants, lent: writer, ...pins };
+    const value: StatementHoldings =
+      writer === null
+        ? { grants: this.#grants, ...pins }
+        : { grants: this.#grants, lent: writer, ...pins };
+    this.#holdingsMemo = { writer, value };
+    return value;
   }
+  #holdingsMemo: {
+    readonly writer: ReturnType<typeof writerOf>;
+    readonly value: StatementHoldings;
+  } | null = null;
 
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
   resultGrant(grant: Grant): void {

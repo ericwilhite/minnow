@@ -2,7 +2,9 @@
  * Generated holder queues with three owners, three to five statement holders, identity pins and a
  * withdrawal, against an exact oracle (#71 r7 review, the reviewer's extended-orders scenario as a
  * seeded property). Holders may share their outer statement's grant: it stays held until the last
- * holder keeping it is served.
+ * holder keeping it is served. The grant may also be named in other roles (#71 r8 review P2): one
+ * owner may list it in its accounts (its figure counts it), and a holder may name it in `returns`,
+ * giving none of it back. Each grant counts once, by identity, whatever role names it.
  *
  * Law (GOVERNOR-WAIT-POLICY points 5–6, `MemoryGovernor.servableNow`): a waiting statement's bound
  * is what it could get once everything finite is released and the holders ahead are served FIFO,
@@ -13,7 +15,8 @@
  * The oracle, physical and independent of the governor: each owner's account keeps two regions
  * whole while a holder of that owner is live, else the regions its space's live pins keep (the
  * reader's pin lies in owner 1's space); the outer statement's grant (3) stays while a live holder
- * keeps it; the reader keeps its own grant (3).
+ * names it: keeps it, names it in `returns`, or lends the owner that lists it; the reader keeps
+ * its own grant (3).
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -45,10 +48,14 @@ interface Holder {
   readonly ask: number;
   /** It keeps its outer statement's grant (shared with every other holder that does). */
   readonly shared: boolean;
+  /** It names the outer statement's grant in `returns`, giving none of it back. */
+  readonly returns: boolean;
 }
 interface History {
   readonly holders: readonly Holder[];
   readonly withdrawn: number;
+  /** The owner that also lists the outer statement's grant in its accounts, or none. */
+  readonly commonOwner: number | null;
 }
 
 const history: fc.Arbitrary<History> = fc
@@ -59,6 +66,7 @@ const history: fc.Arbitrary<History> = fc
       mask: fc.integer({ min: 0, max: 3 }),
       ask: fc.integer({ min: 1, max: 12 }),
       shared: fc.boolean(),
+      returns: fc.boolean(),
     }),
     { minLength: 3, maxLength: 5 },
   )
@@ -66,8 +74,17 @@ const history: fc.Arbitrary<History> = fc
     fc.record({
       holders: fc.constant(holders),
       withdrawn: fc.integer({ min: 0, max: holders.length - 1 }),
+      commonOwner: fc.constantFrom<number | null>(null, 0, 1, 2),
     }),
   );
+
+/**
+ * Whether the outer statement's grant stays while `live` holders are live: a holder that names a
+ * grant, in any role, holds it until it is served (memory/README.md "Execution admission": a grant
+ * a holder names is free whole once the last queued holder holding it is served).
+ */
+const commonKept = (h: History, live: readonly Holder[]): boolean =>
+  live.some((holder) => holder.shared || holder.returns || holder.owner === h.commonOwner);
 
 /** The holders at `ids`, in that order. */
 const at = (h: History, ids: readonly number[]): Holder[] =>
@@ -85,10 +102,10 @@ function regions(o: number, live: readonly Holder[], reader: boolean): number {
 }
 
 /** What the live holders (and the reader, with `reader`) hold, in MiB (the oracle). */
-function held(live: readonly Holder[], reader: boolean): number {
+function held(h: History, live: readonly Holder[], reader: boolean): number {
   let total = 0;
   for (const o of OWNERS) total += regions(o, live, reader);
-  if (live.some((holder) => holder.shared)) total += 3;
+  if (commonKept(h, live)) total += 3;
   return total + (reader ? 3 : 0);
 }
 
@@ -97,8 +114,8 @@ function held(live: readonly Holder[], reader: boolean): number {
 function exactBound(h: History, ids: readonly number[], reader = true): number {
   const live = at(h, ids);
   for (const [n, holder] of live.entries())
-    if (holder.ask + held(live.slice(n), reader) > ORDINARY) return 0;
-  return ORDINARY - held([], reader);
+    if (holder.ask + held(h, live.slice(n), reader) > ORDINARY) return 0;
+  return ORDINARY - held(h, [], reader);
 }
 
 const turns = async () => {
@@ -122,17 +139,22 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
         const accounts = await Promise.all(OWNERS.map((o) => take(`owner ${String(o)}`, 2)));
         const spaces = OWNERS.map(() => new Regions());
         const spaceOf = (o: number): Regions => spaces[o] ?? new Regions();
-        const owners: LentHoldings[] = accounts.map((grant, o) => ({
-          grants: [grant],
-          pins: spaceOf(o),
-          retained: (p) => Math.max(0, grant.held - p),
-        }));
+        const common = await take("outer statement", 3);
+        // The owner that lists the outer statement's grant counts it in its figure too.
+        const owners: LentHoldings[] = accounts.map((grant, o) =>
+          o === h.commonOwner
+            ? {
+                grants: [grant, common],
+                pins: spaceOf(o),
+                retained: (p) => Math.max(0, grant.held - p) + common.held,
+              }
+            : { grants: [grant], pins: spaceOf(o), retained: (p) => Math.max(0, grant.held - p) },
+        );
         const ownerOf = (o: number): LentHoldings => {
           const owner = owners[o];
           if (owner === undefined) throw new Error(`no owner ${String(o)}`);
           return owner;
         };
-        const common = await take("outer statement", 3);
         const readerGrant = await take("reader", 3);
         const finite = await take("finite", ORDINARY - g.usedBytes / M);
         const chains = OWNERS.map((o) =>
@@ -154,14 +176,13 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
             const grant = accounts[o];
             if (grant !== undefined && grant.held > target) grant.release(grant.held - target);
           }
-          if (!still.some((holder) => holder.shared)) common.close();
+          if (!commonKept(h, still)) common.close();
         };
         const jobs = h.holders.map((holder, i) =>
           g
-            .admit({
+            .admitGroup({
               label: `H${String(i)}`,
-              minimumBytes: holder.ask * M,
-              spillable: false,
+              grants: [{ label: `H${String(i)}`, minimumBytes: holder.ask * M, spillable: false }],
               holdsCredit: chainOf(holder.owner),
               signal: stops[i]?.signal ?? new AbortController().signal,
               holdings: () => ({
@@ -169,10 +190,12 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
                 lent: ownerOf(holder.owner),
                 pins: () => ({ space: spaceOf(holder.space), mask: holder.mask }) as MaskSet,
               }),
+              // Names the outer statement's grant and gives none of it back.
+              ...(holder.returns ? { returns: () => [{ grant: common, bytes: 0 }] } : {}),
             })
             .then(
-              (grant) => {
-                grant.close();
+              (grants) => {
+                for (const grant of grants) grant.close();
                 outcomes[i] = "served";
                 finish(i);
               },
@@ -241,6 +264,15 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
         if (h.holders.some((holder) => holder.space !== holder.owner && holder.mask > 0))
           reach.reach("a holder's pin in another owner's space");
         if (feasible) reach.reach("the FIFO order finishes after a withdrawal");
+        if (h.commonOwner !== null && h.holders.some((holder) => holder.shared))
+          reach.reach(
+            "the outer statement's grant in an owner's accounts while a statement keeps it",
+          );
+        if (
+          h.holders.some((holder) => holder.returns) &&
+          h.holders.some((holder) => holder.shared && !holder.returns)
+        )
+          reach.reach("a holder returns none of a grant another holder keeps");
       }),
       { seed, numRuns: 400 },
     );

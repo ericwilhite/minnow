@@ -1169,10 +1169,11 @@ export class SnapshotImpl implements Snapshot {
     );
   }
   /** `Snapshot.pinSet`: its reader and its state, in its engine's pin space. */
+  /** Its pin set, built once while its pin is held (a waiting statement's is read every drain). */
+  #pinSetMemo: ViewPins | null = null;
   pinSet(): ViewPins {
-    return this.#pinReleased
-      ? this.shared.pins.of([], [])
-      : this.shared.pins.of([this.#reader], [this.state]);
+    if (this.#pinReleased) return this.shared.pins.of([], []);
+    return (this.#pinSetMemo ??= this.shared.pins.of([this.#reader], [this.state]));
   }
   /** Its pin is released: it keeps nothing from release any more. */
   get pinReleased(): boolean {

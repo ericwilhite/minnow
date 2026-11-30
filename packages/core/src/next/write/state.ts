@@ -15,6 +15,7 @@ import type { ByteBudget } from "../storage/extents.js";
 import type { Memtable } from "./memtable.js";
 import type { RunReader } from "./runs.js";
 import type { PinSet, PinSpace } from "../memory/governor.js";
+import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 
 /**
  * Deletions of rows in durable groups: group id → position → seq. One instance per table for the
@@ -102,6 +103,13 @@ export interface WriteState {
 /** Live readers, in pin order, so publication pins are released once older readers are gone. */
 export class ReaderRegistry {
   #next = 1;
+  /** Bumped on every change (a reader opened or closed, a hold added or run): `blockedBytes`'s
+   * memo is valid while it stays (#71 r8 perf: every waiter was re-read on every drain). */
+  #version = 0;
+  #memo: { version: number; readonly bytes: Map<number, number> } = {
+    version: -1,
+    bytes: new Map(),
+  };
   readonly #live = new Set<number>();
   /** Re-point holds (a pin and retained deltas), each waiting for every reader older than `before`,
    * with the bytes of memory its release returns (where known). */
@@ -123,8 +131,13 @@ export class ReaderRegistry {
     readonly released?: () => void,
   ) {}
 
+  get version(): number {
+    return this.#version;
+  }
+
   open(): number {
     const id = this.#next++;
+    this.#version++;
     this.#live.add(id);
     this.changed?.();
     return id;
@@ -132,6 +145,7 @@ export class ReaderRegistry {
 
   close(id: number): void {
     if (!this.#live.delete(id)) return;
+    this.#version++;
     const released = this.#drain();
     this.changed?.();
     // Only a close that released a hold changes what live readers keep from release.
@@ -145,6 +159,7 @@ export class ReaderRegistry {
   /** Runs `release` once every reader opened before now is closed (at once if there is none).
    * `bytes` is the memory that release returns, as it stands (`blockedBytes`). */
   holdUntilOlderClose(release: () => void, bytes?: () => number): void {
+    this.#version++;
     this.#pins.push({ before: this.#next, release, bytes });
     this.#drain();
     // Kept: what live readers block grew, so a waiting request's bound changed (it may now be
@@ -164,8 +179,17 @@ export class ReaderRegistry {
     let oldest = Infinity;
     for (const id of ids) if (this.#live.has(id) && id < oldest) oldest = id;
     if (oldest === Infinity) return 0;
+    // Depends on the oldest live reader alone: memoized by it until anything changes. A hold's
+    // bytes are what it retired, fixed once registered.
+    if (this.#memo.version !== this.#version)
+      this.#memo = { version: this.#version, bytes: new Map() };
+    const known = this.#memo.bytes.get(oldest);
+    if (known !== undefined && !VERIFY_CACHED_BYTES) return known;
     let bytes = 0;
     for (const pin of this.#pins) if (pin.before > oldest) bytes += pin.bytes?.() ?? 0;
+    // Test builds read it again on every hit: a memo kept past a change throws.
+    if (known !== undefined) verifyUnion(known, bytes);
+    this.#memo.bytes.set(oldest, bytes);
     return bytes;
   }
 
@@ -185,6 +209,7 @@ export class ReaderRegistry {
       const first = this.#pins[0];
       if (first === undefined || first.before > oldest) break;
       this.#pins.shift();
+      this.#version++;
       first.release();
       ran += 1;
     }
@@ -205,13 +230,27 @@ export interface ViewPins extends PinSet {
  * (`LentHoldings.pins`): its readers' holds and state pins are memory the writer's accounts hold.
  */
 export class ViewPinSpace implements PinSpace {
+  /**
+   * @param stateVersion Changes whenever `stateBytes` may answer differently for some states (a
+   * state pinned or released, the current state replaced); never decreases. Without it, no union
+   * is memoized.
+   */
   constructor(
     readonly readers: ReaderRegistry,
     readonly stateBytes: ((states: Iterable<WriteState>) => number) | undefined,
+    readonly stateVersion?: () => number,
   ) {}
 
   of(readers: readonly number[], states: readonly WriteState[]): ViewPins {
-    return { space: this, readers, states };
+    return new PinsOf(this, readers, states);
+  }
+
+  /**
+   * The version that a single set's union is memoized under: it changes whenever any union of
+   * this space may change. Both counters only grow, so their sum changes when either does.
+   */
+  #version(): number | null {
+    return this.stateVersion === undefined ? null : this.readers.version + this.stateVersion();
   }
 
   /** Several sets of this space as one (a statement's views); sets of another space are left out. */
@@ -228,11 +267,56 @@ export class ViewPinSpace implements PinSpace {
   }
 
   union(sets: readonly PinSet[]): number {
-    const pins =
-      sets.length === 1 && sets[0]?.space === this ? (sets[0] as ViewPins) : this.join(sets);
+    const one = sets.length === 1 ? sets[0] : undefined;
+    // One set of this space (a waiting statement's, read on every drain pass): memoized under the
+    // space's version (#71 r9 perf: the governor re-read every waiter's pins on every pass).
+    if (one instanceof PinsOf && one.space === this) {
+      const version = this.#version();
+      if (version !== null && one.version === version) {
+        if (VERIFY_CACHED_BYTES) verifyUnion(one.bytes, this.#bytes(one));
+        return one.bytes;
+      }
+      const bytes = this.#bytes(one);
+      if (version !== null) {
+        one.version = version;
+        one.bytes = bytes;
+      }
+      return bytes;
+    }
+    return this.#bytes(one?.space === this ? (one as ViewPins) : this.join(sets));
+  }
+
+  #bytes(pins: ViewPins): number {
     if (pins.readers.length === 0 && pins.states.length === 0) return 0;
     return this.readers.blockedBytes(pins.readers) + (this.stateBytes?.(pins.states) ?? 0);
   }
+}
+
+/** A `ViewPins` made by `ViewPinSpace.of`, with its union memoized under the space's version. */
+class PinsOf implements ViewPins {
+  /** The space version `bytes` was read at (-1: none). */
+  version = -1;
+  bytes = 0;
+  constructor(
+    readonly space: ViewPinSpace,
+    readonly readers: readonly number[],
+    readonly states: readonly WriteState[],
+  ) {}
+}
+
+/** A memoized pin figure that no longer matches what it memoizes (test builds only). */
+export class StalePinFigureError extends Error {
+  readonly code = "MINNOW_STALE_PIN_FIGURE";
+  constructor(memoized: number, actual: number) {
+    super(
+      `A memoized pin figure is stale: ${String(memoized)} bytes memoized, ${String(actual)} now`,
+    );
+    this.name = "StalePinFigureError";
+  }
+}
+
+function verifyUnion(memoized: number, actual: number): void {
+  if (memoized !== actual) throw new StalePinFigureError(memoized, actual);
 }
 
 /** What snapshots and readers share: the space, caches of decoded metadata, the write path's budget. */

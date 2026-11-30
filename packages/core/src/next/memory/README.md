@@ -210,7 +210,24 @@ release.
   writer's record of its queued growth leaves the moment its request leaves the queue
   (`NativeGrantGroupOptions.onLeave`: served, withdrawn or refused), before the drain goes on, so
   no stale record makes a request look blocked. The queue is read once per drain pass, whatever the
-  number of waiting statements.
+  number of waiting statements. A grant counts once by identity, whatever role names it: an
+  owner's account that a queued holder's statement also keeps, or a grant one holder returns and
+  another keeps, counts until the last holder that keeps it is served, never twice and never
+  retired with the first (#71 r8 review P2; `memory/holder-grants-generated.test.ts` mixes the
+  roles).
+- A waiting statement whose inputs have not changed is not evaluated again (#71 r9). The drain
+  still calls every waiting statement's report on each pass, but its parts are memoized:
+  - a view builds its pin set once (`SnapshotImpl.pinSet`);
+  - a pin set's union is kept under its space's version (`ViewPinSpace`: the reader registry's
+    version plus the engine's state-pin version, both bumped on every change they cover);
+  - the statement's bound is kept (`BoundMemo`) while the shared walk is equal by value to the
+    last pass's and its own figures are the same: its grants, its pin and its owner's figure. A
+    walk with a step judged beside what is held now (behind a holder that names nothing) is not
+    kept: what is held now changes with every grant.
+
+  Test builds read every memoized figure again and throw on a difference
+  (`MINNOW_VERIFY_CACHED_BYTES=1`, set for every Vitest suite).
+
 - Left out always: other statements' grants, evictable cache entries. Each is released by its
   own holder.
 
@@ -249,24 +266,55 @@ statement's holdings (`besides`) only to a request that names no `holdings` of i
 admission, or holder growth that reports `returns`, `owner` or `nameless`. Holder growth that
 reports nothing at all is forwarded as it is, so test builds refuse it (#71 r6 P3).
 
-An import's reopen keeps the import's funding through both of its waits (`native owner startup`,
-then `write owner minimum`): its transport, and its spool copy and source credit when the spool
-never took them (a failure before spooling). Both name it and the minimum's precheck counts it, so
-a reopen that cannot fit beside it is refused at once (#71 r6 P1). Spool credit the spool never
-took, and the transport's unread input, are released before the reopen, so a recovery after an
-early failure fits where the old owner did. The cancellation ends a reopen wait, never a reopen
-admission that fits at once (`endWaitOn`: the abort reaches the admission a macrotask later, so
-one served at once, single or grouped, is kept). What the caller gets is decided from what the
-store holds, not from the publish call's acknowledgement (which may be lost after a durable
-write): the root slots' sequence, read once the old path has closed and again after the
-cancellation withdrew a reopen admission. Unchanged, the import rejects with the caller's own
-abort reason and the old data stays: the owner keeps serving it when the reopen fits at once, and otherwise steps down unopened, so a fresh open recovers it. Advanced, the import succeeds when the reopen fits, and
-otherwise ends at once with SQLSTATE 53200 saying the snapshot was published. Any other failure
-of the reopen (a storage fault) is answered as itself, cancelled or not
-(`testing/snapshot-import-matrix.test.ts`, `testing/snapshot-import-abort-steps.test.ts`). Spill and recovery queue no
-holder growth of their own: spill draws on its scratch control, recovery runs inside the write
-owner minimum. An external holder that reports nothing ("nameless") is counted conservatively, as
-above.
+An import's reopen holds what the import still holds through both of its waits (`native owner
+startup`, then `write owner minimum`); both name it and the minimum's precheck counts it, so a
+reopen that cannot fit beside it is refused at once (#71 r6 P1). What that is depends on how far
+the import got:
+
+- **It failed before its spool finished:** it first closes its spool copy and source credit (both
+  work grants) and ends its input, so its transport keeps only its control. A recovery after an
+  early failure then fits where the old owner did (#71 r8 review P3: the transport and work
+  grants start at about 1 MiB, 1.1 MiB and 1 KiB; the reopen's checks see 1 KiB, 0 and 0).
+- **Its spool finished:** the spool holds its copy and source credit until the reopen ends.
+
+The publication check is funded like any other reopen memory (#71 r8 review P2). Once the old path
+has closed, a `snapshot publication check` grant is admitted for the larger stored root slot. It
+is grown to the new root's size before that root is published (`SnapshotLoadOptions.beforePublish`);
+if it cannot grow at once, the import is refused before publication. The grant is held through the
+reopen, so reading the slots never goes past the cap.
+
+Cancellation ends a reopen wait, never an admission that fits (`waitOnly`, `AdmitOptions.endsWaitOnly`;
+lead ruling 2026-11-30). The governor decides at the moment the abort arrives, with no timer:
+
+- an admission that fits when it is made is served, even if the signal has already aborted;
+- one served before the abort arrives is kept;
+- one still queued when it arrives is withdrawn with the caller's reason.
+
+What the caller gets is decided from what the store holds, not from the publish call's
+acknowledgement (which may be lost after a durable write). The deciding read is the root slots'
+sequence, compared with the one read before the load. It is read when the reopen is withdrawn by
+the cancellation, or refused for memory at once by its precheck, or refused in its wait:
+
+- **Unchanged (nothing published):** the import rejects with the caller's own abort reason when it
+  cancelled, else with the memory refusal. The old data stays. The owner keeps serving it when
+  the reopen fits at once; otherwise it steps down unopened. The next call on that connection then
+  fails with `OwnerUnreachableError` (`MINNOW_OWNER_UNREACHABLE`), whose message says to reconnect.
+  Reconnecting starts a new owner over the old database (`testing/import-step-down-host.test.ts`).
+- **Advanced (published):** the import succeeds when the reopen fits. Otherwise it ends at once
+  with SQLSTATE 53200 saying the snapshot was published, and a fresh open sees it.
+- **Unknown (the deciding read failed):** the import rejects with `ImportOutcomeUnknownError`
+  (SQLSTATE 40003, `MINNOW_IMPORT_OUTCOME_UNKNOWN`), whose `cause` is the read's storage or memory
+  error. Its message says that opening the database again shows which database is live
+  (#71 r8 review P1).
+
+A publish that fails as the caller cancels is answered with the caller's reason once recovery
+proves the old database is still the one stored (#71 r8 review P2). Any other failure of the
+reopen (a storage fault) is answered as itself, cancelled or not
+(`testing/snapshot-import-matrix.test.ts`, `testing/snapshot-import-abort-steps.test.ts`).
+
+Spill and recovery queue no holder growth of their own: spill draws on its scratch control,
+recovery runs inside the write owner minimum. An external holder that reports nothing
+("nameless") is counted conservatively, as above.
 
 An execution's fixed buffers, a preparation restart's credit, and every admission a preparation
 makes while it holds nothing (a source recipe, parameter or read-step sizing, a dictionary probe,

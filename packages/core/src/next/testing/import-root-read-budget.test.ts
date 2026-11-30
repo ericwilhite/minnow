@@ -1,0 +1,210 @@
+/**
+ * The root-slot reads that decide whether an import published stay inside the memory cap, even
+ * when finite work has taken every byte the reopen could use (#71 r8 review P2, the reviewer's
+ * root-read-budget scenario).
+ *
+ * Law (memory/README.md "Holder inventory", GOVERNOR-WAIT-POLICY): every byte the owner reads is
+ * funded by a grant. The publication check is admitted for the larger stored slot once the old
+ * path closes, and grown to the new root's size before that root is published; so each slot read
+ * fits in what the import itself holds, whatever else holds the rest of the cap.
+ *
+ * One root holds 1,153 tables, so it is large: the snapshot's, or the old database's. The
+ * publish's acknowledgement is lost after a durable write and the caller cancels at that moment;
+ * the reopen then finds the governor full and is refused, and the slots are read to decide the
+ * answer: published (53200).
+ */
+import { IDBFactory } from "fake-indexeddb";
+import { afterEach, expect, it, vi } from "vitest";
+import { MemoryOpfs } from "../../testing/opfs-shim.js";
+import { Governor, type AdmitOptions, type Grant } from "../memory/governor.js";
+import { createLowerer } from "../lower/create.js";
+import { ProtocolClient } from "../owner/client.js";
+import { openNativeOwnerEngine } from "../owner/native.js";
+import { OwnerServer } from "../owner/server.js";
+import { openIndexedDb } from "../storage/idb-like.js";
+import { createIndexedDbBackend } from "../storage/indexeddb.js";
+import { createOpfsBackend } from "../storage/opfs.js";
+import { SimLocks } from "../storage/sim-disk.js";
+import { snapshotOwner } from "./snapshot-owner-support.js";
+
+const M = 2 ** 20;
+const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+const archives = new Map<boolean, Uint8Array>();
+/** A snapshot of `t` (1), with 1,152 more tables when `large` (a large root). */
+async function snapshot(large: boolean): Promise<Uint8Array> {
+  const known = archives.get(large);
+  if (known !== undefined) return known;
+  const db = await snapshotOwner("OPFS", "source");
+  const client = await db.current.connect();
+  await client.query("create table t(v integer)");
+  await client.query("insert into t values(1)");
+  if (large)
+    for (let i = 0; i < 1152; i++) await client.query(`create table more_${String(i)}(id int)`);
+  const archive = await client.exportSnapshot();
+  archives.set(large, archive);
+  await db.close();
+  return archive;
+}
+
+afterEach(() => vi.restoreAllMocks());
+
+interface Read {
+  readonly bytes: number;
+  /** What the cap leaves free, and what is held beside the competing finite grant. */
+  readonly free: number;
+  readonly besideFiller: number;
+}
+
+// Either root may be the large one: the snapshot's (read once it is published) or the old
+// database's (the slot the publish leaves beside it).
+for (const store of ["OPFS", "IndexedDB"] as const)
+  for (const large of ["the snapshot", "the old database"] as const)
+    it(`funds the slot reads that decide publication, inside the cap (${store}, ${large} large)`, async () => {
+      const bytes = await snapshot(large === "the snapshot");
+      const stop = new AbortController();
+      const reason = new Error("the caller cancelled");
+      const factory = new IDBFactory();
+      const backend =
+        store === "IndexedDB"
+          ? createIndexedDbBackend({
+              name: "target",
+              locks: new SimLocks(),
+              database: () => openIndexedDb(factory, "target"),
+            })
+          : createOpfsBackend({
+              name: "target",
+              directory: new MemoryOpfs().root,
+              locks: new SimLocks(),
+            });
+      const reads: Read[] = [];
+      // Changed inside callbacks the compiler cannot follow.
+      const seen: {
+        pressure: boolean;
+        armed: boolean;
+        published: boolean;
+        cancelled: boolean;
+        governor?: Governor;
+        filler?: Grant | undefined;
+      } = { pressure: false, armed: false, published: false, cancelled: false };
+      const realOpen = backend.open.bind(backend);
+      // The publish is durable, then its acknowledgement is lost as the caller cancels.
+      backend.open = async (...args: Parameters<typeof backend.open>) => {
+        const session = await realOpen(...args);
+        return new Proxy(session, {
+          get(target, key) {
+            if (key === "publish")
+              return async (root: Uint8Array) => {
+                await target.publish(root);
+                if (!seen.armed) return;
+                seen.published = true;
+                seen.cancelled = true;
+                stop.abort(reason);
+                for (let i = 0; i < 8; i++) await turn();
+                throw new Error("the publish's acknowledgement was lost");
+              };
+            if (key === "readRootSlot" && target.readRootSlot !== undefined) {
+              const read = target.readRootSlot.bind(target);
+              return async (slot: 0 | 1) => {
+                const raw = await read(slot);
+                const g = seen.governor;
+                if (seen.pressure && g !== undefined)
+                  reads.push({
+                    bytes: raw?.byteLength ?? 0,
+                    free: g.capBytes - g.usedBytes,
+                    besideFiller: g.usedBytes - (seen.filler?.held ?? 0),
+                  });
+                return raw;
+              };
+            }
+            const value: unknown = Reflect.get(target, key, target);
+            return typeof value === "function"
+              ? (value as (...a: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        });
+      };
+      const open = async (capMiB: number) => {
+        const g = new Governor(capMiB * M);
+        const lease = await backend.acquire();
+        const engine = await openNativeOwnerEngine({
+          backend,
+          lease,
+          governor: g,
+          planner: createLowerer(),
+        });
+        const server = new OwnerServer(engine, {
+          ownerId: "root-read-budget",
+          epoch: lease.epoch,
+          build: "test",
+          abandonedStreamMs: 150_000,
+        });
+        const pair = new MessageChannel();
+        const client = new ProtocolClient();
+        server.accept(pair.port1);
+        await client.connect(pair.port2);
+        return {
+          g,
+          client,
+          close: async () => {
+            client.close();
+            const end = server.quiesce("closing");
+            await end.drained;
+            end.finish();
+            await engine.close();
+            pair.port1.close();
+            pair.port2.close();
+            await lease.release();
+            expect(g.usedBytes).toBe(0);
+          },
+        };
+      };
+      const first = await open(64);
+      await first.client.query("create table t(v integer)");
+      await first.client.query("insert into t values(-1)");
+      // A large old root: the old database is itself an imported large snapshot (its catalog is
+      // in its root; tables created over the protocol stay in the log until a checkpoint).
+      if (large === "the old database") await first.client.importSnapshot(await snapshot(true));
+      await first.close();
+
+      const target = await open(64);
+      seen.governor = target.g;
+      const g = target.g;
+      const admit = g.admit.bind(g);
+      let fitsAtEntry = true;
+      // After the publish, finite work takes every byte left, so the reopen cannot fit.
+      g.admit = async (options: AdmitOptions) => {
+        if (!seen.published || options.label !== "native owner startup") return admit(options);
+        const [filler] = await g.admitGroup({
+          label: "finite",
+          includesProgress: true,
+          grants: [{ label: "filler", minimumBytes: g.capBytes - g.usedBytes, spillable: false }],
+        });
+        seen.filler = filler;
+        seen.pressure = true;
+        fitsAtEntry = g.canAdmitNow(options.minimumBytes, false);
+        return admit(options);
+      };
+      seen.armed = true;
+      const outcome = await target.client.importSnapshot(bytes, { signal: stop.signal }).then(
+        () => "ok" as const,
+        (error: unknown) => error,
+      );
+      seen.armed = false;
+      seen.pressure = false;
+      seen.filler?.close();
+      await target.close();
+      const fresh = await open(64);
+      const rows = (await fresh.client.query("select v from t")).rows();
+      await fresh.close();
+
+      expect(seen.cancelled && seen.published, "cancelled as it published").toBe(true);
+      expect(fitsAtEntry, "the reopen found the governor full").toBe(false);
+      expect(rows, "the snapshot is the database").toEqual([[1]]);
+      expect((outcome as { sqlState?: string }).sqlState).toBe("53200");
+      expect((outcome as Error).message).toMatch(/published/);
+      expect(reads.length, "both slots read under pressure").toBe(2);
+      // Each read fits in what is held beside the finite grant: the import funded it.
+      for (const read of reads)
+        expect(read.bytes, JSON.stringify(read)).toBeLessThanOrEqual(read.free + read.besideFiller);
+    }, 180_000);

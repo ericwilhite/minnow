@@ -266,11 +266,13 @@ import {
   type MergePolicy,
 } from "./merge.js";
 import { taskClock, yieldTask } from "../task.js";
+import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
 import {
   GroupDeletes,
   groupDeletions,
   ReaderRegistry,
+  StalePinFigureError,
   ViewPinSpace,
   type Shared,
   type TableView,
@@ -897,7 +899,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       space,
       budget: grant,
       readers,
-      pins: (this.#pins = new ViewPinSpace(readers, (states) => this.#blockedStateBytes(states))),
+      pins: (this.#pins = new ViewPinSpace(
+        readers,
+        (states) => this.#blockedStateBytes(states),
+        () => this.#stateBytesVersion,
+      )),
       pinState: (state, label) => this.#pinState(state, label),
       blockedStateBytes: (states) => this.#blockedStateBytes(states),
       runReader: (ref) => this.#runReader(ref),
@@ -1938,6 +1944,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#ftsUnclaimed = false;
     }
     this.#state = next;
+    this.#stateBytesVersion++;
     const previous = this.#currentPin;
     this.#currentPin = pin;
     previous?.release();
@@ -2823,6 +2830,36 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   #blockedStateBytes(states: Iterable<WriteState>): number {
     const current = this.#state;
+    // One state (a view's): memoized while no state is pinned or released and the current state
+    // stays (#71 r8 perf). A directory's and a chunk's charges are fixed once retained.
+    let one: WriteState | null = null,
+      count = 0;
+    for (const state of states) {
+      one = state;
+      if (++count > 1) break;
+    }
+    if (count === 1 && one !== null) {
+      if (this.#stateBytesMemo.version !== this.#stateBytesVersion)
+        this.#stateBytesMemo = { version: this.#stateBytesVersion, bytes: new Map() };
+      const known = this.#stateBytesMemo.bytes.get(one);
+      if (known !== undefined && !VERIFY_CACHED_BYTES) return known;
+      const bytes = this.#stateBytesOf([one], current);
+      // Test builds read it again on every hit: a memo kept past a change throws.
+      if (known !== undefined && known !== bytes) throw new StalePinFigureError(known, bytes);
+      this.#stateBytesMemo.bytes.set(one, bytes);
+      return bytes;
+    }
+    return this.#stateBytesOf(states, current);
+  }
+
+  /** Bumped whenever a state is pinned or released, or the current state changes. */
+  #stateBytesVersion = 0;
+  #stateBytesMemo: { version: number; readonly bytes: Map<WriteState, number> } = {
+    version: -1,
+    bytes: new Map(),
+  };
+
+  #stateBytesOf(states: Iterable<WriteState>, current: WriteState): number {
     // Pins of the current state keep nothing a reader returns: no directory scan for them.
     const pinned: WriteState[] = [];
     for (const state of states)
@@ -4395,10 +4432,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (held === undefined) {
       held = { pin: this.#space.pin(label, budget), count: 0 };
       this.#statePins.set(state, held);
+      this.#stateBytesVersion++;
       this.#retainState(state);
     }
     held.count += 1;
     return new StatePin(held, label, this.#statePins, state, (released) => {
+      this.#stateBytesVersion++;
       this.#releaseState(released);
     });
   }
