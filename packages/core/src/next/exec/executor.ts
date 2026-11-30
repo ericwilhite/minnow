@@ -108,8 +108,14 @@
  *
  * Native `settled()` is a separate resource fence for owner retirement. It also drains
  * deferred launch/program and sizing work after cancellation, and a table scan's read in flight
- * when it was cancelled (the plan's resources wait for the scan's `closed`). It does not delay or change
- * executed/delivered outcomes; cancellation still reaches admission and IO immediately.
+ * when the execution was cancelled: the plan's own scan or a late fetch's payload scan. The
+ * plan's resources wait for that scan's `closed` before they retire its grant, and the runtime's
+ * close waits for them, because memory a read in flight may still write into cannot be returned
+ * early. `executed` and `delivered` do not wait for the read: a cancelled execution's outcome
+ * rejects with the abort reason once its close reaches the read's fence
+ * (`QueryRuntime.readFenced`), as promptly as without one. `settled()`, and so `Run.cleaned` and
+ * an owner's close, wait for the read; one the storage never answers keeps them pending (storage
+ * reads take no abort signal). Cancellation still reaches admission and IO immediately.
  * The fence is allocated only when requested.
  *
  * ## Statistics and the cost model

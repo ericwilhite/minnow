@@ -263,6 +263,8 @@ export class LateFetchOperator implements Operator {
   #scan: TableScan | null = null;
   #sort: SortOperator | null = null;
   #pending: Promise<void> | null = null;
+  /** The payload scans' reads still in flight after their fetch ended (`TableScan.closed`). */
+  #reading: Promise<void> | undefined;
   #transfer: Transfer | undefined;
   #aborted = false;
   rowsOut = 0;
@@ -278,6 +280,17 @@ export class LateFetchOperator implements Operator {
     context.compile.arena.take(OBJECT_OVERHEAD_BYTES * (4 + 2 * context.types.length));
     this.#inputColumns = new Array<Vector>(context.types.length + 1);
     this.#outputColumns = new Array<Vector>(context.types.length);
+    // A cancelled fetch stops waiting for its payload scan, whose read in flight still holds
+    // memory charged to this operator's grant until it unwinds: the grant retires after it,
+    // as the plan's own scan's does (#83 round 3: 26 MB still charged at close).
+    const reads = () => this.#reading;
+    context.compile.ownOperator?.({
+      abort: () => undefined,
+      closed: undefined,
+      get readClosed() {
+        return reads();
+      },
+    });
   }
   get closed(): Promise<void> {
     return (
@@ -503,6 +516,12 @@ export class LateFetchOperator implements Operator {
       if (scan !== null) {
         scan.close();
         this.pagesRead += scan.stats.pagesRead;
+        const reading = scan.closed;
+        if (reading !== undefined) {
+          const before = this.#reading;
+          this.#reading =
+            before === undefined ? reading : Promise.all([before, reading]).then(() => undefined);
+        }
       }
       if (sort !== null) {
         const profile = sort.profile;

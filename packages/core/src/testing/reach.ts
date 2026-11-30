@@ -11165,6 +11165,9 @@ export const LIVE_ERROR_REACH = [
 ] as const;
 
 export const LIVE_RUNTIME_REACH = [
+  // #83 round 3: an owner's close beside a cancelled run's parked table scan read.
+  "parked selection scan read at close",
+  "parked payload scan read at close",
   "async delivery rejection",
   "sync delivery rejection",
   "rejected delivery rekey continuity",
