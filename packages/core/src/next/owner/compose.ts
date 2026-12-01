@@ -861,15 +861,16 @@ class ComposedSession implements EngineSession {
   prepared(text: string, planned: PlannedStatement | null): void {
     // An extended-protocol Parse takes the snapshot for what it analyses (`analyze_requires_
     // snapshot`), parsed or failing analysis (PGlite): a query, a data change but TRUNCATE (a
-    // utility statement), and CREATE TABLE AS in every form (its command tag is SELECT's, with or
-    // without data, whether or not IF NOT EXISTS finds the table).
+    // utility statement), and CREATE TABLE AS in every form: with data (tag `SELECT n`), WITH NO
+    // DATA, or IF NOT EXISTS over an existing table (tag `CREATE TABLE AS`).
     const lowered = planned?.lowered;
     const takes =
       lowered === undefined
         ? failedPrepareTakesSnapshot(text)
         : lowered.kind === "query" ||
           (lowered.kind === "modify" && lowered.command !== "TRUNCATE") ||
-          (lowered.kind === "ddl" && lowered.command === "SELECT");
+          (lowered.kind === "ddl" &&
+            (lowered.command === "SELECT" || lowered.command === "CREATE TABLE AS"));
     if (takes) this.#takeSnapshot();
   }
 
@@ -1437,7 +1438,8 @@ class ComposedSession implements EngineSession {
   }
 
   #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
-    const apply = async (tx: WriteTransaction): Promise<void> => {
+    /** Resolves with the follow-up's row count (CREATE TABLE AS reports `SELECT n`), or null. */
+    const apply = async (tx: WriteTransaction): Promise<number | null> => {
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1450,7 +1452,9 @@ class ComposedSession implements EngineSession {
         throw error;
       }
       if (lowered.followUp !== null) {
-        const plannedFollowUp = this.plan(lowered.followUp);
+        // CREATE TABLE AS fills the table it just created: the follow-up is planned against this
+        // transaction's catalog, which has it (the committed one does not, in autocommit).
+        const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog);
         const followUp = plannedFollowUp.lowered;
         if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
         if (followUp.plan.root.op !== "modify")
@@ -1466,26 +1470,49 @@ class ComposedSession implements EngineSession {
           targets: rowRules.targets,
           signal: context.signal,
         });
-        const execution = this.#execute(
-          followUp.plan,
-          boundParameters(plannedFollowUp, []),
-          context,
-          { snapshot: null, statement: next, rowRules },
-          "atExecuted",
-        );
-        execution.results.cancel();
-        await execution.executed;
+        let execution: Execution;
+        try {
+          execution = this.#execute(
+            followUp.plan,
+            boundParameters(plannedFollowUp, []),
+            context,
+            { snapshot: null, statement: next, rowRules },
+            "atExecuted",
+          );
+        } catch (error) {
+          next.rollback();
+          throw error;
+        }
+        // The follow-up returns no rows. Its stream is read to the end, not cancelled: cancelling
+        // it cancels the execution (exec/result.ts `ResultStream.cancel`).
+        const drained = (async () => {
+          for (;;) {
+            const frame = await execution.results.next();
+            if (frame === null) return;
+            frame.release();
+          }
+        })();
+        drained.catch(() => undefined);
+        const summary = await execution.executed;
+        await drained;
+        return summary.rowCount;
       }
+      return null;
     };
-    const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    const outcome = (rowCount: number | null) => ({
+      command: lowered.command,
+      rowCount,
+      counts: null,
+      lsn: null,
+    });
     if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(() => outcome));
+      const done = this.#abortOnFailure(apply(this.#tx).then(outcome));
       return { results: emptyStream(), done, reachedCommit: false, commits: false };
     }
     return this.#autocommit(
       [],
       (tx) => ({
-        executed: apply(tx).then(() => ({ ...outcome, tables: [] })),
+        executed: apply(tx).then((rowCount) => ({ ...outcome(rowCount), tables: [] })),
         acknowledge: () => undefined,
         abort: () => undefined,
       }),

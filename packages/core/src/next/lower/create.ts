@@ -562,15 +562,20 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
     }
     case "create-table-as": {
+      // PostgreSQL's tag: `SELECT n` when the query runs, `CREATE TABLE AS` when it does not
+      // (WITH NO DATA, or IF NOT EXISTS over an existing table).
+      const skipped = { ...base, command: "CREATE TABLE AS" };
       if (context.catalog.tableByName(statement.table) !== undefined) {
         if (statement.ifNotExists === true)
-          return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };
+          return { ...skipped, kind: "ddl", parameters: [], change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
       const plan = planning(placeholderCount(statement.query), context, text);
       const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
+      // The query's output names, as a SELECT reports them: repeated names keep their spelling
+      // (the parser numbers them `a_2` internally), so a repeat is refused below, as in PostgreSQL.
       const columns = block.columns.map((column) => ({
-        name: column.name,
+        name: column.label ?? column.name,
         type: column.type,
         declared: descriptorOf(column.type),
         nullable: true,
@@ -579,11 +584,11 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         identitySequence: null,
         missing: null,
       }));
-      if (new Set(columns.map((column) => column.name)).size !== columns.length)
-        throw new PlanningError(
-          `column specified more than once in table "${statement.table}"`,
-          "42701",
-        );
+      const repeated = columns.find(
+        (column, index) => columns.findIndex((other) => other.name === column.name) !== index,
+      );
+      if (repeated !== undefined)
+        throw new PlanningError(`column "${repeated.name}" specified more than once`, "42701");
       const change: CatalogChange = {
         kind: "createTable",
         table: {
@@ -596,7 +601,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         },
       };
       return {
-        ...base,
+        ...(noData ? skipped : base),
         kind: "ddl",
         parameters: [],
         change,

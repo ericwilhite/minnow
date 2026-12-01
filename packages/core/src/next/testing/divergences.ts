@@ -648,6 +648,20 @@ export const TRUNCATE_KEEPS_OLDER_SNAPSHOTS = {
 } as const;
 
 /**
+ * Found by the CREATE TABLE AS differential (ctas-pglite.test.ts, 2026-12-01), not changed by it:
+ * inside a transaction that a failed statement aborted, a later statement that fails to plan (an
+ * unknown table, 42P01) answers its own planning error. PostgreSQL refuses every statement there
+ * with 25P02 before parse analysis (exec_simple_query, IsAbortedTransactionBlockState). Both
+ * refuse the statement and the transaction stays aborted until ROLLBACK; only the code differs.
+ */
+export const PLANNING_ERROR_IN_ABORTED_TRANSACTION = {
+  id: "planning-error-in-aborted-transaction",
+  ruling: "found by the CTAS differential 2026-12-01; reported to the lead, not changed here",
+  authority:
+    "PostgreSQL exec_simple_query: a statement in an aborted transaction block is refused with 25P02 before analysis; observed in PGlite",
+} as const;
+
+/**
  * Found by #63's generator (Neon's review), not changed by it: a simple CASE whose test is an
  * untyped literal (`CASE '1' WHEN i THEN 1 END`, `CASE NULL WHEN 1 ...`) is typed text by
  * PostgreSQL's transformCaseExpr, so a non-text WHEN is "operator does not exist: text =

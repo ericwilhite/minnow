@@ -12875,6 +12875,30 @@ export const TRUNCATE_STORAGE_REACH = [
   "power cut during the close",
 ] as const;
 
+/**
+ * CREATE TABLE AS through the owner against PostgreSQL (next/testing/ctas-pglite.test.ts): each
+ * transaction mode, data clause, existing target and fault reached with an outcome compared.
+ */
+export const CTAS_PGLITE_REACH = [
+  "autocommit",
+  "commit",
+  "rollback",
+  "savepoint",
+  "rows copied",
+  "empty result",
+  "with no data",
+  "if not exists skipped",
+  "existing refused",
+  "repeated name refused",
+  "expressions",
+  "flushed source",
+  "cancelled while running",
+  "cancelled after executing",
+  "late cancel completes in a transaction",
+  "memory refusal",
+  "reopened",
+] as const;
+
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */
 export const QUIET_INDEX_CUT_REACH = [
   "persisted empty root",
