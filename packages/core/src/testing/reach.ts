@@ -2367,6 +2367,16 @@ export const FLUSH_ROLLBACK_REACH = [
   "later committed row survives publication and reopen",
 ] as const;
 
+/** testing/scan-batch-ladder.test.ts: a capped scan keeps the largest batch that fits. */
+export const SCAN_BATCH_LADDER_REACH = [
+  "ordinary batch",
+  "a laddered batch size",
+  "refused after one row",
+  "stored rows",
+  "rows in memory",
+  "retained before laddering",
+] as const;
+
 export const ROOT_CREDIT_REACH = [
   "five overlapping root frames prepaid",
   "large frame credit and encoded compatibility",

@@ -167,5 +167,8 @@ execution. This avoids reserving publication and decoder buffers that the retain
 never need. The union of hints covering a complete source bounds every output subinterval; a partial source keeps its
 conservative byte target. LIMIT and column widths choose real bounded read batches, while
 measured oversized values still determine the required progress space. A one-row sort loan
-retries one row before requesting another step. These internal 1.0 paths remain unpublished;
+retries one row before requesting another step. When a query's minimum does not fit its cap,
+it first keeps rows still in memory where they are, then halves the batch of each unfiltered
+scan (1,024 rows, then 512, and so on) and runs at the first size that fits. It is refused only
+when a single row does not fit. These internal 1.0 paths remain unpublished;
 released 0.x execution behavior is unchanged.
