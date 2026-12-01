@@ -86,6 +86,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         cancelled: boolean;
         governor?: Governor;
         filler?: Grant | undefined;
+        more?: Grant | undefined;
       } = { pressure: false, armed: false, published: false, cancelled: false };
       const realOpen = backend.open.bind(backend);
       // The publish is durable, then its acknowledgement is lost as the caller cancels.
@@ -98,6 +99,20 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                 await target.publish(root);
                 if (!seen.armed) return;
                 seen.published = true;
+                // Finite work takes every byte left, from the moment the root is durable: the
+                // slot reads that decide the outcome, and the reopen, find no room.
+                const g = seen.governor;
+                if (g !== undefined) {
+                  const [filler] = await g.admitGroup({
+                    label: "finite",
+                    includesProgress: true,
+                    grants: [
+                      { label: "filler", minimumBytes: g.capBytes - g.usedBytes, spillable: false },
+                    ],
+                  });
+                  seen.filler = filler;
+                  seen.pressure = true;
+                }
                 seen.cancelled = true;
                 stop.abort(reason);
                 for (let i = 0; i < 8; i++) await turn();
@@ -172,16 +187,19 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       const g = target.g;
       const admit = g.admit.bind(g);
       let fitsAtEntry = true;
-      // After the publish, finite work takes every byte left, so the reopen cannot fit.
+      // After the publish, finite work holds every byte left, so the reopen cannot fit.
       g.admit = async (options: AdmitOptions) => {
         if (!seen.published || options.label !== "native owner startup") return admit(options);
-        const [filler] = await g.admitGroup({
-          label: "finite",
-          includesProgress: true,
-          grants: [{ label: "filler", minimumBytes: g.capBytes - g.usedBytes, spillable: false }],
-        });
-        seen.filler = filler;
-        seen.pressure = true;
+        // And what the load released since: the reopen cannot fit.
+        const left = g.capBytes - g.usedBytes;
+        if (left > 0) {
+          const [more] = await g.admitGroup({
+            label: "finite",
+            includesProgress: true,
+            grants: [{ label: "filler", minimumBytes: left, spillable: false }],
+          });
+          seen.more = more;
+        }
         fitsAtEntry = g.canAdmitNow(options.minimumBytes, false);
         return admit(options);
       };
@@ -193,6 +211,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       seen.armed = false;
       seen.pressure = false;
       seen.filler?.close();
+      seen.more?.close();
       await target.close();
       const fresh = await open(64);
       const rows = (await fresh.client.query("select v from t")).rows();
@@ -203,7 +222,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       expect(rows, "the snapshot is the database").toEqual([[1]]);
       expect((outcome as { sqlState?: string }).sqlState).toBe("53200");
       expect((outcome as Error).message).toMatch(/published/);
-      expect(reads.length, "both slots read under pressure").toBe(2);
+      // Until a slot shows the new root (#71 r10 review P2: one is enough).
+      expect(reads.length, "a slot read under pressure").toBeGreaterThan(0);
       // Each read fits in what is held beside the finite grant: the import funded it.
       for (const read of reads)
         expect(read.bytes, JSON.stringify(read)).toBeLessThanOrEqual(read.free + read.besideFiller);

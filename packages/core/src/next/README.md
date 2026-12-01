@@ -5293,28 +5293,37 @@ charged. It recovers the physical root slots before answering, including after c
 quota or an indeterminate publication error. A recovered new incarnation proves publication,
 whatever the publish call answered (its acknowledgement may be lost after a durable write); late
 cancellation can therefore finish successfully. Cancellation ends a reopen that waits for memory,
-never one that fits when it is made; the governor decides at the moment the abort arrives. When
-the reopen is withdrawn, refused for memory, or fails, how far publication got decides the answer:
+never one that fits when it is made; the governor decides at the moment the abort arrives.
 
-- **Nothing published:** the import rejects with the caller's own abort reason (or the memory
-  refusal, if it did not cancel), and the old data stays.
-- **Published:** it rejects with SQLSTATE 53200 saying the snapshot was published, and a fresh open
-  sees it.
-- **Unknown** (the publish was attempted, its acknowledgement was lost, and the slots could not be
-  read): it rejects with `ImportOutcomeUnknownError` (SQLSTATE 40003, code
-  `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the storage or memory error, and its message
-  says that opening the database again shows which database is live.
+One function answers every import that fails, from every fault after the root write was called:
+the load's, the cleanup's (closing the spool, sweeping scratch) and the reopen's. It decides
+whether the import published first. "Attempted" is marked immediately before the store's root
+write and "acknowledged" as soon as it resolves, with no other I/O between, so a fault in the
+metadata work on either side is on the right side of the line. An acknowledged publish is durable;
+an import that never attempted one kept the old database. After an attempt without an
+acknowledgement, the reopened store's identity says, else the root slots read before the reopen:
+one slot holding a newer root proves it, whatever the other slot does. Then:
 
-The slots are read only when a publish was attempted and not acknowledged: an import that never
-tried to publish keeps the old database, and an acknowledged publish is durable. The same answers
-hold when the reopen fails with a storage fault: published, the 53200 refusal with that fault as
-its `cause`; unknown, 40003. A publish that fails as the caller cancels is answered with the
-caller's reason once recovery proves the old database is still stored. A storage fault in the
-reopen of an unpublished import is answered as itself, cancelled or not, so a bare storage error
-from an import always means the old database stands. The reopen holds the import's remaining funding through its waits and
+- **Nothing published:** the import rejects with the caller's own abort reason when it cancelled,
+  whatever else failed (the reopen among them); else with the fault itself. A bare storage error
+  from an import therefore means the old database stands.
+- **Published:** it succeeds when the owner reopened and cleaned up. Otherwise it rejects with
+  SQLSTATE 53200 saying the snapshot was published (the fault, the reopen's or the cleanup's, is
+  its `cause`), and a fresh open sees it.
+- **Unknown** (the publish was attempted, its acknowledgement was lost, and neither the reopened
+  store nor the slots can say): it rejects with `ImportOutcomeUnknownError` (SQLSTATE 40003, code
+  `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the fault that prevented the decision, even when
+  the reopen failed too, and its message says that opening the database again shows which database
+  is live.
+
+A fault in the reopen or the cleanup leaves the owner stepping down. The reopen holds the import's remaining funding through its waits and
 counts it, so one that could never fit is refused at once. Spool credit and input the import never
-used are released first, and the slot reads that decide publication are funded too
-(memory/README.md "Holder inventory"). Failed unpublished imports preserve the old data.
+used are released first, and the slot reads that decide publication are funded too, for the most a
+slot holds (a torn one too), from the publish attempt to its outcome only: an import whose cap
+cannot hold that beside its funding is refused before it starts, or beside the load's memory
+before it publishes (53200), and when the
+acknowledgement is lost the slots are read before the reopen (memory/README.md "Holder
+inventory"). Failed unpublished imports preserve the old data.
 
 When a cancelled reopen cannot fit at once, or native recovery cannot finish, the owner steps down
 unopened and releases its lease. The next call on that connection then fails with

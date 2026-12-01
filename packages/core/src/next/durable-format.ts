@@ -28,6 +28,8 @@ export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;
 export const ROOT_SLOT_PAYLOAD_OFFSET = ROOT_SLOT_HEADER_BYTES + ROOT_SLOT_CAPABILITY_BYTES;
 export const ROOT_SLOT_OVERHEAD = ROOT_SLOT_PAYLOAD_OFFSET + 4;
+/** The most a root slot holds, torn or not: every adapter refuses a larger one (1 MiB of root). */
+export const ROOT_SLOT_MAX_BYTES = (1 << 20) + ROOT_SLOT_OVERHEAD;
 
 /** Required manifest scalar; inherits the manifest gate, with no nested discriminator. */
 export const DATABASE_IDENTITY_CODEC = Object.freeze({

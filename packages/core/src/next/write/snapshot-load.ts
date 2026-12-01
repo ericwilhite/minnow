@@ -52,6 +52,7 @@ import {
   type ByteBudget,
   type ExtentSpace,
   type ExtentWriter,
+  type PublishChange,
 } from "../storage/extents.js";
 import { decodeSnapshotCatalog, type SnapshotHorizon } from "./snapshot-catalog.js";
 import { writeCatalogStorage } from "./catalog-storage.js";
@@ -92,12 +93,12 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   /**
    * Called with the new root's byte length just before it is published: a caller that must read
    * the published root slots back afterwards (to decide whether a lost acknowledgement published)
-   * funds that read here, and throws to refuse the publication.
+   * funds that read here (it may wait for memory, reporting `kept`, the load's own grant, among
+   * what stays held while it waits), and throws to refuse the publication.
    */
-  readonly beforePublish?: (rootBytes: number) => void;
-  /** Called once the store acknowledged the publication (it resolved): durable from then on
-   * (storage/contract.ts guarantee 1), whatever fails after. */
-  readonly afterPublish?: () => void;
+  readonly beforePublish?: (rootBytes: number, kept: readonly Grant[]) => void | Promise<void>;
+  /** The store's durable root write, at its boundary (`PublishChange.durableWrite`). */
+  readonly durableWrite?: NonNullable<PublishChange["durableWrite"]>;
 }
 
 export function validateSnapshotScope(catalog: Catalog): void {
@@ -325,7 +326,7 @@ export async function loadSnapshot(
       control = true;
       await prefix.verify(input, budget, options.signal);
       replay = new SnapshotReplay(input, budget, options.signal, prefix);
-      await loadAttempt(replay, openTarget, budget, options);
+      await loadAttempt(replay, openTarget, budget, options, [grant]);
       return;
     } catch (error) {
       if (
@@ -369,7 +370,9 @@ async function loadAttempt(
   input: AsyncIterable<Uint8Array>,
   openTarget: () => Promise<SnapshotLoadTarget>,
   budget: ByteBudget,
-  options: SnapshotLoadOptions = {},
+  options: SnapshotLoadOptions,
+  // The load's own grant, held while `beforePublish` waits.
+  kept: readonly Grant[],
 ): Promise<void> {
   const account = new SnapshotAccount(budget);
   let reader: SnapshotStreamReader | undefined,
@@ -624,16 +627,16 @@ async function loadAttempt(
     account.take(4 * 1024 * 1024);
     const rootBytes = encodeManifestRoot(root);
     await snapshotPace(options);
-    options.beforePublish?.(rootBytes.length);
+    await options.beforePublish?.(rootBytes.length, kept);
     await target.space.publish(rootBytes, {
       writers: [writer],
       retired: [],
       retireCurrentRoot: true,
       list: prepared.list,
       budget,
+      // `durableWrite` among them.
       ...options,
     });
-    options.afterPublish?.();
     target.changes?.replace(lsn);
     list.commit(1, sequence);
     listPrepared = false;

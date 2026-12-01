@@ -13994,6 +13994,8 @@ export const HOLDER_GRANTS_REACH = [
   "the outer statement's grant in an owner's accounts while a statement keeps it",
   "a holder returns none of a grant another holder keeps",
   "the waiting statement's own grant in an owner's accounts",
+  // #71 r10 review P1 3: a figure placed beside the grants kept elsewhere refuses early there.
+  "a figure counted beside a grant kept elsewhere, early",
 ] as const;
 
 /**
@@ -14010,6 +14012,8 @@ export const SERVING_ORDER_REACH = [
   "pins reported as figures, exactly",
   "the FIFO order does not finish",
   "a statement refused",
+  "the writer lists a waiting statement's own account",
+  "a statement whose own account the writer lists, refused",
 ] as const;
 
 /**

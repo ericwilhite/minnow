@@ -14,6 +14,14 @@
  * bound equals the oracle's, before and after a holder withdraws, and when the FIFO order
  * finishes nothing is refused or left waiting.
  *
+ * Where the owner that lists the grant counts it in its figure while another role keeps it too, no
+ * figure says that its bytes lie in that grant (#71 r10 review P1 3: placed there when they did
+ * not, an impossible request waited forever): the figure counts beside the grant, as far as the
+ * owner's other grants hold it, and the reader may be refused early, never left waiting (a
+ * declared limit, memory/README.md; no SQL path keeps an owner's account, the r10 review's SQL
+ * survey; per-account reports are R* PR 4's). There the bound is at most the oracle's, and every
+ * request settles.
+ *
  * The oracle, physical and independent of the governor: each owner's account keeps two regions
  * whole while a holder of that owner is live, else the regions its space's live pins keep (the
  * reader's pin lies in owner 1's space); the outer statement's grant (3) stays while a live holder
@@ -124,6 +132,14 @@ function exactBound(h: History, ids: readonly number[], reader = true): number {
   return ORDINARY - held(h, [], reader);
 }
 
+/** The owner that lists the outer statement's grant counts it while another role keeps it. */
+const overlaps = (h: History): boolean =>
+  h.commonOwner !== null &&
+  (h.readerKeeps ||
+    h.holders.some(
+      (holder) => holder.shared || (holder.returns && holder.owner !== h.commonOwner),
+    ));
+
 const turns = async () => {
   for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 };
@@ -215,10 +231,17 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
           grants: h.readerKeeps ? [readerGrant, common] : [readerGrant],
           pins: () => ({ space: spaceOf(1), mask: 1 }) as MaskSet,
         };
+        const overlap = overlaps(h);
         const check = (ids: readonly number[], stage: string) => {
-          const expected = exactBound(h, ids);
           const observed = Math.max(0, g.servableNow(reader) / M);
-          expect(observed, `${context}: the reader's bound ${stage}`).toBe(expected);
+          // Where a holder may be refused early: behind the holders still queued.
+          const queued = overlap ? ids.filter((i) => outcomes[i] === undefined) : ids;
+          const expected = exactBound(h, queued);
+          if (overlap)
+            expect(observed, `${context}: the reader's bound ${stage}`).toBeLessThanOrEqual(
+              expected,
+            );
+          else expect(observed, `${context}: the reader's bound ${stage}`).toBe(expected);
         };
         await turns();
         check(all, "with every holder queued");
@@ -248,7 +271,20 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
         finite.close();
         await turns();
         const feasible = exactBound(h, left) > 0;
-        if (feasible) {
+        if (overlap) {
+          // Early, never left waiting: the reader settles, and where the FIFO order finishes,
+          // every holder is served beside what the reader keeps.
+          for (let i = 0; i < 200 && result === "pending"; i++)
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(result, `${context}: the reader settles`).not.toBe("pending");
+          if (feasible)
+            for (const i of left)
+              expect(["served", "53200"], `${context}: holder ${String(i)} settles`).toContain(
+                outcomes[i],
+              );
+          if (result === "53200")
+            reach.reach("a figure counted beside a grant kept elsewhere, early");
+        } else if (feasible) {
           expect(result, `${context}: the reader, FIFO finishing`).toBe("served");
           expect(
             left.map((i) => outcomes[i]),

@@ -119,6 +119,8 @@ export class ReaderRegistry {
     readonly before: number;
     readonly release: () => void;
     readonly bytes: (() => number) | undefined;
+    /** Its figure moves only with the resident epoch (memoized), else it is read every time. */
+    readonly resident: boolean;
   }> = [];
 
   /**
@@ -159,10 +161,20 @@ export class ReaderRegistry {
   }
 
   /** Runs `release` once every reader opened before now is closed (at once if there is none).
-   * `bytes` is the memory that release returns, as it stands (`blockedBytes`). */
-  holdUntilOlderClose(release: () => void, bytes?: () => number): void {
+   * `bytes` is the memory that release returns, as it stands (`blockedBytes`). `figure`:
+   * `"resident"` when that figure changes only where the resident epoch moves (a memtable's charge,
+   * open run readers, a state's metadata: write/resident-epoch.ts), so `blockedBytes` may keep it;
+   * `"live"` (the default) when anything else can change it (a governor grant's held bytes), so it
+   * is read on every call (#71 r10 review P2: a grant grown behind a memoized figure left a request
+   * waiting for room that could not come back). */
+  holdUntilOlderClose(
+    release: () => void,
+    bytes?: () => number,
+    figure: "resident" | "live" = "live",
+  ): void {
     this.#version++;
-    this.#pins.push({ before: this.#next, release, bytes });
+    this.#pins.push({ before: this.#next, release, bytes, resident: figure === "resident" });
+    if (figure === "live" && bytes !== undefined) this.#liveFigures++;
     this.#drain();
     // Kept: what live readers block grew, so a waiting request's bound changed (it may now be
     // refused, or another request served); wake the owner as any change of holdings does.
@@ -187,19 +199,31 @@ export class ReaderRegistry {
     const epoch = residentEpoch();
     if (this.#memo.version !== this.#version || this.#memo.epoch !== epoch)
       this.#memo = { version: this.#version, epoch, bytes: new Map() };
+    // Live figures are read every time, beside the memoized resident ones.
+    let live = 0;
+    for (const pin of this.#pins)
+      if (pin.before > oldest && !pin.resident) live += pin.bytes?.() ?? 0;
     const known = this.#memo.bytes.get(oldest);
-    if (known !== undefined && !VERIFY_CACHED_BYTES) return known;
+    if (known !== undefined && !VERIFY_CACHED_BYTES) return known + live;
     let bytes = 0;
-    for (const pin of this.#pins) if (pin.before > oldest) bytes += pin.bytes?.() ?? 0;
+    for (const pin of this.#pins)
+      if (pin.before > oldest && pin.resident) bytes += pin.bytes?.() ?? 0;
     // Test builds read it again on every hit: a memo kept past a change throws.
     if (known !== undefined) verifyUnion(known, bytes);
     this.#memo.bytes.set(oldest, bytes);
-    return bytes;
+    return bytes + live;
   }
 
   get heldPins(): number {
     return this.#pins.length;
   }
+
+  /** Holds whose figure is read live (`holdUntilOlderClose`'s `"live"`): while any is registered,
+   * no union of these readers' pins is memoized (`ViewPinSpace`). */
+  get liveFigures(): number {
+    return this.#liveFigures;
+  }
+  #liveFigures = 0;
 
   /** Runs every hold no live reader is older than; returns how many ran. */
   #drain(): number {
@@ -214,6 +238,7 @@ export class ReaderRegistry {
       if (first === undefined || first.before > oldest) break;
       this.#pins.shift();
       this.#version++;
+      if (!first.resident && first.bytes !== undefined) this.#liveFigures--;
       first.release();
       ran += 1;
     }
@@ -255,7 +280,8 @@ export class ViewPinSpace implements PinSpace {
    */
   #version(): number | null {
     // Three counters that only grow: their sum changes when any does.
-    return this.stateVersion === undefined
+    // A hold whose figure is read live has no version (#71 r10 review P2).
+    return this.stateVersion === undefined || this.readers.liveFigures > 0
       ? null
       : this.readers.version + this.stateVersion() + residentEpoch();
   }

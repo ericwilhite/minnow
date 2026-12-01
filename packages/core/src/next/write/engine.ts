@@ -2086,6 +2086,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.shared.readers.holdUntilOlderClose(
         () => created.releaseAll(),
         () => created.bytes,
+        "resident",
       );
     if (
       frozen !== null &&
@@ -2780,6 +2781,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           else void flushing.then(release, release);
         },
         () => this.#tableStateBytes(state),
+        "resident",
       );
   }
 
@@ -5131,6 +5133,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         },
         // What stays charged after the publish below: borrowed chunks and the key deltas.
         () => flushed.reduce((sum, memtable) => sum + memtable.bytes, 0),
+        "resident",
       );
       for (const memtable of set) {
         const entry = published.get(memtable);
@@ -5947,6 +5950,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         for (const memtable of gone) memtable.releaseAll();
       },
       () => [...gone].reduce((sum, memtable) => sum + memtable.bytes, 0),
+      "resident",
     );
   }
 
@@ -6583,6 +6587,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.#dropRunReaders(inputs);
         },
         () => this.#runReaderBytes(inputs),
+        "resident",
       );
       output.release(); // the published root now owns and accounts its boundary keys
       // The merge is complete. Retire its working credit before a future metadata/
@@ -7065,6 +7070,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.#dropRunReaders(runs);
             },
             () => this.#runReaderBytes(runs),
+            "resident",
           );
         }
     }

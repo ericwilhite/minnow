@@ -20,6 +20,15 @@
  * - J: owner work (W's, or B's with two owners), returning nothing.
  * - R: a statement keeping `rHeld` and a snapshot pinning `rPins`; S: one keeping `sHeld`.
  *
+ * With `listed`, the writer lists R's own account among its grants (`LentHoldings.grants`) while
+ * its figure lies in W (#71 r10 review P1 3): R keeps that account whole, and the figure is no
+ * evidence that it lies there, so it counts beside it.
+ *
+ * Once every finite holder has finished, a request is left waiting only in a knot (`leftWaiting`):
+ * the first one waiting could be served if the others ended, and cannot fit beside what they keep.
+ * Breaking knots is R* (#77, which requires every request to settle). A request whose bound is
+ * above what can come back is never left waiting (#71 r10 review P1 3).
+ *
  * Pins are reported by identity (`WaitingHoldings.pins` in W's `PinSpace`), or as figures
  * (`pinned`), which are exact only when the pins are disjoint and one owner is counted (beside
  * two owners a figure cannot say which holds it): the law is checked where the reports can carry
@@ -46,6 +55,8 @@ const REGIONS = 8;
 
 interface Case {
   readonly two: boolean;
+  /** The writer lists R's own account among its grants (its figure still lies in W). */
+  readonly listed: boolean;
   readonly identity: boolean;
   readonly hPins: readonly number[];
   readonly rPins: readonly number[];
@@ -106,6 +117,30 @@ function fifoFinishes(c: Case): boolean {
   return true;
 }
 
+/**
+ * Why requests are left waiting once every finite holder has finished, or null when that is a
+ * knot (R*, #77): the first one waiting (holders first, FIFO) waits for room that comes back only
+ * when another one waiting ends: it fits once they end (`exactBound`, or a holder's own bound),
+ * and does not fit beside what they keep. With figures that are not exact, a statement's bound is
+ * not checked.
+ */
+function leftWaiting(c: Case, settled: readonly string[]): string | null {
+  const waiting = names.filter((_, i) => settled[i] === "pending");
+  const first = waiting[0];
+  if (first === undefined) return null;
+  const alone =
+    first === "H"
+      ? ORDINARY - physical(c, ["H", "J"])
+      : first === "J"
+        ? ORDINARY - physical(c, ["J"])
+        : exact(c)
+          ? exactBound(c, first)
+          : Infinity;
+  if (ask(c, first) > alone) return `${first} waits for room that cannot come back`;
+  if (physical(c, waiting) + ask(c, first) <= ORDINARY) return `${first} waits though it fits`;
+  return null;
+}
+
 /** W's regions as a pin space: a set's union counts each region once. */
 class Regions implements PinSpace {
   union(sets: readonly PinSet[]): number {
@@ -133,7 +168,7 @@ async function replay(c: Case, bounded: boolean) {
   const F = await take("finite", ORDINARY - g.usedBytes);
   const space = new Regions();
   const w: LentHoldings = {
-    grants: [W],
+    grants: c.listed && RH !== null ? [W, RH] : [W],
     pins: space,
     retained: (p) => Math.max(0, W.held - p),
   };
@@ -207,6 +242,10 @@ async function replay(c: Case, bounded: boolean) {
   }
   await turns();
   F.close();
+  // Until each request is served or refused (a refusal frees what its statement held, so another
+  // may go): one still waiting after that waits for room that cannot come back.
+  for (let i = 0; i < 200 && outcomes.size < names.length; i++)
+    await new Promise<void>((resolve) => setImmediate(resolve));
   await turns();
   const settled = names.map((n) => outcomes.get(n) ?? "pending");
   stop.abort(new Error("cleanup"));
@@ -224,6 +263,7 @@ const region = fc.integer({ min: 0, max: REGIONS - 1 });
 const pinsOf = fc.uniqueArray(region, { maxLength: 6 }).map((r) => [...r].sort((a, b) => a - b));
 const cases: fc.Arbitrary<Case> = fc.record({
   two: fc.boolean(),
+  listed: fc.boolean(),
   identity: fc.boolean(),
   hPins: pinsOf,
   rPins: pinsOf,
@@ -254,6 +294,7 @@ it("refuses none of the reviewer's grid when the FIFO order finishes", async () 
                   const rPins = overlap ? hPins : hPins.map((k) => REGIONS - pin + k);
                   const c: Case = {
                     two,
+                    listed: false,
                     identity,
                     hPins,
                     rPins,
@@ -266,6 +307,7 @@ it("refuses none of the reviewer's grid when the FIFO order finishes", async () 
                   };
                   const bounded = await replay(c, true);
                   expect(bounded.used).toBe(0);
+                  expect(leftWaiting(c, bounded.settled), JSON.stringify(c)).toBe(null);
                   if (!fifoFinishes(c)) continue;
                   if (identity) finishes += 1;
                   if (exact(c) && bounded.settled.some((outcome) => outcome !== "served"))
@@ -286,6 +328,16 @@ for (const seed of seedsFor("next-serving-orders", [0x71b1, 0x71b2]))
         const fifo = fifoFinishes(c);
         const bounded = await replay(c, true);
         expect(bounded.used, `${context}: drains to zero`).toBe(0);
+        // Every finite holder has finished: nothing is left waiting but in a knot.
+        expect(leftWaiting(c, bounded.settled), `${context}: ${String(bounded.settled)}`).toBe(
+          null,
+        );
+        const listed = c.listed && c.rHeld > 0;
+        if (listed) {
+          reach.reach("the writer lists a waiting statement's own account");
+          if (bounded.settled[2] === "53200")
+            reach.reach("a statement whose own account the writer lists, refused");
+        }
         // Each bound is exact where the reports carry it: no more (never left waiting for what
         // it could not get) and no less (never refused what it could).
         if (exact(c))

@@ -98,7 +98,8 @@ export const HOLDER_INVENTORY: readonly Row[] = [
   {
     file: "owner/native.ts",
     label: "snapshot publication check",
-    // The import's funding (transport, spool credit), held while the check waits (#71 r9 P1 2).
+    // The import's funding (transport, spool credit), and at the publish attempt the load's grant,
+    // held while the check waits (#71 r9 P1 2, r11).
     reports: ["held grants and a lent owner"],
   },
 ];

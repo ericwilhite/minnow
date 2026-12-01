@@ -42,7 +42,7 @@
  * other opener would block the owner.
  */
 import {
-  ROOT_SLOT_OVERHEAD,
+  ROOT_SLOT_MAX_BYTES,
   DURABLE_READER_VERSION,
   DURABLE_WRITER_VERSION,
 } from "../durable-format.js";
@@ -449,7 +449,7 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
     if (handle.getFile === undefined) continue; // Trusted raw storage-kit adapters.
     const file = await handle.getFile();
     if (name.startsWith("root-")) {
-      if (file.size > (1 << 20) + ROOT_SLOT_OVERHEAD)
+      if (file.size > ROOT_SLOT_MAX_BYTES)
         throw new StoreCorruptionError("Root slot exceeds1MiB payload");
       decodeRootSlot(new Uint8Array(await file.arrayBuffer()), true);
     } else
@@ -496,7 +496,7 @@ async function openFiles(
       existing.set(name, handle);
       if (name.startsWith("root-")) {
         const length = handle.getSize();
-        if (length > (1 << 20) + ROOT_SLOT_OVERHEAD)
+        if (length > ROOT_SLOT_MAX_BYTES)
           throw new StoreCorruptionError("Root slot exceeds1MiB payload");
         decodeRootSlot(readAll(handle, 0, length), true);
       } else if (name === "log" || name === "epoch")

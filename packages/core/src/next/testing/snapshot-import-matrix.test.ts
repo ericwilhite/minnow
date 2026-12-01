@@ -13,7 +13,9 @@
  *   was published, at once, never a wait on an independent holder. A fresh open sees the new
  *   data.
  * - When the store cannot say which (the read deciding it fails): `ImportOutcomeUnknownError`
- *   (40003) with that error as its cause, never the caller's reason (#71 r8 P1).
+ *   (40003) with that error as its cause, never the caller's reason (#71 r8 P1). One readable slot
+ *   holding the newer root says so, whatever the other does (#71 r10 review P2): here the new root
+ *   lands in slot 1, so a failing slot 0 is published, a failing slot 1 unknown.
  * - An I/O error during an ordinary reopen stays that I/O error, cancelled or not.
  * - Every governor drains to zero.
  *
@@ -366,7 +368,12 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         if (stage === "the sweep, then pressure")
           // Stepped down unopened: the next call says the owner is gone (reconnect to recover).
           expect(next, `${context}: the next call`).toBe("MINNOW_OWNER_UNREACHABLE");
-        if (deciding) {
+        if (stage === "the deciding read fails (slot 0)") {
+          // The older slot fails, the newer one shows the new root: published (#71 r10 P2).
+          expect(faulted, context).toBe(true);
+          expect(error?.sqlState, context).toBe("53200");
+          expect(error?.message, context).toMatch(/published/);
+        } else if (deciding) {
           // Published, and the store could not say so: unknown, with the read's error (#71 r8 P1).
           expect(faulted, context).toBe(true);
           expect(error?.sqlState, context).toBe("40003");

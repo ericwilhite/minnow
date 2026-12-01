@@ -552,6 +552,14 @@ export interface PublishChange extends TaskWork {
    * retirement claims, never materialize it in the caller. Explicit retired must be empty.
    * The ordinary before-minus-after proof still rejects any extent shared with the new root. */
   readonly retireCurrentRoot?: boolean;
+  /**
+   * The store's durable root write, at its boundary (#71 r10 review P1 2): `attempting` runs
+   * synchronously immediately before the session's `publish` call and `durable` as soon as it
+   * resolves (storage/contract.ts guarantee 1), with no I/O between either and the call. The
+   * metadata work on both sides is outside: a fault there before `attempting` leaves the old root,
+   * and one after `durable` leaves the new one. Neither may throw.
+   */
+  readonly durableWrite?: { readonly attempting: () => void; readonly durable: () => void };
 }
 
 export interface SpaceStats {

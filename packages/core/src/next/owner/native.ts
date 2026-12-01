@@ -3,7 +3,7 @@
 import type { StorageBackend, OwnerLease, StoreSession } from "../storage/contract.js";
 import { DATA_ALIGN } from "../storage/contract.js";
 import { decodeRootSlot } from "../storage/root-slot.js";
-import { ROOT_SLOT_OVERHEAD } from "../durable-format.js";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { ImportOutcomeUnknownError } from "./errors.js";
 import {
   waitOnly,
@@ -11,6 +11,7 @@ import {
   MemoryAdmissionError,
   type MemoryGovernor,
   type Grant,
+  type WaitingHoldings,
 } from "../memory/governor.js";
 import type { ExtentSpace } from "../storage/extents.js";
 import { openExtentSpace } from "../storage/space.js";
@@ -44,32 +45,129 @@ async function rootSequence(session: StoreSession | undefined): Promise<number |
 }
 
 /**
- * Whether the import published, from the store's root slots: their highest sequence against the
- * one read before it (`true`/`false`), or `{ unknown }` with the error when they cannot be read.
+ * Whether the import published, from the store's root slots against the highest sequence read
+ * before it: `true` when either slot holds a newer root (each publish writes the next sequence,
+ * so one readable newer slot proves it, whatever the other does; #71 r10 review P2), `false` when
+ * both read and neither is newer, else `{ unknown }` with what prevented the read.
  */
 async function published(
   session: StoreSession | undefined,
   before: number | null,
 ): Promise<boolean | { readonly unknown: unknown }> {
-  try {
-    const after = await rootSequence(session);
-    if (after === null || before === null)
-      return { unknown: new Error("The store's root slots cannot be read") };
-    return after > before;
-  } catch (error) {
-    return { unknown: error };
+  if (session?.readRootSlot === undefined || before === null)
+    return { unknown: new Error("The store's root slots cannot be read") };
+  let unread: { readonly error: unknown } | undefined;
+  for (const slot of [0, 1] as const)
+    try {
+      const value = decodeRootSlot(await session.readRootSlot(slot), true);
+      if (value !== null && value.sequence > before) return true;
+    } catch (error) {
+      unread ??= { error };
+    }
+  return unread === undefined ? false : { unknown: unread.error };
+}
+
+type Publication = "none" | "attempted" | "acknowledged";
+
+/** A memory refusal (SQLSTATE 53200). */
+const isMemoryRefusal = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  (error as { sqlState?: unknown }).sqlState === "53200";
+
+/** An import's faults, by where each arose. */
+interface ImportFaults {
+  /** The spool or the load, the publish among them. */
+  load?: { readonly error: unknown };
+  /** Closing the spooled archive, sweeping scratch, ending unread input. */
+  cleanup?: { readonly error: unknown };
+  /** Reopening the store (never the old path). */
+  reopen?: { readonly error: unknown };
+}
+
+/** What an import answers: its error (none: it succeeded), and whether the owner steps down. */
+interface ImportAnswer {
+  readonly error?: Error;
+  /** Answered with the caller's own cancellation reason, as it gave it (`AbortSignal.reason`). */
+  readonly cancelled?: true;
+  readonly fatal: boolean;
+}
+
+/**
+ * The one answer of an import that has run (#71 r10 review P1 1): every fault after the root
+ * write was called comes here, the cleanup's among them. Whether it published is decided first:
+ * - never attempted: it did not; acknowledged: it did (durable);
+ * - attempted without an acknowledgement: the reopened store's identity says, else the root slots
+ *   (`slots`), else nobody can.
+ *
+ * Then:
+ * - published: success when the owner reopened and cleaned up; else the typed 53200 saying it was
+ *   published (`publishedUnopened`), the fault as its cause;
+ * - not published: the caller's own reason when it cancelled, whatever else failed (#71 r8 P2,
+ *   r10 review P2); else the fault itself, so a bare storage error means the old database stands;
+ * - unknown: `ImportOutcomeUnknownError` (40003), its cause what prevented the decision (the
+ *   slots' read fault), even when the reopen failed too.
+ *
+ * A fault in the reopen or the cleanup leaves the owner unusable: it steps down (`fatal`).
+ */
+function importAnswer(input: {
+  readonly publication: Publication;
+  readonly slots: boolean | { readonly unknown: unknown } | null;
+  readonly reopened: boolean | null;
+  readonly faults: ImportFaults;
+  readonly signal: AbortSignal;
+}): ImportAnswer {
+  const { publication, slots, reopened, faults, signal } = input;
+  const fatal = faults.reopen !== undefined || faults.cleanup !== undefined;
+  const decided =
+    publication === "none"
+      ? false
+      : publication === "acknowledged"
+        ? true
+        : (reopened ?? slots ?? { unknown: new Error("The store's root slots were not read") });
+  if (decided === true) {
+    if (faults.reopen !== undefined) {
+      const error = faults.reopen.error;
+      const cancelled = signal.aborted && error === signal.reason;
+      return {
+        error: publishedUnopened(
+          error,
+          cancelled ? "cancelled" : isMemoryRefusal(error) ? "memory" : "failed",
+        ),
+        fatal,
+      };
+    }
+    if (faults.cleanup !== undefined)
+      return { error: publishedUnopened(faults.cleanup.error, "cleanup"), fatal };
+    return { fatal };
   }
+  if (decided === false) {
+    const fault = faults.reopen ?? faults.load ?? faults.cleanup;
+    if (fault === undefined) return { fatal };
+    if (signal.aborted) return { cancelled: true, fatal };
+    return {
+      error:
+        fault.error instanceof Error
+          ? fault.error
+          : new Error("Native snapshot import failed", { cause: fault.error }),
+      fatal,
+    };
+  }
+  // Neither the acknowledgement, the reopened store nor the slots can say: what prevented the
+  // decision (#71 r10 review: the reopen's own fault, when it failed too, used to take its place).
+  return { error: new ImportOutcomeUnknownError({ cause: decided.unknown }), fatal };
 }
 
 /**
  * The snapshot was published, but the owner could not reopen: its caller cancelled while the
- * reopen waited for memory, the reopen could not fit, or it failed (a storage fault, its `cause`).
+ * reopen waited for memory, the reopen could not fit, or it failed (a storage fault, its `cause`);
+ * or cleaning up after it failed (#71 r10 review P1 1, the fault its `cause`).
  * SQLSTATE 53200 either way, so a published import is never answered with a bare storage error
  * (#71 r9 review P1 1). The owner steps down unopened, and a fresh open sees the imported database.
  */
 function publishedUnopened(
   cause: unknown,
-  why: "cancelled" | "memory" | "failed",
+  why: "cancelled" | "memory" | "failed" | "cleanup",
 ): MemoryAdmissionError {
   const error = new MemoryAdmissionError("native owner reopen after a published import", 0, 0);
   error.message =
@@ -78,7 +176,9 @@ function publishedUnopened(
       ? "it was cancelled while the owner's reopen waited for memory"
       : why === "memory"
         ? "the owner could not reopen in the memory available"
-        : "the owner's reopen failed") +
+        : why === "cleanup"
+          ? "cleaning up after it failed"
+          : "the owner's reopen failed") +
     ": open the database again to see the imported data";
   Object.defineProperty(error, "cause", { value: cause, configurable: true, writable: true });
   return error;
@@ -202,47 +302,72 @@ export async function openNativeOwnerEngine(
       // Server has drained all sessions, pins and output pools. Close maintenance too.
       const previousId = path.databaseId;
       let archive: Awaited<ReturnType<typeof spoolSnapshotInput>> | undefined;
-      let failure: { error: unknown } | undefined;
+      // Every fault of the import, by where it arose: answered once, by `importAnswer` (#71 r10
+      // review P1 1: a cleanup fault after a durable publish was answered bare).
+      const faults: ImportFaults = {};
+      // The root slots read when an attempt's acknowledgement was lost (`published`).
+      let slots: boolean | { readonly unknown: unknown } | null = null;
       // The stored root's slot sequence once the old path has closed: a higher one later means
       // this import published, whatever its acknowledgement said (#71 r7 P1).
       let rootBefore: number | null = null;
-      let recoveryFailure: { error: unknown } | undefined;
-      let cleanupFailure: { error: unknown } | undefined;
-      // The bytes of reading the root slots back (`rootSequence`), held from the start: to learn
-      // whether a publication whose acknowledgement was lost took effect when no memory is left
-      // (#71 r8 P2: the read was outside the cap). Sized to the larger stored slot, and grown to
-      // the new root's before it is published (`beforePublish`), or the import is refused.
-      const slotBytes = (root: Uint8Array | null) =>
-        root === null ? 0 : root.length + ROOT_SLOT_OVERHEAD;
+      // The bytes of reading the root slots back (`rootSequence`): the most a slot holds, torn or
+      // not (`ROOT_SLOT_MAX_BYTES`; #71 r9 review P2, lead ruling 2026-11-30: a torn slot has no
+      // decoded root to size from, and was read past the cap). Admitted beside the import's own
+      // funding before the baseline read (a cap too small for it refuses the import there, typed)
+      // and released after it; reserved again from the publish attempt to its acknowledgement,
+      // and through the deciding read when the acknowledgement is lost.
       const check: Grant[] = [];
       const checkHeld = () => check.reduce((sum, grant) => sum + grant.held, 0);
-      const checkBytes = Math.max(slotBytes(space.root), slotBytes(space.previousRoot), 1);
+      const releaseCheck = () => {
+        for (const grant of check.splice(0)) grant.close();
+      };
       // How far publication got (#71 r9 review P1 1, P2): never tried (the old database stands:
       // nothing to read back), attempted without an acknowledgement (the store decides), or
-      // acknowledged (durable: storage/contract.ts guarantee 1).
-      // Set in the load's callbacks (`beforePublish`, `afterPublish`): read as the union.
-      let publication = "none" as "none" | "attempted" | "acknowledged";
-      try {
-        await path.close();
-        // Owner work beside the import's own funding, which it reports: served before ordinary
-        // admissions, and bounded by what it keeps (#71 r9 review P1 2: queued behind an
-        // admission waiting for the import's own grants, neither could ever go).
+      // acknowledged (durable: storage/contract.ts guarantee 1). Set at the store's own boundary,
+      // immediately around its root write (`durableWrite`; #71 r10 review P1 2: set around the
+      // whole publish, a metadata fault before the write read as attempted and one after the
+      // acknowledgement as unacknowledged). Read as the union.
+      let publication = "none" as Publication;
+      // What the import keeps while its check waits: its funding, the load's grant (`kept`) once
+      // there is one, and the owner's startup grant; its space's retained bytes and fixed cache as
+      // the load counts them (outside any grant).
+      const keeps = (kept: readonly Grant[]): WaitingHoldings => ({
+        grants: [
+          funding.transport,
+          ...funding.work,
+          ...kept,
+          ...(startup === undefined ? [] : [startup]),
+        ],
+        retainedInput: () => (space?.stats.retainedBytes ?? 0) + FIXED_CACHE_BYTES,
+      });
+      // Owner work beside what the import keeps, which it reports: served before ordinary
+      // admissions, and bounded by what it keeps (#71 r9 review P1 2: queued behind an admission
+      // waiting for the import's own grants, neither could ever go). A bound that can never hold
+      // it refuses at once (typed).
+      const reserveCheck = async (bytes: number, kept: readonly Grant[]) => {
         const checking = holderChain(governor, "snapshot publication check");
         try {
           check.push(
             await governor.admit({
               label: "snapshot publication check",
-              minimumBytes: checkBytes,
+              minimumBytes: bytes,
               spillable: false,
               signal,
               holdsCredit: checking,
-              holdings: () => ({ grants: [funding.transport, ...funding.work] }),
+              holdings: () => keeps(kept),
             }),
           );
         } finally {
           checking.close();
         }
+      };
+      try {
+        await path.close();
+        await reserveCheck(ROOT_SLOT_MAX_BYTES, []);
         rootBefore = await rootSequence(session);
+        // Nothing reads a slot again before a publish is attempted: the common path holds the
+        // reserve only for the reads.
+        releaseCheck();
         const currentLsn = path.appliedLsn;
         await spill.sweep();
         archive = await spoolSnapshotInput(
@@ -274,23 +399,20 @@ export async function openNativeOwnerEngine(
             replace: true,
             // The spill credit is a registered permanent holding (counted by every bound).
             permanentBytes: () => spillCredit.held,
-            beforePublish: (rootBytes) => {
-              const need = rootBytes + ROOT_SLOT_OVERHEAD - checkHeld();
-              if (need > 0) {
-                const more = governor.tryAdmit({
-                  label: "snapshot publication check",
-                  minimumBytes: need,
-                  spillable: false,
-                });
-                if (more === null)
-                  throw new MemoryAdmissionError("snapshot publication check", need, 0);
-                check.push(more);
-              }
-              // The check is funded: the publish call follows.
-              publication = "attempted";
+            beforePublish: async (_rootBytes, kept) => {
+              // Again, now beside the load's own grant too. Refused, the old database stands.
+              const need = ROOT_SLOT_MAX_BYTES - checkHeld();
+              if (need > 0) await reserveCheck(need, kept);
             },
-            afterPublish: () => {
-              publication = "acknowledged";
+            durableWrite: {
+              attempting: () => {
+                publication = "attempted";
+              },
+              durable: () => {
+                publication = "acknowledged";
+                // Durable: no slot is read to decide it.
+                releaseCheck();
+              },
             },
             // The check grant is the import's too (#71 r9 review P1 3: left out, a retry one byte
             // over budget waited instead of being refused).
@@ -304,7 +426,7 @@ export async function openNativeOwnerEngine(
           },
         );
       } catch (error) {
-        failure = { error };
+        faults.load = { error };
       } finally {
         try {
           try {
@@ -312,12 +434,6 @@ export async function openNativeOwnerEngine(
           } finally {
             await spill.sweep();
           }
-        } catch (error) {
-          cleanupFailure = { error };
-          operations.fatal = true;
-          operations.fatalError = error;
-        } finally {
-          // Publication failure is indeterminate. Read physical slots; never keep the old path.
           // What an import that failed before its spool finished no longer needs is released
           // before the reopen, so recovery fits where the old owner did (#71 r7 P2): spool credit
           // the spool never took, and input it never read (its transport payload; a spool that
@@ -326,70 +442,39 @@ export async function openNativeOwnerEngine(
             for (const grant of funding.work) grant.close();
             await source[Symbol.asyncIterator]().return?.();
           }
-          try {
-            // What the import still holds is held through this reopen's waits (#71 r6 P1), and
-            // its cancellation ends a wait there, never a reopen that fits at once (`waitOnly`).
-            await reopen([funding.transport, ...funding.work, ...check], signal);
-          } catch (error) {
-            // The reopen was withdrawn by the cancellation, refused for memory (at once, by its
-            // precheck, or in its wait), or failed (a storage fault): what the caller is told
-            // follows what the store holds, not the acknowledgement (one may be lost after a durable
-            // publish; #71 r8 P1). Published: the typed 53200 saying so, whatever ended the reopen.
-            // Unpublished: the caller's own reason when it cancelled, else the refusal or the fault
-            // itself (a bare storage error always means the old database stands). Unknown (the
-            // deciding read failed): `ImportOutcomeUnknownError` with that error (#71 r9 review
-            // P1 1: never a bare storage error).
-            let ended: unknown;
-            const cancelled = signal.aborted && error === signal.reason;
-            const memory = (error as { sqlState?: unknown } | null)?.sqlState === "53200";
-            // How far publication got decides what is read: nothing when it was never tried
-            // (the old database stands) or was acknowledged (it is durable); the root slots only
-            // when an attempt's acknowledgement was lost (#71 r9 review P1 1 and P2).
-            const decided =
-              publication === "none"
-                ? false
-                : publication === "acknowledged"
-                  ? true
-                  : await published(session, rootBefore);
-            if (decided === true)
-              ended = publishedUnopened(
-                error,
-                cancelled ? "cancelled" : memory ? "memory" : "failed",
-              );
-            else if (decided === false)
-              ended = (cancelled || memory) && signal.aborted ? signal.reason : error;
-            // Neither the acknowledgement nor the slots can say: the deciding read's error, or for
-            // a storage fault in the reopen that fault (the slots read through the same store).
-            else
-              ended = new ImportOutcomeUnknownError({
-                cause: cancelled || memory ? decided.unknown : error,
-              });
-            operations.fatal = true;
-            operations.fatalError = ended;
-            recoveryFailure = { error: ended };
-          } finally {
-            for (const grant of check) grant.close();
-          }
+        } catch (error) {
+          faults.cleanup = { error };
+        }
+        // A lost acknowledgement is decided from the slots now, while the check's reserve funds
+        // the read; the reserve is released before the reopen, which needs what the old owner did
+        // (lead ruling 2026-11-30: held only from the attempt to the outcome).
+        if (publication === "attempted") slots = await published(session, rootBefore);
+        releaseCheck();
+        try {
+          // Never the old path. What the import still holds is held through this reopen's waits
+          // (#71 r6 P1), and its cancellation ends a wait there, never a reopen that fits at once
+          // (`waitOnly`).
+          await reopen([funding.transport, ...funding.work], signal);
+        } catch (error) {
+          faults.reopen = { error };
+        } finally {
+          releaseCheck();
         }
       }
-      // Native publication is atomic. A recovered new identity proves that this
-      // import committed, even if a post-publication I/O or cancellation rejected.
-      if (recoveryFailure !== undefined)
-        throw recoveryFailure.error instanceof Error
-          ? recoveryFailure.error
-          : new Error("Native snapshot recovery failed", { cause: recoveryFailure.error });
-      if (cleanupFailure !== undefined)
-        throw cleanupFailure.error instanceof Error
-          ? cleanupFailure.error
-          : new Error("Snapshot scratch cleanup failed", { cause: cleanupFailure.error });
-      // The old database recovered: nothing was published. A caller that cancelled gets its own
-      // reason, whatever else failed beside it (#71 r8 P2: a publish refused as it cancelled).
-      if (failure !== undefined && path.databaseId === previousId) {
-        if (signal.aborted) throw signal.reason;
-        throw failure.error instanceof Error
-          ? failure.error
-          : new Error("Native snapshot load failed", { cause: failure.error });
+      // What the reopened store holds, when it reopened: a new identity is this import's.
+      const answer = importAnswer({
+        publication,
+        slots,
+        reopened: faults.reopen === undefined ? path.databaseId !== previousId : null,
+        faults,
+        signal,
+      });
+      if (answer.fatal) {
+        operations.fatal = true;
+        operations.fatalError = answer.cancelled === true ? signal.reason : answer.error;
       }
+      if (answer.cancelled === true) throw signal.reason;
+      if (answer.error !== undefined) throw answer.error;
     },
   };
   try {

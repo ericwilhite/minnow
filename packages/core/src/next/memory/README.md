@@ -198,10 +198,21 @@ release.
   holder served, not lent) keeps only the pins still in it. An owner's figure is never more than
   its grants hold (`LentHoldings.retained`; test builds throw `OwnerFigureContractError`). A pin
   is counted whole beside a grant the statement keeps, even when its bytes lie inside that grant
-  (#71 r9 review P2, left open): the owner's report names a space and its accounts, not which
-  account holds which pinned bytes, and the engine's pins are not all inside the writer's
-  accounts (a reader hold can keep a grant of its own, `write/statement-view-pins.test.ts`), so
-  capping a pin at any account could count too little. The cost is a refusal FIFO would not make. Waiters that differ only in their pin
+  (#71 r9 review P2; a declared limit, lead ruling 2026-11-30): the owner's report names a space
+  and its accounts, not which account holds which pinned bytes, and the engine's pins are not all
+  inside the writer's accounts (a reader hold can keep a grant of its own,
+  `write/statement-view-pins.test.ts`), so capping a pin at any account could count too little.
+  The cost is an early refusal FIFO would not make, typed 53200, never an admission past the cap
+  (`memory/shared-grant-pin-limit.test.ts`). Per-account pin reports by owners are R* PR 4's. An
+  owner's figure is placed the same way (#71 r10 review P1 3): it says how much of the owner's
+  grants stays, not which of them, so it counts beside the grants the statement (or a queued
+  holder) keeps, as far as the owner's other open grants can hold it (`min(figure, outside)`), less
+  what its served work returned. Taking it out of a kept grant counted room that never came back:
+  an impossible request waited forever. Where the statement keeps the very account the figure lies
+  in, this refuses early, typed (a declared limit of the same kind; no SQL path keeps its writer's
+  account, `memory/owner-figure-placement.test.ts`). One owner is one set of grants, whatever
+  object reports it: two owners that share a grant stay two (keyed by the first grant, two owners
+  sharing a bookkeeping grant counted as one figure). Waiters that differ only in their pin
   share one walk; a pin changes only its bucket, step by step (`memory/serving-orders-generated.test.ts`
   checks the order against an exact oracle of the memory each request holds). Growth that never fits blocks every
   request behind it: the value is 0 or less. A `holdings`, `returns`, `owner` or `onLeave`
@@ -225,7 +236,12 @@ release.
   still calls every waiting statement's report on each pass, but its parts are memoized:
   - a view builds its pin set once (`SnapshotImpl.pinSet`);
   - a pin set's union is kept under its space's version (`ViewPinSpace`: the reader registry's
-    version plus the engine's state-pin version, both bumped on every change they cover);
+    version, the engine's state-pin version and the resident epoch, `write/resident-epoch.ts`,
+    each bumped on every change it covers). A reader hold's figure is kept only when it says it
+    moves with the resident epoch alone (`holdUntilOlderClose(…, "resident")`, every engine hold);
+    one read live (`"live"`, the default: a governor grant's held bytes) is read on every call, and
+    while one is registered no union is kept (#71 r10 review P2: a grant grown behind a kept
+    figure left a request waiting for room that could not come back);
   - the statement's bound is kept (`BoundMemo`) while the shared walk is equal by value to the
     last pass's and its own figures are the same: its grants, its pin and its owner's figure. A
     walk with a step judged beside what is held now (behind a holder that names nothing) is not
@@ -238,7 +254,8 @@ release.
   Test builds read every memoized figure again and throw on a difference
   (`MINNOW_VERIFY_CACHED_BYTES=1`, set for every Node Vitest suite and the regular browser build).
   They also walk each statement in full beside a shared walk or the direct total and throw on a
-  different bound, and hold every owner's figure to its grants. Two browser lanes turn this off with
+  different bound, on a kept bound's hit as on a miss (#71 r10 review P3: a hit returned before
+  the full walk), and hold every owner's figure to its grants. Two browser lanes turn this off with
   the cached-byte checks, to keep checksum work out of their timings: the export benchmark and the
   owner-reopen bundles (`vite.library.config.ts`). Nothing else is verified there.
 
@@ -263,18 +280,18 @@ inside one, under that pressure, an UPDATE beside the work's growth can fail wit
 kind, the statement holder with a grant of its own and a pin inside the owner's account beside the
 owner's queued work.
 
-| Holder (label)                                                                                                                       | Site                         | Chain          | Keeps while it waits                                                                                           | Reports (kind)                                                                                                                              | When served                               | The bound counts                                                                                                                                                                                                                                                     |
-| ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------- | -------------- | -------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `write index range` (a statement-bound view's cursor: its `view`, `readOwn()`, `current()`)                                          | write/range-cursor.ts        | writer         | its statement's holdings: the query's grants, every live view's pin, the writer's holdings                     | `holdings` from `SnapshotImpl.holdings` (`StatementImpl.waitingHoldings`): held grants and a lent owner                                     | keeps its scratch until the cursor closes | the statement's grants and pin until served, the writer by its one figure; the cursor itself is refused above its bound. A read snapshot's cursor never queues; every statement-bound view carries its statement's holdings (one without them is an invariant error) |
-| `migration/identity`                                                                                                                 | owner/catalog-migration.ts   | writer         | its statement's holdings: the writer's, every live view's pin                                                  | `holdings` (`Statement.waitingHoldings`): held grants and a lent owner                                                                      | keeps its scan grant until the scan ends  | as the cursor                                                                                                                                                                                                                                                        |
-| `native root step`                                                                                                                   | owner/native-root-credits.ts | writer         | the root's retained base (its metadata, source, rules and parameters grants) and its statement's holdings      | `holdings` (the boundary's `holdings` plus the root's grants): held grants and a lent owner; inside a preparation it is forwarded unchanged | its growth moves into the root's grants   | the root's grants, the statement's, the writer by its figure                                                                                                                                                                                                         |
-| `complete grow …` (the writer's own work: a flush's, a merge's)                                                                      | write/credits.ts `#growTo`   | writer         | the writer's accounts                                                                                          | `owner` (`writerHoldings`) and `returns` (each account above its floor): owner work                                                         | returns what `returns` names              | the owner once by its figure, what each served job returns                                                                                                                                                                                                           |
-| `complete grow …` (a statement's step; in native command mode its step grows as owner work, bounded by the native compound precheck) | write/credits.ts `#growTo`   | writer         | the statement's holdings (the executing query's, with the writer's lent)                                       | `holdings`: held grants and a lent owner                                                                                                    | keeps what it grows                       | as the cursor                                                                                                                                                                                                                                                        |
-| `write owner minimum` (open with owner holdings)                                                                                     | write/credits.ts `open`      | writer at open | the owner's permanent holdings (scratch control); inside an import's reopen, the import's funding too          | `holdings` naming the import's funding inside its reopen (held grants), else nothing: permanent only; its precheck counts that funding      | keeps its minimum for the path's life     | permanent holdings, as every bound does, and the funding named                                                                                                                                                                                                       |
-| `portable snapshot load` (with retained input)                                                                                       | write/snapshot-load.ts       | owner          | its retained input, outside any grant it names, less the owner's spill credit (a registered permanent holding) | `holdings` with `retainedInput` = the retained bytes (in no owner): kept bytes                                                              | keeps its step until the load ends        | the retained bytes until served                                                                                                                                                                                                                                      |
-| `shared scratch control`                                                                                                             | owner/native-boot.ts         | owner          | the open write path's holdings                                                                                 | `holdings` with the writer lent: held grants and a lent owner                                                                               | permanent once served                     | the writer by its figure                                                                                                                                                                                                                                             |
-| `native owner startup`                                                                                                               | owner/native.ts              | owner          | the owner's scratch control (a permanent holding); inside an import, its funding too (transport, spool credit) | `holdings` naming the import's funding inside its reopen (held grants), else nothing: permanent only                                        | released after open                       | permanent holdings and the funding named                                                                                                                                                                                                                             |
-| `snapshot publication check`                                                                                                         | owner/native.ts              | owner          | the import's funding (transport, spool credit)                                                                 | `holdings` naming that funding (held grants)                                                                                                | held through the reopen                   | the funding named                                                                                                                                                                                                                                                    |
+| Holder (label)                                                                                                                       | Site                         | Chain          | Keeps while it waits                                                                                                                                                                    | Reports (kind)                                                                                                                              | When served                                                                          | The bound counts                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `write index range` (a statement-bound view's cursor: its `view`, `readOwn()`, `current()`)                                          | write/range-cursor.ts        | writer         | its statement's holdings: the query's grants, every live view's pin, the writer's holdings                                                                                              | `holdings` from `SnapshotImpl.holdings` (`StatementImpl.waitingHoldings`): held grants and a lent owner                                     | keeps its scratch until the cursor closes                                            | the statement's grants and pin until served, the writer by its one figure; the cursor itself is refused above its bound. A read snapshot's cursor never queues; every statement-bound view carries its statement's holdings (one without them is an invariant error) |
+| `migration/identity`                                                                                                                 | owner/catalog-migration.ts   | writer         | its statement's holdings: the writer's, every live view's pin                                                                                                                           | `holdings` (`Statement.waitingHoldings`): held grants and a lent owner                                                                      | keeps its scan grant until the scan ends                                             | as the cursor                                                                                                                                                                                                                                                        |
+| `native root step`                                                                                                                   | owner/native-root-credits.ts | writer         | the root's retained base (its metadata, source, rules and parameters grants) and its statement's holdings                                                                               | `holdings` (the boundary's `holdings` plus the root's grants): held grants and a lent owner; inside a preparation it is forwarded unchanged | its growth moves into the root's grants                                              | the root's grants, the statement's, the writer by its figure                                                                                                                                                                                                         |
+| `complete grow …` (the writer's own work: a flush's, a merge's)                                                                      | write/credits.ts `#growTo`   | writer         | the writer's accounts                                                                                                                                                                   | `owner` (`writerHoldings`) and `returns` (each account above its floor): owner work                                                         | returns what `returns` names                                                         | the owner once by its figure, what each served job returns                                                                                                                                                                                                           |
+| `complete grow …` (a statement's step; in native command mode its step grows as owner work, bounded by the native compound precheck) | write/credits.ts `#growTo`   | writer         | the statement's holdings (the executing query's, with the writer's lent)                                                                                                                | `holdings`: held grants and a lent owner                                                                                                    | keeps what it grows                                                                  | as the cursor                                                                                                                                                                                                                                                        |
+| `write owner minimum` (open with owner holdings)                                                                                     | write/credits.ts `open`      | writer at open | the owner's permanent holdings (scratch control); inside an import's reopen, the import's funding too                                                                                   | `holdings` naming the import's funding inside its reopen (held grants), else nothing: permanent only; its precheck counts that funding      | keeps its minimum for the path's life                                                | permanent holdings, as every bound does, and the funding named                                                                                                                                                                                                       |
+| `portable snapshot load` (with retained input)                                                                                       | write/snapshot-load.ts       | owner          | its retained input, outside any grant it names, less the owner's spill credit (a registered permanent holding)                                                                          | `holdings` with `retainedInput` = the retained bytes (in no owner): kept bytes                                                              | keeps its step until the load ends                                                   | the retained bytes until served                                                                                                                                                                                                                                      |
+| `shared scratch control`                                                                                                             | owner/native-boot.ts         | owner          | the open write path's holdings                                                                                                                                                          | `holdings` with the writer lent: held grants and a lent owner                                                                               | permanent once served                                                                | the writer by its figure                                                                                                                                                                                                                                             |
+| `native owner startup`                                                                                                               | owner/native.ts              | owner          | the owner's scratch control (a permanent holding); inside an import, its funding too (transport, spool credit)                                                                          | `holdings` naming the import's funding inside its reopen (held grants), else nothing: permanent only                                        | released after open                                                                  | permanent holdings and the funding named                                                                                                                                                                                                                             |
+| `snapshot publication check`                                                                                                         | owner/native.ts              | owner          | the import's funding (transport, spool credit) and the owner's startup grant; at the publish attempt the load's grant too; the space's retained bytes and fixed cache outside any grant | `holdings` naming those (held grants, with `retainedInput`)                                                                                 | released after the baseline read; again on the acknowledgement, or before the reopen | what it names                                                                                                                                                                                                                                                        |
 
 `exec/preparation.ts` forwards its caller's holder growth (its report included) and adds its
 statement's holdings (`besides`) only to a request that names no `holdings` of its own: an
@@ -292,20 +309,20 @@ the import got:
   grants start at about 1 MiB, 1.1 MiB and 1 KiB; the reopen's checks see 1 KiB, 0 and 0).
 - **Its spool finished:** the spool holds its copy and source credit until the reopen ends.
 
-The publication check is funded like any other reopen memory (#71 r8 review P2). Once the old path
-has closed, a `snapshot publication check` grant is admitted for the larger stored root slot. It
-is grown to the new root's size before that root is published (`SnapshotLoadOptions.beforePublish`);
-if it cannot grow at once, the import is refused before publication. The grant is held through the
-reopen, so reading a valid slot never goes past the cap. It is admitted as owner work beside the
-import's own funding, which it reports (`holdsCredit`, `holdings`): it never queues behind an
-admission that waits for the import's own grants (#71 r9 review P1 2), and the load reports it
-among what it keeps (P1 3).
-
-One exception remains: a slot torn by an interrupted publish has no decoded root to size from, and
-reading it materializes it whole (at most 1 MiB beyond `ROOT_SLOT_OVERHEAD`, the adapters' slot
-limit) beyond the check's credit (#71 r9 review P2, left open: bounding it needs a slot-sequence read
-the IndexedDB adapter cannot do without loading the slot, or funding that maximum for every import).
-The slots are read only when a publish was attempted and its acknowledgement was lost.
+The root-slot reads that decide an import's outcome are funded like any other reopen memory (#71 r8
+review P2), for the most a slot holds, torn or not (`ROOT_SLOT_MAX_BYTES`: 1 MiB of root beyond
+`ROOT_SLOT_OVERHEAD`, every adapter's limit; lead ruling 2026-11-30: a torn slot has no decoded
+root to size from). Once the old path has closed, a `snapshot publication check` grant of that size
+is admitted as owner work beside the import's own funding, which it reports (`holdsCredit`,
+`holdings`): a cap too small for it refuses the import there, typed, and it never queues behind an
+admission that waits for the import's own grants (#71 r9 review P1 2). It funds the baseline read
+and is released. It is taken again just before the root is published
+(`SnapshotLoadOptions.beforePublish`), the same way and now beside the load's own grant too: it
+waits while what the import keeps stays held, served before ordinary admissions, and a bound that
+can never hold it refuses the import there, before publication, typed. The load reports it among
+what it keeps (P1 3), and it is released on the acknowledgement. When the acknowledgement is lost, the slots are read at once, inside it, and it
+is released before the reopen. So the common path holds it only for the reads, and every slot read
+stays inside the cap.
 
 Cancellation ends a reopen wait, never an admission that fits (`waitOnly`, `AdmitOptions.endsWaitOnly`;
 lead ruling 2026-11-30). The governor decides at the moment the abort arrives, with no timer:
@@ -314,31 +331,40 @@ lead ruling 2026-11-30). The governor decides at the moment the abort arrives, w
 - one served before the abort arrives is kept;
 - one still queued when it arrives is withdrawn with the caller's reason.
 
-What the caller gets is decided from how far publication got (#71 r9 review P1 1, P2): never
-attempted (the old database stands; nothing is read), acknowledged (durable, storage/contract.ts
-guarantee 1; nothing is read), or attempted without an acknowledgement (which may be lost after a
-durable write). Only then the root slots decide: their sequence, compared with the one read before
-the load. This holds whatever ended the reopen: withdrawn by the cancellation, refused for memory
-(at once by its precheck, or in its wait), or failed (a storage fault):
+What the caller gets is decided by one function (`owner/native.ts` `importAnswer`; #71 r10
+review P1 1), which every fault after the root write was called reaches: the load's, the
+cleanup's and the reopen's. It decides from how far publication got (#71 r9 review P1 1, P2):
+never attempted (the old database stands; nothing is read), acknowledged (durable,
+storage/contract.ts guarantee 1; nothing is read), or attempted without an acknowledgement (which
+may be lost after a durable write). The marks are set at the store's own boundary, immediately
+around its root write (`PublishChange.durableWrite`; #71 r10 review P1 2: set around the space's
+whole publish, a metadata fault before the write read as an attempt, one after it as
+unacknowledged). After an attempt, the reopened store's identity decides, else the root slots: one
+readable slot holding a newer sequence than the one read before the load proves publication,
+whatever the other does (#71 r10 review P2); both read and neither newer, it did not. This holds
+whatever ended the reopen (withdrawn by the cancellation, refused for memory, or a storage fault)
+and when the cleanup failed:
 
 - **Unchanged (nothing published):** the import rejects with the caller's own abort reason when it
   cancelled, else with the memory refusal. The old data stays. The owner keeps serving it when
   the reopen fits at once; otherwise it steps down unopened. The next call on that connection then
   fails with `OwnerUnreachableError` (`MINNOW_OWNER_UNREACHABLE`), whose message says to reconnect.
   Reconnecting starts a new owner over the old database (`testing/import-step-down-host.test.ts`).
-- **Advanced (published):** the import succeeds when the reopen fits. Otherwise it ends at once
-  with SQLSTATE 53200 saying the snapshot was published, and a fresh open sees it; a storage fault
-  in the reopen is that refusal's `cause`.
+- **Advanced (published):** the import succeeds when the reopen fits and the cleanup finished.
+  Otherwise it ends at once with SQLSTATE 53200 saying the snapshot was published, and a fresh
+  open sees it; the reopen's or the cleanup's fault is that refusal's `cause` (#71 r10 review P1 1:
+  a cleanup fault was answered bare).
 - **Unknown (the deciding read failed):** the import rejects with `ImportOutcomeUnknownError`
-  (SQLSTATE 40003, `MINNOW_IMPORT_OUTCOME_UNKNOWN`), whose `cause` is the read's storage or memory
-  error, or the reopen's storage fault when that ended it. Its message says that opening the
+  (SQLSTATE 40003, `MINNOW_IMPORT_OUTCOME_UNKNOWN`), whose `cause` is the fault that prevented the
+  decision, even when the reopen failed too (#71 r10 review). Its message says that opening the
   database again shows which database is live (#71 r8 review P1, #71 r9 review P1 1).
 
-A publish that fails as the caller cancels is answered with the caller's reason once recovery
-proves the old database is still the one stored (#71 r8 review P2). A storage fault in the reopen
-of an unpublished import is answered as itself, cancelled or not: a bare storage error from an
-import always means the old database stands
-(`testing/snapshot-import-matrix.test.ts`, `testing/snapshot-import-abort-steps.test.ts`).
+A caller that cancelled where the old database is shown to stand gets its own reason, whatever
+else failed, the reopen among them (#71 r8 review P2, #71 r10 review P2). Otherwise the fault of an
+unpublished import is answered as itself, so a bare storage error from an import means the old
+database stands (`testing/import-outcome-decider.test.ts`, `testing/snapshot-import-matrix.test.ts`,
+`testing/snapshot-import-abort-steps.test.ts`). A fault in the reopen or the cleanup leaves the
+owner stepping down.
 
 Spill and recovery queue no holder growth of their own: spill draws on its scratch control,
 recovery runs inside the write owner minimum. An external holder that reports nothing
