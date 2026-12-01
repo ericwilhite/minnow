@@ -249,7 +249,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
             const result = run(...runArgs);
             return {
               ...result,
-              cleaned: Promise.resolve(result.cleaned ?? result.done).then(async () => {
+              cleaned: Promise.resolve(result.cleaned).then(async () => {
                 entered = true;
                 await barrier;
                 grant.close();

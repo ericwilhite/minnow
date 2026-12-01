@@ -59,8 +59,7 @@ async function cancelBeside(
   })();
   consume.catch(() => undefined);
   const settledOf = () => {
-    const settled = run.settled?.();
-    if (settled === undefined) throw new Error("a native execution has settled()");
+    const settled = run.settled();
     return settled;
   };
   try {

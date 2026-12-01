@@ -83,6 +83,11 @@ class ToyExecution implements Execution {
       this.results.offer({ payload, requiresLsn: 0, free: () => this.grant.free(bytes) });
     this.results.end();
   }
+  /** Holds nothing beyond its completions: retired once they settle. */
+  settled(): Promise<void> {
+    return Promise.allSettled([this.executed, this.delivered]).then(() => undefined);
+  }
+
   cancel(reason?: unknown): void {
     this.abort.abort(reason);
     this.results.cancel(reason);

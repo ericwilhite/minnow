@@ -194,7 +194,7 @@ it.each(seedsFor("next-executor-memory-step", [0xc433, 0xc434]))(
                 // The resource fence, not the outcome, returns the memory: a read the cancel
                 // left in flight (between decode and delivery) still holds it after `executed`
                 // rejects (#83 round 3, the lead's ruling: `executed` does not wait for it).
-                await execution.settled?.();
+                await execution.settled();
                 pin.release();
                 activeExecutions--;
               }

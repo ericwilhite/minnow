@@ -11193,6 +11193,44 @@ export const LIVE_RUNTIME_REACH = [
   "zero charges",
 ] as const;
 
+/**
+ * #83 round 3 review (next/testing/parked-read-outcome.test.ts): a cancelled statement whose read
+ * is parked, by the read's kind, the consumer, the transaction and the abort reason. A kind is
+ * reached once its case parked and every law held; the law states once a case checked them.
+ */
+export const PARKED_READ_OUTCOME_REACH = [
+  "parked selection",
+  "parked backend",
+  "parked payload",
+  "parked payloadBackend",
+  "parked cursorSizing",
+  "parked cursorExecution",
+  "parked index",
+  "parked point",
+  "parked dictionary",
+  "parked fts",
+  "parked prefix",
+  "parked command",
+  "parked insertSelect",
+  "parked updateFrom",
+  "parked deleteIn",
+  "parked insertConflict",
+  "parked createIndex",
+  "parked sortSpill",
+  "parked joinSpill",
+  "parked aggregateSpill",
+  "ordinary consumer",
+  "live consumer",
+  "autocommit write",
+  "explicit transaction write",
+  "error reason",
+  "primitive reason",
+  "outcome rejected while parked",
+  "no execution at the parked read",
+  "retired at zero after release",
+  "original data after reopen",
+] as const;
+
 export const LIVE_ROW_VALUE_REACH = [
   "retained previous rows",
   "composite notices",

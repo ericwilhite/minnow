@@ -1617,6 +1617,8 @@ export class QueryExecution implements Execution {
   #draining = false;
   #async = false;
   #settling = false;
+  /** The statement's end (the DML completion point) has begun (`#finish`). */
+  #ending = false;
   /** Every runtime this execution made (a preparation restart makes another). */
   readonly #runtimes: QueryRuntime[] = [];
   #delivered = false;
@@ -1670,9 +1672,10 @@ export class QueryExecution implements Execution {
         this.#delivered = true;
         this.#sink?.discard(error);
         // A cancelled row reader may still be filling a result-owned backing allocation.
-        // Producer cleanup fences its borrowed IO; frame credit alone cannot retire it.
+        // Producer cleanup fences its borrowed IO; frame credit alone cannot retire it. Not the
+        // outcome: a cancelled one no longer waits for the producer (#83 round 4).
         if (this.#sink?.ownsPartialResult || this.#modifySpool || this.#runtime?.modification)
-          await this.executed.catch(() => undefined);
+          await this.#producerSettled();
         await this.#modifySpool?.close();
         await this.#runtime?.modification?.close?.();
         this.#result?.close();
@@ -1753,11 +1756,20 @@ export class QueryExecution implements Execution {
     return fence;
   }
 
-  async #retire(): Promise<void> {
+  /** The producer has stopped and every runtime it opened has closed (its reads included):
+   * what `settled()` waits for but the delivery, which waits for this. */
+  async #producerSettled(): Promise<void> {
     await launches.get(this)?.catch(() => undefined);
     // A queued launch can install its program after settled() was first requested.
     await producers.get(this)?.catch(() => undefined);
     await this.executed.catch(() => undefined);
+    await sizingSettled(this.#controller.signal);
+    for (const runtime of this.#runtimes)
+      await Promise.resolve(runtime.closing).catch(() => undefined);
+  }
+
+  async #retire(): Promise<void> {
+    await this.#producerSettled();
     await this.delivered.catch(() => undefined);
     await sizingSettled(this.#controller.signal);
     // A cancelled execution's outcome settles once its close waits for a read in flight
@@ -1793,7 +1805,16 @@ export class QueryExecution implements Execution {
     this.#runtime?.abort(error);
     this.#sink?.discard(error);
     this.results.cancel(reason);
-    if (this.#state === "running") this.#state = "cancelled";
+    if (this.#state === "running") {
+      this.#state = "cancelled";
+      // The outcome is the caller's at once, whatever read the producer is still waiting on:
+      // the producer, its grants and its reads stay alive for retirement (`settled()`), which
+      // still waits for them (#83 round 3 review, P1: a producer awaiting an indexed row read, a
+      // point fetch, a dictionary probe or a physical scan read kept `executed` pending until
+      // the read answered, also while a write drains its rows). Not once its statement's end has
+      // begun: that is the write's completion point, and it reports its own outcome.
+      if (!this.#ending) this.#reject(error);
+    }
   }
 
   #start(grant: Grant, program: Program): void {
@@ -2038,7 +2059,13 @@ export class QueryExecution implements Execution {
                     throw error;
                   }
                 })
-                .then(() => this.request.statement?.end(this.#controller.signal))
+                .then(() => {
+                  // Cancelled while the rows drained: its outcome has been reported; the
+                  // statement does not end.
+                  this.#controller.signal.throwIfAborted();
+                  this.#ending = true;
+                  return this.request.statement?.end(this.#controller.signal);
+                })
                 .finally(() => this.request.rowRules?.close());
             });
       if (cleanup instanceof Promise) {

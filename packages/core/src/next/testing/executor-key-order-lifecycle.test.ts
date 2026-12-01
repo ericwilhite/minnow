@@ -224,16 +224,30 @@ it.each([
           // Every opened cursor closes at once on cancel: the sizing cursor too, while its
           // pending index call is still in flight.
           expect(closes, "every opened cursor closes on cancel").toBe(opens);
-          let settled = false;
+          // The outcome is the caller's at once; the in-flight I/O keeps only the execution's
+          // retirement pending (the lead's ruling on #83: `executed` rejects promptly on cancel,
+          // `settled()` waits for the reads; this test asserted the reverse before round 4).
+          const seen = { rejected: false, retired: false };
           void execution.executed.catch(() => {
-            settled = true;
+            seen.rejected = true;
           });
-          await Promise.resolve();
-          expect(settled, "in-flight I/O must settle before execution cleanup").toBe(false);
+          void execution.settled().then(() => {
+            seen.retired = true;
+          });
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(seen.rejected, "the cancelled outcome is prompt").toBe(true);
+          // Retired only once everything it charged is back: a read still holding memory keeps
+          // it pending (a fetch gated after its load holds nothing by then).
+          if (seen.retired)
+            expect(
+              [governor.usedBytes, core.spill.bytesInUse],
+              "retired with nothing held",
+            ).toEqual([0, 0]);
           release?.();
         }
         const result = await Promise.allSettled([execution.executed, execution.delivered]);
         expect(result.every((r) => r.status === "rejected")).toBe(true);
+        await execution.settled();
         if (gatedRole === "sizing") {
           // Cancelled inside the sizing pass: its cursor closed on abort, its memory was held
           // until the gated index call settled, and no execution cursor ever opened.

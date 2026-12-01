@@ -110,6 +110,7 @@ export class StorageCore implements NextCore {
       snapshot.release();
       throw error;
     }
+    this.#track(execution);
     return { execution, release: () => snapshot.release() };
   }
   async execute(
@@ -163,6 +164,7 @@ export class StorageCore implements NextCore {
         sequenceSession: null,
         returning: "atCommit",
       });
+      this.#track(execution);
       try {
         const summary = await execution.executed;
         const receipt = await tx.commit(null);
@@ -181,6 +183,9 @@ export class StorageCore implements NextCore {
       } catch (error) {
         execution.cancel(error);
         await Promise.allSettled([execution.executed, execution.delivered]);
+        // Its reads end before the transaction rolls back (`settled()`: a cancelled outcome no
+        // longer waits for them).
+        await execution.settled();
         tx.rollback();
         throw error;
       }
@@ -197,6 +202,9 @@ export class StorageCore implements NextCore {
     } catch (error) {
       run.execution.cancel(error);
       await Promise.allSettled([run.execution.executed, run.execution.delivered]);
+      // A cancelled outcome no longer waits for its reads (`settled()` does): this adapter
+      // returns once the statement holds nothing, as its callers check.
+      await run.execution.settled();
       throw error;
     } finally {
       run.release();
@@ -307,7 +315,17 @@ export class StorageCore implements NextCore {
   async reopen(): Promise<void> {
     await this.harness.reopen();
   }
-  close(): Promise<void> {
+  /** Executions started here: a close waits for each to retire, as an owner's close waits for
+   * `Run.cleaned` (a cancelled execution's outcome no longer waits for its reads; its memory does,
+   * `Execution.settled()`). */
+  readonly #executions = new Set<Execution>();
+  #track(execution: Execution): Execution {
+    this.#executions.add(execution);
+    void execution.settled().finally(() => this.#executions.delete(execution));
+    return execution;
+  }
+  async close(): Promise<void> {
+    await Promise.allSettled([...this.#executions].map((execution) => execution.settled()));
     return this.harness.close();
   }
 }

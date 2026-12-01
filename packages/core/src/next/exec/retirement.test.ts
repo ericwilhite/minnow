@@ -16,7 +16,7 @@ import type { ChunkReads } from "./scan.js";
 const INT = { kind: "int32", bits: 32 } as const;
 const column = { name: "v", type: INT, nullable: false };
 function resourceFence(execution: Execution): Promise<void> {
-  return (execution.settled?.() ?? execution.delivered).catch(() => undefined);
+  return execution.settled().catch(() => undefined);
 }
 
 it.each(seedsFor("next-execution-retirement", [8850, 8851]))(

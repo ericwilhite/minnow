@@ -78,6 +78,7 @@ it.each(seedsFor("next-query-root-reuse", [0xb2e1, 0xb2e2]))(
             frame?.release();
             run.execution.cancel(new Error("generated frame-boundary cancel"));
             await Promise.allSettled([run.execution.executed, run.execution.delivered]);
+            await run.execution.settled();
             run.release();
             reach.reach("cancel after output");
             expect(registrations.length).toBe(3);
