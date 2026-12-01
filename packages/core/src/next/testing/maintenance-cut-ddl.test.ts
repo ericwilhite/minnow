@@ -1,0 +1,385 @@
+/**
+ * Every root cut chosen after an await validates what that cut's catalog requires (write/engine.ts
+ * `#cutAdmits`, `#nextRootIf`): a flush, merge, log recycle or stage that waits at its root
+ * selection while tables and indexes are created, altered and dropped publishes a root that
+ * carries every table root it changes with every index the cut's catalog names, or abandons and
+ * retries. #86's review (Astra): a flush of a dropped table whose selected catalog still required
+ * an index the flush never encoded threw in root assembly, and the flush loop kept that exception
+ * for every later write; a merge whose root no longer had its table handed an unowned run to the
+ * extent list.
+ *
+ * Law: format/manifest.ts "Checkpoints and replay" (a root's table carries every index its catalog
+ * has); access/write-path.ts `ExtentDeltaSink` (a new root reaches every extent it adds, checked
+ * at open by `verifyAtOpen`); memory/governor.ts and PostgreSQL's DDL semantics (committed DDL and
+ * rows are kept, a later write behaves as if the maintenance never overlapped).
+ *
+ * Generated: maintenance kind (flush, merge, recycle, stage) × the boundary it waits at (before or
+ * after its cut) × whether the maintained table has a secondary index × one to four catalog or row
+ * changes while it waits (drop, index, drop index or rename on the maintained table; index, drop or
+ * insert on a sibling). Afterwards: no write-path failure, an audit, rows and index probes match the
+ * model, and the same after a reopen (which cross-checks each root's extent list against a walk)
+ * and after one more write and reopen.
+ */
+import fc from "fast-check";
+import { expect, it, vi } from "vitest";
+import { createReach, MAINTENANCE_CUT_DDL_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import type { Snapshot } from "../access/snapshot.js";
+import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
+import type { WritePathImpl } from "../write/engine.js";
+import {
+  autocommit,
+  batch,
+  column,
+  Harness,
+  INT,
+  ints,
+  rowsOf,
+  rules,
+  tableInput,
+} from "../write/test-support.js";
+
+vi.setConfig({ testTimeout: 600_000 });
+
+const KINDS = ["flush", "merge", "recycle", "stage"] as const;
+const ACTIONS = [
+  "drop owner",
+  "index owner",
+  "drop index owner",
+  "rename owner",
+  "index sibling",
+  "drop sibling",
+  "insert sibling",
+] as const;
+type Action = (typeof ACTIONS)[number];
+
+const caseArb = fc.record({
+  kind: fc.constantFrom(...KINDS),
+  phase: fc.constantFrom("before" as const, "after" as const),
+  indexed: fc.boolean(),
+  actions: fc.array(fc.constantFrom(...ACTIONS), { minLength: 1, maxLength: 4 }),
+});
+type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
+
+interface Model {
+  readonly rows: Map<string, number[]>;
+  /** Secondary indexes (on `v`) by table name. */
+  readonly indexes: Map<string, string[]>;
+  ownerColumn: string;
+}
+
+async function create(path: WritePathImpl, name: string): Promise<number> {
+  let id = 0;
+  await autocommit(path, async (st) => {
+    id =
+      (
+        await st.changeCatalog({
+          kind: "createTable",
+          table: tableInput(name, [column("id", INT, false), column("v", INT)]),
+        })
+      ).id ?? 0;
+  });
+  return id;
+}
+
+const insert = (path: WritePathImpl, table: number, keys: readonly number[]) =>
+  autocommit(path, (st) => st.table(table).insert(batch(ints(keys), ints(keys)), null));
+
+function tableId(path: WritePathImpl, name: string): number | undefined {
+  return path.catalog.tableByName(name)?.id;
+}
+
+async function createIndex(path: WritePathImpl, table: string, name: string): Promise<void> {
+  const def = path.catalog.tableByName(table);
+  if (def === undefined) throw new Error(`no ${table}`);
+  await autocommit(path, async (st) => {
+    await st.changeCatalog({
+      kind: "createIndex",
+      index: {
+        name,
+        tableId: def.id,
+        columnIds: [def.columns[1]?.id ?? 0],
+        unique: false,
+        role: "secondary",
+      },
+    });
+  });
+}
+
+/** Applies `action` and records it in the model; false when it does not apply. */
+async function apply(path: WritePathImpl, model: Model, action: Action, step: number) {
+  const owner = model.rows.has("own");
+  const sibling = model.rows.has("sib");
+  switch (action) {
+    case "drop owner":
+    case "drop sibling": {
+      const name = action === "drop owner" ? "own" : "sib";
+      if (!model.rows.has(name)) return false;
+      const id = tableId(path, name) ?? 0;
+      await autocommit(path, (st) => st.changeCatalog({ kind: "dropTable", tableId: id }));
+      model.rows.delete(name);
+      model.indexes.delete(name);
+      return true;
+    }
+    case "index owner":
+    case "index sibling": {
+      const name = action === "index owner" ? "own" : "sib";
+      if (!model.rows.has(name)) return false;
+      const index = `${name}_v${String(step)}`;
+      await createIndex(path, name, index);
+      model.indexes.get(name)?.push(index);
+      return true;
+    }
+    case "drop index owner": {
+      const index = model.indexes.get("own")?.[0];
+      if (!owner || index === undefined) return false;
+      const def = path.catalog.tableByName("own");
+      const id = def?.indexes.find((entry) => entry.name === index)?.id ?? 0;
+      await autocommit(path, (st) => st.changeCatalog({ kind: "dropIndex", indexId: id }));
+      model.indexes.set("own", model.indexes.get("own")?.slice(1) ?? []);
+      return true;
+    }
+    case "rename owner": {
+      const def = path.catalog.tableByName("own");
+      if (!owner || def === undefined) return false;
+      const name = `value${String(step)}`;
+      await autocommit(path, (st) =>
+        st.changeCatalog({
+          kind: "alterTable",
+          tableId: def.id,
+          table: tableInput("own", [
+            { ...column("id", INT, false), id: def.columns[0]?.id ?? 0 },
+            { ...column(name, INT), id: def.columns[1]?.id ?? 0 },
+          ]),
+        }),
+      );
+      model.ownerColumn = name;
+      return true;
+    }
+    case "insert sibling": {
+      if (!sibling) return false;
+      const keys = [100 + step * 2, 101 + step * 2];
+      await insert(path, tableId(path, "sib") ?? 0, keys);
+      model.rows.get("sib")?.push(...keys);
+      return true;
+    }
+  }
+}
+
+async function probes(
+  view: Snapshot,
+  table: number,
+  index: number,
+  values: readonly number[],
+  h: Harness,
+) {
+  if (values.length === 0) return;
+  const grant = await h.governor.admit({
+    label: "cut probe",
+    minimumBytes: 64 * 1024,
+    spillable: true,
+  });
+  const keys = new KeyBatch(grant);
+  try {
+    encodeKeyBatch(
+      "equality",
+      [{ vector: ints(values), direction: "asc", nulls: "first" }],
+      { length: values.length, selection: null },
+      keys,
+    );
+    const output = {
+      probes: new Int32Array(values.length),
+      locators: new Float64Array(values.length),
+      count: 0,
+    };
+    await view.index(table, index).probe(keys, output);
+    expect(output.count, `index ${String(index)} finds every row`).toBe(values.length);
+  } finally {
+    keys.close();
+    grant.close();
+  }
+}
+
+async function check(path: WritePathImpl, model: Model, h: Harness, label: string) {
+  expect(path.failure, `${label}: the write path did not fail`).toBeNull();
+  await path.quiesce();
+  await h.space.audit();
+  const view = path.pin();
+  try {
+    for (const name of ["own", "sib"]) {
+      const def = view.catalog.tableByName(name);
+      const expected = model.rows.get(name);
+      expect(def === undefined, `${label}: ${name} dropped`).toBe(expected === undefined);
+      if (def === undefined || expected === undefined) continue;
+      const rows = (await rowsOf(view, def.id)).map((row) => Number(row[0])).sort((a, b) => a - b);
+      expect(rows, `${label}: ${name} rows`).toEqual([...expected].sort((a, b) => a - b));
+      const names = def.indexes
+        .filter((index) => index.id !== def.primaryKey)
+        .map((index) => index.name)
+        .sort();
+      expect(names, `${label}: ${name} indexes`).toEqual(
+        [...(model.indexes.get(name) ?? [])].sort(),
+      );
+      for (const index of def.indexes)
+        if (index.id !== def.primaryKey) await probes(view, def.id, index.id, expected, h);
+      if (name === "own")
+        expect(def.columns[1]?.name, `${label}: own's column`).toBe(model.ownerColumn);
+    }
+  } finally {
+    view.release();
+  }
+}
+
+for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
+  it(`maintenance at its cut keeps every table root its catalog requires (seed ${String(seed)})`, async () => {
+    const reach = createReach("maintenance cut DDL", MAINTENANCE_CUT_DDL_REACH);
+    await fc.assert(
+      fc.asyncProperty(caseArb, async (c) => {
+        reach.beginHistory();
+        let armed = false;
+        let entered!: () => void;
+        let resume!: () => void;
+        const atCut = new Promise<"cut">((resolve) => {
+          entered = () => resolve("cut");
+        });
+        const gate = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        const h = new Harness("strict", "sim", 4, undefined, {
+          logRecycleBytes: 1 << 30,
+          merges: { mode: "manual", fanIn: 2 },
+          rootSelectionBoundary: async (at, kind) => {
+            if (armed && at === c.phase && kind === c.kind) {
+              armed = false;
+              entered();
+              await gate;
+            }
+          },
+        });
+        let path = await h.open();
+        const model: Model = {
+          rows: new Map([
+            ["own", []],
+            ["sib", [21, 22]],
+          ]),
+          indexes: new Map([
+            ["own", []],
+            ["sib", []],
+          ]),
+          ownerColumn: "v",
+        };
+        try {
+          const own = await create(path, "own");
+          const sib = await create(path, "sib");
+          if (c.indexed) {
+            await createIndex(path, "own", "own_v");
+            model.indexes.get("own")?.push("own_v");
+          }
+          await insert(path, sib, [21, 22]);
+          for (const keys of [[1, 2, 3, 4], [5, 6, 7, 8], [9]]) {
+            await insert(path, own, keys);
+            model.rows.get("own")?.push(...keys);
+          }
+          await path.quiesce();
+          armed = true;
+          let work: Promise<unknown>;
+          switch (c.kind) {
+            case "merge":
+              work = path.runMaintenance();
+              break;
+            case "recycle":
+              work = path.recycleLog();
+              break;
+            case "flush": {
+              const extra = [10, 11, 12, 13, 14];
+              model.rows.get("own")?.push(...extra);
+              work = insert(path, own, extra).then(() => path.quiesce());
+              break;
+            }
+            case "stage":
+              work = (async () => {
+                const tx = await path.begin();
+                try {
+                  for (let n = 20; n < 60; n += 4) {
+                    const st = tx.statement({ rules });
+                    const ids = Array.from({ length: 4 }, (_, k) => 1000 + n + k);
+                    await st.table(own).insert(batch(ints(ids), ints(ids)), null);
+                    await st.end();
+                  }
+                } finally {
+                  tx.rollback();
+                }
+              })();
+              break;
+          }
+          work.catch(() => undefined);
+          const reached = await Promise.race([atCut, work.then(() => "done" as const)]);
+          armed = false;
+          // The changes run while the maintenance waits. Those that need the writer slot (held
+          // by a recycle or the staging transaction) queue until it ends.
+          let applied = 0;
+          const changes = (async () => {
+            for (const [step, action] of c.actions.entries())
+              if (await apply(path, model, action, step)) {
+                applied += 1;
+                reach.reach(`${c.kind} ${action.endsWith("owner") ? "owner" : "sibling"} change`);
+                if (action === "drop owner") reach.reach(`${c.kind} owner dropped`);
+              }
+          })();
+          let settled = false as boolean; // set by the callbacks below
+          void changes.then(
+            () => (settled = true),
+            () => (settled = true),
+          );
+          for (let k = 0; k < 2_000 && !settled; k++)
+            await new Promise((resolve) => setImmediate(resolve));
+          resume();
+          await changes;
+          await work;
+          if (reached === "cut" && applied > 0) reach.reach(`${c.kind} at ${c.phase}`);
+          if (path.maintenance.flushesCutMoved > 0) reach.reach("flush cut declined");
+          if (path.maintenance.mergesAbandoned > 0) reach.reach("merge abandoned");
+          await check(path, model, h, "after the changes");
+          path = await h.reopen();
+          await check(path, model, h, "after a reopen");
+          for (const name of ["own", "sib"]) {
+            const id = tableId(path, name);
+            if (id === undefined) continue;
+            await insert(path, id, [500]);
+            model.rows.get(name)?.push(500);
+          }
+          path = await h.reopen();
+          await check(path, model, h, "after a write and a reopen");
+          reach.reach("reopened");
+        } finally {
+          resume();
+          await h.close();
+        }
+        expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+      }),
+      {
+        seed,
+        numRuns: 48,
+        examples: PINNED.map((c) => [c]),
+      },
+    );
+    reach.assertReached();
+  });
+
+/** The review's two findings, and each kind with its owner dropped. */
+const PINNED: Case[] = [
+  // #86 finding 1: the sibling's unbuilt index holds the cut between the owner's new index and
+  // its DROP, so the selected catalog keeps the owner with an index this flush never encoded.
+  {
+    kind: "flush",
+    phase: "before",
+    indexed: false,
+    actions: ["index owner", "index sibling", "insert sibling", "drop owner"],
+  },
+  { kind: "flush", phase: "before", indexed: false, actions: ["index owner", "drop owner"] },
+  { kind: "flush", phase: "after", indexed: true, actions: ["drop owner"] },
+  { kind: "merge", phase: "before", indexed: false, actions: ["drop owner"] },
+  { kind: "merge", phase: "after", indexed: true, actions: ["drop owner"] },
+  { kind: "recycle", phase: "before", indexed: true, actions: ["drop owner", "insert sibling"] },
+  { kind: "stage", phase: "after", indexed: true, actions: ["index sibling", "drop owner"] },
+];

@@ -16,7 +16,7 @@ import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { createReach, WRITE_DELTA_OBSERVER_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
-import { ExtentSinkError, type WritePathImpl } from "./engine.js";
+import { ExtentSinkError, WritePathInvariantError, type WritePathImpl } from "./engine.js";
 import { yieldTask } from "./merge.js";
 import {
   rules,
@@ -1093,7 +1093,9 @@ it("an observer cannot retire an unlisted unpublished allocation", async () => {
     await autocommit(path, (s) => s.table(table).insert(batch(ints([1, 2, 3, 4])), null));
     await autocommit(path, (s) => s.table(table).insert(batch(ints([5])), null));
     await path.quiesce().catch(() => undefined);
-    expect(path.failure).toBeInstanceOf(RangeError);
+    // Surfaced typed (#86 r2): the space's RangeError is the failure's cause.
+    expect(path.failure).toBeInstanceOf(WritePathInvariantError);
+    expect(path.failure?.cause).toBeInstanceOf(RangeError);
     expect(path.failure?.message).toMatch(/retirement.*current\/new root difference/);
     expect(harness.space.root).toEqual(before);
   } finally {

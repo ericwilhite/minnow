@@ -229,6 +229,15 @@ for (const seed of seedsFor("next-refusal-flush-roots", [0x7f1, 0x7f2]))
             statement.rollback();
             tx.rollback();
           }
+          // The outcome this history chose, exactly (#86 review: a memory refusal where a cancel
+          // was intended, or a refusal where a commit was, must fail the history).
+          if (c.first === "commit") expect(refused, "the first transaction commits").toBeNull();
+          if (c.first === "cancel") {
+            expect(cancel.signal.aborted, "the cancel was sent").toBe(true);
+            expect(refused, "the first transaction is cancelled").toBe(cancel.signal.reason);
+          }
+          if (c.first === "cap")
+            expect(refused, "a refusal is the typed 53200").toMatchObject({ sqlState: "53200" });
           if (refused === null) {
             await (
               await tx.commit(null)
@@ -246,16 +255,11 @@ for (const seed of seedsFor("next-refusal-flush-roots", [0x7f1, 0x7f2]))
               await autocommit(path, (st) => st.table(table).insert(more.rows, null));
               model[t] = [...(model[t] ?? []), ...more.values];
             }
-          } else if (refused === cancel.signal.reason) reach.reach("cancelled");
-          else {
-            expect(refused, "a refusal is the typed 53200").toMatchObject({ sqlState: "53200" });
-            reach.reach("past the cap");
-          }
-          if (c.first !== "commit" && refused === null)
-            throw new Error("the first transaction was meant to be refused");
+          } else reach.reach(c.first === "cancel" ? "cancelled" : "past the cap");
           expect(await keysOf(path, tables), "a refused transaction wrote nothing").toEqual(
             sortedKeys(model),
           );
+          expect(await keysOf(path, [wide]), "the refused wide row is not there").toEqual([[]]);
 
           // The k-th flush from here pauses at its cut, and a write reaches table `target` there.
           if (seen < c.pauseAt) phase = "pause";
