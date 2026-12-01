@@ -13994,8 +13994,8 @@ export const HOLDER_GRANTS_REACH = [
   "the outer statement's grant in an owner's accounts while a statement keeps it",
   "a holder returns none of a grant another holder keeps",
   "the waiting statement's own grant in an owner's accounts",
-  // #71 r10 review P1 3: a figure placed beside the grants kept elsewhere refuses early there.
-  "a figure counted beside a grant kept elsewhere, early",
+  // #71 r11 review: a figure the owner places by account (`retainedIn`) is exact there.
+  "a figure placed by account over a grant kept elsewhere, exact",
 ] as const;
 
 /**

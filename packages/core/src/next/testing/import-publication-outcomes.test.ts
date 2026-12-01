@@ -114,8 +114,11 @@ for (const store of STORES)
         expect(result.message).toMatch(/published/);
         expect((result.cause as Error | undefined)?.message).toContain("root read failed");
       } else {
-        expect(result.sqlState).toBeUndefined();
-        expect(result.message).toContain("root read failed");
+        // Attempted, and the store shows nothing published: typed, the fault its cause (lead
+        // ruling 2026-12-01, #71 r11 review P2).
+        expect(result.name).toBe("ImportNotPublishedError");
+        expect(result.sqlState).toBe("58030");
+        expect((result.cause as Error | undefined)?.message).toContain("root read failed");
       }
     });
 

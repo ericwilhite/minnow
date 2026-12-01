@@ -5305,8 +5305,11 @@ acknowledgement, the reopened store's identity says, else the root slots read be
 one slot holding a newer root proves it, whatever the other slot does. Then:
 
 - **Nothing published:** the import rejects with the caller's own abort reason when it cancelled,
-  whatever else failed (the reopen among them); else with the fault itself. A bare storage error
-  from an import therefore means the old database stands.
+  whatever else failed (the reopen among them). Otherwise, after a publish was attempted (the
+  store refused it, or lost its reply and shows the old root), it rejects with
+  `ImportNotPublishedError` (code `MINNOW_IMPORT_NOT_PUBLISHED`), the store's fault as its `cause`;
+  before any attempt, with the fault itself. A bare storage error from an import therefore means no
+  publish was attempted, and the old database stands.
 - **Published:** it succeeds when the owner reopened and cleaned up. Otherwise it rejects with
   SQLSTATE 53200 saying the snapshot was published (the fault, the reopen's or the cleanup's, is
   its `cause`), and a fresh open sees it.

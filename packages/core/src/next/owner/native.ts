@@ -4,7 +4,7 @@ import type { StorageBackend, OwnerLease, StoreSession } from "../storage/contra
 import { DATA_ALIGN } from "../storage/contract.js";
 import { decodeRootSlot } from "../storage/root-slot.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import { ImportOutcomeUnknownError } from "./errors.js";
+import { ImportNotPublishedError, ImportOutcomeUnknownError } from "./errors.js";
 import {
   waitOnly,
   holderChain,
@@ -104,7 +104,8 @@ interface ImportAnswer {
  * - published: success when the owner reopened and cleaned up; else the typed 53200 saying it was
  *   published (`publishedUnopened`), the fault as its cause;
  * - not published: the caller's own reason when it cancelled, whatever else failed (#71 r8 P2,
- *   r10 review P2); else the fault itself, so a bare storage error means the old database stands;
+ *   r10 review P2); after an attempt, `ImportNotPublishedError` with the fault as its cause; else
+ *   (no attempt) the fault itself, so a bare storage error means no publish was attempted;
  * - unknown: `ImportOutcomeUnknownError` (40003), its cause what prevented the decision (the
  *   slots' read fault), even when the reopen failed too.
  *
@@ -145,6 +146,10 @@ function importAnswer(input: {
     const fault = faults.reopen ?? faults.load ?? faults.cleanup;
     if (fault === undefined) return { fatal };
     if (signal.aborted) return { cancelled: true, fatal };
+    // After an attempt, typed: the store failed as it published, and nothing was published (lead
+    // ruling 2026-12-01, #71 r11 review P2). A bare error means no publish was attempted.
+    if (publication !== "none")
+      return { error: new ImportNotPublishedError({ cause: fault.error }), fatal };
     return {
       error:
         fault.error instanceof Error

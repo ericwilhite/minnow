@@ -169,7 +169,9 @@ release.
   turn, so that counts as kept. The writer's growth names its holdings by the one figure it lends
   them by (`NativeGrantGroupOptions.owner`, the engine's `writerHoldings`): its accounts beyond its
   registered lifetime holding and the statement's pins inside them, counted once whether the
-  statement holds the turn or not, the loans inside them as loans; and of each account, what its
+  statement holds the turn or not, the loans inside the accounts it keeps beside the statement's
+  as loans (a loan in an account the statement keeps is the statement's; #71 r11 review P1: counted
+  twice, an impossible request waited forever); and of each account, what its
   work returns once served (`returns`: what it holds above the floors it keeps). Growth that fits
   is served and its work returns those bytes: per grant the most any served work names, never the
   sum. The writer's holdings, and any other grant a holder names, are free whole once the last
@@ -204,13 +206,36 @@ release.
   `write/statement-view-pins.test.ts`), so capping a pin at any account could count too little.
   The cost is an early refusal FIFO would not make, typed 53200, never an admission past the cap
   (`memory/shared-grant-pin-limit.test.ts`). Per-account pin reports by owners are R* PR 4's. An
-  owner's figure is placed the same way (#71 r10 review P1 3): it says how much of the owner's
-  grants stays, not which of them, so it counts beside the grants the statement (or a queued
-  holder) keeps, as far as the owner's other open grants can hold it (`min(figure, outside)`), less
-  what its served work returned. Taking it out of a kept grant counted room that never came back:
-  an impossible request waited forever. Where the statement keeps the very account the figure lies
-  in, this refuses early, typed (a declared limit of the same kind; no SQL path keeps its writer's
-  account, `memory/owner-figure-placement.test.ts`). One owner is one set of grants, whatever
+  owner's figure is placed by account when the owner says where it lies
+  (`LentHoldings.retainedIn`, #71 r11 review, lead ruling 2026-12-01): the figure less its share in
+  the grants the statement (or a queued holder) keeps, which count whole there, is what the owner
+  keeps beside them: exact. **The contract:** an owner whose grant a waiting statement or a queued
+  holder also keeps, beside other grants with bytes in them, places its figure (a figure alone
+  says how much of its grants stays, not which of them, and no single reading is right both when
+  it lies in the kept grant and when it lies elsewhere). TypeScript cannot say which grants a
+  statement will share, so test builds check it with the holder reports
+  (`MINNOW_REQUIRE_HOLDER_REPORTS`): the judged request is refused `OwnerPlacementRequiredError`
+  (SQLSTATE XX000). Production counts an unplaced figure beside the kept grants, as far as the
+  owner's other open grants hold it (`min(figure, outside)`, #71 r10 review P1 3: taken out of a
+  kept grant, it counted room that never came back and an impossible request waited forever):
+  never above what can come back. An owner whose every byte lies in kept grants needs no placement
+  (its figure can lie nowhere else). Either way less what its served work returned. No SQL path
+  keeps its writer's account, so the engine's writer never meets the contract
+  (`memory/owner-figure-placement.test.ts`, `memory/holder-grants-generated.test.ts`).
+  Bytes that move into an open grant (a carved or adopted grant that ends, `transferCredit`) judge
+  every waiter's bound again at once, and refuse one now above it (#71 r11 review P2: a waiter
+  keeping that grant waited until an unrelated wake; `memory/governor-r11.test.ts`,
+  `memory/serving-parent-generated.test.ts`). Only a refusal serves the waiters behind it: a move
+  between grants frees nothing, and credit an owner moves between its accounts mid-step stays its
+  own (a full drain there gave a writer's moved credit to queued holder growth, and its step went
+  round without progress). A move of idle credit drains as before.
+  A queued holder's owner's grants are read once a pass, guarded (#71 r11 review P3). While an
+  owner's own work waits as holder growth, the owner's accounts gain no ordinary memory: growth of
+  any grant is refused while anything is queued, a new admission queues behind it, a loan comes
+  from the reserve (its ordinary room unchanged), and the engine moves credit into the writer's
+  accounts only from its other accounts or from what the job itself was admitted with. So a queued
+  job never comes to need more than it could get, and no job is refused (the #77 r3 review's
+  question; `memory/job-owner-growth.test.ts`). One owner is one set of grants, whatever
   object reports it: two owners that share a grant stay two (keyed by the first grant, two owners
   sharing a bookkeeping grant counted as one figure). Waiters that differ only in their pin
   share one walk; a pin changes only its bucket, step by step (`memory/serving-orders-generated.test.ts`
@@ -360,9 +385,11 @@ and when the cleanup failed:
   database again shows which database is live (#71 r8 review P1, #71 r9 review P1 1).
 
 A caller that cancelled where the old database is shown to stand gets its own reason, whatever
-else failed, the reopen among them (#71 r8 review P2, #71 r10 review P2). Otherwise the fault of an
-unpublished import is answered as itself, so a bare storage error from an import means the old
-database stands (`testing/import-outcome-decider.test.ts`, `testing/snapshot-import-matrix.test.ts`,
+else failed, the reopen among them (#71 r8 review P2, #71 r10 review P2). Otherwise an import
+that attempted to publish answers `ImportNotPublishedError` (code `MINNOW_IMPORT_NOT_PUBLISHED`,
+SQLSTATE 58030 or its cause's), the store's fault as its `cause` (lead ruling 2026-12-01, #71 r11
+review P2), and one that never attempted answers the fault itself: a bare storage error from an
+import means no publish was attempted, and the old database stands (`testing/import-outcome-decider.test.ts`, `testing/snapshot-import-matrix.test.ts`,
 `testing/snapshot-import-abort-steps.test.ts`). A fault in the reopen or the cleanup leaves the
 owner stepping down.
 

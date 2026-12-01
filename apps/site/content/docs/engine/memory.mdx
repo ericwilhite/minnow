@@ -85,10 +85,11 @@ memory while it holds the writer turn) and beside the work served before it is r
 SQLSTATE 53200 at once. A result your application keeps open while it awaits its own write can
 therefore make that write wait until the result is released; aborting the write's signal ends the
 wait with an `AbortError`, and nothing of the write is kept. Two statements that each keep memory
-the other needs can still wait for each other until one is cancelled. Where a statement keeps
-memory that other work also reports keeping, the check counts it on both sides, so the statement
-may be refused with SQLSTATE 53200 earlier than it had to be. It is never left waiting for memory
-that cannot return.
+the other needs can still wait for each other until one is cancelled. Where a statement's
+snapshots keep memory inside an account another piece of work owns, the check counts it on both
+sides, so the statement may be refused with SQLSTATE 53200 earlier than it had to be. Apart from two statements waiting for
+each other, a statement is never left waiting for memory that cannot return: when the memory it
+could get falls below what it asks, it is refused at once.
 
 ## The buffer pool
 

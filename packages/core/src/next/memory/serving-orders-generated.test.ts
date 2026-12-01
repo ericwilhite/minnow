@@ -21,8 +21,8 @@
  * - R: a statement keeping `rHeld` and a snapshot pinning `rPins`; S: one keeping `sHeld`.
  *
  * With `listed`, the writer lists R's own account among its grants (`LentHoldings.grants`) while
- * its figure lies in W (#71 r10 review P1 3): R keeps that account whole, and the figure is no
- * evidence that it lies there, so it counts beside it.
+ * its figure lies in W (#71 r10 review P1 3): R keeps that account whole, and the writer places
+ * its figure in W (`retainedIn`, the placement contract), so it counts beside it, exactly.
  *
  * Once every finite holder has finished, a request is left waiting only in a knot (`leftWaiting`):
  * the first one waiting could be served if the others ended, and cannot fit beside what they keep.
@@ -171,6 +171,8 @@ async function replay(c: Case, bounded: boolean) {
     grants: c.listed && RH !== null ? [W, RH] : [W],
     pins: space,
     retained: (p) => Math.max(0, W.held - p),
+    // Its figure lies in W, placed by account (the contract once it lists R's account).
+    retainedIn: (grant, p) => (grant === W ? Math.max(0, W.held - p) : 0),
   };
   const b: LentHoldings | null =
     B === null ? null : { grants: [B], retained: (p) => Math.max(0, B.held - p) };

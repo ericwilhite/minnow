@@ -351,6 +351,15 @@ export interface LentHoldings {
    * (`NativeGrantGroupOptions.returns`).
    */
   retained(pinned: number): number;
+  /**
+   * The same figure, placed (#71 r11 review, lead ruling 2026-12-01): how many bytes of `grant`
+   * stay, at the same `pinned`. The amounts over `grants` sum to `retained(pinned)` (test builds
+   * throw `OwnerFigureContractError` otherwise). With it, the bound counts the owner's figure less
+   * its share in grants a statement or a queued holder keeps (counted whole there): exact. Without
+   * it, no figure says where it lies, and it counts beside those grants as far as the owner's other
+   * grants hold it (`min(figure, outside)`): never above what can come back, sometimes early.
+   */
+  retainedIn?(grant: Grant, pinned: number): number;
 }
 
 /** A queued holder as `Governor.#servable` reads it (`#holderSnapshot`). */
@@ -390,6 +399,9 @@ interface HolderSnapshot {
     pinned: number;
     value: number | { readonly error: unknown };
   };
+  /** Each queued holder's owner's grants, read once, guarded (`#holderSnapshot`): the walk reads
+   * these, never the owner's getter again (#71 r11 review P3). */
+  readonly ownerGrants: ReadonlyMap<LentHoldings, readonly Grant[]>;
   /** Every grant a queued holder names or its owner holds. */
   readonly covered: ReadonlySet<Grant>;
   /** The walks of the queue (`Governor.#walk`) for statements that add only their own grants. */
@@ -437,6 +449,15 @@ interface BucketState {
    * those, and taking it from them counted room that never returns).
    */
   readonly outside: number;
+  /** The loans inside those grants: only they can be loans in what the owner keeps (a loan in a
+   * grant kept elsewhere is that one's; #71 r11 review P1: counted twice, a request waited for
+   * room that never came back). */
+  readonly loansOut: number;
+  /** Its owner's share of its figure in the grants kept elsewhere, at `union` (`placedShare`),
+   * null when it does not place it. */
+  readonly share: number | null;
+  /** The same share at another union (the statement's own pin added: `#stepBound`). */
+  readonly shareAt: ((pinned: number) => number | null) | null;
   /** The owner still keeps its figure: lent to the statement, or a queued holder of it is left. */
   readonly live: boolean;
 }
@@ -682,8 +703,57 @@ function grantId(grant: Grant): number {
 
 /** What a bucket's owner keeps beside what is kept elsewhere: its figure, while live, as far as
  * its grants outside those can hold it, less the credit its served work returned. */
-function ownerKeeps(s: BucketState, figure: number): number {
-  return s.live ? Math.max(0, Math.min(figure, s.outside) - s.credit) : 0;
+function ownerKeeps(s: BucketState, figure: number, share: number | null = s.share): number {
+  if (!s.live) return 0;
+  // Placed by the owner (`LentHoldings.retainedIn`): its figure less its share in grants kept
+  // elsewhere. Else as far as its other grants can hold it.
+  const beside = share === null ? Math.min(figure, s.outside) : Math.min(figure - share, s.outside);
+  return Math.max(0, beside - s.credit);
+}
+
+/**
+ * An owner whose grant a waiting statement or a queued holder also keeps reported only its figure
+ * (lead ruling 2026-12-01, #71 r11 review): it must place it (`LentHoldings.retainedIn`), or the
+ * bound can only guess. Test builds (`REQUIRE_HOLDER_REPORTS`) refuse the request being judged
+ * with this; production counts the figure beside the kept grants (never above what can come
+ * back). SQLSTATE XX000.
+ */
+export class OwnerPlacementRequiredError extends Error {
+  readonly code = "MINNOW_OWNER_PLACEMENT_REQUIRED";
+  readonly sqlState = "XX000";
+  constructor(label: string) {
+    super(
+      `"${label}" is judged beside an owner that lists a grant kept elsewhere and does not place ` +
+        "its figure by account (LentHoldings.retainedIn)",
+    );
+    this.name = "OwnerPlacementRequiredError";
+  }
+}
+
+/** An owner's share of its figure in `grants` (each kept elsewhere), at `pinned`; null when it
+ * does not place its figure (`LentHoldings.retainedIn`) or the placement threw. With grants kept
+ * elsewhere and no placement, test builds throw `OwnerPlacementRequiredError` (the contract). */
+function placedShare(
+  owner: LentHoldings,
+  grants: readonly Grant[],
+  pinned: number,
+  label: string,
+  /** Bytes in the owner's other open grants: with none, the figure can only lie in `grants`. */
+  outside: number,
+): number | null {
+  if (owner.retainedIn === undefined) {
+    if (REQUIRE_HOLDER_REPORTS && grants.length > 0 && outside > 0)
+      throw new OwnerPlacementRequiredError(label);
+    return null;
+  }
+  try {
+    let share = 0;
+    for (const grant of grants)
+      share += Math.min(grant.held, Math.max(0, owner.retainedIn(grant, pinned)));
+    return share;
+  } catch {
+    return null;
+  }
 }
 
 /** What a bucket holds in a state (`#walk`): what its owner keeps (`ownerKeeps`), the loans inside
@@ -695,7 +765,7 @@ function bucketHolds(
   loans: number,
 ): { used: number; loaned: number } {
   const kept = ownerKeeps(s, figure);
-  return { used: kept + union, loaned: Math.min(loans, kept) };
+  return { used: kept + union, loaned: Math.min(s.loansOut, loans, kept) };
 }
 
 /**
@@ -852,6 +922,8 @@ function sameBuckets(a: readonly BucketState[], b: readonly BucketState[]): bool
       x.figure !== y.figure ||
       x.credit !== y.credit ||
       x.outside !== y.outside ||
+      x.loansOut !== y.loansOut ||
+      x.share !== y.share ||
       x.live !== y.live
     )
       return false;
@@ -1029,6 +1101,9 @@ class GrantImpl implements Grant {
       if (bytes > 0) parent.pendingGrowth = true;
       // Credit moved between grants: holder activity for the stall guard.
       this.governor.activity++;
+      // A waiter that keeps the parent keeps these bytes now: its bound may have dropped below
+      // what it asks (#71 r11 review P2: left waiting until an unrelated wake refused it).
+      if (bytes > 0) this.governor.creditMoved();
     } else this.governor.give(bytes);
   }
 
@@ -1318,6 +1393,7 @@ export class Governor implements MemoryGovernor {
    */
   #holderSnapshot(refuse: boolean): HolderSnapshot {
     const holders: HolderView[] = [];
+    const ownerGrantLists = new Map<LentHoldings, readonly Grant[]>();
     for (const request of [...this.#holders]) {
       if (!this.#holders.includes(request)) continue;
       let returns: readonly WorkReturn[] | null = null;
@@ -1376,7 +1452,7 @@ export class Governor implements MemoryGovernor {
       // `servableNow` it names no owner.
       if (owner !== null)
         try {
-          void owner.grants;
+          if (!ownerGrantLists.has(owner)) ownerGrantLists.set(owner, owner.grants);
         } catch (error) {
           if (refuse) {
             this.#refuseFaulted(request, error, "owner grants");
@@ -1391,8 +1467,7 @@ export class Governor implements MemoryGovernor {
       holders.push({ request, returns, owner, keeps, nameless });
     }
     const ownerGrants = new Set<Grant>();
-    for (const { owner } of holders)
-      for (const grant of owner?.grants ?? []) ownerGrants.add(grant);
+    for (const list of ownerGrantLists.values()) for (const grant of list) ownerGrants.add(grant);
     // Grants named by queued holders that no owner covers, with the number of holders holding each.
     const named = new Map<Grant, number>();
     for (const { returns } of holders)
@@ -1405,6 +1480,7 @@ export class Governor implements MemoryGovernor {
       holders,
       index,
       named,
+      ownerGrants: ownerGrantLists,
       covered,
       figure: { owner: null, pinned: 0, value: 0 },
       walks: new Map(),
@@ -1480,8 +1556,14 @@ export class Governor implements MemoryGovernor {
       const quiet = this.#quietTotals(snapshot, entry, own.lent, grants, request);
       if (VERIFY_BOUND_MEMO) {
         const walked = this.#walk(snapshot, entry, own.lent, grants, request);
+        // Compared and reported as counted bytes (used less loaned): a loan counted on one side
+        // only shows there.
         if (walked.used !== quiet.used || walked.loaned !== quiet.loaned)
-          throw new StaleBoundError(request?.label ?? "servableNow", quiet.used, walked.used);
+          throw new StaleBoundError(
+            request?.label ?? "servableNow",
+            quiet.used - quiet.loaned,
+            walked.used - walked.loaned,
+          );
       }
       return this.#most(
         { used: quiet.used + ownUsed, loaned: quiet.loaned + ownLoaned, idle: 0 },
@@ -1723,15 +1805,29 @@ export class Governor implements MemoryGovernor {
       for (const grant of new Set(grantsOf(lent, request?.label ?? "servableNow")))
         if (this.#open(grant)) {
           held += grant.held;
-          loans += grant.loan;
-          if (!ownGrants.includes(grant)) outside += grant.held;
+          // A loan in a grant the statement keeps is the statement's (`ownLoaned`).
+          if (!ownGrants.includes(grant)) {
+            outside += grant.held;
+            loans += grant.loan;
+          }
         }
       const value = this.#figure(snapshot, lent, union);
       if (typeof value !== "number")
         throw callbackFault(request?.label ?? "servableNow", "lent retained", value.error);
       if (VERIFY_BOUND_MEMO && value > held) throw new OwnerFigureContractError(value, held);
-      // At most what its grants the statement does not keep hold (`ownerKeeps`).
-      const kept = Math.min(value, outside);
+      // Placed by the owner: its figure less its share in the grants the statement keeps. Else at
+      // most what its grants the statement does not keep hold (`ownerKeeps`).
+      const share = placedShare(
+        lent,
+        [...new Set(grantsOf(lent, request?.label ?? "servableNow"))].filter(
+          (grant) => this.#open(grant) && ownGrants.includes(grant),
+        ),
+        union,
+        request?.label ?? "servableNow",
+        outside,
+      );
+      const kept =
+        share === null ? Math.min(value, outside) : Math.max(0, Math.min(value - share, outside));
       used += kept + union;
       loaned += Math.min(loans, kept);
     }
@@ -1768,9 +1864,9 @@ export class Governor implements MemoryGovernor {
           const union = single ? singleUnion : (unions?.[s.from] ?? s.union),
             figure = single ? singleFigure : (figures?.[s.from] ?? s.figure);
           const before = ownerKeeps(s, s.figure),
-            after = ownerKeeps(s, figure);
+            after = ownerKeeps(s, figure, s.shareAt === null ? s.share : s.shareAt(union));
           state.used += after + union - (before + s.union);
-          state.loaned += Math.min(loans, after) - Math.min(loans, before);
+          state.loaned += Math.min(s.loansOut, loans, after) - Math.min(s.loansOut, loans, before);
         }
       }
       if (step === undefined) break;
@@ -1847,6 +1943,9 @@ export class Governor implements MemoryGovernor {
   ): HolderWalk {
     const open = (grant: Grant): grant is GrantImpl => this.#open(grant);
     const label = request?.label ?? "servableNow";
+    // A queued holder's owner as the snapshot read it; the statement's lent owner, read guarded.
+    const grantsOfOwner = (owner: LentHoldings): readonly Grant[] =>
+      snapshot.ownerGrants.get(owner) ?? grantsOf(owner, label);
     let used = this.permanentBytes,
       loaned = 0;
     // One owner is one set of grants, whichever object reports it and in whatever order: two
@@ -1856,7 +1955,7 @@ export class Governor implements MemoryGovernor {
     const keyOf = (owner: LentHoldings): unknown => {
       let key = keys.get(owner);
       if (key === undefined) {
-        const ids = [...new Set(grantsOf(owner, label))].map(grantId);
+        const ids = [...new Set(grantsOfOwner(owner))].map(grantId);
         key =
           ids.length === 0 ? owner : ids.length === 1 ? ids[0] : ids.sort((x, y) => x - y).join();
         keys.set(owner, key);
@@ -1885,7 +1984,7 @@ export class Governor implements MemoryGovernor {
       const key = keyOf(owner);
       if (binOf.has(key)) return;
       let loans = 0;
-      for (const grant of new Set(grantsOf(owner, label))) if (open(grant)) loans += grant.loan;
+      for (const grant of new Set(grantsOfOwner(owner))) if (open(grant)) loans += grant.loan;
       const at = bins.length;
       bins.push({
         owner,
@@ -1899,7 +1998,7 @@ export class Governor implements MemoryGovernor {
         credit: 0,
       });
       binOf.set(key, at);
-      for (const grant of grantsOf(owner, label)) ownerOfGrant.set(grant, at);
+      for (const grant of grantsOfOwner(owner)) ownerOfGrant.set(grant, at);
       if (owner.pins !== undefined && !bySpace.has(owner.pins)) bySpace.set(owner.pins, at);
     };
     if (lent !== undefined) addOwner(lent, true);
@@ -1963,9 +2062,16 @@ export class Governor implements MemoryGovernor {
         // grants hold.
         if (VERIFY_BOUND_MEMO) {
           let held = 0;
-          for (const grant of new Set(grantsOf(owner, label)))
+          for (const grant of new Set(grantsOfOwner(owner)))
             if (this.#open(grant)) held += grant.held;
           if (value > held) throw new OwnerFigureContractError(value, held);
+          // Placed: its amounts sum to the figure.
+          const placed =
+            owner.retainedIn === undefined
+              ? null
+              : placedShare(owner, [...new Set(grantsOfOwner(owner))], unionAt(bin, b), label, 0);
+          if (placed !== null && placed !== value)
+            throw new OwnerFigureContractError(value, placed);
         }
         figures[b]?.set(from, value);
       }
@@ -2066,23 +2172,50 @@ export class Governor implements MemoryGovernor {
     const binGrants = bins.map((bin) =>
       bin.owner === null
         ? []
-        : [...new Set(grantsOf(bin.owner, label))].filter((grant) => open(grant)),
+        : [...new Set(grantsOfOwner(bin.owner))].filter((grant) => open(grant)),
     );
     const outside = (b: number) => {
       let bytes = 0;
       for (const grant of binGrants[b] ?? []) if (!keptElsewhere(grant)) bytes += grant.held;
       return bytes;
     };
+    const loansOut = (b: number) => {
+      let bytes = 0;
+      for (const grant of binGrants[b] ?? []) if (!keptElsewhere(grant)) bytes += grant.loan;
+      return bytes;
+    };
     // Each bucket's state now, and what it holds (`bucketHolds`).
     const bucketsNow = (): BucketState[] =>
-      bins.map((bin, b) => ({
-        from: bin.from,
-        union: unionAt(bin, b),
-        figure: bin.unknown !== null ? 0 : (figures[b]?.get(bin.from) ?? 0),
-        credit: bin.credit,
-        outside: outside(b),
-        live: bin.owner !== null && bin.unknown === null && (bin.lent || bin.holders > 0),
-      }));
+      bins.map((bin, b) => {
+        const union = unionAt(bin, b);
+        const owner = bin.owner;
+        // The grants kept elsewhere now, for the owner's placement (`LentHoldings.retainedIn`); an
+        // owner that places nothing is checked for the contract (`placedShare`).
+        const keptHere = (binGrants[b] ?? []).filter((grant) => keptElsewhere(grant));
+        const kept =
+          owner === null
+            ? null
+            : owner.retainedIn === undefined
+              ? (placedShare(owner, keptHere, union, label, outside(b)), null)
+              : keptHere;
+        return {
+          from: bin.from,
+          union,
+          figure: bin.unknown !== null ? 0 : (figures[b]?.get(bin.from) ?? 0),
+          credit: bin.credit,
+          outside: outside(b),
+          loansOut: loansOut(b),
+          share:
+            owner === null || kept === null
+              ? null
+              : placedShare(owner, kept, union, label, outside(b)),
+          shareAt:
+            owner === null || kept === null
+              ? null
+              : (pinned: number) => placedShare(owner, kept, pinned, label, outside(b)),
+          live: owner !== null && bin.unknown === null && (bin.lent || bin.holders > 0),
+        };
+      });
     const total = (buckets: readonly BucketState[]) => {
       let u = used,
         l = loaned;
@@ -3147,13 +3280,46 @@ export class Governor implements MemoryGovernor {
       if (bytes > 0) target.pendingGrowth = true;
     }
     target.settleGrowth();
-    if (
-      bytes > 0 &&
-      source !== target &&
-      (this.#idleCredit.has(source) || this.#idleCredit.has(target))
-    )
-      this.#drain();
+    if (bytes > 0 && source !== target) {
+      // Idle credit that moved changes what a head can be served from.
+      if (this.#idleCredit.has(source) || this.#idleCredit.has(target)) this.#drain();
+      // Bytes that moved into a grant a waiter keeps lower its bound (#71 r11 review P2).
+      else this.#refuseDropped();
+    }
     return true;
+  }
+
+  /**
+   * Credit moved into an open grant (a carved or adopted grant gave back to its parent): every
+   * waiter's bound is judged again, so one that can no longer be served is refused now
+   * (`NativeGrantGroupOptions.holdings`: never left waiting). Nothing queued: nothing to do.
+   */
+  creditMoved(): void {
+    this.#refuseDropped();
+  }
+
+  /**
+   * Bytes moved between grants (`transferCredit`, `creditMoved`): nothing new fits, since what is
+   * used is unchanged, but a waiter keeping the grant they moved into may now be above its bound.
+   * Such a waiter is refused now (#71 r11 review P2), and only then are the ones behind it served.
+   * Nothing is served otherwise: credit one owner moves between its accounts mid-step stays that
+   * owner's. A full drain here handed a writer's just-moved credit to queued holder growth, and
+   * the writer's step went round without progress.
+   */
+  #refuseDropped(): void {
+    if (this.#draining) {
+      this.#again = true;
+      return;
+    }
+    if (this.#holders.length === 0 && this.#admissions.length === 0) return;
+    this.#draining = true;
+    let refused: boolean;
+    try {
+      refused = this.#refuseAboveBound();
+    } finally {
+      this.#draining = false;
+    }
+    if (refused || this.#again) this.#drain();
   }
 
   checkHolderGrowth(

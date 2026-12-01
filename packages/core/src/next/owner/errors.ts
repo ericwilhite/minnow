@@ -83,6 +83,29 @@ export class OutcomeUnknownError extends Error {
 }
 
 /**
+ * A snapshot import tried to publish the new database, the store failed, and the store shows that
+ * nothing was published: the old database stands, unchanged. `cause` is the storage (or memory)
+ * error. Only an import that attempted to publish answers this way (lead ruling 2026-12-01, #71
+ * r11 review: a bare storage error after an attempt could not say which database is live); one
+ * that failed before attempting answers with the failure itself, and one the caller cancelled
+ * with the caller's reason. SQLSTATE 58030 (io_error), or the cause's own when it has one.
+ */
+export class ImportNotPublishedError extends Error {
+  readonly code = "MINNOW_IMPORT_NOT_PUBLISHED";
+  readonly sqlState: string;
+  override readonly name = "ImportNotPublishedError";
+  constructor(options?: ErrorOptions) {
+    super(
+      "The snapshot import was not published: the store failed as it published, and the old " +
+        "database stands unchanged",
+      options,
+    );
+    const own = (options?.cause as { sqlState?: unknown } | null | undefined)?.sqlState;
+    this.sqlState = typeof own === "string" ? own : "58030";
+  }
+}
+
+/**
  * Whether a snapshot import replaced the database cannot be known now: it was cancelled or could
  * not reopen, and the owner could not tell from the store whether the replacement was published
  * (its deciding read failed). `cause` is the storage or memory error. The owner stepped down: a
@@ -305,6 +328,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["CommittedWithoutResultError", CommittedWithoutResultError],
   ["OutcomeUnknownError", OutcomeUnknownError],
   ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
+  ["ImportNotPublishedError", ImportNotPublishedError],
   ["RequestExpiredError", RequestExpiredError],
   ["CancelledError", CancelledError],
   ["SupersededError", SupersededError],

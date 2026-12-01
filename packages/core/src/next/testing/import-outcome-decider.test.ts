@@ -19,6 +19,7 @@
 import { expect, it } from "vitest";
 import type { AdmitOptions } from "../memory/governor.js";
 import type { StoreSession } from "../storage/contract.js";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { decodeRootSlot } from "../storage/root-slot.js";
 import {
   STORES,
@@ -281,3 +282,64 @@ for (const store of STORES)
           cause: { message: "the deciding read failed" },
         });
     });
+
+// P2 (#71 r11 review): a publish attempted, and the store shows nothing published (it refused the
+// write, or the write tore the slot it wrote and the reply was lost). Uncancelled: typed, the
+// store's fault as its cause, never bare (lead ruling 2026-12-01); cancelled: the caller's reason.
+for (const store of STORES)
+  for (const shape of ["refused", "torn new slot"] as const)
+    for (const cancel of [false, true])
+      it(`answers an attempted publish that did not land as not published (${store}, ${shape}, cancel ${String(cancel)})`, async () => {
+        const backend = backendFor(store);
+        await seedOld(backend);
+        const bytes = await archive(1);
+        const stop = new AbortController(),
+          reason = new Error("the caller withdrew");
+        // The slot a publish writes: the older one.
+        const seen = { armed: false, torn: false, publishes: 0, target: -1 };
+        wrapSessions(backend, (session, key) => {
+          if (key === "readRootSlot" && seen.torn) {
+            const read = session.readRootSlot?.bind(session);
+            return async (slot: 0 | 1) =>
+              slot === seen.target
+                ? new Uint8Array(ROOT_SLOT_MAX_BYTES).fill(0xa5)
+                : read === undefined
+                  ? null
+                  : read(slot);
+          }
+          if (key === "publish" && seen.armed)
+            return async () => {
+              seen.publishes++;
+              if (shape === "torn new slot") {
+                const read = session.readRootSlot?.bind(session);
+                if (read === undefined) throw new Error("no slot reads");
+                const [zero, one] = [
+                  decodeRootSlot(await read(0), true)?.sequence ?? -1,
+                  decodeRootSlot(await read(1), true)?.sequence ?? -1,
+                ];
+                seen.target = zero > one ? 1 : 0;
+                seen.torn = true;
+              }
+              if (cancel) await abortAndSettle(stop, reason);
+              throw new Error(
+                shape === "refused" ? "native publish rejected" : "the publish reply was lost",
+              );
+            };
+          return undefined;
+        });
+        const owner = await openOwner(backend, 64);
+        seen.armed = true;
+        const result = await outcome(owner.client.importSnapshot(bytes, { signal: stop.signal }));
+        seen.armed = false;
+        await owner.close();
+        expect(seen.publishes).toBe(1);
+        expect(await freshRows(backend, 64)).toEqual([[-1]]);
+        if (cancel) {
+          expect(result).toBe(reason);
+          return;
+        }
+        if (result === "ok") throw new Error("the import succeeded");
+        expect(result.name).toBe("ImportNotPublishedError");
+        expect(result.sqlState).toBe("58030");
+        expect((result.cause as Error | undefined)?.message).toMatch(/rejected|lost/);
+      });

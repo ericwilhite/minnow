@@ -6,6 +6,8 @@
  * Law (lead ruling 2026-11-29; next/README.md "Import replaces the target"; storage/contract.ts
  * `publish`): publication is atomic, and what recovery reads decides it, not the publish call's
  * acknowledgement.
+ * - A publish attempted and refused, not cancelled: `ImportNotPublishedError` with the store's
+ *   fault as its cause, the old data (lead ruling 2026-12-01).
  * - Before publication: the caller's own abort reason, the old data, and no wait on memory; a
  *   publish that fails as it is cancelled is the caller's reason too (#71 r8 P2). When the owner
  *   stepped down, the next call on that connection is `OwnerUnreachableError`.
@@ -384,9 +386,14 @@ for (const store of ["OPFS", "IndexedDB"] as const)
         } else if (stage === "the first root read fails") {
           expect(faulted, context).toBe(true);
           expect(error?.message, context).toMatch(/root read I\/O/);
-        } else if (stage === "the publish fails, not cancelled")
-          expect(error?.message, context).toContain("write stopped before commit");
-        else if (stage === "the sweep fails, not cancelled") {
+        } else if (stage === "the publish fails, not cancelled") {
+          // Attempted, refused, and nothing published: typed, the fault its cause (lead ruling
+          // 2026-12-01, #71 r11 review P2: answered bare).
+          expect(error?.name, context).toBe("ImportNotPublishedError");
+          expect(String((error?.cause as Error | undefined)?.message), context).toContain(
+            "write stopped before commit",
+          );
+        } else if (stage === "the sweep fails, not cancelled") {
           // Its own failure, never a memory refusal: the unread input is released before the reopen.
           expect(error?.message, context).toMatch(/injected sweep failure/);
           expect(served, `${context}: the old owner still serves`).toEqual([[-1]]);
