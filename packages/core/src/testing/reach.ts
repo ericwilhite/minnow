@@ -12539,6 +12539,22 @@ export const DIRECTORY_CACHE_LATE_REACH = [
   "all credit returned",
 ] as const;
 
+/**
+ * A flush admitted at one root cut and published under a lower one (rows reached a quiet table
+ * with an older index build meanwhile) is retried, after a refused, cancelled or committed first
+ * transaction (next/testing/refusal-flush-roots.test.ts).
+ */
+export const REFUSAL_FLUSH_ROOTS_REACH = [
+  "past the cap",
+  "cancelled",
+  "committed first",
+  "committed at a flush cut",
+  "open at a flush cut",
+  "flush cut moved",
+  "every table written after a refusal",
+  "written after a reopen",
+] as const;
+
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */
 export const QUIET_INDEX_CUT_REACH = [
   "persisted empty root",

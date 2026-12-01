@@ -735,6 +735,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     flushesAbandoned: 0,
     /** Abandoned flushes that retry against a changed catalog definition. */
     flushesCatalogChanged: 0,
+    /**
+     * Abandoned flushes whose root cut fell below another table's index build after the flush
+     * was admitted (rows reached a quiet table meanwhile); they retry once that build is covered.
+     */
+    flushesCutMoved: 0,
     /** Stage publications (large transactions' rows written before commit), rows staged, folds. */
     stages: 0,
     stagedRows: 0,
@@ -5169,26 +5174,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       // Revalidate both definitions under the publication lock. Another build may advance the
       // selected catalog past DROP, or DDL may change the current indexes, while encoding yields.
-      const currentDef = this.#catalog.table(state.tableId);
-      const selectedDef = this.#catalogAt(
+      const encoded = def;
+      const validated = this.#catalogAt(
         this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]])),
-      ).table(state.tableId);
-      if (
-        currentDef?.schemaVersion !== def.schemaVersion ||
-        selectedDef === undefined ||
-        currentDef.indexes.some(
-          (index) => !def.indexes.some((encoded) => encoded.id === index.id),
-        ) ||
-        selectedDef.indexes.some(
-          (index) => !def.indexes.some((encoded) => encoded.id === index.id),
-        ) ||
-        def.indexes.some(
-          (index) =>
-            !currentDef.indexes.some((current) => current.id === index.id) &&
-            !selectedDef.indexes.some((selected) => selected.id === index.id),
-        ) ||
-        !this.#flushable(state, through)
-      ) {
+      );
+      if (!this.#flushAdmits(state, encoded, through, validated)) {
         await writer.abort();
         this.maintenance.flushesAbandoned += 1;
         this.maintenance.flushesCatalogChanged += 1;
@@ -5244,12 +5234,35 @@ export class WritePathImpl implements WritePath, EngineHooks {
           .filter((index): index is IndexRoot => index !== null),
         statistics,
       };
-      let root = await this.#nextRoot(
+      // The root takes its cut after its own awaits. Rows may reach a quiet table with an older
+      // index build meanwhile, and hold the cut below this table's catalog entry (found by #70's
+      // refusal-retry test). A cut that selects another catalog than the one validated is
+      // checked again in its own observation, and the flush retries if it no longer fits. A table
+      // dropped meanwhile is left to the check after the root, which abandons it unless the
+      // root still contains it.
+      const admits = (globalLsn: number) => {
+        const selected = this.#catalogAt(globalLsn);
+        return (
+          selected === validated ||
+          this.#catalog.table(state.tableId) === undefined ||
+          this.#flushAdmits(state, encoded, through, selected, globalLsn)
+        );
+      };
+      const next = await this.#nextRootIf(
         writer,
         retired,
         new Map([[state.tableId, tableRoot]]),
         delta,
+        null,
+        admits,
       );
+      if (next === null) {
+        await writer.abort();
+        this.maintenance.flushesAbandoned += 1;
+        this.maintenance.flushesCutMoved += 1;
+        return;
+      }
+      let root = next;
       // Catalog commits do not take the publication lock. Root preparation can yield and
       // select a durable cut after DROP, even after the validation above succeeded. Such a
       // root cannot own any of this flush's output; discard it BEFORE preparing its list.
@@ -6996,10 +7009,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * for the build to flush (found by the R25 delta test: the root left the table out, and the
    * flush's extents were allocated, reported added, and reachable from no root).
    */
-  #flushable(state: TableState, through: number): boolean {
+  #flushable(
+    state: TableState,
+    through: number,
+    globalLsn = this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]])),
+  ): boolean {
     const now = this.#catalog.table(state.tableId);
     if (now === undefined) return true; // dropped: the flush abandons itself
-    const globalLsn = this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]]));
     const then = this.#catalogAt(globalLsn).table(state.tableId);
     if (then?.schemaVersion !== now.schemaVersion) return false;
     const unbuilt = (indexId: number) => {
@@ -7027,6 +7043,36 @@ export class WritePathImpl implements WritePath, EngineHooks {
       now.indexes.every(
         (index) => then.indexes.some((other) => other.id === index.id) || unbuilt(index.id),
       )
+    );
+  }
+
+  /**
+   * Whether a flush of `state` through `through`, encoded with `encoded`, can publish in a root
+   * whose cut selects `selected`: the table's current schema is the one encoded, every index the
+   * current or the selected catalog names was encoded, every encoded index is named by one of
+   * them, and `#flushable` holds at that cut. Decided at the revalidation, and again at the root's
+   * own cut when that selects another catalog (`#writeFlush`), each from one observation.
+   */
+  #flushAdmits(
+    state: TableState,
+    encoded: TableDef,
+    through: number,
+    selected: Catalog,
+    globalLsn?: number,
+  ): boolean {
+    const currentDef = this.#catalog.table(state.tableId);
+    const selectedDef = selected.table(state.tableId);
+    return (
+      currentDef?.schemaVersion === encoded.schemaVersion &&
+      selectedDef !== undefined &&
+      !currentDef.indexes.some((index) => !encoded.indexes.some((own) => own.id === index.id)) &&
+      !selectedDef.indexes.some((index) => !encoded.indexes.some((own) => own.id === index.id)) &&
+      !encoded.indexes.some(
+        (index) =>
+          !currentDef.indexes.some((current) => current.id === index.id) &&
+          !selectedDef.indexes.some((selected) => selected.id === index.id),
+      ) &&
+      this.#flushable(state, through, globalLsn)
     );
   }
 
@@ -7063,10 +7109,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
     /** A new log incarnation (a recycle's switching root). */
     incarnation: ManifestRoot["log"] | null = null,
   ): Promise<ManifestRoot> {
+    return need(await this.#nextRootIf(writer, retired, changed, publication, incarnation, null));
+  }
+
+  /** `#nextRoot`, or null when `admits` refuses the cut it selected. */
+  async #nextRootIf(
+    writer: ExtentWriter,
+    retired: ExtentRef[],
+    changed: ReadonlyMap<number, TableRoot>,
+    publication: DeltaPublication,
+    incarnation: ManifestRoot["log"] | null,
+    /**
+     * The caller's admission, decided again at the cut it would publish under (same synchronous
+     * observation as the cut). False: no root, and null (the caller abandons and retries).
+     */
+    admits: ((globalLsn: number) => boolean) | null,
+  ): Promise<ManifestRoot | null> {
     await this.#stagePendingRetirements(publication);
     if (this.#rootSelectionBoundary !== null)
       await this.#rootSelectionBoundary("before", publication.kind);
     const globalLsn = this.#rootLsn(changed);
+    if (admits !== null && !admits(globalLsn)) return null;
     // Capture quiet-build coverage in the same synchronous observation as the catalog cut.
     // Later rows may arrive during the awaits below: their index deltas stay in memtables/WAL
     // after this cut, but cannot revoke its already-promised empty index/checkpoint. Rechecking
