@@ -15,12 +15,18 @@
  * step (an insert, an update of the key or of a value, a delete, a
  * cascading delete of referenced parents, or a CREATE INDEX that backfills), ended. Every await of
  * the step and its end (an asynchronous store read, run, group root or bitmap open, admission,
- * catalog preparation) counts, and the rollback, of the transaction or of the statement only
- * (then a later statement writes a row and the transaction commits), lands at the `at`-th of them,
- * or after the step when it has fewer. After a statement rollback, the old statement is rolled
+ * catalog preparation) counts, or only the store reads of an update's or delete's read of its old
+ * rows; the rollback, of the transaction or of the statement only (then a later statement writes
+ * a row and the transaction commits), lands at the `at`-th of them, or after the step when it has
+ * fewer. After a statement rollback, the old statement is rolled
  * back again once the next statement has written (it must not undo that). The rows of both tables
  * match the model for a committed reader, after a recycle, after a reopen and on a power-loss
- * image; storage audits clean and memory returns at close.
+ * image; there, every index also holds exactly one entry per live row and none for another, each
+ * row's key finds it through the primary key, and inserting again a key the step touched (or key
+ * 0) is refused as a duplicate (23505) (#86 r5 review: a statement rolled back while an update or
+ * delete loaded its old rows left their primary-key entries tombstoned, so the rows stayed but
+ * their key no longer found them and the same key was accepted again); storage audits clean and
+ * memory returns at close.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -37,6 +43,7 @@ import {
   Harness,
   INT,
   ints,
+  locatedRowsOf,
   locators,
   powerLossImage,
   rowsOf,
@@ -55,7 +62,7 @@ const STEPS = [
   "create index",
 ] as const;
 
-const caseArb = fc.record({
+const fields = {
   memtableRows: fc.constantFrom(4, 64),
   cold: fc.boolean(),
   uniqueValue: fc.boolean(),
@@ -76,7 +83,34 @@ const caseArb = fc.record({
     { arbitrary: fc.nat({ max: 3 }), weight: 3 },
     { arbitrary: fc.nat({ max: 10 }), weight: 1 },
   ),
-});
+};
+/** The steps that read their old rows (write/rows.ts `readRows`). */
+const ROW_READING = ["update key", "update value", "delete", "cascade"] as const;
+/**
+ * Which awaits `at` counts: every one, or only the store reads of an update's or delete's read of
+ * its old rows (then the `at % 2`-th of them). Over cold rows that read comes after a dozen
+ * others (the locators' probe, group roots, a chunk open per column), past most `at` draws (#86
+ * r5 review: the update-read door was never reached).
+ */
+const caseArb = fc.oneof(
+  {
+    weight: 3,
+    arbitrary: fc.record({ ...fields, counts: fc.constant("every await" as const) }),
+  },
+  {
+    weight: 1,
+    arbitrary: fc.record({
+      ...fields,
+      // Only over cold rows, a small memtable and three rows or more does that read go to the
+      // store: otherwise the locators' probe already loaded its pages.
+      memtableRows: fc.constant(4),
+      cold: fc.constant(true),
+      step: fc.constantFrom(...ROW_READING),
+      rows: fc.integer({ min: 3, max: 12 }),
+      counts: fc.constant("row reads" as const),
+    }),
+  },
+);
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
 
 /** The preloaded parent keys (even, so an insert of odd keys probes between them). */
@@ -127,14 +161,24 @@ async function keysOf(view: Snapshot, table: number): Promise<number[]> {
  * group-root or bitmap open, an admission or a catalog preparation that returns a promise.
  */
 function awaitPoints(h: Harness) {
-  const points = { armed: null as ((kind: "read" | "other") => void) | null };
+  const points = { armed: null as ((kind: "read" | "row read" | "other") => void) | null };
+  /** A store read made by an update's or delete's read of its old rows (write/rows.ts). */
+  const rowRead = () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 64;
+    try {
+      return new Error().stack?.includes("readGroupRows") === true;
+    } finally {
+      Error.stackTraceLimit = limit;
+    }
+  };
   const backendOpen = h.backend.open.bind(h.backend);
   h.backend.open = async (...args) => {
     const session = await backendOpen(...args);
     for (const name of ["readData", "readDataInto"] as const) {
       const read = (session[name] as (...a: unknown[]) => Promise<unknown>).bind(session);
       (session as unknown as Record<string, unknown>)[name] = (...a: unknown[]) => {
-        points.armed?.("read");
+        points.armed?.(rowRead() ? "row read" : "read");
         return read(...a);
       };
     }
@@ -229,6 +273,20 @@ async function setup(h: Harness, c: Case, wrap: (path: WritePathImpl) => void) {
   return { path, ids };
 }
 
+/** The parent keys the step writes, rewrites or deletes. */
+function touchedKeys(c: Case): number[] {
+  switch (c.step) {
+    case "insert":
+      return Array.from({ length: c.rows }, (_, k) => 2 * k + 1);
+    case "cascade":
+      return REFERENCED.slice(0, Math.min(c.rows, 6));
+    case "create index":
+      return [];
+    default:
+      return EVENS.slice(EVENS.length - c.rows);
+  }
+}
+
 /** The write step, through `st`, then the statement's end. */
 async function writeStep(c: Case, st: Statement, ids: { parent: number; child: number }) {
   const parent = ids.parent;
@@ -276,13 +334,96 @@ async function writeStep(c: Case, st: Statement, ids: { parent: number; child: n
   await st.end();
 }
 
-async function check(path: WritePathImpl, ids: { parent: number; child: number }) {
+const ALL = { lower: null, upper: null } as const;
+
+/**
+ * Index ↔ row consistency of `table` (#86 r5 review: a rolled-back delete's tombstones left rows
+ * their key no longer found): every index holds exactly one entry for each live row and none
+ * for another locator, and each live row's key finds that row through the primary key. Returns
+ * the inconsistencies, empty when there are none.
+ */
+async function indexFaults(view: Snapshot, table: number): Promise<string[]> {
+  const rows = await locatedRowsOf(view, table);
+  const live = rows.map((row) => row.locator).sort((a, b) => a - b);
+  const faults: string[] = [];
+  for (const index of view.catalog.table(table)?.indexes ?? []) {
+    const cursor = view.index(table, index.id).range(ALL, "asc");
+    const entries: number[] = [];
+    try {
+      const out = new Float64Array(64);
+      for (;;) {
+        const read = cursor.next(out);
+        const count = read instanceof Promise ? await read : read;
+        if (count === 0) break;
+        entries.push(...out.subarray(0, count));
+      }
+    } finally {
+      cursor.close();
+    }
+    entries.sort((a, b) => a - b);
+    if (JSON.stringify(entries) !== JSON.stringify(live))
+      faults.push(
+        `${index.name}: rows without an entry [${live.filter((l) => !entries.includes(l)).join(",")}], entries without a row or doubled [${entries.filter((l, k) => !live.includes(l) || entries[k - 1] === l).join(",")}]`,
+      );
+  }
+  const keys = rows.map((row) => Number(row.values[0]));
+  const found = await locate(view, table, keys);
+  const missed = rows.filter((row, k) => found[k] !== row.locator || found.length !== keys.length);
+  if (missed.length > 0)
+    faults.push(`primary key misses [${missed.map((row) => String(row.values[0])).join(",")}]`);
+  return faults;
+}
+
+/**
+ * Inserts each existing parent key in `keys` again, alone, in a transaction then rolled back: each
+ * must be refused as a duplicate (23505). Returns the keys that were accepted.
+ */
+async function duplicatesAccepted(
+  path: WritePathImpl,
+  parent: number,
+  keys: readonly number[],
+): Promise<number[]> {
+  const accepted: number[] = [];
+  for (const key of keys) {
+    const tx = await path.begin();
+    try {
+      const st = tx.statement({ rules });
+      const refused = await (async () => {
+        await st.table(parent).insert(batch(ints([key]), ints([-key])), null);
+        await st.end();
+      })().then(
+        () => null,
+        (error: unknown) => (error as { sqlState?: string }).sqlState ?? String(error),
+      );
+      if (refused !== "23505") accepted.push(key);
+    } finally {
+      tx.rollback();
+    }
+  }
+  return accepted;
+}
+
+async function check(
+  path: WritePathImpl,
+  ids: { parent: number; child: number },
+  touched: readonly number[],
+) {
   const view = path.pin();
   try {
+    const parent = await keysOf(view, ids.parent);
     return {
-      parent: await keysOf(view, ids.parent),
+      parent,
       child: ids.child === 0 ? [] : await keysOf(view, ids.child),
       index: view.catalog.table(ids.parent)?.indexes.some((i) => i.name === "parent_v_plain"),
+      faults: [
+        ...(await indexFaults(view, ids.parent)),
+        ...(ids.child === 0 ? [] : await indexFaults(view, ids.child)),
+      ],
+      duplicates: await duplicatesAccepted(
+        path,
+        ids.parent,
+        touched.filter((key) => parent.includes(key)),
+      ),
     };
   } finally {
     view.release();
@@ -326,9 +467,10 @@ for (const seed of seedsFor("next-rollback-at-await", [0x86c, 0x86d]))
           };
           let seen = 0;
           let rolledBack = false as boolean; // set by the armed callback
-          let landed = "other" as "read" | "other";
+          let landed = "other" as "read" | "row read" | "other";
           points.armed = (kind) => {
-            if (seen++ !== c.at) return;
+            if (c.counts === "row reads" && kind !== "row read") return;
+            if (seen++ !== (c.counts === "row reads" ? c.at % 2 : c.at)) return;
             points.armed = null;
             landed = kind;
             // Lands while that await is in flight.
@@ -353,6 +495,14 @@ for (const seed of seedsFor("next-rollback-at-await", [0x86c, 0x86d]))
             // read the rollback interrupts is that take's last, and the insert would resume.
             if (c.step === "insert" && landed === "read" && c.warm === "fill" && c.rows > 1)
               reach.reach("insert rolled back at a one-key take's probe read");
+            // The #86 r5 review's door: the old rows' page load in flight, then the step writes
+            // their tombstones before it reads again.
+            if (landed === "row read" && c.mode === "statement")
+              reach.reach(
+                c.step.startsWith("update")
+                  ? "update statement rolled back at its row read"
+                  : "delete statement rolled back at its row read",
+              );
           } else rollBack();
           if (c.mode === "statement") {
             // The transaction goes on: a later statement writes a row, the old statement is rolled
@@ -372,26 +522,32 @@ for (const seed of seedsFor("next-rollback-at-await", [0x86c, 0x86d]))
             parent: [...model.parent].sort((a, b) => a - b),
             child: [...model.child].sort((a, b) => a - b),
             index: false,
+            faults: [] as string[],
+            duplicates: [] as number[],
           };
+          // The keys the step touched, and one it did not: each, inserted again, is a duplicate.
+          const touched = [...touchedKeys(c), 0];
           // Another transaction commits a row to the table (it restamps the live memtable).
           await autocommit(path, (w) =>
             w.table(ids.parent).insert(batch(ints([1000]), ints([1000])), null),
           );
           expected.parent = [...expected.parent, 1000].sort((a, b) => a - b);
-          expect(await check(path, ids), "a committed reader").toEqual(expected);
+          expect(await check(path, ids, touched), "a committed reader").toEqual(expected);
           await path.quiesce();
           await path.recycleLog();
-          expect(await check(path, ids), "after a recycle").toEqual(expected);
+          expect(await check(path, ids, touched), "after a recycle").toEqual(expected);
           const lost = new Harness("strict", "sim", c.memtableRows, powerLossImage(h.disk));
           try {
-            expect(await check(await lost.open(), ids), "after a power loss").toEqual(expected);
+            expect(await check(await lost.open(), ids, touched), "after a power loss").toEqual(
+              expected,
+            );
             await lost.space.audit();
           } finally {
             await lost.close();
           }
           expect(lost.governor.usedBytes, "the power-loss image returned everything").toBe(0);
           path = await h.reopen();
-          expect(await check(path, ids), "after a reopen").toEqual(expected);
+          expect(await check(path, ids, touched), "after a reopen").toEqual(expected);
           await path.quiesce();
           await h.space.audit();
         } finally {

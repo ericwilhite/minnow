@@ -368,12 +368,20 @@ function valueAt(vector: FlatVector, row: number): Value {
 
 /** Every live row of a table in a view, as value arrays in catalog order (segment order). */
 export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]> {
+  return (await locatedRowsOf(view, tableId)).map((row) => row.values);
+}
+
+/** The live rows of `tableId`, each with its locator (segment × 65,536 + position). */
+export async function locatedRowsOf(
+  view: Snapshot,
+  tableId: number,
+): Promise<Array<{ readonly locator: number; readonly values: Value[] }>> {
   const table: TableSnapshot = await view.table(tableId, {
     budget: { allocate: () => true, free: () => undefined },
   });
-  const out: Value[][] = [];
+  const out: Array<{ readonly locator: number; readonly values: Value[] }> = [];
   const live = allocateSelection(MEMORY_CHUNK_ROWS);
-  for (const segment of table.segments) {
+  for (const [segmentIndex, segment] of table.segments.entries()) {
     const deletions = await segment.deletions();
     if (segment.kind === "memory") {
       for (let chunk = 0; chunk * MEMORY_CHUNK_ROWS < segment.rowCount; chunk++) {
@@ -401,7 +409,10 @@ export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]
         } else deletions.liveRows(from, length, null, live);
         for (let k = 0; k < live.count; k++) {
           const row = live.rows[k] ?? 0;
-          out.push(vectors.map((vector) => valueAt(vector, row)));
+          out.push({
+            locator: segmentIndex * 65_536 + from + row,
+            values: vectors.map((vector) => valueAt(vector, row)),
+          });
         }
       }
       continue;
@@ -436,7 +447,10 @@ export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]
     }
     for (let position = 0; position < segment.rowCount; position++)
       if (!deletions?.isDeleted(position))
-        out.push(vectors.map((vector) => valueAt(vector, position)));
+        out.push({
+          locator: segmentIndex * 65_536 + position,
+          values: vectors.map((vector) => valueAt(vector, position)),
+        });
   }
   return out;
 }

@@ -14209,5 +14209,7 @@ export const ROLLBACK_AT_AWAIT_REACH = [
   "statement rolled back at an await",
   "a write refused after its rollback",
   "insert rolled back at a one-key take's probe read",
+  "update statement rolled back at its row read",
+  "delete statement rolled back at its row read",
   "the transaction committed after a statement rollback",
 ] as const;
