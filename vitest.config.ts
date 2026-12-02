@@ -54,7 +54,14 @@ export default defineConfig({
     // cache treats as immutable fails loudly in whichever suite does it.
     // And a retry loop that goes round 64 times without progress throws instead of spinning in
     // microtasks, where no timeout can see it (packages/core/src/next/memory/retry-guard.ts).
-    env: { MINNOW_VERIFY_CACHED_BYTES: "1", MINNOW_RETRY_GUARD: "64" },
+    // And holder growth that reports nothing of what it keeps, without saying so, is an invariant
+    // error, so every suite proves the engine's holders report (memory/README.md "Holder
+    // inventory"; packages/core/src/next/memory/governor.ts `REQUIRE_HOLDER_REPORTS`).
+    env: {
+      MINNOW_VERIFY_CACHED_BYTES: "1",
+      MINNOW_RETRY_GUARD: "64",
+      MINNOW_REQUIRE_HOLDER_REPORTS: "1",
+    },
     projects: [
       {
         extends: true,

@@ -64,10 +64,18 @@ export async function migrateCatalog(
             column = table?.columns.find((column) => column.name === step.columnName);
           if (!table || !column)
             throw new PlanningError("Missing identity migration column", "42703");
+          const holdings =
+            statement.waitingHoldings?.bind(statement) ??
+            (() => {
+              const lent = statement.writerHoldings?.() ?? null;
+              return lent === null ? { grants: [] } : { grants: [], lent };
+            });
           const grant = await governor.admit({
             label: "migration/identity",
-            // Inside a write transaction: the writer holds its floors and the statement its rows.
+            // Inside a write transaction: the writer holds its floors and the statement its rows,
+            // and the wait carries them (memory/README.md "Holder inventory").
             holdsCredit: transaction.holderChain,
+            holdings,
             minimumBytes: 4 * 1024 * 1024,
             spillable: false,
             ...(options.signal ? { signal: options.signal } : {}),

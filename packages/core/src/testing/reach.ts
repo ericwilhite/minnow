@@ -13979,3 +13979,88 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
   "negative numeric",
   "scale above precision",
 ] as const;
+
+/**
+ * The holder-grants property (next/memory/holder-grants-generated.test.ts, #71 r7 review): three
+ * owners, three to five statement holders sharing or not their outer statement's grant, identity
+ * pins and a withdrawal, checked against an exact FIFO oracle.
+ */
+export const HOLDER_GRANTS_REACH = [
+  "a statement grant two queued holders keep",
+  "a shared grant kept after a holder keeping it is withdrawn or served",
+  "a holder's pin in another owner's space",
+  "the FIFO order finishes after a withdrawal",
+  // #71 r8 review P2: one grant in two roles counts once.
+  "the outer statement's grant in an owner's accounts while a statement keeps it",
+  "a holder returns none of a grant another holder keeps",
+  "the waiting statement's own grant in an owner's accounts",
+  // #71 r11 review: a figure the owner places by account (`retainedIn`) is exact there.
+  "a figure placed by account over a grant kept elsewhere, exact",
+] as const;
+
+/**
+ * The production fallback for an owner that does not place its figure
+ * (next/memory/owner-placement-production.test.ts, #71 r12 review P3): test builds refuse such an
+ * owner (`OwnerPlacementRequiredError`), so this runs with that check off.
+ */
+export const OWNER_FIGURE_FALLBACK_REACH = [
+  "an unplaced figure lying in the kept grant, counted beside it (early)",
+  "an unplaced figure lying outside the kept grant, exact",
+  "a request above the fallback bound refused 53200",
+  "a request within the fallback bound served",
+] as const;
+
+/**
+ * The serving-order property (next/memory/serving-orders-generated.test.ts, #71 r6 review): two
+ * queued holders and two waiting statements over a writer account whose pins are sets of
+ * regions, checked against an exact FIFO oracle.
+ */
+export const SERVING_ORDER_REACH = [
+  "the FIFO order finishes",
+  "the FIFO order finishes beside two owners",
+  "the FIFO order finishes with one region in both pins",
+  "a holder's pin retired at its service, the owner's work queued",
+  "a holder's sole pin retired at its service, its owner freed",
+  "pins reported as figures, exactly",
+  "the FIFO order does not finish",
+  "a statement refused",
+  "the writer lists a waiting statement's own account",
+  "a statement whose own account the writer lists, refused",
+] as const;
+
+/**
+ * GOVERNOR-WAIT-POLICY point 5 over the governor's real holder queue
+ * (next/memory/servable-queue-generated.test.ts): the step's four outcomes, and the queue shapes
+ * #71's review found unreached by synthetic work records.
+ */
+export const SERVABLE_QUEUE_REACH = [
+  "served at once",
+  "served after release",
+  "refused at once",
+  "refused after a cancel",
+  "simultaneous writer growth",
+  "mixed capacity classes",
+  "loan held beside queued growth",
+  "shared account named twice",
+  "cancel before the decision",
+  "cancel during a drain",
+  "statement without the turn beside queued growth",
+  "loan on a lent grant",
+  "owner keeps floors",
+  "refusal confirmed by an unbounded replay",
+  // #71 r3: what the owner's one figure leaves out, and a holder naming nothing.
+  "lifetime holding inside the owner's account",
+  "statement's pin inside the owner's account",
+  "a queued holder naming nothing",
+  "refused behind a holder naming nothing",
+  // #71 r5: a queued holder of every kind a holder may report by (memory/holder-reports.test-support.ts).
+  "a queued holder reporting owner work",
+  "a queued holder reporting held grants and a lent owner",
+  "a queued holder reporting kept bytes",
+  "a queued holder reporting permanent only",
+  "a queued holder reporting nameless",
+  // #71 r5 X1: a statement holder's pin inside the owner's account, beside the owner's queued work.
+  "a statement holder's pin inside the owner beside its queued work",
+  // #71 r6 P1: an import's reopen keeping its funding through its wait, at the fit boundary.
+  "a reopen holder keeping its caller's grant at the boundary",
+] as const;

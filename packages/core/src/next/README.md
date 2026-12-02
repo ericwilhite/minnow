@@ -1691,7 +1691,10 @@ and the owner import it directly.
   commit, with neither able to move. Test: `testing/holder-chain-invariant.test.ts`. Readers are not holders: query preparation waits only while holding
   nothing (the preparation credit, below), since readers each retaining a source recipe while
   waiting could otherwise wait on each other. A statement never waits for what it could never get
-  beside its own holdings and what its writer keeps while it holds the turn: its fixed buffers
+  beside its own holdings (its grants, and the pins of every live view it made, `view`,
+  `current()` and `readOwn()`, counted by identity, on every write step it waits in: its row
+  growth too) and what its writer keeps while it holds the
+  turn, with the queue ahead of it served FIFO: its fixed buffers
   and a preparation restart carry that bound (`servableNow`, `NativeGrantGroupOptions.holdings`)
   and are refused with 53200 above it, before they wait or when the writer's own work ends and
   its holdings are exact, and a restart waits for its measured need, never a doubled credit
@@ -5287,9 +5290,50 @@ and cleanup still owned by disconnected clients, cancels other work and exports,
 transactions, and spools one-shot input to exclusive scratch. The replayable native loader validates and builds an unpublished generation, then
 publishes only after the footer and checksums. Scratch, frames and native metadata stay
 charged. It recovers the physical root slots before answering, including after cancellation,
-quota or an indeterminate publication error. A recovered new incarnation proves publication;
-late cancellation can therefore finish successfully. Failed unpublished imports preserve the
-old data. Unrecoverable native recovery steps the owner down and releases its lease.
+quota or an indeterminate publication error. A recovered new incarnation proves publication,
+whatever the publish call answered (its acknowledgement may be lost after a durable write); late
+cancellation can therefore finish successfully. Cancellation ends a reopen that waits for memory,
+never one that fits when it is made; the governor decides at the moment the abort arrives.
+
+One function answers every import that fails, from every fault after the root write was called:
+the load's, the cleanup's (closing the spool, sweeping scratch) and the reopen's. It decides
+whether the import published first. "Attempted" is marked immediately before the store's root
+write and "acknowledged" as soon as it resolves, with no other I/O between, so a fault in the
+metadata work on either side is on the right side of the line. An acknowledged publish is durable;
+an import that never attempted one kept the old database. After an attempt without an
+acknowledgement, the reopened store's identity says, else the root slots read before the reopen:
+one slot holding a newer root proves it, whatever the other slot does. Then:
+
+- **Nothing published:** the import rejects with the caller's own abort reason when it cancelled,
+  whatever else failed (the reopen among them). Otherwise, after a publish was attempted (the
+  store refused it, or lost its reply and shows the old root), it rejects with
+  `ImportNotPublishedError` (code `MINNOW_IMPORT_NOT_PUBLISHED`), the store's fault as its `cause`
+  and a failed reopen of the old database beside it (`reopenError`);
+  before any attempt, with the fault itself. A bare storage error from an import therefore means no
+  publish was attempted, and the old database stands.
+- **Published:** it succeeds when the owner reopened and cleaned up. Otherwise it rejects with
+  SQLSTATE 53200 saying the snapshot was published (the fault, the reopen's or the cleanup's, is
+  its `cause`), and a fresh open sees it.
+- **Unknown** (the publish was attempted, its acknowledgement was lost, and neither the reopened
+  store nor the slots can say): it rejects with `ImportOutcomeUnknownError` (SQLSTATE 40003, code
+  `MINNOW_IMPORT_OUTCOME_UNKNOWN`). Its `cause` is the fault that prevented the decision, even when
+  the reopen failed too, and its message says that opening the database again shows which database
+  is live.
+
+A fault in the reopen or the cleanup leaves the owner stepping down. The reopen holds the import's remaining funding through its waits and
+counts it, so one that could never fit is refused at once. Spool credit and input the import never
+used are released first, and the slot reads that decide publication are funded too, for the most a
+slot holds (a torn one too), from the publish attempt to its outcome only: an import whose cap
+cannot hold that beside its funding is refused before it starts, or beside the load's memory
+before it publishes (53200), and when the
+acknowledgement is lost the slots are read before the reopen (memory/README.md "Holder
+inventory"). Failed unpublished imports preserve the old data.
+
+When a cancelled reopen cannot fit at once, or native recovery cannot finish, the owner steps down
+unopened and releases its lease. The next call on that connection then fails with
+`OwnerUnreachableError` (code `MINNOW_OWNER_UNREACHABLE`); its `effect` says whether that request
+may have run, and its message says to reconnect. Reconnecting, or opening the database again,
+starts a new owner over whichever database is live: the old one when nothing was published.
 
 Successful replacement ends every old connection with `MINNOW_DATABASE_REPLACED`; open a
 new client, including after the importing client succeeds. Failed imports reset connections

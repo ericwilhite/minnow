@@ -135,6 +135,7 @@ async function nativeStabilization(rounds: number, yieldTo: "timer" | "microtask
   const scope = {
     governor,
     holderChain: credits.holderChain,
+    holdings: () => ({ grants: [] }),
     charge: { allocate: () => true, free: () => undefined },
     check: () => undefined,
     protectedBytes: () => protectedBytes,

@@ -189,7 +189,7 @@ import type { ChangeFeed } from "./changes.js";
 import type { MaybePromise } from "./key-index.js";
 import type { CommitFrameBody } from "../format/log-frame.js";
 import type { RequestLedger } from "../format/ledger.js";
-import type { HolderChain, MemoryGovernor } from "../memory/governor.js";
+import type { HolderChain, LentHoldings, MemoryGovernor } from "../memory/governor.js";
 import type { StoreSession } from "../storage/contract.js";
 import type { StatValue } from "../types.js";
 import type { Int64Values } from "../vector/vector.js";
@@ -229,6 +229,9 @@ export interface WritePath {
   /** The owner registers a permanent grant it keeps beside the write path (scratch control),
    * so write growth's complete minimum includes it. Returns the unregistration. */
   retainOwnerHoldings(bytes: () => number): () => void;
+  /** The write owner's holdings by its one figure (`LentHoldings`): what owner work waiting
+   * beside the open path (native boot's scratch control) keeps. */
+  writerHoldings(): LentHoldings;
   readonly appliedLsn: number;
   readonly durableLsn: number;
   /** The latest committed catalog. */

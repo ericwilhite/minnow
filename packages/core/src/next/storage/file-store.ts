@@ -13,7 +13,7 @@
  * A torn slot fails its checksum and the other slot, the previous root, stays current.
  */
 import type { PublicationGate } from "./fence.js";
-import { ROOT_SLOT_OVERHEAD } from "../durable-format.js";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { chooseRoot, encodeRootSlot } from "./root-slot.js";
 import { preparedRoot } from "./root-memory.js";
 import {
@@ -120,7 +120,7 @@ export class FileStoreSession implements StoreSession {
   async readRootSlot(slot: 0 | 1): Promise<Uint8Array | null> {
     const file = this.#live().roots[slot],
       length = file.getSize();
-    if (length > (1 << 20) + ROOT_SLOT_OVERHEAD)
+    if (length > ROOT_SLOT_MAX_BYTES)
       throw new StoreCorruptionError("Root slot exceeds1MiB payload");
     return length === 0 ? null : readExact(file, 0, length);
   }

@@ -13,7 +13,7 @@ import { readTable } from "./read-table.js";
 import type { ByteBudget } from "../access/space.js";
 import type { Snapshot, TableSnapshot, TableReadRecipe } from "../access/snapshot.js";
 import type { Bound, PhysicalPlan, Rel } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { PreparationGovernor, PreparationWouldWait, preparationGovernor } from "./preparation.js";
 import {
   ExecutionError,
@@ -73,6 +73,14 @@ interface Reservation {
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 /** A modification's input row, composed column by column (exec/plan.ts): the bytes of every
  * column a rule sizes, and whether any column has none. `source` is a table column's bound. */
+
+/** What a view keeps from release while its statement waits, by identity (`StatementHoldings`):
+ * a view without a pin set (a test double) keeps no engine pin. */
+function pinsOf(view: Snapshot | undefined): Pick<StatementHoldings, "pins"> {
+  if (view?.pinSet === undefined) return {};
+  return { pins: view.pinSet.bind(view) };
+}
+
 export type ModifyRowBound = (
   slots: readonly number[],
   largest: number,
@@ -1212,15 +1220,26 @@ export class QueryRuntime {
    * (reserved shares are inside them) and, while it holds the writer turn, the writer's
    * (`MemoryGovernor.servableNow`).
    */
-  waitingHoldings(): WaitingHoldings {
+  waitingHoldings(): StatementHoldings {
     const writer = writerOf(this.request);
+    // The same object while the writer's holdings are (#71 r8 perf: each waiter was rebuilt on
+    // every drain of an unchanged queue): its grants array and its view's pin are read live.
+    const memo = this.#holdingsMemo;
+    if (memo !== null && memo.writer === writer) return memo.value;
     // What only this query's snapshot keeps (a flushed memtable's borrowed chunks, a dropped
     // table's rows) stays while it waits: it returns when the snapshot closes.
-    const pinned = () => this.view.exclusiveBytes?.() ?? 0;
-    return writer === null
-      ? { grants: this.#grants, pinned }
-      : { grants: this.#grants, lent: writer, pinned };
+    const pins = pinsOf(this.view);
+    const value: StatementHoldings =
+      writer === null
+        ? { grants: this.#grants, ...pins }
+        : { grants: this.#grants, lent: writer, ...pins };
+    this.#holdingsMemo = { writer, value };
+    return value;
   }
+  #holdingsMemo: {
+    readonly writer: ReturnType<typeof writerOf>;
+    readonly value: StatementHoldings;
+  } | null = null;
 
   /** The result grant is tracked but survives pipeline disposal until result delivery. */
   resultGrant(grant: Grant): void {
@@ -1587,6 +1606,7 @@ export class QueryExecution implements Execution {
     this.#reject = reject as (reason: unknown) => void;
     this.executed.catch(() => undefined);
     this.#preparation = preparationGovernor(request.governor, `query#${String(request.queryId)}`);
+    this.#preparation?.besides(() => this.#beside());
     this.results = new ResultChannel(plan.columns, {
       windowBytes,
       onCancel: (reason) => this.cancel(reason),
@@ -1622,11 +1642,8 @@ export class QueryExecution implements Execution {
     const statement = request.statement;
     if (statement !== null) {
       const outer = statement.waitHoldings ?? null;
-      const own = (): WaitingHoldings => {
-        const holdings = this.#runtime?.waitingHoldings() ?? {
-          grants: [],
-          pinned: () => view.exclusiveBytes?.() ?? 0,
-        };
+      const own = (): StatementHoldings => {
+        const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
         return this.#result === null
           ? holdings
           : { ...holdings, grants: [...holdings.grants, this.#result] };
@@ -1835,15 +1852,8 @@ export class QueryExecution implements Execution {
     runtime.abort(RESTART);
     await runtime.close();
     await sizingSettled(this.#controller.signal);
-    // Holding nothing but its result grant, what only its snapshot keeps alive, and, while it
-    // holds the writer turn, the writer's.
     const view = runtime.view;
-    const pinned = () => view.exclusiveBytes?.() ?? 0;
-    await preparation.regrow(error, this.#controller.signal, () => {
-      const writer = writerOf(this.request);
-      const grants = this.#result === null ? [] : [this.#result];
-      return writer === null ? { grants, pinned } : { grants, lent: writer, pinned };
-    });
+    await preparation.regrow(error, this.#controller.signal, () => this.#beside(view));
     const fresh = this.#newRuntime();
     this.#runtime = fresh;
     if (this.#atomic !== null) fresh.atomicResult(this.#atomic.result, this.#atomic.window);
@@ -1851,6 +1861,18 @@ export class QueryExecution implements Execution {
     if (grant === null) throw new TypeError("execution result grant missing");
     this.#bind(fresh, grant);
     return this.#attempt(program);
+  }
+
+  /**
+   * What this statement keeps while a preparation admission waits: its result grant, what its
+   * snapshot keeps from release, and, while it holds the writer turn, the writer's
+   * (exec/preparation.ts `besides`).
+   */
+  #beside(view = this.#runtime?.view): StatementHoldings {
+    const writer = writerOf(this.request);
+    const grants = this.#result === null ? [] : [this.#result];
+    const pins = pinsOf(view);
+    return writer === null ? { grants, ...pins } : { grants, lent: writer, ...pins };
   }
 
   /** Connects a (fresh) runtime to this execution's result grant and sink. */

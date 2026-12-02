@@ -73,6 +73,7 @@ it("re-checks priority after a reclaim callout: a holder queued during it is ser
         minimumBytes: 1,
         spillable: false,
         holdsCredit: holderChain(governor, "holder"),
+        nameless: true,
       })
       .then((grant) => {
         order.push("holder");
@@ -176,6 +177,7 @@ it("serves an admission within the usable cap once the holder chain ahead of it 
       minimumBytes: 1,
       spillable: false,
       holdsCredit: chain,
+      nameless: true,
     });
     growth.close();
   }
@@ -206,6 +208,7 @@ describe("preparation credit interactions", () => {
       minimumBytes: 2 << 20,
       spillable: false,
       holdsCredit: holderChain(governor, "holder growth"),
+      nameless: true,
     });
     // 1 MiB is free, but a holder is queued: a preparation step must not be told "at once".
     expect(governor.canAdmitNow(64 << 10, false)).toBe(false);
@@ -344,6 +347,7 @@ it("reports a waiter past its hard deadline despite unrelated activity", async (
       .admitGroup({
         label: `growth ${String(i)}`,
         holdsCredit: holderChain(governor, `growth ${String(i)}`),
+        nameless: true,
         grants: [{ label: "growth", minimumBytes: 2048, spillable: false }],
       })
       .then(

@@ -157,16 +157,24 @@ export class StreamingRangeCursor implements IndexCursor {
         // `prepareResidentRange`, then `open`), as the ordered scan does; unfunded, it takes only
         // credit granted at once and otherwise raises before anything queues. A statement view
         // (bound above every LSN) waits as holder growth in the writer chain: inside a write
-        // statement the writer holds its floors and the statement its rows.
-        const reader = this.index.table.snapshot.bound <= MAX_LSN;
-        if (owned === null && reader)
+        // statement the writer holds its floors and the statement its rows, so the wait carries
+        // what its statement keeps (`SnapshotImpl.holdings`): it is bounded beside it, and a
+        // request queued behind it counts it (memory/README.md "Holder inventory").
+        const snapshot = this.index.table.snapshot;
+        if (owned === null && snapshot.bound <= MAX_LSN)
           throw new HolderChainInvariantError(
             options.label,
             "would wait from a read snapshot; fund the cursor with the caller's admission",
           );
+        if (owned === null && snapshot.holdings === null)
+          throw new HolderChainInvariantError(
+            options.label,
+            "would wait from a statement-bound view that names no holdings",
+          );
         owned ??= (yield shared.governor.admit({
           ...options,
           holdsCredit: shared.holderChain,
+          ...(snapshot.holdings === null ? {} : { holdings: snapshot.holdings }),
           signal: this.#abort.signal,
         })) as Grant;
         this.#ownedGrant = owned;

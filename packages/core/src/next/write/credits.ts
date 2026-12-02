@@ -2,9 +2,15 @@
  * The write owner's native accounts. A step receives already admitted credit, not a wrapper
  * allocation counter: storage may transfer a real buffer out through native takeFrom.
  */
-import type { Grant, HolderChain, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
+import type {
+  Grant,
+  HolderChain,
+  LentHoldings,
+  MemoryGovernor,
+  WaitingHoldings,
+} from "../memory/governor.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
-import { GrantClosedError, MemoryAdmissionError } from "../memory/governor.js";
+import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
 
@@ -29,6 +35,16 @@ export interface CompleteMinimumStep {
   readonly label: string;
   readonly complete: number;
   readonly capacity: number;
+}
+
+const withSignal = (signal: AbortSignal | undefined) => (signal === undefined ? {} : { signal });
+
+/** How the owner minimum's wait is bounded by its caller (`EngineInput.ownerKept`, `waitSignal`). */
+export interface OwnerMinimumWait {
+  /** Grants the caller keeps through the wait: counted by the precheck, named by the bound. */
+  readonly kept?: () => readonly Grant[];
+  /** Ends the wait when it aborts; an admission that fits at once is served all the same. */
+  readonly waitSignal?: AbortSignal;
 }
 
 export class WriteCredits {
@@ -207,6 +223,19 @@ export class WriteCredits {
     this.#ownerHoldings = holdings;
   }
 
+  #owner: (() => LentHoldings) | null = null;
+  /**
+   * The owner's holdings as it lends them to a statement holding its turn (the engine's
+   * `writerHoldings`): its own queued growth names them (`NativeGrantGroupOptions.owner`), so a
+   * statement without the turn counts them by the same figure, beyond the owner's lifetime holding
+   * and the statement's pins (#71 r3 P1). Unbound, the growth names its accounts only.
+   */
+  bindOwner(owner: () => LentHoldings): void {
+    this.#owner = owner;
+    // Every holder growth of its chain holds them (a range cursor, a native root's growth).
+    this.holderChain.holdings = owner;
+  }
+
   /** The bound permanent owner holdings, now (observation). */
   get ownerHoldingsBytes(): number {
     return this.#ownerHoldings();
@@ -245,11 +274,16 @@ export class WriteCredits {
    * The bytes this owner's growth waits for in the governor, by whether it may use the progress
    * reserve (`#growTo`: a merge's credit, a
    * flush's or merge's metadata, a native step), 0 when none waits. Holder growth is served
-   * before any admission: a statement holding the writer turn waits behind it
-   * (`LentHoldings.queued`).
+   * before any admission: a statement holding the writer turn waits behind it (the governor's
+   * `servableNow` runs that queue). Each item leaves with its request (`onLeave`).
    */
   get queuedGrowth(): { readonly ordinary: number; readonly progress: number } {
-    return { ...this.#queuedGrowth };
+    let ordinary = 0,
+      progress = 0;
+    for (const item of this.#queuedWork)
+      if (item.progress) progress += item.ask;
+      else ordinary += item.ask;
+    return { ordinary, progress };
   }
   readonly #queuedListeners = new Set<() => void>();
   /** Calls `listener` whenever the owner's work queues growth in the governor; returns the
@@ -258,8 +292,10 @@ export class WriteCredits {
     this.#queuedListeners.add(listener);
     return () => this.#queuedListeners.delete(listener);
   }
-  /** Ordinary growth may not use the progress reserve (`includesProgress`); progress growth may. */
-  readonly #queuedGrowth = { ordinary: 0, progress: 0 };
+  /** The owner's work queued as holder growth (`queuedGrowth`): ordinary growth may not use the
+   * progress reserve (`includesProgress`); progress growth may. Each item leaves in the drain
+   * step in which its request leaves the governor's queue (`onLeave`), never a microtask later. */
+  readonly #queuedWork = new Set<{ readonly ask: number; readonly progress: boolean }>();
 
   get hasMergeStep(): boolean {
     return this.#mergeFloor !== 0 || this.#mergeActive !== null;
@@ -318,15 +354,16 @@ export class WriteCredits {
     signal?: AbortSignal,
     holdings?: () => number,
     chain?: HolderChain,
+    wait: OwnerMinimumWait = {},
   ): Promise<WriteCredits> {
     minimum = { ...minimum };
     if (chain !== undefined)
-      return WriteCredits.#open(governor, minimum, chain, false, signal, holdings);
+      return WriteCredits.#open(governor, minimum, chain, false, signal, holdings, wait);
     if (governor.openHolderChain === undefined)
       throw new TypeError("Write credits need a governor that checks holder chains");
     const own = governor.openHolderChain("write engine", "writer");
     try {
-      return await WriteCredits.#open(governor, minimum, own, true, signal, holdings);
+      return await WriteCredits.#open(governor, minimum, own, true, signal, holdings, wait);
     } catch (error) {
       own.close();
       throw error;
@@ -340,26 +377,42 @@ export class WriteCredits {
     ownsChain: boolean,
     signal?: AbortSignal,
     holdings?: () => number,
+    wait: OwnerMinimumWait = {},
   ): Promise<WriteCredits> {
+    // What the caller keeps through this wait beside the owner's holdings (an import's funding,
+    // held until its reopen ends): counted here and named in the bound (#71 r6 P1).
+    const kept = () => wait.kept?.() ?? [];
+    let keptBytes = 0;
+    for (const grant of kept()) keptBytes += grant.held;
     // The owner's permanent holdings stay beside this minimum: above capacity together,
     // the admission could never be served.
     if (holdings !== undefined) {
-      const total = minimum.rows + minimum.metadata + minimum.commits + minimum.merge + holdings();
+      const total =
+        minimum.rows + minimum.metadata + minimum.commits + minimum.merge + holdings() + keptBytes;
       const capacity = governor.capBytes - governor.reserveBytes;
       WriteCredits.observeComplete?.({ label: "write owner minimum", complete: total, capacity });
       if (total > capacity) throw new MemoryAdmissionError("write owner minimum", total, capacity);
     }
+    const waitSignal = wait.waitSignal;
     const grants = await governor.admitGroup({
       label: "write owner minimum",
-      // The owner keeps its permanent holdings (scratch control) through this wait: holder growth.
-      ...(holdings !== undefined && holdings() > 0 ? { holdsCredit: chain } : {}),
+      // The owner keeps its permanent holdings (scratch control) through this wait: holder
+      // growth. They are registered permanent holdings, which every bound counts already: the
+      // wait keeps nothing else but what its caller keeps (memory/README.md "Holder inventory").
+      ...((holdings !== undefined && holdings() > 0) || keptBytes > 0
+        ? { holdsCredit: chain, holdings: () => ({ grants: kept() }) }
+        : {}),
       grants: [
         { label: "write path", minimumBytes: minimum.rows, spillable: true },
         { label: "write path metadata", minimumBytes: minimum.metadata, spillable: true },
         { label: "write commit buffers", minimumBytes: minimum.commits, spillable: false },
         { label: "write merge credit", minimumBytes: minimum.merge, spillable: false },
       ],
-      ...(signal === undefined ? {} : { signal }),
+      // The wait signal ends only a wait (`waitOnly`: an import's reopen after its caller
+      // cancelled); the owner's own signal ends it outright. The import passes only the first.
+      ...(signal === undefined
+        ? waitOnly(waitSignal)
+        : withSignal(waitSignal === undefined ? signal : AbortSignal.any([signal, waitSignal]))),
     });
     try {
       signal?.throwIfAborted();
@@ -374,10 +427,15 @@ export class WriteCredits {
 
   /** Every grant the owner holds now: its four accounts and an active merge step. */
   grants(): readonly Grant[] {
-    const grants = [this.rows, this.metadata, this.commits, this.merge];
-    if (this.#mergeActive !== null) grants.push(this.#mergeActive);
-    return grants;
+    // One array while the merge step stays (#71 r10 perf: the governor reads it on every walk).
+    if (this.#grantList === null) {
+      const grants = [this.rows, this.metadata, this.commits, this.merge];
+      if (this.#mergeActive !== null) grants.push(this.#mergeActive);
+      this.#grantList = grants;
+    }
+    return this.#grantList;
   }
+  #grantList: readonly Grant[] | null = null;
 
   /**
    * The bytes this owner keeps, beyond its registered lifetime holding, however long a writable
@@ -763,9 +821,10 @@ export class WriteCredits {
       // instead: the governor bounds it by them, and it is not growth queued ahead of it.
       const queued =
         holdings === undefined ? parts.reduce((sum, part) => sum + part.minimumBytes, 0) : 0;
-      const queue = includesProgress ? "progress" : "ordinary";
-      this.#queuedGrowth[queue] += queued;
+      const item = { ask: queued, progress: includesProgress };
+      const leave = () => this.#queuedWork.delete(item);
       if (queued > 0) {
+        this.#queuedWork.add(item);
         this.#changed?.();
         for (const listener of [...this.#queuedListeners]) listener();
       }
@@ -780,9 +839,24 @@ export class WriteCredits {
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),
           signal: stop,
+          // The owner's own work holds its accounts while it waits and, once served and finished,
+          // returns what they hold above the floors the owner keeps (`servableNow` credits each
+          // account once across the owner's queued work). A statement's step keeps what it grows:
+          // it names nothing.
+          ...(holdings === undefined
+            ? {
+                ...(this.#owner === null ? {} : { owner: this.#owner() }),
+                returns: () =>
+                  accounts.map((account, i) => ({
+                    grant: account,
+                    bytes: Math.max(0, account.held - (floors[i] ?? 0)),
+                  })),
+              }
+            : {}),
+          onLeave: leave,
         });
       } finally {
-        this.#queuedGrowth[queue] -= queued;
+        leave();
       }
       try {
         this.#check();
@@ -965,6 +1039,7 @@ export class WriteCredits {
       if (!this.governor.transferCredit(this.merge, grant, bytes - returned))
         throw new Error("Prepaid merge credit did not fund the step");
       this.#mergeActive = grant;
+      this.#grantList = null;
       this.reclaimRows();
       this.#changed?.();
       return grant;
@@ -983,6 +1058,7 @@ export class WriteCredits {
     if (!this.governor.transferCredit(grant, this.merge, grant.held))
       throw new Error("Native merge credit was not returned");
     this.#mergeActive = null;
+    this.#grantList = null;
     this.#mergeMetadataFunding = 0;
     grant.close();
     // A completed step cannot keep an oversized future forecast while another

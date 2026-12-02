@@ -55,7 +55,7 @@
  * without changing the owner's epoch. Ordinary I/O checks epoch; publication checks full identity.
  * Missing identifies a fresh store; malformed/exhausted records refuse, never reset.
  */
-import { ROOT_SLOT_OVERHEAD } from "../durable-format.js";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { validLogHeaderEnvelope } from "./durable-header.js";
 import {
   LOG_HEADER_SLOT_BYTES,
@@ -833,7 +833,7 @@ class IdbSession implements StoreSession {
     await this.#read(["roots"], (tx) => {
       tx.store("roots").get(`slot-${String(slot)}`, (value) => {
         bytes = slotBytes(value);
-        if (bytes !== null && bytes.length > (1 << 20) + ROOT_SLOT_OVERHEAD)
+        if (bytes !== null && bytes.length > ROOT_SLOT_MAX_BYTES)
           throw new StoreCorruptionError("Root slot exceeds1MiB payload");
       });
     });

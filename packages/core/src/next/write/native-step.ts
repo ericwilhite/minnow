@@ -6,7 +6,12 @@ import type {
 import { NativeWriteStepChangedError } from "../access/native-write-step.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { TransactionStateError, WritePathClosedError } from "../access/write-path.js";
-import { MemoryAdmissionError, type HolderChain, type MemoryGovernor } from "../memory/governor.js";
+import {
+  MemoryAdmissionError,
+  type HolderChain,
+  type MemoryGovernor,
+  type WaitingHoldings,
+} from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 
 /** Controller, one preparing request, one witness and one cancellable wakeup. */
@@ -17,6 +22,8 @@ export interface NativeWriteStepScope {
   readonly governor: MemoryGovernor;
   /** The writer's holder chain, handed to every boundary. */
   readonly holderChain: HolderChain;
+  /** What `owner` (the funded statement) keeps held while its root's growth waits. */
+  holdings(owner: object): WaitingHoldings;
   check(owner: object): void;
   protectedBytes(): number;
   stabilize(owner: object, rootBytes: number, capacity: number, signal: AbortSignal): Promise<void>;
@@ -32,6 +39,7 @@ class Boundary implements NativeWriteStepBoundary {
     readonly ordinaryCapacity: number,
     readonly capacityBytes: number,
     readonly holderChain: HolderChain,
+    readonly holdings: () => WaitingHoldings,
   ) {
     this.#parent = parent;
   }
@@ -147,7 +155,9 @@ export class NativeWriteSteps {
         const bytes = scope.protectedBytes();
         if (bytes + rootBytes > capacity)
           throw new MemoryAdmissionError("native root and writer", bytes + rootBytes, capacity);
-        const boundary = new Boundary(this, bytes, ordinary, capacity, scope.holderChain);
+        const boundary = new Boundary(this, bytes, ordinary, capacity, scope.holderChain, () =>
+          scope.holdings(owner),
+        );
         this.#live = boundary;
         return boundary;
       }

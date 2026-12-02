@@ -23,8 +23,12 @@ for (const seed of seedsFor("next-snapshot-owner-cleanup", [0xb2ed, 0xb2ee]))
             await into.query("INSERT INTO t VALUES ($1)", [-value]);
             const before = target.current.engine.databaseId;
             target.failReclaim();
+            // Published, then the cleanup failed: the typed 53200 saying so, the store's quota
+            // fault its cause (#71 r10 review P1 1, lead ruling 2026-11-30: never answered bare).
             await expect(into.importSnapshot(bytes)).rejects.toMatchObject({
-              code: "MINNOW_STORE_QUOTA",
+              sqlState: "53200",
+              message: expect.stringMatching(/published/) as unknown,
+              cause: { code: "MINNOW_STORE_QUOTA" },
             });
             expect(target.current.engine.databaseId).not.toBe(before);
             expect(target.cleanupSweeps).toBeGreaterThan(0);

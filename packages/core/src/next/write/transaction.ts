@@ -97,7 +97,12 @@ import {
 } from "./view.js";
 import { need, MemtableMemoryError, byteString, memoryRefusal } from "./bytes.js";
 import type { PreparedWriteCredit } from "./credits.js";
-import type { LentHoldings, WaitingHoldings } from "../memory/governor.js";
+import type {
+  LentHoldings,
+  PinSet,
+  StatementHoldings,
+  WaitingHoldings,
+} from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
@@ -824,7 +829,7 @@ export class StatementImpl implements Statement {
   readonly tx: TransactionImpl;
   readonly #rules: (tableId: number) => TableRules;
   #signal: AbortSignal | undefined;
-  waitHoldings: (() => WaitingHoldings) | null = null;
+  waitHoldings: (() => StatementHoldings) | null = null;
   waitSignal: AbortSignal | null = null;
   readonly #start: number;
   #state: "open" | "failed" | "ended" = "open";
@@ -846,10 +851,44 @@ export class StatementImpl implements Statement {
     return this.tx.hooks.writerHoldings?.() ?? null;
   }
 
+  /**
+   * What this statement keeps held while one of its holder waits is pending (a range cursor's
+   * growth through its view, an identity migration's scan, a native root's step): the executing
+   * query's holdings when one runs it (`waitHoldings`), with the writer's lent holdings, which
+   * every statement of a write transaction keeps; else the writer's alone, beside what the
+   * statement's view keeps from release.
+   */
+  waitingHoldings(): StatementHoldings {
+    const writer = this.writerHoldings();
+    const query = this.waitHoldings?.();
+    const lent = query?.lent ?? writer ?? undefined;
+    const grants = query?.grants ?? [];
+    // Every live view of the statement keeps its pin while it waits: its view, its `current()`
+    // view (and one it replaced that a cursor still holds), its `readOwn()` prefix pins, and the
+    // executing query's, each held object once (#71 r6 P2: only the statement view counted).
+    // By identity only (`StatementHoldings`, #71 r7): a figure could not say two keep one hold.
+    const space = this.tx.hooks.shared.pins;
+    const pins = () => space.join([query?.pins?.(), ...this.#viewPins()]);
+    return { grants, ...(lent === undefined ? {} : { lent }), pins };
+  }
+
+  /** Every view this statement made whose pin is not released yet. */
+  #views: SnapshotImpl[] = [];
+  #track(view: SnapshotImpl): SnapshotImpl {
+    this.#views = this.#views.filter((kept) => !kept.pinReleased);
+    this.#views.push(view);
+    return view;
+  }
+  *#viewPins(): Iterable<PinSet> {
+    for (const view of this.#views) if (!view.pinReleased) yield view.pinSet();
+  }
+
   /** How a write step of this statement may wait for memory (`EngineHooks.admit`): what an
    * executing query keeps held meanwhile, and the statement's cancellation. */
   memoryWait(): RowsWait | undefined {
-    const holdings = this.waitHoldings ?? undefined;
+    // The statement's holdings, its every live view's pins with the query's (#71 r7 P2: the
+    // query's alone left out a prefix view opened before it).
+    const holdings = this.waitHoldings === null ? undefined : () => this.waitingHoldings();
     const signals = [this.#signal, this.waitSignal].filter(
       (signal): signal is AbortSignal => signal !== undefined && signal !== null,
     );
@@ -935,7 +974,8 @@ export class StatementImpl implements Statement {
    * would; the catalog is the one the statement began with.
    */
   get view(): SnapshotImpl {
-    this.#view ??= new SnapshotImpl({
+    if (this.#view !== null) return this.#view;
+    this.#view = new SnapshotImpl({
       state: this.tx.hooks.state(),
       bound: statementBound(this.ordinal),
       observedLsn: this.tx.baseLsn,
@@ -943,8 +983,9 @@ export class StatementImpl implements Statement {
       shared: this.tx.hooks.shared,
       label: `${this.tx.hooks.label()}/statement#${String(this.ordinal)}`,
       statementView: true,
+      holdings: () => this.waitingHoldings(),
     });
-    return this.#view;
+    return this.#track(this.#view);
   }
 
   get catalog(): Catalog {
@@ -1103,7 +1144,7 @@ export class StatementImpl implements Statement {
   }
 
   #fresh(onRelease?: () => void, checkRead?: () => void): SnapshotImpl {
-    return new SnapshotImpl({
+    const view = new SnapshotImpl({
       state: this.tx.hooks.state(),
       bound: ALL,
       observedLsn: this.tx.baseLsn,
@@ -1111,9 +1152,13 @@ export class StatementImpl implements Statement {
       shared: this.tx.hooks.shared,
       label: `${this.tx.hooks.label()}/checks`,
       statementView: false,
+      // Bound to the statement (above every LSN): a range cursor on it waits as the statement's
+      // holder, with its holdings (#71 r5 X2).
+      holdings: () => this.waitingHoldings(),
       ...(onRelease === undefined ? {} : { onRelease }),
       ...(checkRead === undefined ? {} : { checkRead }),
     });
+    return this.#track(view);
   }
 
   table(tableId: number, options: TableWriteOptions = {}): TableWriterImpl {

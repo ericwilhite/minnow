@@ -66,7 +66,7 @@ import {
   type WireFlat,
 } from "../exec/result.js";
 import { RequestLedger } from "../format/ledger.js";
-import type { Grant, HolderChain } from "../memory/governor.js";
+import type { Grant, HolderChain, LentHoldings } from "../memory/governor.js";
 import type { OutputColumn, PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
 import { MemoryCatalog } from "../lower/memory-catalog.js";
 import type {
@@ -324,6 +324,9 @@ export class StandinWritePath implements WritePath {
   /** The stand-in admits no write growth, so owner holdings change nothing. */
   retainOwnerHoldings(): () => void {
     return () => undefined;
+  }
+  writerHoldings(): LentHoldings {
+    return { grants: [], retained: () => 0 };
   }
   readonly durability: "strict" | "relaxed";
   /**

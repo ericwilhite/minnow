@@ -52,6 +52,7 @@ import {
   type ByteBudget,
   type ExtentSpace,
   type ExtentWriter,
+  type PublishChange,
 } from "../storage/extents.js";
 import { decodeSnapshotCatalog, type SnapshotHorizon } from "./snapshot-catalog.js";
 import { writeCatalogStorage } from "./catalog-storage.js";
@@ -86,6 +87,18 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   /** Caller-owned irreducible credit in this governor, outside the attempt. Excludes the
    * source's retainedBytes. Read again after unwind: transport may have released payload. */
   readonly retainedBytes?: () => number;
+  /** The part of `retainedBytes` held as a registered permanent holding (the owner's spill
+   * credit): every bound counts it already, so what the load keeps while it waits leaves it out. */
+  readonly permanentBytes?: () => number;
+  /**
+   * Called with the new root's byte length just before it is published: a caller that must read
+   * the published root slots back afterwards (to decide whether a lost acknowledgement published)
+   * funds that read here (it may wait for memory, reporting `kept`, the load's own grant, among
+   * what stays held while it waits), and throws to refuse the publication.
+   */
+  readonly beforePublish?: (rootBytes: number, kept: readonly Grant[]) => void | Promise<void>;
+  /** The store's durable root write, at its boundary (`PublishChange.durableWrite`). */
+  readonly durableWrite?: NonNullable<PublishChange["durableWrite"]>;
 }
 
 export function validateSnapshotScope(catalog: Catalog): void {
@@ -270,7 +283,17 @@ export async function loadSnapshot(
     try {
       grants = await governor.admitGroup({
         label: "portable snapshot load",
-        ...(chain === undefined ? {} : { holdsCredit: chain }),
+        // What it keeps while it waits is that retained input, outside any grant it names.
+        ...(chain === undefined
+          ? {}
+          : {
+              holdsCredit: chain,
+              holdings: () => ({
+                grants: [],
+                retainedInput: () =>
+                  Math.max(0, retainedBytes() - (options.permanentBytes?.() ?? 0)),
+              }),
+            }),
         includesProgress: true,
         grants: [{ label: "snapshot complete step", minimumBytes: minimum, spillable: false }],
         ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -303,7 +326,7 @@ export async function loadSnapshot(
       control = true;
       await prefix.verify(input, budget, options.signal);
       replay = new SnapshotReplay(input, budget, options.signal, prefix);
-      await loadAttempt(replay, openTarget, budget, options);
+      await loadAttempt(replay, openTarget, budget, options, [grant]);
       return;
     } catch (error) {
       if (
@@ -347,7 +370,9 @@ async function loadAttempt(
   input: AsyncIterable<Uint8Array>,
   openTarget: () => Promise<SnapshotLoadTarget>,
   budget: ByteBudget,
-  options: SnapshotLoadOptions = {},
+  options: SnapshotLoadOptions,
+  // The load's own grant, held while `beforePublish` waits.
+  kept: readonly Grant[],
 ): Promise<void> {
   const account = new SnapshotAccount(budget);
   let reader: SnapshotStreamReader | undefined,
@@ -602,12 +627,14 @@ async function loadAttempt(
     account.take(4 * 1024 * 1024);
     const rootBytes = encodeManifestRoot(root);
     await snapshotPace(options);
+    await options.beforePublish?.(rootBytes.length, kept);
     await target.space.publish(rootBytes, {
       writers: [writer],
       retired: [],
       retireCurrentRoot: true,
       list: prepared.list,
       budget,
+      // `durableWrite` among them.
       ...options,
     });
     target.changes?.replace(lsn);

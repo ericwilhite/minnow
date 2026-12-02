@@ -1007,7 +1007,13 @@ export class ProtocolClient {
         try {
           return (await promise).value;
         } catch (error) {
-          if (signal?.aborted && error instanceof CancelledError) throw signal.reason;
+          // Ended by the caller's cancellation (refused as cancelled, or its transfer closed by
+          // it): the caller gets the signal's reason, as `fetch` does (owner/errors.ts).
+          if (
+            signal?.aborted &&
+            (error instanceof CancelledError || (error as Error | null)?.name === "AbortError")
+          )
+            throw signal.reason;
           throw error;
         } finally {
           signal?.removeEventListener("abort", abort);

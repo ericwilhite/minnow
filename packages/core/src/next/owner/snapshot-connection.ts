@@ -285,6 +285,8 @@ export class SnapshotConnection {
         },
         return: () => {
           ended = true;
+          // Abandoned (an import that failed before reading it): its payload is held no more.
+          inputEnded();
           consumed.resolve(undefined);
           return Promise.resolve({ done: true, value: undefined });
         },

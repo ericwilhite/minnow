@@ -1367,7 +1367,9 @@ class Space implements ExtentSpace {
       // consume tracked free bytes or EOF; they cannot take rooted or supplied sealed ownership.
       attempted = true;
       root.prepare(this.#session, this.nextSlot, this.nextSequence);
+      change.durableWrite?.attempting();
       await this.#session.publish(root.bytes);
+      change.durableWrite?.durable();
       this.#tickets.commit();
       const oldPrevious = this.#previousSnapshot;
       this.#previousSnapshot = this.#currentSnapshot;

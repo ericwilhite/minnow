@@ -108,6 +108,9 @@ export default tseslint.config(
       "packages/core/src/next/exec/call-spreads.test.ts",
       // Reads only repository sources to guard the shared UTF8 encoder. Test only.
       "packages/core/src/next/testing/utf8-source.test.ts",
+      // Reads only repository sources (holder sites, the memory README) for the holder
+      // inventory. Test only.
+      "packages/core/src/next/testing/holder-inventory.test.ts",
       // Exact native byte oracle in a Node-only pool test; no production module imports it.
       "packages/core/src/next/storage/one-pass-pool.test.ts",
       // Node-only source inventory; no browser or production module imports this fixture.
@@ -142,6 +145,8 @@ export default tseslint.config(
       "packages/core/src/next/testing/inactive-envelope-deadline.test.fixture.ts",
       // Exposes the collector through node:v8/node:vm to measure the driver's live heap.
       "packages/core/src/next/exec/pipeline.test.ts",
+      // Exposes the collector through node:v8/node:vm: a finished owner is collected.
+      "packages/core/src/next/memory/walk-lifetime.test.ts",
       // Unexported Node-only operator benchmarks read node:os for per-run host load.
       "packages/core/src/next/exec/window.bench.ts",
       "packages/core/src/next/exec/window-order.bench.ts",

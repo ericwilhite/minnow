@@ -70,7 +70,7 @@ import type { Batch, Selection, Vector } from "../vector/vector.js";
 import type { CatalogChange, CatalogView } from "./catalog.js";
 import type { MaybePromise } from "./key-index.js";
 import type { Snapshot } from "./snapshot.js";
-import type { LentHoldings, WaitingHoldings } from "../memory/governor.js";
+import type { LentHoldings, StatementHoldings } from "../memory/governor.js";
 
 export interface StatementOptions {
   /** Owner-classified query: retains a read view but may not open row or DDL writers.
@@ -135,10 +135,17 @@ export interface Statement {
   /**
    * While a query executes this statement, what the statement keeps held if one of its write
    * steps waits for memory: its query's grants, its writer's holdings, what only its snapshot
-   * keeps (`WaitingHoldings`). Set by the executing query (exec/run.ts), restored when it
-   * closes. Without it, a write step refuses rather than wait.
+   * keeps, its snapshots' pins by identity only (`StatementHoldings`: no figure, no retained input;
+   * #71 r8). Set by the executing query (exec/run.ts), restored when it closes. Without it, a
+   * write step refuses rather than wait.
    */
-  waitHoldings?: (() => WaitingHoldings) | null;
+  waitHoldings?: (() => StatementHoldings) | null;
+  /**
+   * What this statement keeps held while one of its holder waits is pending (an identity
+   * migration's scan, a range cursor's growth): `waitHoldings` with the writer's holdings, or the
+   * writer's alone when no query runs it. Optional for statements without a native writer.
+   */
+  waitingHoldings?(): StatementHoldings;
   /** The executing query's cancellation, set and restored with `waitHoldings`: a write step's
    * memory wait ends with it. */
   waitSignal?: AbortSignal | null;

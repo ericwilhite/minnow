@@ -14,6 +14,9 @@ import type { Held } from "../format/reachable.js";
 import type { ByteBudget } from "../storage/extents.js";
 import type { Memtable } from "./memtable.js";
 import type { RunReader } from "./runs.js";
+import type { PinSet, PinSpace } from "../memory/governor.js";
+import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
+import { residentEpoch } from "./resident-epoch.js";
 
 /**
  * Deletions of rows in durable groups: group id → position → seq. One instance per table for the
@@ -101,6 +104,14 @@ export interface WriteState {
 /** Live readers, in pin order, so publication pins are released once older readers are gone. */
 export class ReaderRegistry {
   #next = 1;
+  /** Bumped on every change (a reader opened or closed, a hold added or run): `blockedBytes`'s
+   * memo is valid while it stays (#71 r8 perf: every waiter was re-read on every drain). */
+  #version = 0;
+  #memo: { version: number; epoch: number; readonly bytes: Map<number, number> } = {
+    version: -1,
+    epoch: -1,
+    bytes: new Map(),
+  };
   readonly #live = new Set<number>();
   /** Re-point holds (a pin and retained deltas), each waiting for every reader older than `before`,
    * with the bytes of memory its release returns (where known). */
@@ -108,12 +119,29 @@ export class ReaderRegistry {
     readonly before: number;
     readonly release: () => void;
     readonly bytes: (() => number) | undefined;
+    /** Its figure moves only with the resident epoch (memoized), else it is read every time. */
+    readonly resident: boolean;
   }> = [];
 
-  constructor(readonly changed?: () => void) {}
+  /**
+   * `changed` on any change (a reader opened or closed, a hold added); `released` when what live
+   * readers keep from release changed (a hold added, or a reader's close ran a hold): a waiting
+   * request's bound (`blockedBytes`) and its holders' reclaim move with it. A close that runs no
+   * hold changes nothing another reader keeps: no wake (point reads open and close a reader per
+   * statement).
+   */
+  constructor(
+    readonly changed?: () => void,
+    readonly released?: () => void,
+  ) {}
+
+  get version(): number {
+    return this.#version;
+  }
 
   open(): number {
     const id = this.#next++;
+    this.#version++;
     this.#live.add(id);
     this.changed?.();
     return id;
@@ -121,8 +149,11 @@ export class ReaderRegistry {
 
   close(id: number): void {
     if (!this.#live.delete(id)) return;
-    this.#drain();
+    this.#version++;
+    const released = this.#drain();
     this.changed?.();
+    // Only a close that released a hold changes what live readers keep from release.
+    if (released > 0) this.released?.();
   }
 
   get count(): number {
@@ -130,42 +161,73 @@ export class ReaderRegistry {
   }
 
   /** Runs `release` once every reader opened before now is closed (at once if there is none).
-   * `bytes` is the memory that release returns, as it stands (`exclusiveBytes`). */
-  holdUntilOlderClose(release: () => void, bytes?: () => number): void {
-    this.#pins.push({ before: this.#next, release, bytes });
+   * `bytes` is the memory that release returns, as it stands (`blockedBytes`). `figure`:
+   * `"resident"` when that figure changes only where the resident epoch moves (a memtable's charge,
+   * open run readers, a state's metadata: write/resident-epoch.ts), so `blockedBytes` may keep it;
+   * `"live"` (the default) when anything else can change it (a governor grant's held bytes), so it
+   * is read on every call (#71 r10 review P2: a grant grown behind a memoized figure left a request
+   * waiting for room that could not come back). */
+  holdUntilOlderClose(
+    release: () => void,
+    bytes?: () => number,
+    figure: "resident" | "live" = "live",
+  ): void {
+    this.#version++;
+    this.#pins.push({ before: this.#next, release, bytes, resident: figure === "resident" });
+    if (figure === "live" && bytes !== undefined) this.#liveFigures++;
     this.#drain();
+    // Kept: what live readers block grew, so a waiting request's bound changed (it may now be
+    // refused, or another request served); wake the owner as any change of holdings does.
+    if (this.#pins.length > 0) {
+      this.changed?.();
+      this.released?.();
+    }
   }
 
   /**
-   * The memory only reader `id` keeps: the held releases that wait for it and for no other live
-   * reader. A hold waits for every reader opened before it, so only the oldest live reader can
-   * keep one alone: those registered after it opened and no later than the next live reader.
-   * Any older reader keeps everything this one does (0).
+   * The memory the live readers `ids` keep from release: every hold registered after the oldest
+   * of them opened, whichever other readers keep it too (a hold returns only once every reader
+   * older than it closes, so none of it returns while any of `ids` stays open). Each hold once.
    */
-  exclusiveBytes(id: number): number {
-    let oldest: number | undefined,
-      next = Infinity;
-    for (const live of this.#live) {
-      if (oldest === undefined) oldest = live;
-      else {
-        next = live;
-        break;
-      }
-    }
-    if (oldest !== id) return 0;
+  blockedBytes(ids: Iterable<number>): number {
+    let oldest = Infinity;
+    for (const id of ids) if (this.#live.has(id) && id < oldest) oldest = id;
+    if (oldest === Infinity) return 0;
+    // Depends on the oldest live reader alone: memoized by it until anything changes. A hold's
+    // bytes are a live figure (a memtable's charge, open run readers, a state's metadata): the
+    // memo is kept under the resident epoch too, which each of those moves (resident-epoch.ts).
+    const epoch = residentEpoch();
+    if (this.#memo.version !== this.#version || this.#memo.epoch !== epoch)
+      this.#memo = { version: this.#version, epoch, bytes: new Map() };
+    // Live figures are read every time, beside the memoized resident ones.
+    let live = 0;
+    for (const pin of this.#pins)
+      if (pin.before > oldest && !pin.resident) live += pin.bytes?.() ?? 0;
+    const known = this.#memo.bytes.get(oldest);
+    if (known !== undefined && !VERIFY_CACHED_BYTES) return known + live;
     let bytes = 0;
-    for (const pin of this.#pins) {
-      if (pin.before > next) break;
-      if (pin.before > id) bytes += pin.bytes?.() ?? 0;
-    }
-    return bytes;
+    for (const pin of this.#pins)
+      if (pin.before > oldest && pin.resident) bytes += pin.bytes?.() ?? 0;
+    // Test builds read it again on every hit: a memo kept past a change throws.
+    if (known !== undefined) verifyUnion(known, bytes);
+    this.#memo.bytes.set(oldest, bytes);
+    return bytes + live;
   }
 
   get heldPins(): number {
     return this.#pins.length;
   }
 
-  #drain(): void {
+  /** Holds whose figure is read live (`holdUntilOlderClose`'s `"live"`): while any is registered,
+   * no union of these readers' pins is memoized (`ViewPinSpace`). */
+  get liveFigures(): number {
+    return this.#liveFigures;
+  }
+  #liveFigures = 0;
+
+  /** Runs every hold no live reader is older than; returns how many ran. */
+  #drain(): number {
+    let ran = 0;
     let oldest = Infinity;
     for (const id of this.#live) {
       oldest = id;
@@ -175,9 +237,119 @@ export class ReaderRegistry {
       const first = this.#pins[0];
       if (first === undefined || first.before > oldest) break;
       this.#pins.shift();
+      this.#version++;
+      if (!first.resident && first.bytes !== undefined) this.#liveFigures--;
       first.release();
+      ran += 1;
     }
+    return ran;
   }
+}
+
+/** Views' pins by identity (`ViewPinSpace`): their readers and their pinned states. */
+export interface ViewPins extends PinSet {
+  readonly readers: readonly number[];
+  readonly states: readonly WriteState[];
+}
+
+/**
+ * One write engine's pins as a governor `PinSpace`: what its readers' holds and its state pins
+ * keep from release, each held object once, however many views keep it
+ * (`ReaderRegistry.blockedBytes`, `Shared.blockedStateBytes`). The writer's holdings name it
+ * (`LentHoldings.pins`): its readers' holds and state pins are memory the writer's accounts hold.
+ */
+export class ViewPinSpace implements PinSpace {
+  /**
+   * @param stateVersion Changes whenever `stateBytes` may answer differently for some states (a
+   * state pinned or released, the current state replaced); never decreases. Without it, no union
+   * is memoized.
+   */
+  constructor(
+    readonly readers: ReaderRegistry,
+    readonly stateBytes: ((states: Iterable<WriteState>) => number) | undefined,
+    readonly stateVersion?: () => number,
+  ) {}
+
+  of(readers: readonly number[], states: readonly WriteState[]): ViewPins {
+    return new PinsOf(this, readers, states);
+  }
+
+  /**
+   * The version that a single set's union is memoized under: it changes whenever any union of
+   * this space may change. Both counters only grow, so their sum changes when either does.
+   */
+  #version(): number | null {
+    // Three counters that only grow: their sum changes when any does.
+    // A hold whose figure is read live has no version (#71 r10 review P2).
+    return this.stateVersion === undefined || this.readers.liveFigures > 0
+      ? null
+      : this.readers.version + this.stateVersion() + residentEpoch();
+  }
+
+  /** Several sets of this space as one (a statement's views); sets of another space are left out. */
+  join(sets: Iterable<PinSet | undefined>): ViewPins {
+    const readers: number[] = [];
+    const states: WriteState[] = [];
+    for (const set of sets) {
+      if (set?.space !== this) continue;
+      const pins = set as ViewPins;
+      for (const reader of pins.readers) readers.push(reader);
+      for (const state of pins.states) states.push(state);
+    }
+    return this.of(readers, states);
+  }
+
+  union(sets: readonly PinSet[]): number {
+    const one = sets.length === 1 ? sets[0] : undefined;
+    // One set of this space (a waiting statement's, read on every drain pass): memoized under the
+    // space's version (#71 r9 perf: the governor re-read every waiter's pins on every pass).
+    if (one instanceof PinsOf && one.space === this) {
+      const version = this.#version();
+      if (version !== null && one.version === version) {
+        if (VERIFY_CACHED_BYTES) verifyUnion(one.bytes, this.#bytes(one));
+        return one.bytes;
+      }
+      const bytes = this.#bytes(one);
+      if (version !== null) {
+        one.version = version;
+        one.bytes = bytes;
+      }
+      return bytes;
+    }
+    return this.#bytes(one?.space === this ? (one as ViewPins) : this.join(sets));
+  }
+
+  #bytes(pins: ViewPins): number {
+    if (pins.readers.length === 0 && pins.states.length === 0) return 0;
+    return this.readers.blockedBytes(pins.readers) + (this.stateBytes?.(pins.states) ?? 0);
+  }
+}
+
+/** A `ViewPins` made by `ViewPinSpace.of`, with its union memoized under the space's version. */
+class PinsOf implements ViewPins {
+  /** The space version `bytes` was read at (-1: none). */
+  version = -1;
+  bytes = 0;
+  constructor(
+    readonly space: ViewPinSpace,
+    readonly readers: readonly number[],
+    readonly states: readonly WriteState[],
+  ) {}
+}
+
+/** A memoized pin figure that no longer matches what it memoizes (test builds only). */
+export class StalePinFigureError extends Error {
+  readonly code = "MINNOW_STALE_PIN_FIGURE";
+  constructor(memoized: number, actual: number) {
+    super(
+      `A memoized pin figure is stale: ${String(memoized)} bytes memoized, ${String(actual)} now`,
+    );
+    this.name = "StalePinFigureError";
+  }
+}
+
+function verifyUnion(memoized: number, actual: number): void {
+  if (memoized !== actual) throw new StalePinFigureError(memoized, actual);
 }
 
 /** What snapshots and readers share: the space, caches of decoded metadata, the write path's budget. */
@@ -189,17 +361,19 @@ export interface Shared {
   /** The write path's own budget for resident metadata and short leases. */
   readonly budget: ByteBudget;
   readonly readers: ReaderRegistry;
+  /** What views' pins keep, by identity (`ViewPinSpace`). */
+  readonly pins: ViewPinSpace;
   /**
    * An extent-space pin on the root of `state`, shared by every view of that state (refcounted:
    * the space pin is taken once per state and released with the last view).
    */
   pinState(state: WriteState, label: string): SpacePin;
   /**
-   * The memory a pin of `state` alone keeps (its space pin, its root, its group directories and
-   * chunks no other state shares), when it is the state's only pin and the state is not the
-   * current one; 0 otherwise (`Snapshot.exclusiveBytes`).
+   * The memory pins of `states` keep from release, each object once: their space pins, roots,
+   * group directories and chunks, whichever other pins keep them too, except what the current
+   * state references (the writer's, never a reader's to return) (`Snapshot.blockedBytes`).
    */
-  exclusiveStateBytes?(state: WriteState): number;
+  blockedStateBytes?(states: Iterable<WriteState>): number;
   runReader(ref: RunRef): RunReader | Promise<RunReader>;
   /**
    * A group's root through the metadata reader (format/metadata-reader.ts): cached and shared,

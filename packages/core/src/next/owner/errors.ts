@@ -83,6 +83,56 @@ export class OutcomeUnknownError extends Error {
 }
 
 /**
+ * A snapshot import tried to publish the new database, the store failed, and the store shows that
+ * nothing was published: the old database stands, unchanged. `cause` is the storage (or memory)
+ * error. Only an import that attempted to publish answers this way (lead ruling 2026-12-01, #71
+ * r11 review: a bare storage error after an attempt could not say which database is live); one
+ * that failed before attempting answers with the failure itself, and one the caller cancelled
+ * with the caller's reason. SQLSTATE 58030 (io_error), or the cause's own when it has one.
+ */
+export class ImportNotPublishedError extends Error {
+  readonly code = "MINNOW_IMPORT_NOT_PUBLISHED";
+  readonly sqlState: string;
+  override readonly name = "ImportNotPublishedError";
+  /**
+   * When reopening the old database failed too (a memory refusal, say): that error. `cause` stays
+   * the storage error that stopped the publish (#71 r12 review P3: the reopen's refusal took its
+   * place, and with it the SQLSTATE).
+   */
+  readonly reopenError?: unknown;
+  constructor(options?: ErrorOptions & { readonly reopenError?: unknown }) {
+    super(
+      "The snapshot import was not published: the store failed as it published, and the old " +
+        "database stands unchanged",
+      options,
+    );
+    const own = (options?.cause as { sqlState?: unknown } | null | undefined)?.sqlState;
+    this.sqlState = typeof own === "string" ? own : "58030";
+    if (options?.reopenError !== undefined) this.reopenError = options.reopenError;
+  }
+}
+
+/**
+ * Whether a snapshot import replaced the database cannot be known now: it was cancelled or could
+ * not reopen, and the owner could not tell from the store whether the replacement was published
+ * (its deciding read failed). `cause` is the storage or memory error. The owner stepped down: a
+ * fresh open (reconnect) reads whichever database is live, the old one or the imported one, so
+ * check before importing again (SQLSTATE 40003, PostgreSQL's statement_completion_unknown).
+ */
+export class ImportOutcomeUnknownError extends Error {
+  readonly code = "MINNOW_IMPORT_OUTCOME_UNKNOWN";
+  readonly sqlState = "40003";
+  override readonly name = "ImportOutcomeUnknownError";
+  constructor(options?: ErrorOptions) {
+    super(
+      "Whether the snapshot import replaced the database is unknown: the owner could not read " +
+        "which root is published. Open the database again: it opens whichever database is live",
+      options,
+    );
+  }
+}
+
+/**
  * Stopped by cancellation, with no effect. A caller that cancelled through an `AbortSignal` gets
  * the signal's reason instead (as `fetch` does); this class is what crosses the wire.
  */
@@ -284,6 +334,8 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["SessionLostError", SessionLostError],
   ["CommittedWithoutResultError", CommittedWithoutResultError],
   ["OutcomeUnknownError", OutcomeUnknownError],
+  ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
+  ["ImportNotPublishedError", ImportNotPublishedError],
   ["RequestExpiredError", RequestExpiredError],
   ["CancelledError", CancelledError],
   ["SupersededError", SupersededError],

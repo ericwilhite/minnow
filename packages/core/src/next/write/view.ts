@@ -15,6 +15,7 @@ import { missingScalar, missingVector } from "./missing-value.js";
 import { planIndexRange, prepareResidentIndexRange } from "./range-plan.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import type { Held } from "../format/reachable.js";
+import type { WaitingHoldings } from "../memory/governor.js";
 import type { CatalogView, ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import {
   IndexUnavailableError,
@@ -73,7 +74,13 @@ import type { GroupDirectory } from "./groups.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
 import type { KeyDelta } from "./key-hash.js";
 import type { RunEntry, RunReader } from "./runs.js";
-import { groupDeletions, type Shared, type TableView, type WriteState } from "./state.js";
+import {
+  groupDeletions,
+  type Shared,
+  type TableView,
+  type ViewPins,
+  type WriteState,
+} from "./state.js";
 import { need, byteString } from "./bytes.js";
 
 const settle = <T, R>(
@@ -1012,6 +1019,12 @@ export interface SnapshotParts {
   readonly label: string;
   /** Statement views are released by their statement only. */
   readonly statementView: boolean;
+  /**
+   * A view bound to a statement (above every LSN: its view, `readOwn()`, `current()`): what that
+   * statement keeps held while a wait made through the view (a write index range cursor's holder
+   * growth) is pending (`NativeGrantGroupOptions.holdings`).
+   */
+  readonly holdings?: () => WaitingHoldings;
   /** Internal statement-owned prefix pins retire their owner's strong reference on release. */
   readonly onRelease?: () => void;
   /** Optional phase fence for current-write-prefix pins, never used for locator liveness. */
@@ -1029,6 +1042,8 @@ export class SnapshotImpl implements Snapshot {
   readonly #pin: SpacePin;
   readonly #reader: number;
   readonly #statementView: boolean;
+  /** `SnapshotParts.holdings`: null for every view but a statement's. */
+  readonly holdings: (() => WaitingHoldings) | null;
   #released = false;
   #onRelease: (() => void) | undefined;
   #checkRead: (() => void) | undefined;
@@ -1048,6 +1063,7 @@ export class SnapshotImpl implements Snapshot {
     this.#pin = parts.shared.pinState(parts.state, parts.label);
     this.#reader = parts.shared.readers.open();
     this.#statementView = parts.statementView;
+    this.holdings = parts.holdings ?? null;
     this.#onRelease = parts.onRelease;
     this.#checkRead = parts.checkRead;
   }
@@ -1144,13 +1160,24 @@ export class SnapshotImpl implements Snapshot {
     };
   }
   #pinReleased = false;
-  exclusiveBytes(): number {
+  blockedBytes(): number {
     if (this.#pinReleased) return 0;
-    // Holds older readers keep, and this view's own state pin when no other pin shares it.
+    // The holds this view's reader keeps from release, and what its state pin keeps, each once.
     return (
-      this.shared.readers.exclusiveBytes(this.#reader) +
-      (this.shared.exclusiveStateBytes?.(this.state) ?? 0)
+      this.shared.readers.blockedBytes([this.#reader]) +
+      (this.shared.blockedStateBytes?.([this.state]) ?? 0)
     );
+  }
+  /** `Snapshot.pinSet`: its reader and its state, in its engine's pin space. */
+  /** Its pin set, built once while its pin is held (a waiting statement's is read every drain). */
+  #pinSetMemo: ViewPins | null = null;
+  pinSet(): ViewPins {
+    if (this.#pinReleased) return this.shared.pins.of([], []);
+    return (this.#pinSetMemo ??= this.shared.pins.of([this.#reader], [this.state]));
+  }
+  /** Its pin is released: it keeps nothing from release any more. */
+  get pinReleased(): boolean {
+    return this.#pinReleased;
   }
   #releasePin(): void {
     if (this.#pinReleased) return;

@@ -61,6 +61,27 @@ export class PreparationWouldWait extends Error {
   }
 }
 
+/**
+ * Whether a request reports what it keeps, so the facade may add the statement's holdings
+ * (`besides`) to it: any admission, or holder growth naming `returns`, `owner` or `nameless`.
+ * Holder growth that reports nothing goes to the governor as it is, where test builds refuse it
+ * (`MINNOW_REQUIRE_HOLDER_REPORTS`, #71 r6 P3: supplied with the query's holdings, the check
+ * never saw it).
+ */
+function reportsItself(options: {
+  readonly holdsCredit?: unknown;
+  readonly returns?: unknown;
+  readonly owner?: unknown;
+  readonly nameless?: true;
+}): boolean {
+  return (
+    options.holdsCredit === undefined ||
+    options.returns !== undefined ||
+    options.owner !== undefined ||
+    options.nameless === true
+  );
+}
+
 export class PreparationGovernor implements MemoryGovernor {
   #credit: Grant | null = null;
   #preparing = true;
@@ -189,6 +210,16 @@ export class PreparationGovernor implements MemoryGovernor {
     const grant = this.governor.carve(source, label, spillable, bytes);
     return grant === null ? null : this.#took(grant);
   }
+  #beside: (() => WaitingHoldings) | null = null;
+  /**
+   * What the statement keeps while an admission of its preparation waits (its result grant, what
+   * its snapshot keeps from release, its writer's holdings while it holds the turn): every wait
+   * carries it (`NativeGrantGroupOptions.holdings`), so a request that could never be served
+   * beside it is refused with 53200 (GOVERNOR-WAIT-POLICY point 5), never left waiting.
+   */
+  besides(holdings: () => WaitingHoldings): void {
+    this.#beside = holdings;
+  }
   /**
    * Holding no live grant, the attempt may wait like any execution: it first returns the idle
    * credit, so the wait holds nothing.
@@ -217,6 +248,8 @@ export class PreparationGovernor implements MemoryGovernor {
    */
   tryAdmit(options: Omit<AdmitOptions, "signal">): Grant | null {
     if (!this.#preparing) return this.governor.tryAdmit(options);
+    // Holder growth served from the credit is checked as the governor checks it (#71 r7 P3).
+    this.governor.checkHolderGrowth(options);
     if (options.minimumBytes > this.usableCapacity(false)) return null;
     const room = this.#room();
     if (this.#credit !== null && room > 0 && room >= options.minimumBytes)
@@ -227,10 +260,44 @@ export class PreparationGovernor implements MemoryGovernor {
   admit(options: AdmitOptions): Promise<Grant> {
     if (!this.#preparing) return this.governor.admit(options);
     options.signal?.throwIfAborted();
-    const grant = this.tryAdmit(options);
+    let grant: Grant | null;
+    try {
+      grant = this.tryAdmit(options);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     if (grant !== null) return Promise.resolve(grant);
-    if (this.#holdsNothing())
-      return this.governor.admit(options).then((admitted) => this.#took(admitted));
+    if (this.#holdsNothing()) {
+      const beside = options.holdings ?? (reportsItself(options) ? this.#beside : null);
+      // Served, it is adopted a turn later: a cancel in between returns the grant, never hands it
+      // to a caller that stopped waiting.
+      const adopt = (admitted: Grant | undefined): Grant => {
+        if (admitted === undefined) throw new Error("A preparation admission was not served");
+        if (options.signal?.aborted === true) {
+          admitted.close();
+          options.signal.throwIfAborted();
+        }
+        return this.#took(admitted);
+      };
+      if (beside === null) return this.governor.admit(options).then(adopt);
+      // The same request, bounded by what the statement keeps (`besides`), in the same queue:
+      // holder growth stays holder growth (`holdsCredit`).
+      return this.governor
+        .admitGroup({
+          label: options.label,
+          grants: [
+            {
+              label: options.label,
+              minimumBytes: options.minimumBytes,
+              spillable: options.spillable,
+            },
+          ],
+          holdings: beside,
+          ...(options.holdsCredit === undefined ? {} : { holdsCredit: options.holdsCredit }),
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+        })
+        .then(([admitted]) => adopt(admitted));
+    }
     return Promise.reject(
       this.#wouldWait(options.label, options.minimumBytes, false, [
         { label: options.label, minimumBytes: options.minimumBytes, spillable: options.spillable },
@@ -239,6 +306,11 @@ export class PreparationGovernor implements MemoryGovernor {
   }
   admitGroup(options: NativeGrantGroupOptions): Promise<readonly Grant[]> {
     if (!this.#preparing) return this.governor.admitGroup(options);
+    try {
+      this.governor.checkHolderGrowth(options);
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     const total = options.grants.reduce((sum, part) => sum + part.minimumBytes, 0);
     // A zero-byte group never queues (the governor installs it at once), so it passes through.
     // That includes registering a phase idle pool with no parts.
@@ -283,17 +355,33 @@ export class PreparationGovernor implements MemoryGovernor {
       }
       // Else the governor's own group, when it serves that group at once (a private-progress
       // group may use the reserve), or an ordinary wait when the attempt holds nothing.
+      // The caller's group (holder growth, its returns and leave hook kept; its idle pool is
+      // registered already), bounded by what the statement keeps unless it names its own holdings.
       const group: NativeGrantGroupOptions = {
         label: options.label,
         grants: options.grants,
         includesProgress: progress,
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-        ...(options.holdings === undefined ? {} : { holdings: options.holdings }),
+        ...(options.holdsCredit === undefined ? {} : { holdsCredit: options.holdsCredit }),
+        ...(options.nameless === true ? { nameless: true as const } : {}),
+        ...(options.returns === undefined ? {} : { returns: options.returns }),
+        ...(options.owner === undefined ? {} : { owner: options.owner }),
+        ...(options.onLeave === undefined ? {} : { onLeave: options.onLeave }),
+        ...(options.holdings === undefined
+          ? this.#beside === null || !reportsItself(options)
+            ? {}
+            : { holdings: this.#beside }
+          : { holdings: options.holdings }),
       };
       if (this.governor.canAdmitNow(total, progress) || this.#holdsNothing())
-        return this.governor
-          .admitGroup(group)
-          .then((grants) => grants.map((grant) => this.#took(grant)));
+        return this.governor.admitGroup(group).then((grants) => {
+          // A cancel between the governor's answer and this adoption returns the grants.
+          if (options.signal?.aborted === true) {
+            for (const grant of grants) grant.close();
+            options.signal.throwIfAborted();
+          }
+          return grants.map((grant) => this.#took(grant));
+        });
       throw this.#wouldWait(options.label, total, progress, options.grants);
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
@@ -375,6 +463,9 @@ export class PreparationGovernor implements MemoryGovernor {
   /** The reservation is installed: release the unused credit and pass admissions through. */
   finish(): void {
     this.#preparing = false;
+    // Never read again (a finished facade passes every request through): what it reaches, its
+    // whole execution, must not live as long as whatever still holds the facade (#71 r6 perf).
+    this.#beside = null;
     this.#forget();
     this.#credit?.close();
     this.#credit = null;
@@ -385,9 +476,18 @@ export class PreparationGovernor implements MemoryGovernor {
   }
 }
 
-/** The governor a facade fronts (shared per-governor state, such as the phase idle pool). */
+/**
+ * The governor a facade fronts (shared per-governor state, such as the phase idle pool): through
+ * every facade that names what it fronts (`MemoryGovernor.fronts`), a preparation facade over a
+ * session's wrapper included, to the governor itself.
+ */
 export function baseGovernor(governor: MemoryGovernor): MemoryGovernor {
-  return governor instanceof PreparationGovernor ? governor.governor : governor;
+  let base = governor;
+  for (;;) {
+    const next = base instanceof PreparationGovernor ? base.governor : base.fronts;
+    if (next === undefined || next === base) return base;
+    base = next;
+  }
 }
 
 /**

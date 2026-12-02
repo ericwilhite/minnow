@@ -119,6 +119,7 @@ import type { CatalogView, ColumnDef } from "./catalog.js";
 import type { IndexReader, MaybePromise } from "./key-index.js";
 import type { ReaderMemo } from "./reader-memo.js";
 import type { ByteBudget, SpaceReader } from "./space.js";
+import type { PinSet } from "../memory/governor.js";
 
 /** Largest LSN; LSNs are safe integers below the pending range. */
 export const MAX_LSN = 2 ** 52 - 1;
@@ -183,12 +184,17 @@ export interface Snapshot {
   /** Idempotent. Not allowed on a statement view (its statement releases it). */
   release(): void;
   /**
-   * Memory only this view keeps alive: what a publication or drop left for readers older than
-   * it when no other live reader is older (write/state.ts `ReaderRegistry.exclusiveBytes`). It
-   * returns when this view closes, never before: a statement waiting while it holds this view
-   * keeps it.
+   * Memory this view keeps from release while it is open: what a publication or drop left for
+   * readers older than it (write/state.ts `ReaderRegistry.blockedBytes`) and what its state pin
+   * keeps, whichever other views keep it too: none of it returns while this view stays open, so
+   * a statement waiting while it holds this view keeps all of it.
    */
-  exclusiveBytes?(): number;
+  blockedBytes?(): number;
+  /**
+   * The same memory by identity (`WaitingHoldings.pins`): the views of one write engine count
+   * together, each held object once. Keeps nothing once the view's pin is released.
+   */
+  pinSet?(): PinSet;
 }
 
 export interface TableReadOptions {
