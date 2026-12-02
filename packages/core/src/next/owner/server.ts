@@ -66,6 +66,7 @@ import {
   CancelledError,
   CommittedWithoutResultError,
   RecordedFailureError,
+  TransactionEndedError,
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
@@ -173,7 +174,15 @@ interface SessionSlot {
   blocking: number;
   /** Bypassing reads still running: requests queued after them wait for them (#serveBeside). */
   readonly bypassing: Set<Promise<void>>;
+  /**
+   * The seqs of the BEGINs that name the open transaction (protocol.ts
+   * `RequestHeader.transaction`): the one that opened it, and any BEGIN sent while it was open.
+   */
+  readonly transaction: Set<number>;
 }
+
+/** How many ended transactions' answers a connection remembers, for duplicate ends. */
+const ENDED_TRANSACTIONS_KEPT = 256;
 
 const hexToBytes = (hex: string): Uint8Array => {
   const bytes = new Uint8Array(hex.length >> 1);
@@ -437,6 +446,13 @@ class Connection {
   #livenessLock = "";
   #state: "handshake" | "open" | "closed" = "handshake";
   readonly #sessions = new Map<number, SessionSlot>();
+  /** BEGINs and ends running, by seq, until answered (`#settleNaming`). */
+  readonly #naming = new Map<
+    number,
+    { readonly slot: SessionSlot; readonly begins: boolean; readonly opens: boolean }
+  >();
+  /** Ended transactions' answers, by `slot:begin seq`, oldest first (`#namesEndedTransaction`). */
+  readonly #ended = new Map<string, Extract<OwnerMessage, { t: "done" | "error" }>>();
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
@@ -591,6 +607,8 @@ class Connection {
    */
   post(message: OwnerMessage, transfer: ArrayBuffer[] = [], recycling = false): void {
     if (this.#state === "closed") return;
+    if (this.#naming.size > 0 && (message.t === "done" || message.t === "error"))
+      this.#settleNaming(message);
     this.#lastPostAt = this.#server.now();
     this.#port.postMessage(message, recycling ? transfer : transferFor(transfer));
   }
@@ -785,6 +803,7 @@ class Connection {
         blocking: 0,
         bypassing: new Set(),
         retireSequence: null,
+        transaction: new Set(),
         timer: new IdleTransactionTimer(timeoutMs, () => {
           created.engine?.expire();
           this.post({ t: "sessionAborted", session: id, reason: "idleTimeout" });
@@ -1124,6 +1143,7 @@ class Connection {
     const admission = engine.ledger.admit(identity, now);
     if (admission.kind !== "execute")
       return this.#answerAdmission(request, admission, planned, slot);
+    if (slot !== null && this.#namesEndedTransaction(request, planned, slot)) return;
     if (request.retry && !request.resendable) {
       // First sight of a request that depended on its old connection: never run it here. What
       // the ledger's silence proves depends on the request. A BEGIN, COMMIT or ROLLBACK leaves
@@ -1211,6 +1231,86 @@ class Connection {
     }
     if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
     return plan(text);
+  }
+
+  /**
+   * Tracks which transaction a BEGIN opens and a COMMIT or ROLLBACK ends (protocol.ts
+   * `RequestHeader.transaction`; lead's #91 ruling: a resent end never ends a different
+   * transaction). An end naming a transaction other than the session's open one is answered here,
+   * without running: as that transaction's end was first answered, or, when the owner no longer
+   * holds that answer and the session has another transaction open, `TransactionEndedError`. With
+   * the session idle an unremembered end runs as an end outside a transaction does.
+   */
+  #namesEndedTransaction(
+    request: Request,
+    planned: PlannedStatement | null,
+    slot: SessionSlot,
+  ): boolean {
+    const control = request.t === "statement" ? planned?.control : request.t;
+    if (control === "begin") {
+      this.#naming.set(request.seq, {
+        slot,
+        begins: true,
+        opens: (slot.engine?.transaction ?? "idle") === "idle",
+      });
+      return false;
+    }
+    if (control !== "commit" && control !== "rollback") return false;
+    const named = request.transaction;
+    if (named !== undefined && !slot.transaction.has(named)) {
+      const ended = this.#ended.get(`${String(slot.id)}:${String(named)}`);
+      const state = slot.engine?.transaction ?? "idle";
+      if (ended !== undefined || state !== "idle") {
+        this.#server.engine.ledger.settle(this.clientId, request.seq);
+        if (ended === undefined)
+          this.post({
+            t: "error",
+            seq: request.seq,
+            error: toWireError(new TransactionEndedError(named)),
+          });
+        else if (ended.t === "done")
+          this.post({
+            ...ended,
+            seq: request.seq,
+            summary: {
+              ...ended.summary,
+              replayed: true,
+              transaction: state,
+              catalogVersion: slot.engine?.catalogVersion ?? this.#server.engine.catalogVersion,
+            },
+          });
+        else this.post({ ...ended, seq: request.seq });
+        return true;
+      }
+    }
+    this.#naming.set(request.seq, { slot, begins: false, opens: false });
+    return false;
+  }
+
+  /** A BEGIN or an end answered: what its transaction is named, and an end's answer kept. */
+  #settleNaming(message: Extract<OwnerMessage, { t: "done" | "error" }>): void {
+    const naming = this.#naming.get(message.seq);
+    if (naming === undefined) return;
+    this.#naming.delete(message.seq);
+    const { slot } = naming;
+    const open = (slot.engine?.transaction ?? "idle") !== "idle";
+    if (naming.begins) {
+      if (message.t !== "done" || !open) return;
+      if (naming.opens) slot.transaction.clear();
+      slot.transaction.add(message.seq);
+      return;
+    }
+    // An end that left a transaction open (refused before it ran) ended nothing.
+    if (open) return;
+    const kept = message.t === "done" ? { ...message, columns: null, frames: [] } : message;
+    for (const begin of slot.transaction) {
+      this.#ended.set(`${String(slot.id)}:${String(begin)}`, kept);
+      if (this.#ended.size > ENDED_TRANSACTIONS_KEPT) {
+        const oldest = this.#ended.keys().next().value;
+        if (oldest !== undefined) this.#ended.delete(oldest);
+      }
+    }
+    slot.transaction.clear();
   }
 
   #answerAdmission(

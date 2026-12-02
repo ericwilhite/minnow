@@ -20,10 +20,16 @@
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { createReach, REQUEST_OUTCOME_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  REQUEST_OUTCOME_REACH,
+  TRANSACTION_END_IDENTITY_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
 import { raw } from "./owner-harness.js";
+import { ProtocolClient } from "../owner/client.js";
+import { TransactionEndedError } from "../owner/errors.js";
 
 vi.setConfig({ testTimeout: 600_000 });
 
@@ -204,3 +210,250 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
     );
     reach.assertReached();
   });
+
+/**
+ * A client port to `server` that records what the client posts and what it receives, and can
+ * deliver a message again on the same connection.
+ */
+function tappedLink(server: Db["server"]) {
+  const channel = new MessageChannel();
+  server.accept(channel.port1);
+  const inner = channel.port2;
+  const sent: Array<Record<string, unknown>> = [];
+  const received: Array<Record<string, unknown>> = [];
+  let handler: ((event: MessageEvent) => void) | null = null;
+  inner.onmessage = (event: MessageEvent) => {
+    received.push(event.data as Record<string, unknown>);
+    handler?.(event);
+  };
+  const port = {
+    postMessage(message: Record<string, unknown>, transfer: Transferable[] = []) {
+      sent.push(structuredClone(message));
+      inner.postMessage(message, transfer);
+    },
+    get onmessage() {
+      return handler;
+    },
+    set onmessage(value) {
+      handler = value;
+    },
+    close() {
+      inner.close();
+    },
+  } as unknown as MessagePort;
+  return {
+    port,
+    sent,
+    received,
+    again: (message: Record<string, unknown>) => {
+      inner.postMessage(message);
+    },
+    close: () => {
+      channel.port1.close();
+      inner.close();
+    },
+  };
+}
+
+const endArb = fc.record({
+  end: fc.constantFrom("COMMIT" as const, "ROLLBACK" as const, "END" as const, "ABORT" as const),
+  /** SQL on session 0, or `begin`/`commit`/`rollback` requests on session 1. */
+  via: fc.constantFrom("SQL" as const, "session requests" as const),
+  wrote: fc.boolean(),
+  /** A statement fails in the ended transaction first: its COMMIT then rolls back. */
+  failed: fc.boolean(),
+  next: fc.constantFrom(
+    "next BEGIN pipelined" as const,
+    "next BEGIN after the answer" as const,
+    "no next transaction" as const,
+  ),
+  duplicate: fc.constantFrom("plain" as const, "retry" as const),
+});
+
+const answered = (message: Record<string, unknown> | undefined): string => {
+  const m = message as
+    | {
+        t: string;
+        summary?: { command: string; lsn: number | null };
+        error?: { name?: string };
+      }
+    | undefined;
+  return m?.t === "done"
+    ? `done ${String(m.summary?.command)} @${String(m.summary?.lsn)}`
+    : `error ${String(m?.error?.name)}`;
+};
+
+/**
+ * Law: the lead's #91 ruling (2026-12-02): COMMIT and ROLLBACK carry the identity of the
+ * transaction they end, so one delivered again never ends a different transaction; the owner
+ * answers it as it first answered (protocol.ts "Exactly-once": a duplicate gets the original
+ * answer and changes nothing). PostgreSQL ends only the transaction a COMMIT is sent in: a later
+ * transaction stays open until its own end.
+ * Oracle: the duplicate's answer is the first one; the later transaction is still open (its own
+ * COMMIT commits its row); the table holds the rows the two transactions committed, serially.
+ */
+for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
+  it(`a COMMIT or ROLLBACK delivered again never ends a later transaction (seed ${String(seed)})`, async () => {
+    const reach = createReach("transaction end identity", TRANSACTION_END_IDENTITY_REACH);
+    await fc.assert(
+      fc.asyncProperty(endArb, async (c) => {
+        reach.beginHistory();
+        const db = await setup();
+        const link = tappedLink(db.server);
+        const other = new ProtocolClient();
+        try {
+          await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+          await other.connect(link.port);
+          const sql = c.via === "SQL";
+          const session = sql ? 0 : 1;
+          const run = (text: string) =>
+            other.query(text, [], { session }).then(
+              () => true,
+              () => false,
+            );
+          const begin = () =>
+            (sql ? other.query("BEGIN") : other.begin(session)).then(
+              () => true,
+              () => false,
+            );
+          const commits = c.end === "COMMIT" || c.end === "END";
+          const end = () =>
+            (sql
+              ? other.query(c.end)
+              : commits
+                ? other.commit(session)
+                : other.rollback(session)
+            ).then(
+              () => true,
+              () => false,
+            );
+          await begin();
+          if (c.wrote) await run("INSERT INTO t VALUES (1)");
+          if (c.failed) await run("INSERT INTO missing VALUES (1)");
+          const ended = end();
+          let later: Array<Promise<boolean>> = [];
+          if (c.next === "next BEGIN pipelined") later = [begin(), run("INSERT INTO t VALUES (2)")];
+          await ended;
+          if (c.next === "next BEGIN after the answer")
+            later = [begin(), run("INSERT INTO t VALUES (2)")];
+          expect(await Promise.all(later), "the later transaction began and wrote").not.toContain(
+            false,
+          );
+          const ending = link.sent.find((m) =>
+            sql
+              ? m.t === "statement" && m.text === c.end
+              : m.t === (commits ? "commit" : "rollback"),
+          );
+          const opening = link.sent.find((m) =>
+            sql ? m.t === "statement" && m.text === "BEGIN" : m.t === "begin",
+          );
+          if (ending === undefined || opening === undefined) throw new Error("no end was sent");
+          expect(ending.transaction, "the end names its BEGIN").toBe(opening.seq);
+          const replies = () =>
+            link.received.filter(
+              (m) => (m.t === "done" || m.t === "error") && m.seq === ending.seq,
+            );
+          const first = replies()[0];
+          link.again({ ...ending, retry: c.duplicate === "retry" });
+          // Requests on a session are served in order: once a later one is answered, the
+          // duplicate was. One the client already acknowledged (`resolvedThrough`) is stale and
+          // gets no answer (protocol.ts "Exactly-once"); any other gets the first answer.
+          await other.query("SELECT 1", [], { session });
+          expect(replies().length, "answered at most once more").toBeLessThanOrEqual(2);
+          const again = replies()[1];
+          if (again !== undefined) {
+            expect(answered(again), "the duplicate's answer").toBe(answered(first));
+            if (again.t === "done")
+              expect((again as { summary: { replayed: boolean } }).summary.replayed).toBe(true);
+            const durable =
+              first?.t === "done" &&
+              (first as { summary: { lsn: number | null } }).summary.lsn !== null;
+            reach.reach(durable ? "answered from the ledger" : "answered from the remembered end");
+          } else reach.reach("stale duplicate not answered");
+          if (c.next !== "no next transaction") {
+            // Still open: its own end commits its row.
+            const own = await (sql ? other.query("COMMIT") : other.commit(session));
+            expect(own.summary.command, "the later transaction's own COMMIT").toBe("COMMIT");
+            expect(own.summary.lsn, "it committed its row").not.toBeNull();
+            reach.reach("later transaction kept open");
+          }
+          const rows = (await db.client.query("SELECT id FROM t ORDER BY id")).rows();
+          const expected = [
+            ...(c.wrote && !c.failed && commits ? [[1]] : []),
+            ...(c.next === "no next transaction" ? [] : [[2]]),
+          ];
+          expect(rows, "the rows the two transactions committed").toEqual(expected);
+          reach.reach(c.end);
+          reach.reach(`via ${c.via}`);
+          reach.reach(c.wrote ? "ended transaction wrote" : "ended transaction wrote nothing");
+          if (c.failed) reach.reach("ended transaction failed");
+          reach.reach(c.next);
+          reach.reach(`duplicate ${c.duplicate}`);
+        } finally {
+          other.close();
+          link.close();
+          await db.close();
+        }
+      }),
+      {
+        seed,
+        numRuns: 48,
+        examples: [
+          // The ruling's case: a pipelined BEGIN after COMMIT, then the COMMIT again.
+          [
+            {
+              end: "COMMIT",
+              via: "SQL",
+              wrote: false,
+              failed: false,
+              next: "next BEGIN pipelined",
+              duplicate: "retry",
+            },
+          ],
+          [
+            {
+              end: "ROLLBACK",
+              via: "SQL",
+              wrote: true,
+              failed: false,
+              next: "next BEGIN pipelined",
+              duplicate: "plain",
+            },
+          ],
+          [
+            {
+              end: "COMMIT",
+              via: "session requests",
+              wrote: true,
+              failed: true,
+              next: "next BEGIN after the answer",
+              duplicate: "plain",
+            },
+          ],
+        ],
+      },
+    );
+    reach.assertReached();
+  });
+
+it("an end naming a transaction the owner does not know leaves the open one alone", async () => {
+  // The owner keeps a bounded memory of ended transactions' answers: past it (here, a name it
+  // never saw), an end with another transaction open is refused, never applied to that one.
+  const db = await setup();
+  try {
+    await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+    const c = raw(db.server);
+    c.deliver(c.statement(1, "BEGIN", [], { resendable: false }));
+    c.deliver(c.statement(2, "INSERT INTO t VALUES (2)"));
+    c.deliver(c.statement(3, "COMMIT", [], { resendable: false, transaction: 2 }));
+    expect(await c.reply(3)).toMatchObject({
+      t: "error",
+      error: { name: TransactionEndedError.name },
+    });
+    c.deliver(c.statement(4, "COMMIT", [], { resendable: false, transaction: 1 }));
+    expect(await c.reply(4)).toMatchObject({ t: "done", summary: { command: "COMMIT" } });
+    expect((await db.client.query("SELECT id FROM t")).rows()).toEqual([[2]]);
+  } finally {
+    await db.close();
+  }
+});

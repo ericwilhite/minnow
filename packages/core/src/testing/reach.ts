@@ -14838,3 +14838,30 @@ export const REQUEST_OUTCOME_REACH = [
   "first answer done",
   "first answer refused",
 ] as const;
+
+/**
+ * A COMMIT or ROLLBACK delivered again on its connection after a later transaction began
+ * (next/testing/request-outcomes.test.ts, lead's #91 ruling): each end, through SQL and through
+ * session requests, after writes or none, after a failure, with the next BEGIN pipelined behind it
+ * or sent after its answer, delivered again plainly or as a retry.
+ */
+export const TRANSACTION_END_IDENTITY_REACH = [
+  "COMMIT",
+  "ROLLBACK",
+  "END",
+  "ABORT",
+  "via SQL",
+  "via session requests",
+  "ended transaction wrote",
+  "ended transaction wrote nothing",
+  "ended transaction failed",
+  "next BEGIN pipelined",
+  "next BEGIN after the answer",
+  "no next transaction",
+  "duplicate plain",
+  "duplicate retry",
+  "answered from the ledger",
+  "answered from the remembered end",
+  "stale duplicate not answered",
+  "later transaction kept open",
+] as const;

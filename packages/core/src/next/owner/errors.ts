@@ -326,6 +326,23 @@ export class RecordedFailureError extends Error {
   }
 }
 
+/**
+ * A COMMIT or ROLLBACK named a transaction that already ended while the session has another open
+ * (protocol.ts `RequestHeader.transaction`): a duplicate of an end whose answer the owner no
+ * longer holds. Nothing was done; the session's current transaction is unchanged.
+ */
+export class TransactionEndedError extends Error {
+  readonly code = "MINNOW_TRANSACTION_ENDED";
+  override readonly name = "TransactionEndedError";
+  readonly transaction: number;
+  constructor(transaction: number) {
+    super(
+      `The transaction opened by request ${String(transaction)} already ended; the session's current transaction is unchanged`,
+    );
+    this.transaction = transaction;
+  }
+}
+
 /** The classes above, keyed by name, for `fromWireError`. */
 export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: never[]) => Error>([
   ["DatabaseReplacedError", DatabaseReplacedError],
@@ -338,6 +355,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["OwnerUnresponsiveError", OwnerUnresponsiveError],
   ["SessionLostError", SessionLostError],
   ["CommittedWithoutResultError", CommittedWithoutResultError],
+  ["TransactionEndedError", TransactionEndedError],
   ["OutcomeUnknownError", OutcomeUnknownError],
   ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
   ["ImportNotPublishedError", ImportNotPublishedError],

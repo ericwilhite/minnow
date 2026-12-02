@@ -306,6 +306,14 @@ export interface RequestHeader {
   readonly resendable: boolean;
   /** Resent after a reconnect; the first send may or may not have reached an owner. */
   readonly retry: boolean;
+  /**
+   * On a request that ends a transaction (COMMIT, ROLLBACK, `commit`, `rollback`): the seq of the
+   * BEGIN that opened it, as the client issued it. The owner ends only that transaction. A request
+   * naming one that already ended is answered as it was first answered (or with
+   * `TransactionEndedError`), never applied to the session's current transaction. Absent: the
+   * session's current transaction.
+   */
+  readonly transaction?: number;
   /** The generation of the connection the request was first sent on (≤ the current one). */
   readonly generation: number;
   /**
@@ -837,6 +845,11 @@ export function parseClientMessage(value: unknown): ClientMessage {
       typeof header.retry !== "boolean"
     )
       throw new ProtocolError("Request live, resendable and retry must be booleans");
+    if (
+      header.transaction !== undefined &&
+      (!isSeq(header.transaction) || header.transaction >= header.seq)
+    )
+      throw new ProtocolError("Request transaction must be an earlier seq");
     const releases = (header as { releases?: unknown }).releases;
     if (
       releases !== undefined &&

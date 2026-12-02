@@ -264,6 +264,8 @@ interface Pending {
    * and kept until it settles, so a resend has them even after `unprepare` (#87 r5 review).
    */
   readonly fallback: PreparedFallback | null;
+  /** An end: the seq of the BEGIN that opened the transaction it ends (protocol.ts). */
+  readonly transaction: number | undefined;
   readonly resolve: (result: ClientResult) => void;
   readonly reject: (error: unknown) => void;
   readonly retire: () => void;
@@ -444,6 +446,11 @@ export class ProtocolClient {
    * that id takes them when it is issued (`Pending.fallback`).
    */
   readonly #preparedFallbacks = new Map<number, PreparedFallback>();
+  /**
+   * Session → the seq of the last BEGIN issued on it, until a COMMIT or ROLLBACK names it
+   * (protocol.ts `RequestHeader.transaction`): a duplicate end never ends a later transaction.
+   */
+  readonly #openedBy = new Map<number, number>();
   /** Releases waiting for a request to ride on, by target. */
   readonly #releases = new Map<number, { through: number; bytes: number }>();
   #releaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -802,6 +809,7 @@ export class ProtocolClient {
     this.#heldReleases.clear();
     this.#outbox = [];
     this.#preparedFallbacks.clear();
+    this.#openedBy.clear();
     this.#session0.transaction = "idle";
   }
 
@@ -1471,6 +1479,11 @@ export class ProtocolClient {
     // A request that may open, end or change a transaction never means the same on a fresh
     // connection: it is never resendable, so a new owner refuses it rather than running it.
     const resendable = !control && isResendable(body, this.#session0);
+    let transaction: number | undefined;
+    if (session !== null && (kind === "commit" || kind === "rollback")) {
+      transaction = this.#openedBy.get(session);
+      this.#openedBy.delete(session);
+    } else if (session !== null && kind === "begin") this.#openedBy.set(session, seq);
     let resolve: (result: ClientResult) => void = () => undefined;
     let reject: (error: unknown) => void = () => undefined;
     const promise = new Promise<ClientResult>((res, rej) => {
@@ -1502,6 +1515,7 @@ export class ProtocolClient {
       cancelCleanup: null,
       cancelRequested: false,
       abandoned: false,
+      transaction,
       fallback:
         body.t === "statement" && body.prepared !== null
           ? (this.#preparedFallbacks.get(body.prepared) ?? null)
@@ -1614,6 +1628,7 @@ export class ProtocolClient {
       resendable: pending.resendable,
       retry,
       generation: pending.generation,
+      ...(pending.transaction === undefined ? {} : { transaction: pending.transaction }),
     });
     if ((pending.cancelRequested || pending.signal?.aborted) && this.#pending.has(pending.seq))
       this.cancel(pending.seq);
