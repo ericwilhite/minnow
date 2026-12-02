@@ -22,7 +22,10 @@ allocator overhead.
 
 When an operator would exceed the budget, it **spills** to storage and continues. A sort, a hash
 join, or a grouping over more data than fits writes runs to temporary pages and merges them. The
-query gets slower; it does not fail.
+query gets slower; it does not fail. Once a sort's rows are on temporary pages, the memory they
+held is free again, so its merge takes what it needs to read every run at once, up to 64, and
+merges them in one pass when the budget allows. A sort with some very wide values still writes
+its other rows in batches.
 
 If a statement cannot proceed even with spilling, it throws `QueryMemoryBudgetError` rather than
 letting the tab die.

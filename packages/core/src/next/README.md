@@ -2771,8 +2771,12 @@ shipped-engine or stored-format change.
   every peer at the K-th-row boundary, including across runs. After compaction, each partition
   keeps its K-th key; a raw first numeric key rejects only strictly worse arrivals before full
   encoding. Ties still take the exact full-key comparison.
-- Grant-or-spill: sorted runs of typed spill pages, merged with a fan-in the spill pool's room
-  allows, in passes when needed; OFFSET rows are counted, not materialized.
+- Grant-or-spill: sorted runs of typed spill pages, merged in passes when needed; OFFSET rows
+  are counted, not materialized. Once the runs are on disk, the merge grows its pool from its
+  grant (`Pool.grow`, never a wait or a loan) toward the room to read every run at once, up to
+  `MAX_FAN_IN`, asking for half as many inputs at a time when refused; its fan-in is what the
+  pool then holds (`exec/sort-merge-fanin.test.ts`: fewer runs at once only after a refused
+  request for one more).
 - A single key refused by the byte encoder drops its abandoned normalization buffers and
   uses the exact value comparator for existing and later runs. Their physical page schema
   stays unchanged; unused key-tail fields have canonical empty values.
@@ -2786,14 +2790,17 @@ shipped-engine or stored-format change.
   keeps small rows batched rather than creating one page per row. Decoded keys and unbounded
   NUMERIC coefficients retain the direct-row fallback. Backend write batching uses ordinary
   credit only; when only loan credit is left, the spill service writes the supplied page directly.
-- Oversized pages use a two-way merge with one complete working step reserved before opening
-  either cursor: two input pages, the larger of one spill page or one output row, decoded
-  operands, bounded metadata, and a boundary/partition row for WITH TIES or group top-k.
-  A scoped pool pin keeps that reservation through intermediate passes and downstream
-  readiness. Boundary rows drop their old arenas before replacement. Wide output flushes
-  before advancing a cursor, so aligning the next page cannot overlap retained output.
-  Intermediate wide runs write one row at a time, checking
-  the shared task clock between rows. Observed value widths guard this path: many short
+- Oversized pages use a k-way merge with one complete working step reserved before opening any
+  cursor (`sortMergeWorkspaceBytes`): an input page and its decoded operands per input, the
+  larger of one spill page or one output row, a staging share of two staging targets, bounded
+  metadata, and a boundary/partition row for WITH TIES or group top-k. The pool grows toward the
+  step for every run (as many inputs as it then holds, two at least). A scoped pool pin keeps
+  that reservation through intermediate passes and downstream readiness. Boundary rows drop
+  their old arenas before replacement. Output takes a row at a time into one chunk and flushes
+  before a row that would grow it, and at once after a row that took the step's extra room, so
+  aligning the next page never overlaps output beyond the step. Intermediate wide runs stage
+  narrow rows together within the staging share and write a row that does not fit it alone,
+  after them, checking the shared task clock between rows. Observed value widths guard this path: many short
   columns keep their normal batched pages even when a staging chunk exceeds the page target.
   Normal bounded-page sorts keep their existing fan-in.
   When a read needs alignment, its aligned copy replaces the original read ownership instead

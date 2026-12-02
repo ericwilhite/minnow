@@ -96,8 +96,8 @@ const INT: PhysicalType = { kind: "int32", bits: 32 };
 const BIGINT: PhysicalType = { kind: "int64" };
 /** Most spill runs one merge reads at once. */
 export const MAX_FAN_IN = 64;
-/** Complete wide merge workspace: two input pages/operands, one output,
- * optional retained row/key, caller-owned row metadata, and fixed codec scratch.
+/** Complete wide merge workspace: an input page and its operands per input (two by default),
+ * one output, optional retained row/key, caller-owned row metadata, and fixed codec scratch.
  * Admission may supply conservative page/arena/metadata bounds; runtime supplies
  * measured maxima. Keep this arithmetic shared with aggregate DISTINCT planning.
  */
@@ -107,13 +107,14 @@ export function sortMergeWorkspaceBytes(
   rowMetadataBytes: number,
   pageOperandBytes = 0,
   heldKeyBytes?: number,
+  inputs = 2,
 ): number {
   const held = heldKeyBytes === undefined ? 0 : outputBytes + 2 * heldKeyBytes + 16 * 1024;
   return (
-    2 * pageBytes +
+    inputs * pageBytes +
     held +
     Math.max(pageBytes + 4096, outputBytes) +
-    (2 + Number(heldKeyBytes !== undefined)) * pageOperandBytes +
+    (inputs + Number(heldKeyBytes !== undefined)) * pageOperandBytes +
     rowMetadataBytes +
     64 * 1024
   );
@@ -196,6 +197,12 @@ export interface SortProfile {
   compactions: number;
   runs: number;
   mergePasses: number;
+  /** Runs the merge read at once (its fan-in), 0 before a merge. */
+  fanIn?: number;
+  /** The pool room the merge's fan-in had, after it took what its grant had for it. */
+  mergeRoom?: number;
+  /** What one merge input holds: two of its largest page and the page's operands. */
+  mergeInputBytes?: number;
   spilledBytes: number;
   peakHeldBytes: number;
   loans: number;
@@ -378,7 +385,7 @@ type Range =
  * What both operators share: rows with keys in a store, compaction, runs, merge. It owns its
  * grant and closes it at the end.
  */
-class Sorter {
+export class Sorter {
   #checkpointWork: Promise<void> | null = null;
   #checkpointClose: Promise<void> | null = null;
   readonly #keyStorage: boolean;
@@ -1910,23 +1917,62 @@ class Sorter {
     let page = 0;
     for (const run of this.runs) for (const ref of run.pages) page = Math.max(page, ref.length);
     const input = 2 * page + this.#pageOperands;
-    const fanIn =
-      this.#wideOutputBytes > 0
-        ? 2
-        : Math.max(2, Math.min(MAX_FAN_IN, Math.floor(this.pool.room / Math.max(1, input))));
+    // The rows are on disk now: the pool takes the room to merge every run in one pass when the
+    // grant has it (up to `MAX_FAN_IN` inputs), halving what it asks until it gets some. Each
+    // extra pass rewrites every row (64 runs merged 25 at a time took three passes, 118 MB more
+    // written and read, at 24 MiB).
+    if (this.#wideOutputBytes === 0) {
+      // Inputs short of one merge over every run: ask for them all, then for half as many at a
+      // time when refused, down to one input's bytes, so it stops within one input of what the
+      // grant could give.
+      let short = Math.min(MAX_FAN_IN, this.runs.length) - Math.floor(this.pool.room / input);
+      let ask = short;
+      while (short > 0 && ask > 0) {
+        if (this.pool.grow(ask * input)) {
+          short -= ask;
+          ask = Math.min(ask, short);
+        } else ask = Math.floor(ask / 2);
+      }
+    }
+    // A wide merge's share for staging narrow rows together: two staging targets (the staging
+    // chunk and its arena's growth), part of the one step its workspace is.
+    const staged = 2 * this.#stagingOptions().targetBytes;
+    const workspace = (inputs: number) =>
+      sortMergeWorkspaceBytes(
+        page,
+        this.#wideOutputBytes,
+        SORT_ROW_VIEW_BYTES * this.storeTypes.length,
+        this.#pageOperands,
+        this.spec.heldRow ? this.#pageKeyBytes : undefined,
+        inputs,
+      );
+    let fanIn: number;
+    if (this.#wideOutputBytes > 0) {
+      // A wide merge holds one page per input beside its output row (`sortMergeWorkspaceBytes`):
+      // as many inputs as the room it can get, two at least (spilled-query PR 2: two at a time,
+      // 300,000 rows with a 150 KB value every 2,999 took 22 passes and wrote 397 MB at 24 MiB).
+      const want = Math.max(2, Math.min(MAX_FAN_IN, this.runs.length));
+      const perInput = page + this.#pageOperands;
+      let short = Math.ceil((workspace(want) + staged - this.pool.room) / Math.max(1, perInput));
+      let ask = short;
+      while (short > 0 && ask > 0) {
+        if (this.pool.grow(ask * perInput)) {
+          short -= ask;
+          ask = Math.min(ask, short);
+        } else ask = Math.floor(ask / 2);
+      }
+      fanIn = 2;
+      while (fanIn < want && workspace(fanIn + 1) + staged <= this.pool.room) fanIn++;
+    } else
+      fanIn = Math.max(2, Math.min(MAX_FAN_IN, Math.floor(this.pool.room / Math.max(1, input))));
+    this.profile.fanIn = fanIn;
+    this.profile.mergeRoom = this.pool.room;
+    this.profile.mergeInputBytes = input;
     if (this.#wideOutputBytes > 0 && this.#mergeStep === null) {
       this.#mergeStep = this.pool.pinStep();
       // Two input pages plus the larger of a spill page or one output row. No later buffer
       // asks for more credit while either cursor holds the step. Normal pages keep their path.
-      await this.io.need(
-        sortMergeWorkspaceBytes(
-          page,
-          this.#wideOutputBytes,
-          SORT_ROW_VIEW_BYTES * this.storeTypes.length,
-          this.#pageOperands,
-          this.spec.heldRow ? this.#pageKeyBytes : undefined,
-        ),
-      );
+      await this.io.need(workspace(fanIn) + staged);
       this.checkAborted();
     }
     while (this.runs.length > fanIn) {
@@ -1937,10 +1983,21 @@ class Sorter {
       try {
         for await (const part of this.merge(inputs)) {
           if (this.#wideOutputBytes > 0) {
+            // Narrow rows go out together, staged within the workspace's staging share; a row
+            // that does not fit it goes out alone, after them, as before (spilled-query PR 2:
+            // a page a row, 397 MB written for 300,000 rows of which one in 2,999 was wide).
             for (let row = part.from; row < part.from + part.count; row++) {
               const paced = this.pace();
               if (paced !== null) await paced;
               this.checkAborted();
+              const stage = () =>
+                staging.retainedBytes + staging.appendNeed(part.columns, row) <= staged &&
+                staging.append(part.columns, null, row, 1) === 1;
+              if (stage()) continue;
+              if (staging.rows > 0) {
+                await this.io.flush(staging, run, header);
+                if (stage()) continue;
+              }
               await this.#writeRow(run, part.columns, row);
             }
           } else
@@ -2490,9 +2547,46 @@ async function emitRange(
     },
   );
   if (isPromise(done)) await done;
-  if (emitter.sorter.wide) {
-    const flushed = emitter.flush();
-    if (isPromise(flushed)) await flushed;
+}
+
+/** A merged range out: row by row into a shared chunk when the sort is wide. */
+function emitMerged(
+  emitter: Emitter,
+  range: Range,
+  from: number,
+  count: number,
+  rowNumber: number,
+): Promise<void> {
+  return emitter.sorter.wide
+    ? emitWideRange(emitter, range, from, count, rowNumber)
+    : emitRange(emitter, range, from, count, rowNumber);
+}
+
+/**
+ * `emitRange` for a wide sort's merge: a row at a time, flushing the chunk before a row that
+ * would grow it. The chunk's capacity is what one output row was given in the merge's pinned
+ * workspace, so its rows never take room the next input page needs; narrow rows share it until
+ * one does not fit (spilled-query PR 2: one batch a row, 300,000 batches for 300,000 rows).
+ */
+async function emitWideRange(
+  emitter: Emitter,
+  range: Range,
+  from: number,
+  count: number,
+  rowNumber: number,
+): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    if (emitter.out.rows > 0 && (emitter.full || rowNeed(emitter, range, from + i) > 0)) {
+      const flushed = emitter.flush();
+      if (isPromise(flushed)) await flushed;
+    }
+    await emitRange(emitter, range, from + i, 1, rowNumber + i);
+    // A row that took a step's extra room (a loan, or growth past the pool) leaves at once, so
+    // the step is repaid before the merge reads its next page.
+    if (emitter.sorter.pool.owes) {
+      const flushed = emitter.flush();
+      if (isPromise(flushed)) await flushed;
+    }
   }
 }
 
@@ -2765,12 +2859,12 @@ class GeneralSortOperator implements Operator {
             sorter.sameKey(held, 0, range.columns, from + ties, last.operands, range.operands)
           )
             ties++;
-          if (ties > 0) await emitRange(this.#emitter, range, from, ties, 0);
+          if (ties > 0) await emitMerged(this.#emitter, range, from, ties, 0);
           if (ties < count) break;
           continue;
         }
         const n = Math.min(left, count);
-        await emitRange(this.#emitter, range, from, n, 0);
+        await emitMerged(this.#emitter, range, from, n, 0);
         left -= n;
         if (spec.withTies) {
           await last.hold(range.columns, from + n - 1);
@@ -2783,7 +2877,7 @@ class GeneralSortOperator implements Operator {
               sorter.sameKey(held, 0, range.columns, from + n + ties, last.operands, range.operands)
             )
               ties++;
-            if (ties > 0) await emitRange(this.#emitter, range, from + n, ties, 0);
+            if (ties > 0) await emitMerged(this.#emitter, range, from + n, ties, 0);
             if (n + ties < count) break;
           }
         } else if (left <= 0) break;
@@ -3084,7 +3178,7 @@ export class GroupTopKOperator implements Operator {
           }
           rowNumber++;
           const value = this.spec.ranking === "rank" ? rank : rowNumber;
-          if (value <= k) await emitRange(this.#emitter, range, r, 1, value);
+          if (value <= k) await emitMerged(this.#emitter, range, r, 1, value);
           else if ((r & (SLICE_ROWS - 1)) === 0) {
             const paced = sorter.pace();
             if (paced !== null) await paced;
