@@ -107,7 +107,7 @@ for (const seed of seedsFor("next-live-admission-close", [8866, 8867]))
                   trip("done");
                   return value;
                 }),
-                cleaned: execution.cleaned?.then(() => {
+                cleaned: execution.cleaned.then(() => {
                   trip("cleaned");
                 }),
               };

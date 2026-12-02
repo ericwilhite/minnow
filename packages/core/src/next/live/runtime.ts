@@ -588,7 +588,7 @@ export class LiveRuntime {
     }
     // Observe the rejection while draining the stream; it may fail before next().
     void run.done.catch(() => undefined);
-    void run.cleaned?.catch(() => undefined);
+    void run.cleaned.catch(() => undefined);
     const frames: FramePayload[] = [];
     let bytes = 0;
     try {
@@ -641,7 +641,7 @@ export class LiveRuntime {
       this.#prepareFailure(entry, error);
       run.results.cancel();
       await run.done.catch(() => undefined);
-      await run.cleaned?.catch(() => undefined);
+      await run.cleaned.catch(() => undefined);
       this.#free(bytes);
     }
   }

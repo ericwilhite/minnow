@@ -107,8 +107,25 @@
  *   storage errors (constraint violations, corruption) pass through unchanged.
  *
  * Native `settled()` is a separate resource fence for owner retirement. It also drains
- * deferred launch/program and sizing work after cancellation. It does not delay or change
- * executed/delivered outcomes; cancellation still reaches admission and IO immediately.
+ * deferred launch/program and sizing work after cancellation, and a table scan's read in flight
+ * when the execution was cancelled: the plan's own scan or a late fetch's payload scan (the
+ * ordered index fetch's included). The
+ * plan's resources wait for that scan's `closed` before they retire its grant, and the runtime's
+ * close waits for them, because memory a read in flight may still write into cannot be returned
+ * early. `executed` does not wait for any read: `cancel()` rejects `executed` with
+ * the abort reason while the producer still runs, whatever it awaits (a scan's chunk or
+ * physical read, an indexed row read, a conflict fetch, a dictionary probe, a spill read), also
+ * while a write drains its rows and while its statement's end validates or cascades: all of that
+ * is before the commit, which the owner starts only after `executed`; once the commit has begun,
+ * the write reports the commit's outcome. `settled()` waits for the statement's end too, and so
+ * `Run.cleaned` and an owner's close wait for every read; one
+ * the storage never answers keeps them pending (storage reads take no abort signal).
+ * `delivered` is different: when the result owns partial memory or modification state, it settles
+ * only after the producer retires (`QueryRuntime` waits for modification cleanup before it closes
+ * the result grant), so a cancelled write's `delivered` can stay pending while a statement-end
+ * read is parked (#83 round 5 review, P3). A rejected execution keeps `state === "cancelled"` and
+ * no `summary` after it retires, whatever its statement's end did.
+ * Cancellation still reaches admission and IO immediately.
  * The fence is allocated only when requested.
  *
  * ## Statistics and the cost model
@@ -267,8 +284,9 @@ export interface Execution {
   /** Completion 3. */
   readonly delivered: Promise<void>;
   /** Lazy native resource fence: drains deferred launch and program work (including sizing)
-   * in addition to the existing completions. Optional on injected test executors. */
-  settled?(): Promise<void>;
+   * in addition to the existing completions; once it settles, every byte the execution charged
+   * is back. Required, so an owner's `Run.cleaned` can always follow it (#83 round 3 review). */
+  settled(): Promise<void>;
   /** Cancels (see "Cancellation"). Idempotent; a no-op once `delivered` settled. */
   cancel(reason?: unknown): void;
 }

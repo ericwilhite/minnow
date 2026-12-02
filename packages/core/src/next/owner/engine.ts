@@ -120,9 +120,13 @@ export interface Run {
   readonly results: ResultStream;
   /** Owner-facing: the terminal `done` may be sent (see "Completions"). */
   readonly done: Promise<RunOutcome>;
-  /** After all frames return, fences result-grant/borrowed-IO cleanup. Live teardown awaits
-   * this separately from the ledger's producer/outcome boundary. Absent on control/test runs. */
-  readonly cleaned?: Promise<void> | undefined;
+  /**
+   * Settles once everything the run charged is back: its executions' reads, writes included, have
+   * ended and their memory is retired (`Execution.settled()`). Required, so no statement kind can
+   * leave it out (#83 round 3 review, P1: four writes that read omitted it, and an owner closed
+   * with 51.7 MB charged); a run with no execution settles it with `done`. Never rejects.
+   */
+  readonly cleaned: Promise<void>;
   /** Whether the composition has called the write path's `commit()` for this run (read it after `done` settles). */
   readonly reachedCommit: boolean;
   /**

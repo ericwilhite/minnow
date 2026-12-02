@@ -101,8 +101,10 @@ for (const seed of seedsFor("next-fts-cancel", [0xb7ff, 0xb800]))
         before = used();
       expect(before).toBeGreaterThan(0);
       execution.cancel(new Error("generated FTS cancel"));
+      // Retirement waits for the gated append; the outcome does not (the lead's ruling on #83:
+      // `executed` rejects promptly on cancel, `settled()` waits for its work).
       let settled = false;
-      const end = execution.executed.finally(() => {
+      const end = execution.settled().finally(() => {
         settled = true;
       });
       void end.catch(() => undefined);

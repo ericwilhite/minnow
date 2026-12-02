@@ -1,5 +1,11 @@
 /** Ordered index cursors and private locator fetches share the query's pinned view. */
-import type { IndexCursor, IndexReader, IndexRangePlan } from "../access/key-index.js";
+import type {
+  IndexCursor,
+  IndexReader,
+  IndexRangePlan,
+  MaybePromise,
+} from "../access/key-index.js";
+import type { CompileContext } from "./kernels/compile.js";
 import { trackSizing, type ReadBound } from "../page/read-bounds.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
@@ -392,6 +398,7 @@ export async function runIndexOrder(
   runtime.dispose(() => fetchArena.close());
   const vector = arena.flat({ kind: "locator", tableId: shape.tableId }).vector;
   const directories = directoryCacheFor(runtime.view.pages);
+  const owned: Array<Parameters<NonNullable<CompileContext["ownOperator"]>>[0]> = [];
   const fetch = new LateFetchOperator(
     {
       snapshot: runtime.view,
@@ -407,7 +414,20 @@ export async function runIndexOrder(
       columns: shape.columns,
       types: shape.types,
       locator: 0,
-      compile: { arena: fetchArena, params: runtime.params, input: [vector.type] },
+      compile: {
+        arena: fetchArena,
+        params: runtime.params,
+        input: [vector.type],
+        // The fetch's operators (its payload scan's read fence among them) are the runtime's to
+        // retire, as a plan's are (exec/plan.ts `Resources`): #83 round 4 review, P1, the fetch
+        // retired while its payload read still owned 1,011,737 B at the owner's close.
+        ownOperator: (operator) => {
+          owned.push(operator);
+          runtime.onAbort((reason) => {
+            operator.abort(reason);
+          });
+        },
+      },
       grant: fetchGrant,
       restoreGrant,
       reads: runtime.request.reads,
@@ -422,7 +442,20 @@ export async function runIndexOrder(
     sink,
   );
   runtime.onAbort((reason) => fetch.abort(reason));
-  runtime.dispose(() => fetch.closed);
+  runtime.dispose(() => {
+    // The fetch's pending driver, and its operators' borrows and reads in flight: the fetch's
+    // grant retires after them. A read in flight does not hold the outcome (`readFenced`).
+    const waits: Array<MaybePromise<void>> = [fetch.closed];
+    for (const operator of owned) {
+      waits.push(operator.closed);
+      const read = operator.readClosed;
+      if (read instanceof Promise) {
+        runtime.readFenced();
+        waits.push(read);
+      }
+    }
+    return Promise.allSettled(waits.map((wait) => Promise.resolve(wait))).then(() => undefined);
+  });
   runtime.signal.throwIfAborted();
   const planned = admitted?.plan ?? legacy;
   const cursorGrant = planned ? grants.at(-1) : undefined;

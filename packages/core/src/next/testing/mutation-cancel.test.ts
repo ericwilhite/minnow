@@ -81,9 +81,19 @@ for (const seed of seedsFor("next-mutation-cancel-native", [0xb701, 0xb702]))
             else stop.abort(reason);
             if (phase === "before-send") await f.connect();
             else await f.fence();
-            if (gate) {
+            if (gate && phase === "commit") {
+              // The commit had begun: the outcome is the commit's.
               expect(callerSettled).toBe(false);
               reach.reach("cancellation awaits owner terminal");
+            } else if (gate) {
+              // Held before the statement's end, so before the commit: the outcome comes while the
+              // end is still held, without it (#83 round 4 review, P1; the lead's ruling). A direct
+              // cancel's reply comes from the owner, a few turns later.
+              // Set by the result's callbacks (narrowing does not see them).
+              const settled = (): boolean => callerSettled;
+              for (let i = 0; i < 200 && !settled(); i++)
+                await new Promise((resolve) => setImmediate(resolve));
+              expect(settled(), "settled before the commit").toBe(true);
             }
             gate?.release();
             const actual = await result,

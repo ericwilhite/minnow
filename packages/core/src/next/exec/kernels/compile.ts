@@ -49,7 +49,14 @@ export interface CompileContext {
    * including sort/join keys and recursive steps, not only top-level relational stages. */
   readonly ownOperator?: (operator: {
     abort(reason: unknown): void;
+    /** A borrow still pending: the runtime's close waits for it before it retires the grant. */
     readonly closed: MaybePromise<void>;
+    /**
+     * A read still in flight (a table scan's `closed`): the runtime's close, and the grant, wait
+     * for it as for a borrow, but the execution's outcome does not (`QueryRuntime.readFenced`);
+     * its resource fence (`settled()`) does.
+     */
+    readonly readClosed?: MaybePromise<void>;
   }) => void;
   readonly arena: OutputArena;
   readonly params: ParameterSlots;

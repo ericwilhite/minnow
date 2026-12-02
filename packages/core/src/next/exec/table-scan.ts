@@ -433,6 +433,8 @@ export class TableScan implements BatchSource {
   #released = false;
   /** A step is suspended on a Promise (an access in flight). */
   #suspended = false;
+  /** The chain of the step suspended on a Promise, until it settles (`closed`). */
+  #inFlight: Promise<unknown> | null = null;
 
   constructor(options: TableScanOptions) {
     this.#options = options;
@@ -547,10 +549,36 @@ export class TableScan implements BatchSource {
       return result.value;
     }
     this.#suspended = true;
-    return result.value.then(
+    const pending = result.value.then(
       (value) => this.#run(step, value),
       (error: unknown) => this.#run(step, undefined, { error }),
     );
+    // A step resumed and suspended again is part of the outer chain, which adopts it.
+    if (this.#inFlight === null) {
+      this.#inFlight = pending;
+      const settled = () => {
+        if (this.#inFlight === pending) this.#inFlight = null;
+      };
+      pending.then(settled, settled);
+    }
+    return pending;
+  }
+
+  /**
+   * Settles once no step of the scan is in flight. An aborted scan's read in flight still holds
+   * the scan's memory until it unwinds: a memtable read frees it at its next step (a task yield),
+   * after the abort. The plan's resources wait for this before they retire the scan's grant
+   * (`CompileContext.ownOperator`), so an execution's cleanup, and an owner's close after it,
+   * resolve only with that memory back (#83: 4.4 MB still held after close under load).
+   */
+  get closed(): MaybePromise<void> {
+    const pending = this.#inFlight;
+    return pending === null
+      ? undefined
+      : pending.then(
+          () => undefined,
+          () => undefined,
+        );
   }
 
   /**

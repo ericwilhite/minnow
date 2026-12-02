@@ -232,6 +232,8 @@ it.each(seedsFor("next-aggregation-handoff-await-cancel", [0xb4e3, 0xb4e4]))(
               const [, results] = await deadline(
                 Promise.all([consume().catch(() => undefined), settled]),
               );
+              // Its memory returns once it retires (a cancelled outcome no longer waits for it).
+              await deadline(active.settled());
               expect(cancelled).toBe(true);
               expect(pressured).toBe(true);
               expect(bytesAtCancel).toBeGreaterThan(0);

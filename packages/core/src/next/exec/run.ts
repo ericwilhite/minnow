@@ -151,8 +151,20 @@ export class QueryRuntime {
     if (scope) this.#scope = scope;
     let failed = false,
       reason: unknown;
+    // A cancelled scope whose cleanup waits for a read in flight (`readFenced`) lets its
+    // producer end now: the rest of its cleanup runs when the read unwinds, and the runtime's
+    // close waits for it (`#detached`), so the execution's outcome is not held behind I/O while
+    // its resource fence is (#83 round 3).
+    const detach = (rest: Promise<void>): MaybePromise<void> => {
+      if (!this.#aborted || !this.#readFenced) return rest;
+      this.#detached.push(rest.catch(() => undefined));
+      return undefined;
+    };
     const finish = (): MaybePromise<void> => {
-      if (!scope) return release();
+      if (!scope) {
+        const retired = release();
+        return retired instanceof Promise ? detach(retired) : retired;
+      }
       if (this.#scope !== scope) throw new Error("Producer scopes overlapped");
       this.#scope = scope.parent;
       const errors: unknown[] = [];
@@ -173,11 +185,13 @@ export class QueryRuntime {
           try {
             const work = jobs[i]?.();
             if (work instanceof Promise)
-              return work
-                .catch((error: unknown) => {
-                  errors.push(error);
-                })
-                .then(() => drain(i + 1));
+              return detach(
+                work
+                  .catch((error: unknown) => {
+                    errors.push(error);
+                  })
+                  .then(() => drain(i + 1)),
+              );
           } catch (error) {
             errors.push(error);
           }
@@ -187,7 +201,7 @@ export class QueryRuntime {
         const report = () => {
           if (errors.length) throw new AggregateError(errors, "Producer phase cleanup failed");
         };
-        return retired instanceof Promise ? retired.then(report) : report();
+        return retired instanceof Promise ? detach(retired.then(report)) : report();
       };
       return drain(0);
     };
@@ -1251,6 +1265,39 @@ export class QueryRuntime {
     this.#pipelines++;
   }
 
+  #readFenced = false;
+  /** Cancelled scopes' cleanup still waiting for a read in flight (`resource`). */
+  readonly #detached: Array<Promise<void>> = [];
+  #onReadFence: (() => void) | null = null;
+  #readFence: Promise<void> | null = null;
+
+  /**
+   * The runtime's close is waiting for a read still in flight (a cancelled table scan's step,
+   * which frees its memory when it unwinds; exec/plan.ts `Resources`). The execution's outcome
+   * follows from here, not from the end of the close (`outcomeOf`); its resource fence
+   * (`settled()`) waits for the whole close (#83 round 3).
+   */
+  readFenced(): void {
+    this.#readFenced = true;
+    this.#onReadFence?.();
+  }
+
+  /** When a cancelled execution's outcome may settle: its close's end, or the point where it
+   * waits for a read in flight (`readFenced`), whichever comes first. */
+  outcomeOf(closing: Promise<void>): Promise<void> {
+    this.#readFence ??= this.#readFenced
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          this.#onReadFence = resolve;
+        });
+    return Promise.race([closing, this.#readFence]);
+  }
+
+  /** The close in progress or done (`close()`), for the execution's resource fence. */
+  get closing(): MaybePromise<void> {
+    return this.#closing;
+  }
+
   dispose(cleanup: () => MaybePromise<void>): void {
     if (this.#closed) throw new TypeError("resource installed after query disposal");
     if (!this.#scope) {
@@ -1364,9 +1411,15 @@ export class QueryRuntime {
       ? admitted.then(() => this.resumePhase())
       : this.resumePhase();
   }
+  #closing: MaybePromise<void> = undefined;
   close(): MaybePromise<void> {
-    if (this.#closed) return;
+    if (this.#closed) return this.#closing;
     this.#closed = true;
+    const closing = this.#close();
+    this.#closing = closing;
+    return closing;
+  }
+  #close(): MaybePromise<void> {
     this.#bounds.clear();
     this.nativeInputTargets = null;
     this.params.slots = [];
@@ -1430,7 +1483,18 @@ export class QueryRuntime {
       if (failed) throw first;
       this.#aborters.length = 0;
     };
-    return this.#readStep?.busy ? this.#readStep.closed.then(() => run(0)) : run(0);
+    // Scopes a cancellation let end before their read unwound (`resource`) finish first, and
+    // any that end meanwhile are waited for too.
+    const detached = (): MaybePromise<void> => {
+      const pending = this.#detached.splice(0);
+      return pending.length > 0 ? Promise.all(pending).then(detached) : undefined;
+    };
+    const start = (): MaybePromise<void> => {
+      const done = this.#readStep?.busy ? this.#readStep.closed.then(() => run(0)) : run(0);
+      return done instanceof Promise ? done.then(detached) : detached();
+    };
+    const before = detached();
+    return before instanceof Promise ? before.then(start) : start();
   }
 
   summary(synchronous: boolean): ExecutionProfile {
@@ -1572,6 +1636,9 @@ export class QueryExecution implements Execution {
   #draining = false;
   #async = false;
   #settling = false;
+  /** The statement's end (the DML completion point) has begun (`#finish`). */
+  /** Every runtime this execution made (a preparation restart makes another). */
+  readonly #runtimes: QueryRuntime[] = [];
   #delivered = false;
   #cancelled = false;
 
@@ -1624,9 +1691,10 @@ export class QueryExecution implements Execution {
         this.#delivered = true;
         this.#sink?.discard(error);
         // A cancelled row reader may still be filling a result-owned backing allocation.
-        // Producer cleanup fences its borrowed IO; frame credit alone cannot retire it.
+        // Producer cleanup fences its borrowed IO; frame credit alone cannot retire it. Not the
+        // outcome: a cancelled one no longer waits for the producer (#83 round 4).
         if (this.#sink?.ownsPartialResult || this.#modifySpool || this.#runtime?.modification)
-          await this.executed.catch(() => undefined);
+          await this.#producerSettled();
         await this.#modifySpool?.close();
         await this.#runtime?.modification?.close?.();
         this.#result?.close();
@@ -1694,6 +1762,9 @@ export class QueryExecution implements Execution {
     }
   }
 
+  /** The runtime's close, then a write's input retirement and statement end, once started. */
+  #cleanup: Promise<unknown> | null = null;
+
   /** Resource retirement is independent of all existing outcome/delivery completions. */
   settled(): Promise<void> {
     let fence = retirements.get(this);
@@ -1704,13 +1775,30 @@ export class QueryExecution implements Execution {
     return fence;
   }
 
-  async #retire(): Promise<void> {
+  /** The producer has stopped and every runtime it opened has closed (its reads included):
+   * what `settled()` waits for but the delivery, which waits for this. */
+  async #producerSettled(): Promise<void> {
     await launches.get(this)?.catch(() => undefined);
     // A queued launch can install its program after settled() was first requested.
     await producers.get(this)?.catch(() => undefined);
     await this.executed.catch(() => undefined);
+    await sizingSettled(this.#controller.signal);
+    for (const runtime of this.#runtimes)
+      await Promise.resolve(runtime.closing).catch(() => undefined);
+    // A write's statement end, which may still read (foreign keys, cascades) after a cancel has
+    // already settled the outcome (#83 round 4 review, P1).
+    await this.#cleanup?.catch(() => undefined);
+  }
+
+  async #retire(): Promise<void> {
+    await this.#producerSettled();
     await this.delivered.catch(() => undefined);
     await sizingSettled(this.#controller.signal);
+    // A cancelled execution's outcome settles once its close waits for a read in flight
+    // (`QueryRuntime.outcomeOf`); this fence waits for the whole close, and so for the memory
+    // that read still holds (#83 round 3).
+    for (const runtime of this.#runtimes)
+      await Promise.resolve(runtime.closing).catch(() => undefined);
     launches.delete(this);
     producers.delete(this);
   }
@@ -1739,7 +1827,18 @@ export class QueryExecution implements Execution {
     this.#runtime?.abort(error);
     this.#sink?.discard(error);
     this.results.cancel(reason);
-    if (this.#state === "running") this.#state = "cancelled";
+    if (this.#state === "running") {
+      this.#state = "cancelled";
+      // The outcome is the caller's at once, whatever read the producer is still waiting on:
+      // the producer, its grants and its reads stay alive for retirement (`settled()`), which
+      // still waits for them (#83 round 3 review, P1: a producer awaiting an indexed row read, a
+      // point fetch, a dictionary probe or a physical scan read kept `executed` pending until
+      // the read answered, also while a write drains its rows). Also while its statement's end
+      // validates or cascades: that is before the commit, the write's completion point, which the
+      // owner starts only after this outcome (#83 round 4 review, P1: a statement end's foreign-
+      // key read kept the outcome and the connected request pending, with no commit begun).
+      this.#reject(error);
+    }
   }
 
   #start(grant: Grant, program: Program): void {
@@ -1785,7 +1884,7 @@ export class QueryExecution implements Execution {
   #newRuntime(): QueryRuntime {
     const view = this.request.statement?.view ?? this.request.snapshot;
     if (view === null) throw new TypeError("execution requires a view");
-    return new QueryRuntime(
+    const runtime = new QueryRuntime(
       this.plan,
       this.request,
       view,
@@ -1793,6 +1892,8 @@ export class QueryExecution implements Execution {
       null,
       this.#preparation ?? this.request.governor,
     );
+    this.#runtimes.push(runtime);
+    return runtime;
   }
 
   /** One preparation attempt; a would-wait restarts it from scratch (exec/preparation.ts). */
@@ -1952,6 +2053,10 @@ export class QueryExecution implements Execution {
         (this.request.statement === null || !this.#controller.signal.aborted)
       )
         this.#sink.complete();
+      // Rejected already (a cancel while the statement ended): the outcome stays the caller's
+      // cancellation, and no success is advertised beside it (#83 round 5 review, P2: a rejected
+      // INSERT later reported `{state: "executed", rows: 1}`). Its cleanup has finished.
+      if (this.#state === "cancelled") return;
       this.#summary = {
         rowCount:
           this.request.statement === null
@@ -1987,11 +2092,17 @@ export class QueryExecution implements Execution {
                     throw error;
                   }
                 })
-                .then(() => this.request.statement?.end(this.#controller.signal))
+                .then(() => {
+                  // Cancelled while the rows drained: its outcome has been reported; the
+                  // statement does not end.
+                  this.#controller.signal.throwIfAborted();
+                  return this.request.statement?.end(this.#controller.signal);
+                })
                 .finally(() => this.request.rowRules?.close());
             });
       if (cleanup instanceof Promise) {
         this.#async = true;
+        this.#cleanup = cleanup;
         cleanup
           .then(complete, (error: unknown) => {
             this.#settling = false;
@@ -2049,8 +2160,11 @@ export class QueryExecution implements Execution {
       this.#reject(error);
     };
     try {
-      const cleanup = this.#runtime?.close();
-      if (cleanup instanceof Promise) cleanup.then(reject, reject).catch(reject);
+      const runtime = this.#runtime;
+      const cleanup = runtime?.close();
+      // The outcome does not wait for a read in flight; `settled()` does (#83 round 3).
+      if (cleanup instanceof Promise && runtime !== null)
+        runtime.outcomeOf(cleanup).then(reject, reject).catch(reject);
       else reject();
     } catch {
       reject();

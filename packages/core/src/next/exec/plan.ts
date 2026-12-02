@@ -250,10 +250,15 @@ class Resources {
   #closed = false;
   #closing: Promise<void> | undefined;
   readonly #releaseClose: (() => void) | undefined;
-  readonly operators: Array<{ readonly closed: MaybePromise<void> }> = [];
+  readonly operators: Array<{
+    readonly closed: MaybePromise<void>;
+    readonly readClosed?: MaybePromise<void>;
+  }> = [];
   constructor(
     readonly grant: Grant,
     capacity: number,
+    /** Told when this close waits for a read in flight (`QueryRuntime.readFenced`). */
+    readonly onReadWait: () => void = () => undefined,
   ) {
     // Native breaker's close must not retire still-borrowed compiler buffers.
     this.#releaseClose = grant instanceof ReservedGrant ? grant.holdClose() : undefined;
@@ -271,9 +276,12 @@ class Resources {
     if (this.#closed) return this.#closing;
     this.#closed = true;
     const waiting: Array<Promise<void>> = [];
+    const reading: Array<Promise<void>> = [];
     for (const operator of this.operators) {
       const closed = operator.closed;
       if (isPromise(closed)) waiting.push(closed);
+      const read = operator.readClosed;
+      if (isPromise(read)) reading.push(read);
     }
     this.operators.length = 0;
     const release = () => {
@@ -284,6 +292,13 @@ class Resources {
         this.grant.close();
       }
     };
+    // A read in flight still holds this grant's memory and may write into it: the grant retires
+    // after it, and so does the rest of the runtime's close. The execution's outcome does not
+    // wait for it (`onReadWait`); its resource fence does (#83 round 3).
+    if (reading.length > 0) {
+      this.onReadWait();
+      for (const read of reading) waiting.push(read);
+    }
     // Inactive helpers stay synchronous. A cancelled driver may leave a helper at a
     // task yield: its input borrow must finish BEFORE this arena/grant is retired.
     if (waiting.length) return (this.#closing = Promise.allSettled(waiting).then(release));
@@ -371,7 +386,9 @@ function instantiate<T>(
           },
         });
       }
-      const resources = new Resources(grant, capacity);
+      const resources = new Resources(grant, capacity, () => {
+        runtime.readFenced();
+      });
       configurePlanFtsArena(runtime, resources.arena);
       runtime.dispose(() => resources.close());
       // Fixed buffers remain charged. Only unused holdings can be surrendered to another admission.
@@ -1739,6 +1756,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         borrowOutputOnRefusal: true,
                       }),
                   ...(scanDemand === undefined ? {} : { rowsNeeded: scanDemand }),
+                });
+                // Its read in flight when the execution ends is waited for before its grant
+                // retires (TableScan `closed`): the execution's resource fence waits for it, its
+                // outcome does not. Only the fence: the pipeline aborts the scan as before, for a consumer
+                // may still borrow its output after the run is cancelled (an FTS append over a
+                // scan batch: testing/fts-cancel.test.ts).
+                context.ownOperator?.({
+                  abort: () => undefined,
+                  closed: undefined,
+                  get readClosed() {
+                    return scan.closed;
+                  },
                 });
                 return fts.scan(runtime, rel, scan, countedSink, stops);
               }),

@@ -329,6 +329,8 @@ it.each(seedsFor("next-star-pressure", [0xb76f, 0xb770]))(
               rival?.close();
               for (const run of executions) run.cancel(error);
               await Promise.allSettled(executions.flatMap((run) => [run.executed, run.delivered]));
+              // Their memory returns once they retire (a cancelled outcome no longer waits).
+              await Promise.all(executions.map((run) => run.settled()));
               for (const run of executions) live.delete(run);
               for (const release of pins) release();
               vi.restoreAllMocks();

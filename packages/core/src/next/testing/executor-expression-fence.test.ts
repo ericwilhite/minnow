@@ -130,12 +130,13 @@ it.each(seedsFor("executor-expression-fence", [0xb7bb, 0xb7bc]))(
               : `SELECT i FROM generate_series(1,${String(n)})g(i) ORDER BY 10/(${String(n)}-i)`;
             const run = core.start(core.prepare(sql));
             let settled = false;
-            const completed = Promise.allSettled([
-              run.execution.executed,
-              run.execution.delivered,
-            ]).then(() => {
-              settled = true;
-            });
+            // Retirement, not the outcome: a cancelled outcome is prompt; the execution's memory
+            // returns once its helpers' fence is passed (`settled()`, the lead's ruling on #83).
+            const completed = Promise.allSettled([run.execution.executed, run.execution.delivered])
+              .then(() => run.execution.settled())
+              .then(() => {
+                settled = true;
+              });
             const unexpectedSettlement = completed.then(() => {
               throw new Error("execution settled before its controlled helper fence");
             });

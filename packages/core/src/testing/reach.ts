@@ -11165,6 +11165,9 @@ export const LIVE_ERROR_REACH = [
 ] as const;
 
 export const LIVE_RUNTIME_REACH = [
+  // #83 round 3: an owner's close beside a cancelled run's parked table scan read.
+  "parked selection scan read at close",
+  "parked payload scan read at close",
   "async delivery rejection",
   "sync delivery rejection",
   "rejected delivery rekey continuity",
@@ -11188,6 +11191,58 @@ export const LIVE_RUNTIME_REACH = [
   "refresh",
   "unaffected table",
   "zero charges",
+] as const;
+
+/**
+ * #83 round 3 review (next/testing/parked-read-outcome.test.ts): a cancelled statement whose read
+ * is parked, by the read's kind, the consumer, the transaction and the abort reason. A kind is
+ * reached once its case parked and every law held; the law states once a case checked them.
+ */
+/** testing/scan-retirement.test.ts (#83 round 4 review, P1: the ordered fetch's payload read). */
+export const SCAN_RETIREMENT_REACH = [
+  "retired filtered",
+  "retired ordered index fetch",
+  "retired generic top-N",
+  "retired index range",
+  "retired point read",
+  "retired aggregate",
+  "first load parked",
+  "a later load parked",
+  "error reason",
+  "primitive reason",
+] as const;
+
+export const PARKED_READ_OUTCOME_REACH = [
+  "parked selection",
+  "parked backend",
+  "parked payload",
+  "parked payloadBackend",
+  "parked cursorSizing",
+  "parked cursorExecution",
+  "parked index",
+  "parked point",
+  "parked dictionary",
+  "parked fts",
+  "parked prefix",
+  "parked command",
+  "parked insertSelect",
+  "parked updateFrom",
+  "parked deleteIn",
+  "parked insertConflict",
+  "parked createIndex",
+  "parked sortSpill",
+  "parked joinSpill",
+  "parked aggregateSpill",
+  "ordinary consumer",
+  "live consumer",
+  "autocommit write",
+  "explicit transaction write",
+  "error reason",
+  "primitive reason",
+  "outcome rejected while parked",
+  "no execution at the parked read",
+  "retired at zero after release",
+  "original data after reopen",
 ] as const;
 
 export const LIVE_ROW_VALUE_REACH = [

@@ -12,6 +12,7 @@ import { DATA_ALIGN, type ScratchSpace } from "../storage/contract.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { snapshotInput } from "./snapshot-iterator.js";
 import { snapshotTake, snapshotPace } from "./snapshot-stage.js";
+import { untilAborted } from "../task.js";
 
 /** Refusal of a replay that no longer names the original bytes, not a retryable IO error. */
 
@@ -114,6 +115,13 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
   #prefix = false;
   #held = 0;
   #pending: Promise<IteratorResult<Uint8Array>> | undefined;
+  /**
+   * The input's read in flight, settled or not: it owns its destination (charged in `#held`)
+   * until it settles, so nothing frees that charge before then. A cancelled `next()` rejects at
+   * once and leaves the read here (#84 round 3 review, moved to #83: replay waited for its
+   * input's read before rejecting with the caller's reason).
+   */
+  #reading: Promise<void> | null = null;
   #closed = false;
   readonly #abort: () => void;
   constructor(
@@ -144,6 +152,8 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     });
   }
   async #next(): Promise<IteratorResult<Uint8Array>> {
+    // A read a cancelled call left behind still owns its destination.
+    if (this.#reading !== null) await this.#reading;
     this.#free();
     if (this.#closed) return { done: true, value: undefined };
     this.controller.signal.throwIfAborted();
@@ -161,7 +171,16 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     snapshotTake(this.budget, count * 2 + 128);
     this.#held = count * 2 + 128;
     const bytes = new Uint8Array(count);
-    await this.source.readInto(this.#offset, bytes, this.controller.signal);
+    const read = this.source.readInto(this.#offset, bytes, this.controller.signal);
+    const reading = read.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#reading = reading;
+    void reading.then(() => {
+      if (this.#reading === reading) this.#reading = null;
+    });
+    await untilAborted(read, this.controller.signal);
     this.controller.signal.throwIfAborted();
     this.#digest.add(bytes);
     this.#offset += count;
@@ -179,8 +198,10 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
   async return(): Promise<IteratorResult<Uint8Array>> {
     this.#closed = true;
     this.controller.abort(new DOMException("Snapshot read closed", "AbortError"));
-    // Started reads own the destination until they settle. The loader also awaits close().
+    // Started reads own the destination until they settle (a cancelled one too, which `next()`
+    // no longer waits for). The loader also awaits close().
     await this.#pending?.catch(() => undefined);
+    if (this.#reading !== null) await this.#reading;
     this.#free();
     this.signal?.removeEventListener("abort", this.#abort);
     return { done: true, value: undefined };

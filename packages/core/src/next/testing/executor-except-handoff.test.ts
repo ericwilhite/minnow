@@ -269,7 +269,10 @@ it.each(seedsFor("next-except-aggregate-handoff", [0xb4d3, 0xb4d4]))(
               pinned.close();
               execution?.cancel(new Error("EXCEPT pressure cleanup"));
               if (job) await job;
-              if (execution) await Promise.allSettled([execution.executed, execution.delivered]);
+              if (execution) {
+                await Promise.allSettled([execution.executed, execution.delivered]);
+                await execution.settled();
+              }
               snapshot.release();
               await spill.close();
               spillControl.close();

@@ -110,6 +110,7 @@ export class StorageCore implements NextCore {
       snapshot.release();
       throw error;
     }
+    this.#track(execution);
     return { execution, release: () => snapshot.release() };
   }
   async execute(
@@ -163,8 +164,14 @@ export class StorageCore implements NextCore {
         sequenceSession: null,
         returning: "atCommit",
       });
+      this.#track(execution);
       try {
         const summary = await execution.executed;
+        // The statement ended: its commit, and then its RETURNING rows, are the write's to
+        // finish. A close waits for it rather than cancelling it (#83 round 5 review, P2: a
+        // one-row INSERT RETURNING whose commit was underway was reported cancelled, and its row
+        // survived reopen).
+        this.#finishing.add(execution);
         const receipt = await tx.commit(null);
         await receipt.durable;
         execution.acknowledgeCommit();
@@ -181,6 +188,9 @@ export class StorageCore implements NextCore {
       } catch (error) {
         execution.cancel(error);
         await Promise.allSettled([execution.executed, execution.delivered]);
+        // Its reads end before the transaction rolls back (`settled()`: a cancelled outcome no
+        // longer waits for them).
+        await execution.settled();
         tx.rollback();
         throw error;
       }
@@ -197,6 +207,9 @@ export class StorageCore implements NextCore {
     } catch (error) {
       run.execution.cancel(error);
       await Promise.allSettled([run.execution.executed, run.execution.delivered]);
+      // A cancelled outcome no longer waits for its reads (`settled()` does): this adapter
+      // returns once the statement holds nothing, as its callers check.
+      await run.execution.settled();
       throw error;
     } finally {
       run.release();
@@ -307,7 +320,26 @@ export class StorageCore implements NextCore {
   async reopen(): Promise<void> {
     await this.harness.reopen();
   }
-  close(): Promise<void> {
+  /** Executions started here: a close waits for each to retire, as an owner's close waits for
+   * `Run.cleaned` (a cancelled execution's outcome no longer waits for its reads; its memory does,
+   * `Execution.settled()`). */
+  readonly #executions = new Set<Execution>();
+  /** Writes whose statement ended and whose commit has begun: a close waits, never cancels. */
+  readonly #finishing = new WeakSet<Execution>();
+  #track(execution: Execution): Execution {
+    this.#executions.add(execution);
+    void execution.settled().finally(() => this.#executions.delete(execution));
+    return execution;
+  }
+  async close(): Promise<void> {
+    // The adapter owns its executions: it cancels them, then waits for their retirement. An
+    // unread result would otherwise keep its execution, and so this close, waiting (#83 round 4
+    // review, P3: a constant SELECT's queued frame held the close through 2,000 turns).
+    const executions = [...this.#executions];
+    for (const execution of executions)
+      if (!this.#finishing.has(execution))
+        execution.cancel(new Error("The storage adapter closed"));
+    await Promise.allSettled(executions.map((execution) => execution.settled()));
     return this.harness.close();
   }
 }

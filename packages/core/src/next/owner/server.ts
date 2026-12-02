@@ -1390,6 +1390,8 @@ class Connection {
           run = {
             results: emptyStreamLike(),
             done: Promise.resolve({ command: "ROLLBACK", rowCount: null, counts: null, lsn: null }),
+            // No execution: nothing to retire.
+            cleaned: Promise.resolve(),
             reachedCommit: false,
             commits: false,
           };
@@ -1550,14 +1552,20 @@ class Connection {
   }
 
   #beginRun(session: EngineSession, readOnly: boolean, signal: AbortSignal): Run {
+    const done = session.begin(readOnly, signal).then(() => ({
+      command: "BEGIN",
+      rowCount: null,
+      counts: null,
+      lsn: null,
+    }));
     return {
       results: emptyStreamLike(),
-      done: session.begin(readOnly, signal).then(() => ({
-        command: "BEGIN",
-        rowCount: null,
-        counts: null,
-        lsn: null,
-      })),
+      done,
+      // No execution: its memory is back with its outcome.
+      cleaned: done.then(
+        () => undefined,
+        () => undefined,
+      ),
       reachedCommit: false,
       commits: false,
     };
@@ -1795,6 +1803,10 @@ class Connection {
           true,
           stream,
         );
+        // The request ends once the cancelled run's memory is back (`Run.cleaned`: a read in
+        // flight still holds it), so a close that waits for its requests resolves with nothing
+        // charged (#83).
+        await run.cleaned;
         return;
       }
       // The stream fails as a consequence when the run itself failed (a failed commit discards
@@ -1810,6 +1822,9 @@ class Connection {
         error: toWireError(this.#mapError(failure, running)),
       });
       if (stream.posted.length === 0) this.#streams.delete(request.seq);
+      // The outcome is posted at once; the request ends once the failed or cancelled run's
+      // memory is back (`Run.cleaned`), as above.
+      await run.cleaned;
     }
   }
 

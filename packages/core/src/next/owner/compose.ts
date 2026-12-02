@@ -113,6 +113,7 @@ import {
 } from "./errors.js";
 import type { WireInputColumn } from "./frame.js";
 import type { OwnerLedger } from "./outcomes.js";
+import { untilAborted } from "../task.js";
 import type {
   LoweredModify,
   LoweredStatement,
@@ -698,6 +699,7 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
 /** A `Run` whose `reachedCommit` the composition sets as it crosses the boundary. */
 interface MutableRun extends Run {
   done: Promise<RunOutcome>;
+  cleaned: Promise<void>;
   reachedCommit: boolean;
 }
 
@@ -705,15 +707,28 @@ function makeRun(results: ResultStream, commits: boolean): MutableRun {
   return {
     results,
     done: Promise.resolve({ command: "", rowCount: null, counts: null, lsn: null }),
+    cleaned: Promise.resolve(),
     reachedCommit: false,
     commits,
   };
 }
 
+/** Settles once every one of `work` has settled, whatever its outcome (`Run.cleaned`). */
+function cleanedAfter(work: ReadonlyArray<Promise<unknown> | undefined>): Promise<void> {
+  return Promise.allSettled(
+    work.filter((item): item is Promise<unknown> => item !== undefined),
+  ).then(() => undefined);
+}
+
+/** A run with no execution: its memory is back when its outcome is. */
+function plainRun(run: Omit<Run, "cleaned">): Run {
+  return { ...run, cleaned: cleanedAfter([run.done]) };
+}
+
 function failedRun(error: unknown): Run {
   const done = Promise.reject(error instanceof Error ? error : new Error(String(error)));
   done.catch(() => undefined);
-  return { results: emptyStream(), done, reachedCommit: false, commits: false };
+  return plainRun({ results: emptyStream(), done, reachedCommit: false, commits: false });
 }
 
 class ComposedSession implements EngineSession {
@@ -1052,6 +1067,7 @@ class ComposedSession implements EngineSession {
       lsn: null,
     }));
     run.done = (inReadOnly ? this.#abortOnFailure(done) : done).finally(releasePin);
+    run.cleaned = cleanedAfter([run.done, execution.settled()]);
     return { continued: run };
   }
 
@@ -1098,7 +1114,7 @@ class ComposedSession implements EngineSession {
       case "transactionControl":
         return this.#control(lowered, context);
       case "utility":
-        return {
+        return plainRun({
           results:
             lowered.show === null
               ? emptyStream()
@@ -1116,7 +1132,7 @@ class ComposedSession implements EngineSession {
           }),
           reachedCommit: false,
           commits: false,
-        };
+        });
     }
   }
 
@@ -1164,7 +1180,7 @@ class ComposedSession implements EngineSession {
       return {
         results: execution.results,
         get cleaned() {
-          return execution.settled?.() ?? execution.delivered;
+          return execution.settled();
         },
         done: this.#abortOnFailure(done),
         reachedCommit: false,
@@ -1201,7 +1217,7 @@ class ComposedSession implements EngineSession {
     return {
       results: execution.results,
       get cleaned() {
-        return execution.settled?.() ?? execution.delivered;
+        return execution.settled();
       },
       done: inReadOnly ? this.#abortOnFailure(done) : done,
       reachedCommit: false,
@@ -1254,9 +1270,13 @@ class ComposedSession implements EngineSession {
           this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
         return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
       });
+      const outcome = this.#abortOnFailure(done);
       return {
         results: execution.results,
-        done: this.#abortOnFailure(done),
+        done: outcome,
+        // The execution's reads, writes included, retired (#83 round 3 review, P1: a cancelled
+        // INSERT … SELECT closed its owner with 34.3 MB charged).
+        cleaned: cleanedAfter([outcome, execution.settled()]),
         reachedCommit: false,
         commits: false,
       };
@@ -1303,6 +1323,7 @@ class ComposedSession implements EngineSession {
           abort: (reason: unknown) => {
             execution.cancel(reason);
           },
+          retired: execution.settled(),
         };
       },
       context,
@@ -1345,25 +1366,39 @@ class ComposedSession implements EngineSession {
       };
     };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = execute(this.#tx).then(({ command, rowCount, counts }) => {
+      const work = execute(this.#tx);
+      // The outcome is the caller's reason as soon as it cancels: a pre-commit read the command
+      // makes (a prefix image, a command check, a constraint's index read) cannot hold it. The
+      // command's memory is back when it ends (`cleaned`), and the session's next request waits
+      // for that (#83 round 4 review, P1: the run and the connected request stayed pending).
+      const done = untilAborted(work, context.signal).then(({ command, rowCount, counts }) => {
         for (const [table, rows] of Object.entries(counts))
           this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
         return { command, rowCount, counts, lsn: null };
       });
-      return {
+      const run = plainRun({
         results: emptyStream(),
         done: this.#abortOnFailure(done),
         reachedCommit: false,
         commits: false,
-      };
+      });
+      return { ...run, cleaned: cleanedAfter([run.done, work]) };
     }
     return this.#autocommit(
       lowered.columns,
-      (tx) => ({
-        executed: execute(tx),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
+      (tx) => {
+        const work = execute(tx);
+        return {
+          // Before the commit, which starts after it: the caller's reason at once (above).
+          executed: untilAborted(work, context.signal),
+          acknowledge: () => undefined,
+          abort: () => undefined,
+          retired: work.then(
+            () => undefined,
+            () => undefined,
+          ),
+        };
+      },
       context,
     );
   }
@@ -1386,11 +1421,18 @@ class ComposedSession implements EngineSession {
       }>;
       readonly acknowledge: () => void;
       readonly abort: (reason: unknown) => void;
+      /** The statement's execution retired (`Execution.settled()`), or a native body or DDL
+       * change ended: its outcome may come first, on a cancel before the commit. */
+      readonly retired?: Promise<void> | undefined;
     },
     context: RunContext,
   ): Run {
     const stream = new DeferredStream(toOutputColumns(columns));
     const run = makeRun(stream, true);
+    // The body, once started: its execution's retirement is read from it when needed (a DDL's
+    // follow-up starts after the body does).
+    let started: ReturnType<typeof body> | null = null;
+    const retired = (): Promise<void> | undefined => started?.retired;
     const writePath = this.#writePath();
     run.done = (async (): Promise<RunOutcome> => {
       let tx: WriteTransaction;
@@ -1400,7 +1442,6 @@ class ComposedSession implements EngineSession {
         stream.fail(error);
         throw error;
       }
-      let started: ReturnType<typeof body> | null = null;
       try {
         started = body(tx, stream);
         const executed = await started.executed;
@@ -1427,16 +1468,34 @@ class ComposedSession implements EngineSession {
         // The run's stream ends with the error either way: a spool behind a failed commit (or a
         // failed durability wait past the boundary) is discarded, never delivered.
         started?.abort(error);
-        if (!run.reachedCommit) tx.rollback();
+        if (!run.reachedCommit) {
+          // After the execution retires: a cancelled producer may still be in a read, its
+          // statement open, when the outcome rejects (#83 round 3).
+          const pending = retired();
+          if (pending === undefined) tx.rollback();
+          else
+            void pending.then(
+              () => tx.rollback(),
+              () => tx.rollback(),
+            );
+        }
         stream.fail(error);
         throw error;
       }
     })();
     run.done.catch(() => undefined);
+    // After the outcome, the execution's retirement (#83 round 3 review, P1: autocommit writes
+    // that read returned no cleanup, and the owner closed with up to 51.7 MB charged).
+    run.cleaned = run.done.then(
+      () => cleanedAfter([retired()]),
+      () => cleanedAfter([retired()]),
+    );
     return run;
   }
 
   #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
+    // The follow-up's retirement (CREATE TABLE AS), for `Run.cleaned`.
+    let retired: Promise<void> | undefined;
     const apply = async (tx: WriteTransaction): Promise<void> => {
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
@@ -1473,22 +1532,43 @@ class ComposedSession implements EngineSession {
           { snapshot: null, statement: next, rowRules },
           "atExecuted",
         );
+        retired = execution.settled();
         execution.results.cancel();
         await execution.executed;
       }
     };
     const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    // The outcome is the caller's reason as soon as it cancels, before the commit: a backfill's
+    // read (CREATE INDEX) cannot hold it (#83 round 4 review, P1). The change's memory is back
+    // when it and its follow-up end (`cleaned`, and the rollback after it).
+    const ended = (work: Promise<void>): Promise<void> =>
+      work.then(
+        () => cleanedAfter([retired]),
+        () => cleanedAfter([retired]),
+      );
     if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(() => outcome));
-      return { results: emptyStream(), done, reachedCommit: false, commits: false };
+      const work = apply(this.#tx);
+      const done = this.#abortOnFailure(untilAborted(work, context.signal).then(() => outcome));
+      const settle = () => ended(work);
+      return {
+        results: emptyStream(),
+        done,
+        cleaned: done.then(settle, settle),
+        reachedCommit: false,
+        commits: false,
+      };
     }
     return this.#autocommit(
       [],
-      (tx) => ({
-        executed: apply(tx).then(() => ({ ...outcome, tables: [] })),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
+      (tx) => {
+        const work = apply(tx);
+        return {
+          executed: untilAborted(work, context.signal).then(() => ({ ...outcome, tables: [] })),
+          acknowledge: () => undefined,
+          abort: () => undefined,
+          retired: ended(work),
+        };
+      },
       context,
     );
   }
@@ -1497,12 +1577,13 @@ class ComposedSession implements EngineSession {
     lowered: Extract<LoweredStatement, { kind: "transactionControl" }>,
     context: RunContext,
   ): Run {
-    const done = (command: string): Run => ({
-      results: emptyStream(),
-      done: Promise.resolve({ command, rowCount: null, counts: null, lsn: null }),
-      reachedCommit: false,
-      commits: false,
-    });
+    const done = (command: string): Run =>
+      plainRun({
+        results: emptyStream(),
+        done: Promise.resolve({ command, rowCount: null, counts: null, lsn: null }),
+        reachedCommit: false,
+        commits: false,
+      });
     switch (lowered.action) {
       case "begin": {
         if (this.#state !== "idle") return done(lowered.command); // PostgreSQL: a warning only
@@ -1521,7 +1602,12 @@ class ComposedSession implements EngineSession {
             lsn: null,
           };
         });
-        return { results: emptyStream(), done: begun, reachedCommit: false, commits: false };
+        return plainRun({
+          results: emptyStream(),
+          done: begun,
+          reachedCommit: false,
+          commits: false,
+        });
       }
       case "commit":
         return this.commit(context);
@@ -1566,7 +1652,12 @@ class ComposedSession implements EngineSession {
             counts: null,
             lsn: null,
           }));
-          return { results: emptyStream(), done: restored, reachedCommit: false, commits: false };
+          return plainRun({
+            results: emptyStream(),
+            done: restored,
+            reachedCommit: false,
+            commits: false,
+          });
         }
         return done(lowered.command);
       }
@@ -1590,7 +1681,12 @@ class ComposedSession implements EngineSession {
           counts: null,
           lsn: null,
         }));
-        return { results: emptyStream(), done: changed, reachedCommit: false, commits: false };
+        return plainRun({
+          results: emptyStream(),
+          done: changed,
+          reachedCommit: false,
+          commits: false,
+        });
       }
     }
   }
@@ -1665,12 +1761,12 @@ class ComposedSession implements EngineSession {
   commit(context: RunContext): Run {
     const state = this.#state;
     if (state === "idle")
-      return {
+      return plainRun({
         results: emptyStream(),
         done: Promise.resolve({ command: "COMMIT", rowCount: null, counts: null, lsn: null }),
         reachedCommit: false,
         commits: false,
-      };
+      });
     if (state === "timedOut") {
       this.#state = "idle";
       return failedRun(
@@ -1679,23 +1775,23 @@ class ComposedSession implements EngineSession {
     }
     if (state === "failed") {
       this.rollback();
-      return {
+      return plainRun({
         results: emptyStream(),
         done: Promise.resolve({ command: "ROLLBACK", rowCount: null, counts: null, lsn: null }),
         reachedCommit: false,
         commits: false,
-      };
+      });
     }
     const tx = this.#tx;
     if (tx === null) {
       this.#endTransaction();
       this.#state = "idle";
-      return {
+      return plainRun({
         results: emptyStream(),
         done: Promise.resolve({ command: "COMMIT", rowCount: null, counts: null, lsn: null }),
         reachedCommit: false,
         commits: false,
-      };
+      });
     }
     const run = makeRun(emptyStream(), true);
     const writePath = this.#writePath();
@@ -1720,6 +1816,9 @@ class ComposedSession implements EngineSession {
       }
     })();
     run.done.catch(() => undefined);
+    // Its memory is back when the commit, its log append included, has ended (#83 round 4 review,
+    // P2: `cleaned` was the placeholder, resolved while the append was still pending).
+    run.cleaned = cleanedAfter([run.done]);
     return run;
   }
 

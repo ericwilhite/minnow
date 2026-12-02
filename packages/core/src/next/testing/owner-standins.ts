@@ -993,6 +993,11 @@ class StandinExecution implements Execution {
     void this.#emit(spool.rows, null);
   }
 
+  /** Holds nothing beyond its completions: retired once they settle. */
+  settled(): Promise<void> {
+    return Promise.allSettled([this.executed, this.delivered]).then(() => undefined);
+  }
+
   cancel(reason?: unknown): void {
     if (this.#cancelled) return;
     this.#cancelled = true;

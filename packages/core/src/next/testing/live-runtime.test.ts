@@ -6,6 +6,7 @@ import type { ClientLiveHandle } from "../owner/client.js";
 import { decodeColumn } from "../write/columns.js";
 import { autocommit, batch, texts } from "../write/test-support.js";
 import { setup, until, publicationTurn } from "./live-runtime.test-support.js";
+import { closeBesideParkedRead, type ParkedScan } from "./parked-scan-read.test-support.js";
 
 const reach = createReach("next-live-runtime", LIVE_RUNTIME_REACH);
 afterAll(() => reach.assertReached());
@@ -178,6 +179,52 @@ describe("native live-query runtime and MessageChannel transport", () => {
       reach.reach("zero charges");
     }, 60000);
   }
+  // #83 round 3: an owner's close while a cancelled run's table scan read is parked at its
+  // memtable yield, the plan's own scan or a late fetch's payload scan, for a live subscription
+  // and an ordinary query, after a generated history of commits and other subscriptions. Close
+  // resolves with nothing charged; the read is released on an event (testing/live-close-drain).
+  for (const seed of seedsFor("next-live-parked-close", [8834, 8835])) {
+    it(`closes beside a parked scan read seed=${String(seed)}`, async () => {
+      const random = mulberry32(seed);
+      // The four cases in an order the seed draws.
+      const cases = (
+        [
+          ["selection", "ordinary"],
+          ["selection", "live"],
+          ["payload", "ordinary"],
+          ["payload", "live"],
+        ] as Array<[ParkedScan, "ordinary" | "live"]>
+      )
+        .map((pair) => ({ pair, key: random() }))
+        .sort((a, b) => a.key - b.key)
+        .map(({ pair }) => pair);
+      for (const [kind, consumer] of cases) {
+        reach.beginHistory();
+        const { atClose } = await closeBesideParkedRead(kind, consumer, async (active) => {
+          const steps = 1 + Math.floor(random() * 4);
+          for (let step = 0; step < steps; step++) {
+            const id = Math.floor(random() * 64);
+            if (random() < 0.5)
+              await active.client.query(
+                `UPDATE wide SET c1 = ${String(Math.floor(random() * 100))} WHERE id = ${String(id)}`,
+              );
+            else await active.client.query(`DELETE FROM wide WHERE id = ${String(id)}`);
+          }
+          if (random() < 0.5)
+            active.client.subscribeLive("SELECT count(*) AS n FROM wide", [], {
+              onResult: () => undefined,
+              onError: () => undefined,
+            });
+        });
+        expect(atClose, `${kind} scan, ${consumer}: charged when close resolved`).toBe(0);
+        reach.reach(
+          kind === "selection"
+            ? "parked selection scan read at close"
+            : "parked payload scan read at close",
+        );
+      }
+    }, 60000);
+  }
   it.each(seedsFor("next-live-cleanup-fence", [8812, 8813]))(
     "drains result cleanup before owner close seed=%i",
     async (seed) => {
@@ -202,7 +249,7 @@ describe("native live-query runtime and MessageChannel transport", () => {
             const result = run(...runArgs);
             return {
               ...result,
-              cleaned: Promise.resolve(result.cleaned ?? result.done).then(async () => {
+              cleaned: Promise.resolve(result.cleaned).then(async () => {
                 entered = true;
                 await barrier;
                 grant.close();

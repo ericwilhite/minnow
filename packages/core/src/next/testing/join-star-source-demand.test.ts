@@ -186,7 +186,7 @@ for (const seed of seedsFor("b9-star-source-demand", [0xb9f91, 0xb9f92]))
                 prepare.mockRestore();
                 dimension.mockRestore();
               }
-              await execution?.settled?.();
+              await execution?.settled();
               expect(gov.usedBytes).toBe(0);
               return {
                 error,
