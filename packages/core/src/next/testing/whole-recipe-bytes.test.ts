@@ -39,6 +39,17 @@ async function heap(): Promise<number> {
 
 const RECIPES = 1024;
 /**
+ * Rounds a case measures: enough that Node 22's low mode, which took one to three of eight rounds
+ * in 32 runs (#82 round 9 review, P2), never takes the highest.
+ */
+const ROUNDS = 8;
+
+function medianOf(sorted: number[]): number {
+  const middle = sorted.length / 2;
+  return ((sorted[Math.ceil(middle) - 1] ?? 0) + (sorted[Math.floor(middle)] ?? 0)) / 2;
+}
+
+/**
  * A charge may exceed what is kept by this factor: V8's layout between builds. It bounds the
  * charge against the highest round, not the median: on Node 22 (the oldest supported) what a
  * recipe keeps falls in two modes about 800 B apart (rounds 1,453, 1,464, 1,478 and 2,264 B at
@@ -92,7 +103,7 @@ for (const columns of [2, 32, 128])
           const plan = { root: { op: "scan" }, clockSlot: null, parameters: [] } as never;
           const kept: number[] = [];
           let held = 0;
-          for (let round = 0; round < 4; round++) {
+          for (let round = 0; round < ROUNDS; round++) {
             const governor = new Governor(256 << 20);
             const preparation = new PreparationGovernor(governor);
             const runtime = new QueryRuntime(
@@ -116,7 +127,7 @@ for (const columns of [2, 32, 128])
             kept.push((during - before) / RECIPES);
           }
           kept.sort((a, b) => a - b);
-          const median = ((kept[1] ?? 0) + (kept[2] ?? 0)) / 2;
+          const median = medianOf(kept);
           const highest = kept.at(-1) ?? 0;
           const rounds = kept.map((k) => k.toFixed(0)).join(", ");
           expect(median, "an installed recipe keeps something").toBeGreaterThan(0);
@@ -206,7 +217,7 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
       kept.push((during - before) / points);
     }
     kept.sort((a, b) => a - b);
-    const median = ((kept[1] ?? 0) + (kept[2] ?? 0)) / 2;
+    const median = medianOf(kept);
     const rounds = kept.map((k) => k.toFixed(0)).join(", ");
     expect(held, `charged at least what one keeps (rounds ${rounds})`).toBeGreaterThanOrEqual(
       median,
@@ -232,7 +243,7 @@ for (const published of [false, true])
     try {
       await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)");
       await core.writeBatch("insertBatch", "t", [{ id: 1, v: 1 }]);
-      for (let i = 0; i < 4 * runtimes; i++) pins.push(core.harness.path.pin());
+      for (let i = 0; i < ROUNDS * runtimes; i++) pins.push(core.harness.path.pin());
       if (published) {
         await core.harness.path.recycleLog();
         await core.harness.path.quiesce();
@@ -246,7 +257,7 @@ for (const published of [false, true])
       const plan = { root: { op: "scan" }, clockSlot: null, parameters: [] } as never;
       const kept: number[] = [];
       let held = 0;
-      for (let round = 0; round < 4; round++) {
+      for (let round = 0; round < ROUNDS; round++) {
         const governor = new Governor(128 << 20);
         const cases = pins.slice(round * runtimes, (round + 1) * runtimes).map((pin, i) => {
           const table = pin.table(id, { budget });
@@ -278,7 +289,7 @@ for (const published of [false, true])
         kept.push((during - before) / runtimes);
       }
       kept.sort((a, b) => a - b);
-      const median = ((kept[1] ?? 0) + (kept[2] ?? 0)) / 2;
+      const median = medianOf(kept);
       const rounds = kept.map((k) => k.toFixed(0)).join(", ");
       expect(held, `charged at least what one keeps (rounds ${rounds})`).toBeGreaterThanOrEqual(
         median,

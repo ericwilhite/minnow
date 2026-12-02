@@ -1794,16 +1794,21 @@ and the owner import it directly.
   the table's price (`TableSnapshot.wholeRecipeBytes`: the memtable's physical columns, or a
   published memtable's replacement group reader) and the runtime's bookkeeping of it
   (`RECIPE_INSTALL_BYTES`, and `RECIPE_RUNTIME_BYTES` for a runtime's first recipe), measured
-  against the live grant by `testing/whole-recipe-bytes.test.ts`. Retention is opportunistic: a
-  read retains only when the grant is there at once (`tryAdmit`), never waits for it, and
-  otherwise takes the path sizing without it takes; a recipe goes at the phase change after the
-  producer that read it
+  against the live grant by `testing/whole-recipe-bytes.test.ts`. Up-front retention
+  (`retainSourceRow`) is opportunistic: a read retains only when the grant is there at once
+  (`tryAdmit`), never waits for it, and otherwise takes the path sizing without it takes. The
+  over-cap retry's whole recipe (`retryResidentSources`) is the read's own need: when its grant is
+  not there at once it is admitted through the preparation facade, which waits holding nothing,
+  carrying what the statement keeps (`besides`), as main's retry waits for its tail recipes. A
+  recipe goes at the phase change after the producer that read it
   (`testing/retained-recipe-phase.test.ts`). `testing/retained-key-admission.test.ts` generates
   table shapes, widths, an unselected wide row in the key's chunk, and queries (keys, spread keys,
   aggregates), bisects the smallest fitting cap with and without up-front retention
   (`QueryRuntime.retainUpFront`), checks that every larger cap fits, and leaves free credit at
   retention's boundaries beside the read's writer's or another statement's holding: the read is
-  served wherever sizing without retention serves it and never waits where that does not
+  served wherever sizing without retention serves it and never waits where that does not. Its
+  staggered dimension starts six copies of the read 0 or 1 ms apart on one governor, just above
+  the smallest cap that fits one: they take turns and each is served
   (`RETAINED_KEY_ADMISSION_REACH`). A preparation admission that waits holding nothing carries
   what its statement keeps (`PreparationGovernor.besides`), so it is refused rather than left
   waiting on its own writer. A snapshot keeps the memory segments that borrow a chunk

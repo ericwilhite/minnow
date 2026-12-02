@@ -26,8 +26,8 @@
  * admission, and retained a one-segment table whole at no charge; here the retry builds no list
  * (`residentSegmentCount`), and a whole one-segment recipe is charged its measured size
  * (`wholeRecipeBytes` and the runtime's `RECIPE_INSTALL_BYTES`, and for a runtime's first recipe
- * `RECIPE_RUNTIME_BYTES`: about 2,388 B installed at two columns; #82 round 5 review, P2, round 6
- * review, P2, and round 8). The property compares
+ * `RECIPE_RUNTIME_BYTES`: about 2,500 B installed at two columns; #82 round 5 review, P2, round 6
+ * review, P2, and rounds 8 and 9). The property compares
  * funded sizings; matching main's under-count is not the goal (the lead's ruling on #82 round 4).
  * The fanout shape reads twelve one-segment tables in one query, so twelve whole recipes are
  * charged at once, and every recipe asks at least the object floor plus 8 B a column.
