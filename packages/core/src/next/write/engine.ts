@@ -735,6 +735,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     flushesAbandoned: 0,
     /** Abandoned flushes that retry against a changed catalog definition. */
     flushesCatalogChanged: 0,
+    /**
+     * Abandoned flushes whose root cut no longer admitted them (rows reached a quiet table with an
+     * older index build, or DDL changed what the cut's catalog requires); they retry.
+     */
+    flushesCutMoved: 0,
+    /** Root selections declined at the cut (`#cutAdmits` or the publisher's own admission). */
+    rootCutsDeclined: 0,
+    /** Roots declined after assembly because a table they change was dropped meanwhile. */
+    rootOwnersDropped: 0,
+
     /** Stage publications (large transactions' rows written before commit), rows staged, folds. */
     stages: 0,
     stagedRows: 0,
@@ -2846,11 +2856,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // Closed meanwhile: nothing to keep. Its growth refused (53200): it stays deferred, and
           // a release wake tries it again (`#retryDrops`). Else the path fails, typed.
           if ((failure as { sqlState?: string }).sqlState === "53200") return;
-          if (!this.#closed && this.#failure === null)
-            this.#failure =
-              failure instanceof Error
-                ? failure
-                : new Error("Dropping a table's state failed", { cause: failure });
+          if (!this.#closed && this.#failure === null) this.#failure = typedFailure(failure);
         },
       );
     }
@@ -2867,11 +2873,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       this.#publishDrops();
     } catch (error) {
-      if (!this.#closed && this.#failure === null)
-        this.#failure =
-          error instanceof Error
-            ? error
-            : new Error("Dropping a table's state failed", { cause: error });
+      if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
     }
   }
 
@@ -2927,11 +2929,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         try {
           drop();
         } catch (error) {
-          if (!this.#closed && this.#failure === null)
-            this.#failure =
-              error instanceof Error
-                ? error
-                : new Error("Dropping a table's state failed", { cause: error });
+          if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
         }
       },
       // The drop's durability failed: the path has failed already (the appender's failure).
@@ -4739,8 +4737,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
           try {
             await work;
           } catch (error) {
-            if (!this.closed)
-              this.#failure ??= error instanceof Error ? error : new Error(String(error));
+            // A cut that no longer fits is declined, not thrown (`#nextRootIf`). What still
+            // fails a flush fails the write path (the store, the extent-list sink), typed: an
+            // invariant's bare TypeError or RangeError arrives as WritePathInvariantError.
+            if (!this.closed) this.#failure ??= typedFailure(error);
             return;
           }
           // Invariant: every flush the loop runs makes progress (a publication, an abandoned
@@ -4844,8 +4844,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       })
       .catch((error: unknown) => {
-        if (!this.closed)
-          this.#failure ??= error instanceof Error ? error : new Error(String(error));
+        if (!this.closed) this.#failure ??= typedFailure(error);
       })
       .finally(() => {
         this.#spilling = false;
@@ -5169,26 +5168,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       // Revalidate both definitions under the publication lock. Another build may advance the
       // selected catalog past DROP, or DDL may change the current indexes, while encoding yields.
-      const currentDef = this.#catalog.table(state.tableId);
-      const selectedDef = this.#catalogAt(
+      const encoded = def;
+      const validated = this.#catalogAt(
         this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]])),
-      ).table(state.tableId);
-      if (
-        currentDef?.schemaVersion !== def.schemaVersion ||
-        selectedDef === undefined ||
-        currentDef.indexes.some(
-          (index) => !def.indexes.some((encoded) => encoded.id === index.id),
-        ) ||
-        selectedDef.indexes.some(
-          (index) => !def.indexes.some((encoded) => encoded.id === index.id),
-        ) ||
-        def.indexes.some(
-          (index) =>
-            !currentDef.indexes.some((current) => current.id === index.id) &&
-            !selectedDef.indexes.some((selected) => selected.id === index.id),
-        ) ||
-        !this.#flushable(state, through)
-      ) {
+      );
+      if (!this.#flushAdmits(state, encoded, through, validated)) {
         await writer.abort();
         this.maintenance.flushesAbandoned += 1;
         this.maintenance.flushesCatalogChanged += 1;
@@ -5244,21 +5228,41 @@ export class WritePathImpl implements WritePath, EngineHooks {
           .filter((index): index is IndexRoot => index !== null),
         statistics,
       };
-      let root = await this.#nextRoot(
+      // The root takes its cut after its own awaits. Rows may reach a quiet table with an older
+      // index build meanwhile, and hold the cut below this table's catalog entry (found by #70's
+      // refusal-retry test). A cut that selects another catalog than the one validated is
+      // checked again in its own observation, and the flush retries if it no longer fits. For a
+      // table dropped meanwhile the flush's own checks (against the current definition) do not
+      // apply: `#cutAdmits` still holds the encoded root to every index the selected catalog
+      // names (#86 review: a selected catalog that kept the table with an index this flush
+      // never encoded), and a root that leaves the table out is declined after assembly.
+      const admits = (globalLsn: number) => {
+        const selected = this.#catalogAt(globalLsn);
+        return (
+          selected === validated ||
+          this.#catalog.table(state.tableId) === undefined ||
+          this.#flushAdmits(state, encoded, through, selected, globalLsn)
+        );
+      };
+      const next = await this.#nextRootIf(
         writer,
         retired,
         new Map([[state.tableId, tableRoot]]),
         delta,
+        null,
+        admits,
       );
-      // Catalog commits do not take the publication lock. Root preparation can yield and
-      // select a durable cut after DROP, even after the validation above succeeded. Such a
-      // root cannot own any of this flush's output; discard it BEFORE preparing its list.
+      // Catalog commits do not take the publication lock. Root preparation can yield and select
+      // a durable cut after DROP, even after the validation above succeeded: such a root cannot
+      // own any of this flush's output ("dropped"), and is discarded BEFORE its list is prepared.
       // A coherent older root which still contains the table remains publishable.
-      if (!root.tables.some((table) => table.tableId === state.tableId)) {
+      if (typeof next === "string") {
         await writer.abort();
         this.maintenance.flushesAbandoned += 1;
+        if (next === "cut") this.maintenance.flushesCutMoved += 1;
         return;
       }
+      let root = next;
       root = await this.#listed(
         root,
         (sequence) => delta.prepare(sequence, writer, retired),
@@ -5766,7 +5770,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
         await writer.abort();
         return;
       }
-      let root = await this.#nextRoot(writer, retired, changed, delta);
+      const selected = await this.#nextRootIf(writer, retired, changed, delta, null, null);
+      if (typeof selected === "string") {
+        // Only this transaction writes while it stages, so its tables cannot leave the cut.
+        // A declined stage leaves its rows resident (memory relief tries again or refuses with
+        // 53200); a commit cannot publish around its staging.
+        await writer.abort();
+        if (final)
+          throw new WritePathInvariantError(
+            `A commit's staging root was declined (${selected}): its tables left the cut`,
+          );
+        return;
+      }
+      let root = selected;
       this.#check();
       root = await this.#listed(
         root,
@@ -5792,6 +5808,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       tx.remapDeltas(remaps);
       this.#txStaging.set(tx, id);
       this.maintenance.stages += 1;
+      // Rolled back while this publication was in flight: rollback found no staging to drop yet
+      // (it is recorded only now), and the slot is another transaction's. Drop it as rollback
+      // would: the next root leaves it out and retires its extents (#86 r3 review: an orphaned
+      // staging stayed in the root, and its memory was never returned).
+      if (tx.state === "rolledBack") {
+        this.#txStaging.delete(tx);
+        this.#dropStaging(id);
+      }
       this.publications += 1;
     } catch (error) {
       if (writer.state === "open") await writer.abort().catch(() => undefined);
@@ -6185,7 +6209,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Kept, so close() waits for a publication the timer already started (review B3-p2b-2 B3).
       const run = this.#metadataAsync(() => this.#idlePublish())
         .catch((error: unknown) => {
-          this.#failure ??= error instanceof Error ? error : new Error(String(error));
+          this.#failure ??= typedFailure(error);
         })
         .finally(() => {
           if (this.#idleRun === run) this.#idleRun = null;
@@ -6310,7 +6334,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#recycling = this.#metadataAsync(() => this.#recycleLog())
       .catch((error: unknown) => {
         if (this.#closed) return; // a close refused its wait for the slot
-        this.#failure ??= error instanceof Error ? error : new Error(String(error));
+        // Its flushes run here directly, not through the flush loop: classified the same way
+        // (#86 r3 review: a recycle's flush failure reached callers as a bare TypeError).
+        this.#failure ??= typedFailure(error);
       })
       .finally(() => {
         this.#recycling = null;
@@ -6455,7 +6481,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const sequence = this.#root.sequence + 1;
       const incarnation = { salt, firstLsn: cut + 1, rootSequence: sequence };
       const retired: ExtentRef[] = [];
-      let root = await this.#nextRoot(writer, retired, quiet, delta, incarnation);
+      const selected = await this.#nextRootIf(writer, retired, quiet, delta, incarnation, null);
+      if (typeof selected === "string") {
+        // The recycle holds the writer slot, but DDL committed before it took the slot can still
+        // change what its cut's catalog requires: it abandons, as when a build is unflushed.
+        await writer.abort();
+        this.maintenance.recyclesAbandoned += 1;
+        return;
+      }
+      let root = selected;
       if (
         root.globalLsn !== cut ||
         root.tables.some((table) => table.flushedThroughLsn < cut) ||
@@ -6578,7 +6612,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             }
             // The publish failed (the space refuses everything after) or something else failed.
             if (this.#space.failed !== null || this.#hasFailed()) {
-              this.#failure ??= error instanceof Error ? error : new Error(String(error));
+              this.#failure ??= typedFailure(error);
               return;
             }
             this.maintenance.mergeFailures += 1;
@@ -6755,12 +6789,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
         secondaryIndexes: root.secondaryIndexes.map(withRuns),
       };
       const retired: ExtentRef[] = inputs.map(runExtent);
-      let next = await this.#nextRoot(
+      // The cut is chosen after the awaits above: a DROP TABLE committed meanwhile leaves the
+      // merged run with no table root to own it ("dropped", #86 review), and the cut's catalog
+      // must still find every index it names in this table root ("cut"). Either way the merge
+      // abandons before its list is prepared; a declined cut leaves these inputs until their
+      // level changes, so the merge loop does not retry the same declined job at once.
+      const selected = await this.#nextRootIf(
         writer,
         retired,
         new Map([[state.tableId, tableRoot]]),
         delta,
+        null,
+        null,
       );
+      if (typeof selected === "string") {
+        await writer.abort();
+        this.maintenance.mergesAbandoned += 1;
+        if (selected === "cut") this.#unmergeable.add(need(inputs[0]));
+        return;
+      }
+      let next = selected;
       next = await this.#listed(
         next,
         (sequence) => delta.prepare(sequence, writer, retired),
@@ -6996,10 +7044,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * for the build to flush (found by the R25 delta test: the root left the table out, and the
    * flush's extents were allocated, reported added, and reachable from no root).
    */
-  #flushable(state: TableState, through: number): boolean {
+  #flushable(
+    state: TableState,
+    through: number,
+    globalLsn = this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]])),
+  ): boolean {
     const now = this.#catalog.table(state.tableId);
     if (now === undefined) return true; // dropped: the flush abandons itself
-    const globalLsn = this.#rootLsn(new Map([[state.tableId, { flushedThroughLsn: through }]]));
     const then = this.#catalogAt(globalLsn).table(state.tableId);
     if (then?.schemaVersion !== now.schemaVersion) return false;
     const unbuilt = (indexId: number) => {
@@ -7027,6 +7078,36 @@ export class WritePathImpl implements WritePath, EngineHooks {
       now.indexes.every(
         (index) => then.indexes.some((other) => other.id === index.id) || unbuilt(index.id),
       )
+    );
+  }
+
+  /**
+   * Whether a flush of `state` through `through`, encoded with `encoded`, can publish in a root
+   * whose cut selects `selected`: the table's current schema is the one encoded, every index the
+   * current or the selected catalog names was encoded, every encoded index is named by one of
+   * them, and `#flushable` holds at that cut. Decided at the revalidation, and again at the root's
+   * own cut when that selects another catalog (`#writeFlush`), each from one observation.
+   */
+  #flushAdmits(
+    state: TableState,
+    encoded: TableDef,
+    through: number,
+    selected: Catalog,
+    globalLsn?: number,
+  ): boolean {
+    const currentDef = this.#catalog.table(state.tableId);
+    const selectedDef = selected.table(state.tableId);
+    return (
+      currentDef?.schemaVersion === encoded.schemaVersion &&
+      selectedDef !== undefined &&
+      !currentDef.indexes.some((index) => !encoded.indexes.some((own) => own.id === index.id)) &&
+      !selectedDef.indexes.some((index) => !encoded.indexes.some((own) => own.id === index.id)) &&
+      !encoded.indexes.some(
+        (index) =>
+          !currentDef.indexes.some((current) => current.id === index.id) &&
+          !selectedDef.indexes.some((selected) => selected.id === index.id),
+      ) &&
+      this.#flushable(state, through, globalLsn)
     );
   }
 
@@ -7063,10 +7144,83 @@ export class WritePathImpl implements WritePath, EngineHooks {
     /** A new log incarnation (a recycle's switching root). */
     incarnation: ManifestRoot["log"] | null = null,
   ): Promise<ManifestRoot> {
+    const next = await this.#nextRootIf(writer, retired, changed, publication, incarnation, null);
+    if (typeof next === "string")
+      throw new TypeError(`A root changing no table cannot be declined (${next})`);
+    return next;
+  }
+
+  /**
+   * Every table root in `changed` against the catalog a root claiming `globalLsn` selects (the
+   * checks root assembly asserts, decided at the cut so a publication declines instead of
+   * throwing): a table the current catalog still has is in the cut's catalog, and a table the
+   * cut's catalog has carries every index that entry names (format/manifest.ts "Checkpoints and
+   * replay"). A table neither catalog has (dropped) is left out of the root; `#nextRootIf`
+   * declines that root after assembly.
+   */
+  #cutAdmits(changed: ReadonlyMap<number, TableRoot>, globalLsn: number): boolean {
+    const catalog = this.#catalogAt(globalLsn);
+    for (const [tableId, root] of changed) {
+      const def = catalog.table(tableId);
+      if (def === undefined) {
+        if (this.#catalog.table(tableId) !== undefined) return false;
+        continue;
+      }
+      const carried = new Set<number>();
+      if (root.keyIndex !== null) carried.add(root.keyIndex.indexId);
+      for (const index of root.secondaryIndexes) carried.add(index.indexId);
+      if (def.indexes.some((index) => !carried.has(index.id))) return false;
+      // An index the cut's catalog no longer has, dropped (the current catalog lacks it too):
+      // assembly leaves it out of the root (`#dropped`), which retires the runs the previous root
+      // had for it. Runs this publication made for it would be reachable from no root (#86 r2
+      // review: a merge of a dropped index published them).
+      const previous = this.#root.tables.find((table) => table.tableId === tableId);
+      for (const index of [root.keyIndex, ...root.secondaryIndexes]) {
+        if (index === null || !this.#droppedIndex(def, index.indexId)) continue;
+        const before = [previous?.keyIndex, ...(previous?.secondaryIndexes ?? [])].find(
+          (other) => other?.indexId === index.indexId,
+        );
+        const known = new Set((before?.runs ?? []).map((run) => runExtent(run).offset));
+        if (index.runs.some((run) => !known.has(runExtent(run).offset))) return false;
+      }
+    }
+    return true;
+  }
+
+  /** An index `def` (a cut's catalog entry) lacks and the current catalog has no longer either. */
+  #droppedIndex(def: TableDef, indexId: number): boolean {
+    return (
+      !def.indexes.some((index) => index.id === indexId) &&
+      this.#catalog.table(def.id)?.indexes.some((index) => index.id === indexId) !== true
+    );
+  }
+
+  /**
+   * `#nextRoot` for a publication that changes table roots, or why it declined: "cut" when the
+   * cut it selected cannot carry them (`#cutAdmits`, or the caller's `admits`), "dropped" when
+   * the root it assembled leaves out a table it changes (dropped meanwhile: its output would be
+   * reachable from no root). The caller abandons its writer either way; nothing was installed.
+   */
+  async #nextRootIf(
+    writer: ExtentWriter,
+    retired: ExtentRef[],
+    changed: ReadonlyMap<number, TableRoot>,
+    publication: DeltaPublication,
+    incarnation: ManifestRoot["log"] | null,
+    /**
+     * The caller's admission, decided again at the cut it would publish under (same synchronous
+     * observation as the cut). False: no root, and null (the caller abandons and retries).
+     */
+    admits: ((globalLsn: number) => boolean) | null,
+  ): Promise<ManifestRoot | "cut" | "dropped"> {
     await this.#stagePendingRetirements(publication);
     if (this.#rootSelectionBoundary !== null)
       await this.#rootSelectionBoundary("before", publication.kind);
     const globalLsn = this.#rootLsn(changed);
+    if (!this.#cutAdmits(changed, globalLsn) || (admits !== null && !admits(globalLsn))) {
+      this.maintenance.rootCutsDeclined += 1;
+      return "cut";
+    }
     // Capture quiet-build coverage in the same synchronous observation as the catalog cut.
     // Later rows may arrive during the awaits below: their index deltas stay in memtables/WAL
     // after this cut, but cannot revoke its already-promised empty index/checkpoint. Rechecking
@@ -7189,14 +7343,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const tables: TableRoot[] = [];
     for (const def of catalog.tables) {
       const state = this.#tables.get(def.id);
-      const replaced = changed.get(def.id);
-      if (replaced !== undefined) {
+      const changedRoot = changed.get(def.id);
+      if (changedRoot !== undefined) {
         // Merge/staging roots may copy a previous replay version even though this
-        // publication advances the catalog. Physical group IDs stay independent.
+        // publication advances the catalog. Physical group IDs stay independent. A merge also
+        // copies its other index roots from the previous root: one for an index dropped since
+        // goes (its previous runs are retired below; `#cutAdmits` declined any new ones).
+        const kept = (index: IndexRoot | null) =>
+          index !== null && !this.#droppedIndex(def, index.indexId);
+        const keyIndex = kept(changedRoot.keyIndex) ? changedRoot.keyIndex : null;
+        const secondaryIndexes = changedRoot.secondaryIndexes.filter(kept);
         tables.push(
-          replaced.schemaVersion === def.schemaVersion
-            ? replaced
-            : { ...replaced, schemaVersion: def.schemaVersion },
+          changedRoot.schemaVersion === def.schemaVersion &&
+            keyIndex === changedRoot.keyIndex &&
+            secondaryIndexes.length === changedRoot.secondaryIndexes.length
+            ? changedRoot
+            : { ...changedRoot, schemaVersion: def.schemaVersion, keyIndex, secondaryIndexes },
         );
         continue;
       }
@@ -7265,7 +7427,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       );
       for (const index of [before.keyIndex, ...before.secondaryIndexes])
         if (index !== null && !kept.has(index.indexId)) {
-          for (const run of index.runs) retired.push(runExtent(run));
+          // Once per extent: a merge of this index that cancelled every entry (no output) already
+          // retires these inputs (#86 r3 review: retired twice, the extent sink refused it).
+          retireOnce(retired, index.runs.map(runExtent));
           const runs = index.runs;
           this.shared.readers.holdUntilOlderClose(
             () => {
@@ -7303,6 +7467,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Replaced by the publication's prepared list (`#listed`) before it is encoded.
       extentList: this.#root.extentList,
     };
+    // A table this root changes and leaves out was dropped while the root was prepared: the
+    // publication's output would be reachable from no root (access/write-path.ts
+    // `ExtentDeltaSink`: a new root reaches every extent it adds). Declined before anything
+    // records this root.
+    for (const tableId of changed.keys())
+      if (!tables.some((table) => table.tableId === tableId)) {
+        this.maintenance.rootOwnersDropped += 1;
+        return "dropped";
+      }
     if (ftsThrough > this.#ftsCoveredLsn) this.#ftsCoveredBy.set(next, ftsThrough);
     if (settled.size > 0) this.#settles.set(next, settled.size);
     if (drained.length > 0) this.#drainedBy.set(next, drained);
@@ -7631,6 +7804,37 @@ function awaitsFlush(memtable: Memtable): boolean {
  * path fails rather than publish around storage's reachability record (access/write-path.ts
  * `ExtentDeltaSink`). A merge does not retry it.
  */
+/**
+ * A write-path invariant that does not hold (a programming error, never a user's input): the
+ * write path fails with it, typed, instead of with the bare TypeError or RangeError that found it.
+ */
+export class WritePathInvariantError extends Error {
+  readonly code = "MINNOW_WRITE_PATH_INVARIANT";
+  readonly sqlState = "XX000";
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "WritePathInvariantError";
+  }
+}
+
+/**
+ * What a failed publication leaves as the write path's failure, whichever path ran it (the flush
+ * loop, a log recycle, an idle publish, a spill, a merge): an error that already carries its
+ * class (a SQLSTATE or a Minnow code, or a platform DOMException named by its class) is kept as
+ * it is; a typed RangeError such as MetadataAllocationTooLargeError (53200) is a refusal, not a
+ * bug (#86 r2 review). Anything else is an internal failure: WritePathInvariantError (XX000), the
+ * original as its cause (#86 r3 review: a plain Error, a ReferenceError or a string rejection
+ * passed through unclassified).
+ */
+function typedFailure(error: unknown): Error {
+  const typed = error as { sqlState?: unknown; code?: unknown } | null;
+  if (typeof typed?.sqlState === "string" || typeof typed?.code === "string") return error as Error;
+  if (typeof DOMException !== "undefined" && error instanceof DOMException) return error;
+  return new WritePathInvariantError(error instanceof Error ? error.message : String(error), {
+    cause: error,
+  });
+}
+
 export class ExtentSinkError extends Error {
   readonly code = "MINNOW_EXTENT_SINK";
   constructor(cause: unknown) {

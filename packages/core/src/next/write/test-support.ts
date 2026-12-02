@@ -264,6 +264,28 @@ export class Harness {
   }
 }
 
+/**
+ * The disk as a power loss now would leave it, forked so the live write path stays as it is (a
+ * crashed engine keeps its governor): every file's durable bytes, with nothing pending.
+ */
+export function powerLossImage(disk: SimDisk): SimDisk {
+  const copy = new SimDisk({ seed: 0x86 });
+  copy.epoch = disk.epoch;
+  for (const [name, file] of disk.files)
+    copy.files.set(name, {
+      ...file,
+      handles: new Set(),
+      current: file.current.slice(),
+      durable: file.durable.slice(),
+      pending: [...file.pending],
+      queued: [...file.queued],
+      append: null,
+      appendEnd: 0,
+    });
+  copy.powerLoss();
+  return copy;
+}
+
 export function ints(values: ReadonlyArray<number | null>, type: PhysicalType = INT): FlatVector {
   const nulls = values.some((value) => value === null);
   const validity = nulls ? new Uint32Array(Math.ceil(values.length / 32)) : null;
@@ -346,12 +368,20 @@ function valueAt(vector: FlatVector, row: number): Value {
 
 /** Every live row of a table in a view, as value arrays in catalog order (segment order). */
 export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]> {
+  return (await locatedRowsOf(view, tableId)).map((row) => row.values);
+}
+
+/** The live rows of `tableId`, each with its locator (segment × 65,536 + position). */
+export async function locatedRowsOf(
+  view: Snapshot,
+  tableId: number,
+): Promise<Array<{ readonly locator: number; readonly values: Value[] }>> {
   const table: TableSnapshot = await view.table(tableId, {
     budget: { allocate: () => true, free: () => undefined },
   });
-  const out: Value[][] = [];
+  const out: Array<{ readonly locator: number; readonly values: Value[] }> = [];
   const live = allocateSelection(MEMORY_CHUNK_ROWS);
-  for (const segment of table.segments) {
+  for (const [segmentIndex, segment] of table.segments.entries()) {
     const deletions = await segment.deletions();
     if (segment.kind === "memory") {
       for (let chunk = 0; chunk * MEMORY_CHUNK_ROWS < segment.rowCount; chunk++) {
@@ -379,7 +409,10 @@ export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]
         } else deletions.liveRows(from, length, null, live);
         for (let k = 0; k < live.count; k++) {
           const row = live.rows[k] ?? 0;
-          out.push(vectors.map((vector) => valueAt(vector, row)));
+          out.push({
+            locator: segmentIndex * 65_536 + from + row,
+            values: vectors.map((vector) => valueAt(vector, row)),
+          });
         }
       }
       continue;
@@ -414,7 +447,10 @@ export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]
     }
     for (let position = 0; position < segment.rowCount; position++)
       if (!deletions?.isDeleted(position))
-        out.push(vectors.map((vector) => valueAt(vector, position)));
+        out.push({
+          locator: segmentIndex * 65_536 + position,
+          values: vectors.map((vector) => valueAt(vector, position)),
+        });
   }
   return out;
 }

@@ -1001,6 +1001,7 @@ export class StatementImpl implements Statement {
    */
   get view(): SnapshotImpl {
     if (this.#view !== null) return this.#view;
+    this.#checkNotEnded();
     this.#view = new SnapshotImpl({
       state: this.tx.hooks.state(),
       bound: statementBound(this.ordinal),
@@ -1096,14 +1097,46 @@ export class StatementImpl implements Statement {
       const result = work();
       if (result instanceof Promise)
         return result.catch((error: unknown) => {
-          this.#state = "failed";
+          this.#fail();
           throw memoryRefusal(error);
         });
       return result;
     } catch (error) {
-      this.#state = "failed";
+      this.#fail();
       throw memoryRefusal(error);
     }
+  }
+
+  /**
+   * A failure marks an open statement failed (only rollback is valid after it). One rolled back
+   * meanwhile stays ended: its pending write rejecting later must not make a second `rollback()`
+   * undo again from its start, through statements its transaction ran since (#86 r4 review).
+   */
+  #fail(): void {
+    if (this.#state === "open") this.#state = "failed";
+  }
+
+  /**
+   * Continues a write step after `value`: at once when it is synchronous, else through `guard`
+   * once it resolves. The statement or its transaction may have been rolled back during the await,
+   * and nothing may be written for it after that (access/modify.ts `Statement.rollback`: "Undoes
+   * everything the statement wrote"; access/write-path.ts `rollback`: "Undoes everything"). Every
+   * continuation of the write path that writes after an await goes through here (#86 r4 review: an
+   * insert appended rows after its unique-key probe, and they became durable).
+   */
+  after<T, R>(value: MaybePromise<T>, then: (value: T) => MaybePromise<R>): MaybePromise<R> {
+    return value instanceof Promise
+      ? value.then((resolved) => this.guard(() => then(resolved)))
+      : then(value);
+  }
+
+  /**
+   * An ended statement's views were released (`#releaseViews`): one made after it would be released
+   * by nothing and keep what it pins (#86 r5: a foreign-key action resumed after a rollback made a
+   * check view, which held the rolled-back memtables past close).
+   */
+  #checkNotEnded(): void {
+    if (this.#state === "ended") throw new TransactionStateError("The statement is ended");
   }
 
   #checkOpen(): void {
@@ -1157,6 +1190,7 @@ export class StatementImpl implements Statement {
    * not release it.
    */
   current(): SnapshotImpl {
+    this.#checkNotEnded();
     const state = this.tx.hooks.state();
     if (
       this.#current !== null &&
@@ -1243,7 +1277,7 @@ export class StatementImpl implements Statement {
       }));
     if (logged.length === 0) return;
     const catalog = logged.reduce((next, change) => next.apply(change, version), before);
-    return settle(this.tx.hooks.prepareCatalog(catalog), () => {
+    return this.after(this.tx.hooks.prepareCatalog(catalog), () => {
       this.tx.hooks.reserveRollback?.();
       this.tx.undo.push({ kind: "catalog", statement: this.ordinal, before, logged });
       if (logged.some((change) => change.op === "createTable")) this.tx.hooks.assignRollback?.();
@@ -1306,7 +1340,8 @@ export class StatementImpl implements Statement {
       for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
         const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
         const vectors = await readRows(table, ids);
-        const put = writer.putKeys([index], vectors, null, ids, memtable);
+        // Rolled back during the reads: no entries for it (the guard refuses).
+        const put = this.guard(() => writer.putKeys([index], vectors, null, ids, memtable));
         if (put instanceof Promise) await put;
       }
     };
@@ -1360,8 +1395,9 @@ export class StatementImpl implements Statement {
       this.guard(() => {
         this.tx.hooks.checkNativeStepReady?.(this);
         this.#releaseViews();
-        return settle(this.needsFtsPreparation(), (keyed) =>
-          settle(keyed ? this.tx.hooks.prepareFtsMutation?.(this.#signal) : undefined, () => {
+        // A rollback during either await ends the statement: it does not end again as written.
+        return this.after(this.needsFtsPreparation(), (keyed) =>
+          this.after(keyed ? this.tx.hooks.prepareFtsMutation?.(this.#signal) : undefined, () => {
             this.#signal?.throwIfAborted();
             this.#state = "ended";
             this.tx.ended(this);
@@ -2015,8 +2051,8 @@ export class TableWriterImpl implements TableWriter {
           this.statement.tx.hooks.advanceIdentity(column.identitySequence, maximum + 1n),
         );
       }
-    return settle(all(advances), () =>
-      settle(this.#prepareKeyLimits(this.def.indexes, columns, rows, 0, count), () =>
+    return this.statement.after(all(advances), () =>
+      this.statement.after(this.#prepareKeyLimits(this.def.indexes, columns, rows, 0, count), () =>
         this.#insertPreparedRows(columns, rows, count, inserted, sameKeys),
       ),
     );
@@ -2039,7 +2075,14 @@ export class TableWriterImpl implements TableWriter {
             () => this.#stepCharge(columns, plan),
             this.statement.memoryWait(),
           ),
-          () => this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+          // Through the guard, as the wide path: admission may wait (memory relief stages), and a
+          // rollback meanwhile ended the statement. Rows inserted after it would stay pending in
+          // the live memtable, and the next commit there restamps them as its own (#86 r3
+          // review: rolled-back rows became durable with an unrelated commit).
+          () =>
+            this.statement.guard(() =>
+              this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+            ),
         );
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
@@ -2373,7 +2416,8 @@ export class TableWriterImpl implements TableWriter {
           sameKeys,
         );
         done += take;
-        if (put instanceof Promise) return put.then(next);
+        // The next take is written after the probe's read: only while the statement is open.
+        if (put instanceof Promise) return put.then(() => this.statement.guard(next));
       }
       // Foreign-key insertions keep the materialized selection contract above.
       if (rowIds !== null)
@@ -2443,7 +2487,7 @@ export class TableWriterImpl implements TableWriter {
     from = 0,
     count = rows?.length ?? (typeof rowIds === "number" ? 0 : rowIds.length),
   ): MaybePromise<void> {
-    return settle(this.#prepareKeyLimits(indexes, columns, rows, from, count), () =>
+    return this.statement.after(this.#prepareKeyLimits(indexes, columns, rows, from, count), () =>
       this.#putValidKeys(indexes, columns, rows, rowIds, memtable, from, count),
     );
   }
@@ -2730,7 +2774,7 @@ export class TableWriterImpl implements TableWriter {
       this.statement.checkLegacyWrite();
       this.statement.beginMutation();
       this.#checkShape(batch.columns, 1, this.#assigned);
-      return settle(this.#targets(batch), ({ rows, rowIds }) => {
+      return this.statement.after(this.#targets(batch), ({ rows, rowIds }) => {
         if (written !== null) {
           written.rows.set(rows);
           written.count = rows.length;
@@ -2808,7 +2852,7 @@ export class TableWriterImpl implements TableWriter {
         rows.fill(value.row);
         return { vector: value.vector, rows: rows.slice() };
       });
-      const done = this.#update(ids, columnIds, sources, generate);
+      const done = this.statement.guard(() => this.#update(ids, columnIds, sources, generate));
       if (done instanceof Promise) await done;
     }
   }
@@ -2818,7 +2862,7 @@ export class TableWriterImpl implements TableWriter {
     this.statement.checkLegacyWrite();
     for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
       const ids = rowIds.slice(from, from + MEMORY_CHUNK_ROWS);
-      const done = this.#delete(ids);
+      const done = this.statement.guard(() => this.#delete(ids));
       if (done instanceof Promise) await done;
     }
   }
@@ -2837,7 +2881,7 @@ export class TableWriterImpl implements TableWriter {
   ): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
-    return settle(prefetched ?? readRows(table, rowIds), (old) => {
+    return this.statement.after(prefetched ?? readRows(table, rowIds), (old) => {
       const assigned = new Map(columnIds.map((columnId, k) => [this.#columnIndex(columnId), k]));
       const one = new Uint16Array(1);
       const columns: FlatVector[] = this.def.columns.map((column, c) => {
@@ -2894,7 +2938,7 @@ export class TableWriterImpl implements TableWriter {
           this.#sameKeys(columnIds, generate),
         );
         this.#parentChecksForChange(old, columns, rowIds.length);
-        const work = settle(all_(removed, added), () => {
+        const work = this.statement.after(all_(removed, added), () => {
           this.#captureLiveRekeys(old, columns, rowIds, liveStart, nextRowIds);
           if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "update");
         });
@@ -2938,7 +2982,7 @@ export class TableWriterImpl implements TableWriter {
       this.statement.beginMutation();
       if (batch.columns.length !== 1)
         throw new TypeError("A delete batch holds the locator column only");
-      return settle(this.#targets(batch), ({ rows, rowIds }) => {
+      return this.statement.after(this.#targets(batch), ({ rows, rowIds }) => {
         if (written !== null) {
           written.rows.set(rows);
           written.count = rows.length;
@@ -2953,7 +2997,7 @@ export class TableWriterImpl implements TableWriter {
   #delete(rowIds: readonly number[]): MaybePromise<void> {
     const current = this.statement.current();
     const table = current.internalTable(this.tableId);
-    return settle(readRows(table, rowIds), (old) => {
+    return this.statement.after(readRows(table, rowIds), (old) => {
       const liveStart = this.statement.tx.undo.length;
       const removed = this.#deleteRows(table, rowIds, old);
       for (const index of this.def.indexes)
@@ -2968,7 +3012,7 @@ export class TableWriterImpl implements TableWriter {
                   next: null,
                 });
         }
-      return settle(removed, () => {
+      return this.statement.after(removed, () => {
         this.#captureLiveRekeys(old, old, rowIds, liveStart, rowIds, "delete");
         if (rowIds.length > 0) this.statement.noteFtsMutation(this.tableId, "delete");
       });

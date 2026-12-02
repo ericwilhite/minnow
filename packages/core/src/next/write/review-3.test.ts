@@ -23,7 +23,7 @@ import {
   rowsOf,
   tableInput,
 } from "./test-support.js";
-import type { WritePathImpl } from "./engine.js";
+import { WritePathInvariantError, type WritePathImpl } from "./engine.js";
 
 /** A harness whose "write path metadata" grant the test can read. */
 function metered(): { harness: Harness; grant: () => Grant; pinCredit: () => number } {
@@ -175,7 +175,10 @@ describe("review B3-p2a-3", () => {
     harness.space.publish = () => Promise.reject(failure);
     await insert(path, t, [1, 2], [3, 4]);
     await path.quiesce().catch(() => undefined);
-    expect(path.failure).toBe(failure);
+    // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
+    // invariant failure (XX000), with the injected error as its cause.
+    expect(path.failure).toBeInstanceOf(WritePathInvariantError);
+    expect(path.failure?.cause).toBe(failure);
     expect(grant().allocated).toBe(before);
     await harness.close();
   });

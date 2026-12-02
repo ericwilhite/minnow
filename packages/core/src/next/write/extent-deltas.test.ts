@@ -16,7 +16,7 @@ import { MemoryExtentSpace } from "../page/memory-extents.js";
 import { createReach, WRITE_DELTA_OBSERVER_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
-import { ExtentSinkError, type WritePathImpl } from "./engine.js";
+import { ExtentSinkError, WritePathInvariantError, type WritePathImpl } from "./engine.js";
 import { yieldTask } from "./merge.js";
 import {
   rules,
@@ -675,7 +675,10 @@ describe("extent deltas (ruling R25)", () => {
     await autocommit(path, (s) => s.table(t).insert(batch(ints([1, 2])), null));
     await autocommit(path, (s) => s.table(t).insert(batch(ints([3])), null));
     await path.quiesce().catch(() => undefined);
-    expect(path.failure).toBe(failure);
+    // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
+    // invariant failure (XX000), with the injected error as its cause.
+    expect(path.failure).toBeInstanceOf(WritePathInvariantError);
+    expect(path.failure?.cause).toBe(failure);
     // The initial root, then a prepared flush that failed: nothing after it was published.
     expect(calls).toEqual(["prepare 1", "commit 1 as 1", "prepare 2", "abort 2"]);
     await harness.close();
@@ -1093,7 +1096,9 @@ it("an observer cannot retire an unlisted unpublished allocation", async () => {
     await autocommit(path, (s) => s.table(table).insert(batch(ints([1, 2, 3, 4])), null));
     await autocommit(path, (s) => s.table(table).insert(batch(ints([5])), null));
     await path.quiesce().catch(() => undefined);
-    expect(path.failure).toBeInstanceOf(RangeError);
+    // Surfaced typed (#86 r2): the space's RangeError is the failure's cause.
+    expect(path.failure).toBeInstanceOf(WritePathInvariantError);
+    expect(path.failure?.cause).toBeInstanceOf(RangeError);
     expect(path.failure?.message).toMatch(/retirement.*current\/new root difference/);
     expect(harness.space.root).toEqual(before);
   } finally {

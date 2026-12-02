@@ -12539,6 +12539,72 @@ export const DIRECTORY_CACHE_LATE_REACH = [
   "all credit returned",
 ] as const;
 
+/**
+ * What still fails a flush fails the write path typed (next/testing/flush-failure-typed.test.ts):
+ * an invariant wrapped, a store's own error kept, and the held rows replayed at reopen.
+ */
+export const FLUSH_FAILURE_TYPED_REACH = [
+  "invariant typed",
+  "unclassified error typed",
+  "recycle's flush typed",
+  "store error kept",
+  "classified refusal kept",
+  "reopened",
+] as const;
+
+/**
+ * Maintenance waiting at its root selection while tables and indexes change
+ * (next/testing/maintenance-cut-ddl.test.ts): each kind with a change to its own table and to a
+ * sibling, its own table dropped, each boundary, and the abandon paths the changes force.
+ */
+export const MAINTENANCE_CUT_DDL_REACH = [
+  "flush owner change",
+  "flush sibling change",
+  "flush owner dropped",
+  "flush at before",
+  "flush at after",
+  "merge owner change",
+  "merge sibling change",
+  "merge owner dropped",
+  "merge at before",
+  "merge at after",
+  "recycle owner change",
+  "recycle sibling change",
+  "recycle owner dropped",
+  "recycle at before",
+  "recycle at after",
+  "stage owner change",
+  "stage sibling change",
+  "stage owner dropped",
+  "stage at before",
+  "stage at after",
+  "flush cut declined",
+  "merge abandoned",
+  "merge with no output",
+  "merge with no output, its index dropped",
+  "merge of the dropped index",
+  "stage rolled back at before",
+  "stage rolled back at after",
+  "power loss after a rolled-back stage",
+  "reopened",
+] as const;
+
+/**
+ * A flush admitted at one root cut and published under a lower one (rows reached a quiet table
+ * with an older index build meanwhile) is retried, after a refused, cancelled or committed first
+ * transaction (next/testing/refusal-flush-roots.test.ts).
+ */
+export const REFUSAL_FLUSH_ROOTS_REACH = [
+  "past the cap",
+  "cancelled",
+  "committed first",
+  "committed at a flush cut",
+  "open at a flush cut",
+  "flush cut moved",
+  "every table written after a refusal",
+  "written after a reopen",
+] as const;
+
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */
 export const QUIET_INDEX_CUT_REACH = [
   "persisted empty root",
@@ -14129,4 +14195,21 @@ export const RSTAR_SESSIONS_REACH = [
   "writers beside a waiting B",
   // #77 r3 review P1: a log recycle between the writers' turns ends its turn as a writer's does.
   "a log recycle between writer turns beside B",
+] as const;
+
+/** testing/rollback-at-await.test.ts: a rollback lands at an await of each write step. */
+export const ROLLBACK_AT_AWAIT_REACH = [
+  "insert rolled back at an await",
+  "update key rolled back at an await",
+  "update value rolled back at an await",
+  "delete rolled back at an await",
+  "cascade rolled back at an await",
+  "create index rolled back at an await",
+  "transaction rolled back at an await",
+  "statement rolled back at an await",
+  "a write refused after its rollback",
+  "insert rolled back at a one-key take's probe read",
+  "update statement rolled back at its row read",
+  "delete statement rolled back at its row read",
+  "the transaction committed after a statement rollback",
 ] as const;
