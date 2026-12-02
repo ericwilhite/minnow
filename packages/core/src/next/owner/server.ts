@@ -1129,7 +1129,16 @@ class Connection {
       // PostgreSQL before failing; an unadmitted, expired or refused retry above took none.
       if (lowering.text !== null) session?.statementFailed(lowering.text);
       session?.fail();
-      this.#finishLedger(request, planned, before, session, null, true, planError);
+      if (scope === "standalone")
+        // Refused before it ran, as an execution failure is refused: a resend gets the same
+        // refusal, never a run against a schema changed since (#87 r2 review: a resend after
+        // ADD COLUMN committed the copy the original refused with 42703).
+        engine.ledger.record(this.clientId, request.seq, {
+          kind: "failed",
+          code: errorCode(planError),
+          recordedAtMs: now,
+        });
+      else this.#finishLedger(request, planned, before, session, null, true, planError);
       this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
       return;
     }
@@ -1259,7 +1268,17 @@ class Connection {
     for (const value of Object.values(counts)) rows += value;
     // A CREATE TABLE AS answers from its text and recorded counts: planned now, its target exists
     // (42P07, or an IF NOT EXISTS skip) and the plan says nothing of what it did (#87 review).
-    const text = request.t === "statement" ? (request.text ?? planned?.text ?? null) : null;
+    // A request by prepared handle carries no text: the handle's own SQL, not a plan of it
+    // (re-planning a committed copy fails, its target exists; #87 r2 review).
+    const text =
+      request.t === "statement"
+        ? (request.text ??
+          (request.prepared === null
+            ? null
+            : (this.#prepared.get(String(request.prepared))?.text ?? null)) ??
+          planned?.text ??
+          null)
+        : null;
     const ctas = text === null ? null : ctasReplaySummary(text, counts);
     this.post({
       t: "done",
