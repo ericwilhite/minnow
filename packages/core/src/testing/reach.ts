@@ -4013,6 +4013,15 @@ export const SCRATCH_METADATA_GUARD_REACH = [
 ] as const;
 
 /** Concurrent wide sorts never retain one step loan while requesting another. */
+export const SORT_MERGE_FANIN_REACH = [
+  "runs merged",
+  // Spilled-query PR 2: the merge takes the room its spilled rows left.
+  "one merge over runs past the pool's own room",
+  "fan-in held to the memory there was",
+  // A sort with values past a staging chunk: its merges and output were one row at a time.
+  "a wide sort merged",
+] as const;
+
 export const SORT_PROGRESS_PRESSURE_REACH = [
   "five wide columns",
   "normal room exhausted",

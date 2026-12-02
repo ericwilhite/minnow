@@ -93,6 +93,18 @@ export class Pool implements ByteCharge {
   }
 
   /**
+   * Grows the pool's own room by `bytes` from its grant, for the rest of its life, when the grant
+   * has them now (it never waits or borrows): false otherwise, and nothing changes. A merge widens
+   * its fan-in this way once the rows it spilled have left memory.
+   */
+  grow(bytes: number): boolean {
+    if (bytes <= 0) return true;
+    if (!this.charge.allocate(bytes)) return false;
+    this.#size += bytes;
+    return true;
+  }
+
+  /**
    * Takes `bytes` from the pool's room, keeping `keep` bytes of it for other steps; past that
    * from the grant.
    */
