@@ -12705,6 +12705,10 @@ export const TRUNCATE_STORAGE_REACH = [
   "a root published during that close",
   "power-loss image of the store closed at the acknowledgment",
   "reopened after a close at the acknowledgment",
+  "a second commit truncated the same tables",
+  "a second commit truncated other tables",
+  "a younger open truncate over a committed one at the close",
+  "power cut during the close",
 ] as const;
 
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */

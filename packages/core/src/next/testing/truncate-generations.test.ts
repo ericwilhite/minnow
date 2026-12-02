@@ -13,11 +13,13 @@
  * referencing table in the same command, 0A000); access/write-path.ts (the planning summary is of
  * the committed table; an acknowledged commit survives, and no root carries a truncate before it
  * is durable; foreign-key checks run after every row of the statement is written, against its
- * final rows).
+ * final rows); write/engine.ts `#dropTableState` (a refused metadata charge never escapes as an
+ * unhandled rejection and leaves nothing half done, #77 review P1).
  */
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import type { Snapshot } from "../access/snapshot.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
+import { MetadataBudget, MetadataPressure } from "../write/budget.js";
 import type { WritePathImpl } from "../write/engine.js";
 import {
   autocommit,
@@ -506,6 +508,187 @@ it("no root carries a truncate before its commit is durable", async () => {
     gate.armed = false;
     gate.resume.resolve();
     for (const pin of pins) pin.release();
+    await h.close();
+  }
+  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+});
+
+// The original method, restored after each test; it is always called with its budget as `this`.
+const allocate = Object.getOwnPropertyDescriptor(MetadataBudget.prototype, "allocate")?.value as (
+  this: MetadataBudget,
+  bytes: number,
+) => boolean;
+afterEach(() => {
+  MetadataBudget.prototype.allocate = allocate;
+});
+
+/**
+ * Refuses, once, the next metadata charge a TRUNCATE's finalize makes while `armed` (its state's
+ * pin): at the budget's own refusal point, as pressure would. Unhandled rejections are collected.
+ */
+function refuseFinalize() {
+  const refusal = { armed: false, refused: 0, unhandled: [] as string[] };
+  MetadataBudget.prototype.allocate = function (bytes: number) {
+    if (refusal.armed && bytes > 0) {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      const stack = new Error().stack ?? "";
+      Error.stackTraceLimit = limit;
+      if (stack.includes("finalizeTruncate")) {
+        refusal.armed = false;
+        refusal.refused += 1;
+        throw new MetadataPressure(bytes, this.grant.allocated + bytes);
+      }
+    }
+    return allocate.call(this, bytes);
+  };
+  const onUnhandled = (reason: unknown) => {
+    refusal.unhandled.push(String((reason as { name?: string } | null)?.name ?? reason));
+  };
+  process.on("unhandledRejection", onUnhandled);
+  return { refusal, stop: () => process.off("unhandledRejection", onUnhandled) };
+}
+
+const macrotask = () => new Promise((resolve) => setImmediate(resolve));
+
+/**
+ * #88 r4 review P2: a TRUNCATE's finalize published its state (the state's pin, a metadata
+ * charge) with no retry and no catch: a refusal escaped as an unhandled rejection, and the link
+ * to the replaced generation stayed on the published state. Now the committed state changes at
+ * once and its publication is deferred and retried, as a DROP's.
+ */
+it("a refused finalize publication is retried, never an unhandled rejection", async () => {
+  const { refusal, stop } = refuseFinalize();
+  const h = new Harness("strict", "sim", 4, undefined, { merges: { mode: "off" } });
+  try {
+    let path = await h.open();
+    const t = await create(path, "items", true);
+    await autocommit(path, (st) => insert(st, t, [1, 2, 3, 4]));
+    await path.recycleLog();
+    refusal.armed = true;
+    const tx = await path.begin();
+    let st = tx.statement({ rules });
+    await truncate(st, t);
+    await st.end();
+    st = tx.statement({ rules });
+    await insert(st, t, [5]);
+    await st.end();
+    const receipt = await tx.commit(null);
+    await receipt.durable;
+    for (let k = 0; k < 100 && path.state().tables.get(t)?.replaced !== undefined; k++)
+      await macrotask();
+    expect(refusal.refused, "the finalize's publication was refused").toBe(1);
+    expect(refusal.unhandled, "no unhandled rejection").toEqual([]);
+    expect(path.failure, "the path has not failed").toBeNull();
+    expect(
+      path.state().tables.get(t)?.replaced,
+      "the retried publication drops the link",
+    ).toBeUndefined();
+    const view = path.pin();
+    try {
+      await check(view, t, [5], [1, 2, 3, 4, 5]);
+    } finally {
+      view.release();
+    }
+    path = await h.reopen();
+    const reopened = path.pin();
+    try {
+      await check(reopened, t, [5], [1, 2, 3, 4, 5]);
+    } finally {
+      reopened.release();
+    }
+    await path.quiesce();
+    await h.space.audit();
+  } finally {
+    stop();
+    await h.close();
+  }
+  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+});
+
+/**
+ * #88 r4 review P2: two committed truncates of one table become durable in one log group, and
+ * the newer one's waiter finalized the older inside it. Refused there, the newer stayed pending:
+ * every root's LSN was held below it (`#rootLsn`), where a table created later does not exist, so
+ * that table's flushes were held until a log recycle (456 commits with a 256 KiB log bound, more
+ * than 3,000 with the default). Now nothing stays pending: the table flushes as without a
+ * refusal (about 20 commits).
+ */
+it("a refused finalize leaves no truncate pending to hold another table's flushes", async () => {
+  const { refusal, stop } = refuseFinalize();
+  const h = new Harness("strict", "sim", 64, undefined, {
+    merges: { mode: "off" },
+    logRecycleBytes: 256 * 1024,
+  });
+  const gate = gatedLog(h);
+  try {
+    let path = await h.open();
+    const a = await create(path, "a");
+    const b = await create(path, "b");
+    await autocommit(path, (st) => insert(st, a, [1, 2, 3, 4]));
+    await path.recycleLog();
+    // A commit of `b` whose log flush is held: both truncates queue behind it and become durable
+    // in one later group.
+    gate.armed = true;
+    const held = await path.begin();
+    let st = held.statement({ rules });
+    await insert(st, b, [100]);
+    await st.end();
+    await held.commit(null);
+    await gate.entered.promise;
+    gate.armed = false;
+    let last: Awaited<ReturnType<typeof held.commit>> | null = null;
+    for (const rows of [[], [5]]) {
+      const tx = await path.begin();
+      st = tx.statement({ rules });
+      await truncate(st, a);
+      await st.end();
+      if (rows.length > 0) {
+        st = tx.statement({ rules });
+        await insert(st, a, rows);
+        await st.end();
+      }
+      last = await tx.commit(null);
+    }
+    // Armed in the application's acknowledgment, which runs before the truncates' waiters.
+    const acknowledged = last?.durable.then(() => {
+      refusal.armed = true;
+    });
+    gate.resume.resolve();
+    await acknowledged;
+    await macrotask();
+    refusal.armed = false;
+    expect(refusal.refused, "a finalize's publication was refused").toBe(1);
+    // A table created after both truncates, the only one written from here.
+    const c = await create(path, "c");
+    const publications = path.publications;
+    const held0 = path.maintenance.flushesHeld;
+    let commits = 0;
+    while (commits < 64 && path.publications === publications) {
+      const rows = Array.from({ length: 64 }, (_, k) => 1000 + 64 * commits + k);
+      await autocommit(path, (s) => insert(s, c, rows));
+      commits += 1;
+    }
+    expect(path.publications, "the new table's flush published a root").toBeGreaterThan(
+      publications,
+    );
+    expect(path.maintenance.flushesHeld - held0, "no flush of the new table was held").toBe(0);
+    expect(refusal.unhandled, "no unhandled rejection").toEqual([]);
+    expect(path.failure, "the path has not failed").toBeNull();
+    path = await h.reopen();
+    const view = path.pin();
+    try {
+      await check(view, a, [5], [1, 2, 3, 4, 5]);
+      expect((await rowsOf(view, c)).length, "the new table's rows").toBe(64 * commits);
+    } finally {
+      view.release();
+    }
+    await path.quiesce();
+    await h.space.audit();
+  } finally {
+    stop();
+    gate.armed = false;
+    gate.resume.resolve();
     await h.close();
   }
   expect(h.governor.usedBytes, "everything returned at close").toBe(0);

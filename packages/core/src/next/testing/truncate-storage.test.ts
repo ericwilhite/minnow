@@ -16,9 +16,12 @@
  * power losses between, and a reader pinned before each unit. Before a unit, an index may be built
  * on another table whose rows have not flushed: until they do, every root's global LSN stays below
  * the build, so roots carry tables truncated after it (#88 r2 review P1: replay truncated such a
- * root's staged rows again, and their commit found no staging). Rows match the model after every
- * unit, for the pinned reader, after a reopen and after a power loss; storage audits clean and
- * memory returns at close.
+ * root's staged rows again, and their commit found no staging). A committing unit may close the
+ * write path in its acknowledgment's turn, another table's flush held: with a second transaction's
+ * truncate pending too (committed, of the same or other tables, or open over the same ones; #88
+ * r4 review P2), and with the power cut at a step of the close (P3). Rows match the model after
+ * every unit, for the pinned reader, after a reopen and after a power loss (an unacknowledged
+ * commit whole or not at all); storage audits clean and memory returns at close.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -26,6 +29,7 @@ import { createReach, type Reach, TRUNCATE_STORAGE_REACH } from "../../testing/r
 import { seedsFor } from "../../testing/seeds.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import type { WritePathImpl } from "../write/engine.js";
+import type { SimDisk } from "../storage/sim-disk.js";
 import {
   autocommit,
   batch,
@@ -96,12 +100,27 @@ const unitArb = fc.record({
  * closed store, "close, reopen" reopens it.
  */
 type After = "none" | "flush" | "reopen" | "power loss" | "close" | "close, reopen";
-const anyCase = fc.record({
+/**
+ * The close dimension's second transaction, begun while the closing unit's commit waits for its
+ * log flush (held), so the close in that commit's acknowledgment finds two truncates pending
+ * (#88 r4 review P2): it commits a truncate of the same tables ("same") or of the others
+ * ("other"), or truncates the same tables and stays open ("open"), a younger open truncate over
+ * the committed one.
+ */
+type Pipeline = "same" | "other" | "open";
+type Unit = (typeof unitArb extends fc.Arbitrary<infer T> ? T : never) & {
+  readonly pipeline?: Pipeline;
+  /** A power cut at this physical step of the close (#88 r4 review P3: during it, not after). */
+  readonly cutAt?: number;
+};
+interface Case {
+  readonly memtableRows: number;
+  readonly units: readonly Unit[];
+}
+const anyCase: fc.Arbitrary<Case> = fc.record({
   memtableRows: fc.constantFrom(4, 64),
   units: fc.array(unitArb, { minLength: 2, maxLength: 7 }),
 });
-type Case = typeof anyCase extends fc.Arbitrary<infer T> ? T : never;
-type Unit = Case["units"][number];
 
 /**
  * Most histories are drawn from everything; the rest start with a rare shape and stay random in
@@ -152,7 +171,8 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
   // A committed TRUNCATE of stored rows, acknowledged while another table's flush is held before
   // its publish, and the write path closed in the acknowledgment's own turn (#88 r3 review P1:
   // close() suppressed the truncate's finalize, the held flush's root claimed its LSN with the
-  // replaced storage, and the rows came back after a clean reopen).
+  // replaced storage, and the rows came back after a clean reopen). A second transaction may
+  // leave another truncate pending at the close (`Pipeline`), and the power may go during it.
   {
     weight: 1,
     arbitrary: fc
@@ -161,11 +181,16 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
         fc.constantFrom("lone" as const, "parent" as const),
         fc.integer({ min: 0, max: 5 }),
         fc.constantFrom("close" as const, "close, reopen" as const),
+        fc.constantFrom(undefined, "same" as const, "other" as const, "open" as const),
+        fc.option(fc.integer({ min: 0, max: 199 }), { nil: undefined }),
       )
-      .map(([c, table, rows, after]): Case => {
+      .map(([c, table, rows, after, pipeline, cutAt]): Case => {
         const flushed: Unit = {
           build: false,
-          statements: [{ kind: "insert", table, rows: 3 }],
+          statements: [
+            { kind: "insert", table, rows: 3 },
+            { kind: "insert", table: table === "lone" ? "parent" : "lone", rows: 3 },
+          ],
           mode: "autocommit",
           after: "flush",
         };
@@ -177,6 +202,8 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
           ],
           mode: "commit",
           after,
+          ...(pipeline === undefined ? {} : { pipeline }),
+          ...(cutAt === undefined ? {} : { cutAt }),
         };
         return { memtableRows: 4, units: [flushed, truncate, ...c.units.slice(0, 3)] };
       }),
@@ -256,6 +283,14 @@ function stagedPastGlobal(
   });
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 const sorted = (model: Model): Model =>
   Object.fromEntries(NAMES.map((name) => [name, [...model[name]].sort((a, b) => a - b)])) as Model;
 const clone = (model: Model): Model =>
@@ -284,6 +319,41 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
         }
       : {},
   );
+  /**
+   * The log flush held while `armed` (the close dimension's second transaction), and the power cut
+   * during a close: the store's image at the `at`th physical step after the close begins.
+   */
+  const logGate = { armed: false, entered: deferred(), resume: deferred() };
+  const cut: { at: number | null; steps: number; image: SimDisk | null } = {
+    at: null,
+    steps: 0,
+    image: null,
+  };
+  if (closes) {
+    const backend = h.backend as unknown as {
+      open: (...args: unknown[]) => Promise<{ flushLog: () => Promise<unknown> }>;
+    };
+    const open = backend.open.bind(backend);
+    backend.open = async (...args) => {
+      const session = await open(...args);
+      const flush = session.flushLog.bind(session);
+      session.flushLog = async () => {
+        if (logGate.armed) {
+          logGate.armed = false;
+          logGate.entered.resolve();
+          await logGate.resume.promise;
+        }
+        return flush();
+      };
+      return session;
+    };
+    const step = h.disk.step.bind(h.disk);
+    h.disk.step = (state, operation) => {
+      step(state, operation);
+      if (cut.at !== null && cut.image === null && cut.steps++ === cut.at)
+        cut.image = powerLossImage(h.disk);
+    };
+  }
   let path = await h.open();
   let next = 1;
   try {
@@ -366,6 +436,8 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
         await reached;
         release = releaseFlush;
       }
+      /** The model without the close dimension's unacknowledged second commit. */
+      let unacknowledged: Model | null = null;
       const pinned = path.pin();
       const seen = sorted(model);
       const working = clone(model);
@@ -491,20 +563,96 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
             expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
             pinned.release();
           }
+          const second = release === null ? undefined : unit.pipeline;
+          if (second !== undefined) logGate.armed = true;
           const receipt = await tx.commit(null);
-          await receipt.durable;
+          for (const name of truncating) truncatedAt.set(name, receipt.lsn);
           if (release !== null) {
             // The application closes in the acknowledgment's own turn, a flush held before its
             // publish; then the flush goes on, and close() waits for it.
-            const publications = path.publications;
-            const closed = path.close();
-            release();
+            const unblock = release;
+            let publications = 0;
+            let closed: Promise<void> = Promise.resolve();
+            const closeNow = () => {
+              publications = path.publications;
+              if (unit.cutAt !== undefined) Object.assign(cut, { at: unit.cutAt, steps: 0 });
+              closed = path.close();
+              unblock();
+            };
+            if (second === undefined) {
+              await receipt.durable;
+              closeNow();
+            } else {
+              // The commit's log flush is held: a second transaction truncates while it is
+              // pending, and the close runs in the first commit's acknowledgment (newer than the
+              // truncate's own waiter, so it runs first).
+              const table = truncating.has("lone") ? "lone" : "parent";
+              const tables: Name[] =
+                (second === "other") === (table === "lone") ? ["parent", "child"] : ["lone"];
+              const tx2 = await path.begin();
+              let st = tx2.statement({ rules });
+              for (const name of tables)
+                await st.changeCatalog({ kind: "truncateTable", tableId: ids[name] });
+              await st.end();
+              if (second === "open") {
+                const rows = Array.from({ length: 5 }, () => next++);
+                st = tx2.statement({ rules });
+                await st.table(ids[table]).insert(batch(ints(rows), ints(rows)), null);
+                await st.end();
+                reach.reach("a younger open truncate over a committed one at the close");
+              } else {
+                const committed = await tx2.commit(null);
+                // Unacknowledged: a power cut during the close keeps it or loses it, whole.
+                unacknowledged = clone(model);
+                model = clone(model);
+                for (const name of tables) {
+                  model[name] = [];
+                  truncatedAt.set(name, committed.lsn);
+                }
+              }
+              const acknowledged = receipt.durable.then(closeNow);
+              await logGate.entered.promise;
+              logGate.resume.resolve();
+              await acknowledged;
+              if (second === "same") reach.reach("a second commit truncated the same tables");
+              if (second === "other") reach.reach("a second commit truncated other tables");
+            }
             await closed;
+            const image = cut.image;
+            Object.assign(cut, { at: null, image: null });
+            logGate.entered = deferred();
+            logGate.resume = deferred();
             reach.reach("closed at the acknowledgment, a flush held");
             if (truncated && path.publications > publications)
               reach.reach("a root published during that close");
-          }
-          for (const name of truncating) truncatedAt.set(name, receipt.lsn);
+            if (image !== null) {
+              // Cut during the close: every acknowledged commit is there, an unacknowledged one
+              // whole or not at all.
+              const lost = new Harness("strict", "sim", c.memtableRows, image);
+              try {
+                const reopened = await lost.open();
+                const rows = await keys(reopened, ids);
+                expect(
+                  unacknowledged === null
+                    ? [sorted(model)]
+                    : [sorted(model), sorted(unacknowledged)],
+                  "rows of the store cut during the close",
+                ).toContainEqual(rows);
+                expect(await asideRows(reopened, busy), "busy rows, cut during the close").toEqual(
+                  busyModel,
+                );
+                expect(await asideRows(reopened, aside), "aside, cut during the close").toEqual(
+                  asideModel,
+                );
+                await reopened.quiesce();
+                await lost.space.audit();
+              } finally {
+                await lost.close();
+              }
+              expect(lost.governor.usedBytes, "the cut store's image returned everything").toBe(0);
+              if (truncated) reach.reach("power cut during the close");
+            }
+          } else await receipt.durable;
           if (truncated) reach.reach("committed in a transaction");
         }
       } else {
@@ -591,7 +739,7 @@ for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
     const reach = createReach("truncate storage", TRUNCATE_STORAGE_REACH);
     await fc.assert(
       fc.asyncProperty(caseArb, (c) => history(c, reach)),
-      { seed, numRuns: 48 },
+      { seed, numRuns: 96 },
     );
     reach.assertReached();
   });

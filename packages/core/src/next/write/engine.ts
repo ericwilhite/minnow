@@ -2055,9 +2055,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#currentPin = pin;
     previous?.release();
     if (this.#droppedStates.size > 0) this.#finishDrops();
+    // A state without the finalized TRUNCATEs' links is current: their replaced states go once
+    // older readers are done (`#finalizeTruncate`).
+    for (const replaced of this.#replacedStates.splice(0)) this.#releaseTableState(replaced);
   }
 
   #setView(state: TableState, view: TableView, budget?: ByteBudget): void {
+    this.#putView(state, view);
+    this.#publishState(budget);
+  }
+
+  /** `#setView` without the publication: the caller publishes (`#publishDeferred`). */
+  #putView(state: TableState, view: TableView): void {
     state.view = view;
     // A TRUNCATE's successor links this state's view for older readers: it follows, so the
     // published state retains the view (and directory) a maintenance install or a finalize gave
@@ -2068,7 +2077,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (link === undefined) break;
       successor.view = { ...successor.view, replaced: { view: linked.view, lsn: link.lsn } };
     }
-    this.#publishState(budget);
   }
 
   state(): WriteState {
@@ -2350,7 +2358,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return state === undefined ? undefined : this.#committedState(state);
   }
 
-  /** Every table state still owned: the current ones, and the states pending TRUNCATEs replaced. */
+  /**
+   * Every table state still owned: the current ones, the states pending TRUNCATEs replaced, and
+   * those finalized TRUNCATEs replaced while the current state still links them.
+   */
   *#ownedStates(): Generator<TableState> {
     for (const state of this.#tables.values())
       for (
@@ -2359,6 +2370,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         current = current.pendingTruncate
       )
         yield current;
+    yield* this.#replacedStates;
   }
 
   /** States whose memory a TRUNCATE, rollback or DROP already handed to `#releaseTableState`. */
@@ -2429,6 +2441,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * replaced state's memory goes once older readers are done. Earlier pending truncates finalize
    * first. The link to it leaves the state's view even when a younger transaction's truncate owns
    * the table now (its link follows, `#setView`): a rollback of that one must not bring it back.
+   *
+   * The table's committed state changes here, synchronously; only the state without the link is
+   * published through `#publishDeferred`, as a DROP's: its pin may be refused for metadata, and
+   * the published state keeps the link (and the replaced state its memory) until a later one
+   * without it is current. A refusal is never an unhandled rejection, and never leaves the
+   * truncate pending: a pending one holds every root below it (`#rootLsn`), and so other tables'
+   * flushes (#88 r4 review P2).
    */
   #finalizeTruncate(state: TableState): void {
     const predecessor = state.pendingTruncate;
@@ -2444,14 +2463,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (this.#releasedStates.has(state) || this.#catalog.table(state.tableId) === undefined) return;
     this.#summaries.delete(state.tableId);
     predecessor.successor = null;
-    this.#releaseTableState(predecessor);
+    this.#replacedStates.push(predecessor);
     if (state.view.replaced !== undefined) {
       const { replaced: _replaced, ...view } = state.view;
       void _replaced;
-      this.#setView(state, view);
+      this.#putView(state, view);
     }
+    this.#publishDeferred();
     this.#scheduleFlush();
   }
+
+  /** States finalized TRUNCATEs replaced, until a state without their links is current. */
+  readonly #replacedStates: TableState[] = [];
 
   /** The LSN of the oldest committed TRUNCATE that is still pending in a table's chain, if any. */
   #pendingTruncateLsn(): number | null {
@@ -2580,7 +2603,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#reclaimWake = true;
     queueMicrotask(() => {
       this.#reclaimWake = false;
-      this.#retryDrops();
+      this.#retryDeferred();
       // Idle forecasts may retire; and the writer's holdings are now exactly known, so a
       // request waiting beside its turn can be decided (`NativeGrantGroupOptions.holdings`).
       if (!this.#closed && this.#ownWorkIdle()) this.#credits.notifyReclaimable();
@@ -2596,7 +2619,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#readersWake = true;
     queueMicrotask(() => {
       this.#readersWake = false;
-      this.#retryDrops();
+      this.#retryDeferred();
       if (!this.#closed) this.#credits.notifyReclaimable();
     });
   }
@@ -3121,7 +3144,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * abandons at its publish), and the state without it is published. That state's pin may be
    * refused for metadata (`MetadataPressure`): the previous state, already pinned, stays current
    * and the drop waits in `#droppedStates`, published by the next state that is (any publication,
-   * or `#publishDrops` on a release). Its release work runs once a state without it is current
+   * or `#publishDeferred` on a release). Its release work runs once a state without it is current
    * (`#finishDrops`). A refusal is never an unhandled rejection (#77 review P1).
    */
   #dropTableState(tableId: number): void {
@@ -3133,52 +3156,60 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const state = this.#tables.get(tableId);
     this.#tables.delete(tableId);
     this.#droppedStates.set(tableId, state);
-    this.#publishDrops();
+    this.#publishDeferred();
   }
 
   /** Dropped tables whose state without them is not yet current (`#dropTableState`). */
   readonly #droppedStates = new Map<number, TableState | undefined>();
 
-  /** Publishes the state without the dropped tables, if its pin is funded now. */
-  #publishDrops(): void {
-    if (this.#droppedStates.size === 0 || this.#closed) return;
+  /** Whether a published state still has a dropped table or a finalized TRUNCATE's link. */
+  #deferred(): boolean {
+    return this.#droppedStates.size > 0 || this.#replacedStates.length > 0;
+  }
+
+  /**
+   * Publishes the state without the dropped tables and the finalized TRUNCATEs' links, if its pin
+   * is funded now.
+   */
+  #publishDeferred(): void {
+    if (!this.#deferred() || this.#closed) return;
     try {
       if (this.#beforeDropPublish?.() === true) throw new MetadataPressure(0, 0);
       this.#publishState();
     } catch (error) {
       if (!(error instanceof MetadataPressure)) throw error;
       // Refused for metadata: the retry grows the credit and publishes again (one at a time).
-      if (this.#dropRetry) return;
+      if (this.#deferredRetry) return;
       const retried = this.#metadataRetry(() => {
-        if (this.#droppedStates.size > 0 && !this.#closed) this.#publishState();
+        if (this.#deferred() && !this.#closed) this.#publishState();
       });
       if (!(retried instanceof Promise)) return;
-      this.#dropRetry = true;
+      this.#deferredRetry = true;
       void retried.then(
         () => {
-          this.#dropRetry = false;
+          this.#deferredRetry = false;
         },
         (failure: unknown) => {
-          this.#dropRetry = false;
+          this.#deferredRetry = false;
           // Closed meanwhile: nothing to keep. Its growth refused (53200): it stays deferred, and
-          // a release wake tries it again (`#retryDrops`). Else the path fails, typed.
+          // a release wake tries it again (`#retryDeferred`). Else the path fails, typed.
           if ((failure as { sqlState?: string }).sqlState === "53200") return;
           if (!this.#closed && this.#failure === null) this.#failure = typedFailure(failure);
         },
       );
     }
   }
-  #dropRetry = false;
+  #deferredRetry = false;
 
   /** Pending index builds (tests observe a dropped table's going, never by timing). */
   get pendingIndexBuilds(): number {
     return this.#pendingIndexes.size;
   }
 
-  /** A drop deferred for metadata, tried again on a release (a wake); never throws. */
-  #retryDrops(): void {
+  /** A publication deferred for metadata, tried again on a release (a wake); never throws. */
+  #retryDeferred(): void {
     try {
-      this.#publishDrops();
+      this.#publishDeferred();
     } catch (error) {
       if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
     }
@@ -6735,16 +6766,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // end.
       await this.#flushes;
       this.#check();
-      // Every committed TRUNCATE is durable now (no transaction is open): its empty state is the
-      // table's committed one before the recycle's root is built.
+      // Every committed TRUNCATE is durable now (no transaction is open, and a close fails the
+      // check above): its empty state is the table's committed one before the recycle's root is
+      // built, so none holds the root below the cut (`#rootLsn`; the cut's check below).
       this.#finalizeDurableTruncates();
-      // One still pending (a close began: its finalize no longer runs) holds every root below it
-      // (`#rootLsn`), so no root can cover the log: the recycle gives up, as for an unflushed
-      // build, and the log keeps the TRUNCATE for replay.
-      if (this.#pendingTruncateLsn() !== null) {
-        this.maintenance.recyclesAbandoned += 1;
-        return;
-      }
       const quiet = new Map<number, TableRoot>();
       // Tables with an index build first: until they flush, the others' roots may be held back.
       const building = new Set(
