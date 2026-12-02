@@ -30,7 +30,7 @@ import type { StagedExtents } from "./staged-extents.js";
  * publishes those entries; rollback must not remove that unrelated state.
  */
 import type { ColumnDef } from "../access/catalog.js";
-import type { SpacePin } from "../access/space.js";
+import type { ByteBudget, SpacePin } from "../access/space.js";
 import type { GroupRef, GroupRoot, RunRef } from "../format/manifest.js";
 import type { Vector } from "../vector/vector.js";
 import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
@@ -154,11 +154,12 @@ export class LazyGroupRoot {
   #value: GroupRoot | null = null;
   #loading: Promise<GroupRoot> | null = null;
 
-  constructor(readonly read: () => Promise<GroupRoot>) {}
+  /** `read` charges its transient parse to `budget` when given (a replay read's). */
+  constructor(readonly read: (budget?: ByteBudget) => Promise<GroupRoot>) {}
 
-  get(): GroupRoot | Promise<GroupRoot> {
+  get(budget?: ByteBudget): GroupRoot | Promise<GroupRoot> {
     if (this.#value !== null) return this.#value;
-    this.#loading ??= this.read().then(
+    this.#loading ??= this.read(budget).then(
       (root) => (this.#value = root),
       (error: unknown) => {
         this.#loading = null; // a failed read is tried again by the next reader
@@ -173,8 +174,11 @@ export class LazyGroupRoot {
 export type GroupRootRef = GroupRoot | LazyGroupRoot;
 
 /** The decoded root of `ref`, reading it the first time when it is lazy. */
-export function groupRootOf(ref: GroupRootRef): GroupRoot | Promise<GroupRoot> {
-  return ref instanceof LazyGroupRoot ? ref.get() : ref;
+export function groupRootOf(
+  ref: GroupRootRef,
+  budget?: ByteBudget,
+): GroupRoot | Promise<GroupRoot> {
+  return ref instanceof LazyGroupRoot ? ref.get(budget) : ref;
 }
 
 /** A staged memtable's durable parts (rows and its own index puts). */
@@ -256,6 +260,9 @@ export class Memtable {
     /** Recovery memoization can retire before this memtable or its readers do. */
     copyColumns = false,
     readonly pressureChanged?: () => void,
+    /** What each key delta charges for its objects beside its arrays (`KeyDelta`): replay's
+     * staged memtables charge `KEY_DELTA_OBJECT_BYTES`. */
+    readonly deltaObjects = 0,
   ) {
     this.#counter = new Counter(charge, pool);
     if (copyColumns) {
@@ -271,7 +278,9 @@ export class Memtable {
     this.#summarySlots = varlen * this.#summaryChunks;
     // Nothing is allocated for summaries until the first row: an empty memtable allocates and
     // charges nothing for them.
-    this.deltas = new Map(indexIds.map((id) => [id, new KeyDelta(this.#counter)]));
+    this.deltas = new Map(
+      indexIds.map((id) => [id, new KeyDelta(this.#counter, this.deltaObjects)]),
+    );
   }
 
   /**
@@ -333,7 +342,7 @@ export class Memtable {
 
   /** A new key delta for an index created while this memtable is live. */
   addDelta(indexId: number): KeyDelta {
-    const delta = new KeyDelta(this.#counter);
+    const delta = new KeyDelta(this.#counter, this.deltaObjects);
     this.deltas.set(indexId, delta);
     return delta;
   }
@@ -406,7 +415,7 @@ export class Memtable {
 
   /** A key delta charged to this memtable (staging's residual deltas). */
   newDelta(): KeyDelta {
-    return new KeyDelta(this.#counter);
+    return new KeyDelta(this.#counter, this.deltaObjects);
   }
 
   get capacity(): number {

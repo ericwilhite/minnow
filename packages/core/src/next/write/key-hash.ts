@@ -18,7 +18,30 @@ import { xxHash32 } from "../hash/xxhash32.js";
 import { compareBytes } from "../vector/varlen.js";
 import { charged, copyRange, MemtableMemoryError, UNCHARGED, type Charge } from "./bytes.js";
 
-import { OrderedEntries } from "./ordered-entries.js";
+import { OrderedEntries, type OrderHost } from "./ordered-entries.js";
+
+import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
+
+/** A delta's order once made: the `OrderedEntries` object and its fields (its key delta is its
+ * host: no charge object or closures). */
+const ORDER_OBJECT_BYTES = 2 * OBJECT_OVERHEAD_BYTES;
+
+/** `KeyDelta.orderBytes` of a delta with no entries yet (a memtable a step opens). */
+export function freshOrderBytes(entries: number): number {
+  if (entries <= 0) return 0;
+  return (
+    ORDER_OBJECT_BYTES + EMPTY_ORDER.growthBytes(Math.min(entries, Math.ceil(entries / 32)) + 1)
+  );
+}
+
+/** An order with nothing in it, for sizing a delta's first entries (`KeyDelta.orderBytes`). */
+const EMPTY_ORDER = OrderedEntries.over(
+  {
+    allocate: () => false,
+    free: () => undefined,
+  },
+  () => 0,
+);
 
 export type DeltaVisitor = ((
   arena: Uint8Array,
@@ -57,7 +80,24 @@ export interface SingleEntries {
 }
 type KeepEntry = (rowId: number, tombstone: boolean) => boolean;
 
-/** Bytes of a fresh delta's arrays (slots 64×4, 5 key arrays 16×4, arena 256, entries 16×(8+8+1+4+4)). */
+/**
+ * A typed array's headers in V8 beyond its elements: the view, its ArrayBuffer and the backing
+ * store's record (about 220 bytes measured; ArenaPool charges the same 256 per buffer and view).
+ */
+const ARRAY_HEADER_BYTES = 256;
+/**
+ * The objects of a delta beyond its arrays' elements: the twelve arrays' headers and the delta.
+ * An empty delta charges 1,232 bytes of elements and holds 4,080 live. A delta made with
+ * `objects` charges them too: replay's staged memtables do (#70 round 8: replaying a large
+ * transaction's 1,000 staged groups, 13 key deltas each, held about 39 MB no account charged).
+ * Live memtables do not yet: charged there, a live UPDATE's row read at 64 MiB is refused
+ * untyped (testing/writer-holder-growth.test.ts), a live-path admission gap of its own.
+ */
+export const KEY_DELTA_OBJECT_BYTES = 12 * ARRAY_HEADER_BYTES + 4 * OBJECT_OVERHEAD_BYTES;
+/**
+ * Bytes of a fresh delta's arrays (slots 64×4, 5 key arrays 16×4, arena 256, entries
+ * 16×(8+8+1+4+4)). Resizes replace arrays one for one, so headers are charged once.
+ */
 const INITIAL_BYTES = 64 * 4 + 5 * 16 * 4 + 256 + 16 * 25;
 /** What a new key delta charges before its first key (`KeyDelta` constructor). */
 export const KEY_DELTA_INITIAL_BYTES = INITIAL_BYTES;
@@ -123,7 +163,7 @@ function orderPrefix(bytes: Uint8Array, start: number, end: number): number {
   return prefix;
 }
 
-export class KeyDelta {
+export class KeyDelta implements OrderHost {
   readonly #charge: Charge;
   /** Retained arrays/ranges plus the workspaces of active traversals. */
   chargedBytes = 0;
@@ -131,9 +171,13 @@ export class KeyDelta {
   #releaseRequested = false;
 
   /** Every backing capacity is paid before its constructor runs. */
-  constructor(charge: Charge = UNCHARGED) {
+  constructor(
+    charge: Charge = UNCHARGED,
+    /** Its objects' bytes charged beside its arrays (`KEY_DELTA_OBJECT_BYTES`, or 0). */
+    objects = 0,
+  ) {
     this.#charge = charge;
-    this.#reserve(INITIAL_BYTES);
+    this.#reserve(INITIAL_BYTES + objects);
     try {
       this.#slots = new Int32Array(64);
       this.#hashes = new Int32Array(16);
@@ -296,6 +340,18 @@ export class KeyDelta {
     };
   }
 
+  /** `OrderHost` (its order charges and compares through its delta). */
+  orderAllocate(bytes: number): boolean {
+    this.#reserve(bytes);
+    return true;
+  }
+  orderFree(bytes: number): void {
+    this.#free(bytes);
+  }
+  orderCompare(a: number, b: number): number {
+    return this.#compareEntry(a, b);
+  }
+
   #compareEntry(a: number, b: number): number {
     const ka = this.keyOf(a),
       kb = this.keyOf(b);
@@ -406,17 +462,10 @@ export class KeyDelta {
     this.#next[entry] = this.#head[keySlot] ?? -1;
     this.#keyOf[entry] = keySlot;
     if (this.#ordered === null) {
-      this.#reserve(64);
-      this.#ordered = new OrderedEntries(
-        {
-          allocate: (bytes) => {
-            this.#reserve(bytes);
-            return true;
-          },
-          free: (bytes) => this.#free(bytes),
-        },
-        (a, b) => this.#compareEntry(a, b),
-      );
+      // The order object (#70 round 10 review: 64 B charged for about 400 retained, most of it the
+      // charge object and closures an order no longer has).
+      this.#reserve(ORDER_OBJECT_BYTES);
+      this.#ordered = new OrderedEntries(this);
     }
     // A fresh slot in an ascending key arena is greater than every previous entry's key.
     this.#ordered.add(entry, newKey && this.#ascendingKeys);
@@ -425,6 +474,21 @@ export class KeyDelta {
     this.#head[keySlot] = entry;
     this.entryCount = entry + 1;
     return entry;
+  }
+
+  /**
+   * The most the order grows by when `entries` new entries are added: its object when it does not
+   * exist yet, and the leaves they may open (one a new entry splits, at most a leaf per 32 beyond
+   * the leaves there are, and one more). The step that adds them admits it (step-charge.ts
+   * `deltaGrowth`).
+   */
+  orderBytes(entries: number): number {
+    if (entries <= 0) return 0;
+    const ordered = this.#ordered;
+    const leaves = Math.min(entries, (ordered?.leafCount ?? 0) + Math.ceil(entries / 32)) + 1;
+    return (
+      (ordered === null ? ORDER_OBJECT_BYTES : 0) + (ordered ?? EMPTY_ORDER).growthBytes(leaves)
+    );
   }
 
   /** Removes the newest entry (`entryCount − 1`), which must be `entry`. */

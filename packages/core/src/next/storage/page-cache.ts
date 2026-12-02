@@ -4,12 +4,15 @@
  * - **Entries** are exact `(address, length, checksum)` copies in their own ArrayBuffers, indexed
  *   by address and by extent offset (so freeing an extent drops its blobs in one step).
  * - **Charging.** An unpinned entry is charged to the governor's cache handle (its bytes plus
- *   `ENTRY_OVERHEAD`). A pinned entry (held by at least one lease) is charged to each lease's
- *   budget instead and is not evictable: the cache uncharges it on the first pin and charges it
- *   again when the last lease releases it, or drops it if the governor has no room. A reader's
- *   parsed descriptor (`attachParsed`) is charged to the cache handle from the moment it is
- *   attached until its entry is gone, whether the entry is pinned or not: pinning moves only the
- *   blob's bytes and overhead. The two fixed slabs (read and write, 1 MiB each) are charged once
+ *   `ENTRY_OVERHEAD`). A pinned entry (held by at least one lease) has its bytes charged to each
+ *   lease's budget instead and is not evictable: the cache uncharges them on the first pin and
+ *   charges them again when the last lease releases it, or drops it if the governor has no room.
+ *   Its `ENTRY_OVERHEAD` (the entry object and its map memberships) stays charged to the cache
+ *   handle for as long as the entry is in the cache's maps or pinned, from its insertion to its
+ *   eviction or last release (#70 round 9 review: a pin took a 32-byte page's accounting from
+ *   800 B to 32 B while the entry lived). A reader's parsed descriptor (`attachParsed`) is
+ *   charged to the cache handle from the moment it is attached until its entry is gone, whether
+ *   the entry is pinned or not: pinning moves only the blob's bytes. The two fixed slabs (read and write, 1 MiB each) are charged once
  *   at `attach`.
  * - **Segmented LRU.** A new entry enters probation; a second use promotes it to protected, which
  *   is held to `PROTECTED_SHARE` of resident bytes (its least recently used entries are demoted to
@@ -41,8 +44,14 @@ import {
 } from "./extents.js";
 import { MAX_SLAB, MAX_SLAB_GAP, planSlabs } from "./slabs.js";
 
-/** Bytes charged per cached entry beyond its data (governor `OBJECT_OVERHEAD_BYTES`). */
-export const ENTRY_OVERHEAD = 64;
+/**
+ * Bytes charged per cached entry beyond its data: the entry, its slots in the address and extent
+ * maps and the recency list, its view and buffer headers. About 470-780 bytes live, measured over
+ * 10,900 entries of an index build's replay, and 650 over 10,000 small extents
+ * (testing/page-cache-heap.test.ts) (#70 round 8 review: charged 64, an index build over 4,096
+ * one-row groups held 5.1 MB more than the governor saw, growing with the entries).
+ */
+export const ENTRY_OVERHEAD = 768;
 /** Protected entries may hold at most this share of the resident bytes. */
 const PROTECTED_SHARE = 0.8;
 /** The read and write slabs the space charges at attach. */
@@ -70,6 +79,8 @@ interface Entry {
   hot: boolean;
   /** When it was last used: listed after a release, or peeked (`performance.now()`). */
   usedAt: number;
+  /** Its `ENTRY_OVERHEAD` is charged to the cache (every entry but a lease's private copy). */
+  header: boolean;
   /** A reader's parsed descriptor of `bytes` (views into them), and its charged size. */
   parsed: object | null;
   parsedBytes: number;
@@ -150,11 +161,11 @@ function poolClass(bytes: number): number | null {
 /** What an unpinned entry is charged: its bytes, its overhead and any attached descriptor. */
 const charge = (entry: Entry) => entry.length + ENTRY_OVERHEAD + entry.parsedBytes;
 /**
- * The part of that charge that moves to the leases while an entry is pinned. An attached
- * descriptor's bytes stay charged to the cache from `attachParsed` until the entry is gone,
- * pinned or not (review B2-p2e #1): readers' leases pay for blob bytes only.
+ * The part of that charge that moves to the leases while an entry is pinned: its blob bytes. Its
+ * header (#70 round 9 review) and an attached descriptor (review B2-p2e #1) stay charged to the
+ * cache until the entry is gone, pinned or not: readers' leases pay for blob bytes only.
  */
-const base = (entry: Entry) => entry.length + ENTRY_OVERHEAD;
+const pinned = (entry: Entry) => entry.length;
 
 const EMPTY = new Uint8Array(0);
 /** xxHash32 (seed 0) of no bytes: the only valid checksum of a zero-length blob. */
@@ -422,7 +433,7 @@ export class PageCache implements EvictableCacheLike {
         this.#hits += 1;
         if (!once) entry.hot = true; // a one-pass scan is not a reuse
         if (entry.pins === 0) {
-          uncharge += base(entry); // its descriptor stays charged here
+          uncharge += pinned(entry); // its header and descriptor stay charged here
           // A one-pass pin leaves the entry where it is, recency and segment untouched.
           if (once) this.#listedPinned.add(entry);
           else this.#unlistPinned(entry);
@@ -659,8 +670,9 @@ export class PageCache implements EvictableCacheLike {
     if (existing !== null) {
       if (existing.pins === 0) {
         this.#unlistPinned(existing);
-        // Its blob bytes move to the lease; an attached descriptor stays charged here (B2-p2e).
-        this.#memory?.release(base(existing));
+        // Its blob bytes move to the lease; its header and an attached descriptor stay charged
+        // here (B2-p2e, #70 round 9 review).
+        this.#memory?.release(pinned(existing));
       } else if (existing.segment !== "pinned") this.#unlistPinned(existing);
       existing.pins += 1;
       return existing;
@@ -670,6 +682,13 @@ export class PageCache implements EvictableCacheLike {
     const other = this.#byAddress.get(address);
     if (other !== undefined && other.pins > 0) return this.#privateEntry(ref, address, bytes);
     if (other !== undefined) this.#drop(other);
+    // Its header is charged to the cache before the entry exists (the lease pays its bytes),
+    // recycling probation to make room as any miss may (#70 round 10 review: a refused header
+    // left every miss private, and a full probation never learned the page now hot). A refusal
+    // still leaves the blob private to its lease, never cached.
+    const memory = this.#memory;
+    if (memory !== null && !this.#chargeRecycling(ENTRY_OVERHEAD, null))
+      return this.#privateEntry(ref, address, bytes);
     const entry: Entry = {
       address,
       extent: ref.extent.offset,
@@ -682,6 +701,7 @@ export class PageCache implements EvictableCacheLike {
       dropped: false,
       hot: false,
       usedAt: 0,
+      header: memory !== null,
       parsed: null,
       parsedBytes: 0,
       prev: null,
@@ -712,6 +732,7 @@ export class PageCache implements EvictableCacheLike {
       dropped: true,
       hot: false,
       usedAt: 0,
+      header: false,
       parsed: null,
       parsedBytes: 0,
       prev: null,
@@ -764,8 +785,10 @@ export class PageCache implements EvictableCacheLike {
     this.#pinnedBytes += entry.length;
   }
 
-  /** Gives back an entry's descriptor charge (the entry is leaving the cache). */
+  /** Gives back an entry's header and descriptor charges (the entry is leaving the cache). */
   #releaseParsed(entry: Entry): void {
+    if (entry.header) this.#memory?.release(ENTRY_OVERHEAD);
+    entry.header = false;
     if (entry.parsedBytes > 0) this.#memory?.release(entry.parsedBytes);
     entry.parsed = null;
     entry.parsedBytes = 0;
@@ -785,17 +808,23 @@ export class PageCache implements EvictableCacheLike {
     this.#place(entry);
   }
 
-  /** Charges an entry's base to the cache, recycling unpinned probation to make room. */
+  /** Charges an entry's blob bytes back to the cache (its header is charged already),
+   * recycling unpinned probation to make room. */
   #chargeBase(entry: Entry): boolean {
+    return this.#chargeRecycling(pinned(entry), entry);
+  }
+
+  /** Charges `cost` to the cache, recycling unpinned probation other than `except` to make
+   * room, as a miss may (the module doc's segmented LRU). */
+  #chargeRecycling(cost: number, except: Entry | null): boolean {
     const memory = this.#memory;
-    const cost = base(entry);
     let admitted = memory?.charge(cost) ?? false;
-    if (!admitted && memory !== null && this.#probationCharge(entry) >= cost) {
+    if (!admitted && memory !== null && this.#probationCharge(except) >= cost) {
       // Recycle probation (a scan's own pages) to make room; never protected, never pinned.
       let freed = 0;
-      for (let victim = this.#victim("probation", entry); freed < cost && victim !== null;) {
+      for (let victim = this.#victim("probation", except); freed < cost && victim !== null;) {
         freed += this.#evictEntry(victim);
-        victim = this.#victim("probation", entry);
+        victim = this.#victim("probation", except);
       }
       admitted = freed >= cost && memory.charge(cost);
     }
@@ -811,11 +840,12 @@ export class PageCache implements EvictableCacheLike {
   }
 
   /** What evicting probation could free, apart from pinned entries and `except`. */
-  #probationCharge(except: Entry): number {
+  #probationCharge(except: Entry | null): number {
     let pinned = 0;
     for (const entry of this.#listedPinned)
       if (entry.segment === "probation" || entry === except) pinned += charge(entry);
-    if (except.segment === "probation" && !this.#listedPinned.has(except)) pinned += charge(except);
+    if (except?.segment === "probation" && !this.#listedPinned.has(except))
+      pinned += charge(except);
     return this.#probation.bytes + ENTRY_OVERHEAD * this.#probation.count - pinned;
   }
 

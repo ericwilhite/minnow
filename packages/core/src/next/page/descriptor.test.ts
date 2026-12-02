@@ -236,8 +236,9 @@ describe("parsed page descriptors on cache entries", () => {
     const entry = defined(reader.directory.dictionary ?? undefined);
     const before = memory.used;
     await reader.loadDictionary();
-    // Cold, through a lease: only the descriptor is charged to the cache while it is held.
-    expect(memory.used - before).toBe(PAGE_DESCRIPTOR_BYTES);
+    // Cold, through a lease: the descriptor and the entry's header are charged to the cache while
+    // it is held (#70 round 9 review: the header stays with the entry, pinned or not).
+    expect(memory.used - before).toBe(ENTRY_OVERHEAD + PAGE_DESCRIPTOR_BYTES);
     reader.close();
     expect(memory.used - before).toBe(entry.length + ENTRY_OVERHEAD + PAGE_DESCRIPTOR_BYTES);
     expect(budget.used).toBe(0);

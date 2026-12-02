@@ -97,6 +97,40 @@ sides, so the statement may be refused with SQLSTATE 53200 earlier than it had t
 left waiting for memory that cannot return: when the memory it could get falls below what it asks,
 it is refused at once.
 
+Opening a database after a crash works the same way. The rows written since the last flush are
+replayed from the log and stay in memory until the open finishes, with the deletes and index
+builds logged beside them, and replay waits for memory another holder is using. Each step of
+replay asks for its memory before it stores anything, sized from what it stores and from the copies
+it makes on the way: a logged commit is read and decoded before its rows are stored, so a large
+value is in memory twice for a moment, its decoded copy beside the buffer it fills. A logged
+delete's index keys stay in the one copy decoding makes and are read from there, with no array for
+each key. One 9 MiB value
+needs a 34 MiB cap to replay, and one 14 MiB value a 39 MiB cap. An index build reads only the
+columns it indexes, from stored groups and from rows still in memory, asks for its working memory
+before it builds it, and keeps one stored group's details at a time: beyond its rows, it holds a
+list of the table's segments, 256 bytes for each, and nothing else that grows with the number of
+groups. A delete of rows already in stored groups keeps a mark for each
+row until a flush folds the marks into the groups' bitmaps; each mark is counted, about 32 bytes,
+in replay as in an ordinary write. When
+there is room at once, a step asks for a quick upper bound of what it stores (every index key new,
+text keys at twice their size), unless that bound is above 1 MiB over a table with indexes, where
+shared keys could make it far larger than the step; otherwise it is sized exactly as below. If that does not
+fit at the memory cap, the open is refused with SQLSTATE 53200 (`MINNOW_MEMORY_ADMISSION`) and a
+message saying how much memory the replay needs and how much the cap leaves for it. The amount is
+replay's actual peak plus at most what one step may ask beyond what it uses. A step of up to
+2,048 rows is sized exactly by its rows' bytes, its index keys as they are encoded (a key shared
+by several rows once, inserted or deleted, a row with a NULL key not at all), and each buffer as
+it grows, but for two
+parts sized at their most: the buffer that encodes its index keys (up to 1.5 MiB, when its parts
+peak apart) and the index leaves its rows may split (per index, about 1.2 MiB, plus 16 bytes for
+every 32 entries the index already holds in memory: about 1.6 MiB at a million). So a cap a
+little above the peak can still be refused, by at most that much. Reads that replay makes from
+stored rows (an index build's) read one stored group at a time, each with no more memory than it
+was given; when one runs out of that memory it is tried again with more, so the amount a refusal
+names is no more than the replay needs. Nothing is
+lost: the log is untouched, and opening with a larger memory cap replays every row. Aborting the
+open's signal while replay waits stops it the same way; the next open replays from the start.
+
 ## The buffer pool
 
 Separately from execution, decoded blocks are cached so a warm scan does not re-read and

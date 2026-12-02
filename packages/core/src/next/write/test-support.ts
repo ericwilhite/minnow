@@ -171,6 +171,8 @@ export class Harness {
   ownerHoldings: (() => number) | null = null;
   /** Called with the extent space before the write path opens over it (tests instrument reads). */
   onSpace: ((space: ExtentSpace) => void) | null = null;
+  /** The next open's signal (`EngineInput.options.signal`): cancels an open that waits. */
+  signal: AbortSignal | undefined = undefined;
   /** Wall time of the last open's two phases: the extent space (its walk), then the write path. */
   lastOpen = { spaceMs: 0, pathMs: 0 };
 
@@ -217,7 +219,10 @@ export class Harness {
         session,
         space: this.space,
         governor: this.governor,
-        options: { durability: this.durability },
+        options: {
+          durability: this.durability,
+          ...(this.signal === undefined ? {} : { signal: this.signal }),
+        },
         ...(this.extentDeltas === null ? {} : { extentDeltas: this.extentDeltas }),
         ...(this.ownerHoldings === null ? {} : { ownerHoldings: this.ownerHoldings }),
         tuning: {
@@ -248,11 +253,18 @@ export class Harness {
 
   /** Abandons the write path without closing it (no final header), then opens again. */
   async crash(): Promise<WritePathImpl> {
+    await this.abandon();
+    return this.open();
+  }
+
+  /** Abandons the write path as a crashed process does (no final header), leaving the store for
+   * any next opener (this harness, or `openNativeOwner` over `backend`). */
+  async abandon(): Promise<void> {
     await this.path.flush();
     WritePathImpl.abandonForCrash(this.path);
     await this.#release?.();
+    this.#release = null;
     if (this.backend instanceof SimBackend) this.backend.restart();
-    return this.open();
   }
 
   async close(): Promise<void> {
@@ -366,19 +378,26 @@ function valueAt(vector: FlatVector, row: number): Value {
   }
 }
 
-/** Every live row of a table in a view, as value arrays in catalog order (segment order). */
-export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]> {
-  return (await locatedRowsOf(view, tableId)).map((row) => row.values);
+/** Every live row of `tableId` in `view`: its first `width` columns (all by default; fewer when a
+ * table altered since its rows were stored has columns they lack). */
+export async function rowsOf(
+  view: Snapshot,
+  tableId: number,
+  width = Infinity,
+): Promise<Value[][]> {
+  return (await locatedRowsOf(view, tableId, width)).map((row) => row.values);
 }
 
-/** The live rows of `tableId`, each with its locator (segment × 65,536 + position). */
+/** The live rows of `tableId`, each with its locator (segment × 65,536 + position), as `rowsOf`. */
 export async function locatedRowsOf(
   view: Snapshot,
   tableId: number,
+  width = Infinity,
 ): Promise<Array<{ readonly locator: number; readonly values: Value[] }>> {
   const table: TableSnapshot = await view.table(tableId, {
     budget: { allocate: () => true, free: () => undefined },
   });
+  const columns = table.columns.slice(0, width);
   const out: Array<{ readonly locator: number; readonly values: Value[] }> = [];
   const live = allocateSelection(MEMORY_CHUNK_ROWS);
   for (const [segmentIndex, segment] of table.segments.entries()) {
@@ -388,7 +407,7 @@ export async function locatedRowsOf(
         const from = chunk * MEMORY_CHUNK_ROWS;
         const length = Math.min(MEMORY_CHUNK_ROWS, segment.rowCount - from);
         const vectors: FlatVector[] = [];
-        for (const def of table.columns) {
+        for (const def of columns) {
           const output = {
             flat: allocateFlat(def.type, MEMORY_CHUNK_ROWS),
             codes: new Int32Array(MEMORY_CHUNK_ROWS),
@@ -420,7 +439,7 @@ export async function locatedRowsOf(
     const { ChunkReader } = await import("../page/reader.js");
     await segment.root();
     const vectors: FlatVector[] = [];
-    for (const def of table.columns) {
+    for (const def of columns) {
       const chunk = segment.chunk(def.id);
       if (chunk === null) throw new Error("test reader: missing column");
       const reader = await ChunkReader.open(view.pages, chunk, {

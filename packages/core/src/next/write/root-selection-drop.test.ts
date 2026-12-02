@@ -3,7 +3,7 @@
  * A delayed flush may therefore select a cut after DROP, or install a coherent older cut.
  */
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { createReach, ROOT_SELECTION_DROP_REACH } from "../../testing/reach.js";
@@ -26,6 +26,9 @@ import {
 } from "./test-support.js";
 
 Object.assign(globalThis, { IDBKeyRange });
+// About 2 s a seed alone (two seeds, four stores each); in the whole next/ suite at two workers it
+// ran past vitest's 20 s default, on main too.
+vi.setConfig({ testTimeout: process.env.CI === undefined ? 60_000 : 300_000 });
 const kinds = ["sim", "memory", "indexeddb", "opfs"] as const;
 for (const seed of seedsFor("next-root-selection-drop", [704, 705]))
   it(`keeps delayed flush ownership exact across DROP seed ${String(seed)}`, async () => {

@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { MetadataBudget, MetadataPressure } from "./budget.js";
 import { need } from "./bytes.js";
 import type { WritePathImpl } from "./engine.js";
 import {
@@ -123,6 +124,66 @@ describe("roots an index build holds back", () => {
     expect(await count(reopened, x)).toBe(2);
     expect(await count(reopened, y)).toBe(12);
     await harness.space.audit();
+    await harness.close();
+  });
+
+  it("a freeze refused its state pin waits for the metadata; the flush loop goes on", async () => {
+    // #70 round 8 (P1): the flush loop chose its next flush outside its try. A freeze whose state
+    // pin was refused (MetadataPressure, beside a holder of the metadata) rejected the loop with
+    // no failure set: nothing flushed again, and close() threw the raw ParseBudgetError with the
+    // memory still held. The freeze is refused once here, as a holder's metadata refuses it.
+    const harness = new Harness("strict", "memory", 4, undefined, { merges: { mode: "off" } });
+    const path = await harness.open();
+    const x = await createTable(path, "x");
+    await insert(path, x, [1, 2]);
+    await createIndex(path, x);
+    const y = await createTable(path, "y");
+    // The freeze's first metadata charge is refused: its preflight, or its pin's own allocation.
+    /* eslint-disable @typescript-eslint/unbound-method -- restored below */
+    const preflight = MetadataBudget.prototype.preflightAllocation;
+    const allocate = MetadataBudget.prototype.allocate;
+    /* eslint-enable @typescript-eslint/unbound-method */
+    let refused = 0;
+    const refuse = (budget: MetadataBudget, bytes: number) => {
+      if (refused > 0 || !(new Error().stack ?? "").includes("freezeBuilds")) return;
+      refused++;
+      throw new MetadataPressure(bytes, budget.grant.allocated + bytes);
+    };
+    MetadataBudget.prototype.preflightAllocation = function (
+      this: MetadataBudget,
+      bytes: number,
+      optionalBytes?: number,
+    ) {
+      refuse(this, bytes);
+      preflight.call(this, bytes, optionalBytes);
+    };
+    MetadataBudget.prototype.allocate = function (this: MetadataBudget, bytes: number) {
+      refuse(this, bytes);
+      return allocate.call(this, bytes);
+    };
+    try {
+      for (let from = 0; from < 12; from += 4)
+        await insert(path, y, [from, from + 1, from + 2, from + 3]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        path.quiesce().then(() => "quiesced"),
+        new Promise<string>((resolve) => (timer = setTimeout(() => resolve("stuck"), 10_000))),
+      ]);
+      clearTimeout(timer);
+      expect(refused, "the freeze was refused once").toBe(1);
+      expect(settled).toBe("quiesced");
+    } finally {
+      MetadataBudget.prototype.preflightAllocation = preflight;
+      MetadataBudget.prototype.allocate = allocate;
+    }
+    expect(path.failure).toBeNull();
+    expect(path.stats().frozenMemtables).toBe(0);
+    expect(tableRoot(path, y)?.groupCount).toBeGreaterThan(0);
+    await harness.close();
+    expect(harness.governor.usedBytes).toBe(0);
+    const reopened = await harness.reopen();
+    expect(await count(reopened, x)).toBe(2);
+    expect(await count(reopened, y)).toBe(12);
     await harness.close();
   });
 

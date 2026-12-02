@@ -14874,3 +14874,100 @@ export const NEXT_ESCAPE_STRING_REACH = [
   "in a trigger body",
   "a U& string with UESCAPE ending a trigger body, accepted",
 ] as const;
+
+/** next/write/ordered-entries.test.ts (#70 round 9 review: leaves in shared slabs). */
+export const ORDERED_SLABS_REACH = [
+  "leaves in slabs",
+  "more than one slab",
+  "a split",
+  "a slab freed",
+  "a freed slab's place reused",
+  // #70 round 10 review: a refused slab leaves the order valid, and the add succeeds after.
+  "a refused slab retried",
+  // #70 round 11 review, P3: each kind of allocation refused alone (the slab's credit came from
+  // any refusal); the list after a granted slab, which gives the slab back.
+  "a refused leaf list retried",
+  "a refused directory retried",
+] as const;
+
+/** write/live-refusal-retry.test.ts (#70 round 10 review: a refused slab poisoned the next INSERT). */
+export const LIVE_REFUSAL_RETRY_REACH = [
+  "committed",
+  "an ordered leaf refused",
+  "past the cap",
+  "every table written after a refusal",
+] as const;
+
+/** next/testing/replay-admission-generated.test.ts: crash tails replayed through the native open. */
+export const REPLAY_ADMISSION_REACH = [
+  "multi-row tail",
+  "large value tail",
+  // #70 round 11 review (P1): several wide values in one multi-row step.
+  "large values in one step tail",
+  "multi-step commit tail",
+  "delete-only tail",
+  "index backfill tail",
+  "staged rollback gap tail",
+  "huge value tail",
+  "row after a full memtable",
+  "replay waited",
+  "opened beside a temporary holder",
+  "opened beside a queued admission",
+  "refused 53200",
+  "refusal is a lower bound",
+  "cancelled mid-wait",
+  "crashed mid-wait",
+  "every committed row after",
+  "opened at the exact fit",
+  "refusal within the exact peak",
+  // #70 round 4: an index build composed with later rows, its backfill filling an empty memtable
+  // past its byte limit before the rows land in it, and every replay step held to its charge.
+  "index build then rows tail",
+  "every step within its charge",
+  // #70 round 5: index tails over duplicate and identical values, a backfill of wide rows (its
+  // reads refused by the chunk reader), a committed staged transaction, composite narrow keys
+  // with duplicates and NULLs, and the row account allocating nothing outside a step.
+  "duplicate index values",
+  "identical index values",
+  "wide rows index backfill",
+  "staged commit tail",
+  "composite narrow keys",
+  "duplicate keys",
+  "null keys",
+  // #70 round 9: text keys with 0x00 bytes, escaped by the key encoding.
+  "keys with 0x00 bytes",
+  "refused read retried",
+  // #70 round 6: tails with ALTER and index builds on the new columns, and deletes of rows that
+  // share wide index keys.
+  "alter tail",
+  "shared-key deletes tail",
+  // #70 round 7: the allocation oracle (every byte admitted, steps charged 0 and read attempts
+  // included).
+  "nothing unadmitted",
+  "a step charged 0",
+  "a read attempt",
+  "opened at the exact fit beside a queued admission",
+  "one-row groups index backfill",
+  "small groups index backfill",
+  "index backfill past the row floor",
+  "stored deletions under a tail index",
+  // #70 round 8: a holder that leaves on a timer, and the kitchen-sink tail.
+  "a timed holder left while the open ran",
+  "opened beside a timed holder",
+  "kitchen tail",
+  "heap within the governor's holdings",
+  "an index build's heap independent of its groups",
+  "heap sampled near the end",
+  "a step charged its bound",
+  "a step charged exactly",
+  // #70 round 9 review: an index build over a wide table's rows in memory, and the heap sampled
+  // inside read attempts.
+  "index over a wide memtable",
+  "one of 32 columns indexed",
+  "heap sampled inside reads",
+  // #70 round 10 review: one DELETE commit over one to eight indexes, sampled at decode.
+  "delete × index count tail",
+  // #70 round 11 review (P1): durable rows deleted with no index (only the marks grow).
+  "delete with no index tail",
+  "a heap sample at a decoder's return",
+] as const;

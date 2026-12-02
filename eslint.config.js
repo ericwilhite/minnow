@@ -154,6 +154,9 @@ export default tseslint.config(
       // Exposes the collector through node:v8/node:vm: a finished owner is collected.
       "packages/core/src/next/memory/walk-lifetime.test.ts",
       "packages/core/src/next/memory/ledger-lifetime.test.ts",
+      // The replay allocation oracle's heap side: node:v8/node:vm expose the collector so a
+      // test compares live memory with what the governor charges. Test support only.
+      "packages/core/src/next/testing/replay-heap.ts",
       // Unexported Node-only operator benchmarks read node:os for per-run host load.
       "packages/core/src/next/exec/window.bench.ts",
       "packages/core/src/next/exec/window-order.bench.ts",
