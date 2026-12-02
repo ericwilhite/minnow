@@ -53,3 +53,13 @@ it("a parameterized type's NULL scalar lives with its type object", async () => 
   }
   expect(refs.filter((ref) => ref.deref() !== undefined).length, "scalars kept").toBe(0);
 });
+
+it("integer columns of one width share a NULL scalar, whatever their type objects", () => {
+  // #70 round 12 review, P2: recovered INT columns each had their own `{ kind, bits }` object, so
+  // an index build over 1,024 unused INT columns made one scalar per column (596,624 B).
+  const first = missingScalar(column({ kind: "int32", bits: 32 }));
+  const again = missingScalar(column({ kind: "int32", bits: 32 }));
+  expect(again, "another INT column's type object").toBe(first);
+  const narrow = missingScalar(column({ kind: "int32", bits: 16 }));
+  expect(narrow, "a narrower integer").not.toBe(first);
+});

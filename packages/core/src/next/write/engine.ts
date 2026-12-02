@@ -58,7 +58,7 @@ import {
   type StagedPart,
 } from "./memtable.js";
 import type { KeyDelta, DeltaVisitor } from "./key-hash.js";
-import { ReplayColumnMappings, type ReplayColumnMapping } from "./replay-columns.js";
+import { ReplayColumnMappings } from "./replay-columns.js";
 
 /**
  * `openWritePath`'s input plus internal tuning for tests (never a public dial): smaller memtables
@@ -303,6 +303,7 @@ import { taskClock, yieldTask } from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
+import { MarkTable } from "./mark-table.js";
 import {
   GroupDeletes,
   groupDeletions,
@@ -366,12 +367,55 @@ const CHEAP_BOUND_BYTES = 1024 * 1024;
  * its exact charge (`#replayRows`). */
 const KEYED_BOUND_BYTES = CHEAP_BOUND_BYTES / 4;
 
+/**
+ * In test builds (`VERIFY_CACHED_BYTES`), every replay step charged its cheap bound is checked
+ * against its exact charge: never below it, and at most twice it plus `CHEAP_BOUND_BYTES` (the
+ * bound counts every key new and text keys at twice their size, and is kept past 1 MiB only when
+ * keys are small). The lead's ruling on #70 round 13: the fast path skips the exact charge, so
+ * a bound that fell under it would charge less than replay stores, unseen.
+ */
+const CHEAP_BOUND_FACTOR = 2;
+
+/** A replay step's cheap bound was outside its exact charge's range (test builds only). */
+export class ReplayBoundError extends Error {
+  constructor(bound: number, exact: number) {
+    super(
+      `A replay step's cheap bound (${String(bound)} B) is outside its exact charge's range (${String(exact)} B)`,
+    );
+    this.name = "ReplayBoundError";
+  }
+}
+
+/** The key deltas `memtable` holds (`KeyDelta.bytes`). */
+function deltaBytes(memtable: Memtable | undefined): number {
+  let bytes = 0;
+  if (memtable !== undefined) for (const delta of memtable.deltas.values()) bytes += delta.bytes;
+  return bytes;
+}
+
 /** One merge to run: every run of `plan.level` of one index. */
 interface MergeJob {
   readonly state: TableState;
   readonly indexId: number;
   readonly plan: MergePlan;
   readonly inputs: readonly RunRef[];
+}
+
+/** No key vectors: what `#replayStepTables`' tables hold between commits. */
+const NO_VECTORS: readonly Vector[] = [];
+
+/** `#replayStepTables`' tables for one table, and what they were built for. */
+interface ReplayStepTables {
+  readonly def: TableDef;
+  readonly catalog: Catalog;
+  readonly state: TableState;
+  readonly physicalDef: TableDef;
+  /** The commit's key column vectors (`StepTable.key` reads them). */
+  readonly keys: { indexed: readonly Vector[] };
+  readonly step: StepTable;
+  readonly fresh: StepTable;
+  readonly boundStep: StepTable;
+  readonly boundFresh: StepTable;
 }
 
 interface TableState {
@@ -484,7 +528,7 @@ function maxSeq(memtable: Memtable, rows: number): number {
 }
 
 const RESOLVED: Promise<void> = Promise.resolve();
-/** What a replayed commit's decoded logged column is replaced with (`#replayInserts`). */
+/** What a replayed commit's decoded logged column is replaced with (`#replayRows`). */
 const NO_BYTES = new Uint8Array(0);
 
 /** A commit's receipt: its durability promise is made when first read (most callers never do). */
@@ -637,6 +681,8 @@ export const REPLAY_ACTIVITY = {
   considered: false,
   /** Steps that took that exact charge, counted as the decision is made. */
   fallbacks: 0,
+  /** Steps whose cheap bound was checked against their exact charge (test builds). */
+  boundChecks: 0,
   /** Set by the allocation oracle: a bound step also computes its exact charge (`exact`). */
   observing: false,
   exact: 0,
@@ -1634,7 +1680,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const headers = await session.readLogHeaders();
     let parts: Uint8Array[] = [];
     /** Bytes of the commit being read that are charged to the row account (its frames' copies,
-     * then its decoded blobs; `#replayInserts` drops the logged columns' once decoded). */
+     * then its decoded blobs; `#replayRows` drops the logged columns' once decoded). */
     const held = { bytes: 0 };
     this.#replayHeld = held;
     const mappings = await this.#metadataRetry(
@@ -1653,24 +1699,36 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // copy, their concatenation, and decodeBody's copies of its blobs are replay steps,
           // charged to the row account before they are made and freed when the commit is done
           // (#70 round 8: uncharged, a logged 15 MiB value held 46 MiB no account saw).
-          part: async (frame) => {
-            await this.#replayHold(frame.body.length);
-            parts.push(frame.body.slice());
-            held.bytes += frame.body.length;
+          // Synchronous unless its hold waits: a promise and a turn per frame were a measurable
+          // part of a replay of small commits (#70 round 13).
+          part: (frame) => {
+            const keep = () => {
+              parts.push(frame.body.slice());
+              held.bytes += frame.body.length;
+            };
+            const hold = this.#replayHold(frame.body.length);
+            if (hold !== undefined) return hold.then(keep);
+            keep();
           },
           commit: async (_transaction, lastLsn) => {
             // The encoded body, dropped once decoded: a suspended commit keeps its locals alive.
             const encoded: { bytes: Uint8Array | null } = { bytes: null };
             if (parts.length === 1) encoded.bytes = need(parts[0]);
             else {
-              await this.#replayHold(held.bytes);
+              {
+                const hold = this.#replayHold(held.bytes);
+                if (hold !== undefined) await hold;
+              }
               encoded.bytes = concat(parts);
               this.#grant.free(held.bytes);
             }
             parts = [];
             const length = encoded.bytes.length;
             // decodeBody copies every blob of the body: charged before, the body freed after.
-            await this.#replayHold(length);
+            {
+              const hold = this.#replayHold(length);
+              if (hold !== undefined) await hold;
+            }
             let body: CommitFrameBody;
             try {
               body = decodeBody(encoded.bytes);
@@ -1702,6 +1760,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.replayMappingEvictions = mappings.evictions;
       mappings.close();
       this.#replayColumns = null;
+      this.#replaySteps.clear();
       this.#replayHeld = null;
       this.maintenance.replayMappingBytes = mappings.bytes;
     }
@@ -2065,7 +2124,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // is built, for the build's life (#70 round 8 review: per-group objects, uncharged).
       const listBytes =
         (table.tableView.groups.count + table.tableView.memtables.length) * SEGMENT_WRAPPER_BYTES;
-      await this.#replayHold(listBytes);
+      {
+        const hold = this.#replayHold(listBytes);
+        if (hold !== undefined) await hold;
+      }
       wrappers = listBytes;
       const step: StepTable = {
         def,
@@ -2240,7 +2302,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * Charges `bytes` the replay keeps beyond any one step (a commit's body, its decoded columns):
    * admitted as a replay step and allocated in the row account; the caller frees them.
    */
-  async #replayHold(bytes: number): Promise<void> {
+  #replayHold(bytes: number): MaybePromise<void> {
     // Within the credit the row account already holds, the hold is that credit's: allocated at once,
     // with no admission (it publishes no state, so it needs no pin). A step per copy cost replay
     // about a fifth of its time (#70 round 8 review: 22-28% slower opens). Only a hold that would
@@ -2254,7 +2316,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         REPLAY_ACTIVITY.holding--;
       }
     }
-    await this.#replayStep(bytes, () => {
+    return this.#replayStep(bytes, () => {
       if (!this.#grant.allocate(bytes))
         throw new TypeError("A replay step's admitted bytes could not be allocated");
     });
@@ -2283,7 +2345,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     bound: number,
     exact: () => number,
     work: () => MaybePromise<T>,
-  ): Promise<T> {
+  ): MaybePromise<T> {
     const grant = this.#grant;
     const free = grant.held - grant.allocated - grant.loaned;
     const fits = free >= bound || grant.tryGrow(bound - free);
@@ -2292,25 +2354,44 @@ export class WritePathImpl implements WritePath, EngineHooks {
     REPLAY_ACTIVITY.bounded = fits;
     REPLAY_ACTIVITY.considered = true;
     if (!fits) REPLAY_ACTIVITY.fallbacks++;
-    if (fits && REPLAY_ACTIVITY.observing) REPLAY_ACTIVITY.exact = exact();
     try {
+      if (fits && (REPLAY_ACTIVITY.observing || VERIFY_CACHED_BYTES)) {
+        const charge = exact();
+        REPLAY_ACTIVITY.exact = charge;
+        if (VERIFY_CACHED_BYTES) {
+          REPLAY_ACTIVITY.boundChecks++;
+          if (bound < charge || bound > CHEAP_BOUND_FACTOR * charge + CHEAP_BOUND_BYTES)
+            throw new ReplayBoundError(bound, charge);
+        }
+      }
       // The fast path: the bound fits the row account's free credit and the state pin is still
       // prepaid, so the step cannot wait. It holds its bytes as any step does and runs at once,
       // with no headroom check, pin preparation or extra turn (#70 round 11: a wide-row replay's
       // per-step admission was about 6 µs a commit).
+      // Run synchronously, no reclaim can come between the admission and the work's end, so a
+      // step that returns at once holds no floor and makes no promise (#70 round 12 review, P2:
+      // the floor and the wrapper cost a wide-row replay 6.4% CPU). One that goes on
+      // asynchronously keeps its bound from then (at least what the floor before it kept).
       if (fits && this.#replayPinKept && free >= bound) {
         this.#recoverySignal?.throwIfAborted();
-        const keep = this.#credits.holdRowsWhileWaiting(bound);
+        // Observed (the allocation oracle, testing/replay-allocations.ts), it holds its bound as a
+        // step that waits does, so the oracle sees what admitted its allocations; for synchronous
+        // work the two are the same, as no reclaim can come between.
+        const observed = REPLAY_ACTIVITY.observing
+          ? this.#credits.holdRowsWhileWaiting(bound)
+          : null;
         let result: MaybePromise<T>;
         try {
           result = work();
         } catch (error) {
-          keep();
+          observed?.();
           throw error;
         }
-        if (result instanceof Promise) return result.finally(keep);
-        keep();
-        return Promise.resolve(result);
+        if (!(result instanceof Promise)) {
+          observed?.();
+          return result;
+        }
+        return result.finally(observed ?? this.#credits.holdRowsWhileWaiting(bound));
       }
       return this.#replayStep(fits ? bound : exact(), work);
     } finally {
@@ -2373,151 +2454,142 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Decoding copies each column's values (vector/column-codec.ts): at most its blob, a word
       // per row of representation change, and its objects. A replay step charges that first; it
       // is freed once the rows are stored (#70 round 8: uncharged before). A varlen column's
-      // values are not copied but viewed in its logged blob (`#replayInserts`), which stays
-      // charged as the body's while any view of it lives: its values add nothing here.
+      // values are not copied but viewed in its logged blob, which stays charged as the body's
+      // (`held`) while any view of it lives: its values add nothing here.
+      const held = this.#replayHeld;
       const shared = new Set<number>();
       let decodedBytes = 0;
-      for (const [c, column] of physicalDef.columns.entries()) {
+      for (let c = 0; c < physicalDef.columns.length; c++) {
         const position = need(mapping.sourcePositions[c]);
-        const share = this.#replayHeld !== null && layoutOf(column.type) === "varlen";
+        const share = held !== null && layoutOf(need(physicalDef.columns[c]).type) === "varlen";
         if (share) shared.add(position);
         decodedBytes +=
           (share ? 0 : need(inserts.columns[position]).length) +
           8 * inserts.rowCount +
           4 * OBJECT_OVERHEAD_BYTES;
       }
-      await this.#replayHold(decodedBytes);
+      {
+        const hold = this.#replayHold(decodedBytes);
+        if (hold !== undefined) await hold;
+      }
+      // The viewed blobs' bytes, kept charged until the decoded vectors that view them go.
+      let viewed = 0;
       try {
-        await this.#replayInserts(def, state, effect, lsn, mapping, physicalDef, shared);
+        // A varlen column's values are a view of its logged blob, not a copy (a wide-row replay
+        // copied every value twice): the memtable copies them into its arenas and keeps no view
+        // (`ColumnChunk.append`).
+        const columns = physicalDef.columns.map((column, c) => {
+          const position = need(mapping.sourcePositions[c]);
+          const vector = decodeColumn(
+            need(inserts.columns[position]),
+            column.type,
+            shared.has(position),
+          );
+          if (vector.length !== inserts.rowCount)
+            throw new LogCorruptionError("A logged insert column has the wrong row count");
+          return vector;
+        });
+        // Decoded: the logged columns' copies (decodeBody's) are no longer read, so they and their
+        // charge go before the rows are stored (#70 round 8: a 9 MiB value held its logged copy,
+        // its decoded vector and its arena at once). A blob a decoded vector views stays live, and
+        // so stays charged, until that vector goes (below).
+        if (held !== null) {
+          const logged = inserts.columns as Uint8Array[];
+          let dropped = 0;
+          for (let k = 0; k < logged.length; k++) {
+            if (shared.has(k)) viewed += need(logged[k]).length;
+            else dropped += need(logged[k]).length;
+            logged[k] = NO_BYTES;
+          }
+          dropped = Math.min(dropped, held.bytes);
+          held.bytes -= dropped;
+          this.#grant.free(dropped);
+        }
+        // Indexes use the current catalog's operands, without materializing an added
+        // missing value per row. Physical memtable storage remains the old ID subset.
+        const indexed =
+          def.indexes.length === 0
+            ? []
+            : def.columns.map((column, c) => {
+                const position = need(mapping.indexPositions[c]);
+                return position < 0
+                  ? missingVector(column, inserts.rowCount)
+                  : need(columns[position]);
+              });
+        const { step, fresh, boundStep, boundFresh } = this.#replayStepTables(
+          def,
+          state,
+          physicalDef,
+          indexed,
+        );
+        let done = 0;
+        while (done < inserts.rowCount) {
+          const count = Math.min(MEMORY_CHUNK_ROWS, inserts.rowCount - done);
+          const plan = { rows: null, from: done, count };
+          // A step past a gap in row ids (a rolled-back staging's) opens a new memtable there
+          // (`#liveAt`) instead of growing the live one: admit whichever it may do.
+          const live = state.view.memtables.at(-1);
+          const continues =
+            live?.state === "live" && live.firstRowId + live.rowCount === inserts.firstRowId + done;
+          const charge = (table: StepTable, opening: StepTable) =>
+            Math.max(
+              stepCharge(table, columns, plan),
+              continues ? 0 : stepCharge(opening, columns, plan),
+            ) + replayEntryBytes(table, columns, plan);
+          // Past `CHEAP_BOUND_BYTES`, the exact charge is the bound when keys can make them differ:
+          // the bound counts every row a new key at twice its varlen bytes, and so may resize a
+          // key delta (doubling what it holds) where the exact keys do not (#70 round 12: 2,048
+          // rows beside a 16,384-key backfilled delta were bound at 6.5 MB for 2.3 MB). Key bytes
+          // and bound delta growth within a quarter of it cannot; wide values with small keys keep
+          // the cheap bound (a key-only test made every wide row's step compute both, +8% replay
+          // time).
+          const cheap = charge(boundStep, boundFresh);
+          let keyed = false;
+          if (cheap > CHEAP_BOUND_BYTES) {
+            const keys = keyBytesBound(boundStep, columns, plan, CHEAP_BOUND_BYTES);
+            // The bound's delta growth is at most a doubling of the deltas there are and twice
+            // the step's key bytes: small deltas and keys skip computing it (wide rows' steps).
+            keyed =
+              keys > KEYED_BOUND_BYTES ||
+              (2 * (continues ? deltaBytes(live) : 0) + 2 * keys > KEYED_BOUND_BYTES &&
+                deltaGrowth(boundStep, columns, plan) > KEYED_BOUND_BYTES);
+          }
+          // Awaited only when it waits: a step that fits runs at once (#70: an await a step was a
+          // turn a commit).
+          const stepped = this.#replayStepBounded(
+            keyed ? charge(step, fresh) : cheap,
+            () => charge(step, fresh),
+            () =>
+              this.#replayInsertStep(
+                state,
+                effect,
+                physicalDef,
+                def,
+                columns,
+                indexed,
+                done,
+                count,
+                lsn,
+              ),
+          );
+          done += stepped instanceof Promise ? await stepped : stepped;
+        }
       } finally {
+        // The cached step tables (`#replayStepTables`) give the commit's key vectors back with
+        // its charge: kept, they held its decoded columns, a large value too, past the charge.
+        const tables = this.#replaySteps.get(def.id);
+        if (tables !== undefined) tables.keys.indexed = NO_VECTORS;
         this.#grant.free(decodedBytes);
+        // The decoded vectors go with this block, and with them the blobs they viewed.
+        if (held !== null && viewed > 0) {
+          viewed = Math.min(viewed, held.bytes);
+          held.bytes -= viewed;
+          this.#grant.free(viewed);
+        }
       }
     }
     const deletes = effect.deletes;
     if (deletes !== null) await this.#replayDeletes(def, state, effect, lsn, deletes);
-  }
-
-  async #replayInserts(
-    def: TableDef,
-    state: TableState,
-    effect: Extract<BodyEffect, { kind: "rows" }>,
-    lsn: number,
-    mapping: ReplayColumnMapping,
-    physicalDef: TableDef,
-    /** Logged column positions decoded as views of their blobs (`#replayRows`). */
-    shared: ReadonlySet<number>,
-  ): Promise<void> {
-    const inserts = need(effect.inserts);
-    const held = this.#replayHeld;
-    // The viewed blobs' bytes: they stay charged until the decoded vectors go with this call.
-    let viewed = 0;
-    try {
-      // A varlen column's values are a view of its logged blob, not a copy (a wide-row replay
-      // copied every value twice): the memtable copies them into its arenas and keeps no view
-      // (`ColumnChunk.append`), so the blob goes with this call.
-      const columns = physicalDef.columns.map((column, c) => {
-        const position = need(mapping.sourcePositions[c]);
-        const vector = decodeColumn(
-          need(inserts.columns[position]),
-          column.type,
-          shared.has(position),
-        );
-        if (vector.length !== inserts.rowCount)
-          throw new LogCorruptionError("A logged insert column has the wrong row count");
-        return vector;
-      });
-      // Decoded: the logged columns' copies (decodeBody's) are no longer read, so they and their
-      // charge go before the rows are stored (#70 round 8: a 9 MiB value held its logged copy,
-      // its decoded vector and its arena at once). A blob a decoded vector views stays live, and
-      // so stays charged, until that vector goes (below).
-      if (held !== null) {
-        const logged = inserts.columns as Uint8Array[];
-        let dropped = 0;
-        for (let k = 0; k < logged.length; k++) {
-          if (shared.has(k)) viewed += need(logged[k]).length;
-          else dropped += need(logged[k]).length;
-          logged[k] = NO_BYTES;
-        }
-        dropped = Math.min(dropped, held.bytes);
-        held.bytes -= dropped;
-        this.#grant.free(dropped);
-      }
-      // Indexes use the current catalog's operands, without materializing an added
-      // missing value per row. Physical memtable storage remains the old ID subset.
-      const indexed =
-        def.indexes.length === 0
-          ? []
-          : def.columns.map((column, c) => {
-              const position = need(mapping.indexPositions[c]);
-              return position < 0
-                ? missingVector(column, inserts.rowCount)
-                : need(columns[position]);
-            });
-      // Replay stores rows as an insert does, so it admits what each step stores first
-      // (write/step-charge.ts): stored columns are the logged ones, keys the current catalog's.
-      const step: StepTable = {
-        def: { ...physicalDef, indexes: def.indexes },
-        invalid: (indexId) => this.#catalog.index(indexId)?.invalid === true,
-        live: () => state.view.memtables.at(-1),
-        memtableRows: this.#memtableRows,
-        replay: true,
-        key: (_, columnId) =>
-          need(indexed[def.columns.findIndex((column) => column.id === columnId)]),
-      };
-      const fresh: StepTable = { ...step, live: () => undefined };
-      const boundStep: StepTable = { ...step, bound: true },
-        boundFresh: StepTable = { ...fresh, bound: true };
-      let done = 0;
-      while (done < inserts.rowCount) {
-        const count = Math.min(MEMORY_CHUNK_ROWS, inserts.rowCount - done);
-        const plan = { rows: null, from: done, count };
-        // A step past a gap in row ids (a rolled-back staging's) opens a new memtable there
-        // (`#liveAt`) instead of growing the live one: admit whichever it may do.
-        const live = state.view.memtables.at(-1);
-        const continues =
-          live?.state === "live" && live.firstRowId + live.rowCount === inserts.firstRowId + done;
-        const charge = (table: StepTable, opening: StepTable) =>
-          Math.max(
-            stepCharge(table, columns, plan),
-            continues ? 0 : stepCharge(opening, columns, plan),
-          ) + replayEntryBytes(table, columns, plan);
-        // Past `CHEAP_BOUND_BYTES`, the exact charge is the bound when keys can make them differ:
-        // the bound counts every row a new key at twice its varlen bytes, and so may resize a
-        // key delta (doubling what it holds) where the exact keys do not (#70 round 12: 2,048
-        // rows beside a 16,384-key backfilled delta were bound at 6.5 MB for 2.3 MB). Key bytes
-        // and bound delta growth within a quarter of it cannot; wide values with small keys keep
-        // the cheap bound (a key-only test made every wide row's step compute both, +8% replay
-        // time).
-        const cheap = charge(boundStep, boundFresh);
-        const keyed =
-          cheap > CHEAP_BOUND_BYTES &&
-          (keyBytesBound(boundStep, columns, plan, CHEAP_BOUND_BYTES) > KEYED_BOUND_BYTES ||
-            deltaGrowth(boundStep, columns, plan) > KEYED_BOUND_BYTES);
-        done += await this.#replayStepBounded(
-          keyed ? charge(step, fresh) : cheap,
-          () => charge(step, fresh),
-          () =>
-            this.#replayInsertStep(
-              state,
-              effect,
-              physicalDef,
-              def,
-              columns,
-              indexed,
-              done,
-              count,
-              lsn,
-            ),
-        );
-      }
-    } finally {
-      // The decoded vectors go with this call, and with them the blobs they viewed.
-      if (held !== null && viewed > 0) {
-        viewed = Math.min(viewed, held.bytes);
-        held.bytes -= viewed;
-        this.#grant.free(viewed);
-      }
-    }
   }
 
   async #replayDeletes(
@@ -2571,11 +2643,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const usable = live?.state === "live" && live.schemaVersion === def.schemaVersion;
         // `bound`: every tombstone a new key (`StepTable.bound`, admitted when it fits at once);
         // else each key counted once (#70 round 6), the charge a wait or a refusal names.
-        // The chunk's deletion marks of durable rows, charged as they are added (`GroupDeletes`):
-        // a mark for each row at most, and a map for each group not marked yet (#70 round 11
-        // review, P1: with no index, nothing else in the charge grew with the deletes).
-        const fresh = Math.max(0, state.view.groups.count - state.view.groupDeletes.byGroup.size);
-        const marks = GroupDeletes.bytesFor(to - from, Math.min(to - from, fresh));
+        // The chunk's deletion marks, charged as their tables grow (`MarkTable`): a memtable's own
+        // and each durable group's (#70 round 11 review, P1: with no index, nothing else in the
+        // charge grew with the deletes; round 12 review, P1: a memtable's marks were uncharged,
+        // and many group maps past a growth point held more than 32 B a mark).
+        const marks = this.#markQuote(state, deletes.rowIds, from, to);
         const charge = (bound: boolean): number => {
           let bytes = (usable ? 0 : emptyMemtableBytes(step)) + marks;
           if (bound) {
@@ -2625,7 +2697,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         };
         // Past `CHEAP_BOUND_BYTES` the exact charge, each key counted once, is the bound.
         const cheap = charge(true);
-        await this.#replayStepBounded(
+        const stepped = this.#replayStepBounded(
           cheap > CHEAP_BOUND_BYTES ? charge(false) : cheap,
           () => charge(false),
           () => {
@@ -2638,9 +2710,67 @@ export class WritePathImpl implements WritePath, EngineHooks {
             for (let k = from; k < to; k++) this.#markDeleted(state, need(deletes.rowIds[k]), lsn);
           },
         );
+        if (stepped instanceof Promise) await stepped;
       }
     }
   }
+
+  /** The tables a replayed insert's steps are charged by (`#replayRows`), built once per table,
+   * catalog and stored columns while replay runs: building them, and finding each key column and
+   * invalid index by a search, for every commit was about a twentieth of a replay of small commits
+   * (#70 round 13). Only the commit's key column vectors change. */
+  #replayStepTables(
+    def: TableDef,
+    state: TableState,
+    physicalDef: TableDef,
+    indexed: readonly Vector[],
+  ): ReplayStepTables {
+    let tables = this.#replaySteps.get(def.id);
+    const catalog = this.#catalog;
+    if (
+      tables?.def !== def ||
+      tables.catalog !== catalog ||
+      tables.state !== state ||
+      tables.physicalDef !== physicalDef
+    ) {
+      // Replay stores rows as an insert does, so it admits what each step stores first
+      // (write/step-charge.ts): stored columns are the logged ones, keys the current catalog's.
+      // A replayed catalog change (CREATE or DROP INDEX) is a new catalog: they are built again.
+      const positions = new Map(def.columns.map((column, c) => [column.id, c]));
+      const invalid = new Set(
+        def.indexes
+          .filter((index) => catalog.index(index.id)?.invalid === true)
+          .map((index) => index.id),
+      );
+      const keys = { indexed };
+      const step: StepTable = {
+        def: { ...physicalDef, indexes: def.indexes },
+        invalid: (indexId) => invalid.has(indexId),
+        live: () => state.view.memtables.at(-1),
+        memtableRows: this.#memtableRows,
+        replay: true,
+        key: (_, columnId) => need(keys.indexed[positions.get(columnId) ?? -1]),
+      };
+      const fresh: StepTable = { ...step, live: () => undefined };
+      tables = {
+        def,
+        catalog,
+        state,
+        physicalDef,
+        keys,
+        step,
+        fresh,
+        boundStep: { ...step, bound: true },
+        boundFresh: { ...fresh, bound: true },
+      };
+      this.#replaySteps.set(def.id, tables);
+    }
+    tables.keys.indexed = indexed;
+    return tables;
+  }
+
+  /** `#replayStepTables` by table id, while replay runs. */
+  #replaySteps = new Map<number, ReplayStepTables>();
 
   /** One admitted step of a logged insert (`#replayRows`): the rows `done` … `done + count` of
    * `columns`, into the live memtable (or a new one past a gap); returns how many it stored. */
@@ -2781,7 +2911,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Its key deltas charge their objects too (#70 round 8: 1,000 groups with 13 deltas each
       // held 38.7 MB more than they were charged).
       const objects = def.indexes.length * KEY_DELTA_OBJECT_BYTES;
-      const memtable = await this.#replayStep(emptyMemtableBytes(stepOf) + objects, () => {
+      // And its deletion marks, one per bit set, in a table it makes (#70 round 12 review, P1).
+      let deleted = 0;
+      if (bits !== null)
+        for (let word = 0; word < Math.ceil(ref.rowCount / 32); word++) {
+          let v = (bits[word] ?? 0) >>> 0;
+          if (word === Math.ceil(ref.rowCount / 32) - 1 && ref.rowCount % 32 !== 0)
+            v &= (2 ** (ref.rowCount % 32) - 1) >>> 0;
+          while (v !== 0) {
+            v &= v - 1;
+            deleted++;
+          }
+        }
+      const marks = MarkTable.growth(undefined, deleted);
+      const memtable = await this.#replayStep(emptyMemtableBytes(stepOf) + objects + marks, () => {
         const memtable = new Memtable(
           def.id,
           ref.firstRowId,
@@ -2837,6 +2980,53 @@ export class WritePathImpl implements WritePath, EngineHooks {
       directory,
       rootSequence: this.#root.sequence,
     });
+  }
+
+  /**
+   * At most what marking rows `rowIds[from … to)` deleted charges at its peak: each target table's
+   * net growth (`MarkTable.quote`, every row counted new), plus the largest array a resize copies
+   * from, since the tables resize one at a time. The last target's row range is kept, so a run of
+   * rows in one memtable or group costs no search per row.
+   */
+  #markQuote(state: TableState, rowIds: ArrayLike<number>, from: number, to: number): number {
+    const view = state.view;
+    const counts = new Map<MarkTable | number, number>();
+    let first = 0,
+      end = 0;
+    let target: MarkTable | number | null = null;
+    for (let k = from; k < to; k++) {
+      const rowId = need(rowIds[k]);
+      if (target === null || rowId < first || rowId >= end) {
+        target = null;
+        for (const memtable of view.memtables)
+          if (rowId >= memtable.firstRowId && rowId < memtable.firstRowId + memtable.rowCount) {
+            target = memtable.deletions;
+            first = memtable.firstRowId;
+            end = first + memtable.rowCount;
+            break;
+          }
+        if (target === null) {
+          const at = view.groups.indexOfRow(rowId);
+          // An unknown row fails when it is marked (`#markDeleted`); nothing to quote.
+          if (at < 0) continue;
+          target = view.groups.groupId(at);
+          first = view.groups.firstRowId(at);
+          end = first + view.groups.rowCount(at);
+        }
+      }
+      counts.set(target, (counts.get(target) ?? 0) + 1);
+    }
+    let net = 0,
+      copied = 0;
+    for (const [table, added] of counts) {
+      const quote = MarkTable.quote(
+        typeof table === "number" ? view.groupDeletes.byGroup.get(table) : table,
+        added,
+      );
+      net += quote.net;
+      copied = Math.max(copied, quote.copied);
+    }
+    return net + copied;
   }
 
   #markDeleted(state: TableState, rowId: number, seq: number): void {
@@ -3281,8 +3471,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       () => {
         const release = () => {
           for (const memtable of state.view.memtables) memtable.releaseAll();
-          // Its deletion marks, which those readers also read.
+          // Its deletion marks, which those readers also read: durable rows', and those of
+          // published memtables still a group source.
           state.view.groupDeletes.clear();
+          for (const source of state.view.groupSources.values()) source.deletions.clear();
           this.#chargeMetadata(-state.metadataBytes);
           state.metadataBytes = 0;
           residentChanged();
@@ -3822,8 +4014,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       (this.#ftsMutations === null ? 0 : FTS_MUTATION_BASE_BYTES);
     const readers = new Set<RunReader>();
     for (const state of this.#ownedStates()) {
-      metadata +=
-        state.metadataBytes + state.view.groups.chargedBytes + state.view.groupDeletes.bytes;
+      metadata += state.metadataBytes + state.view.groups.chargedBytes;
       for (const runs of state.view.runs.values())
         for (const run of runs) {
           const reader = this.#runReaders.get(blobKey(run.entries));
@@ -3840,8 +4031,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
       (this.#changes === null ? 0 : CHANGE_FEED_BYTES + this.#changes.historyBytes) +
       (this.#currentPin === null ? 0 : (this.#statePins.get(this.#state)?.pin.bytes ?? 0)) +
       this.#rowsLifetimeBytes() +
+      this.#marksLifetimeBytes() +
       this.#commitsLifetimeBytes()
     );
+  }
+
+  /**
+   * The deletion marks the tables' states keep until a flush folds them (current states, and those
+   * a TRUNCATE replaced until they are released), charged to the row
+   * account (part of `#lifetimeBytes`): durable rows' (`GroupDeletes`) and the published group
+   * sources' (`TableView.groupSources`). An idle writer's spill does not touch them.
+   */
+  #marksLifetimeBytes(): number {
+    let bytes = 0;
+    for (const state of this.#ownedStates()) {
+      bytes += state.view.groupDeletes.bytes;
+      for (const source of state.view.groupSources.values()) bytes += source.deletions.bytes;
+    }
+    return bytes;
   }
 
   #mandatoryOwnerBytes(): number {
@@ -5147,8 +5354,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // that end decides every bound again: until then, count none (as while it runs alone).
         if (queued.ordinary + queued.progress > 0 && credits.workRunning) return 0;
         if (queued.ordinary + queued.progress === 0)
+          // The marks are lifetime holdings on the row grant too: deducted with its controls (#70
+          // round 12 review, P2: counted in the lifetime and again as retained row credit).
           return credits.retainedWhileOpen(
-            this.#rowsLifetimeBytes(),
+            this.#rowsLifetimeBytes() + this.#marksLifetimeBytes(),
             this.#stayingRowBytes(),
             this.#ownWorkIdle(),
           );
@@ -5199,7 +5408,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #stayingRowBytes(): number {
     let total = 0;
     for (const state of this.#ownedStates())
-      for (const memtable of state.view.memtables) total += memtable.bytes;
+      // Its rows and their deletion marks (charged beside `bytes`, `Memtable.deletions`).
+      for (const memtable of state.view.memtables)
+        total += memtable.bytes + memtable.deletions.bytes;
     return total;
   }
 
@@ -6898,6 +7109,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const flushed = [...set];
       // Older readers keep the published group (pin) and the memtables' key deltas (ruling 2).
       for (const memtable of flushed) this.#published.add(memtable);
+      // A published memtable becomes its group's source (below): its marks outlive its rows,
+      // since a statement on an older view may still mark it (a later seq the source carries).
+      for (const memtable of published.keys()) {
+        memtable.marksOutlive = true;
+        memtable.deletions.pruneAt = through;
+      }
       // Folded deletions stay for readers older than this publication, then go (with the pin).
       const folded = state.view.groupDeletes;
       this.shared.readers.holdUntilOlderClose(
@@ -6906,14 +7123,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
           pin.release();
           for (const memtable of flushed) {
             memtable.releaseAll();
+            // Its marks up to `through` are in its group's bitmap: only later ones stay for the
+            // views that read it as a source (#70 round 12 review: an idle writer kept them all).
+            if (memtable.marksOutlive) {
+              memtable.deletions.prune(through);
+              memtable.deletions.pruneAt = null;
+            }
             this.#published.delete(memtable);
           }
         },
-        // What stays charged after the publish below: borrowed chunks and the key deltas, and the
-        // published group's pin this release returns too (#82 round 4 review, P1: left out, a
-        // phase that could never fit waited on it instead of being refused).
-        // The memtables with their staging pins, and the published group's pin.
-        () => this.#memtableReleaseBytes(flushed) + (pin.bytes ?? 0),
+        // What stays charged after the publish below: borrowed chunks, the key deltas and the
+        // marks (`Memtable.releaseBytes`, `MarkTable.prunedBytes`), the memtables' staging pins,
+        // and the published group's pin this release returns too (#82 round 4 review, P1: left
+        // out, a phase that could never fit waited on it instead of being refused).
+        () =>
+          this.#memtableReleaseBytes(flushed) +
+          flushed.reduce(
+            (sum, memtable) =>
+              sum + (memtable.marksOutlive ? memtable.deletions.prunedBytes(through) : 0),
+            0,
+          ) +
+          (pin.bytes ?? 0),
         "resident",
       );
       for (const memtable of set) {
@@ -6940,11 +7170,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const sources = new Map(current.groupSources);
       // A source whose deletions are all folded now has nothing left to say (later deletions of
       // its rows go to groupDeletes): drop it, so a flush visits only groups that changed.
+      const dropped: Memtable[] = [];
       for (const [groupId, source] of sources) {
         let pending = false;
         for (const seq of source.deletions.values()) if (seq > through) pending = true;
-        if (!pending) sources.delete(groupId);
+        if (!pending) {
+          sources.delete(groupId);
+          dropped.push(source);
+        }
       }
+      // Its marks go once no view that reads it as a source remains.
+      if (dropped.length > 0)
+        this.shared.readers.holdUntilOlderClose(
+          () => {
+            for (const source of dropped) source.deletions.clear();
+          },
+          // Each byte once: a pending prune of the flush that published it may free them first.
+          () => dropped.reduce((sum, source) => sum + source.deletions.unclaimedBytes(), 0),
+          "resident",
+        );
       for (const [memtable, entry] of published) sources.set(entry.group.groupId, memtable);
 
       const nextView: TableView = {
@@ -8503,22 +8747,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
       state.metadataBytes +
       this.#runReaderBytes([...state.view.runs.values()].flat()) +
       this.#memtableReleaseBytes(state.view.memtables) +
-      state.view.groupDeletes.bytes
+      state.view.groupDeletes.bytes +
+      [...state.view.groupSources.values()].reduce(
+        (sum, source) => sum + source.deletions.unclaimedBytes(),
+        0,
+      )
     );
   }
 
   /**
-   * What releasing `memtables` (`Memtable.releaseAll`) returns: their bytes and each staging pin
-   * still held, which a held release reports (`ReaderRegistry.holdUntilOlderClose`). Every held
-   * release that frees memtables counts them here (#82 round 6 review, P1: a flush counted its
-   * memtables' bytes but not their staging pins, 338 B each, and a restored phase waited on what
-   * only its own snapshot kept).
+   * What releasing `memtables` (`Memtable.releaseAll`) returns: their bytes (`releaseBytes`: with
+   * their marks unless those outlive them as a source) and each staging pin still held, which a
+   * held release reports (`ReaderRegistry.holdUntilOlderClose`). Every held release that frees
+   * memtables counts them here (#82 round 6 review, P1: a flush counted its memtables' bytes but
+   * not their staging pins, 338 B each, and a restored phase waited on what only its own snapshot
+   * kept).
    */
   #memtableReleaseBytes(memtables: Iterable<Memtable>): number {
     // (A memtable an earlier held release claimed is not passed here twice: `#claimRelease`.)
     let bytes = 0;
     for (const memtable of memtables) {
-      bytes += memtable.bytes;
+      bytes += memtable.releaseBytes;
       const pin = memtable.staged?.pin;
       if (pin !== undefined && !pin.released) bytes += pin.bytes ?? 0;
     }

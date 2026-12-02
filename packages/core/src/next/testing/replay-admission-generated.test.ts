@@ -25,7 +25,7 @@
  */
 import { orderedSlabBytes } from "../write/ordered-entries.js";
 import fc from "fast-check";
-import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createReach, REPLAY_ADMISSION_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
@@ -90,6 +90,9 @@ const SHAPES = [
   "kitchen",
   "projection",
   "deleteIndexes",
+  "memtableDeletes",
+  "markGroups",
+  "nullText",
 ] as const;
 type Shape = (typeof SHAPES)[number];
 /** none; a temporary holder that leaves at the replay's first row-growth wait; a queued
@@ -124,12 +127,19 @@ interface Case {
    * and an index over `projected` of them. */
   readonly width?: 4 | 16 | 32;
   readonly projected?: number;
+  /** The "memtableDeletes" and "markGroups" tails (#70 round 12 review, P1): the fraction of each
+   * memtable's or durable group's rows deleted, plus one (just past a growth point). */
+  readonly deleteFraction?: 0.25 | 0.5 | 0.75 | 1;
+  /** The "nullText" tail (#70 round 12 review, P1): one text value of `textBytes` and NULLs in
+   * one nullable step, the NULLs first or after it. */
+  readonly textBytes?: number;
+  readonly nullFirst?: boolean;
 }
 
 type Reach = ReturnType<typeof createReach<(typeof REPLAY_ADMISSION_REACH)[number]>>;
 
 /** Table id → row id → text value: what every open must find. */
-type Model = Map<number, Map<number, string>>;
+type Model = Map<number, Map<number, string | null>>;
 
 const value = (id: number, bytes: number) => String(id).padEnd(bytes, "x");
 
@@ -149,9 +159,11 @@ async function writeTail(c: Case, reach: Reach) {
           ? 8
           : c.shape === "deletes"
             ? 64
-            : c.shape === "afterFull" && !c.large
-              ? 4
-              : undefined;
+            : c.shape === "markGroups"
+              ? 65_536
+              : c.shape === "afterFull" && !c.large
+                ? 4
+                : undefined;
   const h = new Harness("strict", "sim", memtableRows, undefined, {
     beforeFlushPublish: () => (holding ? new Promise<never>(() => undefined) : Promise.resolve()),
     logRecycleBytes: 1 << 30,
@@ -574,6 +586,106 @@ async function writeTail(c: Case, reach: Reach) {
         for (let id = 1; id <= deleted; id++) need(model.get(t)).delete(id);
         reach.reach("shared-key deletes tail");
       }
+      break;
+    }
+    case "memtableDeletes":
+    case "markGroups": {
+      // #70 round 12 review (P1): deletion marks replayed in the tail. memtableDeletes: narrow
+      // rows inserted in the tail too, so their marks go to replayed memtables (a `Map` no grant
+      // saw). markGroups: rows stored in groups of 65,536 first, so their marks go to each
+      // group's table, every group just past the same growth point (priced at 32 B a mark,
+      // 25 MB more than paid for). The fraction of each memtable's or group's rows deleted.
+      // No primary key: only the rows and their marks grow (the review's probes), and frozen
+      // memtables that never publish hold no key deltas.
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("m", [column("id", INT, false), column("v", TEXT, false)], {
+                primaryKey: null,
+              }),
+            })
+          ).id ?? 0;
+      });
+      model.set(t, new Map());
+      const memory = c.shape === "memtableDeletes";
+      const rows = memory ? (c.large ? 524_288 : 131_072) : c.large ? 2_097_152 : 262_144;
+      const fraction = c.deleteFraction ?? 0.5;
+      if (memory) holding = true;
+      const chunk = 2048;
+      for (let from = 0; from < rows; from += chunk) {
+        const ids = range(from, chunk);
+        written += chunk;
+        await autocommit(path, (s) =>
+          s.table(t).insert(batch(ints(ids), texts(ids.map(() => "v"))), null),
+        );
+        for (const id of ids) need(model.get(t)).set(id, "v");
+      }
+      if (!memory) {
+        await path.quiesce();
+        await path.recycleLog();
+      }
+      const view = path.pin();
+      const located: number[] = [];
+      const deleted: number[] = [];
+      try {
+        let first = 0;
+        for (const segment of view.internalTable(t).segments) {
+          if ((segment.kind === "memory") === memory) {
+            const count = Math.min(segment.rowCount, Math.floor(segment.rowCount * fraction) + 1);
+            for (let position = 0; position < count; position++) {
+              located.push(segment.index * 65_536 + position);
+              deleted.push(first + position);
+            }
+          }
+          first += segment.rowCount;
+        }
+      } finally {
+        view.release();
+      }
+      // Just past the fraction of each segment; all of them at a fraction of 1.
+      expect(located.length, "rows to delete").toBeGreaterThan(Math.min(rows * fraction, rows - 1));
+      holding = true;
+      for (let from = 0; from < located.length; from += chunk)
+        await autocommit(path, (s) =>
+          s.table(t).delete(batch(locators(located.slice(from, from + chunk), t)), null),
+        );
+      for (const id of deleted) need(model.get(t)).delete(id);
+      reach.reach(memory ? "memtable deletes tail" : "partly deleted durable groups tail");
+      if (fraction === 0.5)
+        reach.reach(memory ? "memtables deleted just past half" : "groups deleted just past half");
+      break;
+    }
+    case "nullText": {
+      // #70 round 12 review (P1): a nullable text step of one value at an arena growth point and
+      // NULLs, in either order. With NULL first and 8 MiB + 16 B, the quote paid for an 8 MiB
+      // arena more than the dense append makes (refused at 32-40 MiB, main opened at 38).
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("n", [column("id", INT, false), column("v", TEXT, true)]),
+            })
+          ).id ?? 0;
+      });
+      model.set(t, new Map());
+      holding = true;
+      const wide = "w".repeat(c.textBytes ?? 8 * MiB + 16);
+      const nulls = c.large ? 63 : 1;
+      const vs: Array<string | null> = Array.from({ length: nulls }, () => null);
+      if (c.nullFirst === false) vs.unshift(wide);
+      else vs.push(wide);
+      const ids = range(0, vs.length);
+      written += ids.length;
+      await autocommit(path, (s) => s.table(t).insert(batch(ints(ids), texts(vs)), null));
+      ids.forEach((id, k) => need(model.get(t)).set(id, vs[k] ?? null));
+      reach.reach("mixed-validity text tail");
+      if (c.nullFirst !== false && c.textBytes === 8 * MiB + 16)
+        reach.reach("NULL before a value past an arena growth point");
       break;
     }
     case "deleteIndexes": {
@@ -1228,6 +1340,41 @@ const fitCap = (bytes: number) => {
 };
 
 const EXAMPLES: Array<[Case]> = [
+  // #70 round 12 review (P1): 524,288 deletes of rows still in replayed memtables, just past
+  // half of each, and partial deletes of 32 durable groups of 65,536 rows, just past half of each.
+  [
+    {
+      shape: "memtableDeletes",
+      large: true,
+      capMiB: 64,
+      pressure: "none",
+      outcome: "complete",
+      deleteFraction: 0.5,
+    },
+  ],
+  [
+    {
+      shape: "markGroups",
+      large: true,
+      capMiB: 128,
+      pressure: "none",
+      outcome: "complete",
+      deleteFraction: 0.5,
+    },
+  ],
+  // #70 round 12 review (P1): a NULL, then 8 MiB + 16 B of text, in one nullable step at 34 MiB
+  // (refused up to 40 MiB, quoted an 8 MiB arena the dense append never makes).
+  [
+    {
+      shape: "nullText",
+      large: false,
+      capMiB: 34,
+      pressure: "none",
+      outcome: "complete",
+      textBytes: 8 * MiB + 16,
+      nullFirst: true,
+    },
+  ],
   // #70 round 10 review (P1): one DELETE of 16,384 rows over eight indexes, sampled at decode,
   // beside a queued admission.
   [
@@ -1523,6 +1670,9 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
   rowKiB: fc.constantFrom<16 | 32>(16, 32),
   width: fc.constantFrom<4 | 16 | 32>(4, 16, 32),
   projected: fc.integer({ min: 1, max: 4 }),
+  deleteFraction: fc.constantFrom<0.25 | 0.5 | 0.75 | 1>(0.25, 0.5, 0.75, 1),
+  textBytes: fc.constantFrom(4 * MiB + 16, 8 * MiB - 16, 8 * MiB + 16),
+  nullFirst: fc.boolean(),
 });
 
 /**
@@ -1536,6 +1686,18 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
 let running: Promise<unknown> = Promise.resolve();
 beforeEach(() => running, 1_800_000);
 
+/**
+ * The settle of the last case's open (its holder, timer and queued grant), run when the next case
+ * starts and after each test. Not a test-end hook per case: vitest keeps those until the test
+ * ends, and each reached its case's harness (its disk, model and abandoned write path), so a
+ * seed kept every case's, about 80 MB a case (2.2 GB after 27 cases, then out of memory).
+ */
+const unsettled: Array<() => Promise<void>> = [];
+async function settlePrevious(): Promise<void> {
+  for (const settle of unsettled.splice(0)) await settle();
+}
+afterEach(settlePrevious);
+
 for (const seed of seedsFor("next-replay-admission", [0x70, 0x71]))
   it(`replays generated crash tails through the native open (seed ${String(seed)})`, async ({
     signal,
@@ -1545,6 +1707,7 @@ for (const seed of seedsFor("next-replay-admission", [0x70, 0x71]))
       fc.asyncProperty(caseArb, async (c) => {
         // A test that timed out stops at its next case (`running`).
         signal.throwIfAborted();
+        await settlePrevious();
         reach.beginHistory();
         const fallbacks = ReplayMemoryError.fallbacks;
         // Steps that took their exact charge, as the decision counts them (`#replayStepBounded`).
@@ -1703,7 +1866,7 @@ for (const seed of seedsFor("next-replay-admission", [0x70, 0x71]))
           controller.signal,
           c.holderMs,
         );
-        onTestFinished(opened.settle);
+        unsettled.push(opened.settle);
         watched.stop();
         // A read attempt that was denied past its admission (its capped budget refused it:
         // write/replay-read-budget.ts) is retried with what it had plus its first refused

@@ -109,18 +109,23 @@ needs a 34 MiB cap to replay, and one 14 MiB value a 39 MiB cap. An index build 
 columns it indexes, from stored groups and from rows still in memory, asks for its working memory
 before it builds it, and keeps one stored group's details at a time: beyond its rows, it holds a
 list of the table's segments, 256 bytes for each, and nothing else that grows with the number of
-groups. A delete of rows already in stored groups keeps a mark for each
-row until a flush folds the marks into the groups' bitmaps; each mark is counted, about 32 bytes,
-in replay as in an ordinary write. When
+groups. A delete keeps a mark for each row it deletes, of rows still in memory as of rows in
+stored groups, until a flush folds the marks into the groups' bitmaps. The marks of each memtable
+and each stored group live in a table that is at most three quarters full, 16 bytes a slot, and
+every time a table grows its new size is counted before it is made, with the old one until it
+goes: so a mark costs from about 16 to 43 bytes, all of it counted, in replay as in an ordinary
+write. When
 there is room at once, a step asks for a quick upper bound of what it stores (every index key new,
-text keys at twice their size), unless that bound is above 1 MiB over a table with indexes, where
-shared keys could make it far larger than the step; otherwise it is sized exactly as below. If that does not
+text keys at twice their size). Over a table with indexes, a bound above 1 MiB is kept only when
+the step's index keys and the growth of the in-memory key lists they join each stay under
+256 KiB, as with wide rows and narrow keys; otherwise shared keys could make the bound far larger
+than the step, and it is sized exactly as below. If that does not
 fit at the memory cap, the open is refused with SQLSTATE 53200 (`MINNOW_MEMORY_ADMISSION`) and a
 message saying how much memory the replay needs and how much the cap leaves for it. The amount is
 replay's actual peak plus at most what one step may ask beyond what it uses. A step of up to
 2,048 rows is sized exactly by its rows' bytes, its index keys as they are encoded (a key shared
 by several rows once, inserted or deleted, a row with a NULL key not at all), and each buffer as
-it grows, but for two
+it grows, in the order its values arrive (a NULL among text values grows no text buffer), but for two
 parts sized at their most: the buffer that encodes its index keys (up to 1.5 MiB, when its parts
 peak apart) and the index leaves its rows may split (per index, about 1.2 MiB, plus 16 bytes for
 every 32 entries the index already holds in memory: about 1.6 MiB at a million). So a cap a

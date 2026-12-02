@@ -14875,6 +14875,16 @@ export const NEXT_ESCAPE_STRING_REACH = [
   "a U& string with UESCAPE ending a trigger body, accepted",
 ] as const;
 
+/** next/write/mark-table.test.ts (#70 round 12 review: deletion marks in explicitly sized tables). */
+export const MARK_TABLE_REACH = [
+  "a mark restamped",
+  "a resize refused",
+  "a quoted batch",
+  "a prune",
+  "emptied",
+  "a table of 1,024 slots or more",
+] as const;
+
 /** next/write/ordered-entries.test.ts (#70 round 9 review: leaves in shared slabs). */
 export const ORDERED_SLABS_REACH = [
   "leaves in slabs",
@@ -14970,4 +14980,12 @@ export const REPLAY_ADMISSION_REACH = [
   // #70 round 11 review (P1): durable rows deleted with no index (only the marks grow).
   "delete with no index tail",
   "a heap sample at a decoder's return",
+  // #70 round 12 review (P1): deletion marks replayed into memtables and partly deleted durable
+  // groups, each table just past a growth point; a nullable text step at an arena growth point.
+  "memtable deletes tail",
+  "memtables deleted just past half",
+  "partly deleted durable groups tail",
+  "groups deleted just past half",
+  "mixed-validity text tail",
+  "NULL before a value past an arena growth point",
 ] as const;
