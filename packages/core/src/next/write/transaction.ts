@@ -1587,7 +1587,13 @@ export class StatementImpl implements Statement {
       // the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step
       // beside a queued request completed (#89 r3 review P3-3); the read's funding is R* PR 4's.
       if (isBudgetRefusal(error))
-        throw new MemoryAdmissionError("statement constraint check", error.bytes, 0);
+        throw new MemoryAdmissionError(
+          "statement constraint check",
+          error.bytes,
+          0,
+          // Not a batch too large: a read beside other sessions' memory (#89 r4 review P3-5).
+          "was refused memory other sessions hold: retry once they finish",
+        );
       throw error;
     } finally {
       // `current` belongs to the statement (released with it).

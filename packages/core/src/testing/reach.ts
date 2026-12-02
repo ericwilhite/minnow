@@ -14243,6 +14243,10 @@ export const STEP_HOLD_REACH = [
   "a step's pin funded with no idle metadata",
   "a step's pins beside a snapshot of the old state",
   "a pin moved after the step appended rows",
+  // #89 r4 review: a flush still running when the step began (H7's shape), and an R that held
+  // for good while the step waited.
+  "a step beside a flush still running when it began",
+  "a request that held for good while the step waited",
 ] as const;
 
 /**

@@ -28,6 +28,7 @@ import { createReach, STEP_HOLD_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
 import { WriteCredits } from "./credits.js";
+import { MetadataBudget } from "./budget.js";
 import { WritePathImpl } from "./engine.js";
 import {
   autocommit,
@@ -121,16 +122,28 @@ interface History {
    * having it allocated away: R can be served only by reclaiming it. */
   readonly idleRows?: boolean;
   /** R keeps its grant until the step has settled (a long-running reader), instead of closing it
-   * once served. */
+   * once served, and says so: it registers what it holds as a lifetime holding
+   * (`registerPermanent`), so the governor refuses a request that could be served only once R
+   * ends (53200) instead of leaving it waiting. Unregistered, R's hold waited on the step the
+   * governor took to wait on R, a cycle it could not see, and the step stalled (#89 r4 review
+   * P2-1). */
   readonly rHolds?: boolean;
   /** Committed rows left in the live memtable before the statement (its relief flushes them),
    * `width` wide or one byte (`preWide`); earlier rows are flushed first. */
   readonly preRows?: number;
   readonly preWide?: boolean;
+  /** A request asked the writer to reclaim between the earlier writes and the statement: its idle
+   * live memtable spilled (frozen), and that flush publishes once the step has settled, so the
+   * statement finds no live memtable (UPDATE's delete half opens one, and pins its state, before
+   * the step's admission and hold). */
+  readonly spilled?: boolean;
   /** Metadata each flush charges while it writes its groups beside the step
    * (`tuning.flushMetadataBytes`): at 512 KiB and above, more than the writer's idle credit, so
    * the flush's metadata account must grow. */
   readonly flushMetadata?: number;
+  /** The table written is a foreign-key child of a parent with the same ids, written and flushed
+   * before the statement: its end's check reads the parent's stored key (#89 r4 review P3-5). */
+  readonly fk?: boolean;
   /** Free memory the other holder leaves beside the step's metadata (default 64 KiB). */
   readonly leftKiB?: number;
 }
@@ -152,6 +165,11 @@ interface Outcome {
   readonly movedAfterRows: boolean;
   /** The statement's end once the step was written: "committed", or its answer. */
   readonly ended: string;
+  /** R held its grant for good (`rHolds`, registered) while the step had not settled. */
+  readonly rHeld: boolean;
+  /** The step waited for its rows in the governor at any time before it settled (`waited` looks
+   * only at its first 200 ms). */
+  readonly rowWaited: boolean;
 }
 
 /** One history: R queued behind the waiting step, or (`withR` false) the step alone. */
@@ -201,8 +219,11 @@ async function history(h: History, withR = true, released?: () => void): Promise
   }
   async function run(): Promise<Outcome> {
     let flushing = false;
+    let spillFlush: Promise<void> | null = null;
+    let openSpillFlush: (() => void) | null = null;
     const harness = new Harness("strict", "memory", h.memtableRows, undefined, {
       flushMetadataBytes: () => (flushing ? (h.flushMetadata ?? 0) : 0),
+      beforeFlushPublish: () => spillFlush ?? Promise.resolve(),
     });
     const governor = new Governor(32 * MiB);
     Object.defineProperty(harness, "governor", { value: governor });
@@ -214,16 +235,55 @@ async function history(h: History, withR = true, released?: () => void): Promise
     let snapshot: Snapshot | null = null;
     try {
       let t = 0;
+      const ids = Array.from({ length: h.rows }, (_, i) => i + 1);
+      let foreignKeys: Parameters<typeof tableInput>[2] = {};
+      if (h.fk === true) {
+        let p = 0;
+        await autocommit(path, async (s) => {
+          p =
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput("p", [column("id", INT, false), column("v", TEXT)]),
+              })
+            ).id ?? 0;
+        });
+        await autocommit(path, async (s) => {
+          await s.table(p).insert(batch(ints(ids), texts(ids.map(() => "p"))), null);
+        });
+        await path.runMaintenance();
+        await path.quiesce();
+        const parentIndexId = need(path.catalog.table(p)?.primaryKey);
+        foreignKeys = {
+          foreignKeys: [
+            {
+              name: "fk",
+              columns: [2],
+              parentTableId: p,
+              parentIndexId,
+              enforced: true,
+              onDelete: "restrict",
+            },
+          ],
+        };
+      }
       await autocommit(path, async (s) => {
         t =
           (
             await s.changeCatalog({
               kind: "createTable",
-              table: tableInput("t", [column("id", INT, false), column("v", TEXT)]),
+              table: tableInput(
+                "t",
+                [
+                  column("id", INT, false),
+                  column("v", TEXT),
+                  ...(h.fk === true ? [column("pid", INT)] : []),
+                ],
+                foreignKeys,
+              ),
             })
           ).id ?? 0;
       });
-      const ids = Array.from({ length: h.rows }, (_, i) => i + 1);
       let idle = 0;
       if (h.idleRows === true) {
         // An earlier write of the same size, flushed: its row credit stays with the writer, idle.
@@ -264,6 +324,32 @@ async function history(h: History, withR = true, released?: () => void): Promise
       // began decided by timing whether it waited (#89 r3: the H2 pin was written, or waited and
       // was refused, run to run, on r2 and here). Only the H7 pins keep it running.
       if (h.flushRunning !== true) await path.quiesce();
+      if (h.spilled === true) {
+        spillFlush = new Promise((resolve) => {
+          openSpillFlush = resolve;
+        });
+        undo.push(() => {
+          openSpillFlush?.();
+        });
+        // An admission above what is free asks the writer to reclaim; withdrawn once it has.
+        const ask = new AbortController();
+        const asking = governor
+          .admit({
+            label: "spill",
+            minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes + 1,
+            spillable: false,
+            signal: ask.signal,
+          })
+          .then(
+            (grant) => {
+              grant.close();
+            },
+            () => undefined,
+          );
+        await sleep(50);
+        ask.abort();
+        await asking;
+      }
       if (h.snapshot === true) snapshot = path.pin();
       flushing = true;
       const tx = await path.begin();
@@ -303,14 +389,20 @@ async function history(h: History, withR = true, released?: () => void): Promise
         // the statement's step begins.
         let r = "none";
         let rGrant: Grant | null = null;
+        let rLifetime: (() => void) | null = null;
+        // R held for good while the step had not settled: the step may then be refused typed.
+        let rHeldBeside = false;
         const asked = Math.max(1, Math.floor(h.share * free + idle / 2));
         let queued: Promise<void> = Promise.resolve();
         const queueR = () => {
           queued = governor.admit({ label: "R", minimumBytes: asked, spillable: false }).then(
             (grant) => {
               r = "served";
-              if (h.rHolds === true && result === "pending") rGrant = grant;
-              else grant.close();
+              if (h.rHolds === true && result === "pending") {
+                rGrant = grant;
+                rHeldBeside = true;
+                rLifetime = governor.registerPermanent(() => grant.held, "R");
+              } else grant.close();
             },
             (error: unknown) => {
               r = answerOf(error);
@@ -322,7 +414,12 @@ async function history(h: History, withR = true, released?: () => void): Promise
         // A refusal thrown at once (UPDATE's delete half) is the step's answer too.
         const write = (async () => {
           await (h.kind === "insert"
-            ? statement.table(t).insert(batch(ints(ids), values), null)
+            ? statement
+                .table(t)
+                .insert(
+                  h.fk === true ? batch(ints(ids), values, ints(ids)) : batch(ints(ids), values),
+                  null,
+                )
             : statement
                 .table(t, { assigned: [v] })
                 .update(batch(locators(located, t), values), null));
@@ -338,11 +435,21 @@ async function history(h: History, withR = true, released?: () => void): Promise
         other = null;
         released?.();
         for (const step of undo.splice(0)) step();
+        // A free of the writer's credit wakes reclaim as production's does (`MetadataBudget.free` →
+        // `notifyReclaimable`, engine.ts: a `release(0)` on an account not backed by a loan). Freed
+        // directly, nothing asked again, and a step servable only by reclaiming the writer's
+        // metadata waited until the stall detector (#89 r4 review P2-2, seed 1999).
+        const account = path
+          .writerHoldings()
+          .grants.find((grant) => grant.held >= grant.allocated + grant.loaned);
+        account?.release(0);
         const settled = await within(write, 8_000);
         result = settled === PENDING ? "pending" : settled;
+        const rowWaited = path.maintenance.rowWaits > waitsBefore;
         const flushes = path.maintenance.flushes - flushesBefore;
         const pins = path.maintenance.stepPins - pinsBefore;
         const admitted = admits > admitsBefore;
+        (rLifetime as (() => void) | null)?.();
         (rGrant as Grant | null)?.close();
         // The step's hold ends with it, stored or failed: never left on the row account.
         if (result !== "pending") expect(path.stepHeld, "the step's hold released").toBe(false);
@@ -386,6 +493,8 @@ async function history(h: History, withR = true, released?: () => void): Promise
           admitted,
           movedAfterRows,
           ended,
+          rHeld: rHeldBeside,
+          rowWaited,
         };
       } finally {
         if (result === "pending") {
@@ -468,8 +577,15 @@ const deleteHalf = (h: History, outcome: Outcome) =>
 function lawsOf(h: History, beside: Outcome, alone: Outcome | null): string[] {
   const wrong: string[] = [];
   // Completes alone: completes beside R (a step that waits for a finite holder is served once it
-  // releases). Never fails the write path; R settles once the statement has ended.
-  if (beside.step !== "written" && alone?.step === "written" && !deleteHalf(h, beside))
+  // releases), or, beside an R that holds for good, is refused typed by its wait when only R's
+  // end could serve it (GOVERNOR-WAIT-POLICY point 5); never refused part way without waiting.
+  // Never fails the write path; R settles once the statement has ended.
+  if (
+    beside.step !== "written" &&
+    alone?.step === "written" &&
+    !deleteHalf(h, beside) &&
+    !(beside.rHeld && beside.rowWaited && typed(beside.step))
+  )
     wrong.push("the step completes");
   for (const outcome of alone === null ? [beside] : [beside, alone]) {
     // Never left waiting, alone or beside: a bound that drops below what it asks is refused
@@ -615,6 +731,25 @@ const PINNED: ReadonlyArray<readonly [string, History]> = [
     "a rollback pin after relief flushed committed rows",
     { kind: "insert", rows: 5, width: MiB / 2, memtableRows: 2, share: 0.9, preRows: 4 },
   ],
+  // #89 r4 review P2-2 (seed 1999): the test frees the `tight` cut of the writer's metadata
+  // directly, R queued first: the step is servable only by reclaiming that metadata. Nothing asked
+  // the writer again (the free's knot check only refuses), and the step stalled; production's
+  // frees wake reclaim (`notifyReclaimable`), and so does the harness's now.
+  [
+    "the writer's freed metadata reclaimed for the step, R first (seed 1999)",
+    {
+      kind: "insert",
+      rows: 9,
+      width: MiB / 2,
+      memtableRows: 2,
+      share: 0.95,
+      tight: "pin",
+      rFirst: true,
+      snapshot: true,
+      idleRows: true,
+      preRows: 8,
+    },
+  ],
   // G2b: see `PINNED_G2B`.
   ["both pins of each freeze, beside a snapshot of the old state", PINNED_G2B],
 ];
@@ -629,40 +764,89 @@ for (const [label, h] of PINNED)
     });
   }, 60_000);
 
+const anyHistory: fc.Arbitrary<History> = fc
+  .record<History>({
+    kind: fc.constantFrom("insert", "update"),
+    rows: fc.integer({ min: 1, max: 10 }),
+    width: fc.constantFrom(MiB / 4, MiB / 2, MiB),
+    memtableRows: fc.constantFrom(2, 4, 8, undefined),
+    // R's share: below 0.6 it fits beside the step's rows, and nothing is at stake.
+    share: fc.constantFrom(0.6, 0.75, 0.9, 0.95),
+    tight: fc.constantFrom(undefined, "pin", "zero"),
+    // R first in the queue while the step's relief and wait run (#89 r3 review P2-1).
+    rFirst: fc.boolean(),
+    snapshot: fc.boolean(),
+    // Idle credit usually funds the step at once: a third of the histories.
+    idleRows: fc.constantFrom(false, false, true),
+    rHolds: fc.boolean(),
+    // The earlier writes' flushes still running when the step begins, a third of the
+    // histories (#89 r4 review: drawn only in pins, H7 was rejected by them alone).
+    flushRunning: fc.constantFrom(false, false, true),
+    // Committed rows its relief flushes (#89 r2 review P2-1), wide or not.
+    preRows: fc.constantFrom(undefined, 0, 1, 2, 4, 8),
+    preWide: fc.boolean(),
+    // A flush whose metadata must grow beside the step (P1), half the histories.
+    flushMetadata: fc.constantFrom(0, 0, 512 * 1024, 2 * MiB),
+    leftKiB: fc.constantFrom(64, 64, 512),
+  })
+  .filter(
+    // Within the 32 MiB cap: the step up to 6 MiB, with its committed rows up to 14 MiB.
+    (h) =>
+      h.rows * h.width <= 6 * MiB &&
+      (h.rows + (h.preWide === false ? 0 : (h.preRows ?? 0))) * h.width <= 14 * MiB,
+  );
+/**
+ * Relief that flushes committed rows the step's live memtable shares, beside the earlier writes'
+ * flush still running, R queued behind (H7's family, #89 r4 review: the uniform draw almost never
+ * reached it, and H7 was rejected by its two pins alone).
+ */
+const reliefHistory: fc.Arbitrary<History> = fc.record<History>({
+  kind: fc.constantFrom("insert", "update"),
+  rows: fc.constantFrom(5, 6),
+  width: fc.constant(MiB),
+  memtableRows: fc.constantFrom(8, undefined),
+  share: fc.constantFrom(0.75, 0.9, 0.95),
+  tight: fc.constantFrom(undefined, "pin", "zero"),
+  snapshot: fc.boolean(),
+  idleRows: fc.constant(true),
+  rHolds: fc.boolean(),
+  preRows: fc.constant(4),
+  flushRunning: fc.constant(true),
+  flushMetadata: fc.constantFrom(0, 0, 512 * 1024, 2 * MiB),
+  leftKiB: fc.constantFrom(64, 64, 512),
+});
+
+/**
+ * A step crossing 2-row memtables with no idle metadata, R first, the old state often pinned: its
+ * freezes' pins come from its hold (G2b's family; the uniform draw funds none in 192 histories).
+ */
+const pinHistory: fc.Arbitrary<History> = fc.record<History>({
+  kind: fc.constantFrom("insert", "update"),
+  rows: fc.integer({ min: 6, max: 10 }),
+  width: fc.constant(MiB / 2),
+  memtableRows: fc.constant(2),
+  share: fc.constantFrom(0.75, 0.9),
+  tight: fc.constant("zero"),
+  rFirst: fc.constant(true),
+  snapshot: fc.constantFrom(true, true, false),
+  idleRows: fc.constant(true),
+  rHolds: fc.boolean(),
+  preRows: fc.constantFrom(2, 4),
+  leftKiB: fc.constantFrom(64, 512, 512),
+});
+
 it("keeps every waiting step's rows from requests queued behind it, generated", async () => {
   const reach = createReach("step hold", STEP_HOLD_REACH);
   const wrong: unknown[] = [];
   for (const seed of seedsFor("next-step-hold", [0x3a01, 0x3a02]))
     for (const h of fc.sample(
-      fc
-        .record<History>({
-          kind: fc.constantFrom("insert", "update"),
-          rows: fc.integer({ min: 1, max: 10 }),
-          width: fc.constantFrom(MiB / 4, MiB / 2, MiB),
-          memtableRows: fc.constantFrom(2, 4, 8, undefined),
-          // R's share: below 0.6 it fits beside the step's rows, and nothing is at stake.
-          share: fc.constantFrom(0.6, 0.75, 0.9, 0.95),
-          tight: fc.constantFrom(undefined, "pin", "zero"),
-          // R first in the queue while the step's relief and wait run (#89 r3 review P2-1).
-          rFirst: fc.boolean(),
-          snapshot: fc.boolean(),
-          // Idle credit usually funds the step at once: a third of the histories.
-          idleRows: fc.constantFrom(false, false, true),
-          rHolds: fc.boolean(),
-          // Committed rows its relief flushes (#89 r2 review P2-1), wide or not.
-          preRows: fc.constantFrom(undefined, 0, 1, 2, 4, 8),
-          preWide: fc.boolean(),
-          // A flush whose metadata must grow beside the step (P1), half the histories.
-          flushMetadata: fc.constantFrom(0, 0, 512 * 1024, 2 * MiB),
-          leftKiB: fc.constantFrom(64, 64, 512),
-        })
-        .filter(
-          // Within the 32 MiB cap: the step up to 6 MiB, with its committed rows up to 14 MiB.
-          (h) =>
-            h.rows * h.width <= 6 * MiB &&
-            (h.rows + (h.preWide === false ? 0 : (h.preRows ?? 0))) * h.width <= 14 * MiB,
-        ),
-      { seed, numRuns: 64 },
+      fc.oneof(
+        { weight: 2, arbitrary: anyHistory },
+        { weight: 1, arbitrary: reliefHistory },
+        { weight: 1, arbitrary: pinHistory },
+      ),
+      // 96 (was 64): half the draws are relief's or the pins' family now (#89 r4 review).
+      { seed, numRuns: 96 },
     )) {
       reach.beginHistory();
       const outcome = await besideAndAlone(h);
@@ -693,6 +877,10 @@ it("keeps every waiting step's rows from requests queued behind it, generated", 
       if (h.snapshot === true && beside.pins > 0)
         reach.reach("a step's pins beside a snapshot of the old state");
       if (beside.movedAfterRows) reach.reach("a pin moved after the step appended rows");
+      if (h.flushRunning === true && beside.flushes > 0 && beside.r !== "none")
+        reach.reach("a step beside a flush still running when it began");
+      if (beside.rHeld && beside.rowWaited)
+        reach.reach("a request that held for good while the step waited");
     }
   expect(wrong).toEqual([]);
   reach.assertReached();
@@ -724,6 +912,52 @@ it("refuses an R-first UPDATE's delete half before its admission, typed (3b, G4)
   }).toEqual({ admitted: false, typed: true, failure: "null", alone: "written" });
 }, 60_000);
 
+// UPDATE's delete half opens a live memtable for its tombstones when none is live, before the
+// step's admission and hold, and pins the new state (346 bytes). Its refusal escaped as an untyped
+// ParseBudgetError (#89 r4 review P2-3: an upsert over SQL, beside other sessions): only a step's
+// freeze was typed. Now every freeze's pin is 53200, before the statement's effect. Pre-existing on
+// main; the step's exact charge funds it (R* PR 3b, G4). The metadata account refuses here.
+it("refuses the pin of the delete half's new memtable typed, before the step's admission", async () => {
+  const engine = WritePathImpl.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+  const { liveMemtable } = engine;
+  const budget = MetadataBudget.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+  const { allocate } = budget;
+  let deleteHalf = false;
+  let refused = 0;
+  engine.liveMemtable = function (this: WritePathImpl, ...args) {
+    deleteHalf = args[1] === 0;
+    try {
+      return liveMemtable.apply(this, args);
+    } finally {
+      deleteHalf = false;
+    }
+  };
+  budget.allocate = function (this: MetadataBudget, bytes: number) {
+    if (deleteHalf) {
+      refused++;
+      return false;
+    }
+    return allocate.call(this, bytes);
+  };
+  try {
+    const outcome = await history(
+      { kind: "update", rows: 2, width: MiB / 2, memtableRows: 2, share: 0.9, spilled: true },
+      false,
+    );
+    expect(refused, "the new state's pin was refused").toBeGreaterThan(0);
+    expect({
+      admitted: outcome.admitted,
+      step: typed(outcome.step) ? "typed" : outcome.step,
+      failure: outcome.failure,
+    }).toEqual({ admitted: false, step: "typed", failure: "null" });
+  } finally {
+    engine.liveMemtable = liveMemtable;
+    budget.allocate = allocate;
+  }
+}, 60_000);
+
 // A duplicate key beside R: the step is written and R served once it is stored, and the unique
 // check at the statement's end reads the stored key in memory R now holds. Its refusal escaped
 // untyped (ReadDeniedError, 17 bytes; #89 r3 review P3-3): now 53200, typed, before the statement's
@@ -750,23 +984,57 @@ it("ends a duplicate key's statement beside R with its violation or a typed refu
   });
 }, 60_000);
 
+// An ordinary foreign-key child beside R: the step is written and R served once it is stored, and
+// the check at the statement's end reads the parent's stored key in memory R now holds. It is
+// refused there, typed (53200), before the statement's effect is kept, or committed when the read
+// fits; alone, committed (#89 r4 review P3-5: 4 of 8 such runs refused). The read's funding is
+// R* PR 3b's and 4's: the statement could be served once R ends.
+it("ends a foreign-key child's statement beside R committed or refused typed", async () => {
+  const h: History = { kind: "insert", rows: 4, width: MiB, memtableRows: 2, share: 0.9, fk: true };
+  const beside = await history(h);
+  const alone = await history(h, false);
+  expect(beside.step, "the step is written").toBe("written");
+  expect(
+    beside.ended === "committed" ||
+      beside.ended.startsWith("MemoryAdmissionError 53200 statement constraint check was refused"),
+    beside.ended,
+  ).toBe(true);
+  expect({ failure: beside.failure, alone: alone.ended }).toEqual({
+    failure: "null",
+    alone: "committed",
+  });
+}, 60_000);
+
 // A freeze's pin the step's hold cannot fund is refused typed, before the step's effect, and the
 // write path stays usable (#89 r3 review P2-1): the state pin's ParseBudgetError escaped untyped
-// when the pin count ran out (`#chargeMetadata`; only a rollback reserve's was mapped). Here the
-// move of a pin's credit into the metadata account is refused, as when the count is spent.
+// when the pin count ran out (`#chargeMetadata`; only a rollback reserve's was mapped). Here, while
+// the step's freezes charge, the metadata account cannot grow and the move of a pin's credit into it
+// is refused, as when the count is spent. Both are forced: left to the history, whether the account
+// grew decided whether a pin moved at all (#89 r3 CI 46953183965: none moved under coverage).
 it("refuses a freeze's pin its hold cannot fund, typed", async () => {
-  // Refused only for the new state's pin (`liveMemtable`; a rollback reserve's refusal was already
-  // typed): the metadata account's other growth moves credit from the rows too.
+  // Refused only for the new state's pin of a step's freeze (`liveMemtable` with rows, inside the
+  // step's hold): the metadata account's other growth moves credit from the rows too.
   const engine = WritePathImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const { liveMemtable } = engine;
   const governor = Governor.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const transfer = governor.transferCredit;
+  const budget = MetadataBudget.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+  const { allocate } = budget;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+  const { tryAdmit } = governor;
+  // Armed once the history's setup has run: its earlier writes take steps of their own.
+  let armed = false;
   let freezing = false;
   let refused = 0;
+  governor.tryAdmit = function (this: Governor, ...args) {
+    if (args[0].label === "another holder") armed = true;
+    return tryAdmit.apply(this, args);
+  };
   engine.liveMemtable = function (this: WritePathImpl, ...args) {
-    freezing = true;
+    freezing = armed && this.stepHeld && args[1] !== 0;
     try {
       return liveMemtable.apply(this, args);
     } finally {
@@ -780,6 +1048,9 @@ it("refuses a freeze's pin its hold cannot fund, typed", async () => {
     }
     return transfer.call(this, source, target, bytes);
   };
+  budget.allocate = function (this: MetadataBudget, bytes: number) {
+    return freezing ? false : allocate.call(this, bytes);
+  };
   try {
     const outcome = await history(PINNED_G2B);
     expect(refused, "a pin's move was refused").toBeGreaterThan(0);
@@ -790,6 +1061,8 @@ it("refuses a freeze's pin its hold cannot fund, typed", async () => {
   } finally {
     engine.liveMemtable = liveMemtable;
     governor.transferCredit = transfer;
+    governor.tryAdmit = tryAdmit;
+    budget.allocate = allocate;
   }
 }, 60_000);
 

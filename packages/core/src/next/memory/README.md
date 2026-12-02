@@ -240,7 +240,16 @@ sum)`, so each counts once. An owner's figure is never more than its grants hold
   bytes an owner frees in a grant it keeps (`Grant.free`): they are idle credit its figure counts
   (`retainedWhileOpen` counts each account's idle bytes), and a waiter lending it may now be above
   its bound (#89 r3: nothing judged it, and a write step waited until the stall detector). A free
-  in a grant no bound reads judges nobody. A move of idle credit drains as before. While an owner's own work waits as holder growth, its accounts
+  judges, and serves nothing: a waiter the freed credit could serve once reclaimed is served when
+  the owner's reclaimer is asked again, which the owner's own free path does (the write path's
+  `MetadataBudget.free` → `WriteCredits.notifyReclaimable`, a `release(0)`); a holder that frees
+  a grant directly wakes nobody (#89 r4 review P2-2: a test's direct free left a step servable by
+  reclaim waiting). A free in a grant no bound reads judges nobody. What a free costs (one waiter,
+  1M pairs, #89 r4 review): about 2 ns with nothing queued, about 7 ns beside a waiter whose bound
+  does not read the grant, and about 2 µs when a waiter's bound counts the account's idle bytes
+  (growing with the knot's members and owners); only frees in the writer's accounts while its
+  turn's statement waits pay that (0 to 56 of about 37,000 frees per SQL probe run). A move of
+  idle credit drains as before. While an owner's own work waits as holder growth, its accounts
   gain no ordinary memory (growth is refused while anything is queued, new admissions queue
   behind it, a loan comes from the reserve), so a queued job never comes to need more than it
   could get (the #77 r3 review's question; `memory/job-owner-growth.test.ts`). One owner is one set of grants,
@@ -459,11 +468,21 @@ the writer's minimum, and that flush's metadata growth would be refused as above
 the write path. The full need is held in the same turn as the check that finds the step's rows
 fit, before any queued admission can be served. It includes the state pins the step's memtable
 freezes may still reserve (its rollback reserve, the new state's pin), two per memtable it may
-open: when the metadata account cannot grow for one past a queued admission, that pin's credit
+open, `2 × ceil(rows ÷ memtableRows)`: an upper bound, met in 479 of 604 instrumented steps, and
+held from `admit` whether or not a freeze comes. So the smallest cap a step is written at alone
+rises by about that many pins of 346 bytes over charging them as freezes happen (#89 r4 review
+P3-3: 791 bytes for one 8 MiB row, 3,165 bytes for 8 × 1 MiB rows over 2-row memtables; R* PR 3b's
+exact charge removes it). When the metadata account cannot grow for one past a queued admission, that pin's credit
 moves from the hold to the metadata account, and the hold keeps its floor less the pin (the rows
-the step already appended are in that floor). Only a freeze's own charges spend these pins; a
-freeze's pin the hold cannot fund is refused 53200, before the step's effect. A wait refreshes
-the hold each round, and holds the full need in the turn that finds it fits. One
+the step already appended are in that floor). Only a freeze's own charges spend these pins. A
+freeze's pin neither the metadata account nor the hold can fund is refused 53200, before the
+step's effect, as is one charged before any hold (an `UPDATE`'s delete half opening a memtable for
+its tombstones; #89 r4 review P2-3, an untyped `ParseBudgetError` before). A wait refreshes the
+hold each round, and holds the full need in the turn that finds it fits. The step's hold, and the
+hold it keeps after moving a pin, never set the row floor above what the row account holds (#89
+r3 review P2-2); a wait's round holds the whole need while it waits, as before, and a command's
+row reservation (`reserveCommandRows`) keeps its own floor: the rule covers the step's hold and its
+pin moves only. One
 floor stands at a time, the newest hold's: a release clears it only while it is still that hold,
 by identity. A transaction reserves one state
 pin for each undo it records that republishes the writer's state (a memtable freeze, a table it

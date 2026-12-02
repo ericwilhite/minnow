@@ -3153,10 +3153,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (!this.#metadataBudget.allocate(bytes)) throw new ParseBudgetError(bytes);
       } catch (error) {
         if (!this.#stepPin(bytes)) {
-          // A step's freeze pin its hold cannot fund: the typed refusal (53200), as a rollback
-          // reserve's (`#chargeRollbackPin`); it escaped as an untyped ParseBudgetError (#89 r3
-          // review P2-1).
-          if (this.#stepFreeze && error instanceof ParseBudgetError)
+          // A freeze's pin neither the metadata account nor a step's hold can fund: the typed
+          // refusal (53200), as a rollback reserve's (`#chargeRollbackPin`). It escaped as an
+          // untyped ParseBudgetError from a step's freeze (#89 r3 review P2-1), and from UPDATE's
+          // delete half, which freezes before its step's hold (#89 r4 review P2-3).
+          if (this.#freeze && error instanceof ParseBudgetError)
             throw new MemtableMemoryError(bytes);
           throw error;
         }
@@ -3164,16 +3165,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
   }
 
-  /** A step's freeze is charging its pins (`reserveRollback`, `liveMemtable`'s publication): the
-   * only charges `#stepPin` funds (#89 r3 review P3-4: any charge of one pin could spend them). */
-  #stepFreeze = false;
+  /**
+   * A transaction's freeze is charging its pins (`reserveRollback`, `liveMemtable`'s publication):
+   * refused, the typed 53200, before the freeze's effect; and the only charges `#stepPin` funds,
+   * within a step's hold (#89 r3 review P3-4: any charge of one pin could spend them). Replay's
+   * freezes keep the metadata retry's `ParseBudgetError`.
+   */
+  #freeze = false;
   #freezing<T>(charge: () => T): T {
-    if (this.#stepHold === null) return charge();
-    this.#stepFreeze = true;
+    if (this.#recovering) return charge();
+    this.#freeze = true;
     try {
       return charge();
     } finally {
-      this.#stepFreeze = false;
+      this.#freeze = false;
     }
   }
 
@@ -3183,7 +3188,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * a queued admission the step was admitted ahead of. Whether it moved that credit.
    */
   #stepPin(bytes: number): boolean {
-    if (!this.#stepFreeze || this.#stepPins === 0 || bytes > pinBytes(STATE_PIN)) return false;
+    if (!this.#freeze || this.#stepHold === null || this.#stepPins === 0) return false;
+    if (bytes > pinBytes(STATE_PIN)) return false;
     const floor = this.#credits.rowWaitFloor;
     if (!this.#credits.governor.transferCredit(this.#grant, this.#metadataBudget.grant, bytes))
       return false;
@@ -3197,7 +3203,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#stepHold = this.#credits.holdRowsWhileWaiting(
       Math.max(0, floor - bytes - rows.allocated - rows.loaned),
     );
-    previous?.();
+    previous();
     return true;
   }
 
@@ -3533,11 +3539,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #holdStep(bytes: number, growth: (() => number) | undefined, heldOnly = false): void {
-    let need = this.#stepNeed(bytes, growth);
+    let need = 0;
     if (heldOnly) {
+      // Its idle credit, if any, before the need: none idle holds nothing, and `growth` (the
+      // step's columns walked) is not evaluated for it (#89 r4 review P3-1).
       const rows = this.#credits.rows;
-      need = Math.min(need, Math.max(0, rows.held - rows.allocated - rows.loaned));
-    }
+      const idle = Math.max(0, rows.held - rows.allocated - rows.loaned);
+      if (idle > 0) need = Math.min(this.#stepNeed(bytes, growth), idle);
+    } else need = this.#stepNeed(bytes, growth);
+    this.#holdNeed(need);
+  }
+
+  #holdNeed(need: number): void {
     const previous = this.#stepHold;
     this.#stepHold = this.#credits.holdRowsWhileWaiting(need);
     previous?.();
@@ -3559,9 +3572,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Whether the step's rows fit now (`#headroom`); for a step (`admit`), its full need is then
    * held in the same turn. */
   #funded(bytes: number, growth: (() => number) | undefined, step: boolean): boolean {
-    if (!this.#headroom(step ? this.#stepNeed(bytes, growth) : bytes + (growth?.() ?? 0)))
-      return false;
-    if (step) this.#holdStep(bytes, growth);
+    // A step's need is evaluated once for both (#89 r4 review P3-1: `growth` ran for each).
+    const need = step ? this.#stepNeed(bytes, growth) : bytes + (growth?.() ?? 0);
+    if (!this.#headroom(need)) return false;
+    if (step) this.#holdNeed(need);
     return true;
   }
 
