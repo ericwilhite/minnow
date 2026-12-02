@@ -14225,6 +14225,22 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
  * owners, three to five statement holders sharing or not their outer statement's grant, identity
  * pins and a withdrawal, checked against an exact FIFO oracle.
  */
+/**
+ * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
+ * waits for its rows, with a request queued behind it.
+ */
+export const STEP_HOLD_REACH = [
+  "an INSERT step",
+  "an UPDATE step",
+  "a step that waited for its rows",
+  "a request queued behind it",
+  "the request served after it",
+  "a step crossing memtables",
+  "a step whose metadata minimum was tight",
+  "a step whose rows were idle credit when it began",
+  "a request that kept its grant",
+] as const;
+
 export const HOLDER_GRANTS_REACH = [
   "a statement grant two queued holders keep",
   "a shared grant kept after a holder keeping it is withdrawn or served",
@@ -14357,16 +14373,15 @@ export const RSTAR_SESSIONS_REACH = [
   "B waits for A's credit",
   "A served past queued B",
   "B served after A ends",
-  // The one exception to "completes alone ⇒ completes beside B", until R* PR 3 funds the step.
-  "early memtable refusal (PR 3)",
   // #77 review: a third waiter, a cancellation, running writer work, writers beside a holding
-  // request (they meet the turnstile there only once R* PR 3 funds their memtable step; the
-  // turnstile with a holding request is held in memory/rstar-ordering.test.ts).
+  // request (served there since R* PR 3a: a step keeps the rows it was admitted; the turnstile
+  // with a holding request is held in memory/rstar-ordering.test.ts).
   "C waits beside B",
   "C served",
   "B cancelled",
   "flush running during A's step",
   "writers beside a waiting B",
+  "writers served beside a waiting B",
   // #77 r3 review P1: a log recycle between the writers' turns ends its turn as a writer's does.
   "a log recycle between writer turns beside B",
 ] as const;

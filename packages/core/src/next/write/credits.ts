@@ -69,6 +69,8 @@ export class WriteCredits {
   #rowFloor = 0;
   /** Rows a waiting write step keeps from reclaim (`holdRowsWhileWaiting`); 0 when none waits. */
   #rowWait = 0;
+  /** The hold `#rowWait` belongs to (`holdRowsWhileWaiting`). */
+  #rowWaitHold: object | null = null;
   /** What reclaim, idle funding and merge exchange leave of the row account beyond the minimum:
    * a prepared step's floor, or a waiting step's. */
   get #rowsKept(): number {
@@ -609,12 +611,19 @@ export class WriteCredits {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
       throw new RangeError("Waiting row credit must be a nonnegative safe integer");
     const floor = this.rows.allocated + this.rows.loaned + bytes;
+    // The newest hold is the floor; a release clears it only while it is still that hold (by
+    // identity: two holds may have equal floors, and an older one's release must not clear it).
+    const hold = {};
     this.#rowWait = floor;
+    this.#rowWaitHold = hold;
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      if (this.#rowWait === floor) this.#rowWait = 0;
+      if (this.#rowWaitHold === hold) {
+        this.#rowWait = 0;
+        this.#rowWaitHold = null;
+      }
       this.#changed?.();
     };
   }

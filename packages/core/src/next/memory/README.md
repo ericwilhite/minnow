@@ -446,7 +446,16 @@ waits for the rest as an ordinary admission carrying its statement's holdings
 connection's finite holdings release, never refused part way. While it waits, the row credit it
 already holds stays (`WriteCredits.holdRowsWhileWaiting`, a floor like a prepared step's): the
 governor's reclaim for that very admission would otherwise return it, and the step would ask
-again forever. A transaction reserves one state
+again forever. That floor is the step's hold, from `admit` to its last allocation
+(`EngineHooks.stepStored`, called once the step has stored its rows or failed), not only while it
+waits: the drain that serves the wait may serve a request queued behind it in the same pass, and
+that request's reclaim took back the rows just granted, so the step was refused part way (53200,
+"0 available") although it completes alone (R* PR 3a). Before relief has run, the hold covers only
+the idle row credit already held (the full need would count the rows of the memtable relief is
+about to flush beside the step's in the writer's minimum, and refuse its metadata minimum as
+above the cap); once relief has run, the step's full need. A wait refreshes it each round. One
+floor stands at a time, the newest hold's: a release clears it only while it is still that hold,
+by identity. A transaction reserves one state
 pin for each undo it records that republishes the writer's state (a memtable freeze, a table it
 created, a table it staged), funded before the step that records it, so a rollback never needs
 memory, whatever snapshots keep the states it replaces. A step that would wait for a running

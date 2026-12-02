@@ -3406,19 +3406,83 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * `MemtableMemoryError` when nothing more can be freed.
    */
   admit(bytes: number, growth?: () => number, wait?: RowsWait): MaybePromise<void> {
-    const prepared = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings);
-    const admitted =
-      prepared instanceof Promise
-        ? this.#admitAfterMinimum(prepared, bytes, growth)
-        : this.#admitRows(bytes, growth);
+    // The step's rows are held from here to its last allocation (`stepStored`): a growth its
+    // relief or its wait is granted lands in the row account, and the drain that granted it may
+    // serve a queued admission whose reclaim would take them back before the append (G1). Until
+    // relief has run, only the idle credit already held: the full need would count the rows of a
+    // memtable relief is about to flush beside the step's, in the writer's minimum, and refuse
+    // the metadata minimum as above the cap.
+    this.#holdStep(bytes, growth, true);
+    let admitted: MaybePromise<void>;
+    try {
+      const prepared = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings);
+      admitted =
+        prepared instanceof Promise
+          ? this.#admitAfterMinimum(prepared, bytes, growth)
+          : this.#heldRows(bytes, growth);
+    } catch (error) {
+      this.stepStored();
+      throw error;
+    }
     // Relief could not free enough: with the statement's holdings, wait for the rest in the
     // governor rather than refuse (a finite holder, another connection's read, may hold it).
     const holdings = wait?.holdings;
-    if (holdings === undefined || !(admitted instanceof Promise)) return admitted;
-    return admitted.catch((error: unknown) => {
-      if (!(error instanceof MemtableMemoryError)) throw error;
-      return this.#waitForRows(bytes, growth, holdings, wait?.signal);
-    });
+    if (!(admitted instanceof Promise)) {
+      this.#holdStep(bytes, growth);
+      return admitted;
+    }
+    const waited =
+      holdings === undefined
+        ? admitted
+        : admitted.catch((error: unknown) => {
+            if (!(error instanceof MemtableMemoryError)) throw error;
+            return this.#waitForRows(bytes, growth, holdings, wait?.signal);
+          });
+    return waited.then(
+      () => {
+        // Its need again, as the step will charge it after relief (`growth` is recomputed).
+        this.#holdStep(bytes, growth);
+      },
+      (error: unknown) => {
+        this.stepStored();
+        throw error;
+      },
+    );
+  }
+
+  /**
+   * The admitted step's rows, kept from reclaim until it has stored them (`stepStored`): between
+   * the admission and the append, a queued admission's reclaim took them back, and the step was
+   * refused part way for rows it had been admitted (R* PR 3a, G1).
+   */
+  #stepHold: (() => void) | null = null;
+
+  #holdStep(bytes: number, growth: (() => number) | undefined, heldOnly = false): void {
+    let need = bytes + (growth?.() ?? 0);
+    if (heldOnly) {
+      const rows = this.#credits.rows;
+      need = Math.min(need, Math.max(0, rows.held - rows.allocated - rows.loaned));
+    }
+    const previous = this.#stepHold;
+    this.#stepHold = this.#credits.holdRowsWhileWaiting(need);
+    previous?.();
+  }
+
+  /** The step's rows once relief has run: its full need held, then funded (`#admitRows`). */
+  #heldRows(bytes: number, growth?: () => number): MaybePromise<void> {
+    this.#holdStep(bytes, growth);
+    return this.#admitRows(bytes, growth);
+  }
+
+  /** Test observation only: an admitted step's rows are held (`admit` to `stepStored`). */
+  get stepHeld(): boolean {
+    return this.#stepHold !== null;
+  }
+
+  stepStored(): void {
+    const release = this.#stepHold;
+    this.#stepHold = null;
+    release?.();
   }
 
   /**
@@ -3438,9 +3502,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ) {
     const governor = this.#credits.governor;
     this.maintenance.rowWaits += 1;
-    let keep: (() => void) | null = null;
     const guard = retryGuard("write path memtable wait");
-    try {
+    {
       for (;;) {
         signal?.throwIfAborted();
         this.#check();
@@ -3448,10 +3511,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (this.#headroom(need)) return;
         // Progress: the free row credit it reached (it rises as the waits are served).
         guard.round(this.#grant.held - this.#grant.allocated);
-        // The rows it holds stay while it waits: reclaim for this very admission must not return
-        // them (it did, and the step asked again forever).
-        keep?.();
-        keep = this.#credits.holdRowsWhileWaiting(need);
+        // The rows it holds stay while it waits, and after, until it stores them (the step's
+        // hold, `admit`): reclaim for this very admission must not return them (it did, and the
+        // step asked again forever), nor a later admission's before the append (G1).
+        const previous = this.#stepHold;
+        this.#stepHold = this.#credits.holdRowsWhileWaiting(need);
+        previous?.();
         const deficit = need - (this.#grant.held - this.#grant.allocated);
         const [credit] = await governor.admitGroup({
           label: "write path memtable",
@@ -3470,8 +3535,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
           credit?.close();
         }
       }
-    } finally {
-      keep?.();
     }
   }
 
@@ -3515,7 +3578,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #admitAfterMinimum(prepared: Promise<void>, bytes: number, growth?: () => number): Promise<void> {
-    return prepared.then(() => this.#admitRows(bytes, growth));
+    return prepared.then(() => this.#heldRows(bytes, growth));
   }
 
   #admitRows(bytes: number, growth?: () => number, signal?: AbortSignal): MaybePromise<void> {

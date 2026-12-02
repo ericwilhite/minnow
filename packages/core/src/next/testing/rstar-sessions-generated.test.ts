@@ -18,9 +18,10 @@
  * prepared grants put it in the session tier) waits, and a flush of the writer held writing its
  * groups through A's setup and step (running writer work, in a world of four-row memtables; it
  * ends on its own once A's step is sent, or after 400 ms). Each settles: served or refused typed;
- * C is served once A ends; every writer completes, or meets the write path's memtable refusal
- * that R* PR 3 removes (at these caps every one does beside B, so none reaches the turnstile here:
- * memory/rstar-ordering.test.ts holds the turnstile beside a holding request).
+ * C is served once A ends; every writer completes. Until R* PR 3a (a write step keeps the rows it
+ * was admitted until it has stored them) a writer here, and A's write step, could meet the write
+ * path's memtable refusal beside B: the one declared exception, now gone (memory/rstar-ordering.test.ts
+ * holds the turnstile beside a holding request).
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -73,9 +74,8 @@ const history: fc.Arbitrary<History> = fc
   .map((h) => (h.a === "writable" && h.writers ? { ...h, writers: false } : h));
 
 /**
- * A refusal: "53200", or "53200 memtable" for the write path's own memtable step (design note §7:
- * the fresh memtable and staging charges a writer-turn step does not fund yet; R* PR 3 funds the
- * whole step).
+ * A refusal: "53200", or "53200 memtable" for the write path's own memtable step, named apart so a
+ * failure says which (R* PR 3a removed it beside B: a step keeps the rows it was admitted).
  */
 const describe = (error: unknown) => {
   const e = error as { name?: string; sqlState?: string; message?: string };
@@ -319,17 +319,13 @@ for (const seed of seedsFor("next-rstar-sessions", [0x72a1, 0x72a2]))
         // C asks what B asks: once A has ended it is served, as B is when not cancelled.
         if (beside.c !== null && (beside.b === "served" || beside.b === "cancelled"))
           expect(beside.c, `${context}: C served once A ends`).toBe("served");
-        // Every writer completes, except the write path's own memtable step refused early (§7,
-        // R* PR 3's, as A's step above).
+        // Every writer completes.
         for (const written of beside.written)
-          if (written === "53200 memtable") reach.reach("early memtable refusal (PR 3)");
-          else expect(written, `${context}: every writer completes`).toBe("served");
-        // Completes alone ⇒ completes beside B. Except the write path's own memtable step
-        // refused early (§7, R* PR 3's): stated in the commit's Limits, and reached below so a
-        // run that never meets it says so.
-        if (alone.step === "served" && beside.step === "53200 memtable")
-          reach.reach("early memtable refusal (PR 3)");
-        else if (alone.step === "served")
+          expect(written, `${context}: every writer completes`).toBe("served");
+        if (beside.writersBesideB && beside.written.length > 0)
+          reach.reach("writers served beside a waiting B");
+        // Completes alone ⇒ completes beside B (the write path's memtable step too, since R* PR 3a).
+        if (alone.step === "served")
           expect(beside.step, `${context}: completes beside B as it does alone`).toBe("served");
         reach.reach(h.a === "writable" ? "writable transaction" : "read-only transaction");
         if (beside.bQueued) reach.reach(`B waits for ${h.b}` as const);

@@ -178,6 +178,8 @@ export interface EngineHooks {
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
   admit(bytes: number, growth?: () => number, wait?: RowsWait): MaybePromise<void>;
+  /** The step `admit` funded has made its last allocation, or failed: its rows' hold ends. */
+  stepStored?(): void;
   /** Reserves a state pin for a rollback's republication before an undo that needs one may be
    * recorded (a memtable freeze, a table created): its rollback never needs memory. */
   reserveRollback?(): void;
@@ -2186,8 +2188,10 @@ export class TableWriterImpl implements TableWriter {
           // the live memtable, and the next commit there restamps them as its own (#86 r3
           // review: rolled-back rows became durable with an unrelated commit).
           () =>
-            this.statement.guard(() =>
-              this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+            this.#stored(() =>
+              this.statement.guard(() =>
+                this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+              ),
             ),
         );
     }
@@ -2215,14 +2219,36 @@ export class TableWriterImpl implements TableWriter {
               this.statement.memoryWait(),
             ),
             () =>
-              this.statement.guard(() =>
-                this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+              this.#stored(() =>
+                this.statement.guard(() =>
+                  this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+                ),
               ),
           );
           if (pending instanceof Promise) return pending.then(next);
         }
       });
     return next();
+  }
+
+  /** Runs an admitted step and ends its hold once it has stored its rows or failed
+   * (`EngineHooks.stepStored`). */
+  #stored(step: () => MaybePromise<void>): MaybePromise<void> {
+    const hooks = this.statement.tx.hooks;
+    let result: MaybePromise<void>;
+    try {
+      result = step();
+    } catch (error) {
+      hooks.stepStored?.();
+      throw error;
+    }
+    if (!(result instanceof Promise)) {
+      hooks.stepStored?.();
+      return result;
+    }
+    return result.finally(() => {
+      hooks.stepStored?.();
+    });
   }
 
   #inputBytes(vector: Vector, plan: RowPlan): number {
