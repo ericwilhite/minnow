@@ -44,6 +44,7 @@ import { OwnedAdminReply } from "./admin-reply.js";
 import { RequestExpiredError, SessionLostError, DatabaseReplacedError } from "../errors.js";
 import { LIVENESS_IDLE_RELEASE_MS } from "./election.js";
 import { beginTask } from "../exec/pipeline.js";
+import { untilAborted } from "../task.js";
 import { QueryCancelledError } from "../exec/errors.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
@@ -415,8 +416,19 @@ class Connection {
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
-  readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
+  readonly #queued = new Map<
+    number,
+    {
+      cancelled: boolean;
+      close: boolean;
+      /** Answered at its cancel (`#cancel`): the queue then skips it without a second reply. */
+      answered: boolean;
+      readonly answer: (close: boolean) => void;
+    }
+  >();
   readonly #streams = new Map<number, Stream>();
+  /** Finished runs whose cleanup is still running (`#retire`). */
+  readonly #retiring = new Set<Promise<unknown>>();
   readonly #live = new Map<number, LiveHandle>();
   readonly #inspectionReplies = new Map<
     number,
@@ -922,7 +934,14 @@ class Connection {
     const unblock = (): void => {
       if (blocks) slot.blocking--;
     };
-    const queued = { cancelled: false, close: false };
+    const queued = {
+      cancelled: false,
+      close: false,
+      answered: false,
+      answer: (close: boolean) => {
+        this.#answerCancelledBeforeStart(request, slot, close);
+      },
+    };
     this.#queued.set(request.seq, queued);
     // A read that bypassed the queue was issued before this request: whatever this is (BEGIN,
     // DDL, another write), it waits for those reads to settle, as strict order would have made it.
@@ -933,7 +952,7 @@ class Connection {
       // Cancelled while it waited behind its session: never admitted, never run.
       if (queued.cancelled) {
         unblock();
-        this.#answerCancelledBeforeStart(request, slot, queued.close);
+        if (!queued.answered) this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
       let result: void | Promise<void>;
@@ -1754,9 +1773,13 @@ class Connection {
         const wait = engine.durable(frame.requiresLsn);
         if (wait !== null) {
           flush();
-          // Held in `pending` while it waits, so a failed wait releases it with the rest.
+          // Held in `pending` while it waits, so a failed wait releases it with the rest. The
+          // reader's cancel ends the wait (the append it waits on is another statement's, and goes
+          // on): its reply is not held behind another write's log append (#83 round 5 review,
+          // P2: a cancelled read stayed pending through 2,000 turns while a write's append was
+          // held).
           pending.push(frame);
-          await wait;
+          await untilAborted(wait, running.abort.signal);
           continue;
         }
         pending.push(frame);
@@ -1777,6 +1800,12 @@ class Connection {
         false,
         stream,
       );
+      // Delivered at once, and the session goes on; the connection drains only once the run's
+      // memory is back (`Run.cleaned`: a successful write may still be closing its RETURNING
+      // spool), so a close that waits for its connections resolves with nothing charged (#83
+      // round 5 review, P1: owner close after a 256-row INSERT … RETURNING resolved with
+      // 2,657,344 B charged and the run's cleanup pending).
+      this.#retire(run.cleaned);
     } catch (error) {
       stream.finished = true;
       // Frames already posted stay the client's to release; queued ones were never sent.
@@ -1945,6 +1974,14 @@ class Connection {
     if (queued !== undefined) {
       queued.cancelled = true;
       queued.close ||= close;
+      // Answered now: never admitted, it has nothing to wait for, and what runs ahead of it on
+      // its session (a paused cursor a consumer keeps open) may never end. Its place in the queue
+      // is skipped when reached (#83 round 5 review, P1: a cancelled INSERT, SELECT or COMMIT
+      // queued behind a paused cursor stayed pending until the cursor closed).
+      if (!queued.answered) {
+        queued.answered = true;
+        queued.answer(queued.close);
+      }
       return;
     }
     this.#releaseInspection(target);
@@ -2210,10 +2247,21 @@ class Connection {
     return this.#drainWait;
   }
 
+  /** Keeps the connection undrained until a finished run's cleanup settles (`isDrained`). */
+  #retire(cleaned: Promise<unknown>): void {
+    this.#retiring.add(cleaned);
+    const done = (): void => {
+      this.#retiring.delete(cleaned);
+      this.#checkDrained();
+    };
+    cleaned.then(done, done);
+  }
+
   get isDrained(): boolean {
     return (
       this.#state === "closed" &&
       this.#running.size === 0 &&
+      this.#retiring.size === 0 &&
       this.#sessions.size === 0 &&
       this.#snapshotClosing === undefined
     );

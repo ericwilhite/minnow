@@ -258,7 +258,7 @@ import {
   type MergePlan,
   type MergePolicy,
 } from "./merge.js";
-import { taskClock, yieldTask } from "../task.js";
+import { taskClock, untilAborted, yieldTask } from "../task.js";
 import { GroupDirectory } from "./groups.js";
 import {
   GroupDeletes,
@@ -3098,6 +3098,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   async begin(options: BeginOptions = {}): Promise<TransactionImpl> {
     this.#check();
+    // Backpressure's waits end with the caller's cancel; the flush or merge it waited on goes on.
+    const signal = options.signal;
+    const waiting = <T>(work: Promise<T>): Promise<T> =>
+      signal === undefined ? work : untilAborted(work, signal);
     await this.#takeSlot("writer", options.signal);
     try {
       this.#check();
@@ -3118,7 +3122,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           break;
         const before = this.#flushProgress();
         this.#scheduleFlush();
-        await this.#flushes;
+        await waiting(this.#flushes);
         await yieldTask();
         this.#check();
         if (this.#flushProgress() === before) break;
@@ -3131,10 +3135,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       while (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns) {
         if (this.#nextMerge() === null) break;
         this.#scheduleMerge();
-        await this.#merges;
+        await waiting(this.#merges);
         await yieldTask();
         this.#check();
       }
+      // The last check before the transaction exists: a cancel during the waits above takes
+      // nothing (#83 round 5 review, P1: a BEGIN cancelled while merges held writers back was
+      // answered with success once they ended, and left the session writable).
+      options.signal?.throwIfAborted();
     } catch (error) {
       this.#claimed = false;
       this.#reclaimable();
