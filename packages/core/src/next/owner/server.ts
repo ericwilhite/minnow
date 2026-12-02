@@ -1,4 +1,5 @@
 import { ownedController, ownedSignal } from "../signals.js";
+import { ctasReplaySummary } from "../lower/create.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -1256,6 +1257,10 @@ class Connection {
     }
     let rows = 0;
     for (const value of Object.values(counts)) rows += value;
+    // A CREATE TABLE AS answers from its text and recorded counts: planned now, its target exists
+    // (42P07, or an IF NOT EXISTS skip) and the plan says nothing of what it did (#87 review).
+    const text = request.t === "statement" ? (request.text ?? planned?.text ?? null) : null;
+    const ctas = text === null ? null : ctasReplaySummary(text, counts);
     this.post({
       t: "done",
       seq: request.seq,
@@ -1263,8 +1268,10 @@ class Connection {
       frames: [],
       summary: {
         command:
-          planned?.lowered.command ?? (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
-        rowCount: rows,
+          ctas?.command ??
+          planned?.lowered.command ??
+          (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
+        rowCount: ctas === null ? rows : ctas.rowCount,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
         replayed: true,

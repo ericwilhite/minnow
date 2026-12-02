@@ -18,7 +18,7 @@ import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import { samePhysicalType } from "../types.js";
 import { ParameterTypes } from "./coerce.js";
-import { descriptorOf, lowerDdl, tableInput } from "./ddl.js";
+import { descriptorOf, lowerDdl, relationExists, tableInput } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
@@ -565,13 +565,23 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       // PostgreSQL's tag: `SELECT n` when the query runs, `CREATE TABLE AS` when it does not
       // (WITH NO DATA, or IF NOT EXISTS over an existing table).
       const skipped = { ...base, command: "CREATE TABLE AS" };
-      if (context.catalog.tableByName(statement.table) !== undefined) {
+      // The query is analysed first, as PostgreSQL analyses it before it looks for the target:
+      // an invalid query is refused even when IF NOT EXISTS would skip.
+      // The parser counts the statement's placeholders on the statement, not its nested query.
+      const plan = planning(
+        Math.max(placeholderCount(statement), placeholderCount(statement.query)),
+        context,
+        text,
+      );
+      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
+      const parameters = plan.state.parameters.settled();
+      // Any relation of that name (a table, view, index or sequence) is the target PostgreSQL
+      // finds: IF NOT EXISTS skips, otherwise 42P07.
+      if (relationExists(context.catalog, statement.table)) {
         if (statement.ifNotExists === true)
-          return { ...skipped, kind: "ddl", parameters: [], change: null, followUp: null };
+          return { ...skipped, kind: "ddl", parameters, change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
-      const plan = planning(placeholderCount(statement.query), context, text);
-      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
       // The query's output names, as a SELECT reports them: repeated names keep their spelling
       // (the parser numbers them `a_2` internally), so a repeat is refused below, as in PostgreSQL.
       const columns = block.columns.map((column) => ({
@@ -603,7 +613,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       return {
         ...(noData ? skipped : base),
         kind: "ddl",
-        parameters: [],
+        parameters,
         change,
         rowLocking: noData ? "none" : rowLockIntent(plan.builder.rowLocking),
         followUp: noData
@@ -611,7 +621,9 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           : insertSelectText(
               statement.table,
               columns.map((column) => column.name),
-              ctasQueryText(source),
+              statement.queryStart === undefined
+                ? ctasQueryText(source)
+                : source.slice(statement.queryStart).replace(/;\s*$/u, ""),
             ),
       };
     }
@@ -627,6 +639,30 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
     }
   }
+}
+
+/**
+ * What a replayed CREATE TABLE AS answers (owner/server.ts `#replay`), from its text and the
+ * counts its commit recorded, never from today's catalog (where its target now exists): `SELECT n`
+ * when it copied n rows into its target, `CREATE TABLE AS` when it copied none (WITH NO DATA, or
+ * IF NOT EXISTS over an existing relation). Null for any other statement.
+ */
+export function ctasReplaySummary(
+  text: string,
+  counts: Readonly<Record<string, number>>,
+): { readonly command: string; readonly rowCount: number | null } | null {
+  const data = ctasDataClause(text);
+  let parsed: ReturnType<typeof parseAny>;
+  try {
+    parsed = parseAny(data === null ? text : text.slice(0, data.index));
+  } catch {
+    return null;
+  }
+  if ("query" in parsed || parsed.statement.kind !== "create-table-as") return null;
+  const copied = counts[parsed.statement.table];
+  return data?.noData !== true && copied !== undefined
+    ? { command: "SELECT", rowCount: copied }
+    : { command: "CREATE TABLE AS", rowCount: null };
 }
 
 export function createLowerer(): Lowerer {

@@ -12876,6 +12876,20 @@ export const TRUNCATE_STORAGE_REACH = [
 ] as const;
 
 /**
+ * A CREATE TABLE AS queued behind a writer resolves after it (next/testing/
+ * ctas-writer-turn-pglite.test.ts): the copy waited, the holder committed or rolled back, the
+ * source's names swapped, PostgreSQL's refusal matched, and the copy survived a reopen.
+ */
+export const CTAS_WRITER_TURN_REACH = [
+  "copy waited for the turn",
+  "after a committed change",
+  "after a rolled-back change",
+  "names swapped",
+  "refused as PostgreSQL refuses",
+  "reopened",
+] as const;
+
+/**
  * CREATE TABLE AS through the owner against PostgreSQL (next/testing/ctas-pglite.test.ts): each
  * transaction mode, data clause, existing target and fault reached with an outcome compared.
  */
@@ -12896,6 +12910,7 @@ export const CTAS_PGLITE_REACH = [
   "cancelled after executing",
   "late cancel completes in a transaction",
   "memory refusal",
+  "startup refusal",
   "reopened",
 ] as const;
 
