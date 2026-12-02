@@ -18,13 +18,14 @@
  * kept the parameter type inferred before the holder and copied row 1 where PostgreSQL copies
  * row 2 (PostgreSQL types a parameter when it analyses the statement, after the holder).
  */
-import { PGlite } from "@electric-sql/pglite";
+import { PGlite, protocol } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createReach, CTAS_WRITER_TURN_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   COPY_PLANNED_BEFORE_THE_TURN,
+  NUMBER_VALUE_FOR_TEXT_PARAMETER,
   REAL_INTEGER_ARITHMETIC_IS_REAL,
   TEXT_VALUE_FOR_NUMERIC_PARAMETER,
 } from "./divergences.js";
@@ -64,6 +65,8 @@ const caseArb = fc.record({
   }),
   end: fc.constantFrom("COMMIT" as const, "ROLLBACK" as const),
   select: fc.constantFrom("*", "a, b", "a + 1 AS x"),
+  /** Sent as text, or run from a handle prepared before the holder began. */
+  via: fc.constantFrom("text" as const, "prepared" as const),
 });
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
 
@@ -116,17 +119,44 @@ const INITIAL = (c: Case) => [
       ]),
 ];
 
-/** PostgreSQL, serially: the holder's transaction, then the copy. */
+const failed = (error: unknown) =>
+  ({ ok: false, code: (error as { code?: string }).code ?? String(error) }) as const;
+const wire = (...messages: Uint8Array[]) => {
+  const out = new Uint8Array(messages.reduce((n, m) => n + m.length, 0));
+  let at = 0;
+  for (const m of messages) {
+    out.set(m, at);
+    at += m.length;
+  }
+  return out;
+};
+
+/**
+ * PostgreSQL, serially: the holder's transaction, then the copy. A prepared copy is a named Parse
+ * before the holder began, bound and executed after it: PostgreSQL re-analyses it then with the
+ * parameter types Parse fixed (plancache.c `RevalidateCachedQuery`, `plansource->param_types`).
+ */
 async function postgres(pg: PGlite, c: Case): Promise<Image> {
-  await pg.exec("DROP TABLE IF EXISTS copied, src");
+  await pg.exec("DEALLOCATE ALL; DROP TABLE IF EXISTS copied, src");
   for (const sql of INITIAL(c)) await pg.exec(sql);
+  const s = protocol.serialize;
+  if (c.via === "prepared")
+    try {
+      await pg.execProtocol(wire(s.parse({ name: "copy", text: COPY(c), types: [] }), s.sync()));
+    } catch (error) {
+      return failed(error);
+    }
   await pg.exec("BEGIN");
   for (const sql of holderScript(c)) await pg.exec(sql);
   await pg.exec(c.end);
   try {
-    await pg.query(COPY(c), params(c));
+    if (c.via === "text") await pg.query(COPY(c), params(c));
+    else
+      await pg.execProtocol(
+        wire(s.bind({ statement: "copy", values: params(c).map(String) }), s.execute({}), s.sync()),
+      );
   } catch (error) {
-    return { ok: false, code: (error as { code?: string }).code ?? String(error) };
+    return failed(error);
   }
   const attributes = await pg.query<{ name: string; type: string }>(
     "SELECT attname AS name, format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = 'copied'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
@@ -140,6 +170,20 @@ async function postgres(pg: PGlite, c: Case): Promise<Image> {
 }
 
 type Db = Awaited<ReturnType<typeof setup>>;
+type Handle = { readonly ok: true; readonly id: number } | { readonly ok: false; code: string };
+
+/** A handle for the copy, prepared now; or the code its Parse failed with. */
+const prepare = (client: ProtocolClient, c: Case): Promise<Handle> =>
+  client.prepare(COPY(c)).then(
+    (info) => ({ ok: true as const, id: info.id }),
+    (error: unknown) => ({
+      ok: false as const,
+      code: (error as { sqlState?: string }).sqlState ?? String(error),
+    }),
+  );
+/** The copy, as text or from its handle. */
+const run = (client: ProtocolClient, c: Case, handle: Handle | null) =>
+  handle?.ok === true ? client.execute(handle.id, params(c)) : client.query(COPY(c), params(c));
 
 /** The copy's outcome read back through `db`. */
 async function image(db: Db, answered: { ok: true } | { ok: false; code: string }): Promise<Image> {
@@ -177,11 +221,13 @@ async function serially(
     } catch (error) {
       before = (error as { sqlState?: string }).sqlState ?? String(error);
     }
+    const handle = c.via === "prepared" ? await prepare(db.client, c) : null;
+    if (handle !== null && !handle.ok) return { image: handle, before };
     await db.client.query("BEGIN");
     for (const sql of holderScript(c)) await db.client.query(sql);
     await db.client.query(c.end);
     return {
-      image: await image(db, await settle(db.client.query(COPY(c), params(c)))),
+      image: await image(db, await settle(run(db.client, c, handle))),
       before,
     };
   } finally {
@@ -191,8 +237,9 @@ async function serially(
 
 /**
  * next/'s serial outcome against PostgreSQL's: equal, or one registered entry explains the one
- * difference (divergences.ts), each matched narrowly. Two are known bugs awaiting their own fix
- * (TEXT_VALUE_FOR_NUMERIC_PARAMETER, REAL_INTEGER_ARITHMETIC_IS_REAL), not accepted divergences;
+ * difference (divergences.ts), each matched narrowly. Three are known bugs awaiting their own
+ * fix (TEXT_VALUE_FOR_NUMERIC_PARAMETER, its mirror NUMBER_VALUE_FOR_TEXT_PARAMETER,
+ * REAL_INTEGER_ARITHMETIC_IS_REAL), not accepted divergences;
  * COPY_PLANNED_BEFORE_THE_TURN waits for #69.
  */
 function agreesWithPostgres(c: Case, minnow: Image, pg: Image): string | null {
@@ -206,6 +253,20 @@ function agreesWithPostgres(c: Case, minnow: Image, pg: Image): string | null {
     minnow.code === "22023"
   )
     return TEXT_VALUE_FOR_NUMERIC_PARAMETER.id;
+  // NUMBER_VALUE_FOR_TEXT_PARAMETER: a copy sent as text, whose number (bound for the predicate
+  // column's original, numeric type) meets a parameter now inferred text: the holder swapped in a
+  // text column under that name.
+  if (
+    c.via === "text" &&
+    typeof params(c)[0] === "number" &&
+    c.types.includes("TEXT") &&
+    c.end === "COMMIT" &&
+    holderScript(c).some((sql) => sql.includes("RENAME COLUMN b TO a")) &&
+    !minnow.ok &&
+    minnow.code === "22023" &&
+    pg.ok
+  )
+    return NUMBER_VALUE_FOR_TEXT_PARAMETER.id;
   // REAL_INTEGER_ARITHMETIC_IS_REAL: the one expression column over a real is typed real where
   // PostgreSQL resolves real + integer to double precision; its values are PostgreSQL's rounded
   // to a real (float4).
@@ -261,12 +322,18 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
           });
           try {
             for (const sql of INITIAL(c)) await holder(sql);
+            const handle = c.via === "prepared" ? await prepare(other, c) : null;
+            if (handle !== null && !handle.ok) {
+              // Its Parse failed before the holder began: nothing is left to queue.
+              expect(handle, "refused at Parse as serially").toEqual(serial.image);
+              return;
+            }
             await holder("BEGIN");
             for (const sql of holderScript(c)) await holder(sql);
             waiting = false;
             // The copy is planned now, against the committed catalog, then waits for the turn.
             const early = { answered: false };
-            const copy = settle(other.query(COPY(c), params(c) as never)).then((result) => {
+            const copy = settle(run(other, c, handle)).then((result) => {
               if (!waiting) early.answered = true;
               return result;
             });
@@ -295,6 +362,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
               c.end === "COMMIT" ? "after a committed change" : "after a rolled-back change",
             );
             if (c.end === "COMMIT" && c.actions.includes("swap")) reach.reach("names swapped");
+            if (c.via === "prepared") reach.reach("prepared");
             if (c.predicate !== "none") {
               reach.reach("parameterized");
               if (
@@ -302,7 +370,11 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 holderScript(c).some((sql) => sql.includes("RENAME COLUMN b TO a")) &&
                 c.types[0] !== c.types[1]
               )
-                reach.reach("parameter type changed");
+                reach.reach(
+                  c.via === "prepared"
+                    ? "prepared, parameter type changed"
+                    : "parameter type changed",
+                );
             }
             if (actual.ok) {
               await db.changeOwner();
@@ -320,7 +392,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
         }),
         {
           seed,
-          numRuns: 24,
+          numRuns: 64,
           examples: [
             // The review's case.
             [
@@ -331,6 +403,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 actions: ["swap", "update"],
                 end: "COMMIT",
                 select: "*",
+                via: "text",
               },
             ],
             [
@@ -341,6 +414,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 actions: ["drop"],
                 end: "COMMIT",
                 select: "a, b",
+                via: "text",
               },
             ],
             [
@@ -351,6 +425,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 actions: ["swap"],
                 end: "ROLLBACK",
                 select: "*",
+                via: "text",
               },
             ],
             // #87 r2 review: a real and a double column swapped under a parameterized copy (row
@@ -368,6 +443,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 actions: ["swap"],
                 end: "COMMIT",
                 select: "*",
+                via: "text",
               },
             ],
             [
@@ -378,6 +454,23 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 actions: ["swap"],
                 end: "COMMIT",
                 select: "a, b",
+                via: "text",
+              },
+            ],
+            // #87 r4 review: the same swap under a handle prepared before the holder, run after
+            // it committed: PostgreSQL re-analyses with the type Parse fixed (real), row 1.
+            [
+              {
+                types: ["REAL", "DOUBLE PRECISION"],
+                rows: [
+                  [16777217, 16777216],
+                  [16777216, 16777217],
+                ],
+                predicate: "a",
+                actions: ["swap"],
+                end: "COMMIT",
+                select: "*",
+                via: "prepared",
               },
             ],
           ],

@@ -12888,6 +12888,8 @@ export const CTAS_WRITER_TURN_REACH = [
   "refused as PostgreSQL refuses",
   "parameterized",
   "parameter type changed",
+  "prepared",
+  "prepared, parameter type changed",
   "reopened",
 ] as const;
 

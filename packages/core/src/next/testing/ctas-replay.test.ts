@@ -13,6 +13,7 @@
 import { expect, it } from "vitest";
 import { setup, until } from "./live-runtime.test-support.js";
 import { raw } from "./owner-harness.js";
+import { mutationOwner } from "./mutation-owner.test-support.js";
 
 const CASES = [
   { sql: "CREATE TABLE one_row AS SELECT 1 AS i", command: "SELECT", rowCount: 1, rows: 1 },
@@ -194,6 +195,38 @@ it("a resent copy run from a prepared handle replays its original tag", async ()
     await db.close();
   }
 });
+
+for (const [sql, command, rowCount] of [
+  ["CREATE TABLE x AS SELECT 7 AS i", "SELECT", 1],
+  ["CREATE TABLE IF NOT EXISTS t AS SELECT 7 AS i", "CREATE TABLE AS", null],
+] as const)
+  it(`a prepared ${command} whose answer was lost replays it after a reconnect`, async () => {
+    // #87 r4 review: the client resends by handle to a new connection, where the handle does not
+    // exist; with no text the replay answered `STATEMENT n`. The resend carries the handle's SQL,
+    // the fallback the protocol defines (protocol.ts `StatementRequest.text`).
+    const f = await mutationOwner("direct", 0);
+    try {
+      await f.connect();
+      const { id } = await f.client.prepare(sql);
+      const done = () => f.packets.filter((m) => m.t === "done").length;
+      const before = done();
+      f.drop((m) => m.t === "done" || m.t === "error");
+      const pending = f.client.execute(id);
+      await until(() => done() > before); // It committed; only its answer was lost.
+      const target = command === "SELECT" ? "x" : "t";
+      await f.core.execute(`DROP TABLE ${target}`);
+      f.drop(null);
+      await f.reconnect();
+      expect((await pending).summary, "the original answer").toMatchObject({
+        command,
+        rowCount,
+        replayed: true,
+      });
+      expect(f.core.harness.path.catalog.tableByName(target), "no new effect").toBeUndefined();
+    } finally {
+      await f.close();
+    }
+  });
 
 it("a copy resent inside its transaction replays its own count", async () => {
   const db = await setup();

@@ -464,8 +464,15 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
-  plan(text: string, catalog: CatalogView = this.#options.writePath.catalog): PlannedStatement {
-    const context = this.#context(catalog);
+  plan(
+    text: string,
+    catalog: CatalogView = this.#options.writePath.catalog,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    const context =
+      parameterTypes === undefined
+        ? this.#context(catalog)
+        : { ...this.#context(catalog), parameterTypes };
     const prefix = `${String(catalog.version)}\u0000${JSON.stringify(context.parameterTypes ?? [])}\u0000`;
     const parameterized = this.#options.planner.parameterize(text);
     if (parameterized !== null) {
@@ -813,18 +820,20 @@ class ComposedSession implements EngineSession {
   }
 
   /** Plans only: a statement takes the snapshot when it runs (`#guard`, `statementFailed`). */
-  plan(text: string): PlannedStatement {
+  plan(text: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement {
     const catalog = this.#catalog();
     // A transaction whose DDL moved its catalog past the committed one plans privately: another
     // transaction could reach the same version number with different contents.
     if (this.#tx === null || catalog.version === this.#writePath().catalog.version)
-      return this.#engine.plan(text, catalog);
+      return this.#engine.plan(text, catalog, parameterTypes);
     const cache = (this.#privatePlans ??= this.#engine.privatePlans());
-    const cached = cache.get(text);
+    const key =
+      parameterTypes === undefined ? text : `${JSON.stringify(parameterTypes)}\u0000${text}`;
+    const cached = cache.get(key);
     if (cached?.catalogVersion === catalog.version) return cached;
-    if (cached !== undefined) cache.delete(text);
-    const planned = this.#engine.lower(text, catalog);
-    cache.set(text, planned);
+    if (cached !== undefined) cache.delete(key);
+    const planned = this.#engine.lower(text, catalog, parameterTypes);
+    cache.set(key, planned);
     return planned;
   }
 

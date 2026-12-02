@@ -176,9 +176,11 @@ export interface EngineSession {
   /**
    * Plans `text` against that catalog. Plans of committed catalogs are shared across sessions;
    * plans against a transaction's uncommitted schema stay private to the session and are dropped
-   * when the transaction ends or rolls back to a savepoint.
+   * when the transaction ends or rolls back to a savepoint. `parameterTypes` fixes the
+   * parameters' types, as a prepared statement's re-analysis keeps them (PostgreSQL
+   * `plancache.c`); without it they are inferred.
    */
-  plan(text: string): PlannedStatement;
+  plan(text: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement;
   /**
    * An admitted statement failed to plan (`text`'s lowering threw): it takes the open
    * transaction's snapshot as PostgreSQL's would once the text raw-parsed, by its first words
