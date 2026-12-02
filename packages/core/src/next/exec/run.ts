@@ -443,7 +443,7 @@ export class QueryRuntime {
       if (this.#closed) throw new QueryCancelledError();
       if (!table.prepareRead) return;
       if (this.plan.root.op !== "modify" && (table.segmentCount ?? table.segments.length) === 1) {
-        const installed = this.#retainWhole(tableId, table);
+        const installed = this.#retainWhole(tableId, table, true);
         if (installed instanceof Promise)
           return installed.then((done) => {
             if (done) changed = true;
@@ -539,8 +539,16 @@ export class QueryRuntime {
    * UNION held twelve; round 6, P2: charged 804 B, an installed two-column recipe kept 1,988 B, a
    * published one 4,325 B; round 8: a runtime's first recipe, `RECIPE_RUNTIME_BYTES` more. False
    * when the table gives no recipe.
+   *
+   * `wait` (the over-cap retry): the recipe is the read's own need there, not bytes it could do
+   * without, so when its grant is not there at once it is admitted through the preparation
+   * facade, which waits like main's retry (holding nothing, or refused at once with 53200 when it
+   * could never be served beside what the statement keeps). #82 round 8 review, P1: declined
+   * there, a read another statement had just crowded was sized for the worst case (about 30 MB
+   * for a one-row key) and refused at once where main waited and served it (#77's R* sessions
+   * generator, seeds 29345 and 29346; 4 of 32 staggered reads served at 3.58 MB, main 32).
    */
-  #retainWhole(tableId: number, table: TableSnapshot): MaybePromise<boolean> {
+  #retainWhole(tableId: number, table: TableSnapshot, wait = false): MaybePromise<boolean> {
     const options = {
       label: `query#${String(this.request.queryId)}/source-recipe`,
       // What the recipe keeps (the table's own price: physical columns, or a published
@@ -580,11 +588,13 @@ export class QueryRuntime {
         throw error;
       }
     };
-    // Retention is opportunistic: its grant is taken only when it is there at once; otherwise
-    // the read takes main's path, never waiting for it (#82 round 6 review, P1: a writable
-    // transaction waited on its own first recipe grant with 803 B free, where main returned).
+    // Up-front retention is opportunistic: its grant is taken only when it is there at once;
+    // otherwise the read takes main's path, never waiting for it (#82 round 6 review, P1: a
+    // writable transaction waited on its own first recipe grant with 803 B free, where main
+    // returned). The over-cap retry waits for it (`wait`).
     const grant = this.governor.tryAdmit(options);
-    return grant === null ? false : bind(grant);
+    if (grant !== null) return bind(grant);
+    return wait ? this.governor.admit({ ...options, signal: this.signal }).then(bind) : false;
   }
 
   retainSourceRow(tableId: number, locator: number): MaybePromise<boolean> {

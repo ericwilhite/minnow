@@ -6415,6 +6415,10 @@ export const RETAINED_KEY_ADMISSION_REACH = [
   "fanout charged",
   "retention lowered the need",
   "retention needed no more",
+  // #82 round 8 review (P1): copies of the read 0 and 1 ms apart take turns, each served.
+  "staggered 0 ms apart",
+  "staggered 1 ms apart",
+  "staggered reads took turns",
 ] as const;
 
 export const RETAINED_KEY_READ_REACH = [

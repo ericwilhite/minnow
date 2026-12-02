@@ -38,7 +38,13 @@ async function heap(): Promise<number> {
 }
 
 const RECIPES = 1024;
-/** A charge may exceed what is kept by this factor: V8's layout between builds. */
+/**
+ * A charge may exceed what is kept by this factor: V8's layout between builds. It bounds the
+ * charge against the highest round, not the median: on Node 22 (the oldest supported) what a
+ * recipe keeps falls in two modes about 800 B apart (rounds 1,453, 1,464, 1,478 and 2,264 B at
+ * 32 columns, CI run 46890131048), so a median between them is no measure of what one may keep,
+ * while a charge twice what it keeps still exceeds the highest.
+ */
 const SLACK = 1.1;
 
 type Schema = "as written" | "columns dropped" | "columns added";
@@ -111,13 +117,14 @@ for (const columns of [2, 32, 128])
           }
           kept.sort((a, b) => a - b);
           const median = ((kept[1] ?? 0) + (kept[2] ?? 0)) / 2;
+          const highest = kept.at(-1) ?? 0;
           const rounds = kept.map((k) => k.toFixed(0)).join(", ");
           expect(median, "an installed recipe keeps something").toBeGreaterThan(0);
           expect(held, `charged at least what one keeps (rounds ${rounds})`).toBeGreaterThanOrEqual(
             median,
           );
           expect(held, `and not far above it (rounds ${rounds})`).toBeLessThanOrEqual(
-            median * SLACK,
+            highest * SLACK,
           );
         } finally {
           reader?.release();
@@ -277,7 +284,10 @@ for (const published of [false, true])
         median,
       );
       // Each runtime pays its first recipe's stores: not far above what it keeps.
-      expect(held, `and not far above it (rounds ${rounds})`).toBeLessThanOrEqual(median * 1.25);
+      // Against the highest round, as above (`SLACK`): Node 22 keeps in two modes.
+      expect(held, `and not far above it (rounds ${rounds})`).toBeLessThanOrEqual(
+        (kept.at(-1) ?? 0) * 1.25,
+      );
     } finally {
       for (const pin of pins) pin.release();
       await core.close();

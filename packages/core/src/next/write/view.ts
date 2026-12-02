@@ -790,9 +790,13 @@ export class TableSnapshotImpl implements TableSnapshot {
   readonly schemaVersion: number;
   readonly columns: readonly ColumnDef[];
   #segments: readonly Segment[] | null = null;
-  /** Wrappers built one at a time (`segmentAt`), reused by the list when it is built. */
-  readonly #built = new Map<number, Segment>();
-  readonly #columnIndex: ReadonlyMap<number, number>;
+  /**
+   * Wrappers built one at a time (`segmentAt`), reused by the list when it is built. Made on first
+   * use, as the column index is: a view that only quotes a recipe and declines (a stored key read's
+   * `retainSourceRow`) builds neither (#82 round 8 review: 100k stored point reads, +3%).
+   */
+  #built: Map<number, Segment> | null = null;
+  #columnIndex: ReadonlyMap<number, number> | null = null;
 
   constructor(
     readonly snapshot: SnapshotImpl,
@@ -803,7 +807,6 @@ export class TableSnapshotImpl implements TableSnapshot {
     this.tableId = def.id;
     this.schemaVersion = def.schemaVersion;
     this.columns = def.columns;
-    this.#columnIndex = columnIndex(def);
   }
 
   /**
@@ -836,15 +839,15 @@ export class TableSnapshotImpl implements TableSnapshot {
     this.snapshot.checkRead();
     const listed = this.#segments?.[index];
     if (listed !== undefined) return listed;
-    const built = this.#built.get(index);
+    const built = this.#built?.get(index);
     if (built !== undefined) return built;
     // A reader past a few segments is walking the table: it gets the list, which keeps those
     // already built, as main's did, and no second index of them (#82 round 6 review, P2: a full
     // scan over 2,048 groups grew a map of all 2,048 wrappers per view, 492-500 KB against
     // 465 KB for the list).
-    if (this.#built.size >= SPARSE_SEGMENTS) return this.segments[index];
+    if ((this.#built?.size ?? 0) >= SPARSE_SEGMENTS) return this.segments[index];
     const segment = this.#make(index);
-    if (segment !== undefined) this.#built.set(index, segment);
+    if (segment !== undefined) (this.#built ??= new Map()).set(index, segment);
     return segment;
   }
 
@@ -896,8 +899,8 @@ export class TableSnapshotImpl implements TableSnapshot {
     // second index of them (#82 round 5 review, P2: a dense build filled and dropped a map the
     // size of the directory, 57 KB at 2,048 groups, uncharged).
     for (let index = 0; index < total; index++)
-      segments.push(need(this.#built.get(index) ?? this.#make(index)));
-    this.#built.clear();
+      segments.push(need(this.#built?.get(index) ?? this.#make(index)));
+    this.#built = null;
     return segments;
   }
 
@@ -1105,12 +1108,12 @@ export class TableSnapshotImpl implements TableSnapshot {
   }
 
   column(columnId: number): ColumnDef | undefined {
-    const index = this.#columnIndex.get(columnId);
+    const index = (this.#columnIndex ??= columnIndex(this.def)).get(columnId);
     return index === undefined ? undefined : this.columns[index];
   }
 
   columnIndex(columnId: number): number {
-    const index = this.#columnIndex.get(columnId);
+    const index = (this.#columnIndex ??= columnIndex(this.def)).get(columnId);
     if (index === undefined)
       throw new RangeError(`Table ${String(this.tableId)} has no column ${String(columnId)}`);
     return index;

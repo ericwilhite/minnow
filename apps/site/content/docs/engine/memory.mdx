@@ -182,11 +182,14 @@ number of stored groups. A key whose memory has already been written to a stored
 nothing, and nothing is built for it. The chunk itself stays charged to the writer, also when the writer publishes it
 while the read runs: publication then lends the chunk until the read ends. A read whose keys
 span chunks or stored groups, or a table read by several parts of the query, sizes as before. A
-table with a single segment is retained whole, charged what that keeps: about 2.3 KB for a
-two-column table, plus 8 bytes a column, or about 4.6 KB once its memory has been written to a
-stored group. Retention is opportunistic. A read retains only when the memory for it is free at
-once, and never waits for it: otherwise it reads as it would without retention. Because the
-whole recipe is now charged, such a read can need about 2.3 KB more than it did, and within that
+table with a single segment is retained whole, charged what that keeps: about 2.4 KB for a
+two-column table, plus 8 bytes a column, or about 4.7 KB once its memory has been written to a
+stored group. Retaining a key's chunk up front is opportunistic. A read retains it only when the
+memory for it is free at once, and never waits for it: otherwise it reads as it would without
+retention. A read sized over the cap is retried with its single-segment table retained whole, as
+before. That retention is what the read needs, so it waits its turn for the memory like the rest
+of the read, and a read another has just crowded is served once that one is done. Because the
+whole recipe is now charged, such a read can need about 2.4 KB more than it did, and within that
 much of the cap it is refused at once with 53200 rather than served. What a read retained goes
 when the part of the query that read it is done, so a later phase, such as an aggregate's, does
 not keep it, unless a later part of the query reads the same table again. A

@@ -26,11 +26,17 @@
  * admission, and retained a one-segment table whole at no charge; here the retry builds no list
  * (`residentSegmentCount`), and a whole one-segment recipe is charged its measured size
  * (`wholeRecipeBytes` and the runtime's `RECIPE_INSTALL_BYTES`, and for a runtime's first recipe
- * `RECIPE_RUNTIME_BYTES`: about 2,324 B installed at two columns; #82 round 5 review, P2, round 6
+ * `RECIPE_RUNTIME_BYTES`: about 2,388 B installed at two columns; #82 round 5 review, P2, round 6
  * review, P2, and round 8). The property compares
  * funded sizings; matching main's under-count is not the goal (the lead's ruling on #82 round 4).
  * The fanout shape reads twelve one-segment tables in one query, so twelve whole recipes are
  * charged at once, and every recipe asks at least the object floor plus 8 B a column.
+ *
+ * Staggered contention (#82 round 8 review, P1): copies of the read started 0 or 1 ms apart on
+ * one governor, at caps just above the smallest that fits one, take turns and are each served.
+ * The over-cap retry's whole recipe is the read's own need, so it waits like main's retry; tried
+ * only, a read that another had just crowded was sized for the worst case (about 30 MB for a
+ * one-row key) and refused at once (4 of 32 served at 3.58 MB, main 32 of 32).
  */
 import fc from "fast-check";
 import { afterAll, expect, it, vi } from "vitest";
@@ -75,6 +81,8 @@ interface Case {
   readonly room: number;
   /** Whose holding leaves `room`: the read's writer's, or another statement's. */
   readonly holder: "writer" | "other";
+  /** Copies of the read started this many ms apart on one governor; null: none. */
+  readonly stagger: 0 | 1 | null;
 }
 
 /** A two-column whole recipe, and a one-memtable point recipe at two columns (exec/run.ts). */
@@ -99,38 +107,69 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
     fc.integer({ min: 0, max: 16_384 }),
   ),
   holder: fc.constantFrom<Case["holder"]>("writer", "other"),
+  stagger: fc.constantFrom<Case["stagger"]>(null, 0, 1),
 });
 
 /** The review's three one-row widths. */
-const PINNED: Array<[Case]> = [
-  ...[1, 1 << 20, 3 << 20].map((width): [Case] => [
-    { shape: "one row", width, form: "key", other: 0, room: 128, holder: "writer" },
-  ]),
-  // #82 round 4 review (P2): a mixed read beside 64 stored groups needed 16,640 B more than main
-  // (the retry funded a wrapper for every group).
-  [{ shape: "many groups", width: 3 << 20, form: "mixed", other: 0, room: 4096, holder: "writer" }],
-  // #82 round 5 review (P2): a 12-table UNION ALL held twelve whole-table recipes, uncharged.
-  [{ shape: "fanout", width: 64 << 10, form: "key", other: 0, room: 4096, holder: "writer" }],
-  // #82 round 6 review (P1s): a writer's read waited on its first recipe grant with 803 B free
-  // where main returned; an unselected 3 MiB row raised the smallest cap; an aggregate over the
-  // retained chunk needed more than main.
-  [{ shape: "one row", width: 1, form: "key", other: 0, room: WHOLE - 1, holder: "writer" }],
-  [{ shape: "chunks", width: 1, form: "in", other: 0, room: POINT - 1, holder: "writer" }],
-  [{ shape: "chunks", width: 1 << 20, form: "key", other: 3 << 20, room: POINT, holder: "writer" }],
+const PINNED: Array<[Case]> = (
   [
-    {
-      shape: "chunks",
-      width: 3 << 20,
-      form: "aggregate",
-      other: 1 << 20,
-      room: WHOLE,
-      holder: "writer",
-    },
-  ],
-  // Another statement's holding: a retention grant not there at once is not waited for.
-  [{ shape: "one row", width: 1, form: "key", other: 0, room: WHOLE - 1, holder: "other" }],
-  [{ shape: "chunks", width: 1, form: "key", other: 0, room: POINT - 1, holder: "other" }],
-];
+    ...[1, 1 << 20, 3 << 20].map((width): [Omit<Case, "stagger">] => [
+      { shape: "one row", width, form: "key", other: 0, room: 128, holder: "writer" },
+    ]),
+    // #82 round 4 review (P2): a mixed read beside 64 stored groups needed 16,640 B more than main
+    // (the retry funded a wrapper for every group).
+    [
+      {
+        shape: "many groups",
+        width: 3 << 20,
+        form: "mixed",
+        other: 0,
+        room: 4096,
+        holder: "writer",
+      },
+    ],
+    // #82 round 5 review (P2): a 12-table UNION ALL held twelve whole-table recipes, uncharged.
+    [{ shape: "fanout", width: 64 << 10, form: "key", other: 0, room: 4096, holder: "writer" }],
+    // #82 round 6 review (P1s): a writer's read waited on its first recipe grant with 803 B free
+    // where main returned; an unselected 3 MiB row raised the smallest cap; an aggregate over the
+    // retained chunk needed more than main.
+    [{ shape: "one row", width: 1, form: "key", other: 0, room: WHOLE - 1, holder: "writer" }],
+    [{ shape: "chunks", width: 1, form: "in", other: 0, room: POINT - 1, holder: "writer" }],
+    [
+      {
+        shape: "chunks",
+        width: 1 << 20,
+        form: "key",
+        other: 3 << 20,
+        room: POINT,
+        holder: "writer",
+      },
+    ],
+    [
+      {
+        shape: "chunks",
+        width: 3 << 20,
+        form: "aggregate",
+        other: 1 << 20,
+        room: WHOLE,
+        holder: "writer",
+      },
+    ],
+    // Another statement's holding: a retention grant not there at once is not waited for.
+    [{ shape: "one row", width: 1, form: "key", other: 0, room: WHOLE - 1, holder: "other" }],
+    [{ shape: "chunks", width: 1, form: "key", other: 0, room: POINT - 1, holder: "other" }],
+  ] as Array<[Omit<Case, "stagger">]>
+)
+  .map(([c]): [Case] => [{ ...c, stagger: null }])
+  .concat(
+    // #82 round 8 review (P1): one-row key reads 0 and 1 ms apart.
+    ([0, 1] as const).map((stagger): [Case] => [
+      { shape: "one row", width: 1, form: "key", other: 0, room: 4096, holder: "other", stagger },
+    ]),
+  );
+
+/** Copies of the read in a staggered wave. */
+const CONCURRENT = 6;
 
 /** Tables a "fanout" read unions (t and u1 … u11), each of one row. */
 const FANOUT = 12;
@@ -338,6 +377,47 @@ async function run(c: Case): Promise<void> {
       expect(smallestRecipe, "a source recipe asks at least its floor").toBeGreaterThanOrEqual(
         OBJECT_OVERHEAD_BYTES + 8 * 2,
       );
+    if (c.stagger !== null) {
+      // Copies of the read `stagger` ms apart, at caps where one fits and several do not at once:
+      // they take turns, and each is served.
+      for (const cap of [retaining + 4096, retaining + Math.floor(retaining / 4)]) {
+        const g = new Governor(cap);
+        governor = g;
+        const seen = { turns: false };
+        const watch = setInterval(() => {
+          const queued = g.queueLengths;
+          if (queued.admissions + queued.session > 0) seen.turns = true;
+        }, 0);
+        const outcomes = await Promise.all(
+          Array.from({ length: CONCURRENT }, async (_, i) => {
+            await new Promise((resolve) => setTimeout(resolve, i * (c.stagger ?? 0)));
+            try {
+              const rows = oracleRows(
+                (await core.execute(sql)) as Parameters<typeof oracleRows>[0],
+              );
+              expect(
+                rows.some((row) => row.v === value),
+                "the key's exact value",
+              ).toBe(true);
+              return "rows";
+            } catch (error) {
+              if (error instanceof GovernorStallError) return "waited";
+              expect(error, "a refusal is typed").toMatchObject({ sqlState: "53200" });
+              return "refused";
+            }
+          }),
+        ).finally(() => {
+          clearInterval(watch);
+        });
+        expect(g.usedBytes, `returned at ${String(cap)}`).toBe(0);
+        expect(
+          outcomes,
+          `${String(CONCURRENT)} reads ${String(c.stagger)} ms apart at ${String(cap)}, one fitting from ${String(retaining)}: each served`,
+        ).toEqual(Array.from({ length: CONCURRENT }, () => "rows"));
+        if (seen.turns) reach.reach("staggered reads took turns");
+      }
+      reach.reach(c.stagger === 0 ? "staggered 0 ms apart" : "staggered 1 ms apart");
+    }
     if (c.shape === "fanout") {
       // Every table's recipe charged, at the roomy cap: one admission a table.
       recipes = 0;
