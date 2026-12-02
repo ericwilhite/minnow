@@ -15,7 +15,9 @@
  * comment inside the real clause does not break it. Generated: each statement form (with WITH
  * DATA, WITH NO DATA, or neither; a TEMP header or not; IF NOT EXISTS or not), a line, block or
  * nested block comment (its text plain or a fake `WITH NO DATA`) or bare leading whitespace, in
- * every gap between tokens and before and after the statement.
+ * every gap between tokens and before and after the statement; and the query ending in a token
+ * that spells the clause without being it (a string, escape string, dollar-quoted string or
+ * quoted name).
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -211,13 +213,27 @@ const COMMENTS = [
   { kind: "leading whitespace", fake: false, text: "\n    " },
 ] as const;
 
+/**
+ * The query's last tokens spell the clause in a token that is not one (#87 r6: the clause is read
+ * from tokens, never from text): a string literal, an escape string, a dollar-quoted string, or a
+ * quoted name (PostgreSQL: a quoted identifier is never a keyword).
+ */
+const LITERALS = [
+  { kind: "no literal", tokens: [] },
+  { kind: "string literal", tokens: ["WHERE", "'WITH NO DATA'", "<>", "'x'"] },
+  { kind: "escape string", tokens: ["WHERE", "'x'", "<>", "E'WITH NO DATA'"] },
+  { kind: "dollar-quoted string", tokens: ["WHERE", "'x'", "<>", "$q$WITH NO DATA$q$"] },
+  { kind: "quoted name", tokens: ["AS", '"WITH NO DATA"'] },
+] as const;
+
 const formArb = fc.record({
   clause: fc.constantFrom("none" as const, "data" as const, "no data" as const),
   temp: fc.boolean(),
   ifNotExists: fc.boolean(),
   /** Where the comment goes: before token `at` (taken modulo the gaps; after the last is last). */
-  at: fc.nat({ max: 16 }),
+  at: fc.nat({ max: 24 }),
   comment: fc.integer({ min: 0, max: COMMENTS.length - 1 }),
+  literal: fc.integer({ min: 0, max: LITERALS.length - 1 }),
 });
 
 for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
@@ -235,6 +251,7 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
         fc.asyncProperty(formArb, async (form) => {
           reach.beginHistory();
           const target = `c_comment_${String(++n)}`;
+          const literal = LITERALS[form.literal] ?? LITERALS[0];
           const tokens = [
             "CREATE",
             ...(form.temp ? ["TEMP"] : []),
@@ -246,6 +263,7 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
             "i",
             "FROM",
             "src",
+            ...literal.tokens,
             ...(form.clause === "data" ? ["WITH", "DATA"] : []),
             ...(form.clause === "no data" ? ["WITH", "NO", "DATA"] : []),
           ];
@@ -261,6 +279,7 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
           }
           await compare(pg, db, { sql, target });
           reach.reach(comment.kind);
+          reach.reach(literal.kind);
           if (comment.fake) reach.reach("fake clause in a comment");
           const clauseStart = tokens.indexOf("WITH");
           const queryStart = tokens.indexOf("SELECT");
@@ -289,11 +308,27 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
           examples: [
             // #87 r2 review: a trailing comment that reads like the clause, and comments inside a
             // real clause and the header, and leading whitespace.
-            [{ clause: "none", temp: false, ifNotExists: false, at: 8, comment: 1 }],
-            [{ clause: "no data", temp: false, ifNotExists: false, at: 10, comment: 2 }],
-            [{ clause: "no data", temp: true, ifNotExists: false, at: 1, comment: 3 }],
-            [{ clause: "data", temp: false, ifNotExists: true, at: 0, comment: 5 }],
-            [{ clause: "none", temp: false, ifNotExists: false, at: 6, comment: 4 }],
+            [{ clause: "none", temp: false, ifNotExists: false, at: 8, comment: 1, literal: 0 }],
+            [
+              {
+                clause: "no data",
+                temp: false,
+                ifNotExists: false,
+                at: 10,
+                comment: 2,
+                literal: 0,
+              },
+            ],
+            [{ clause: "no data", temp: true, ifNotExists: false, at: 1, comment: 3, literal: 0 }],
+            [{ clause: "data", temp: false, ifNotExists: true, at: 0, comment: 5, literal: 0 }],
+            [{ clause: "none", temp: false, ifNotExists: false, at: 6, comment: 4, literal: 0 }],
+            // #87 r6: the clause spelled in a trailing comment, a block comment, or a literal at
+            // the query's end, with no clause and with the real one after it.
+            [{ clause: "none", temp: false, ifNotExists: false, at: 12, comment: 1, literal: 1 }],
+            [{ clause: "none", temp: false, ifNotExists: false, at: 12, comment: 3, literal: 2 }],
+            [{ clause: "none", temp: false, ifNotExists: false, at: 0, comment: 0, literal: 3 }],
+            [{ clause: "data", temp: false, ifNotExists: false, at: 0, comment: 0, literal: 4 }],
+            [{ clause: "none", temp: false, ifNotExists: false, at: 10, comment: 3, literal: 0 }],
           ],
         },
       );

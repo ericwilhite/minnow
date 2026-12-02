@@ -725,6 +725,39 @@ export const COPY_PLANNED_BEFORE_THE_TURN = {
 } as const;
 
 /**
+ * KNOWN BUG, on main too, the comparison twin of REAL_INTEGER_ARITHMETIC_IS_REAL (found by the
+ * CREATE TABLE AS writer-turn generator, #87 r6; reported to the lead): `int = real` (and
+ * `bigint = real`) compares in real here, so `16777217::int = 16777216::real` is true. PostgreSQL
+ * resolves it to `float84eq` (the integer takes its preferred float type, double precision) and
+ * finds them unequal. A prepared handle whose `$1` stays real while its column becomes an integer
+ * (as PostgreSQL keeps it) reaches it; main reached it through plain SQL (`WHERE intcol = realcol`).
+ */
+export const REAL_INTEGER_COMPARISON_IS_REAL = {
+  id: "real-integer-comparison-is-real",
+  ruling:
+    "known bug, on main too (#87 r6, 2026-12-02): reported to the lead with its arithmetic twin",
+  authority:
+    "PostgreSQL operator resolution: int4 = float4 is float84eq (int4 cast to float8), so 16777217 <> 16777216::real; observed in PGlite",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (found by the CREATE TABLE AS writer-turn generator's assignment forms,
+ * #87 r6; reported to the lead): an autocommit INSERT, UPDATE or DELETE that arrives while another
+ * transaction changes the schema keeps the plan it was lowered with on arrival, waits for the
+ * writer turn, and is refused when it runs after the holder committed: 0A000 "The plan was lowered
+ * at catalog version N, the snapshot is at M". PostgreSQL analyses it after the holder's locks are
+ * released and runs it on the holder's catalog. CREATE TABLE AS re-plans on its turn (#87 r2);
+ * other writes wait for #69 (r10: a waiting statement decides its answers on its turn).
+ */
+export const DML_PLANNED_BEFORE_THE_TURN = {
+  id: "dml-planned-before-the-turn",
+  ruling:
+    "known bug, on main too (#87 r6, 2026-12-02): reported to the lead; #69's writer-turn rule",
+  authority:
+    "PostgreSQL: parse analysis takes RowExclusiveLock on the target, which waits for the holder's AccessExclusiveLock; observed in PGlite serial order",
+} as const;
+
+/**
  * Found by #63's generator (Neon's review), not changed by it: a simple CASE whose test is an
  * untyped literal (`CASE '1' WHEN i THEN 1 END`, `CASE NULL WHEN 1 ...`) is typed text by
  * PostgreSQL's transformCaseExpr, so a non-text WHEN is "operator does not exist: text =

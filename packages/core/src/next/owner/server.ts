@@ -83,10 +83,12 @@ import {
   type Hello,
   type OwnerMessage,
   type Request,
+  type StatementRequest,
   type StatementSummary,
   type StepDown,
   type WireColumnMeta,
 } from "./protocol.js";
+import type { PhysicalType } from "../types.js";
 
 /** The slice of a MessagePort the server needs (a Worker's own scope works too). */
 export interface ServerPort {
@@ -189,6 +191,30 @@ const errorCode = (error: unknown): string => {
   }
   return "Error";
 };
+
+/**
+ * A type without its modifiers, as PostgreSQL fixes a prepared statement's `param_types` (type
+ * OIDs only): a decimal without precision and scale, text without its length. CHAR keeps
+ * `fixed`, since `bpchar` is its own type.
+ */
+function withoutModifiers(type: PhysicalType): PhysicalType {
+  switch (type.kind) {
+    case "decimal":
+      return type.precision === null && type.scale === null
+        ? type
+        : { kind: "decimal", precision: null, scale: null };
+    case "text":
+      return type.maxLength === undefined
+        ? type
+        : { kind: "text", ...(type.fixed === true ? { fixed: true } : {}) };
+    case "array": {
+      const element = withoutModifiers(type.element);
+      return element === type.element ? type : { kind: "array", element };
+    }
+    default:
+      return type;
+  }
+}
 
 const isPromise = (value: unknown): value is Promise<unknown> =>
   typeof value === "object" &&
@@ -965,7 +991,7 @@ class Connection {
       return "other";
     let planned: PlannedStatement;
     try {
-      planned = this.#planStatement(this.#engineSession(slot), request.text, request.prepared);
+      planned = this.#planStatement(this.#engineSession(slot), request);
     } catch {
       return "other";
     }
@@ -1070,7 +1096,7 @@ class Connection {
     const lowering: { text: string | null } = { text: null };
     if (request.t === "statement" && session !== null) {
       try {
-        planned = this.#planStatement(session, request.text, request.prepared, lowering);
+        planned = this.#planStatement(session, request, lowering);
         if (
           request.scopedTransaction === true &&
           (planned.control === "begin" ||
@@ -1148,24 +1174,26 @@ class Connection {
   /** Plans against the session's catalog (a transaction's own DDL included). */
   #planStatement(
     session: EngineSession,
-    text: string | null,
-    prepared: number | null,
+    request: StatementRequest,
     lowering: { text: string | null } = { text: null },
   ): PlannedStatement {
-    // Records the text being lowered: when lowering throws, it stays (`statementFailed`).
-    const plan = (
-      sql: string,
-      parameterTypes?: PlannedStatement["parameters"],
-    ): PlannedStatement => {
+    const { text, prepared } = request;
+    // Records the text being lowered: when lowering throws, it stays (`statementFailed`). A
+    // prepared statement's types are fixed without their modifiers, as PostgreSQL fixes
+    // `param_types` (type OIDs, no typmod): a re-plan after the target column's precision or
+    // length changed assigns to the new column (#87 r5 review).
+    const plan = (sql: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement => {
       lowering.text = sql;
-      const planned = session.plan(sql, parameterTypes);
+      const planned = session.plan(sql, parameterTypes?.map(withoutModifiers));
       lowering.text = null;
       return planned;
     };
     if (prepared !== null) {
       const entry = this.#prepared.get(String(prepared));
       if (entry === undefined) {
-        if (text !== null) return plan(text);
+        // A resend on a new connection: the handle's SQL with the types it was prepared with,
+        // never types inferred again (#87 r5 review).
+        if (text !== null) return plan(text, request.parameterTypes);
         throw new ProtocolError(`Prepared statement ${String(prepared)} does not exist`);
       }
       if (text !== null && text !== entry.text)
@@ -1254,24 +1282,6 @@ class Connection {
       return;
     }
     const counts = outcome.counts;
-    // Rows the caller asked for are not kept by the ledger: say so, never answer with none.
-    const wantedRows =
-      (request.t === "statement" &&
-        request.result.wantRows &&
-        planned !== null &&
-        planned.kind === "modify" &&
-        planned.columns.length > 0) ||
-      (request.t === "write" && request.returning !== null && request.result.wantRows);
-    if (wantedRows) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new CommittedWithoutResultError(counts)),
-      });
-      return;
-    }
-    let rows = 0;
-    for (const value of Object.values(counts)) rows += value;
     // A CREATE TABLE AS answers from its text and recorded counts: planned now, its target exists
     // (42P07, or an IF NOT EXISTS skip) and the plan says nothing of what it did (#87 review).
     // A request by prepared handle carries no text: the handle's own SQL, not a plan of it
@@ -1286,6 +1296,27 @@ class Connection {
           null)
         : null;
     const ctas = text === null ? null : ctasReplaySummary(text, counts);
+    // Rows the caller asked for are not kept by the ledger: say so, never answer with none. A
+    // request by prepared handle that no longer plans, and is no CREATE TABLE AS, cannot say
+    // whether it returned rows: unknown is not none (#87 r5 review: a closed handle's INSERT ...
+    // RETURNING replayed with zero rows).
+    const wantedRows =
+      (request.t === "statement" &&
+        request.result.wantRows &&
+        (planned === null
+          ? request.prepared !== null && ctas === null
+          : planned.kind === "modify" && planned.columns.length > 0)) ||
+      (request.t === "write" && request.returning !== null && request.result.wantRows);
+    if (wantedRows) {
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new CommittedWithoutResultError(counts)),
+      });
+      return;
+    }
+    let rows = 0;
+    for (const value of Object.values(counts)) rows += value;
     this.post({
       t: "done",
       seq: request.seq,
