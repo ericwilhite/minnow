@@ -11,7 +11,9 @@
  * .test.ts, extent-deltas.test.ts); a reopen replays the committed rows the failed flush held.
  *
  * Generated: the error a flush meets after preparing its root (an invariant TypeError or
- * RangeError, or a store's typed error) × rows per write × writes before it.
+ * RangeError, a plain Error or a string rejection, a store's typed error, a classified RangeError)
+ * × who ran the flush (the flush loop, or a log recycle flushing a table the loop left alone: #86
+ * r3 review, a recycle's flush failure arrived bare) × rows per write × writes before it.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
@@ -47,7 +49,10 @@ const caseArb = fc.record({
     "RangeError" as const,
     "store" as const,
     "typed RangeError" as const,
+    "plain Error" as const,
+    "string rejection" as const,
   ),
+  entry: fc.constantFrom("flush loop" as const, "recycle" as const),
   rows: fc.integer({ min: 3, max: 9 }),
   writes: fc.integer({ min: 1, max: 5 }),
 });
@@ -72,6 +77,9 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
             if (c.error === "TypeError") throw new TypeError("a test invariant");
             if (c.error === "RangeError") throw new RangeError("a test bound");
             if (c.error === "typed RangeError") throw typedRange;
+            if (c.error === "plain Error") throw new Error("a plain internal error");
+            // eslint-disable-next-line @typescript-eslint/only-throw-error -- the case under test
+            if (c.error === "string rejection") throw "a string rejection";
             throw store;
           },
         });
@@ -91,7 +99,17 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
               ).id ?? 0;
           });
           hook.armed = true;
-          for (let w = 0; w < c.writes; w++) {
+          if (c.entry === "recycle") {
+            // One row: below the memtable's threshold, the flush loop leaves it; the recycle
+            // flushes it itself.
+            await autocommit(path, (st) =>
+              st.table(table).insert(batch(ints([7]), ints([7])), null),
+            );
+            model.push(7);
+            expect(path.maintenance.flushes, "the flush loop ran no flush").toBe(0);
+            await path.recycleLog().catch(() => undefined);
+          }
+          for (let w = 0; c.entry === "flush loop" && w < c.writes; w++) {
             const ids = Array.from({ length: c.rows }, (_, k) => w * 100 + k);
             const done = await autocommit(path, (st) =>
               st.table(table).insert(batch(ints(ids), ints(ids)), null),
@@ -118,8 +136,20 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
               sqlState: "XX000",
               code: "MINNOW_WRITE_PATH_INVARIANT",
             });
-            expect(failure?.cause).toBeInstanceOf(c.error === "TypeError" ? TypeError : RangeError);
-            reach.reach("invariant typed");
+            if (c.error === "string rejection") {
+              expect(failure?.cause).toBe("a string rejection");
+              reach.reach("unclassified error typed");
+            } else if (c.error === "plain Error") {
+              expect(failure?.cause).toBeInstanceOf(Error);
+              expect((failure?.cause as Error).message).toBe("a plain internal error");
+              reach.reach("unclassified error typed");
+            } else {
+              expect(failure?.cause).toBeInstanceOf(
+                c.error === "TypeError" ? TypeError : RangeError,
+              );
+              reach.reach("invariant typed");
+            }
+            if (c.entry === "recycle") reach.reach("recycle's flush typed");
           }
           const later = await autocommit(path, (st) =>
             st.table(table).insert(batch(ints([99_999]), ints([99_999])), null),
@@ -138,10 +168,15 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
         seed,
         numRuns: 16,
         examples: [
-          [{ error: "TypeError", rows: 5, writes: 3 }],
-          [{ error: "RangeError", rows: 5, writes: 3 }],
-          [{ error: "store", rows: 5, writes: 3 }],
-          [{ error: "typed RangeError", rows: 5, writes: 3 }],
+          [{ error: "TypeError", entry: "flush loop", rows: 5, writes: 3 }],
+          [{ error: "RangeError", entry: "flush loop", rows: 5, writes: 3 }],
+          [{ error: "store", entry: "flush loop", rows: 5, writes: 3 }],
+          [{ error: "typed RangeError", entry: "flush loop", rows: 5, writes: 3 }],
+          [{ error: "plain Error", entry: "flush loop", rows: 5, writes: 3 }],
+          [{ error: "string rejection", entry: "flush loop", rows: 5, writes: 3 }],
+          // #86 r3 review: a recycle's own flush, and an unclassified error there.
+          [{ error: "TypeError", entry: "recycle", rows: 5, writes: 3 }],
+          [{ error: "plain Error", entry: "recycle", rows: 5, writes: 3 }],
         ],
       },
     );

@@ -4856,8 +4856,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
       })
       .catch((error: unknown) => {
-        if (!this.closed)
-          this.#failure ??= error instanceof Error ? error : new Error(String(error));
+        if (!this.closed) this.#failure ??= typedFailure(error);
       })
       .finally(() => {
         this.#spilling = false;
@@ -5821,6 +5820,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       tx.remapDeltas(remaps);
       this.#txStaging.set(tx, id);
       this.maintenance.stages += 1;
+      // Rolled back while this publication was in flight: rollback found no staging to drop yet
+      // (it is recorded only now), and the slot is another transaction's. Drop it as rollback
+      // would: the next root leaves it out and retires its extents (#86 r3 review: an orphaned
+      // staging stayed in the root, and its memory was never returned).
+      if (tx.state === "rolledBack") {
+        this.#txStaging.delete(tx);
+        this.#dropStaging(id);
+      }
       this.publications += 1;
     } catch (error) {
       if (writer.state === "open") await writer.abort().catch(() => undefined);
@@ -6214,7 +6221,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Kept, so close() waits for a publication the timer already started (review B3-p2b-2 B3).
       const run = this.#metadataAsync(() => this.#idlePublish())
         .catch((error: unknown) => {
-          this.#failure ??= error instanceof Error ? error : new Error(String(error));
+          this.#failure ??= typedFailure(error);
         })
         .finally(() => {
           if (this.#idleRun === run) this.#idleRun = null;
@@ -6339,7 +6346,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#recycling = this.#metadataAsync(() => this.#recycleLog())
       .catch((error: unknown) => {
         if (this.#closed) return; // a close refused its wait for the slot
-        this.#failure ??= error instanceof Error ? error : new Error(String(error));
+        // Its flushes run here directly, not through the flush loop: classified the same way
+        // (#86 r3 review: a recycle's flush failure reached callers as a bare TypeError).
+        this.#failure ??= typedFailure(error);
       })
       .finally(() => {
         this.#recycling = null;
@@ -6615,7 +6624,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             }
             // The publish failed (the space refuses everything after) or something else failed.
             if (this.#space.failed !== null || this.#hasFailed()) {
-              this.#failure ??= error instanceof Error ? error : new Error(String(error));
+              this.#failure ??= typedFailure(error);
               return;
             }
             this.maintenance.mergeFailures += 1;
@@ -7430,7 +7439,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       );
       for (const index of [before.keyIndex, ...before.secondaryIndexes])
         if (index !== null && !kept.has(index.indexId)) {
-          for (const run of index.runs) retired.push(runExtent(run));
+          // Once per extent: a merge of this index that cancelled every entry (no output) already
+          // retires these inputs (#86 r3 review: retired twice, the extent sink refused it).
+          retireOnce(retired, index.runs.map(runExtent));
           const runs = index.runs;
           this.shared.readers.holdUntilOlderClose(
             () => {
@@ -7818,16 +7829,22 @@ export class WritePathInvariantError extends Error {
   }
 }
 
-/** The write path's failure: an invariant's bare TypeError or RangeError arrives typed. */
+/**
+ * What a failed publication leaves as the write path's failure, whichever path ran it (the flush
+ * loop, a log recycle, an idle publish, a spill, a merge): an error that already carries its
+ * class (a SQLSTATE or a Minnow code, or a platform DOMException named by its class) is kept as
+ * it is; a typed RangeError such as MetadataAllocationTooLargeError (53200) is a refusal, not a
+ * bug (#86 r2 review). Anything else is an internal failure: WritePathInvariantError (XX000), the
+ * original as its cause (#86 r3 review: a plain Error, a ReferenceError or a string rejection
+ * passed through unclassified).
+ */
 function typedFailure(error: unknown): Error {
-  // An error that already carries its class (a SQLSTATE or a Minnow code) is kept as it is: a
-  // typed RangeError such as MetadataAllocationTooLargeError (53200) is a refusal, not a bug
-  // (#86 r2 review).
   const typed = error as { sqlState?: unknown; code?: unknown } | null;
   if (typeof typed?.sqlState === "string" || typeof typed?.code === "string") return error as Error;
-  if (error instanceof TypeError || error instanceof RangeError)
-    return new WritePathInvariantError(error.message, { cause: error });
-  return error instanceof Error ? error : new Error(String(error));
+  if (typeof DOMException !== "undefined" && error instanceof DOMException) return error;
+  return new WritePathInvariantError(error instanceof Error ? error.message : String(error), {
+    cause: error,
+  });
 }
 
 export class ExtentSinkError extends Error {

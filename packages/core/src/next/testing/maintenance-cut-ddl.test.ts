@@ -25,7 +25,9 @@ import { expect, it, vi } from "vitest";
 import { createReach, MAINTENANCE_CUT_DDL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { Snapshot } from "../access/snapshot.js";
+import type { WriteTransaction } from "../access/write-path.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
+import { SimDisk } from "../storage/sim-disk.js";
 import type { WritePathImpl } from "../write/engine.js";
 import {
   autocommit,
@@ -34,6 +36,7 @@ import {
   Harness,
   INT,
   ints,
+  locators,
   rowsOf,
   rules,
   tableInput,
@@ -50,6 +53,9 @@ const ACTIONS = [
   "index sibling",
   "drop sibling",
   "insert sibling",
+  // A stage only: its transaction rolls back while the stage waits, then another transaction
+  // commits a row to the same table (#86 r3 review: the rolled-back rows became durable with it).
+  "roll back the stager",
 ] as const;
 type Action = (typeof ACTIONS)[number];
 
@@ -59,6 +65,12 @@ const caseArb = fc.record({
   indexed: fc.boolean(),
   /** The maintained table has no primary key: a merge can only be its secondary index's. */
   keyless: fc.boolean(),
+  /**
+   * The maintained table's rows are inserted and deleted again before the maintenance, so a merge
+   * cancels every entry and writes no run (#86 r3 review: its dropped index's inputs were retired
+   * twice).
+   */
+  emptied: fc.boolean(),
   actions: fc.array(fc.constantFrom(...ACTIONS), { minLength: 1, maxLength: 4 }),
 });
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
@@ -113,10 +125,68 @@ async function createIndex(path: WritePathImpl, table: string, name: string): Pr
 }
 
 /** Applies `action` and records it in the model; false when it does not apply. */
-async function apply(path: WritePathImpl, model: Model, action: Action, step: number) {
+/** The staging transaction, once the stage kind has begun it. */
+interface Stager {
+  tx: WriteTransaction | null;
+  rolledBack: boolean;
+}
+
+/**
+ * The disk as a power loss now would leave it, forked so the live write path stays as it is (a
+ * crashed engine keeps its governor): every file's durable bytes, with nothing pending.
+ */
+function powerLossImage(disk: SimDisk): SimDisk {
+  const copy = new SimDisk({ seed: 0x86 });
+  copy.epoch = disk.epoch;
+  for (const [name, file] of disk.files)
+    copy.files.set(name, {
+      ...file,
+      handles: new Set(),
+      current: file.current.slice(),
+      durable: file.durable.slice(),
+      pending: [...file.pending],
+      queued: [...file.queued],
+      append: null,
+      appendEnd: 0,
+    });
+  copy.powerLoss();
+  return copy;
+}
+
+/** Deletes every live row of `table` through its locators (a keyless table has no key). */
+async function deleteAll(path: WritePathImpl, table: number): Promise<void> {
+  await autocommit(path, async (st) => {
+    const view = await st.view.table(table, {
+      budget: { allocate: () => true, free: () => undefined },
+    });
+    const found: number[] = [];
+    for (const segment of view.segments) {
+      const deletions = await segment.deletions();
+      for (let position = 0; position < segment.rowCount; position++)
+        if (deletions?.isDeleted(position) !== true) found.push(segment.index * 65_536 + position);
+    }
+    if (found.length > 0) await st.table(table).delete(batch(locators(found, table)), null);
+  });
+}
+
+async function apply(
+  path: WritePathImpl,
+  model: Model,
+  action: Action,
+  step: number,
+  stager: Stager,
+) {
   const owner = model.rows.has("own");
   const sibling = model.rows.has("sib");
   switch (action) {
+    case "roll back the stager": {
+      if (!owner || stager.tx?.state !== "open") return false;
+      stager.tx.rollback();
+      stager.rolledBack = true;
+      await insert(path, tableId(path, "own") ?? 0, [88]);
+      model.rows.get("own")?.push(88);
+      return true;
+    }
     case "drop owner":
     case "drop sibling": {
       const name = action === "drop owner" ? "own" : "sib";
@@ -304,7 +374,17 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
             await insert(path, own, keys);
             model.rows.get("own")?.push(...keys);
           }
+          if (c.emptied) {
+            // Puts in one run, their tombstones in the next: a merge of the two writes nothing.
+            await path.recycleLog();
+            await deleteAll(path, own);
+            model.rows.set("own", []);
+            await path.recycleLog();
+          }
           await path.quiesce();
+          const merges = path.maintenance.merges;
+          const mergedOut = path.maintenance.mergeEntriesOut;
+          const stager: Stager = { tx: null, rolledBack: false };
           armed = true;
           let work: Promise<unknown>;
           switch (c.kind) {
@@ -323,6 +403,7 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
             case "stage":
               work = (async () => {
                 const tx = await path.begin();
+                stager.tx = tx;
                 try {
                   for (let n = 20; n < 60; n += 4) {
                     const st = tx.statement({ rules });
@@ -344,10 +425,12 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
           let applied = 0;
           const changes = (async () => {
             for (const [step, action] of c.actions.entries())
-              if (await apply(path, model, action, step)) {
+              if (await apply(path, model, action, step, stager)) {
                 applied += 1;
                 reach.reach(`${c.kind} ${action.endsWith("owner") ? "owner" : "sibling"} change`);
                 if (action === "drop owner") reach.reach(`${c.kind} owner dropped`);
+                if (action === "roll back the stager")
+                  reach.reach(`stage rolled back at ${c.phase}`);
               }
           })();
           let settled = false as boolean; // set by the callbacks below
@@ -359,11 +442,44 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
             await new Promise((resolve) => setImmediate(resolve));
           resume();
           await changes;
-          await work;
+          // A rolled-back stager's own statements end with the rollback's refusal.
+          await work.catch((error: unknown) => {
+            if (!stager.rolledBack) throw error;
+          });
           if (reached === "cut" && applied > 0) reach.reach(`${c.kind} at ${c.phase}`);
           if (path.maintenance.flushesCutMoved > 0) reach.reach("flush cut declined");
           if (path.maintenance.mergesAbandoned > 0) reach.reach("merge abandoned");
+          if (path.maintenance.merges > merges && path.maintenance.mergeEntriesOut === mergedOut) {
+            reach.reach("merge with no output");
+            if (c.actions.includes("drop index owner") && applied > 0)
+              reach.reach("merge with no output, its index dropped");
+          }
+          // A keyless owner's only index is the secondary one: the merge is of the index dropped.
+          if (
+            c.kind === "merge" &&
+            c.keyless &&
+            c.indexed &&
+            reached === "cut" &&
+            c.actions[0] === "drop index owner"
+          )
+            reach.reach("merge of the dropped index");
           await check(path, model, h, "after the changes");
+          if (stager.rolledBack) {
+            // The aborted staging leaves the root: a recycle's root names none (#86 r3 review: it
+            // stayed named, its extents and memory held).
+            await path.recycleLog();
+            for (const table of path.state().root.tables)
+              expect(table.staged, "no root names the rolled-back staging").toEqual([]);
+            // A power loss keeps only what committed (the staging transaction did not).
+            const cold = new Harness("strict", "sim", 4, powerLossImage(h.disk));
+            try {
+              await check(await cold.open(), model, cold, "after a power loss");
+            } finally {
+              await cold.close();
+            }
+            expect(cold.governor.usedBytes, "the power-loss image returned everything").toBe(0);
+            reach.reach("power loss after a rolled-back stage");
+          }
           path = await h.reopen();
           await check(path, model, h, "after a reopen");
           for (const name of ["own", "sib"]) {
@@ -392,11 +508,68 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
 
 /** The review's two findings, and each kind with its owner dropped. */
 const PINNED: Case[] = [
+  // #86 r3 review: a merge that cancels every entry of the index being dropped (keyless: the
+  // secondary is the merge's index), and of the key index while a secondary is dropped.
+  {
+    kind: "merge",
+    phase: "before",
+    indexed: true,
+    keyless: true,
+    emptied: true,
+    actions: ["drop index owner"],
+  },
+  {
+    kind: "merge",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: true,
+    actions: ["drop index owner"],
+  },
+  // #86 r3 review: the staging transaction rolls back while its stage waits at either side of
+  // the cut, and a later commit to the same table must not take its rows.
+  {
+    kind: "stage",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["roll back the stager"],
+  },
+  {
+    kind: "stage",
+    phase: "after",
+    indexed: false,
+    keyless: true,
+    emptied: false,
+    actions: ["roll back the stager", "index sibling"],
+  },
   // #86 r2 review: an index dropped while a merge waits (the merge's own index, or another).
-  { kind: "merge", phase: "before", indexed: true, keyless: false, actions: ["drop index owner"] },
-  { kind: "merge", phase: "after", indexed: true, keyless: false, actions: ["drop index owner"] },
+  {
+    kind: "merge",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["drop index owner"],
+  },
+  {
+    kind: "merge",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["drop index owner"],
+  },
   // The merge is of the index being dropped (no primary key to merge instead).
-  { kind: "merge", phase: "before", indexed: true, keyless: true, actions: ["drop index owner"] },
+  {
+    kind: "merge",
+    phase: "before",
+    indexed: true,
+    keyless: true,
+    emptied: false,
+    actions: ["drop index owner"],
+  },
   // #86 finding 1: the sibling's unbuilt index holds the cut between the owner's new index and
   // its DROP, so the selected catalog keeps the owner with an index this flush never encoded.
   {
@@ -404,6 +577,7 @@ const PINNED: Case[] = [
     phase: "before",
     indexed: false,
     keyless: false,
+    emptied: false,
     actions: ["index owner", "index sibling", "insert sibling", "drop owner"],
   },
   {
@@ -411,16 +585,39 @@ const PINNED: Case[] = [
     phase: "before",
     indexed: false,
     keyless: false,
+    emptied: false,
     actions: ["index owner", "drop owner"],
   },
-  { kind: "flush", phase: "after", indexed: true, keyless: false, actions: ["drop owner"] },
-  { kind: "merge", phase: "before", indexed: false, keyless: false, actions: ["drop owner"] },
-  { kind: "merge", phase: "after", indexed: true, keyless: false, actions: ["drop owner"] },
+  {
+    kind: "flush",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["drop owner"],
+  },
+  {
+    kind: "merge",
+    phase: "before",
+    indexed: false,
+    keyless: false,
+    emptied: false,
+    actions: ["drop owner"],
+  },
+  {
+    kind: "merge",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["drop owner"],
+  },
   {
     kind: "recycle",
     phase: "before",
     indexed: true,
     keyless: false,
+    emptied: false,
     actions: ["drop owner", "insert sibling"],
   },
   {
@@ -428,6 +625,7 @@ const PINNED: Case[] = [
     phase: "after",
     indexed: true,
     keyless: false,
+    emptied: false,
     actions: ["index sibling", "drop owner"],
   },
 ];

@@ -12545,6 +12545,8 @@ export const DIRECTORY_CACHE_LATE_REACH = [
  */
 export const FLUSH_FAILURE_TYPED_REACH = [
   "invariant typed",
+  "unclassified error typed",
+  "recycle's flush typed",
   "store error kept",
   "classified refusal kept",
   "reopened",
@@ -12578,6 +12580,12 @@ export const MAINTENANCE_CUT_DDL_REACH = [
   "stage at after",
   "flush cut declined",
   "merge abandoned",
+  "merge with no output",
+  "merge with no output, its index dropped",
+  "merge of the dropped index",
+  "stage rolled back at before",
+  "stage rolled back at after",
+  "power loss after a rolled-back stage",
   "reopened",
 ] as const;
 

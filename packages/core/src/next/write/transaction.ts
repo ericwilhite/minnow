@@ -2039,7 +2039,14 @@ export class TableWriterImpl implements TableWriter {
             () => this.#stepCharge(columns, plan),
             this.statement.memoryWait(),
           ),
-          () => this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+          // Through the guard, as the wide path: admission may wait (memory relief stages), and a
+          // rollback meanwhile ended the statement. Rows inserted after it would stay pending in
+          // the live memtable, and the next commit there restamps them as its own (#86 r3
+          // review: rolled-back rows became durable with an unrelated commit).
+          () =>
+            this.statement.guard(() =>
+              this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+            ),
         );
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
