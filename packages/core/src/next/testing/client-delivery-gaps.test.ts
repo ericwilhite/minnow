@@ -4,13 +4,26 @@
  * with "Prepared statement 1 does not exist"). Law: next/README.md (a client's statements are a
  * sequence, delivered in issue order).
  *
- * Two gaps main has too are pinned for the follow-up (#84b: the owner enforces each client's
- * sequence, so the transport and reconnects cannot reorder or replay what the client cancelled).
- * Each is `it.fails`: it fails at its law today, and turns red here when #84b closes it.
+ * A request is registered before its options are read, so caller code in an option getter (a
+ * release, a close) sees it pending (#84 round 8 review, P3).
+ *
+ * Gaps main has too are pinned. Each is `it.fails`: it fails at its law today, and turns red here
+ * when its follow-up closes it. Three for #84b (the owner admits each client's requests in seq
+ * order and voids a seq whose cancel found nothing, so the transport and reconnects cannot reorder
+ * or replay what the client cancelled):
  * - An INSERT cancelled before a replacement connection's welcome still commits there (47 of 48
  *   on native MessagePorts).
- * - A request issued while an earlier numbered request binds its options reaches the owner first:
- *   the port receives [2, 1] and the row stores 21, where issue order gives 12.
+ * - A request issued while an earlier numbered request binds its options is stored second: the
+ *   row stores 21, where issue order gives 12 (the port receives [2, 1], which #84b's admission
+ *   leaves as it is, so the pin asserts the value).
+ * - An INSERT whose signal aborts while the client copies it to the port commits (45 of 48 ready,
+ *   48 of 48 before the first connect): the client marks it sent before the copy, so the cancel
+ *   reaches the owner ahead of the INSERT (#84 round 8 review, P2).
+ *
+ * And one for #84c, which #84b does not close: the facade copies a call's parameters before the
+ * client numbers the call, so a call that a parameter getter issues is numbered first, and stores
+ * 21 where issue order gives 12 (#84 round 8 review, P2; numbering at entry needs a reserved seq
+ * that the release deferral and every refusal path honour).
  */
 import { expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
@@ -100,16 +113,11 @@ it.fails(
 );
 
 it.fails(
-  "#84b: a request issued while an earlier one binds its options reaches the owner after it",
+  "#84b: a request issued while an earlier one binds its options is stored after it",
   async () => {
     const owner = await publicOwner(),
       client = new ProtocolClient(),
       channel = new MessageChannel();
-    const seqs: number[] = [];
-    channel.port2.addEventListener("message", (event: MessageEvent) => {
-      const data = event.data as { t: string; seq: number };
-      if (data.t === "statement") seqs.push(data.seq);
-    });
     try {
       await owner.client.query("CREATE TABLE t(v int)");
       await owner.client.query("INSERT INTO t VALUES (0)");
@@ -130,7 +138,6 @@ it.fails(
       expect((await owner.client.query("SELECT v FROM t")).rows(), "issue order's value").toEqual([
         [12],
       ]);
-      expect(seqs, "wire order").toEqual([1, 2]);
     } finally {
       client.close();
       channel.port2.close();
@@ -138,3 +145,138 @@ it.fails(
     }
   },
 );
+
+for (const mode of ["ready", "before the first connect"] as const)
+  it.fails(
+    `#84b: an INSERT cancelled while the client copies it never commits (${mode})`,
+    async () => {
+      const owner = await publicOwner();
+      try {
+        await owner.client.query("CREATE TABLE t(v int)");
+        const outcomes: unknown[] = [];
+        for (let i = 1; i <= 48; i++) {
+          const client = new ProtocolClient(),
+            channel = new MessageChannel(),
+            stop = new AbortController();
+          // The port's copy of the parameters runs this getter, after the client marked it sent.
+          const params: number[] = [i];
+          Object.defineProperty(params, 0, {
+            get() {
+              stop.abort("cancelled");
+              return i;
+            },
+          });
+          try {
+            owner.server.accept(channel.port2);
+            if (mode === "ready") await client.connect(channel.port1);
+            const work = client
+              .query("INSERT INTO t VALUES ($1)", params, { signal: stop.signal, mutation: true })
+              .then(
+                () => "committed",
+                (error: unknown) => error,
+              );
+            if (mode !== "ready") await client.connect(channel.port1);
+            outcomes.push(await work);
+          } finally {
+            client.close();
+            channel.port2.close();
+          }
+        }
+        expect((await owner.client.query("SELECT v FROM t")).rows(), "rows committed").toEqual([]);
+        expect(outcomes.filter((outcome) => outcome === "cancelled")).toHaveLength(48);
+      } finally {
+        await owner.close();
+      }
+    },
+  );
+
+it.fails(
+  "#84c: a facade call issued by an earlier call's parameter capture is stored after it",
+  async () => {
+    const owner = await publicOwner(),
+      client = new ProtocolClient(),
+      channel = new MessageChannel();
+    const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+    try {
+      await owner.client.query("CREATE TABLE t(v int)");
+      await owner.client.query("INSERT INTO t VALUES (0)");
+      owner.server.accept(channel.port2);
+      await client.connect(channel.port1);
+      const sql = "UPDATE t SET v = 10 * v + $1";
+      const state: { second: Promise<unknown> | null } = { second: null };
+      // The facade's copy of the parameters runs this getter, before the client numbers the call.
+      const params: number[] = [1];
+      Object.defineProperty(params, 0, {
+        get() {
+          state.second ??= db.execute(sql, [2]);
+          return 1;
+        },
+      });
+      await Promise.all([db.execute(sql, params), state.second]);
+      expect((await owner.client.query("SELECT v FROM t")).rows(), "issue order's value").toEqual([
+        [12],
+      ]);
+    } finally {
+      client.close();
+      channel.port2.close();
+      await owner.close();
+    }
+  },
+);
+
+it("a release from an option getter follows the execution that reads it", async () => {
+  const owner = await publicOwner(),
+    client = new ProtocolClient(),
+    channel = new MessageChannel();
+  try {
+    await owner.client.query("CREATE TABLE t(v int)");
+    owner.server.accept(channel.port2);
+    await client.connect(channel.port1);
+    const statement = await client.prepare("INSERT INTO t VALUES (7)");
+    const options = {
+      get mutation() {
+        client.unprepare(statement.id);
+        return true;
+      },
+    };
+    const outcome = await client.execute(statement.id, [], 0, -1, options).then(
+      (result) => result.summary.command,
+      (error: unknown) => (error as Error).message,
+    );
+    expect(outcome, "the execution numbered before the release").toBe("INSERT");
+    expect((await owner.client.query("SELECT v FROM t")).rows()).toEqual([[7]]);
+  } finally {
+    client.close();
+    channel.port2.close();
+    await owner.close();
+  }
+});
+
+it("a request whose option getter closes the client settles", async () => {
+  const owner = await publicOwner(),
+    client = new ProtocolClient(),
+    channel = new MessageChannel();
+  try {
+    owner.server.accept(channel.port2);
+    await client.connect(channel.port1);
+    const options = {
+      get mutation() {
+        client.close();
+        return false;
+      },
+    };
+    let outcome = "pending";
+    void client.query("SELECT 1", [], options).then(
+      () => (outcome = "resolved"),
+      (error: unknown) => (outcome = (error as Error).name),
+    );
+    for (let k = 0; k < 50 && outcome === "pending"; k++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(outcome).toBe("ClientClosedError");
+    expect(client.pendingCount).toBe(0);
+  } finally {
+    client.close();
+    channel.port2.close();
+    await owner.close();
+  }
+});

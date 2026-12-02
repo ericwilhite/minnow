@@ -253,7 +253,8 @@ interface Pending {
   sentOn: number;
   readonly cursor: CursorQueue | null;
   signal: AbortSignal | undefined;
-  readonly mutation: boolean;
+  /** Set once from the caller's options, after the request is registered (`#request`). */
+  mutation: boolean;
   cancelCleanup: (() => void) | null;
   cancelRequested: boolean;
   /** Caller got unknown; retain the wire identity, but no longer retain result payloads. */
@@ -736,7 +737,9 @@ export class ProtocolClient {
         },
         reject: (error) => {
           ownedOrNone(signal)?.removeEventListener("abort", onAbort);
-          reject(error);
+          // Every handshake rejection formatted here, a refusal's and a failure's too (#84 round 8
+          // review, P3: 24 kept refusals kept 24 closed clients).
+          reject(formatted(error));
         },
       };
       port.postMessage({
@@ -1468,12 +1471,7 @@ export class ProtocolClient {
       sentOn: 0,
       cursor,
       signal: undefined,
-      mutation:
-        body.t === "write" ||
-        kind === "commit" ||
-        (body.t === "statement" &&
-          options.mutation === true &&
-          (kind === "other" || kind === "unknown")),
+      mutation: body.t === "write" || kind === "commit",
       cancelCleanup: null,
       cancelRequested: false,
       abandoned: false,
@@ -1494,6 +1492,14 @@ export class ProtocolClient {
       };
       promise.then(closeCursor, closeCursor);
     }
+    // Registered before the caller's options are read: a getter on them runs caller code, which
+    // may release a prepared handle this request uses (held behind it, as it is pending) or close
+    // the client (which settles it). Read before, the release overtook the execution and failed
+    // it, and a request registered on the closed client stayed pending (#84 round 8 review, P3).
+    if (body.t === "statement" && (kind === "other" || kind === "unknown"))
+      pending.mutation = options.mutation === true;
+    if (this.#pending.get(seq) !== pending)
+      return { seq, promise, retired, sent: () => pending.sent };
     if (options.signal) this.#bindSignal(pending, options.signal);
     if (this.#pending.has(seq)) this.#send(pending, false);
     this.onActivity?.();
@@ -1666,6 +1672,7 @@ export class ProtocolClient {
    * rejects, and so does a cursor's queue, which its consumer waits on.
    */
   #refuse(error: Error, cursor: CursorQueue | null, reason: unknown = error): ProtocolTask {
+    formatted(error);
     if (cursor !== null) {
       cursor.error = error;
       cursor.rejectColumns(error);
@@ -1687,6 +1694,9 @@ export class ProtocolClient {
    * reply, a broken frame, a reconnect, `close()`.
    */
   #fail(pending: Pending, error: Error): void {
+    // Formatted before the caller can keep it (`formatted`; #84 round 8 review, P3: 24 kept
+    // rejections of `close()` kept 24 closed clients).
+    formatted(error);
     const reason: unknown =
       pending.signal?.aborted && "code" in error && error.code === "MINNOW_CANCELLED"
         ? pending.signal.reason

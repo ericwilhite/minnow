@@ -7,10 +7,10 @@
  * composites, and it runs as a task of its own. One composite per read made a 24 MiB GROUP BY run
  * tasks of 2-6 s (401,034 composites on one signal; PR #81's review, A-1). Two forms replace it:
  *
- * - `sharedSignal(sources)`: the native composite, made once per distinct tuple of sources and
- *   reused while they live. It has the native semantics exactly (it aborts before any listener of
- *   a source runs, with the reason of the source that aborted first), and work holds no listener
- *   on the sources. For sources that outlive the work: a statement's, a root's, a registry's.
+ * - `sharedSignal(sources)`: the native composite's follower (`Follower`), made once per distinct
+ *   tuple of sources and reused while they live. It aborts with the reason of the source that
+ *   aborted first, once the sources' listeners have run, and work holds no listener on the
+ *   sources. For sources that outlive the work: a statement's, a root's, a registry's.
  * - `linkSignals(sources)`: for a tuple with a source made per call (a controller the work owns
  *   for that call), where a shared composite would be one per call again. An ordinary controller
  *   with one listener per source, removed by `release()` when the work ends. A listener can be
@@ -25,9 +25,10 @@
  * `AbortSignal.any` composites, separate event targets, which the native abort marks aborted
  * before any listener of their source runs. So:
  *
- * - A source the engine did not make (a caller's) is followed by one engine-owned composite,
+ * - A source the engine did not make (a caller's) is followed by one engine-owned signal,
  *   `ownedSignal`, made once per such signal (so once per statement), and every engine listener
- *   goes on that. Signals the engine makes for itself are owned already (`ownedController`).
+ *   goes on that. It follows a native composite, on which the engine never listens (`Follower`).
+ *   Signals the engine makes for itself are owned already (`ownedController`).
  * - I/O and other foreign code get `ioLink`: a target of its own for each consumer (an ordinary
  *   controller, not a native composite), which the engine never listens on. An owned signal is
  *   never handed out itself: owned marks who may listen, so a reader handed one could stop a
@@ -42,8 +43,8 @@ const NONE = (): void => undefined;
 
 /** Signals only engine code listens on: those it made (`ownedController`, `ownedSignal`). */
 const OWNED = new WeakSet<AbortSignal>();
-/** The owned composite that follows each foreign signal (`ownedSignal`). */
-const ownedOf = new WeakMap<AbortSignal, AbortSignal>();
+/** The owned follower of each foreign signal (`ownedSignal`), and what aborts it. */
+const ownedOf = new WeakMap<AbortSignal, Follower>();
 /** The owned follower of each I/O target (`ioLink`): aborted exactly when the target is. */
 const followed = new WeakMap<AbortSignal, AbortSignal>();
 /** The owned signal each I/O target was linked to (`signalIdentity`). */
@@ -57,10 +58,69 @@ export function ownedController(): AbortController {
 }
 
 /**
+ * An owned signal that follows a native composite (`AbortSignal.any`), and the composite. The
+ * engine never listens on a composite: Node keeps a composite with an abort listener in a
+ * module-level set (`gcPersistentSignals`) while its sources may still abort, so a listener there
+ * whose closure reaches a source (a lease holds its lock, whose loss signal is the source; a
+ * client holds its request, which holds the caller's signal) keeps itself, the source and all it
+ * reaches alive for good once its holder is abandoned (#84 round 8 review, P1: abandoned
+ * simulated leases kept 3.16 GB in `crash-sweep-native`, 24/24 abandoned protocol clients were
+ * kept). The composite's one listener reaches the follower's controller only weakly, so engine
+ * listeners sit on the follower, a plain signal nothing global keeps: an abandoned graph is
+ * collected, its source with it, and Node then drops the composite. The follower is aborted with
+ * the composite's reason when the composite's abort event runs, after the sources' listeners: a
+ * source's listener that stops the event's propagation cannot keep it from running, as the
+ * composite is a separate event target. Its controller lives as long as it does (`controllers`),
+ * and once it is collected its listener leaves the composite (`unfollow`).
+ */
+interface Follower {
+  readonly signal: AbortSignal;
+  /** Keeps the composite while the follower lives (its sources and Node keep it too). */
+  readonly composite: AbortSignal;
+}
+
+/** Each follower's controller, kept while the follower is: the composite reaches it weakly. */
+const controllers = new WeakMap<AbortSignal, AbortController>();
+
+/**
+ * Removes a collected follower's listener from its composite, which Node then lets go: with the
+ * listener left, Node kept every composite while its sources lived (#84 round 4 review: 32
+ * retired transactions over 32 call signals kept 1,024 pairs). It reaches the composite only
+ * weakly: a registry keeps what it holds until its target is collected, and an aborted
+ * composite's reason may reach the follower (a write path's `WritePathClosedError` reaches the
+ * path, its session, its lease and the cached follower of its own signal), which then was never
+ * collected, and every abandoned database with it (`rstar-sessions-generated` grew past 5.9 GB,
+ * r8 1.7 GB). Unaborted, the composite stays alive while it has the listener (Node's
+ * `gcPersistentSignals`); aborted, Node has removed the listener already.
+ */
+const unfollow = new FinalizationRegistry<{
+  readonly composite: WeakRef<AbortSignal>;
+  readonly listener: (event: Event) => void;
+}>(({ composite, listener }) => {
+  composite.deref()?.removeEventListener("abort", listener);
+});
+
+function follower(sources: readonly AbortSignal[]): Follower {
+  const controller = ownedController();
+  controllers.set(controller.signal, controller);
+  const composite = AbortSignal.any([...sources]);
+  if (composite.aborted) controller.abort(composite.reason);
+  else {
+    // Reaches the controller weakly and nothing else: not `composite`'s sources, not the work.
+    const ref = new WeakRef(controller);
+    const listener = (event: Event): void => {
+      ref.deref()?.abort((event.target as AbortSignal).reason);
+    };
+    composite.addEventListener("abort", listener, { once: true });
+    unfollow.register(controller.signal, { composite: new WeakRef(composite), listener });
+  }
+  return { signal: controller.signal, composite };
+}
+
+/**
  * An engine-owned signal that aborts with `signal`: `signal` itself when the engine made it, else
- * one `AbortSignal.any([signal])` per signal, reused. It is aborted before any listener of
- * `signal` runs, so a listener there that stops the event's propagation cannot keep it from
- * ending (see the module doc).
+ * one follower per signal, reused (`Follower`). A listener of `signal` that stops the event's
+ * propagation cannot keep it from ending (see the module doc).
  */
 export function ownedSignal(signal: AbortSignal): AbortSignal {
   if (OWNED.has(signal)) return signal;
@@ -69,11 +129,10 @@ export function ownedSignal(signal: AbortSignal): AbortSignal {
   if (source !== undefined) return source;
   let owned = ownedOf.get(signal);
   if (owned === undefined) {
-    owned = AbortSignal.any([signal]);
-    OWNED.add(owned);
+    owned = follower([signal]);
     ownedOf.set(signal, owned);
   }
-  return owned;
+  return owned.signal;
 }
 
 /**
@@ -264,9 +323,10 @@ export function withLinkedSignal<T>(
   );
 }
 
-/** A tuple's slot: its composite once made, and the slots of the tuples it is a prefix of. */
+/** A tuple's slot: its composite's follower once made, and the slots of the tuples it is a
+ * prefix of. */
 interface SharedSlot {
-  composite?: AbortSignal;
+  composite?: Follower;
   deeper?: WeakMap<AbortSignal, SharedSlot>;
 }
 
@@ -321,11 +381,8 @@ export function sharedSignal(
     }
     slot = next;
   }
-  if (slot.composite === undefined) {
-    slot.composite = AbortSignal.any([...signals]);
-    OWNED.add(slot.composite);
-  }
-  return slot.composite;
+  slot.composite ??= follower(signals);
+  return slot.composite.signal;
 }
 
 /** `sharedSignal` as a `LinkedSignal`, for code written against links: nothing to release. */

@@ -491,14 +491,26 @@ it.each(seedsFor("next-native-boundary-listeners", [0xb605]))(
           caller = new AbortController();
         // Include the private boundary-close signal, not just the exposed caller/root.
         const active = new Map<AbortSignal, Set<unknown>>();
+        // Each foreign signal's follower listens once on its native composite for as long as
+        // the follower lives, by design (`Follower` in signals.ts): metadata per signal, made on
+        // its first use and reused, never per operation. Counted apart and held constant.
+        const composites = new Set<AbortSignal>(),
+          followers = new Map<AbortSignal, Set<unknown>>();
+        const any = AbortSignal.any.bind(AbortSignal);
+        const anys = vi.spyOn(AbortSignal, "any").mockImplementation((sources) => {
+          const composite = any(sources);
+          composites.add(composite);
+          return composite;
+        });
         const adds = vi
           .spyOn(AbortSignal.prototype, "addEventListener")
           .mockImplementation(function (this: AbortSignal, type, listener, options) {
             if (type === "abort") {
-              let listeners = active.get(this);
+              const held = composites.has(this) ? followers : active;
+              let listeners = held.get(this);
               if (!listeners) {
                 listeners = new Set();
-                active.set(this, listeners);
+                held.set(this, listeners);
               }
               listeners.add(listener);
             }
@@ -508,16 +520,27 @@ it.each(seedsFor("next-native-boundary-listeners", [0xb605]))(
           .spyOn(AbortSignal.prototype, "removeEventListener")
           .mockImplementation(function (this: AbortSignal, type, listener, options) {
             if (type === "abort") {
-              const listeners = active.get(this);
+              const held = composites.has(this) ? followers : active,
+                listeners = held.get(this);
               listeners?.delete(listener);
-              if (listeners?.size === 0) active.delete(this);
+              if (listeners?.size === 0) held.delete(this);
             }
             EventTarget.prototype.removeEventListener.call(this, type, listener, options);
           });
         try {
+          let first: unknown[] | undefined;
           for (let k = 0; k < count; k++) {
             await f.native.verifyCommandUnique(command, external ? caller.signal : f.stop.signal);
             expect(active.size).toBe(0);
+            // At most one follower per foreign signal (the close signal, the caller's), each
+            // with one listener, and the same ones after every operation.
+            const now = [...followers].flatMap(([signal, ls]) => [signal, ...ls]);
+            expect(now.length).toBeLessThanOrEqual(external ? 4 : 2);
+            first ??= now;
+            expect(now.length).toBe(first.length);
+            now.forEach((held, i) => {
+              expect(held).toBe(first?.[i]);
+            });
           }
           expect(adds).toHaveBeenCalled();
           expect(f.grant.allocated).toBe(f.minimum);
@@ -527,6 +550,7 @@ it.each(seedsFor("next-native-boundary-listeners", [0xb605]))(
         } finally {
           adds.mockRestore();
           removes.mockRestore();
+          anys.mockRestore();
           await f.close();
         }
         reach.reach("zero ownership");

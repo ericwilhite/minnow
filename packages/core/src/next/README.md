@@ -1871,7 +1871,8 @@ and the owner import it directly.
     they live, for sources that outlive the work (a statement's, an owner's): a credit growth, a
     statement's memory waits, a retirement cursor's window refills, and a transaction's signal
     with its calls' (in a cache of the transaction's own, `sharedSignalCache`, so its pairs go
-    with it). It keeps the native semantics and puts no listener on the sources.
+    with it). It aborts with the first aborted source's reason and puts no listener on the
+    sources.
   - `linkSignals`, for a tuple with a source made per call or per row (a page read's step and
     caller signals in `exec/read-step.ts`, a native step's own request, a trigger row's command
     root, a scoped sort grant): a controller with one listener
@@ -1883,11 +1884,26 @@ and the owner import it directly.
   - No engine listener goes on a signal that code outside the engine also listens on, since that
     code can stop the abort event's propagation (#84 round 2 review: a read then waited for its
     I/O, an admission for an unrelated holder, and a cancelled preparation committed). A caller's
-    signal is followed by one engine-owned composite (`ownedSignal`, made once per signal, so once
+    signal is followed by one engine-owned signal (`ownedSignal`, made once per signal, so once
     per statement), and every listener goes on that, the client's included (`owner/client-call.ts`,
     `owner/client.ts`: an unsent request is checked again before it is sent); signals the engine
     makes are owned already (`ownedController`). Provider signals (a lock's or a lease's loss)
     are the providers' own and keep their listeners.
+  - No engine listener goes on a native composite (`AbortSignal.any`) either. Node keeps a
+    composite that has an abort listener alive, in a module-level set, while its sources may
+    still abort; a listener whose closure reaches a source (a lease holds its lock, whose loss
+    signal is the source; a client holds a request, which holds the caller's signal) then keeps
+    itself, the source and everything it reaches alive for good once its holder is abandoned (#84
+    round 8 review, P1: simulated leases abandoned at power loss grew `crash-sweep-native` to
+    3.16 GB). `ownedSignal` and `sharedSignal` return a plain owned follower of the composite
+    (`Follower` in `signals.ts`), which the composite's one listener aborts through a `WeakRef`.
+    A FinalizationRegistry removes that listener once the follower is collected; it reaches the
+    composite only weakly too, since it keeps what it holds until then, and an aborted
+    composite's reason may reach the follower (a write path's `WritePathClosedError` reaches the
+    path, its lease and the follower of its own signal: closed databases stayed for good).
+    `testing/lock-loss-lifetime.test.ts` and `testing/unsent-request-cancel.test.ts` check that
+    abandoned holders and clients, and followers whose reasons reach their sources, are
+    collected.
   - An owned signal is never handed to code outside the engine: owned marks who may listen, not
     who may receive it (#84 round 3 review: a page reader stopped its read's owned signal and
     borrowed through a scoped grant with it, which then never woke). Each consumer (a page read, a

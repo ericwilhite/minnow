@@ -88,3 +88,70 @@ it("a recycle that held the slot last: the idle writer must not keep a new write
   const result = await scenario(true);
   expect(result).toEqual({ began: true, atTurnstile: 0, bServed: false });
 });
+
+it("a writer cancelled at the turnstile under a caller's stopping listener ends at once", async () => {
+  // #84 round 8 review, P3: the turnstile listens on the caller's owned signal
+  // (next/signals.ts `ownedSignal`), not on the caller's signal itself, as main did. A caller's
+  // listener added first that stops the abort event's propagation then cannot keep a cancelled
+  // writer at the closed turnstile (main: it stayed there, `turnstileWaiters` 1).
+  const governor = new Governor(64 * MiB);
+  const h = new Harness("strict", "memory");
+  Object.defineProperty(h, "governor", { value: governor });
+  const path = await h.open();
+  const free = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+  const blocker = governor.tryAdmit({
+    label: "blocker",
+    minimumBytes: free - MiB,
+    spillable: false,
+  });
+  if (blocker === null) throw new Error("blocker");
+  // B waits for the blocker, not for any writer turn: the turnstile closes once its turns pass.
+  const b = governor
+    .admitGroup({
+      label: "B",
+      grants: [{ label: "B", minimumBytes: blocker.held, spillable: false }],
+    })
+    .then((grants) => {
+      for (const grant of grants) grant.close();
+    });
+  try {
+    let writer = await path.begin();
+    // WRITER_TURN_LIMIT turns complete while B waits; the last writer holds the turn.
+    for (let k = 0; k < WRITER_TURN_LIMIT; k++) {
+      const next = path.begin();
+      writer.rollback();
+      writer = await next;
+    }
+    const last = writer;
+    const stop = new AbortController();
+    stop.signal.addEventListener("abort", (event) => event.stopImmediatePropagation(), {
+      once: true,
+    });
+    const outcome = path.begin({ signal: stop.signal }).then(
+      (tx) => {
+        tx.rollback();
+        return "began";
+      },
+      (error: unknown) => (error === stop.signal.reason ? "the caller's reason" : error),
+    );
+    await turn();
+    expect(governor.turnstileWaiters, "at the turnstile").toBe(1);
+    stop.abort(new Error("caller"));
+    const early = await Promise.race([
+      outcome,
+      (async () => {
+        for (let k = 0; k < 20; k++) await turn();
+        return "still at the turnstile";
+      })(),
+    ]);
+    // Lets a writer that stayed at the turnstile through, so the test ends either way.
+    last.rollback();
+    expect(early).toBe("the caller's reason");
+    expect(governor.turnstileWaiters).toBe(0);
+    await outcome;
+  } finally {
+    blocker.close();
+    await b;
+    await h.close();
+  }
+}, 60_000);

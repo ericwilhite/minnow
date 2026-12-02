@@ -17,7 +17,7 @@ import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
 import { watchLock, webLocks, type WebLockManager } from "../owner/web-locks.js";
-import { ownedSignal } from "../signals.js";
+import { ownedSignal, sharedSignal } from "../signals.js";
 import type { HeldLock, LockManagerLike } from "../storage/fence.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { NativeAuthority } from "../storage/native-fence.js";
@@ -121,3 +121,66 @@ it.each(HOLDERS)("a %s let go voluntarily leaves its provider's loss signal", as
   ).toBe(0);
   expect(refs.filter((ref) => ref.deref() !== undefined).length, "holders reachable").toBe(0);
 });
+
+it.each(HOLDERS)("a %s abandoned without a release is collected", async (holder) => {
+  // #84 round 8 review, P1: a holder follows its lock's loss signal (`followAbort`), and its
+  // listener reaches that signal (the holder keeps its lock). On a native composite Node kept
+  // such a listener for good (`gcPersistentSignals`), and with it every holder abandoned at a
+  // simulated power loss: `crash-sweep-native` reached 3.16 GB (main 0.3 GB). Each lock's loss
+  // signal here is one only its holder keeps, as an abandoned owner's is.
+  const locks = {
+    request: () =>
+      Promise.resolve<HeldLock>({ lost: new AbortController().signal, release: () => undefined }),
+    query: () => Promise.resolve([]),
+  } as unknown as SimLocks;
+  const refs: Array<WeakRef<object>> = [];
+  // A backend refuses a second lease while one is held: each abandoned lease has its own.
+  const abandon = async (): Promise<void> => {
+    const lease =
+      holder === "memory lease"
+        ? await new MemoryBackend({ locks }).acquire({})
+        : holder === "simulated lease"
+          ? await new SimBackend(new SimDisk(), "handle", { locks }).acquire({})
+          : new NativeAuthority(
+              locks,
+              "demo",
+              nextIdentity(EMPTY_IDENTITY, true),
+              await locks.request("demo", {}),
+            );
+    refs.push(new WeakRef(lease));
+  };
+  for (let i = 0; i < 24; i++) await abandon();
+  for (let i = 0; i < 12; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    gc();
+  }
+  expect(refs.filter((ref) => ref.deref() !== undefined).length, "holders reachable").toBe(0);
+});
+
+it.each(["owned", "shared"] as const)(
+  "a follower (%s) whose source aborts with a reason that reaches the source is collected",
+  async (kind) => {
+    // #84 round 9: the registry that removes a collected follower's listener held its composite
+    // strongly, and an aborted composite holds its reason. A write path's signal ends with a
+    // `WritePathClosedError` that reaches the path, its session and lease, and the cached
+    // follower of that signal, so the follower was never collected and every closed database
+    // stayed (`rstar-sessions-generated` past 5.9 GB). Each reason here reaches its source.
+    const refs: Array<WeakRef<object>> = [];
+    // In a function of its own, so the test's suspended frame keeps no case alive.
+    const follow = (): void => {
+      const source = new AbortController(),
+        other = new AbortController();
+      const reason = { payload: new Uint8Array(1 << 20), source, other };
+      refs.push(new WeakRef(reason));
+      if (kind === "owned") ownedSignal(source.signal);
+      else sharedSignal([source.signal, other.signal]);
+      source.abort(reason);
+    };
+    for (let i = 0; i < 24; i++) follow();
+    for (let i = 0; i < 12; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      gc();
+    }
+    expect(refs.filter((ref) => ref.deref() !== undefined).length, "reasons reachable").toBe(0);
+  },
+);
