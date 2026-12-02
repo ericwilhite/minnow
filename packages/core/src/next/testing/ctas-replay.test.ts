@@ -1,6 +1,6 @@
 /**
  * A committed CREATE TABLE AS answers a re-delivered request with its original result (owner
- * server.ts `#replay`, lower/create.ts `ctasReplaySummary`).
+ * server.ts `#replay`, lower/create.ts `replaySummary`).
  *
  * Law: owner/protocol.ts ("The owner answers a recorded duplicate from the ledger: a committed
  * write gets `done` with `summary.replayed: true` and the original counts"); PostgreSQL's tags for
@@ -288,6 +288,62 @@ for (const [label, sql, answer] of [
       await f.close();
     }
   });
+
+for (const [label, sql, after, answer] of [
+  ["CREATE TABLE", "CREATE TABLE x (i int)", null, { command: "CREATE TABLE" }],
+  ["CREATE INDEX", "CREATE INDEX u_i ON u (i)", null, { command: "CREATE INDEX" }],
+  [
+    "INSERT, its column renamed since",
+    "INSERT INTO u (i) VALUES (9)",
+    "ALTER TABLE u RENAME COLUMN i TO j",
+    { command: "INSERT", rowCount: 1 },
+  ],
+  [
+    "UPDATE, its column renamed since",
+    "UPDATE u SET i = 2",
+    "ALTER TABLE u RENAME COLUMN i TO j",
+    { command: "UPDATE" },
+  ],
+  [
+    "INSERT ... RETURNING, its column renamed since",
+    "INSERT INTO u (i) VALUES (9) RETURNING i",
+    "ALTER TABLE u RENAME COLUMN i TO j",
+    null,
+  ],
+] as const)
+  for (const via of ["prepared", "text"] as const)
+    it(`a ${via} ${label} whose answer was lost replays from its statement, not a plan of it`, async () => {
+      // #87 r6 review: a replay with no plan (its target exists now, or a column it named is
+      // gone) answered "its returned rows were lost" whenever the request asked for rows, which
+      // ProtocolClient.execute always does: a committed CREATE TABLE, CREATE INDEX, INSERT or
+      // UPDATE was reported as an error, and a retried CREATE TABLE met 42P07. Whether rows were
+      // returned comes from the statement (a query, or RETURNING); a text INSERT ... RETURNING
+      // replayed zero rows (on main too), never a fabricated result now.
+      const f = await mutationOwner("direct", 0);
+      try {
+        await f.core.execute("CREATE TABLE u (i INT)");
+        await f.core.execute("INSERT INTO u VALUES (1)");
+        await f.connect();
+        const { id } = via === "prepared" ? await f.client.prepare(sql) : { id: null };
+        const done = () => f.packets.filter((m) => m.t === "done").length;
+        const before = done();
+        f.drop((m) => m.t === "done" || m.t === "error");
+        const pending = (id === null ? f.client.query(sql) : f.client.execute(id)).then(
+          (result) => result.summary as unknown,
+          (error: unknown) => error,
+        );
+        await until(() => done() > before); // It committed; only its answer was lost.
+        if (after !== null) await f.core.execute(after);
+        f.drop(null);
+        await f.reconnect();
+        const result = await pending;
+        if (answer === null)
+          expect(result, "unknown rows are not none").toBeInstanceOf(CommittedWithoutResultError);
+        else expect(result, "the original tag").toMatchObject({ ...answer, replayed: true });
+      } finally {
+        await f.close();
+      }
+    });
 
 it("a resend by a handle the owner no longer has, without its SQL, never answers with no rows", async () => {
   // #87 r5 review: with no text and no handle there is no plan; a recorded request that asked

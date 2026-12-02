@@ -14590,6 +14590,7 @@ export const CTAS_COMMENT_REACH = [
   "escape string",
   "dollar-quoted string",
   "quoted name",
+  "comment opener in a literal",
   "before the statement",
   "inside the header",
   "inside the query",

@@ -18,6 +18,13 @@
  * kept the parameter type inferred before the holder and copied row 1 where PostgreSQL copies
  * row 2 (PostgreSQL types a parameter when it analyses the statement, after the holder).
  *
+ * #87 r7 (r6 review: reach was met only by pinned examples): half the cases draw their two
+ * columns from the pairs whose swap changes what `$1` means (PAIRS), half the holders swap first,
+ * and three in four commit, so every state is met by random histories at the committed run count;
+ * the pinned examples are the reviews' cases. A handle runs through the protocol client or the
+ * facade's PreparedStatement, which sends its text with the handle: either way a resend keeps the
+ * prepared types. `$1` carries no typmod from its first plan (lower/coerce.ts `parameterType`).
+ *
  * #87 r6: the statement is the copy or an assignment of `$1` to `a` (`INSERT INTO src (a) VALUES
  * ($1)`, `UPDATE src SET a = $1`), over columns that include numeric(4,2) and numeric(10,2); and a
  * prepared statement's request may be lost before the owner sees it, then resent on a new
@@ -41,8 +48,11 @@ import {
   REAL_INTEGER_ARITHMETIC_IS_REAL,
   REAL_INTEGER_COMPARISON_IS_REAL,
   TEXT_VALUE_FOR_NUMERIC_PARAMETER,
+  WHERE_BEFORE_SELECT_LIST,
 } from "./divergences.js";
 import { ProtocolClient } from "../owner/client.js";
+import { listedGap } from "./next-parity-gaps.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { setup, until } from "./live-runtime.test-support.js";
 
 vi.setConfig({ testTimeout: 600_000 });
@@ -70,27 +80,66 @@ const TYPES = [
   "NUMERIC(10,2)",
 ] as const;
 type ColumnType = (typeof TYPES)[number];
-const VALUES = [-2, 0, 1, 5, 16777216, 16777217] as const;
+const VALUES = [-2, 0, 1, 2, 5, 16777216, 16777217] as const;
+
+/**
+ * Column pairs whose swap changes what `$1` means: a real against an integer or a double (#87 r2,
+ * r4), two numeric typmods (#87 r5), an integer against text (#87 r6). Half of the cases draw
+ * their columns from these, in either order (#87 r6 review: drawn uniformly, a prepared
+ * assignment over two numeric typmods was about 0.4% of cases, met only by a pinned example).
+ */
+const PAIRS = [
+  ["REAL", "INT"],
+  ["REAL", "DOUBLE PRECISION"],
+  ["NUMERIC(4,2)", "NUMERIC(10,2)"],
+  ["INT", "TEXT"],
+] as const satisfies ReadonlyArray<readonly [ColumnType, ColumnType]>;
+const typesArb: fc.Arbitrary<readonly [ColumnType, ColumnType]> = fc.oneof(
+  fc
+    .constantFrom(...PAIRS)
+    .chain(([x, y]) => fc.constantFrom<readonly [ColumnType, ColumnType]>([x, y], [y, x])),
+  fc.tuple(fc.constantFrom(...TYPES), fc.constantFrom(...TYPES)),
+);
+const ACTION_NAMES = Object.keys(ACTIONS) as Action[];
+/**
+ * The holder's actions: any one to three; or, as often, a swap followed by up to two actions that
+ * are not a swap, so the names stay swapped (the cases a parameter type changes in).
+ */
+const actionsArb: fc.Arbitrary<Action[]> = fc.oneof(
+  fc.array(fc.constantFrom(...ACTION_NAMES), { minLength: 1, maxLength: 3 }),
+  fc
+    .array(fc.constantFrom(...ACTION_NAMES.filter((action) => action !== "swap")), {
+      maxLength: 2,
+    })
+    .map((rest): Action[] => ["swap", ...rest]),
+);
 
 const caseArb = fc.record({
-  types: fc.tuple(fc.constantFrom(...TYPES), fc.constantFrom(...TYPES)),
+  types: typesArb,
   rows: fc.array(fc.tuple(fc.constantFrom(...VALUES), fc.constantFrom(...VALUES)), {
     minLength: 1,
     maxLength: 3,
   }),
   /** `WHERE <column> = $1`, bound to the first row's value of that column; or no predicate. */
   predicate: fc.constantFrom("none" as const, "a" as const, "b" as const),
-  actions: fc.array(fc.constantFrom(...(Object.keys(ACTIONS) as Action[])), {
-    minLength: 1,
-    maxLength: 3,
-  }),
-  end: fc.constantFrom("COMMIT" as const, "ROLLBACK" as const),
+  actions: actionsArb,
+  /** Committed three times in four: a rolled-back holder changes no parameter's type. */
+  end: fc.oneof(
+    { arbitrary: fc.constant("COMMIT" as const), weight: 3 },
+    { arbitrary: fc.constant("ROLLBACK" as const), weight: 1 },
+  ),
   select: fc.constantFrom("*", "a, b", "a + 1 AS x"),
   /**
    * Sent as text, or run from a handle prepared before the holder began; that request may be lost
    * before the owner sees it, then resent when the client reconnects.
    */
   via: fc.constantFrom("text" as const, "prepared" as const, "prepared, request lost" as const),
+  /**
+   * A handle's client: the protocol client's `execute(id)`, or the facade's
+   * `PreparedStatement.execute`, which sends the statement's text with its handle (#87 r6 review:
+   * a resend from the facade dropped the prepared types).
+   */
+  client: fc.constantFrom("protocol" as const, "facade" as const),
   /** The copy, or `$1` assigned to `a`. */
   statement: fc.constantFrom("copy" as const, "insert" as const, "update" as const),
   /** The assigned value (bound for `a`'s original type). */
@@ -205,21 +254,56 @@ function mixedRealComparison(c: Case): boolean {
   return (first === "REAL" && integer(second)) || (second === "REAL" && integer(first));
 }
 
+/** The code PostgreSQL refuses `sql` with, or null when it runs. */
+const refusal = (pg: PGlite, sql: string, values: Array<number | string> = []) =>
+  pg.query(sql, values).then(
+    () => null,
+    (error: unknown) => (error as { code?: string }).code ?? String(error),
+  );
+
 /**
  * PostgreSQL, serially; and for a copy `mixedRealComparison` names, the rows it copies when both
- * sides of its predicate are cast to real (what REAL_INTEGER_COMPARISON_IS_REAL computes).
+ * sides of its predicate are cast to real (what REAL_INTEGER_COMPARISON_IS_REAL computes). For a
+ * refused copy with a predicate, on the holder's catalog: the code its select list alone is
+ * refused with, and its WHERE alone (`$1` typed as the copy's was: by Parse, before the holder,
+ * for a handle), for WHERE_BEFORE_SELECT_LIST.
  */
 async function postgres(
   pg: PGlite,
   c: Case,
-): Promise<{ image: Image; comparedInReal: string | null }> {
+): Promise<{
+  image: Image;
+  comparedInReal: string | null;
+  parts: { select: string | null; where: string | null } | null;
+}> {
   const image = await postgresImage(pg, c);
-  if (!mixedRealComparison(c) || !image.ok) return { image, comparedInReal: null };
+  if (!image.ok && c.statement === "copy" && c.predicate !== "none") {
+    const column = c.predicate === "a" ? 0 : 1;
+    const prepared = c.types[column].replace(/\(.*\)$/u, "");
+    const parameter = c.via === "text" ? "$1" : `$1::${prepared}`;
+    return {
+      image,
+      comparedInReal: null,
+      parts: {
+        select: await refusal(pg, `SELECT ${c.select} FROM src`),
+        where: await refusal(
+          pg,
+          `SELECT 1 FROM src WHERE ${c.predicate} = ${parameter}`,
+          params(c),
+        ),
+      },
+    };
+  }
+  if (!mixedRealComparison(c) || !image.ok) return { image, comparedInReal: null, parts: null };
   const r = await pg.query<Record<string, unknown>>(
     `SELECT ${c.select} FROM src WHERE ${c.predicate}::real = $1::real`,
     params(c),
   );
-  return { image, comparedInReal: sortedRows(r.rows.map((row) => Object.values(row))) };
+  return {
+    image,
+    comparedInReal: sortedRows(r.rows.map((row) => Object.values(row))),
+    parts: null,
+  };
 }
 
 async function postgresImage(pg: PGlite, c: Case): Promise<Image> {
@@ -305,12 +389,24 @@ function droppingLink(server: Db["server"]): {
   };
   return link;
 }
-type Handle = { readonly ok: true; readonly id: number } | { readonly ok: false; code: string };
+type Handle =
+  | { readonly ok: true; readonly run: (params: Array<number | string>) => Promise<unknown> }
+  | { readonly ok: false; code: string };
 
-/** A handle for the statement, prepared now; or the code its Parse failed with. */
+/**
+ * A handle for the statement, prepared now through the case's client; or the code its Parse
+ * failed with.
+ */
 const prepare = (client: ProtocolClient, c: Case): Promise<Handle> =>
-  client.prepare(STATEMENT(c)).then(
-    (info) => ({ ok: true as const, id: info.id }),
+  (c.client === "facade"
+    ? new MinnowDatabaseClient(client, { ready: Promise.resolve() })
+        .prepare(STATEMENT(c))
+        .then((statement) => (values: Array<number | string>) => statement.execute(values))
+    : client
+        .prepare(STATEMENT(c))
+        .then((info) => (values: Array<number | string>) => client.execute(info.id, values))
+  ).then(
+    (run) => ({ ok: true as const, run }),
     (error: unknown) => ({
       ok: false as const,
       code: (error as { sqlState?: string }).sqlState ?? String(error),
@@ -318,9 +414,7 @@ const prepare = (client: ProtocolClient, c: Case): Promise<Handle> =>
   );
 /** The statement, as text or from its handle. */
 const run = (client: ProtocolClient, c: Case, handle: Handle | null) =>
-  handle?.ok === true
-    ? client.execute(handle.id, params(c))
-    : client.query(STATEMENT(c), params(c));
+  handle?.ok === true ? handle.run(params(c)) : client.query(STATEMENT(c), params(c));
 
 /** The statement's outcome read back through `db`. */
 async function image(
@@ -362,9 +456,12 @@ const settle = (run: Promise<unknown>) =>
  * next/ serially, on a fresh owner: the holder's transaction, then the copy. Also the code a copy
  * planned against the catalog before the holder fails with (null when that plan succeeds).
  */
-async function serially(
-  c: Case,
-): Promise<{ readonly image: Image; readonly before: string | null }> {
+async function serially(c: Case): Promise<{
+  readonly image: Image;
+  readonly before: string | null;
+  /** The refusal's message, when the statement was refused. */
+  readonly message: string | null;
+}> {
   const db = await setup();
   try {
     for (const sql of INITIAL(c)) await db.client.query(sql);
@@ -375,13 +472,15 @@ async function serially(
       before = (error as { sqlState?: string }).sqlState ?? String(error);
     }
     const handle = c.via === "text" ? null : await prepare(db.client, c);
-    if (handle !== null && !handle.ok) return { image: handle, before };
+    if (handle !== null && !handle.ok) return { image: handle, before, message: null };
     await db.client.query("BEGIN");
     for (const sql of holderScript(c)) await db.client.query(sql);
     await db.client.query(c.end);
+    const answered = await settle(run(db.client, c, handle));
     return {
-      image: await image(db, c, await settle(run(db.client, c, handle))),
+      image: await image(db, c, answered),
       before,
+      message: answered.ok ? null : answered.message,
     };
   } finally {
     await db.close();
@@ -390,18 +489,50 @@ async function serially(
 
 /**
  * next/'s serial outcome against PostgreSQL's: equal, or one registered entry explains the one
- * difference (divergences.ts), each matched narrowly. Three are known bugs awaiting their own
- * fix (TEXT_VALUE_FOR_NUMERIC_PARAMETER, its mirror NUMBER_VALUE_FOR_TEXT_PARAMETER,
- * REAL_INTEGER_ARITHMETIC_IS_REAL), not accepted divergences;
- * COPY_PLANNED_BEFORE_THE_TURN and DML_PLANNED_BEFORE_THE_TURN (a known bug on main) wait for #69.
+ * difference (divergences.ts), or the registered parity gap row-site-variable-expression
+ * (next-parity-gaps.ts), each matched narrowly. Five are known bugs awaiting their own fix
+ * (TEXT_VALUE_FOR_NUMERIC_PARAMETER, its mirror NUMBER_VALUE_FOR_TEXT_PARAMETER,
+ * REAL_INTEGER_ARITHMETIC_IS_REAL, REAL_INTEGER_COMPARISON_IS_REAL, WHERE_BEFORE_SELECT_LIST),
+ * not accepted divergences; COPY_PLANNED_BEFORE_THE_TURN and DML_PLANNED_BEFORE_THE_TURN (a known
+ * bug on main) wait for #69.
  */
 function agreesWithPostgres(
   c: Case,
   minnow: Image,
   pg: Image,
   comparedInReal: string | null,
+  message: string | null,
+  parts: { select: string | null; where: string | null } | null,
 ): string | null {
   if (JSON.stringify(minnow) === JSON.stringify(pg)) return null;
+  // WHERE_BEFORE_SELECT_LIST: a copy whose select list and WHERE both fail on the holder's
+  // catalog; PostgreSQL reports the select list's code, next/ the WHERE's (each part checked in
+  // PostgreSQL on its own).
+  if (
+    parts !== null &&
+    !minnow.ok &&
+    !pg.ok &&
+    parts.select === pg.code &&
+    parts.where !== null &&
+    parts.where === minnow.code
+  )
+    return WHERE_BEFORE_SELECT_LIST.id;
+  // The registered parity gap row-site-variable-expression (next-parity-gaps.ts): a handle
+  // prepared when `a` was a number keeps `$1` a number (PostgreSQL's Parse types); the holder
+  // swapped in a text `a`, so `INSERT ... VALUES ($1)` casts the number to text in VALUES, which
+  // the executor refuses with 0A000. PostgreSQL writes the number's text. (Main re-inferred `$1`
+  // as text and refused the number with 22023, also not PostgreSQL's answer.)
+  if (
+    c.statement === "insert" &&
+    c.via !== "text" &&
+    swapped(c) &&
+    c.types[0] !== "TEXT" &&
+    c.types[1] === "TEXT" &&
+    pg.ok &&
+    !minnow.ok &&
+    listedGap({ sqlState: minnow.code, message })?.id === "row-site-variable-expression"
+  )
+    return "row-site-variable-expression";
   // REAL_INTEGER_COMPARISON_IS_REAL: the same columns, and exactly the rows PostgreSQL copies
   // when the predicate compares in real.
   if (
@@ -412,15 +543,16 @@ function agreesWithPostgres(
     minnow.rows === comparedInReal
   )
     return REAL_INTEGER_COMPARISON_IS_REAL.id;
-  // TEXT_VALUE_FOR_NUMERIC_PARAMETER: a value that does not fit its numeric parameter (text, a
-  // fraction for an integer, or a number past a numeric(p,s) target), which PostgreSQL's input
-  // function refuses with 22P02 or 22003.
+  // TEXT_VALUE_FOR_NUMERIC_PARAMETER: a value that does not fit its numeric parameter (text, or a
+  // fraction for an integer), which PostgreSQL's input function refuses with 22P02. (#87 r7: a
+  // number past a numeric(p,s) target is no longer one: `$1` is plain numeric, and the column's
+  // assignment cast refuses it with PostgreSQL's 22003.)
   if (
     params(c).length > 0 &&
     !minnow.ok &&
     !pg.ok &&
     minnow.code === "22023" &&
-    (pg.code === "22P02" || pg.code === "22003")
+    pg.code === "22P02"
   )
     return TEXT_VALUE_FOR_NUMERIC_PARAMETER.id;
   // NUMBER_VALUE_FOR_TEXT_PARAMETER: a statement sent as text, whose number (bound for its
@@ -468,9 +600,16 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
       await fc.assert(
         fc.asyncProperty(caseArb, async (c) => {
           reach.beginHistory();
-          const { image: expected, comparedInReal } = await postgres(pg, c);
+          const { image: expected, comparedInReal, parts } = await postgres(pg, c);
           const serial = await serially(c);
-          const explained = agreesWithPostgres(c, serial.image, expected, comparedInReal);
+          const explained = agreesWithPostgres(
+            c,
+            serial.image,
+            expected,
+            comparedInReal,
+            serial.message,
+            parts,
+          );
           expect(
             explained,
             `next/'s serial outcome ${JSON.stringify(serial.image)} is PostgreSQL's ${JSON.stringify(expected)}`,
@@ -605,7 +744,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
         }),
         {
           seed,
-          numRuns: 64,
+          numRuns: 256,
           examples: [
             // The review's case.
             [
@@ -617,6 +756,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "*",
                 via: "text",
+                client: "protocol",
                 statement: "copy",
                 assigned: 1,
               },
@@ -630,6 +770,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "a, b",
                 via: "text",
+                client: "protocol",
                 statement: "copy",
                 assigned: 1,
               },
@@ -643,6 +784,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "ROLLBACK",
                 select: "*",
                 via: "text",
+                client: "protocol",
                 statement: "copy",
                 assigned: 1,
               },
@@ -663,6 +805,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "*",
                 via: "text",
+                client: "protocol",
                 statement: "copy",
                 assigned: 1,
               },
@@ -676,6 +819,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "a, b",
                 via: "text",
+                client: "protocol",
                 statement: "copy",
                 assigned: 1,
               },
@@ -694,6 +838,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "*",
                 via: "prepared",
+                client: "protocol",
                 statement: "copy",
                 assigned: 1,
               },
@@ -712,6 +857,26 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "*",
                 via: "prepared, request lost",
+                client: "protocol",
+                statement: "copy",
+                assigned: 1,
+              },
+            ],
+            // #87 r6 review: the same through the facade's PreparedStatement, which sends its
+            // text with the handle: resent with the prepared type (real), still row 1.
+            [
+              {
+                types: ["REAL", "DOUBLE PRECISION"],
+                rows: [
+                  [16777217, 16777216],
+                  [16777216, 16777217],
+                ],
+                predicate: "a",
+                actions: ["swap"],
+                end: "COMMIT",
+                select: "*",
+                via: "prepared, request lost",
+                client: "facade",
                 statement: "copy",
                 assigned: 1,
               },
@@ -727,6 +892,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "*",
                 via: "prepared",
+                client: "protocol",
                 statement: "insert",
                 assigned: 12345.67,
               },
@@ -740,8 +906,42 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 end: "COMMIT",
                 select: "*",
                 via: "prepared, request lost",
+                client: "protocol",
                 statement: "update",
                 assigned: 12345.67,
+              },
+            ],
+            // #87 r6 review, the generator's counterexamples at 256 runs. Seed 51122: one handle
+            // answered 22023 on a stable connection and 22003 when resent (its first plan kept
+            // numeric(4,2) for `$1`); PostgreSQL answers 22003 both ways. Seed 51121: a handle
+            // prepared over an integer `a`, run after a text `a` was swapped in: the registered
+            // parity gap row-site-variable-expression (PostgreSQL writes '1').
+            [
+              {
+                types: ["NUMERIC(4,2)", "INT"],
+                rows: [[-2, -2]],
+                predicate: "none",
+                actions: ["swap"],
+                end: "ROLLBACK",
+                select: "*",
+                via: "prepared, request lost",
+                client: "protocol",
+                statement: "insert",
+                assigned: 12345.67,
+              },
+            ],
+            [
+              {
+                types: ["INT", "TEXT"],
+                rows: [[-2, -2]],
+                predicate: "none",
+                actions: ["swap", "drop"],
+                end: "COMMIT",
+                select: "*",
+                via: "prepared, request lost",
+                client: "protocol",
+                statement: "insert",
+                assigned: 1,
               },
             ],
           ],
@@ -756,3 +956,44 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
       await pg.close();
     }
   });
+
+it("a statement prepared inside a transaction keeps the parameter types Parse fixed, as in PostgreSQL", async () => {
+  // #87 r6 review: the owner kept no handle for a statement prepared inside a transaction, so each
+  // run planned its text with fresh types; after the swap `a = $1` compared in double precision
+  // and returned row 2. PostgreSQL's Parse fixes `$1` as real (the type of `a` then).
+  const swap = ACTIONS.swap;
+  const source = [
+    "CREATE TABLE src (id INT, a REAL, b DOUBLE PRECISION)",
+    "INSERT INTO src VALUES (1, 0, 16777216), (2, 0, 16777217)",
+  ];
+  const sql = "SELECT id FROM src WHERE a = $1";
+  const pg = new PGlite();
+  let expected: string;
+  try {
+    for (const statement of source) await pg.exec(statement);
+    // SQL PREPARE fixes `$1`'s type as Parse does (parse_analyze_varparams), then EXECUTE
+    // re-analyses with it after the swap.
+    await pg.exec("BEGIN");
+    await pg.exec(`PREPARE p AS ${sql}`);
+    for (const statement of swap) await pg.exec(statement);
+    const rows = await pg.query<{ id: number }>("EXECUTE p(16777217)");
+    await pg.exec("ROLLBACK");
+    expected = JSON.stringify(rows.rows.map((row) => [row.id]));
+  } finally {
+    await pg.close();
+  }
+  const db = await setup();
+  const facade = new MinnowDatabaseClient(db.client, { ready: Promise.resolve() });
+  try {
+    for (const statement of source) await db.client.query(statement);
+    const rows = await facade.transaction(async (tx) => {
+      const prepared = await tx.prepare(sql);
+      for (const statement of swap) await tx.execute(statement);
+      return (await prepared.query([16777217])).tuples();
+    });
+    expect(expected).toBe("[[1]]");
+    expect(JSON.stringify(rows)).toBe(expected);
+  } finally {
+    await db.close();
+  }
+});
