@@ -8,6 +8,8 @@ import {
   INT32_MAX,
   INT64_MIN,
   INT64_MAX,
+  integerInput,
+  numericInput,
   type PhysicalType,
 } from "../types.js";
 import {
@@ -21,7 +23,7 @@ import {
 } from "../temporal.js";
 import { allocateFlat, dataBytes, type FlatVector, type VectorData } from "../vector/vector.js";
 import type { BoundParameters, ParameterValue } from "./executor.js";
-import { ParameterBindError, UnsupportedPlanError } from "./errors.js";
+import { ExecutionError, ParameterBindError, UnsupportedPlanError } from "./errors.js";
 import { compileCast } from "./kernels/cast.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
 import { numericFits } from "../vector/array-value.js";
@@ -414,8 +416,15 @@ function text(value: string, type: PhysicalType = TEXT): FlatVector {
   return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
 }
 
+/** NUMERIC text its input function refuses (22P02), or out of its range (22003). */
+class NumericInputError extends RangeError {}
+class NumericRangeError extends RangeError {}
+
 function numeric(value: string): FlatVector {
-  const source = value.trim();
+  // numeric_in's grammar (types.ts `numericInput`), as plain decimal text.
+  const source = numericInput(value);
+  if (source === null)
+    throw new NumericInputError(`invalid input syntax for type numeric: "${value}"`);
   const special = /^(?:NaN|[+-]?Infinity)$/iu.exec(source);
   if (special !== null)
     return vector(NUMERIC, {
@@ -427,7 +436,7 @@ function numeric(value: string): FlatVector {
     });
   const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/iu.exec(source);
   if (match === null || ((match[2] ?? "") === "" && (match[3] ?? "") === ""))
-    throw new RangeError("numeric text expected");
+    throw new NumericInputError(`invalid input syntax for type numeric: "${value}"`);
   const fraction = match[3] ?? "";
   const digits = ((match[2] ?? "") + fraction).replace(/^0+(?=\d)/u, "");
   const exponent = Number(match[4] ?? 0);
@@ -435,7 +444,7 @@ function numeric(value: string): FlatVector {
   // PostgreSQL NUMERIC's representable digit/exponent limits. Refuse before constructing a
   // giant coefficient or power of ten; the typmod cast below applies rounding and precision.
   if (!Number.isSafeInteger(exponent) || scale > 16_383 || digits.length - scale > 131_072)
-    throw new RangeError("numeric input is out of range");
+    throw new NumericRangeError("value overflows numeric format");
   let coefficient = BigInt((match[1] === "-" ? "-" : "") + digits);
   if (scale < 0) {
     coefficient *= 10n ** BigInt(-scale);
@@ -497,6 +506,113 @@ function timestamp(value: string | Date, zoned: boolean): bigint {
   return micros;
 }
 
+/**
+ * An integer slot's value (`ParameterValue`'s accepted forms, and PostgreSQL's answers for the
+ * rest). PostgreSQL receives every parameter as text and gives it to the type's input function, so
+ * text, a number that is not an exact integer, and a boolean take that function here
+ * (types.ts `integerInput`): 22P02 "invalid input syntax for type integer: …" when it is not an integer,
+ * 22003 "value … is out of range for type integer" when it does not fit, as for its constant. An
+ * unsafe integer `number` that would fit a bigint is still refused (22023): it was already rounded.
+ */
+export function integerParameter(
+  type: Extract<PhysicalType, { kind: "int32" | "int64" }>,
+  value: Exclude<ParameterValue, null>,
+  slot: number,
+): bigint {
+  const name = type.kind === "int64" ? "bigint" : type.bits === 16 ? "smallint" : "integer";
+  const min = type.kind === "int64" ? INT64_MIN : BigInt(type.bits === 16 ? INT16_MIN : INT32_MIN);
+  const max = type.kind === "int64" ? INT64_MAX : BigInt(type.bits === 16 ? INT16_MAX : INT32_MAX);
+  // PostgreSQL's own message for its codes (the error names the slot); ours for 22023.
+  const refuse = (state: "22023" | "22003" | "22P02", message: string): never => {
+    throw new ParameterBindError(
+      state === "22023" ? `$${String(slot + 1)}: ${message}` : message,
+      slot,
+      state,
+    );
+  };
+  let integer: bigint;
+  if (typeof value === "bigint") integer = value;
+  else if (typeof value === "number" && Number.isSafeInteger(value)) integer = BigInt(value);
+  else if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    const text = String(value);
+    const parsed = integerInput(text, type.kind === "int64" ? 64 : type.bits);
+    if (parsed === "22P02")
+      return refuse("22P02", `invalid input syntax for type ${name}: "${text}"`);
+    if (parsed === "22003")
+      return refuse("22003", `value "${text}" is out of range for type ${name}`);
+    integer = parsed;
+    if (typeof value === "number" && integer >= min && integer <= max)
+      return refuse("22023", `${type.kind} value expected (an unsafe integer number)`);
+  } else return refuse("22023", `${type.kind} value expected`);
+  if (integer < min || integer > max)
+    refuse(
+      "22003",
+      `value "${typeof value === "bigint" ? String(integer) : String(value)}" is out of range for type ${name}`,
+    );
+  return integer;
+}
+
+/** Text float8in and float4in accept: strtod's decimal and hexadecimal forms, NaN (strtod also
+ * takes `nan(chars)`) and Infinity or inf, any case, between C spaces. */
+const FLOAT_TEXT =
+  /^[ \t\n\v\f\r]*(([+-]?)(?:0x([0-9a-f]+\.?[0-9a-f]*|\.[0-9a-f]+)(?:p([+-]?\d+))?|(\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?|(nan(?:\([0-9a-z_]*\))?)|(inf(?:inity)?)))([^]*)$/iu;
+
+/**
+ * A float slot's value. PostgreSQL receives it as text (a number as its shortest round-trip text)
+ * and gives it to float8in or float4in (float.c): 22P02 "invalid input syntax for type double
+ * precision" when it is not a float, 22003 "\"…\" is out of range for type real" (the number
+ * without its spaces) when it overflows the type or a nonzero value underflows to zero.
+ */
+function floatParameter(
+  type: Extract<PhysicalType, { kind: "float32" | "float64" }>,
+  value: Exclude<ParameterValue, null>,
+): number {
+  const name = type.kind === "float32" ? "real" : "double precision";
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")
+    throw new RangeError(`${type.kind} value expected`);
+  // A number is the double float8in reads from its exact text, -0's sign included (`String(-0)` is
+  // "0"); a real slot still refuses one past its range or a nonzero one it rounds to 0.
+  if (typeof value === "number") {
+    const rounded = type.kind === "float32" ? Math.fround(value) : value;
+    if (Number.isFinite(value) && (!Number.isFinite(rounded) || (rounded === 0 && value !== 0)))
+      throw new NumericRangeError(`"${String(value)}" is out of range for type ${name}`);
+    return value;
+  }
+  const text = String(value);
+  const match = FLOAT_TEXT.exec(text);
+  if (match === null)
+    throw new NumericInputError(`invalid input syntax for type ${name}: "${text}"`);
+  const [, token = "", sign, hex, power, decimal, nan, , rest = ""] = match;
+  // strtod's end: past it only spaces; but an overflow is reported first (ERANGE).
+  const junk = () => {
+    if (!/^[ \t\n\v\f\r]*$/u.test(rest))
+      throw new NumericInputError(`invalid input syntax for type ${name}: "${text}"`);
+  };
+  const negative = sign === "-";
+  if (nan !== undefined) return (junk(), NaN);
+  let parsed: number;
+  let nonzero: boolean;
+  if (decimal !== undefined) {
+    parsed = Number(token);
+    nonzero = /[1-9]/u.test(decimal);
+  } else if (hex !== undefined) {
+    // 0x digits . digits p exponent: the digits as an integer, times 2^(exponent − 4 × fraction).
+    const [whole = "", fraction = ""] = hex.split(".");
+    const mantissa = BigInt(`0x${whole}${fraction}`);
+    const exponent = Number(power ?? 0) - 4 * fraction.length;
+    nonzero = mantissa !== 0n;
+    // In two halves, so a long mantissa beside a large negative exponent does not round to 0 first.
+    const half = Math.trunc(exponent / 2);
+    const magnitude = nonzero ? Number(mantissa) * 2 ** half * 2 ** (exponent - half) : 0;
+    parsed = negative ? -magnitude : magnitude;
+  } else return (junk(), negative ? -Infinity : Infinity);
+  const rounded = type.kind === "float32" ? Math.fround(parsed) : parsed;
+  if (!Number.isFinite(rounded) || (rounded === 0 && nonzero))
+    throw new NumericRangeError(`"${token}" is out of range for type ${name}`);
+  junk();
+  return parsed;
+}
+
 function materialize(
   type: PhysicalType,
   value: ParameterValue,
@@ -516,31 +632,22 @@ function materialize(
           : invalid();
       case "int32":
       case "int64": {
-        const integer =
-          typeof value === "bigint"
-            ? value
-            : typeof value === "number" && Number.isSafeInteger(value)
-              ? BigInt(value)
-              : invalid();
-        const min =
-          type.kind === "int64" ? INT64_MIN : BigInt(type.bits === 16 ? INT16_MIN : INT32_MIN);
-        const max =
-          type.kind === "int64" ? INT64_MAX : BigInt(type.bits === 16 ? INT16_MAX : INT32_MAX);
-        if (integer < min || integer > max) return invalid();
+        const integer = integerParameter(type, value, slot);
         return type.kind === "int64"
           ? clockParameter(type, integer)
           : vector(type, { layout: "i32", values: Int32Array.of(Number(integer)) });
       }
       case "float64":
       case "float32": {
-        if (typeof value !== "number") return invalid();
         const source = vector(
           { kind: "float64" },
-          { layout: "f64", values: Float64Array.of(value) },
+          { layout: "f64", values: Float64Array.of(floatParameter(type, value)) },
         );
         return cast(type, source, charge);
       }
       case "decimal": {
+        if (typeof value === "boolean")
+          throw new NumericInputError(`invalid input syntax for type numeric: "${String(value)}"`);
         if (
           typeof value !== "string" &&
           typeof value !== "bigint" &&
@@ -548,7 +655,7 @@ function materialize(
         )
           return invalid();
         if (typeof value === "bigint" && !numericFits(value, 0))
-          throw new RangeError("numeric input is out of range");
+          throw new NumericRangeError("value overflows numeric format");
         const source =
           typeof value === "bigint"
             ? vector(NUMERIC, {
@@ -574,6 +681,10 @@ function materialize(
           throw new RangeError(`invalid input value for enum ${type.name}: "${String(value)}"`);
         return text(value, type);
       case "text":
+        // PostgreSQL receives every parameter as text, so a number or boolean is its text, as a
+        // client sends it (node-postgres: `String(value)`); textin takes any text.
+        if (typeof value === "number" || typeof value === "bigint" || typeof value === "boolean")
+          return text(String(value), type);
         return typeof value === "string" ? text(value, type) : invalid();
       case "bytes": {
         if (!(value instanceof Uint8Array)) return invalid();
@@ -584,10 +695,21 @@ function materialize(
         return invalid();
     }
   } catch (error) {
+    if (error instanceof ParameterBindError) throw error;
+    // A refusal that has PostgreSQL's code keeps it (a typmod cast's 22003 "numeric field
+    // overflow"); the rest are values outside the accepted forms (22023).
+    const state =
+      type.kind === "enum" || error instanceof NumericInputError
+        ? "22P02"
+        : error instanceof NumericRangeError ||
+            (error instanceof ExecutionError && error.sqlState === "22003")
+          ? "22003"
+          : "22023";
+    const message = error instanceof Error ? error.message : String(error);
     throw new ParameterBindError(
-      `$${String(slot + 1)}: ${error instanceof Error ? error.message : String(error)}`,
+      state === "22023" || type.kind === "enum" ? `$${String(slot + 1)}: ${message}` : message,
       slot,
-      type.kind === "enum" ? "22P02" : "22023",
+      state,
     );
   }
 }

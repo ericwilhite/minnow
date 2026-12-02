@@ -2167,6 +2167,25 @@ export const READ_ONLY_SNAPSHOT_TIMING_REACH = [
   "isolation fixed by a failed statement",
 ] as const;
 
+/** Parameter values against their slots' input functions, the arithmetic they meet, and gaps in
+ * parameter numbers (next/testing/parameter-codes-pglite.test.ts). */
+export const PARAMETER_CODES_REACH = [
+  "22P02",
+  "22003 or other",
+  "text accepted",
+  "number accepted",
+  "a 0x, 0o or 0b integer accepted",
+  "underscores accepted",
+  "an overflow before trailing junk",
+  "a number bound to text",
+  "a constant's input",
+  "a constant refused",
+  "real ⊕ real",
+  "real ⊕ another numeric type",
+  "a gap in the numbers",
+  "no gap",
+] as const;
+
 /** A comparison of two typed columns, refused for a missing operator or compared (operator-sqlstate-pglite). */
 export const OPERATOR_SQLSTATE_REACH = [
   "no operator",

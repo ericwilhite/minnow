@@ -1,0 +1,635 @@
+{
+  "recorded": "PostgreSQL 18.3 (embedded-postgres binaries), recorded by L-P on 2026-12-02 through node-postgres's extended protocol: parameters are sent as text (a JS number or boolean as its String form), values are PostgreSQL's text output, types are the result columns' type names.",
+  "cases": [
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["v5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"v5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["5"],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [" 7 "],
+      "rows": [["7"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["+8"],
+      "rows": [["8"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [""],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [1099511627776],
+      "code": "22003",
+      "message": "value \"1099511627776\" is out of range for type integer"
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["99999999999"],
+      "code": "22003",
+      "message": "value \"99999999999\" is out of range for type integer"
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [1.5],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1.5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1.5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1.5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [true],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"true\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [-7],
+      "rows": [["-7"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["v5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \"v5\""
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["9223372036854775808"],
+      "code": "22003",
+      "message": "value \"9223372036854775808\" is out of range for type bigint"
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["-9223372036854775808"],
+      "rows": [["-9223372036854775808"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": [70000],
+      "code": "22003",
+      "message": "value \"70000\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["-32768"],
+      "rows": [["-32768"]],
+      "types": ["smallint"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["abc"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"abc\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["12.50"],
+      "rows": [["12.50"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [true],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"true\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e200000"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric(3,1) AS x",
+      "params": ["123.4"],
+      "code": "22003",
+      "message": "numeric field overflow"
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT $1",
+      "params": ["2"],
+      "rows": [["1"], ["2"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT $1",
+      "params": ["x"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \"x\""
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT $1",
+      "params": [1099511627776],
+      "rows": [["1"], ["2"], ["3"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1.5"],
+      "rows": [["1.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["abc"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"abc\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["abc"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"abc\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [" 1.5e3 "],
+      "rows": [["1500"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["NaN"],
+      "rows": [["NaN"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["-Infinity"],
+      "rows": [["-Infinity"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["inf"],
+      "rows": [["Infinity"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1e400"],
+      "code": "22003",
+      "message": "\"1e400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1e-400"],
+      "code": "22003",
+      "message": "\"1e-400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [true],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"true\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [2.5],
+      "rows": [["2.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [""],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1e39"],
+      "code": "22003",
+      "message": "\"1e39\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [1e39],
+      "code": "22003",
+      "message": "\"1e+39\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1e-50"],
+      "code": "22003",
+      "message": "\"1e-50\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0.1"],
+      "rows": [["0.1"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [-0.5],
+      "rows": [["-0.5"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["123456789012345678901234567890"],
+      "code": "22003",
+      "message": "value \"123456789012345678901234567890\" is out of range for type integer"
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["00000000000000000000042"],
+      "rows": [["42"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": [" -0009223372036854775807 "],
+      "rows": [["-9223372036854775807"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT 1.5::real + 1 AS x",
+      "params": [],
+      "rows": [["2.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 1 + 1.5::real AS x",
+      "params": [],
+      "rows": [["2.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 1 AS x",
+      "params": [],
+      "rows": [["1.1000000014901161"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real - 1::bigint AS x",
+      "params": [],
+      "rows": [["-0.8999999985098839"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real * 3::smallint AS x",
+      "params": [],
+      "rows": [["0.30000000447034836"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 3 / 0.1::real AS x",
+      "params": [],
+      "rows": [["29.99999955296517"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 0.2 AS x",
+      "params": [],
+      "rows": [["0.30000000149011613"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 0.2::real AS x",
+      "params": [],
+      "rows": [["0.3"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 0.2::float8 AS x",
+      "params": [],
+      "rows": [["0.30000000149011613"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 1::real / 0 AS x",
+      "params": [],
+      "code": "22012",
+      "message": "division by zero"
+    },
+    {
+      "sql": "SELECT 3.4e38::real * 10 AS x",
+      "params": [],
+      "rows": [["3.399999952144364e+39"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $2::int AS x",
+      "params": [1, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $2::int AS x",
+      "params": [null, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $1::int + $3::int AS x",
+      "params": [1, 2, 3],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $2"
+    },
+    {
+      "sql": "SELECT $3::int AS x",
+      "params": [1, 2, 3],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $1 AS x",
+      "params": ["t"],
+      "rows": [["t"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::int AS x, $2::int AS y",
+      "params": [1, 2],
+      "rows": [["1", "2"]],
+      "types": ["integer", "integer"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [-2],
+      "rows": [["-2"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [1.5],
+      "rows": [["1.5"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [1e21],
+      "rows": [["1e+21"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [true],
+      "rows": [["true"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1 AS x",
+      "params": [7],
+      "rows": [["7"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text || 'a' AS x",
+      "params": [12],
+      "rows": [["12a"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0x1F"],
+      "rows": [["31"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["-0X_1f"],
+      "rows": [["-31"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0o17"],
+      "rows": [["15"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0b101"],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0b102"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"0b102\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0x"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"0x\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1_000"],
+      "rows": [["1000"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["_1"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"_1\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1__0"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1__0\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1_"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1_\""
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["-27529118041609.88"],
+      "code": "22003",
+      "message": "value \"-27529118041609.88\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["32769x"],
+      "code": "22P02",
+      "message": "invalid input syntax for type smallint: \"32769x\""
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["327690x"],
+      "code": "22003",
+      "message": "value \"327690x\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["0x7FFF_FFFF_FFFF_FFFF"],
+      "rows": [["9223372036854775807"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["-0x8000000000000000"],
+      "rows": [["-9223372036854775808"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["0x8000000000000000"],
+      "code": "22003",
+      "message": "value \"0x8000000000000000\" is out of range for type bigint"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["0x1F"],
+      "rows": [["31"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-0o17"],
+      "rows": [["-15"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1_000.000_5"],
+      "rows": [["1000.0005"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1._5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"1._5\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1_000e1_0"],
+      "rows": [["10000000000000"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["inf"],
+      "rows": [["Infinity"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-INF"],
+      "rows": [["-Infinity"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-NaN"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"-NaN\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [" nan "],
+      "rows": [["NaN"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1.8p1"],
+      "rows": [["3"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1F"],
+      "rows": [["31"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1_000"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"1_000\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [" 1e400 "],
+      "code": "22003",
+      "message": "\"1e400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1e400x"],
+      "code": "22003",
+      "message": "\"1e400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-inf"],
+      "rows": [["-Infinity"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT '0x1F'::int AS x",
+      "params": [],
+      "rows": [["31"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT '1_000'::bigint AS x",
+      "params": [],
+      "rows": [["1000"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT '-27529118041609.88'::smallint AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value \"-27529118041609.88\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT '1_000.5'::numeric AS x",
+      "params": [],
+      "rows": [["1000.5"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '0x1F'::numeric AS x",
+      "params": [],
+      "rows": [["31"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT 'abc'::numeric AS x",
+      "params": [],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"abc\""
+    },
+    {
+      "sql": "SELECT $2::int + $4::int AS x",
+      "params": [1, 2, 3, 4],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    }
+  ]
+}

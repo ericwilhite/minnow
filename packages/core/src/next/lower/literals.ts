@@ -112,6 +112,24 @@ export function decimalLiteral(
   };
 }
 
+/** NUMERIC's NaN, Infinity or -Infinity (an unconstrained numeric's constant). */
+export function numericSpecialLiteral(
+  special: "NaN" | "Infinity" | "-Infinity",
+  type: PhysicalType = { kind: "decimal", precision: null, scale: null },
+): ScalarExpr {
+  return {
+    op: "literal",
+    type,
+    value: flat(type, {
+      layout: "decimal",
+      scale: 0,
+      scales: null,
+      coefficients: int64Values(0n),
+      specials: Uint8Array.of(special === "NaN" ? 1 : special === "Infinity" ? 2 : 3),
+    }),
+  };
+}
+
 export function textLiteral(value: string, type: PhysicalType = { kind: "text" }): ScalarExpr {
   const bytes = encoder.encode(value);
   return {

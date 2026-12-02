@@ -1443,7 +1443,8 @@ export function compileNegate(type: PhysicalType, input: Compiled, arena: Output
   return new NegateNode(type, input, arena);
 }
 
-/** Compiles `left op right` for operands already cast to `type` (lowering inserts the casts). */
+/** Compiles `left op right` for operands already cast to `type` (lowering inserts the casts), or,
+ * for a double precision result, a real operand (float48pl, float84pl: read as its exact double). */
 export function compileArithmetic(
   op: ArithOp,
   type: PhysicalType,

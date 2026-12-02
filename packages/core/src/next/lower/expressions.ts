@@ -1245,6 +1245,7 @@ export function lowerExpression(
     case "literal":
       return lowerLiteral(expression);
     case "parameter": {
+      state.parameters.reference(expression.index);
       const fixed = state.parameters.type(expression.index);
       if (fixed === null)
         return {

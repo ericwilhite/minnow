@@ -145,13 +145,22 @@ it("keeps int2/int4/int8 binding exact and reports the offending slot", () => {
         layout: "i32",
         values: Int32Array.of(value),
       });
-    for (const bad of [min - 1, max + 1, 1.5, "1", true]) {
+    // PostgreSQL reads a parameter's text with the type's input function: "1" is 1, the rest are
+    // its 22003 (out of range) or 22P02 (invalid input syntax).
+    expect(bindParameter(type, "1", 3).data).toMatchObject({ values: Int32Array.of(1) });
+    for (const [bad, state] of [
+      [min - 1, "22003"],
+      [max + 1, "22003"],
+      [1.5, "22P02"],
+      [true, "22P02"],
+    ] as const) {
       try {
         bindParameter(type, bad, 3);
         throw new Error("accepted invalid integer");
       } catch (error) {
         expect(error).toBeInstanceOf(ParameterBindError);
         expect((error as ParameterBindError).slot).toBe(3);
+        expect((error as ParameterBindError).sqlState).toBe(state);
       }
     }
   }
@@ -208,7 +217,7 @@ it("refuses huge numeric exponents before materializing a coefficient", () => {
   try {
     expect(() =>
       bindParameter({ kind: "decimal", precision: null, scale: null }, "1e131072", 0),
-    ).toThrow("numeric input is out of range");
+    ).toThrow("value overflows numeric format"); // PostgreSQL numeric.c, 22003
     expect(mock).not.toHaveBeenCalled();
   } finally {
     mock.mockRestore();

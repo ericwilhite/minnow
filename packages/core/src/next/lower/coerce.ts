@@ -14,7 +14,7 @@ import {
   type SqlType,
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import { samePhysicalType, type PhysicalType } from "../types.js";
+import { integerInput, numericInput, samePhysicalType, type PhysicalType } from "../types.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
 import {
@@ -24,6 +24,7 @@ import {
   integerLiteral,
   integerLiteralValue,
   nullLiteral,
+  numericSpecialLiteral,
   parseDecimalText,
   textLiteral,
 } from "./literals.js";
@@ -51,6 +52,8 @@ const NO_TYPES: ReadonlyArray<PhysicalType | null> = [];
 /** Placeholder types by `$n` index, fixed by the first position that types each one. */
 export class ParameterTypes {
   readonly #types: Array<PhysicalType | null>;
+  /** Placeholders the statement names (`reference`), beside those a type fixed. */
+  readonly #referenced = new Set<number>();
   constructor(count: number, fixed: ReadonlyArray<PhysicalType | null> = []) {
     this.#types = Array.from({ length: count }, (_, index) => fixed[index] ?? null);
   }
@@ -59,6 +62,10 @@ export class ParameterTypes {
   }
   type(index: number): PhysicalType | null {
     return this.#types[index] ?? null;
+  }
+  /** The statement names `$index+1` (its type may still be undecided). */
+  reference(index: number): void {
+    this.#referenced.add(index);
   }
   fix(index: number, type: PhysicalType): PhysicalType {
     if (index >= this.#types.length)
@@ -76,9 +83,21 @@ export class ParameterTypes {
   restore(snapshot: ReadonlyArray<PhysicalType | null>): void {
     for (let i = 0; i < this.#types.length; i++) this.#types[i] = snapshot[i] ?? null;
   }
-  /** Every placeholder's type; one nothing fixed is `text`. */
+  /**
+   * Every placeholder's type; one the statement names but nothing fixed is `text`. One below the
+   * highest it names that it never names, with no declared type, has none: PostgreSQL refuses it,
+   * "could not determine data type of parameter $n" (42P18), for the first such `$n`.
+   */
   settled(): PhysicalType[] {
-    return this.#types.map((type) => type ?? { kind: "text" });
+    return this.#types.map((type, index) => {
+      if (type !== null) return type;
+      if (!this.#referenced.has(index))
+        throw new PlanningError(
+          `could not determine data type of parameter $${String(index + 1)}`,
+          "42P18",
+        );
+      return { kind: "text" };
+    });
   }
 }
 
@@ -165,12 +184,13 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
     }
     case "int32":
     case "int64": {
-      if (!/^\s*[+-]?\d+\s*$/u.test(text))
+      const value = integerInput(text, type.kind === "int64" ? 64 : type.bits);
+      if (value === "22P02")
         throw new PlanningError(
           `invalid input syntax for type ${operandName(type)}: "${text}"`,
           "22P02",
         );
-      const literal = integerLiteral(BigInt(text.trim()), type);
+      const literal = value === "22003" ? null : integerLiteral(value, type);
       if (literal === null)
         throw new PlanningError(
           `value "${text}" is out of range for type ${operandName(type)}`,
@@ -179,10 +199,16 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
       return literal;
     }
     case "decimal": {
-      const parsed = parseDecimalText(text);
-      // NaN / Infinity and declared scales go through the executor's cast.
+      // numeric_in's syntax first (22P02), then its value; NaN / Infinity and declared scales go
+      // through the executor's cast.
+      const input = numericInput(text);
+      if (input === null)
+        throw new PlanningError(`invalid input syntax for type numeric: "${text}"`, "22P02");
+      if ((input === "NaN" || input.endsWith("Infinity")) && type.scale === null)
+        return numericSpecialLiteral(input as "NaN" | "Infinity" | "-Infinity", type);
+      const parsed = parseDecimalText(input);
       if (parsed === null || type.scale !== null)
-        return castTo(textLiteral(text), type, assignment);
+        return castTo(textLiteral(input), type, assignment);
       return decimalLiteral(parsed.coefficient, parsed.scale, type);
     }
     default:

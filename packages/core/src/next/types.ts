@@ -195,6 +195,86 @@ export const INT32_MIN = -2_147_483_648;
 export const INT32_MAX = 2_147_483_647;
 export const INT64_MIN = -(2n ** 63n);
 export const INT64_MAX = 2n ** 63n - 1n;
+/** C's isspace (PostgreSQL's input functions skip these around a value). */
+const SPACE = "[ \\t\\n\\v\\f\\r]*";
+const NUMERIC_TEXT = new RegExp(
+  `^${SPACE}([+-]?)(?:0([xob])((?:_?[0-9a-f])+)|((?:\\d(?:_?\\d)*(?:\\.(?:\\d(?:_?\\d)*)?)?|\\.\\d(?:_?\\d)*)(?:e[+-]?\\d(?:_?\\d)*)?)|(nan|infinity|inf))${SPACE}$`,
+  "iu",
+);
+const RADIX_DIGITS = { x: /^[0-9a-f]+$/iu, o: /^[0-7]+$/u, b: /^[01]+$/u } as const;
+
+/** Digits after a 0x, 0o or 0b prefix (their underscores dropped), or null when one is not of
+ * that base. */
+function radixValue(prefix: string, digits: string): bigint | null {
+  const plain = digits.replaceAll("_", "");
+  if (!RADIX_DIGITS[prefix.toLowerCase() as keyof typeof RADIX_DIGITS].test(plain)) return null;
+  return BigInt(`0${prefix.toLowerCase()}${plain}`);
+}
+
+const isSpace = (char: string | undefined) =>
+  char === " " || (char !== undefined && char >= "\t" && char <= "\r");
+const digitValue = (char: string | undefined, base: bigint): bigint | null => {
+  const digit = char === undefined ? NaN : Number.parseInt(char, Number(base));
+  return Number.isNaN(digit) ? null : BigInt(digit);
+};
+
+/**
+ * An integer type's input, as PostgreSQL 16+'s pg_strtoint16/32/64 (numutils.c) scans it: spaces,
+ * a sign, then decimal digits, or 0x, 0o or 0b and digits of that base, an underscore only before
+ * a digit (in decimal, not before the first), then spaces. Its value, or the code it is refused
+ * with, in the order it scans: 22003 as soon as the digits so far overflow (`-27529118041609.88`
+ * for a smallint is out of range, not a syntax error), 22P02 at the first character it cannot
+ * take, 22003 when the whole value does not fit. Constants (lower/coerce.ts) and parameters
+ * (exec/parameters.ts) alike.
+ */
+export function integerInput(text: string, bits: 16 | 32 | 64): bigint | "22P02" | "22003" {
+  const limit = 1n << BigInt(bits - 1);
+  let at = 0;
+  while (isSpace(text[at])) at++;
+  const negative = text[at] === "-";
+  if (negative || text[at] === "+") at++;
+  const prefix = text[at] === "0" ? text[at + 1]?.toLowerCase() : undefined;
+  const base = prefix === "x" ? 16n : prefix === "o" ? 8n : prefix === "b" ? 2n : 10n;
+  if (base !== 10n) at += 2;
+  const first = at;
+  let value = 0n;
+  for (;;) {
+    const digit = digitValue(text[at], base);
+    if (digit !== null) {
+      if (value > limit / base) return "22003";
+      value = value * base + digit;
+      at++;
+    } else if (text[at] === "_") {
+      if (base === 10n && at === first) return "22P02";
+      at++;
+      if (digitValue(text[at], base) === null) return "22P02";
+    } else break;
+  }
+  if (at === first) return "22P02";
+  while (isSpace(text[at])) at++;
+  if (at !== text.length) return "22P02";
+  if (negative ? value > limit : value >= limit) return "22003";
+  return negative ? -value : value;
+}
+
+/**
+ * NUMERIC's input (PostgreSQL 16+'s numeric_in, numeric.c) as plain decimal text: `NaN` (no
+ * sign), `Infinity` or `-Infinity` (also spelled inf, any case), or a sign, digits, a point
+ * and an exponent with the underscores dropped, a 0x, 0o or 0b integer in decimal. Null when
+ * numeric_in refuses the syntax (22P02); its range (22003) is the caller's.
+ */
+export function numericInput(text: string): string | null {
+  const match = NUMERIC_TEXT.exec(text);
+  if (match === null) return null;
+  const [, sign = "", prefix, radixDigits, decimal, special] = match;
+  if (special !== undefined) {
+    if (special.toLowerCase() === "nan") return sign === "" ? "NaN" : null;
+    return sign === "-" ? "-Infinity" : "Infinity";
+  }
+  if (prefix === undefined) return `${sign}${(decimal ?? "").replaceAll("_", "")}`;
+  const value = radixValue(prefix, radixDigits ?? "");
+  return value === null ? null : `${sign === "-" ? "-" : ""}${String(value)}`;
+}
 export const MICROS_PER_DAY = 86_400_000_000;
 /** PostgreSQL's NUMERIC limits: 131,072 digits before the point, 16,383 after. */
 export const NUMERIC_MAX_SCALE = 16_383;
