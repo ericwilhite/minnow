@@ -14221,11 +14221,6 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
 ] as const;
 
 /**
- * The holder-grants property (next/memory/holder-grants-generated.test.ts, #71 r7 review): three
- * owners, three to five statement holders sharing or not their outer statement's grant, identity
- * pins and a withdrawal, checked against an exact FIFO oracle.
- */
-/**
  * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
  * waits for its rows, with a request queued behind it.
  */
@@ -14239,8 +14234,17 @@ export const STEP_HOLD_REACH = [
   "a step whose metadata minimum was tight",
   "a step whose rows were idle credit when it began",
   "a request that kept its grant",
+  // #89 r2 review P1, P2-1, P2-2.
+  "a step whose relief flushed committed rows",
+  "a flush whose metadata outgrew the writer's idle credit beside a step",
+  "a step's rollback pin funded from its hold",
 ] as const;
 
+/**
+ * The holder-grants property (next/memory/holder-grants-generated.test.ts, #71 r7 review): three
+ * owners, three to five statement holders sharing or not their outer statement's grant, identity
+ * pins and a withdrawal, checked against an exact FIFO oracle.
+ */
 export const HOLDER_GRANTS_REACH = [
   "a statement grant two queued holders keep",
   "a shared grant kept after a holder keeping it is withdrawn or served",

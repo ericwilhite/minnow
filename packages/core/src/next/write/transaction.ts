@@ -177,7 +177,8 @@ export interface EngineHooks {
   /** Adds an index's delta to the table's live memtable (createIndex). */
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
-  admit(bytes: number, growth?: () => number, wait?: RowsWait): MaybePromise<void>;
+  /** `rows`: the step's row count, for the rollback pins its freezes may reserve. */
+  admit(bytes: number, growth?: () => number, wait?: RowsWait, rows?: number): MaybePromise<void>;
   /** The step `admit` funded has made its last allocation, or failed: its rows' hold ends. */
   stepStored?(): void;
   /** Reserves a state pin for a rollback's republication before an undo that needs one may be
@@ -2182,6 +2183,7 @@ export class TableWriterImpl implements TableWriter {
             this.#rowMetadata(columns, plan),
             () => this.#stepCharge(columns, plan),
             this.statement.memoryWait(),
+            plan.count,
           ),
           // Through the guard, as the wide path: admission may wait (memory relief stages), and a
           // rollback meanwhile ended the statement. Rows inserted after it would stay pending in
@@ -2217,6 +2219,7 @@ export class TableWriterImpl implements TableWriter {
               this.#rowMetadata(columns, plan),
               () => this.#stepCharge(columns, plan),
               this.statement.memoryWait(),
+              plan.count,
             ),
             () =>
               this.#stored(() =>

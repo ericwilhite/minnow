@@ -614,8 +614,12 @@ export class WriteCredits {
     // The newest hold is the floor; a release clears it only while it is still that hold (by
     // identity: two holds may have equal floors, and an older one's release must not clear it).
     const hold = {};
+    const lowered = floor < this.#rowWait;
     this.#rowWait = floor;
     this.#rowWaitHold = hold;
+    // Woken only when the floor drops (here, or by its own release): a write step replaces its
+    // hold several times, and each wake costs a drain (#89 r2 review P3-3).
+    if (lowered) this.#changed?.();
     let released = false;
     return () => {
       if (released) return;
@@ -623,8 +627,8 @@ export class WriteCredits {
       if (this.#rowWaitHold === hold) {
         this.#rowWait = 0;
         this.#rowWaitHold = null;
+        this.#changed?.();
       }
-      this.#changed?.();
     };
   }
 

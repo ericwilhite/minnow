@@ -790,6 +790,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     stagingRollbacks: 0,
     /** Write steps that waited in the governor for rows relief could not free (`#waitForRows`). */
     rowWaits: 0,
+    /** Pins a write step's freezes funded from its hold (`#stepPin`). */
+    stepPins: 0,
     publishedReplays: 0,
     /** Recovery identity work; physical mappings exclude decoded per-effect vectors. */
     replayMappingBuilds: 0,
@@ -3142,7 +3144,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Charges (or returns) resident metadata bytes; async owners handle temporary pressure. */
   #chargeMetadata(bytes: number): void {
     if (bytes < 0) this.#metadataBudget.free(-bytes);
-    else if (bytes > 0 && !this.#metadataBudget.allocate(bytes)) throw new ParseBudgetError(bytes);
+    else if (bytes > 0)
+      try {
+        if (!this.#metadataBudget.allocate(bytes)) throw new ParseBudgetError(bytes);
+      } catch (error) {
+        if (!this.#stepPin(bytes)) throw error;
+        if (!this.#metadataBudget.allocate(bytes)) throw new ParseBudgetError(bytes);
+      }
+  }
+
+  /**
+   * A pin an admitted step's freeze needs (its rollback reserve, the new state's pin), funded from
+   * the credit its hold keeps for them (`#stepPins`) when the metadata account cannot grow beside
+   * a queued admission the step was admitted ahead of. Whether it moved that credit.
+   */
+  #stepPin(bytes: number): boolean {
+    const step = this.#stepRows;
+    if (step === null || this.#stepPins === 0 || bytes > pinBytes(STATE_PIN)) return false;
+    if (!this.#credits.governor.transferCredit(this.#grant, this.#metadataBudget.grant, bytes))
+      return false;
+    this.#stepPins -= 1;
+    this.maintenance.stepPins += 1;
+    this.#holdStep(step.bytes, step.growth);
+    return true;
   }
 
   /**
@@ -3405,7 +3429,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * after relief so a small next batch never carries the old arena's resize estimate. Throws
    * `MemtableMemoryError` when nothing more can be freed.
    */
-  admit(bytes: number, growth?: () => number, wait?: RowsWait): MaybePromise<void> {
+  admit(bytes: number, growth?: () => number, wait?: RowsWait, rows?: number): MaybePromise<void> {
+    // The pins its freezes need beyond what the metadata step prepays: for each memtable its rows
+    // may open, its rollback reserve and the new state's pin, held with its rows (`#stepPin`).
+    this.#stepPins = rows === undefined ? 0 : 2 * (1 + Math.ceil(rows / this.#memtableRows));
     // The step's rows are held from here to its last allocation (`stepStored`): a growth its
     // relief or its wait is granted lands in the row account, and the drain that granted it may
     // serve a queued admission whose reclaim would take them back before the append (G1). Until
@@ -3420,6 +3447,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         prepared instanceof Promise
           ? this.#admitAfterMinimum(prepared, bytes, growth)
           : this.#heldRows(bytes, growth);
+      // Funded at once: `#funded` held its full need in the same turn.
+      if (!(admitted instanceof Promise)) return admitted;
     } catch (error) {
       this.stepStored();
       throw error;
@@ -3427,10 +3456,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // Relief could not free enough: with the statement's holdings, wait for the rest in the
     // governor rather than refuse (a finite holder, another connection's read, may hold it).
     const holdings = wait?.holdings;
-    if (!(admitted instanceof Promise)) {
-      this.#holdStep(bytes, growth);
-      return admitted;
-    }
     const waited =
       holdings === undefined
         ? admitted
@@ -3438,16 +3463,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
             if (!(error instanceof MemtableMemoryError)) throw error;
             return this.#waitForRows(bytes, growth, holdings, wait?.signal);
           });
-    return waited.then(
-      () => {
+    // The re-arm is inside the failure handling: a hold that throws is released with the step
+    // (#89 r2 review P3-2: left set, it kept the row account's idle credit from reclaim).
+    return waited
+      .then(() => {
         // Its need again, as the step will charge it after relief (`growth` is recomputed).
         this.#holdStep(bytes, growth);
-      },
-      (error: unknown) => {
+      })
+      .catch((error: unknown) => {
         this.stepStored();
         throw error;
-      },
-    );
+      });
   }
 
   /**
@@ -3457,8 +3483,23 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   #stepHold: (() => void) | null = null;
 
+  /**
+   * Pins a step's freezes may still need beyond its metadata step's (`admit`): their credit is
+   * held with its rows, and a pin the metadata account cannot grow for beside a queued admission
+   * is moved from it (`#stepPin`; #89 r2 review P2-2, G2: a step crossing memtables was refused
+   * part way beside a queued request, 346 bytes, although it completes alone).
+   */
+  #stepPins = 0;
+  /** The step's rows and the pins it may still reserve. */
+  #stepNeed(bytes: number, growth: (() => number) | undefined): number {
+    return bytes + (growth?.() ?? 0) + this.#stepPins * pinBytes(STATE_PIN);
+  }
+  /** The step `#stepHold` holds for, to hold again once a pin has used its credit. */
+  #stepRows: { readonly bytes: number; readonly growth: (() => number) | undefined } | null = null;
+
   #holdStep(bytes: number, growth: (() => number) | undefined, heldOnly = false): void {
-    let need = bytes + (growth?.() ?? 0);
+    this.#stepRows = { bytes, growth };
+    let need = this.#stepNeed(bytes, growth);
     if (heldOnly) {
       const rows = this.#credits.rows;
       need = Math.min(need, Math.max(0, rows.held - rows.allocated - rows.loaned));
@@ -3468,10 +3509,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
     previous?.();
   }
 
-  /** The step's rows once relief has run: its full need held, then funded (`#admitRows`). */
+  /**
+   * The step's rows: funded (`#admitRows`), its relief run under the idle-credit hold `admit`
+   * took, and its full need held in the same turn as the headroom check that funds them, once
+   * relief has run (`#funded`), so no queued admission is served between the two. Held through
+   * relief, the full need counted beside the memtable relief flushes in the writer's minimum, and
+   * a flush whose metadata had to grow was refused as above the cap and failed the write path
+   * (#89 r2 review P1). Held only once `admit` resumes, a queued admission served by relief's last
+   * drain reclaimed the rows first (H7).
+   */
   #heldRows(bytes: number, growth?: () => number): MaybePromise<void> {
-    this.#holdStep(bytes, growth);
-    return this.#admitRows(bytes, growth);
+    return this.#admitRows(bytes, growth, undefined, true);
+  }
+
+  /** Whether the step's rows fit now (`#headroom`); for a step (`admit`), its full need is then
+   * held in the same turn. */
+  #funded(bytes: number, growth: (() => number) | undefined, step: boolean): boolean {
+    if (!this.#headroom(step ? this.#stepNeed(bytes, growth) : bytes + (growth?.() ?? 0)))
+      return false;
+    if (step) this.#holdStep(bytes, growth);
+    return true;
   }
 
   /** Test observation only: an admitted step's rows are held (`admit` to `stepStored`). */
@@ -3482,6 +3539,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   stepStored(): void {
     const release = this.#stepHold;
     this.#stepHold = null;
+    this.#stepRows = null;
+    this.#stepPins = 0;
     release?.();
   }
 
@@ -3507,7 +3566,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (;;) {
         signal?.throwIfAborted();
         this.#check();
-        const need = bytes + (growth?.() ?? 0);
+        const need = this.#stepNeed(bytes, growth);
         if (this.#headroom(need)) return;
         // Progress: the free row credit it reached (it rises as the waits are served).
         guard.round(this.#grant.held - this.#grant.allocated);
@@ -3581,19 +3640,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return prepared.then(() => this.#heldRows(bytes, growth));
   }
 
-  #admitRows(bytes: number, growth?: () => number, signal?: AbortSignal): MaybePromise<void> {
+  #admitRows(
+    bytes: number,
+    growth?: () => number,
+    signal?: AbortSignal,
+    step = false,
+  ): MaybePromise<void> {
     signal?.throwIfAborted();
     this.#check();
     // A large transaction's full memtables are staged first: its rows never stay resident whole.
     const stage = this.#stageCandidates();
     if (stage !== null)
       return this.#stage(stage, signal).then(() =>
-        this.#headroom(bytes + (growth?.() ?? 0))
-          ? undefined
-          : this.#relieve(bytes, growth, signal),
+        this.#funded(bytes, growth, step) ? undefined : this.#relieve(bytes, growth, signal, step),
       );
-    if (this.#headroom(bytes + (growth?.() ?? 0))) return;
-    return this.#relieve(bytes, growth, signal);
+    if (this.#funded(bytes, growth, step)) return;
+    return this.#relieve(bytes, growth, signal, step);
   }
 
   #headroom(bytes: number): boolean {
@@ -3607,7 +3669,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#credits.fundFromIdle(this.#grant, this.#grant.allocated + bytes);
   }
 
-  async #relieve(bytes: number, growth?: () => number, signal?: AbortSignal): Promise<void> {
+  /** `step`: an admitted step's (`#funded`: its full need held once its rows fit). */
+  async #relieve(
+    bytes: number,
+    growth?: () => number,
+    signal?: AbortSignal,
+    step = false,
+  ): Promise<void> {
     for (let attempt = 0; attempt < 8; attempt++) {
       signal?.throwIfAborted();
       const live = [...this.#tables.values()]
@@ -3639,7 +3707,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         await this.#flushes;
       }
       this.#check();
-      if (this.#headroom(bytes + (growth?.() ?? 0))) return;
+      if (this.#funded(bytes, growth, step)) return;
     }
     // The whole charge the step asked: its base and its growth, recomputed as last tried.
     throw new MemtableMemoryError(

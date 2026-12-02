@@ -110,17 +110,36 @@ interface History {
   /** R keeps its grant until the step has settled (a long-running reader), instead of closing it
    * once served. */
   readonly rHolds?: boolean;
+  /** Committed rows left in the live memtable before the statement (its relief flushes them),
+   * `width` wide or one byte (`preWide`); earlier rows are flushed first. */
+  readonly preRows?: number;
+  readonly preWide?: boolean;
+  /** Metadata each flush charges while it writes its groups beside the step
+   * (`tuning.flushMetadataBytes`): at 512 KiB and above, more than the writer's idle credit, so
+   * the flush's metadata account must grow. */
+  readonly flushMetadata?: number;
+  /** Free memory the other holder leaves beside the step's metadata (default 64 KiB). */
+  readonly leftKiB?: number;
 }
 
 interface Outcome {
   readonly step: string;
   readonly waited: boolean;
   readonly r: string;
+  /** The write path's failure afterwards (`path.failure`), or "null". */
+  readonly failure: string;
+  /** Flushes during the step; pins its freezes funded from its hold. */
+  readonly flushes: number;
+  readonly pins: number;
 }
 
-async function history(h: History): Promise<Outcome> {
+/** One history: R queued behind the waiting step, or (`withR` false) the step alone. */
+async function history(h: History, withR = true, released?: () => void): Promise<Outcome> {
   Governor.stallAfterMs = 5_000;
-  const harness = new Harness("strict", "memory", h.memtableRows);
+  let flushing = false;
+  const harness = new Harness("strict", "memory", h.memtableRows, undefined, {
+    flushMetadataBytes: () => (flushing ? (h.flushMetadata ?? 0) : 0),
+  });
   const governor = new Governor(32 * MiB);
   Object.defineProperty(harness, "governor", { value: governor });
   const path: WritePathImpl = await harness.open();
@@ -159,6 +178,16 @@ async function history(h: History): Promise<Outcome> {
       await autocommit(path, async (s) => {
         await s.table(t).insert(batch(ints(ids), texts(ids.map(() => "x"))), null);
       });
+    const preRows = h.preRows ?? 0;
+    if (h.preRows !== undefined) await path.runMaintenance();
+    if (preRows > 0) {
+      const pre = Array.from({ length: preRows }, (_, i) => 1000 + i);
+      const value = "p".repeat(h.preWide === false ? 1 : h.width);
+      await autocommit(path, async (s) => {
+        await s.table(t).insert(batch(ints(pre), texts(pre.map(() => value))), null);
+      });
+    }
+    flushing = true;
     const tx = await path.begin();
     const statement = tx.statement({ rules });
     let result = "pending";
@@ -177,10 +206,13 @@ async function history(h: History): Promise<Outcome> {
         const idle = metadata.held - metadata.allocated - metadata.loaned - 346;
         if (idle > 0 && metadata.allocate(idle)) undo.push(() => metadata.free(idle));
       }
-      const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - 65536;
+      const free =
+        governor.capBytes - governor.reserveBytes - governor.usedBytes - (h.leftKiB ?? 64) * 1024;
       other = governor.tryAdmit({ label: "another holder", minimumBytes: free, spillable: false });
       if (other === null) throw new Error("the other holder");
       const waitsBefore = path.maintenance.rowWaits;
+      const flushesBefore = path.maintenance.flushes;
+      const pinsBefore = path.maintenance.stepPins;
       const values = texts(ids.map(() => "w".repeat(h.width)));
       const v = need(path.catalog.table(t)?.columns[1]).id;
       const write = Promise.resolve(
@@ -199,7 +231,7 @@ async function history(h: History): Promise<Outcome> {
       let rGrant: Grant | null = null;
       const asked = Math.max(1, Math.floor(h.share * free + idle / 2));
       const queued =
-        early === PENDING
+        early === PENDING && withR
           ? governor.admit({ label: "R", minimumBytes: asked, spillable: false }).then(
               (grant) => {
                 r = "served";
@@ -214,9 +246,12 @@ async function history(h: History): Promise<Outcome> {
       await sleep(10);
       other.close();
       other = null;
+      released?.();
       for (const step of undo.splice(0)) step();
       const settled = await within(write, 8_000);
       result = settled === PENDING ? "pending" : settled;
+      const flushes = path.maintenance.flushes - flushesBefore;
+      const pins = path.maintenance.stepPins - pinsBefore;
       (rGrant as Grant | null)?.close();
       // The step's hold ends with it, stored or failed: never left on the row account.
       if (result !== "pending") expect(path.stepHeld, "the step's hold released").toBe(false);
@@ -232,14 +267,16 @@ async function history(h: History): Promise<Outcome> {
       if (result === "written") {
         const view = path.pin();
         try {
-          const stored = (await rowsOf(view, t)).map((row) => [row[0], String(row[1]).length]);
+          const stored = (await rowsOf(view, t))
+            .filter((row) => Number(row[0]) < 1000)
+            .map((row) => [row[0], String(row[1]).length]);
           expect(stored, "every row the step wrote").toEqual(ids.map((id) => [id, h.width]));
         } finally {
           view.release();
         }
       }
-      expect(path.failure).toBeNull();
-      return { step: result, waited, r };
+      const failure = path.failure === null ? "null" : answerOf(path.failure);
+      return { step: result, waited, r, failure, flushes, pins };
     } finally {
       if (result === "pending") {
         statement.rollback();
@@ -259,6 +296,7 @@ for (const kind of ["insert", "update"] as const)
     expect(outcome.waited, "the step waited for its rows").toBe(true);
     expect(outcome.step, "written, never refused part way").toBe("written");
     expect(outcome.r, "R served once the statement ended").toBe("served");
+    expect(outcome.failure, "the write path stays usable").toBe("null");
   }, 60_000);
 
 // The hold starts at `admit`, not when the rows are funded: here the step's metadata minimum
@@ -274,6 +312,7 @@ it("keeps a step's rows when its metadata step waits first", async () => {
   });
   expect(outcome.step, "written, never refused part way").toBe("written");
   expect(outcome.r, "R served once the statement ended").toBe("served");
+  expect(outcome.failure, "the write path stays usable").toBe("null");
 }, 60_000);
 
 // The hold covers the step before its rows are funded: here the writer's idle credit covers them,
@@ -292,50 +331,222 @@ it("keeps a step's idle row credit while its metadata step waits", async () => {
   });
   expect(outcome.step, "written, never refused part way").toBe("written");
   expect(outcome.r, "R served once the statement ended").toBe("served");
+  expect(outcome.failure, "the write path stays usable").toBe("null");
 }, 60_000);
+
+/** A step's histories beside R that also complete alone, checked against what it may answer. */
+function lawsOf(beside: Outcome, alone: Outcome | null): string[] {
+  const wrong: string[] = [];
+  // Completes alone: completes beside R (a step that waits for a finite holder is served once it
+  // releases). Never fails the write path; R settles once the statement has ended.
+  if (beside.step !== "written" && alone?.step === "written") wrong.push("the step completes");
+  // A step that stalls alone stalls beside R too, and is not this law's: a step waiting for more
+  // than its own write path's holdings leave below the cap is pre-existing (#89 r2 Limits).
+  for (const outcome of alone === null ? [beside] : [beside, alone])
+    if (outcome.failure !== "null") wrong.push("the write path stays usable");
+  if (beside.r !== "none" && beside.r !== "served" && !beside.r.includes(" 53200 "))
+    wrong.push("R served or refused typed");
+  return wrong;
+}
+
+async function besideAndAlone(h: History) {
+  const beside = await history(h);
+  // Alone only when beside did not complete: the law compares them.
+  const alone = beside.step === "written" ? null : await history(h, false);
+  return { beside, alone, wrong: lawsOf(beside, alone) };
+}
+
+// Pinned histories of the generator below (#89 r2 review): each completes alone, and beside R.
+const PINNED: ReadonlyArray<readonly [string, History]> = [
+  // P1: relief flushes a memtable whose metadata must grow; the step's full need, held through
+  // relief, counted beside the flushing rows, and the growth was refused as above the cap.
+  [
+    "a flush whose metadata grows during the step's relief",
+    {
+      kind: "update",
+      rows: 4,
+      width: MiB,
+      memtableRows: 2,
+      share: 0.6,
+      idleRows: true,
+      preRows: 1,
+      flushMetadata: 2 * MiB,
+    },
+  ],
+  // H7: relief flushes committed rows, and its last drain serves R; held only once `admit`
+  // resumed, the rows were reclaimed first.
+  [
+    "relief flushing committed rows (INSERT)",
+    {
+      kind: "insert",
+      rows: 5,
+      width: MiB,
+      memtableRows: 8,
+      share: 0.9,
+      idleRows: true,
+      preRows: 4,
+    },
+  ],
+  // H2: without the idle-credit hold from the start of `admit`, the reclaim for the step's own
+  // relief returned the rows it already held, and it asked for them again until the stall detector.
+  [
+    "the idle credit kept through relief, flushing committed rows",
+    {
+      kind: "update",
+      rows: 9,
+      width: MiB / 2,
+      memtableRows: 4,
+      share: 0.6,
+      idleRows: true,
+      preRows: 7,
+      leftKiB: 512,
+    },
+  ],
+  [
+    "relief flushing committed rows (UPDATE)",
+    {
+      kind: "update",
+      rows: 5,
+      width: MiB,
+      memtableRows: 8,
+      share: 0.9,
+      idleRows: true,
+      preRows: 8,
+    },
+  ],
+  // G2: a step crossing memtables reserves a rollback pin (346 bytes) per memtable it freezes;
+  // the metadata account could not grow for it past R, queued.
+  [
+    "a rollback pin while R is queued (INSERT)",
+    {
+      kind: "insert",
+      rows: 4,
+      width: MiB,
+      memtableRows: 2,
+      share: 0.9,
+      preRows: 1,
+      preWide: false,
+    },
+  ],
+  [
+    "a rollback pin while R is queued (UPDATE)",
+    {
+      kind: "update",
+      rows: 4,
+      width: MiB,
+      memtableRows: 2,
+      share: 0.9,
+      preRows: 1,
+      preWide: false,
+    },
+  ],
+  [
+    "a rollback pin after relief flushed committed rows",
+    { kind: "insert", rows: 5, width: MiB / 2, memtableRows: 2, share: 0.9, preRows: 4 },
+  ],
+];
+
+for (const [label, h] of PINNED)
+  it(`completes beside R as alone: ${label}`, async () => {
+    const { beside, alone, wrong } = await besideAndAlone(h);
+    expect({ wrong, beside: beside.step, alone: alone?.step }).toEqual({
+      wrong: [],
+      beside: "written",
+      alone: undefined,
+    });
+  }, 60_000);
 
 it("keeps every waiting step's rows from requests queued behind it, generated", async () => {
   const reach = createReach("step hold", STEP_HOLD_REACH);
   const wrong: unknown[] = [];
   for (const seed of seedsFor("next-step-hold", [0x3a01, 0x3a02]))
     for (const h of fc.sample(
-      fc.record<History>({
-        kind: fc.constantFrom("insert", "update"),
-        rows: fc.integer({ min: 1, max: 6 }),
-        width: fc.constantFrom(MiB / 4, MiB / 2, MiB),
-        memtableRows: fc.constantFrom(2, 4, undefined),
-        // R's share: below 0.6 it fits beside the step's rows, and nothing is at stake.
-        share: fc.constantFrom(0.6, 0.75, 0.9, 0.95),
-        tightMetadata: fc.boolean(),
-        // Idle credit usually funds the step at once: a third of the histories.
-        idleRows: fc.constantFrom(false, false, true),
-        rHolds: fc.boolean(),
-      }),
-      { seed, numRuns: 14 },
+      fc
+        .record<History>({
+          kind: fc.constantFrom("insert", "update"),
+          rows: fc.integer({ min: 1, max: 10 }),
+          width: fc.constantFrom(MiB / 4, MiB / 2, MiB),
+          memtableRows: fc.constantFrom(2, 4, 8, undefined),
+          // R's share: below 0.6 it fits beside the step's rows, and nothing is at stake.
+          share: fc.constantFrom(0.6, 0.75, 0.9, 0.95),
+          tightMetadata: fc.boolean(),
+          // Idle credit usually funds the step at once: a third of the histories.
+          idleRows: fc.constantFrom(false, false, true),
+          rHolds: fc.boolean(),
+          // Committed rows its relief flushes (#89 r2 review P2-1), wide or not.
+          preRows: fc.constantFrom(undefined, 0, 1, 2, 4, 8),
+          preWide: fc.boolean(),
+          // A flush whose metadata must grow beside the step (P1), half the histories.
+          flushMetadata: fc.constantFrom(0, 0, 512 * 1024, 2 * MiB),
+          leftKiB: fc.constantFrom(64, 64, 512),
+        })
+        .filter(
+          // Within the 32 MiB cap: the step up to 6 MiB, with its committed rows up to 14 MiB.
+          (h) =>
+            h.rows * h.width <= 6 * MiB &&
+            (h.rows + (h.preWide === false ? 0 : (h.preRows ?? 0))) * h.width <= 14 * MiB,
+        ),
+      { seed, numRuns: 24 },
     )) {
       reach.beginHistory();
-      const outcome = await history(h);
-      const context = { seed, ...h, ...outcome };
-      // Completes alone (a step that waits for a finite holder is served once it releases):
-      // completes beside R. R settles once the statement has ended.
-      if (outcome.step !== "written") wrong.push({ ...context, law: "the step completes" });
-      if (outcome.r !== "none" && outcome.r !== "served" && !outcome.r.includes(" 53200 "))
-        wrong.push({ ...context, law: "R served or refused typed" });
+      const outcome = await besideAndAlone(h);
+      const { beside } = outcome;
+      for (const law of outcome.wrong)
+        wrong.push({ seed, ...h, beside, alone: outcome.alone, law });
       reach.reach(h.kind === "insert" ? "an INSERT step" : "an UPDATE step");
-      if (outcome.waited) reach.reach("a step that waited for its rows");
-      if (outcome.waited && outcome.r !== "none") reach.reach("a request queued behind it");
-      if (outcome.waited && outcome.r === "served") reach.reach("the request served after it");
+      if (beside.waited) reach.reach("a step that waited for its rows");
+      if (beside.waited && beside.r !== "none") reach.reach("a request queued behind it");
+      if (beside.waited && beside.r === "served") reach.reach("the request served after it");
       if (h.memtableRows !== undefined && h.rows > h.memtableRows)
         reach.reach("a step crossing memtables");
-      if (h.tightMetadata === true && outcome.r !== "none")
+      if (h.tightMetadata === true && beside.r !== "none")
         reach.reach("a step whose metadata minimum was tight");
-      if (h.idleRows === true && outcome.r !== "none")
+      if (h.idleRows === true && beside.r !== "none")
         reach.reach("a step whose rows were idle credit when it began");
-      if (h.rHolds === true && outcome.r === "served") reach.reach("a request that kept its grant");
+      if (h.rHolds === true && beside.r === "served") reach.reach("a request that kept its grant");
+      if ((h.preRows ?? 0) > 0 && beside.flushes > 0 && beside.r !== "none")
+        reach.reach("a step whose relief flushed committed rows");
+      if ((h.flushMetadata ?? 0) >= 512 * 1024 && beside.flushes > 0 && beside.r !== "none")
+        reach.reach("a flush whose metadata outgrew the writer's idle credit beside a step");
+      if (beside.pins > 0 && beside.step === "written")
+        reach.reach("a step's rollback pin funded from its hold");
     }
   expect(wrong).toEqual([]);
   reach.assertReached();
-}, 600_000);
+}, 900_000);
+
+// A hold that throws as it is armed again after the wait ends the step's hold with the step (#89 r2
+// review P3-2): its re-arm was outside the failure handling, and the hold stayed set after the
+// statement had failed, keeping the row account's idle credit from reclaim.
+it("ends the step's hold when its re-arm after the wait throws", async () => {
+  const probe = WriteCredits.prototype as unknown as {
+    holdRowsWhileWaiting: (this: WriteCredits, bytes: number) => () => void;
+  };
+  const original = probe.holdRowsWhileWaiting;
+  let armed = false;
+  probe.holdRowsWhileWaiting = function (this: WriteCredits, bytes: number) {
+    if (armed) {
+      armed = false;
+      throw new Error("the hold refused");
+    }
+    return original.call(this, bytes);
+  };
+  try {
+    // `history` checks that the hold ends once the step has settled.
+    const outcome = await history(
+      { kind: "insert", rows: 4, width: MiB, memtableRows: 2, share: 0.9 },
+      false,
+      () => {
+        armed = true;
+      },
+    );
+    expect(outcome.waited, "the step waited for its rows").toBe(true);
+    expect(outcome.step).toContain("the hold refused");
+    expect(armed, "the re-arm ran").toBe(false);
+  } finally {
+    probe.holdRowsWhileWaiting = original;
+  }
+}, 60_000);
 
 // The row account's floor is the newest hold's, and a release clears it only while it is still that
 // hold, by identity: a step's hold and its wait's refresh may have equal floors, and the older one's

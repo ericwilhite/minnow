@@ -450,10 +450,14 @@ again forever. That floor is the step's hold, from `admit` to its last allocatio
 (`EngineHooks.stepStored`, called once the step has stored its rows or failed), not only while it
 waits: the drain that serves the wait may serve a request queued behind it in the same pass, and
 that request's reclaim took back the rows just granted, so the step was refused part way (53200,
-"0 available") although it completes alone (R* PR 3a). Before relief has run, the hold covers only
-the idle row credit already held (the full need would count the rows of the memtable relief is
-about to flush beside the step's in the writer's minimum, and refuse its metadata minimum as
-above the cap); once relief has run, the step's full need. A wait refreshes it each round. One
+"0 available") although it completes alone (R* PR 3a). While relief runs, the hold covers only
+the idle row credit already held: the full need would count beside the memtable relief flushes in
+the writer's minimum, and that flush's metadata growth would be refused as above the cap, failing
+the write path. The full need is held in the same turn as the check that finds the step's rows
+fit, before any queued admission can be served. It includes the state pins the step's memtable
+freezes may still reserve (its rollback reserve, the new state's pin): when the metadata account
+cannot grow for one past a queued admission, that pin's credit moves from the hold to the
+metadata account. A wait refreshes the hold each round. One
 floor stands at a time, the newest hold's: a release clears it only while it is still that hold,
 by identity. A transaction reserves one state
 pin for each undo it records that republishes the writer's state (a memtable freeze, a table it
