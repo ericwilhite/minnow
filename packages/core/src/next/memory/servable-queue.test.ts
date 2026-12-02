@@ -5,7 +5,7 @@
  * Law (memory/README.md, lead rulings 2026-11-24 on #71's review): a request is refused 53200
  * only if it could never be served beside what its statement keeps; otherwise it waits, and every
  * finite holder (anything the statement does not keep) is taken to release. The holder growth
- * queued ahead of it is run as the drain runs it: FIFO, by the drain's own room rule; growth that
+ * queued ahead of it is run as the drain runs it: scanned (any that fits), by the drain's own room rule; growth that
  * fits is served and its work returns the lent credit it names, each grant once; growth that
  * never fits blocks every request behind it. The bound and the drain cannot disagree.
  *
@@ -77,34 +77,29 @@ it("waits beside a finite independent holder, and is served once it releases", a
   expect(governor.usedBytes).toBe(0);
 });
 
-it("refuses at once behind a holder-queue head that never fits: the drain is FIFO", async () => {
-  // Reviewer P1: 7 free; B asks 9 at the head, A behind it asks 7 and would return 2. Run in any
-  // order (A, then B) the bound was 12 MiB, but the drain never serves A past B: B waits for the
-  // statement's own 8 (a knot), so the statement could never be served.
+it("serves maintenance that fits past a head that waits, and bounds the statement so (work-conserving)", async () => {
+  // Reviewer P1 on #71: B asks 9 at the head, A behind it asks 7 and returns 2. With a FIFO
+  // maintenance tier A never passed B, B waited for the statement's own 8, and the statement was
+  // refused. R* (PR 2) scans the maintenance tier: A is served past B, returns 2, then B fits.
+  // The bound runs the same order: the statement may get up to 20 − 8.
   const governor = new Governor(CAP);
   const owner = new Owner(governor);
   const statement = await take(governor, "statement", 8 * MiB);
   const bBase = await owner.account("B base", 3 * MiB);
   const aBase = await owner.account("A base", 2 * MiB);
+  // 6 free: neither fits until this releases; then A does (7 ≤ 7), B does not (9 > 7).
+  const finite = await take(governor, "independent holder", MiB);
   const granted: string[] = [];
   governor.observeGrants((event) => granted.push(event.label));
-  const stop = new AbortController();
-  const b = owner.job("B growth", 9 * MiB, {
-    progress: true,
-    returns: [bBase],
-    signal: stop.signal,
-  });
-  const a = owner.job("A growth", 7 * MiB, {
-    progress: true,
-    returns: [aBase],
-    signal: stop.signal,
-  });
+  const b = owner.job("B growth", 9 * MiB, { progress: true, returns: [bBase] });
+  const a = owner.job("A growth", 7 * MiB, { progress: true, returns: [aBase] });
   const holdings = () => ({ grants: [statement], lent: owner.lent });
-  expect(governor.servableNow(holdings(), true)).toBeLessThanOrEqual(0);
-  expect(await settled(step(governor, MiB, holdings)), "refused at once").toBe("53200");
-  expect(granted, "the drain served neither").toEqual([]);
-  stop.abort(new Error("cancelled"));
-  expect([await b, await a]).toEqual(["cancelled", "cancelled"]);
+  expect(governor.servableNow(holdings(), true)).toBe(CAP - 8 * MiB);
+  const request = step(governor, CAP - 8 * MiB, holdings);
+  expect(await settled(request)).toBe("pending");
+  finite.close();
+  expect([await a, await b, await request]).toEqual(["served", "served", "served"]);
+  expect(granted).toEqual(["A growth", "B growth", "statement step"]);
   statement.close();
   owner.close();
   expect(governor.usedBytes).toBe(0);

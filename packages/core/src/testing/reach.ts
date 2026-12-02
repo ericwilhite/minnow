@@ -14024,6 +14024,9 @@ export const SERVING_ORDER_REACH = [
   "pins reported as figures, exactly",
   "the FIFO order does not finish",
   "a statement refused",
+  // #77 r3 review: the exhaustive tier-respecting oracle.
+  "an R* order finishes where FIFO's does not",
+  // #71 r10 review P1 3: the writer lists a statement's own account; its figure lies elsewhere.
   "the writer lists a waiting statement's own account",
   "a statement whose own account the writer lists, refused",
 ] as const;
@@ -14053,6 +14056,8 @@ export const SERVABLE_QUEUE_REACH = [
   "statement's pin inside the owner's account",
   "a queued holder naming nothing",
   "refused behind a holder naming nothing",
+  // #77 r3: a loose figure pin counts beside its owner's figure.
+  "a loose figure pin counted beside its owner, early",
   // #71 r5: a queued holder of every kind a holder may report by (memory/holder-reports.test-support.ts).
   "a queued holder reporting owner work",
   "a queued holder reporting held grants and a lent owner",
@@ -14063,4 +14068,65 @@ export const SERVABLE_QUEUE_REACH = [
   "a statement holder's pin inside the owner beside its queued work",
   // #71 r6 P1: an import's reopen keeping its funding through its wait, at the fit boundary.
   "a reopen holder keeping its caller's grant at the boundary",
+] as const;
+
+/**
+ * Knots among three waiting statements (next/memory/knot-generated.test.ts): who is refused,
+ * and who waits behind a knot without being part of it.
+ */
+export const KNOT_REACH = [
+  "three waiters",
+  "a member alone unservable",
+  "a knot of two",
+  "knot formed by a pin change",
+  "bystander of a lower tier",
+  "bystander waiting on a member's credit",
+  "waiter cancelled",
+  "all served after the releases",
+  // #77 r2: four waiters, and maintenance queued beside a knot.
+  "four waiters",
+  "maintenance queued beside a knot",
+  // #77 r3 review finding 5: pins by identity over shared regions, the overlap changing after
+  // queueing (every pin's own size kept).
+  "knot formed by a change in pin overlap",
+] as const;
+
+/**
+ * Bounded fairness in the R* order (next/memory/rstar-fairness-generated.test.ts, #77 r3 review
+ * findings 3 and 4): sessions issuing steps beside a new admission and a large session request.
+ */
+export const RSTAR_FAIRNESS_REACH = [
+  "a pin every session keeps",
+  "the admissions head goes first",
+  "a large session request goes first",
+] as const;
+
+/**
+ * The R* admission order over SQL sessions (next/testing/rstar-sessions-generated.test.ts):
+ * what A keeps, its step's entry point, B observed queued, and the outcomes.
+ */
+export const RSTAR_SESSIONS_REACH = [
+  "writable transaction",
+  "read-only transaction",
+  "step: read",
+  "step: write",
+  "step: trigger write",
+  "step: explain",
+  "B observed queued",
+  "B waits for finite holder",
+  "B waits for A's credit",
+  "A served past queued B",
+  "B served after A ends",
+  // The one exception to "completes alone ⇒ completes beside B", until R* PR 3 funds the step.
+  "early memtable refusal (PR 3)",
+  // #77 review: a third waiter, a cancellation, running writer work, writers beside a holding
+  // request (they meet the turnstile there only once R* PR 3 funds their memtable step; the
+  // turnstile with a holding request is held in memory/rstar-ordering.test.ts).
+  "C waits beside B",
+  "C served",
+  "B cancelled",
+  "flush running during A's step",
+  "writers beside a waiting B",
+  // #77 r3 review P1: a log recycle between the writers' turns ends its turn as a writer's does.
+  "a log recycle between writer turns beside B",
 ] as const;

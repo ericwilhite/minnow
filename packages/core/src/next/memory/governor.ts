@@ -71,7 +71,7 @@ export interface AdmitOptions {
    * chain (see NativeGrantGroupOptions.holdsCredit). */
   readonly holdsCredit?: HolderChain;
   /** What the requesting statement keeps held while this waits (see
-   * NativeGrantGroupOptions.holdings): its bound, and what a request queued behind it counts. */
+   * NativeGrantGroupOptions.holdings): its bound, and what the safety order counts it keeping. */
   readonly holdings?: () => WaitingHoldings;
   /** Holder growth that reports nothing of what it keeps (see NativeGrantGroupOptions.nameless). */
   readonly nameless?: true;
@@ -120,6 +120,90 @@ const REQUIRE_HOLDER_REPORTS =
     .__MINNOW_REQUIRE_HOLDER_REPORTS__ === true ||
   (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
     ?.MINNOW_REQUIRE_HOLDER_REPORTS === "1";
+
+/**
+ * Whether every hit of the knot check's cache (`Governor.#knotInputs`) also runs the whole safety
+ * order and throws `KnotCacheInvariantError` when the order finds what the cache skipped: test
+ * builds, `MINNOW_VERIFY_KNOT_CACHE=1` in a Node environment (vitest.config.ts), or
+ * `globalThis.__MINNOW_VERIFY_KNOT_CACHE__ === true` (the browser lanes). A wrong cached "no knot"
+ * is a stall; this makes every suite prove the cache's inputs are all the order reads. Read once,
+ * at module load.
+ */
+const VERIFY_KNOT_CACHE =
+  (globalThis as { __MINNOW_VERIFY_KNOT_CACHE__?: unknown }).__MINNOW_VERIFY_KNOT_CACHE__ ===
+    true ||
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.MINNOW_VERIFY_KNOT_CACHE === "1";
+
+/**
+ * Test builds hold every owner's figure to `LentHoldings.retained`'s contract (never more than its
+ * grants hold): `MINNOW_VERIFY_CACHED_BYTES=1` (every Vitest suite) or
+ * `globalThis.__MINNOW_VERIFY_CACHED_BYTES__` (#71 r10).
+ */
+const VERIFY_OWNER_FIGURES =
+  (globalThis as { __MINNOW_VERIFY_CACHED_BYTES__?: unknown }).__MINNOW_VERIFY_CACHED_BYTES__ ===
+    true ||
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+    ?.MINNOW_VERIFY_CACHED_BYTES === "1";
+
+/** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
+export class OwnerFigureContractError extends Error {
+  readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
+  constructor(figure: number, held: number) {
+    super(
+      `An owner's figure keeps ${String(figure)} bytes, above the ${String(held)} its grants hold`,
+    );
+    this.name = "OwnerFigureContractError";
+  }
+}
+
+/** `owner.retained(pinned)`, held to its contract in test builds (`OwnerFigureContractError`). */
+function retainedOf(owner: LentHoldings, pinned: number): number {
+  const value = owner.retained(pinned);
+  if (VERIFY_OWNER_FIGURES) {
+    let held = 0,
+      placed = 0;
+    for (const grant of new Set(owner.grants))
+      if (grant instanceof GrantImpl && !grant.closed) {
+        held += grant.held;
+        if (owner.retainedIn !== undefined)
+          placed += Math.min(grant.held, Math.max(0, owner.retainedIn(grant, pinned)));
+      }
+    if (value > held) throw new OwnerFigureContractError(value, held);
+    // Placed (`retainedIn`): its amounts sum to the figure.
+    if (owner.retainedIn !== undefined && placed !== Math.max(0, value))
+      throw new OwnerFigureContractError(value, placed);
+  }
+  return value;
+}
+
+/**
+ * The knot check's cache said "no knot" where the whole order finds one (`VERIFY_KNOT_CACHE`):
+ * an input the order reads is missing from `#knotInputs`. A programming error, never a refusal.
+ */
+/**
+ * The knot ledger's opening state differs from the safety order's own (`VERIFY_KNOT_CACHE`): a
+ * member's part kept past a change, or a total the order counts differently.
+ */
+export class StaleKnotLedgerError extends Error {
+  readonly code = "MINNOW_STALE_KNOT_LEDGER";
+  constructor(ledger: { used: number; loaned: number }, order: { used: number; loaned: number }) {
+    super(
+      `The knot ledger's state is stale: ${String(ledger.used)} used and ${String(ledger.loaned)} loaned kept, ${String(order.used)} and ${String(order.loaned)} from the order`,
+    );
+    this.name = "StaleKnotLedgerError";
+  }
+}
+
+export class KnotCacheInvariantError extends Error {
+  readonly code = "MINNOW_KNOT_CACHE_INVARIANT";
+  constructor(blocked: readonly string[]) {
+    super(
+      `The knot check skipped a knot the safety order finds read eagerly (blocked: ${blocked.join(", ")}): an input it reads is not cached, or an owner's figure breaks LentHoldings.retained's contract`,
+    );
+    this.name = "KnotCacheInvariantError";
+  }
+}
 
 /** Holder growth outside the checked holder-chain invariant (GOVERNOR-WAIT-POLICY point 6): a
  * programming error in the caller, raised before anything queues. */
@@ -242,6 +326,10 @@ export interface MemoryGovernor {
   servableNow?(own: WaitingHoldings, includesProgress?: boolean, unasked?: boolean): number;
   /** Whether `bytes` could be admitted at once, without waiting (`Governor.canAdmitNow`). */
   canAdmitNow?(bytes: number, includesProgress: boolean): boolean;
+  /** The turnstile before a credit-free writer takes the writer turn (`Governor.turnstile`). */
+  turnstile?(signal?: AbortSignal): Promise<void> | null;
+  /** A writer turn ended (`Governor.writerTurnEnded`). */
+  writerTurnEnded?(idle: boolean): void;
   /** A facade's governor (a wrapper adding options to a session's admissions): per-governor
    * state, such as the phase idle pool, belongs to it (exec/preparation.ts `baseGovernor`). */
   readonly fronts?: MemoryGovernor;
@@ -287,9 +375,9 @@ export interface WaitingHoldings {
   readonly lent?: LentHoldings;
   /** Memory the statement's own snapshots keep from release (`Snapshot.blockedBytes`): none of
    * it returns while they stay open, so it stays while the statement waits. A figure: two
-   * statements' figures count as disjoint. Not read when `pins` is given. For holders outside the
-   * engine and tests: an engine statement reports its snapshots by identity
-   * (`StatementHoldings`). */
+   * statements' figures count as disjoint. Not read when `pins` is given: the set's own union is
+   * its figure then. For holders outside the engine and tests: an engine statement reports its
+   * snapshots by identity (`StatementHoldings`). */
   readonly pinned?: () => number;
   /**
    * Bytes the statement keeps outside any grant and any snapshot that no other statement shares
@@ -328,6 +416,13 @@ export interface PinSpace {
    * more than the sum of each set alone, never less than the largest. Read only; no side effects.
    */
   union(sets: readonly PinSet[]): number;
+  /**
+   * A number that changes whenever any union of this space may answer differently: of any sets,
+   * not only of each alone (the knot check's cache keys on it with each member's set by identity;
+   * #77 r3 review finding 5: a change in overlap alone kept a cached "no knot"). Without it, the
+   * knot check is never cached while a statement waits with a pin of this space.
+   */
+  version?(): number;
 }
 
 /** An owner's holdings kept for the statement that holds its turn (the writer's). */
@@ -349,6 +444,12 @@ export interface LentHoldings {
    * The owner's own work queued as holder growth (a flush's, a merge's) is not finite by itself:
    * `servableNow` runs the queue, and that work returns credit only once served
    * (`NativeGrantGroupOptions.returns`).
+   *
+   * In `pinned` it is either constant or `max(0, A − pinned)` for one `A` while nothing else
+   * changes (the engine's writer figure is one or the other). The safety order relies on it: a
+   * statement leaving lowers the pins in the figure, and pins plus figure never grow then; and the
+   * knot check's cache reads it only at 0 and at all the pins that lie in it, which then decide
+   * it at every other pin.
    */
   retained(pinned: number): number;
   /**
@@ -358,140 +459,13 @@ export interface LentHoldings {
    * its share in grants a statement or a queued holder keeps (counted whole there): exact. Without
    * it, no figure says where it lies, and it counts beside those grants as far as the owner's other
    * grants hold it (`min(figure, outside)`): never above what can come back, sometimes early.
+   *
+   * Its amounts have no stated shape in `pinned` (unlike `retained`'s): no two reads decide them
+   * at the pins the safety order reads as members leave, so the knot check never caches an order
+   * beside an owner that places (#77 r4 review finding 1: a placement that changed only between 0
+   * and the full pins was answered from the cache, and a knot waited).
    */
   retainedIn?(grant: Grant, pinned: number): number;
-}
-
-/** A queued holder as `Governor.#servable` reads it (`#holderSnapshot`). */
-interface HolderView {
-  readonly request: Request;
-  /** null: it named no `returns` (or its callback threw). */
-  readonly returns: readonly WorkReturn[] | null;
-  /** Its own owner, else its chain's (`HolderChain.holdings`). */
-  readonly owner: LentHoldings | null;
-  /** What its statement keeps while it waits (`holdings`), read once: null when it has none. */
-  readonly keeps: {
-    readonly grants: readonly GrantImpl[];
-    readonly pin: PinEntry | null;
-    /** `WaitingHoldings.retainedInput`, read once. */
-    readonly input: number;
-  } | null;
-  /**
-   * It reports nothing of its own (no `returns`, no own `owner`, no `holdings`): it holds credit
-   * nobody named, whatever its chain carries (#71 r4 P1).
-   */
-  readonly nameless: boolean;
-}
-
-interface HolderSnapshot {
-  readonly holders: readonly HolderView[];
-  /** Each holder's place in `holders`. */
-  readonly index: ReadonlyMap<Request, number>;
-  /** Grants named by queued holders that no holder's owner covers: how many holders hold each. */
-  readonly named: ReadonlyMap<Grant, number>;
-  /**
-   * The last owner figure read in this pass (`retained(pinned)`; `{ error }`: it threw): waiting
-   * statements that share a pin read it once. One entry, not a map by pin: with distinct pins a
-   * map only grew, and cost a fifth of the drain (#71 r9 perf).
-   */
-  readonly figure: {
-    owner: LentHoldings | null;
-    pinned: number;
-    value: number | { readonly error: unknown };
-  };
-  /** Each queued holder's owner's grants, read once, guarded (`#holderSnapshot`): the walk reads
-   * these, never the owner's getter again (#71 r11 review P3). */
-  readonly ownerGrants: ReadonlyMap<LentHoldings, readonly Grant[]>;
-  /** Every grant a queued holder names or its owner holds. */
-  readonly covered: ReadonlySet<Grant>;
-  /** The walks of the queue (`Governor.#walk`) for statements that add only their own grants. */
-  readonly walks: Map<number, HolderWalk>;
-  /** The same, for statements lending one owner (by identity) and keeping none of its grants. */
-  readonly lentWalks: Map<LentHoldings, Map<number, HolderWalk>>;
-  /** Whether a throwing callback refuses its holder (the drain) or only counts it as unnamed. */
-  readonly refuse: boolean;
-}
-
-/** One statement's pins as a walk reads them: by identity (`set`), or a figure (`set` null). */
-interface PinEntry {
-  readonly set: PinSet | null;
-  /** What it keeps alone. */
-  readonly bytes: number;
-}
-
-/**
- * The pins that lie in one owner's accounts during a walk, or in none (`owner` null). A queued
- * holder's pin is retired once it is served (its statement goes on and closes its snapshot); a
- * waiting statement's own pin never is.
- */
-interface PinBucket {
-  readonly owner: LentHoldings | null;
-  /** The loans inside the owner's grants. */
-  readonly loans: number;
-  /** Queued holders' pins in it, in queue order (`at`: the holder's place in the snapshot). */
-  readonly pins: ReadonlyArray<{ readonly at: number; readonly entry: PinEntry }>;
-}
-
-/** One bucket before a step of a walk. */
-interface BucketState {
-  /** Its first live holder pin (`PinBucket.pins`). */
-  readonly from: number;
-  /** What its live pins keep, each held object once. */
-  readonly union: number;
-  /** The owner's figure at `union` (`retained`): 0 with no owner, or one whose figure threw. */
-  readonly figure: number;
-  /** Credit its owner's served work returned so far: per grant, the most any served work names. */
-  readonly credit: number;
-  /**
-   * What its owner's open grants hold outside those kept elsewhere (by the statement, or a queued
-   * holder, counted whole there): the most of its figure that can lie outside them (#71 r10
-   * review P1 3: a figure is no evidence of which grants it lies in, so it may lie in none of
-   * those, and taking it from them counted room that never returns).
-   */
-  readonly outside: number;
-  /** The loans inside those grants: only they can be loans in what the owner keeps (a loan in a
-   * grant kept elsewhere is that one's; #71 r11 review P1: counted twice, a request waited for
-   * room that never came back). */
-  readonly loansOut: number;
-  /** Its owner's share of its figure in the grants kept elsewhere, at `union` (`placedShare`),
-   * null when it does not place it. */
-  readonly share: number | null;
-  /** The same share at another union (the statement's own pin added: `#stepBound`). */
-  readonly shareAt: ((pinned: number) => number | null) | null;
-  /** The owner still keeps its figure: lent to the statement, or a queued holder of it is left. */
-  readonly live: boolean;
-}
-
-/** The state before one queued holder in a walk of the queue, without the statement's grants. */
-interface HolderStep {
-  readonly used: number;
-  readonly loaned: number;
-  readonly bytes: number;
-  readonly whole: boolean;
-  /**
-   * It is at or ahead of a holder that names nothing (#71 r4 P2): it must also fit beside what is
-   * held now, since what that holder keeps may be what it needs.
-   */
-  readonly judgedNow: boolean;
-  /** Each bucket here (`HolderWalk.bins`). */
-  readonly buckets: readonly BucketState[];
-}
-
-/** A walk of the holder queue ahead of one request (`Governor.#walk`). */
-interface HolderWalk {
-  readonly steps: readonly HolderStep[];
-  /** After the last holder ahead. */
-  readonly used: number;
-  readonly loaned: number;
-  readonly buckets: readonly BucketState[];
-  /** Where pins lie: each counted owner's bucket, then the bucket of no owner (the last). */
-  readonly bins: readonly PinBucket[];
-  /** The bucket of each owner's pin space (`LentHoldings.pins`). */
-  readonly bySpace: ReadonlyMap<PinSpace, number>;
-  /** The one owner's bucket when only one is counted, else null. */
-  readonly only: number | null;
-  /** A step is judged beside what is held now (`HolderStep.judgedNow`). */
-  readonly judged: boolean;
 }
 
 /** One grant queued holder growth holds, and what of it its work returns (`returns`). */
@@ -546,8 +520,9 @@ export interface NativeGrantGroupOptions {
    * them before it is served) and, of each, the bytes it returns once it is served and finishes
    * (a flush's or merge's accounts, above the floors the owner keeps). `servableNow` counts what
    * a queued holder holds as kept until it is served, and credits each grant once however many
-   * queued requests name it. A holder that names neither this nor `owner` holds credit nobody
-   * named: `servableNow` lets nothing behind it count until it fits beside what is held now.
+   * queued requests name it. A holder that names neither this nor an owner (its own `owner`, or
+   * its chain's `HolderChain.holdings`) holds credit nobody named: it is served in the safety
+   * order only once it fits beside what is held now.
    */
   readonly returns?: () => readonly WorkReturn[];
   /**
@@ -562,9 +537,8 @@ export interface NativeGrantGroupOptions {
    * Holder growth only: the owner's holdings its work holds while it waits, as the owner lends
    * them to a statement holding its turn (`LentHoldings`: its grants, and `retained(pinned)`, what
    * they keep beyond the owner's registered lifetime holding and a waiting statement's pins
-   * inside them). A waiting statement counts each owner once by that one figure, whether the
-   * owner is lent to it or holds it only through its queued growth (#71 r3 P1: the whole grants
-   * counted the lifetime holding and the pin twice).
+   * inside them). Waiting statements count each owner once by that one figure, whether the owner
+   * is lent to them or holds it only through its queued growth (#71 r3 P1).
    */
   readonly owner?: LentHoldings;
   /**
@@ -597,18 +571,121 @@ function callbackFault(label: string, callback: string, error: unknown): unknown
     : new GovernorCallbackError(label, callback, error);
 }
 
+/** A grant's identity as a number, for keying an owner by its set of grants (`ownerKey`). */
+const grantIds = new WeakMap<Grant, number>();
+let nextGrantId = 0;
+function grantId(grant: Grant): number {
+  let id = grantIds.get(grant);
+  if (id === undefined) grantIds.set(grant, (id = nextGrantId++));
+  return id;
+}
+
 /**
- * An owner's grants (`LentHoldings.grants`, which an owner may compute when read: the engine's
- * writer reads its accounts live), its throw a fault of `label`'s callback: that request is
- * refused, typed, and the drain goes on (#71 r10 review P2: the throw escaped through an unrelated
- * release).
+ * One owner is one set of grants, whichever object reports it and in whatever order: two owners
+ * that share a grant are still two (#71 r10 review P2: keyed by the first grant, two owners sharing
+ * a bookkeeping grant listed first were counted as one figure). A value compared with `===`
+ * across drains (the ledger's `lentKey`).
  */
-function grantsOf(owner: LentHoldings, label: string): readonly Grant[] {
-  try {
-    return owner.grants;
-  } catch (error) {
-    throw callbackFault(label, "owner grants", error);
+function ownerKey(owner: LentHoldings): unknown {
+  const grants = owner.grants;
+  if (grants.length === 0) return owner instanceof OwnerAsRead ? owner.source : owner;
+  const first = grants[0];
+  if (grants.length === 1 && first !== undefined) return grantId(first);
+  const ids = [...new Set(grants)].map(grantId);
+  return ids.length === 1 ? ids[0] : ids.sort((x, y) => x - y).join();
+}
+
+/**
+ * An owner as one pass of the order reads it (#71 r11 review P3): its grant list read once,
+ * guarded, where it is first read (`guardedHoldings`, `#ownerOf`, `#allFit`); every later reader
+ * (the order, the ledger, the knot check's inputs, `ownerKey`) sees that list, never the getter
+ * again. A list that throws on a later read cannot escape through an unrelated release.
+ */
+class OwnerAsRead implements LentHoldings {
+  readonly pins?: PinSpace;
+  readonly retainedIn?: (grant: Grant, pinned: number) => number;
+  constructor(
+    readonly source: LentHoldings,
+    readonly grants: readonly Grant[],
+  ) {
+    if (source.pins !== undefined) this.pins = source.pins;
+    if (source.retainedIn !== undefined)
+      this.retainedIn = (grant, pinned) => source.retainedIn?.(grant, pinned) ?? 0;
   }
+  retained(pinned: number): number {
+    return this.source.retained(pinned);
+  }
+}
+
+/** The last wrapper of each owner, reused while its grant list is the same array. */
+const ownersAsRead = new WeakMap<LentHoldings, OwnerAsRead>();
+
+/** `owner` with `grants` (just read from it, guarded) as its list for this pass. */
+function asRead(owner: LentHoldings, grants: readonly Grant[]): OwnerAsRead {
+  if (owner instanceof OwnerAsRead) return owner;
+  const last = ownersAsRead.get(owner);
+  if (last?.grants === grants) return last;
+  const read = new OwnerAsRead(owner, grants);
+  ownersAsRead.set(owner, read);
+  return read;
+}
+
+/**
+ * An owner whose grant a waiting statement or a queued holder also keeps reported only its figure
+ * (lead ruling 2026-12-01, #71 r11 review): it must place it (`LentHoldings.retainedIn`), or the
+ * bound can only guess. Test builds (`REQUIRE_HOLDER_REPORTS`) refuse the requests that keep its
+ * grants with this; production counts the figure beside the kept grants (never above what can
+ * come back). SQLSTATE XX000.
+ */
+export class OwnerPlacementRequiredError extends Error {
+  readonly code = "MINNOW_OWNER_PLACEMENT_REQUIRED";
+  readonly sqlState = "XX000";
+  constructor(label: string) {
+    super(
+      `"${label}" is judged beside an owner that lists a grant kept elsewhere and does not place ` +
+        "its figure by account (LentHoldings.retainedIn)",
+    );
+    this.name = "OwnerPlacementRequiredError";
+  }
+}
+
+/** An owner's share of its figure in `grants` (each kept by a member), at `pinned`; null when it
+ * does not place its figure (`LentHoldings.retainedIn`) or the placement threw. With grants kept
+ * elsewhere, bytes outside them and no placement, test builds throw
+ * `OwnerPlacementRequiredError` (the contract). */
+function placedShare(
+  owner: LentHoldings,
+  grants: readonly Grant[],
+  pinned: number,
+  label: string,
+  /** Bytes in the owner's other open grants: with none, the figure can only lie in `grants`. */
+  outside: number,
+): number | null {
+  if (owner.retainedIn === undefined) {
+    // Ambiguous only beside a kept grant that holds bytes: with none, the figure lies outside
+    // (#71 r12 review nit).
+    if (REQUIRE_HOLDER_REPORTS && outside > 0 && grants.some((grant) => grant.held > 0))
+      throw new OwnerPlacementRequiredError(label);
+    return null;
+  }
+  // A placement that throws refuses, typed, as every other callback does (#71 r12 review nit:
+  // counted unplaced, silently).
+  try {
+    let share = 0;
+    for (const grant of grants)
+      share += Math.min(grant.held, Math.max(0, owner.retainedIn(grant, pinned)));
+    return share;
+  } catch (error) {
+    throw callbackFault(label, "owner retainedIn", error);
+  }
+}
+
+/** What an owner keeps beside the grants members keep: its figure less its placed share there,
+ * else as far as its other open grants hold it (`min(figure, outside)`; #71 r10 review P1 3). */
+function keptBeside(figure: number, share: number | null, outside: number): number {
+  return share === null
+    ? Math.min(figure, outside)
+    : Math.max(0, Math.min(figure - share, outside));
 }
 
 export class ValueTooLargeError extends Error {
@@ -637,139 +714,33 @@ export class GrantClosedError extends Error {
   }
 }
 
-/** A statement's pins (`WaitingHoldings.pins`, else `pinned`); null when they keep nothing. */
-function pinEntry(holdings: WaitingHoldings): PinEntry | null {
-  if (holdings.pins !== undefined) {
-    const set = holdings.pins();
-    const bytes = set.space.union([set]);
-    // A set that keeps nothing alone adds nothing to a union (each space's union is monotone).
-    return bytes > 0 ? { set, bytes } : null;
-  }
-  const bytes = holdings.pinned?.() ?? 0;
-  return bytes > 0 ? { set: null, bytes } : null;
-}
-
 /**
- * What `pins` from `from` on, with `extra`, keep together: the sets of one space by its union,
- * each figure on its own. A union that throws counts each set alone (never less than the union).
+ * What `sets` (all of `space`) keep together, each held object once; a union that throws counts
+ * each set alone (never less than the union, #71 r6). Each set's own union was read when its
+ * statement joined (`guardedHoldings`: one that threw was refused, typed); one that throws only
+ * now counts as more than any cap, never as nothing (#77 r3 review finding 8: counted as 0 it
+ * gave a larger bound and a stall).
  */
-function unionOf(
-  pins: ReadonlyArray<{ readonly entry: PinEntry }>,
-  from: number,
-  extra: PinEntry | null,
-): number {
-  let bytes = 0;
-  let spaces: Map<PinSpace, { sets: PinSet[]; sum: number }> | undefined;
-  for (let i = from; i <= pins.length; i++) {
-    const entry = i < pins.length ? pins[i]?.entry : extra;
-    if (entry === undefined || entry === null) continue;
-    if (entry.set === null) {
-      bytes += entry.bytes;
-      continue;
-    }
-    spaces ??= new Map();
-    const space = spaces.get(entry.set.space);
-    if (space === undefined) spaces.set(entry.set.space, { sets: [entry.set], sum: entry.bytes });
-    else {
-      space.sets.push(entry.set);
-      space.sum += entry.bytes;
-    }
-  }
-  if (spaces === undefined) return bytes;
-  for (const [space, { sets, sum }] of spaces) {
-    if (sets.length === 1) {
-      bytes += sum;
-      continue;
-    }
-    let union: number;
-    try {
-      union = space.union(sets);
-    } catch {
-      union = sum;
-    }
-    bytes += Math.min(sum, Math.max(0, union));
-  }
-  return bytes;
-}
-
-/** A grant's identity as a number, for keying an owner by its set of grants (`#walk`). */
-const grantIds = new WeakMap<Grant, number>();
-let nextGrantId = 0;
-function grantId(grant: Grant): number {
-  let id = grantIds.get(grant);
-  if (id === undefined) grantIds.set(grant, (id = nextGrantId++));
-  return id;
-}
-
-/** What a bucket's owner keeps beside what is kept elsewhere: its figure, while live, as far as
- * its grants outside those can hold it, less the credit its served work returned. */
-function ownerKeeps(s: BucketState, figure: number, share: number | null = s.share): number {
-  if (!s.live) return 0;
-  // Placed by the owner (`LentHoldings.retainedIn`): its figure less its share in grants kept
-  // elsewhere. Else as far as its other grants can hold it.
-  const beside = share === null ? Math.min(figure, s.outside) : Math.min(figure - share, s.outside);
-  return Math.max(0, beside - s.credit);
-}
-
-/**
- * An owner whose grant a waiting statement or a queued holder also keeps reported only its figure
- * (lead ruling 2026-12-01, #71 r11 review): it must place it (`LentHoldings.retainedIn`), or the
- * bound can only guess. Test builds (`REQUIRE_HOLDER_REPORTS`) refuse the request being judged
- * with this; production counts the figure beside the kept grants (never above what can come
- * back). SQLSTATE XX000.
- */
-export class OwnerPlacementRequiredError extends Error {
-  readonly code = "MINNOW_OWNER_PLACEMENT_REQUIRED";
-  readonly sqlState = "XX000";
-  constructor(label: string) {
-    super(
-      `"${label}" is judged beside an owner that lists a grant kept elsewhere and does not place ` +
-        "its figure by account (LentHoldings.retainedIn)",
-    );
-    this.name = "OwnerPlacementRequiredError";
-  }
-}
-
-/** An owner's share of its figure in `grants` (each kept elsewhere), at `pinned`; null when it
- * does not place its figure (`LentHoldings.retainedIn`) or the placement threw. With grants kept
- * elsewhere and no placement, test builds throw `OwnerPlacementRequiredError` (the contract). */
-function placedShare(
-  owner: LentHoldings,
-  grants: readonly Grant[],
-  pinned: number,
-  label: string,
-  /** Bytes in the owner's other open grants: with none, the figure can only lie in `grants`. */
-  outside: number,
-): number | null {
-  if (owner.retainedIn === undefined) {
-    // Ambiguous only beside a kept grant that holds bytes: with none, the figure lies outside
-    // (#71 r12 review nit).
-    if (REQUIRE_HOLDER_REPORTS && outside > 0 && grants.some((grant) => grant.held > 0))
-      throw new OwnerPlacementRequiredError(label);
-    return null;
-  }
-  // A placement that throws refuses the request judged, typed, as every other callback does
-  // (#71 r12 review nit: counted unplaced, silently).
+function unionValue(space: PinSpace, sets: readonly PinSet[]): number {
   try {
-    let share = 0;
-    for (const grant of grants)
-      share += Math.min(grant.held, Math.max(0, owner.retainedIn(grant, pinned)));
-    return share;
-  } catch (error) {
-    throw callbackFault(label, "owner retainedIn", error);
+    return Math.max(0, space.union(sets));
+  } catch {
+    let sum = 0;
+    for (const set of sets)
+      try {
+        sum += Math.max(0, space.union([set]));
+      } catch {
+        return Infinity;
+      }
+    return sum;
   }
 }
 
-/** What a bucket holds in a state (`#walk`): what its owner keeps (`ownerKeeps`), the loans inside
- * that as loans, and the union of its pins. */
-function bucketHolds(
-  s: BucketState,
-  union: number,
-  figure: number,
-  loans: number,
-): { used: number; loaned: number } {
-  const kept = ownerKeeps(s, figure);
-  return { used: kept + union, loaned: Math.min(s.loansOut, loans, kept) };
+/** What a room check reads: held bytes, the loans among them, unused private idle credit. */
+interface RoomState {
+  readonly used: number;
+  readonly loaned: number;
+  readonly idle: number;
 }
 
 /**
@@ -779,13 +750,6 @@ function bucketHolds(
  * `cap − reserve`, where loans and idle credit do not count. `servableNow` applies the same rule
  * to the state a waiting statement could reach, so its bound and the drain cannot disagree.
  */
-/** What a room check reads: held bytes, the loans among them, unused private idle credit. */
-interface RoomState {
-  readonly used: number;
-  readonly loaned: number;
-  readonly idle: number;
-}
-
 function roomShortfall(
   governor: { readonly capBytes: number; readonly reserveBytes: number },
   state: RoomState,
@@ -799,6 +763,379 @@ function roomShortfall(
     state.used - state.loaned - state.idle + bytes - (governor.capBytes - governor.reserveBytes),
   );
 }
+
+interface RoomState {
+  readonly used: number;
+  readonly loaned: number;
+  readonly idle: number;
+}
+
+/** The most `roomShortfall` lets one request of that class take from `state`. */
+function roomMost(
+  governor: { readonly capBytes: number; readonly reserveBytes: number },
+  state: RoomState,
+  whole: boolean,
+): number {
+  const physical = governor.capBytes - state.used;
+  if (whole) return physical;
+  return Math.min(
+    physical,
+    governor.capBytes - governor.reserveBytes - (state.used - state.loaned - state.idle),
+  );
+}
+
+/** The tiers, in serving order below loans and reads (GOVERNOR-WAIT-POLICY). */
+const TIER_MAINTENANCE = 0,
+  TIER_SESSION = 1,
+  TIER_ADMISSION = 2;
+
+/** A waiting statement in the safety order (`Governor.#bank`). */
+interface Member {
+  readonly request: Request | null;
+  readonly holdings: WaitingHoldings;
+  readonly demand: number;
+  readonly whole: boolean;
+  readonly unasked: boolean;
+  readonly tier: number;
+  /** Arrival order: the youngest member of a knot is refused. */
+  readonly seq: number;
+  /**
+   * Grants its own work names in `returns` (a queued holder that also reports its statement's
+   * holdings): held by it while it waits, as a job holds what it names (#71 r9, one grant in two
+   * roles).
+   */
+  readonly named?: readonly Grant[];
+}
+
+/**
+ * A waiting statement's holdings as the safety order reads them (#71 r4 H2): its pin read once,
+ * its lent owner's figure guarded. A throw is reported (`fault`) and the holdings are not used.
+ */
+function guardedHoldings(
+  holdings: WaitingHoldings,
+): { readonly holdings: WaitingHoldings } | { readonly fault: unknown; readonly callback: string } {
+  let pinned: number, input: number;
+  let set: PinSet | undefined;
+  // By identity (`pins`): the set read once and its own union as its figure (#77 r3 review
+  // findings 7, 8 and 11: a throwing `pins` or union is this request's typed refusal, never an
+  // escape or a 0; and every reader of the figure, `#keeps` included, sees the identity pin).
+  let callback = "pins";
+  try {
+    set = holdings.pins?.();
+    if (set === undefined) callback = "pinned";
+    pinned = set === undefined ? (holdings.pinned?.() ?? 0) : Math.max(0, set.space.union([set]));
+    callback = "retainedInput";
+    input = Math.max(0, holdings.retainedInput?.() ?? 0);
+  } catch (fault) {
+    return { fault, callback };
+  }
+  const source = holdings.lent;
+  let lent: LentHoldings | undefined;
+  let lentFigure = 0;
+  if (source !== undefined) {
+    // Its grant list may be computed when read (the engine's writer reads its accounts live): a
+    // throw is this request's typed refusal, never an escape through an unrelated release (#71
+    // r10 review P2). Read once: every later reader sees this list (`OwnerAsRead`, #71 r11 review
+    // P3).
+    let read: LentHoldings;
+    try {
+      read = asRead(source, source.grants);
+    } catch (fault) {
+      return { fault, callback: "owner grants" };
+    }
+    lent = read;
+    try {
+      lentFigure = read.retained(pinned);
+    } catch (fault) {
+      return { fault, callback: "lent retained" };
+    }
+  }
+  return {
+    holdings:
+      set === undefined
+        ? new GuardedHoldings(holdings.grants, lent, pinned, input, lentFigure)
+        : new GuardedPinHoldings(holdings.grants, lent, pinned, input, set, lentFigure),
+  };
+}
+
+/**
+ * `guardedHoldings`' result: the values read once, behind methods on the prototype (#77 r4 perf: a
+ * spread and three closures per waiting member per drain were most of `#members`' garbage).
+ */
+class GuardedHoldings implements WaitingHoldings {
+  readonly lent?: LentHoldings;
+  constructor(
+    readonly grants: readonly Grant[],
+    lent: LentHoldings | undefined,
+    readonly figure: number,
+    readonly input: number,
+    /** The lent owner's figure at `figure`, read once (guarded). */
+    readonly lentFigure = 0,
+  ) {
+    if (lent !== undefined) this.lent = lent;
+  }
+  pinned(): number {
+    return this.figure;
+  }
+  retainedInput(): number {
+    return this.input;
+  }
+}
+
+/** The same, with a pin reported by identity (its set read once). */
+class GuardedPinHoldings extends GuardedHoldings {
+  constructor(
+    grants: readonly Grant[],
+    lent: LentHoldings | undefined,
+    figure: number,
+    input: number,
+    readonly set: PinSet,
+    lentFigure = 0,
+  ) {
+    super(grants, lent, figure, input, lentFigure);
+  }
+  pins(): PinSet {
+    return this.set;
+  }
+}
+
+/** Whether two `#knotInputs` are the same, number by number. */
+function sameInputs(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/** What the knot check's ledger (`KnotLedger`) reads of the governor. */
+interface LedgerContext {
+  /** Open and of this governor. */
+  readonly open: (grant: Grant) => grant is GrantImpl;
+  /** Idle credit any request may adopt (never kept). */
+  readonly idle: (grant: GrantImpl) => boolean;
+}
+
+/** One member's part of the ledger: what it keeps, by identity. */
+interface LedgerEntry {
+  epoch: number;
+  /** Its kept grants, as `#bank`'s `join` counts them (each once). */
+  grants: readonly GrantImpl[];
+  set: PinSet | undefined;
+  /** Its pin reported as a figure (`pinned`, without a set). */
+  pinned: number;
+  input: number;
+  /** Its lent owner's key (`ownerKey`). */
+  lentKey: unknown;
+  tier: number;
+}
+
+/**
+ * The knot check's per-member reuse (#77 r4, lead 2026-11-30: misses within 2× #71): what every
+ * waiting member keeps, kept across drains by identity. A member whose inputs (its kept grants, pin
+ * set, figure pin, retained input, lent owner and tier) are the same as at the last check is not
+ * read into the totals again; one that changed is taken out and added again. Values are read at
+ * every check: each kept grant's `held` and `loan`, each pin space's union (again only when its
+ * members or its `PinSpace.version` changed, or it has no version), and each owner's figure.
+ * `state` is then `#bank`'s opening state (every job still queued), from which the knot check
+ * decides that everyone fits beside everything kept at once (`Governor.#allFit`).
+ */
+class KnotLedger {
+  readonly #entries = new Map<Request, LedgerEntry>();
+  readonly #refs = new Map<GrantImpl, number>();
+  readonly #spaces = new Map<
+    PinSpace,
+    { readonly sets: Map<Request, PinSet>; version: number | undefined; value: number | null }
+  >();
+  readonly #plainIn = new Map<unknown, number>();
+  #plain = 0;
+  #inputs = 0;
+  #epoch = 0;
+  readonly #scratch: GrantImpl[] = [];
+  readonly #unions = new Map<PinSpace, number>();
+  /** Members read into the totals at the last `sync` (new or changed). */
+  rejudged = 0;
+
+  constructor(private readonly ctx: LedgerContext) {}
+
+  /** Lets go of every member (nothing waits). */
+  clear(): void {
+    if (this.#entries.size === 0 && this.#unions.size === 0) return;
+    this.#entries.clear();
+    this.#refs.clear();
+    this.#spaces.clear();
+    // The last check's unions name their spaces (#77 r2 review P3: kept past the clear).
+    this.#unions.clear();
+    this.#plainIn.clear();
+    this.#plain = 0;
+    this.#inputs = 0;
+  }
+
+  /** Brings the totals to `members` (`#members`), re-reading only those whose inputs changed. */
+  sync(members: readonly Member[]): void {
+    const epoch = ++this.#epoch;
+    this.rejudged = 0;
+    for (const member of members) {
+      const request = member.request;
+      if (request === null) continue;
+      const scratch = this.#counted(member);
+      const set = member.holdings.pins?.();
+      const pinned = set === undefined ? (member.holdings.pinned?.() ?? 0) : 0;
+      const input = Math.max(0, member.holdings.retainedInput?.() ?? 0);
+      const lent = member.holdings.lent;
+      const lentKey = lent === undefined ? null : ownerKey(lent);
+      const entry = this.#entries.get(request);
+      if (
+        entry !== undefined &&
+        entry.set === set &&
+        entry.pinned === pinned &&
+        entry.input === input &&
+        entry.lentKey === lentKey &&
+        entry.tier === member.tier &&
+        sameGrants(entry.grants, scratch)
+      ) {
+        entry.epoch = epoch;
+        continue;
+      }
+      if (entry !== undefined) this.#remove(request, entry);
+      this.#add(request, {
+        epoch,
+        grants: [...scratch],
+        set,
+        pinned,
+        input,
+        lentKey,
+        tier: member.tier,
+      });
+      this.rejudged += 1;
+    }
+    for (const [request, entry] of this.#entries)
+      if (entry.epoch !== epoch) this.#remove(request, entry);
+  }
+
+  /** A member's kept grants, as `#bank`'s `join` counts them, into the scratch array. */
+  #counted(member: Member): readonly GrantImpl[] {
+    const out = this.#scratch;
+    out.length = 0;
+    const { open, idle } = this.ctx;
+    for (const grant of member.holdings.grants) {
+      if (
+        open(grant) &&
+        !(member.unasked && grant.spillable) &&
+        !idle(grant) &&
+        !out.includes(grant)
+      )
+        out.push(grant);
+    }
+    const named = member.named;
+    if (named !== undefined) {
+      const own = member.holdings.lent?.grants;
+      for (const grant of named)
+        if (open(grant) && !idle(grant) && !(own?.includes(grant) ?? false) && !out.includes(grant))
+          out.push(grant);
+    }
+    return out;
+  }
+
+  #attribute(entry: LedgerEntry, sign: 1 | -1): void {
+    if (entry.pinned === 0) return;
+    if (entry.lentKey !== null)
+      this.#plainIn.set(
+        entry.lentKey,
+        (this.#plainIn.get(entry.lentKey) ?? 0) + sign * entry.pinned,
+      );
+  }
+
+  #add(request: Request, entry: LedgerEntry): void {
+    this.#entries.set(request, entry);
+    for (const grant of entry.grants) this.#refs.set(grant, (this.#refs.get(grant) ?? 0) + 1);
+    if (entry.set !== undefined) {
+      let space = this.#spaces.get(entry.set.space);
+      if (space === undefined)
+        this.#spaces.set(
+          entry.set.space,
+          (space = { sets: new Map(), version: undefined, value: null }),
+        );
+      space.sets.set(request, entry.set);
+      space.value = null;
+    }
+    this.#plain += entry.pinned;
+    this.#inputs += entry.input;
+    this.#attribute(entry, 1);
+  }
+
+  #remove(request: Request, entry: LedgerEntry): void {
+    this.#entries.delete(request);
+    for (const grant of entry.grants) {
+      const refs = (this.#refs.get(grant) ?? 1) - 1;
+      if (refs > 0) this.#refs.set(grant, refs);
+      else this.#refs.delete(grant);
+    }
+    if (entry.set !== undefined) {
+      const space = this.#spaces.get(entry.set.space);
+      if (space?.sets.delete(request) === true) {
+        space.value = null;
+        if (space.sets.size === 0) this.#spaces.delete(entry.set.space);
+      }
+    }
+    this.#plain -= entry.pinned;
+    this.#inputs -= entry.input;
+    this.#attribute(entry, -1);
+  }
+
+  /** Whether a grant is kept by a member (counted with it, never in an owner's figure too). */
+  kept(grant: Grant): boolean {
+    return grant instanceof GrantImpl && this.#refs.has(grant);
+  }
+
+  /**
+   * What the members keep, values read now: their grants (each once), figure pins, retained input
+   * and unions (`members`' spaces); and the figure pins in each lent owner.
+   */
+  totals(): {
+    used: number;
+    loaned: number;
+    readonly unions: ReadonlyMap<PinSpace, number>;
+    readonly plainIn: ReadonlyMap<unknown, number>;
+  } {
+    let used = this.#plain + this.#inputs,
+      loaned = 0;
+    for (const grant of this.#refs.keys())
+      if (this.ctx.open(grant)) {
+        used += grant.held;
+        loaned += grant.loan;
+      }
+    const unions = this.#unions;
+    unions.clear();
+    for (const [space, entry] of this.#spaces) {
+      const version = space.version?.();
+      if (entry.value === null || version === undefined || version !== entry.version) {
+        entry.value = unionValue(space, [...entry.sets.values()]);
+        entry.version = version;
+      }
+      unions.set(space, entry.value);
+      used += entry.value;
+    }
+    return { used, loaned, unions, plainIn: this.#plainIn };
+  }
+}
+
+/** Two kept-grant lists, element by element. */
+function sameGrants(a: readonly GrantImpl[], b: readonly GrantImpl[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * Times a session request may be served past a waiting new admission that does not need the
+ * session's credit, before that admission goes first (bounded fairness, GOVERNOR-WAIT-POLICY).
+ */
+export const SESSION_BYPASS_LIMIT = 2;
+
+/**
+ * Writer turns that may complete while a new admission waits at the head of its queue before new
+ * credit-free writers wait at the turnstile (`Governor.turnstile`; bounded fairness).
+ */
+export const WRITER_TURN_LIMIT = 2;
 
 /**
  * The admission options under which `signal` ends only a wait (`AdmitOptions.endsWaitOnly`): to
@@ -848,137 +1185,18 @@ interface Request {
   readonly chain?: HolderChain;
   /** `NativeGrantGroupOptions.onLeave`. */
   readonly onLeave?: () => void;
-  /** Its last bound (`#servable`), reused while every input to it is unchanged. */
-  bound: BoundMemo | null;
   /** Its signal aborted, outside the first attempt an `endsWaitOnly` admission gets. */
   readonly aborted: () => boolean;
   /** Withdraws it with its signal's reason. */
   readonly withdraw: () => void;
-}
-
-/**
- * A waiting statement's last bound (`Governor.#servable`) and every input it was read from (#71 r9
- * perf: a stationary queue re-read every waiter on every drain). The walk is compared by identity:
- * a pass's walk equal by value to the last one is replaced by it (`sameWalk`).
- */
-interface BoundMemo {
-  readonly walk: HolderWalk;
-  readonly bucket: number;
-  readonly single: boolean;
-  readonly union: number;
-  readonly figure: number;
-  readonly ownUsed: number;
-  readonly ownLoaned: number;
-  readonly ownSpillable: number;
-  readonly includesProgress: boolean;
-  readonly capBytes: number;
-  readonly most: number;
-}
-
-/**
- * Test builds re-read every memoized bound and throw on a difference: `MINNOW_VERIFY_CACHED_BYTES=1`
- * (every Vitest suite) or `globalThis.__MINNOW_VERIFY_CACHED_BYTES__`, as storage/verify-cached.ts
- * reads it (this layer imports no storage).
- */
-const VERIFY_BOUND_MEMO =
-  (globalThis as { __MINNOW_VERIFY_CACHED_BYTES__?: unknown }).__MINNOW_VERIFY_CACHED_BYTES__ ===
-    true ||
-  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
-    ?.MINNOW_VERIFY_CACHED_BYTES === "1";
-
-/** A memoized bound that no longer matches the bound read again (test builds only). */
-export class StaleBoundError extends Error {
-  readonly code = "MINNOW_STALE_BOUND";
-  constructor(label: string, memoized: number, actual: number) {
-    super(
-      `A memoized bound is stale for ${label}: ${String(memoized)} bytes memoized, ${String(actual)} read again`,
-    );
-    this.name = "StaleBoundError";
-  }
-}
-
-/** An owner's figure above what its grants hold (test builds only): `LentHoldings.retained`. */
-export class OwnerFigureContractError extends Error {
-  readonly code = "MINNOW_OWNER_FIGURE_CONTRACT";
-  constructor(figure: number, held: number) {
-    super(
-      `An owner's figure keeps ${String(figure)} bytes, above the ${String(held)} its grants hold`,
-    );
-    this.name = "OwnerFigureContractError";
-  }
-}
-
-/** Two pin entries keep the same: one set by identity at the same bytes, or the same figure. */
-function samePin(a: PinEntry | null, b: PinEntry | null): boolean {
-  return a === b || (a !== null && b !== null && a.set === b.set && a.bytes === b.bytes);
-}
-
-function sameBuckets(a: readonly BucketState[], b: readonly BucketState[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i],
-      y = b[i];
-    if (x === y) continue;
-    if (x === undefined || y === undefined) return false;
-    if (
-      x.from !== y.from ||
-      x.union !== y.union ||
-      x.figure !== y.figure ||
-      x.credit !== y.credit ||
-      x.outside !== y.outside ||
-      x.loansOut !== y.loansOut ||
-      x.share !== y.share ||
-      x.live !== y.live
-    )
-      return false;
-  }
-  return true;
-}
-
-/**
- * Whether two walks give every statement the same bound: equal in every figure, with the same
- * owners and pin sets by identity. Owners that report a new object each pass never compare equal
- * (the memo then only misses).
- */
-function sameWalk(a: HolderWalk, b: HolderWalk): boolean {
-  if (
-    a.used !== b.used ||
-    a.loaned !== b.loaned ||
-    a.only !== b.only ||
-    a.steps.length !== b.steps.length ||
-    a.bins.length !== b.bins.length ||
-    a.bySpace.size !== b.bySpace.size ||
-    !sameBuckets(a.buckets, b.buckets)
-  )
-    return false;
-  for (const [space, at] of a.bySpace) if (b.bySpace.get(space) !== at) return false;
-  for (let i = 0; i < a.bins.length; i++) {
-    const x = a.bins[i],
-      y = b.bins[i];
-    if (x === undefined || y === undefined) return false;
-    if (x.owner !== y.owner || x.loans !== y.loans || x.pins.length !== y.pins.length) return false;
-    for (let j = 0; j < x.pins.length; j++) {
-      const p = x.pins[j],
-        q = y.pins[j];
-      if (p === undefined || q === undefined) return false;
-      if (p.at !== q.at || !samePin(p.entry, q.entry)) return false;
-    }
-  }
-  for (let i = 0; i < a.steps.length; i++) {
-    const x = a.steps[i],
-      y = b.steps[i];
-    if (x === undefined || y === undefined) return false;
-    if (
-      x.used !== y.used ||
-      x.loaned !== y.loaned ||
-      x.bytes !== y.bytes ||
-      x.whole !== y.whole ||
-      x.judgedNow !== y.judgedNow ||
-      !sameBuckets(x.buckets, y.buckets)
-    )
-      return false;
-  }
-  return true;
+  /** Arrival order (`Governor.#bank`: the youngest member of a knot is refused). */
+  readonly seq: number;
+  /** At the head of the admissions: session requests served past it (`SESSION_BYPASS_LIMIT`). */
+  bypassed: number;
+  /** Session tier: times a younger session request was served past it (aging). */
+  passed: number;
+  /** At the head of the admissions: writer turns completed while it waited (`WRITER_TURN_LIMIT`). */
+  turns: number;
 }
 
 /** A growth observer (Governor.observeGrowth) tried to change grant or governor state. */
@@ -1011,7 +1229,12 @@ function observeHoldings(grant: GrantImpl): void {
   });
 }
 
+/** Serial numbers of grants (`GrantImpl.serial`): never reused. */
+let grantSerials = 0;
+
 class GrantImpl implements Grant {
+  /** Its identity as a number (the knot check's inputs, `Governor.#knotInputs`). */
+  readonly serial = ++grantSerials;
   group: readonly GrantImpl[] | null = null;
   /** A grant carved from held credit returns its bytes there while that credit is open. */
   parent: GrantImpl | null = null;
@@ -1176,13 +1399,15 @@ class GrantImpl implements Grant {
 export interface GrantEvent {
   readonly label: string;
   /** The queue it was served from, or the synchronous fast path that granted it. */
-  readonly source: "loan" | "read" | "holder" | "admission" | "tryAdmit" | "grow" | "charge";
+  readonly source:
+    "loan" | "read" | "holder" | "session" | "admission" | "tryAdmit" | "grow" | "charge";
   readonly bytes: number;
   /** Requests still queued in each class at that moment, this one excluded. */
   readonly queued: {
     readonly loans: number;
     readonly reads: number;
     readonly holders: number;
+    readonly session: number;
     readonly admissions: number;
   };
 }
@@ -1271,6 +1496,22 @@ export class Governor implements MemoryGovernor {
    */
   static stallAfterMs: number | null = null;
   /**
+   * Test and benchmark observation only (null in production): how often the knot check found
+   * its inputs unchanged and skipped the safety order (`hits`), and how often it ran the order
+   * (`misses`: an input changed, or nothing was cached).
+   */
+  static knotCacheStats: {
+    hits: number;
+    misses: number;
+    /** Checks decided by the ledger: everyone fits beside everything kept (`#allFit`). */
+    fits?: number;
+    /** Members read into the ledger again (new or changed), over those checks. */
+    rejudged?: number;
+    /** Checks decided by the order over the members left once those that fit are served
+     * (`#rest`). */
+    rest?: number;
+  } | null = null;
+  /**
    * Test builds only: called after every change to the holdings (its `held` credit, which
    * includes any outstanding reserve loan) of a grant created while this is set, by `delta` bytes:
    * growth, transfers, carving, releases, loans and close all pass here. Suites install it before the grants they
@@ -1302,6 +1543,7 @@ export class Governor implements MemoryGovernor {
         loans: this.#loans.length,
         reads: this.#reads.length,
         holders: this.#holders.length,
+        session: this.#session.length,
         admissions: this.#admissions.length,
       },
     };
@@ -1315,8 +1557,6 @@ export class Governor implements MemoryGovernor {
   /** Counts governor progress for `stallAfterMs`: credit taken or returned, requests queued,
    * served or withdrawn. */
   #progress = 0;
-  /** The last walk shared by every request behind all holders (`BoundMemo`). */
-  #lastWalk: HolderWalk | null = null;
   /** Counts holders' activity on held grants for `stallAfterMs`: allocations, frees and credit
    * moved between grants or into a cache. A holder working inside memory it was granted is
    * progress: a waiter has stalled only if no grant anywhere changed during the window. */
@@ -1347,8 +1587,7 @@ export class Governor implements MemoryGovernor {
     return chain;
   }
 
-  /** The checked holder-chain invariant (GOVERNOR-WAIT-POLICY point 6), and, in test builds, that
-   * holder growth reports what it keeps (`REQUIRE_HOLDER_REPORTS`). */
+  /** The checked holder-chain invariant (GOVERNOR-WAIT-POLICY point 6). */
   #checkHolder(
     options: {
       readonly label: string;
@@ -1381,934 +1620,557 @@ export class Governor implements MemoryGovernor {
       );
   }
 
-  /**
-   * Has no side effects: a holder callback (`returns`, `owner.retained`) that throws here counts
-   * that holder as one that named nothing (conservative); the drain refuses it, typed.
-   */
   servableNow(own: WaitingHoldings, includesProgress = false, unasked = false): number {
-    return this.#servable(own, includesProgress, unasked, null, this.#holderSnapshot(false));
+    // The caller's own callbacks: a throw is its own error, typed (#71 r4 H2).
+    const guarded = guardedHoldings(own);
+    if ("fault" in guarded) throw callbackFault("servableNow", guarded.callback, guarded.fault);
+    const self: Member = {
+      request: null,
+      holdings: guarded.holdings,
+      demand: Infinity,
+      whole: includesProgress,
+      unasked,
+      tier: TIER_SESSION,
+      seq: Infinity,
+    };
+    // No side effects: a throwing callback counts as naming nothing, and only the drain refuses.
+    const faulted: Request[] = [];
+    const members = this.#members(false, faulted);
+    const { state, jobsLeft } = this.#bank([...members, self], false, faulted);
+    const most = roomMost(this, state, includesProgress);
+    // Behind maintenance that never fits beside it: nothing it asks can be served.
+    return jobsLeft > 0 ? Math.min(0, most) : most;
   }
 
   /**
-   * The queued holders as `#servable` reads them, once per pass over the waiting statements
-   * (#71 r3: reading every holder's callbacks again for each waiter cost the drain ten times
-   * more). `refuse`: a throwing callback refuses its holder (typed), as in the drain; else it
-   * counts as naming nothing.
+   * Every waiting request that carries its statement's holdings (`NativeGrantGroupOptions
+   * .holdings`) and has no reclaim pending, as a member of the safety order (`#bank`). Its own
+   * spillable grants count only once a reclaim was asked of them (`unasked`).
    */
-  #holderSnapshot(refuse: boolean): HolderSnapshot {
-    const holders: HolderView[] = [];
-    const ownerGrantLists = new Map<LentHoldings, readonly Grant[]>();
-    for (const request of [...this.#holders]) {
-      if (!this.#holders.includes(request)) continue;
-      let returns: readonly WorkReturn[] | null = null;
-      if (request.returns !== undefined)
-        try {
-          returns = request.returns();
-        } catch (error) {
-          if (refuse) {
-            this.#refuseFaulted(request, error, "returns");
-            continue;
-          }
+  #members(refuse = true, faulted?: Request[]): Member[] {
+    const members: Member[] = [];
+    for (const [queue, tier] of [
+      [this.#holders, TIER_MAINTENANCE],
+      [this.#session, TIER_SESSION],
+      [this.#admissions, TIER_ADMISSION],
+    ] as const)
+      for (const request of [...queue]) {
+        if (request.holdings === null || request.pending.size > 0) continue;
+        const raw = this.#holdingsOf(request, refuse);
+        const guarded = raw === null ? null : guardedHoldings(raw);
+        if (guarded === null || "fault" in guarded) {
+          // Refused (the drain), or, in `servableNow` (no side effects), a holder that reports
+          // nothing (#71 r5 X5): its credit is nobody's named credit (`#bank`'s `faulted`).
+          if (refuse && guarded !== null)
+            this.#refuseFaulted(request, guarded.fault, guarded.callback);
+          else if (!refuse && tier === TIER_MAINTENANCE) faulted?.push(request);
+          continue;
         }
-      // Its own owner, else its chain's (`HolderChain.holdings`).
-      let owner: LentHoldings | null = request.owner ?? null;
-      if (owner === null && request.chain?.holdings !== undefined)
-        try {
-          owner = request.chain.holdings();
-        } catch (error) {
-          if (refuse) {
-            this.#refuseFaulted(request, error, "holder chain's holdings");
-            continue;
-          }
-        }
-      // What its statement keeps while it waits (a range cursor's, a native root's, a
-      // migration's statement): kept until it is served (#71 r4).
-      let keeps: HolderView["keeps"] = null;
-      let unknown = false;
-      if (request.holdings !== null) {
-        const holdings = this.#holdingsOf(request, refuse);
-        if (holdings === null) {
-          if (refuse) continue;
-        } else {
-          let pin: PinEntry | null = null;
-          let input = 0;
-          try {
-            pin = pinEntry(holdings);
-            input = Math.max(0, holdings.retainedInput?.() ?? 0);
-          } catch (error) {
-            if (refuse) {
-              this.#refuseFaulted(request, error, "pinned");
-              continue;
-            }
-            // What it keeps is unknown (#71 r6 P3): it counts as naming nothing, never as 0.
-            unknown = true;
-          }
-          keeps = {
-            grants: holdings.grants.filter((grant) => this.#open(grant)),
-            pin,
-            input,
-          };
-          // Its lent owner (the writer whose turn its statement holds) counts as its owner.
-          if (owner === null && holdings.lent !== undefined) owner = holdings.lent;
-        }
+        const holdings = guarded.holdings;
+        const named = this.#returnsOf(request, refuse);
+        // Its `returns` threw: refused in the drain (`#returnsOf`); it left its queue.
+        if (refuse && !queue.includes(request)) continue;
+        members.push({
+          request,
+          holdings,
+          demand: request.bytes,
+          whole: request.includesProgress,
+          unasked: request.asked.size === 0,
+          // A keeper still in the admissions queue (promotion waits for an empty maintenance
+          // tier) is judged as the session tier: the drain promotes it before it serves any
+          // statement (#77 r3 review finding 1: judged after every session member, it was refused
+          // 53200 although the drain served everyone).
+          tier: tier === TIER_ADMISSION && this.#keeps(holdings) ? TIER_SESSION : tier,
+          seq: request.seq,
+          ...(named === null || named.length === 0
+            ? {}
+            : { named: named.map(({ grant }) => grant) }),
+        });
       }
-      // Its owner's grants must be readable: a throw refuses the holder (typed), and in
-      // `servableNow` it names no owner.
+    return members;
+  }
+
+  /**
+   * The safety order (a banker's, GOVERNOR-WAIT-POLICY point 5) over waiting statements and the
+   * maintenance tier's own work, from the state they could reach: every finite holder released,
+   * and held only the lifetime holdings and what each waiting statement keeps (its grants, its
+   * snapshots' pins, the lent writer's holdings beyond them), each object once. Repeatedly, any
+   * member that fits by the drain's room rule (`roomShortfall`) is served and finishes: a
+   * statement returns what it keeps (a lent owner's holdings with the last statement that keeps
+   * them), and maintenance work returns the lent credit it names (`returns`, each grant once).
+   * The tiers are served as the drain serves them: a session or admission member only once no
+   * maintenance remains, an admission member only once no session member remains; within a tier
+   * in any order (the drain scans). What is never reached is `blocked`: a knot no finite holder's
+   * release can untie. A few members, each looked at until none moves: bounded by members².
+   */
+  #bank(
+    members: readonly Member[],
+    refuse = true,
+    /** Holders whose holdings threw (`servableNow`): jobs that report nothing. */
+    faulted: readonly Request[] = [],
+    /**
+     * The knot check only asks whether anything is blocked: when every job and every member fits
+     * beside everything the members and jobs keep at once, nothing is, in any order, and the
+     * order stops there (its `state` is then that state, not the one after everyone finished).
+     */
+    knotOnly = false,
+    /**
+     * Without the shortcuts `LentHoldings.retained`'s contract allows (a sweep judged against its
+     * opening state; the all-fit stop): the state read again after every member that leaves. Test
+     * builds check the shortcuts against it (`VERIFY_KNOT_CACHE`).
+     */
+    eager = false,
+  ): {
+    state: RoomState;
+    blocked: Member[];
+    jobsLeft: number;
+    /** Jobs whose owner's figure threw were refused here (`refuse`): `blocked` is stale. */
+    refusedJobs: boolean;
+  } {
+    const live = new Set(members);
+    const jobs = new Set(this.#holders.filter((request) => request.holdings === null));
+    // A holder whose holdings threw (`servableNow`): counted as a job, by what else it reports.
+    for (const request of faulted) jobs.add(request);
+    // What each queued job holds while it waits and returns once served (`returns`), and its
+    // owner (its own, or its chain's), read once. A job that names neither holds credit nobody
+    // named (#71 r3 P2).
+    const returnsOf = new Map<Request, readonly WorkReturn[] | null>();
+    const ownerOfJob = new Map<Request, LentHoldings>();
+    for (const job of jobs) {
+      returnsOf.set(job, this.#returnsOf(job, refuse));
+      const owner = this.#ownerOf(job, refuse);
       if (owner !== null)
         try {
-          if (!ownerGrantLists.has(owner)) ownerGrantLists.set(owner, owner.grants);
-        } catch (error) {
-          if (refuse) {
-            this.#refuseFaulted(request, error, "owner grants");
+          owner.retained(0);
+          ownerOfJob.set(job, owner);
+        } catch (fault) {
+          // Its owner's figure throws (#71 r4 H1): refused in the drain; counted as naming
+          // nothing in `servableNow`.
+          if (refuse) this.#refuseFaulted(job, fault, "owner retained");
+        }
+      // Refused for a throwing callback: it left its queue.
+      if (!this.#holders.includes(job)) jobs.delete(job);
+    }
+    // A job that reports nothing of its own (no `returns`, no own `owner`; its chain's owner does
+    // not say what it holds) holds credit nobody named (#71 r4 P1): served in this order only once
+    // it fits beside what is held now. The drain serves the maintenance tier work-conserving, so
+    // one still queued does not fit now: it stays, and nothing below it is reached (#71 r4 E2:
+    // judging the other jobs beside what is held now too decides nothing more).
+    const unnamedJob = (job: Request) => returnsOf.get(job) === null && job.owner === undefined;
+    // What is held now, less the members' own spillable grants whose reclaim is not asked yet:
+    // that reclaim returns them (#71 r4 F1).
+    let ownSpillable = 0;
+    const spillableSeen = new Set<Grant>();
+    for (const member of live)
+      if (member.unasked)
+        for (const grant of member.holdings.grants)
+          if (
+            grant instanceof GrantImpl &&
+            grant.governor === this &&
+            !grant.closed &&
+            grant.spillable &&
+            !spillableSeen.has(grant)
+          ) {
+            spillableSeen.add(grant);
+            ownSpillable += grant.held;
+          }
+    const now = { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
+    // Of each grant, the most any served job returns (never the sum: two jobs naming one account
+    // return it once).
+    const credited = new Map<Grant, number>();
+    const open = (grant: Grant): grant is GrantImpl =>
+      grant instanceof GrantImpl && grant.governor === this && !grant.closed;
+    // What the live members keep, kept as running totals: a member leaving updates them, so
+    // judging a member costs a few objects, not a walk over every member (#77 review P2).
+    // Grants each object once (counted per member that keeps it).
+    const grantRefs = new Map<GrantImpl, number>();
+    let grantsUsed = 0,
+      grantsLoaned = 0;
+    // Pins: a member reporting a figure (`pinned`) adds its own; one reporting by identity
+    // (`pins`) joins its space's union (recomputed only when that space's members change).
+    let plainPins = 0;
+    const unions = new Map<
+      PinSpace,
+      { readonly members: Map<Member, PinSet>; value: number | null }
+    >();
+    // Owners, each once by its one figure (`retained`): lent to live members, or held by queued
+    // jobs only until its last job is served (#71 r3 P1). Which pins leave its figure: `state`.
+    interface OwnerEntry {
+      readonly owner: LentHoldings;
+      /** Live members lent it. */
+      readonly members: Set<Member>;
+      /** Queued jobs holding it. */
+      jobs: number;
+    }
+    const owners = new Map<unknown, OwnerEntry>();
+    const retainedBy = new Map<LentHoldings, Map<number, number>>();
+    const figureFaults = new Map<LentHoldings, unknown>();
+    // Owners whose placement cannot be counted (`placementFault`: the contract broken in test
+    // builds, or `retainedIn` threw): the grants members keep of each, and the error; counted
+    // unplaced meanwhile, then refused or thrown below.
+    const placementFaults = new Map<
+      unknown,
+      { readonly error: unknown; readonly kept: readonly Grant[] }
+    >();
+    const retainedAt = (owner: LentHoldings, pin: number) => {
+      let byPin = retainedBy.get(owner);
+      if (byPin === undefined) retainedBy.set(owner, (byPin = new Map<number, number>()));
+      let bytes = byPin.get(pin);
+      if (bytes === undefined) {
+        let figure: number;
+        try {
+          figure = retainedOf(owner, pin);
+        } catch (fault) {
+          // A broken contract is a test-build invariant, never a refusal.
+          if (fault instanceof OwnerFigureContractError) throw fault;
+          // Probed at 0 when its job joined; a throw at the pins in it keeps everything it holds
+          // here (never a larger bound), and the drain refuses its queued jobs, typed (#71 r6
+          // P3: a figure that throws only at a waiter's pin is no answer).
+          figure = owner.grants.reduce((sum, grant) => sum + grant.held, 0);
+          if (!figureFaults.has(owner)) figureFaults.set(owner, fault);
+        }
+        byPin.set(pin, (bytes = Math.max(0, figure)));
+      }
+      return bytes;
+    };
+    // The state is read for each member judged, and changes only when a member joins or leaves
+    // or a job is served (`state`): kept until then.
+    let stateCache: RoomState | null = null;
+    const counted = new Map<Member, readonly GrantImpl[]>();
+    // The pins that lie in each owner (#71 r5 X1), kept as running totals as members join and
+    // leave: a member's in the owner it lends. A figure pin of a statement that lends none lies in
+    // no owner the order can name: it counts on its own (#77 r3: placed in the one owner counted,
+    // it hid that owner's account when the pin lay in an owner no waiter names, and a knot went
+    // unrefused). Engine statements pin by identity (their space's owner). Pins in a union are
+    // added in `state`, from the unions' values.
+    const plainPinsIn = new Map<unknown, number>();
+    const attribute = (member: Member, bytes: number) => {
+      if (bytes === 0) return;
+      const lent = member.holdings.lent;
+      if (lent !== undefined) {
+        const key = ownerKey(lent);
+        plainPinsIn.set(key, (plainPinsIn.get(key) ?? 0) + bytes);
+      }
+    };
+    const plainOf = new Map<Member, number>();
+    // Retained input outside any grant and any snapshot (a portable load's): each member's own,
+    // in no owner, until it leaves (#71 r8).
+    let inputs = 0;
+    const inputOf = new Map<Member, number>();
+    const join = (member: Member) => {
+      stateCache = null;
+      const input = Math.max(0, member.holdings.retainedInput?.() ?? 0);
+      inputOf.set(member, input);
+      inputs += input;
+      const grants: GrantImpl[] = [];
+      for (const grant of member.holdings.grants)
+        if (
+          open(grant) &&
+          !(member.unasked && grant.spillable) &&
+          // Idle credit is not kept: the drain lets any request adopt it.
+          !this.#idleCredit.has(grant)
+        )
+          grants.push(grant);
+      // What its own work names in `returns` and its own lent owner does not cover: it holds
+      // that until it is served, each grant once whatever role names it (#71 r9). Another
+      // owner's account it names leaves that owner's figure meanwhile (`computeState`).
+      const own = member.holdings.lent?.grants;
+      for (const grant of member.named ?? [])
+        if (open(grant) && !this.#idleCredit.has(grant) && !(own?.includes(grant) ?? false))
+          grants.push(grant);
+      counted.set(member, grants);
+      for (const [i, grant] of grants.entries()) {
+        // Each grant once per member (a member's few grants: no set to build).
+        if (grants.indexOf(grant) !== i) continue;
+        const refs = grantRefs.get(grant) ?? 0;
+        grantRefs.set(grant, refs + 1);
+        if (refs === 0) {
+          grantsUsed += grant.held;
+          grantsLoaned += grant.loan;
+        }
+      }
+      const set = member.holdings.pins?.();
+      if (set === undefined) {
+        const pinned = member.holdings.pinned?.() ?? 0;
+        plainPins += pinned;
+        plainOf.set(member, pinned);
+        attribute(member, pinned);
+      } else {
+        let union = unions.get(set.space);
+        if (union === undefined)
+          unions.set(set.space, (union = { members: new Map(), value: null }));
+        union.members.set(member, set);
+        union.value = null;
+      }
+      const owner = member.holdings.lent;
+      if (owner !== undefined) {
+        const key = ownerKey(owner);
+        let entry = owners.get(key);
+        if (entry === undefined) owners.set(key, (entry = { owner, members: new Set(), jobs: 0 }));
+        entry.members.add(member);
+      }
+    };
+    const leave = (member: Member) => {
+      stateCache = null;
+      inputs -= inputOf.get(member) ?? 0;
+      inputOf.delete(member);
+      attribute(member, -(plainOf.get(member) ?? 0));
+      const kept = counted.get(member) ?? [];
+      for (const [i, grant] of kept.entries()) {
+        if (kept.indexOf(grant) !== i) continue;
+        const refs = (grantRefs.get(grant) ?? 1) - 1;
+        if (refs > 0) grantRefs.set(grant, refs);
+        else {
+          grantRefs.delete(grant);
+          grantsUsed -= grant.held;
+          grantsLoaned -= grant.loan;
+        }
+      }
+      plainPins -= plainOf.get(member) ?? 0;
+      for (const [key, union] of unions)
+        if (union.members.delete(member)) {
+          union.value = null;
+          if (union.members.size === 0) unions.delete(key);
+        }
+      for (const [key, entry] of owners) {
+        if (entry.members.delete(member) && entry.members.size === 0 && entry.jobs === 0)
+          owners.delete(key);
+      }
+    };
+    for (const member of live) join(member);
+    // Queued jobs' owners (each once, with any live member that is lent it).
+    for (const owner of ownerOfJob.values()) {
+      const key = ownerKey(owner);
+      let entry = owners.get(key);
+      if (entry === undefined) owners.set(key, (entry = { owner, members: new Set(), jobs: 0 }));
+      entry.jobs += 1;
+    }
+    const entryOf = (owner: LentHoldings) => owners.get(ownerKey(owner));
+    let jobsHeld: { used: number; loaned: number } | null = null;
+    const state = (): RoomState => (stateCache ??= computeState());
+    const computeState = (): RoomState => {
+      let used = this.permanentBytes + grantsUsed + plainPins + inputs,
+        loaned = grantsLoaned;
+      for (const [space, union] of unions) {
+        union.value ??= unionValue(space, [...union.members.values()]);
+        used += union.value;
+      }
+      const lentGrants = new Set<Grant>();
+      // Where each pin lies (`plainPinsIn`, `unionIn`): a member's figure pin in the owner it
+      // lends (`LentHoldings.retained`: its grants "hold too" what the statement's snapshots pin);
+      // a figure pin of a member that lends none counts on its own, in no owner (#77 r3: placed
+      // in the one owner counted, it hid that owner's account when it lay elsewhere); pins by
+      // identity in the owner of their space (`LentHoldings.pins`), else in none, never in
+      // another space's owner (#71 r6). Each owner's figure leaves out the pins counted in it, so
+      // each counts once; a member that leaves takes its pin out of both (#71 r5 X1).
+      let unionIn: Map<unknown, number> | null = null;
+      if (unions.size > 0) {
+        unionIn = new Map();
+        for (const [space, union] of unions)
+          for (const entry of owners.values())
+            if (entry.owner.pins === space) {
+              const key = ownerKey(entry.owner);
+              unionIn.set(key, (unionIn.get(key) ?? 0) + (union.value ?? 0));
+              break;
+            }
+      }
+      for (const entry of owners.values()) {
+        const key = ownerKey(entry.owner);
+        const pins = (plainPinsIn.get(key) ?? 0) + (unionIn?.get(key) ?? 0);
+        let loans = 0,
+          outside = 0,
+          credit = 0;
+        const keptHere: Grant[] = [];
+        for (const grant of new Set(entry.owner.grants)) {
+          lentGrants.add(grant);
+          // A grant a live member holds is counted with it, whole (the #77 r3 review's finding
+          // 10: a statement's own grant an owner lists counted twice), its loans as its own (#71
+          // r11 review P1). The owner's figure counts beside such grants: less its share in them
+          // when it places it (`retainedIn`), else as far as its other open grants hold it (#71
+          // r10 review P1 3: taken out of them, it counted room that never came back), less what
+          // served maintenance returned of them.
+          if (!open(grant)) continue;
+          if (grantRefs.has(grant)) {
+            keptHere.push(grant);
             continue;
           }
-          owner = null;
-          unknown = true;
+          outside += grant.held;
+          credit += credited.get(grant) ?? 0;
+          loans += grant.loan;
         }
-      // Its holdings threw (`servableNow`, refuse off): it reports nothing either (#71 r5 X5).
-      const nameless =
-        unknown || (returns === null && request.owner === undefined && keeps === null);
-      holders.push({ request, returns, owner, keeps, nameless });
-    }
-    const ownerGrants = new Set<Grant>();
-    for (const list of ownerGrantLists.values()) for (const grant of list) ownerGrants.add(grant);
-    // Grants named by queued holders that no owner covers, with the number of holders holding each.
-    const named = new Map<Grant, number>();
-    for (const { returns } of holders)
-      for (const { grant } of returns ?? [])
-        if (!ownerGrants.has(grant)) named.set(grant, (named.get(grant) ?? 0) + 1);
-    const covered = new Set<Grant>([...named.keys(), ...ownerGrants]);
-    for (const { keeps } of holders) for (const grant of keeps?.grants ?? []) covered.add(grant);
-    const index = new Map(holders.map((view, at) => [view.request, at]));
-    return {
-      holders,
-      index,
-      named,
-      ownerGrants: ownerGrantLists,
-      covered,
-      figure: { owner: null, pinned: 0, value: 0 },
-      walks: new Map(),
-      lentWalks: new Map(),
-      refuse,
+        let share: number | null = null;
+        try {
+          share = placedShare(entry.owner, keptHere, pins, "the safety order", outside);
+        } catch (error) {
+          // `placedShare` throws only these: the contract broken, or the placement's own fault.
+          placementFaults.set(key, { error, kept: keptHere });
+        }
+        const kept = Math.max(
+          0,
+          keptBeside(retainedAt(entry.owner, pins), share, outside) - credit,
+        );
+        used += kept;
+        // Loans inside lent grants are loans: the drain leaves them out of the ordinary limit.
+        loaned += Math.min(loans, kept);
+      }
+      // What queued maintenance holds while it waits (hold-and-wait), whoever the statement is:
+      // kept until the last queued job holding it is served, less what served jobs returned.
+      // Read again only when a member leaves, a job is served or an owner goes.
+      if (jobsHeld === null) {
+        const held = new Set<GrantImpl>();
+        for (const job of jobs)
+          for (const { grant } of returnsOf.get(job) ?? [])
+            if (open(grant) && !grantRefs.has(grant) && !lentGrants.has(grant)) held.add(grant);
+        jobsHeld = { used: 0, loaned: 0 };
+        for (const grant of held) {
+          jobsHeld.used += Math.max(0, grant.held - (credited.get(grant) ?? 0));
+          jobsHeld.loaned += grant.loan;
+        }
+      }
+      return { used: used + jobsHeld.used, loaned: loaned + jobsHeld.loaned, idle: 0 };
     };
-  }
-
-  /**
-   * `servableNow` for `request` (null: a request not queued yet, behind every queued holder).
-   * One pass over the holder growth queued ahead of it, in the drain's order and by the drain's
-   * room rule (`roomShortfall`), from the state the statement could reach: every finite holder
-   * released, and only the lifetime holdings and what the statement keeps still held.
-   *
-   * An owner's holdings (lent to the statement, or held by its queued growth: `owner`) count once,
-   * by the one figure the owner gives, `retained(pinned)`: its grants beyond its registered
-   * lifetime holding and beyond the pins inside them, the loans inside it as loans, with the pins
-   * themselves counted by identity (`#walk`). A served holder's work returns what it names of
-   * them; once the last queued holder of an owner the statement does not hold the turn of is
-   * served, the rest is free but the pins still in it. A queued holder that names neither
-   * `returns` nor `owner` holds credit nobody named: nothing behind it counts until it fits
-   * beside what is held now (#71 r3 P2; a statement may be refused that would have been served,
-   * never left waiting).
-   */
-  #servable(
-    own: WaitingHoldings,
-    includesProgress: boolean,
-    unasked: boolean,
-    request: Request | null,
-    snapshot: HolderSnapshot,
-  ): number {
-    let ownUsed = 0,
-      ownLoaned = 0,
-      ownSpillable = 0;
-    const grants = own.grants;
-    for (let i = 0; i < grants.length; i++) {
-      const grant = grants[i];
-      // Each grant once (a statement's few grants: no set to build).
-      if (grant === undefined || grants.indexOf(grant) !== i) continue;
-      if (this.#open(grant) && !this.#idleCredit.has(grant)) {
-        // Its spillable grants count once their reclaim was asked (`unasked`): until then that
-        // reclaim would return them, here and beside what is held now (#71 r4 F1).
-        if (unasked && grant.spillable) {
-          ownSpillable += grant.held;
-          continue;
-        }
-        ownUsed += grant.held;
-        ownLoaned += grant.loan;
-      }
-    }
-    // The statement's own callbacks, guarded as every other (#71 r4 H2): a throw is this
-    // request's typed refusal (`GovernorCallbackError`), never an escape through the drain.
-    // Its pin, read into locals (#71 r9 perf: an entry object per waiter per pass was most of the
-    // drain's garbage); an entry is built only where a walk or a union needs one.
-    let pinSet: PinSet | null = null,
-      pinBytes: number;
-    try {
-      if (own.pins !== undefined) {
-        pinSet = own.pins();
-        pinBytes = pinSet.space.union([pinSet]);
-      } else pinBytes = own.pinned?.() ?? 0;
-      // Retained input outside any grant and any snapshot: its own, in no owner.
-      ownUsed += Math.max(0, own.retainedInput?.() ?? 0);
-    } catch (error) {
-      throw callbackFault(request?.label ?? "servableNow", "pinned", error);
-    }
-    // A statement lending an owner, with no queued holder and no named grant (a query inside a
-    // writable transaction waiting beside finite work alone): the walk has no step, and its total
-    // is the lent owner's bucket and the pin (#71 r10 perf). One lending none keeps the shared walk
-    // and its memoized bound. Test builds walk too and compare.
-    if (own.lent !== undefined && snapshot.holders.length === 0 && snapshot.named.size === 0) {
-      const entry = pinBytes > 0 ? { set: pinSet, bytes: pinBytes } : null;
-      const quiet = this.#quietTotals(snapshot, entry, own.lent, grants, request);
-      if (VERIFY_BOUND_MEMO) {
-        const walked = this.#walk(snapshot, entry, own.lent, grants, request);
-        // Compared and reported as counted bytes (used less loaned): a loan counted on one side
-        // only shows there.
-        if (walked.used !== quiet.used || walked.loaned !== quiet.loaned)
-          throw new StaleBoundError(
-            request?.label ?? "servableNow",
-            quiet.used - quiet.loaned,
-            walked.used - walked.loaned,
-          );
-      }
-      return this.#most(
-        { used: quiet.used + ownUsed, loaned: quiet.loaned + ownLoaned, idle: 0 },
-        includesProgress,
-      );
-    }
-    // Without a lent owner, and keeping no grant a queued holder names, a statement only adds its
-    // own grants and its pin to the one walk of the queue: walked once per pass, without its pin.
-    // Its pin enters one bucket (`#walk`), so each step changes by that bucket's difference: one
-    // union and one figure per live set of that bucket's pins, not a walk (#71 r4 and r5 perf).
-    let walk: HolderWalk | null = null;
-    let shared = false;
-    let covered = false;
-    for (const grant of grants)
-      if (snapshot.covered.has(grant)) {
-        covered = true;
-        break;
-      }
-    // A statement lending an owner shares the walk of every statement lending that owner (one
-    // object while its holdings are: the engine's writer), unless it keeps one of the owner's own
-    // grants (#71 r10 perf: 100 queries in writable transactions each walked on every drain).
-    const lent = own.lent;
-    let ownInLent = false;
-    if (lent !== undefined)
-      for (const grant of grants)
-        if (grantsOf(lent, request?.label ?? "servableNow").includes(grant)) {
-          ownInLent = true;
+    // Members of each tier still live: a tier is reached once every tier above it is empty.
+    const tiers = [0, 0, 0];
+    for (const member of live) tiers[member.tier] = (tiers[member.tier] ?? 0) + 1;
+    const reached = (tier: number) => {
+      if (tier > TIER_MAINTENANCE && jobs.size > 0) return false;
+      for (let above = 0; above < tier; above++) if ((tiers[above] ?? 0) > 0) return false;
+      return true;
+    };
+    // Everyone fits beside everything kept at once (`knotOnly`): no knot, whatever the order
+    // (#77 r3 review perf: the common case, decided without serving anyone).
+    // Reading the state reads owners' figures, and may record one that throws (`figureFaults`):
+    // asked again after, never stopping on a state that leaves a fault unrefused.
+    const faultless = () => figureFaults.size === 0 && placementFaults.size === 0;
+    if (knotOnly && !eager && faultless()) {
+      const full = state();
+      let all = faultless();
+      for (const job of jobs)
+        if (
+          roomShortfall(this, full, job.bytes, job.includesProgress) > 0 ||
+          (unnamedJob(job) && roomShortfall(this, now, job.bytes, job.includesProgress) > 0)
+        ) {
+          all = false;
           break;
         }
-    if (!covered && !ownInLent) {
-      // Only queued holders have a place in the holder walk; every other request is behind all.
-      const at = request?.chain === undefined ? -1 : (snapshot.index.get(request) ?? -1);
-      let walks = snapshot.walks;
-      if (lent !== undefined) {
-        const byOwner = snapshot.lentWalks.get(lent);
-        if (byOwner === undefined)
-          snapshot.lentWalks.set(lent, (walks = new Map<number, HolderWalk>()));
-        else walks = byOwner;
-      }
-      let known = walks.get(at);
-      if (known === undefined) {
-        known = this.#walk(snapshot, null, lent, [], request);
-        // The walk every request behind all holders shares: the last pass's when equal by value,
-        // so a waiter's memoized bound (`BoundMemo`) is found by identity.
-        if (at === -1 && lent === undefined) {
-          const last = this.#lastWalk;
-          if (last !== null && sameWalk(last, known)) known = last;
-          else this.#lastWalk = known;
-        }
-        walks.set(at, known);
-      }
-      walk = known;
-      shared = true;
-    }
-    // The pin's bucket in a shared walk, and its union and its owner's figure per live set of
-    // the bucket's holder pins (`BucketState.from`), read before any step so a throw is seen
-    // first (#71 r7 perf: no map, no closure, no object per step).
-    let b = -1,
-      loans = 0;
-    let unions: number[] | null = null,
-      figures: number[] | null = null;
-    // No holder pin in its bucket (the common case): one union, this pin, and one figure.
-    let single = false,
-      singleUnion = 0,
-      singleFigure = 0;
-    // A set that keeps nothing alone adds nothing to a union (each space's union is monotone).
-    const hasPin = pinBytes > 0;
-    if (walk !== null && hasPin) {
-      const loose = walk.bins.length - 1;
-      // By identity: in its space's owner, else in none (never in another space's owner). A
-      // figure lies in the lent owner (the walk's first bucket), else in the one owner counted,
-      // else in none.
-      b =
-        pinSet === null
-          ? lent !== undefined
-            ? 0
-            : (walk.only ?? loose)
-          : (walk.bySpace.get(pinSet.space) ?? loose);
-      const bin = walk.bins[b];
-      if (bin === undefined) shared = false;
-      else if (bin.pins.length === 0) {
-        loans = bin.loans;
-        const owner = bin.owner;
-        single = true;
-        singleUnion = pinBytes;
-        let live = false;
-        for (let i = 0; i <= walk.steps.length && !live; i++)
-          live =
-            (i < walk.steps.length ? walk.steps[i]?.buckets[b] : walk.buckets[b])?.live === true;
-        if (owner !== null && live) {
-          const value = this.#figure(snapshot, owner, singleUnion);
-          if (typeof value !== "number") shared = false;
-          else singleFigure = value;
-        }
-      } else {
-        loans = bin.loans;
-        const owner = bin.owner;
-        unions = [];
-        figures = [];
-        for (let i = 0; i <= walk.steps.length && shared; i++) {
-          const state = i < walk.steps.length ? walk.steps[i]?.buckets[b] : walk.buckets[b];
-          if (state === undefined || unions[state.from] !== undefined) continue;
-          const union =
-            bin.pins.length === 0
-              ? pinBytes
-              : unionOf(bin.pins, state.from, { set: pinSet, bytes: pinBytes });
-          let figure = 0;
-          if (owner !== null && state.live) {
-            const value = this.#figure(snapshot, owner, union);
-            // A figure that threw at this statement's pin: the walk with its pin reads it.
-            if (typeof value !== "number") shared = false;
-            else figure = value;
+      if (all)
+        for (const member of live)
+          if (roomShortfall(this, full, member.demand, member.whole) > 0) {
+            all = false;
+            break;
           }
-          unions[state.from] = union;
-          figures[state.from] = figure;
-        }
-      }
+      if (all && faultless()) return { state: full, blocked: [], jobsLeft: 0, refusedJobs: false };
     }
-    if (walk === null || !shared) {
-      walk = this.#walk(
-        snapshot,
-        hasPin ? { set: pinSet, bytes: pinBytes } : null,
-        own.lent,
-        grants,
-        request,
-      );
-      b = -1;
-    }
-    // Every input unchanged since its last pass: its last bound (#71 r9 perf). Only on the walk
-    // shared by every request behind all holders, with its pin alone in its bucket or none, and
-    // no step judged beside what is held now (that changes with every grant: not kept).
-    const memoizable =
-      request !== null && shared && walk === this.#lastWalk && !walk.judged && (b < 0 || single);
-    // A memo hit in test builds: computed again below, and the full walk checked as on a miss
-    // (#71 r10 review P3: the hit returned before the full walk).
-    let hit: number | undefined;
-    if (memoizable) {
-      const memo = request.bound;
-      if (
-        memo !== null &&
-        memo.walk === walk &&
-        memo.bucket === b &&
-        memo.single === single &&
-        memo.union === singleUnion &&
-        memo.figure === singleFigure &&
-        memo.ownUsed === ownUsed &&
-        memo.ownLoaned === ownLoaned &&
-        memo.ownSpillable === ownSpillable &&
-        memo.includesProgress === includesProgress &&
-        memo.capBytes === this.capBytes
-      ) {
-        if (!VERIFY_BOUND_MEMO) return memo.most;
-        hit = memo.most;
-      }
-    }
-    const most = this.#stepBound(
-      walk,
-      b,
-      single,
-      singleUnion,
-      singleFigure,
-      loans,
-      unions,
-      figures,
-      ownUsed,
-      ownLoaned,
-      ownSpillable,
-      includesProgress,
-    );
-    if (hit !== undefined && request !== null && hit !== most)
-      throw new StaleBoundError(request.label, hit, most);
-    if (memoizable)
-      request.bound = {
-        walk,
-        bucket: b,
-        single,
-        union: singleUnion,
-        figure: singleFigure,
-        ownUsed,
-        ownLoaned,
-        ownSpillable,
-        includesProgress,
-        capBytes: this.capBytes,
-        most,
-      };
-    // Test builds walk with the statement's pin and grants too: a shared walk (its pin added to one
-    // bucket) gives the bound of the walk it stands for, or throws.
-    if (VERIFY_BOUND_MEMO && shared) {
-      const full = this.#walk(
-        snapshot,
-        hasPin ? { set: pinSet, bytes: pinBytes } : null,
-        own.lent,
-        grants,
-        request,
-      );
-      const again = this.#stepBound(
-        full,
-        -1,
-        false,
-        0,
-        0,
-        0,
-        null,
-        null,
-        ownUsed,
-        ownLoaned,
-        ownSpillable,
-        includesProgress,
-      );
-      if (again !== most) throw new StaleBoundError(request?.label ?? "servableNow", most, again);
-    }
-    return most;
-  }
-
-  /**
-   * `#walk`'s total when no holder is queued and no grant is named: what the permanent holdings
-   * and the statement's lent owner keep (its figure, as far as its grants the statement does not keep hold it, beside
-   * the pin in it), and a pin in no owner whole.
-   */
-  #quietTotals(
-    snapshot: HolderSnapshot,
-    pin: PinEntry | null,
-    lent: LentHoldings | undefined,
-    ownGrants: readonly Grant[],
-    request: Request | null,
-  ): { used: number; loaned: number } {
-    let used = this.permanentBytes,
-      loaned = 0;
-    // Where the pin lies: by identity in the lent owner's space, or a figure (in the lent owner,
-    // the one owner counted); else in none.
-    const inLent =
-      pin !== null && lent !== undefined && (pin.set === null || lent.pins === pin.set.space);
-    if (pin !== null && !inLent) used += pin.bytes;
-    if (lent !== undefined) {
-      const union = inLent ? pin.bytes : 0;
-      let held = 0,
-        loans = 0,
-        outside = 0;
-      for (const grant of new Set(grantsOf(lent, request?.label ?? "servableNow")))
-        if (this.#open(grant)) {
-          held += grant.held;
-          // A loan in a grant the statement keeps is the statement's (`ownLoaned`).
-          if (!ownGrants.includes(grant)) {
-            outside += grant.held;
-            loans += grant.loan;
-          }
-        }
-      const value = this.#figure(snapshot, lent, union);
-      if (typeof value !== "number")
-        throw callbackFault(request?.label ?? "servableNow", "lent retained", value.error);
-      if (VERIFY_BOUND_MEMO && value > held) throw new OwnerFigureContractError(value, held);
-      // Placed by the owner: its figure less its share in the grants the statement keeps. Else at
-      // most what its grants the statement does not keep hold (`ownerKeeps`).
-      const share = placedShare(
-        lent,
-        [...new Set(grantsOf(lent, request?.label ?? "servableNow"))].filter(
-          (grant) => this.#open(grant) && ownGrants.includes(grant),
-        ),
-        union,
-        request?.label ?? "servableNow",
-        outside,
-      );
-      const kept =
-        share === null ? Math.min(value, outside) : Math.max(0, Math.min(value - share, outside));
-      used += kept + union;
-      loaned += Math.min(loans, kept);
-    }
-    return { used, loaned };
-  }
-
-  /** `#servable`'s pass over the steps of `walk`, with the statement's pin in bucket `b`. */
-  #stepBound(
-    walk: HolderWalk,
-    b: number,
-    single: boolean,
-    singleUnion: number,
-    singleFigure: number,
-    loans: number,
-    unions: number[] | null,
-    figures: number[] | null,
-    ownUsed: number,
-    ownLoaned: number,
-    ownSpillable: number,
-    includesProgress: boolean,
-  ): number {
-    // What is held now, less this statement's own reclaimable grants (read only if a step must
-    // also fit beside it).
-    let now: RoomState | null = null;
-    const state = { used: 0, loaned: 0, idle: 0 };
-    const steps = walk.steps;
-    for (let i = 0; i <= steps.length; i++) {
-      const step = i < steps.length ? steps[i] : undefined;
-      state.used = (step === undefined ? walk.used : step.used) + ownUsed;
-      state.loaned = (step === undefined ? walk.loaned : step.loaned) + ownLoaned;
-      if (b >= 0 && (single || (unions !== null && figures !== null))) {
-        const s = step === undefined ? walk.buckets[b] : step.buckets[b];
-        if (s !== undefined) {
-          const union = single ? singleUnion : (unions?.[s.from] ?? s.union),
-            figure = single ? singleFigure : (figures?.[s.from] ?? s.figure);
-          const before = ownerKeeps(s, s.figure),
-            after = ownerKeeps(s, figure, s.shareAt === null ? s.share : s.shareAt(union));
-          state.used += after + union - (before + s.union);
-          state.loaned += Math.min(s.loansOut, loans, after) - Math.min(s.loansOut, loans, before);
-        }
-      }
-      if (step === undefined) break;
-      if (roomShortfall(this, state, step.bytes, step.whole) > 0)
-        return Math.min(0, this.#most(state, includesProgress));
-      if (step.judgedNow) {
-        now ??= { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
-        if (roomShortfall(this, now, step.bytes, step.whole) > 0)
-          return Math.min(0, this.#most(state, includesProgress));
-      }
-    }
-    return this.#most(state, includesProgress);
-  }
-
-  /** The most one request may get beside `state` (the drain's room rule, `roomShortfall`). */
-  #most(state: RoomState, includesProgress: boolean): number {
-    const free = this.capBytes - state.used;
-    return includesProgress
-      ? free
-      : Math.min(free, this.capBytes - this.reserveBytes - (state.used - state.loaned));
-  }
-
-  /** An owner's figure at `pinned` (`{ error }`: it threw); read again only at another pin. */
-  #figure(
-    snapshot: HolderSnapshot,
-    owner: LentHoldings,
-    pinned: number,
-  ): number | { readonly error: unknown } {
-    const last = snapshot.figure;
-    if (last.owner === owner && last.pinned === pinned) return last.value;
-    let kept: number | { readonly error: unknown };
-    try {
-      kept = Math.max(0, owner.retained(pinned));
-    } catch (error) {
-      kept = { error };
-    }
-    last.owner = owner;
-    last.pinned = pinned;
-    last.value = kept;
-    return kept;
-  }
-
-  #open(grant: Grant): grant is GrantImpl {
-    return grant instanceof GrantImpl && grant.governor === this && !grant.closed;
-  }
-
-  /**
-   * The walk of the holder queue ahead of `request` (`#servable`), without the statement's own
-   * grants (`ownGrants` are only left out of what the holders hold), with its pin (`pin`, null in
-   * a walk shared by statements that add only their own grants and pin): the state before each
-   * holder, whether it must also fit beside what is held now, and the state after the last one.
-   *
-   * What each queued holder keeps counts until it is served: its owner, once, by the owner's one
-   * figure (lent to the statement, or the holder's own, its chain's, or its statement's lent
-   * owner); the grants it names that no owner covers, whole until their last holder is served;
-   * and its statement's grants and pin, until it is served.
-   *
-   * Pins (#71 r6): every pin lies in an owner's accounts ("which these grants hold too"), in a
-   * bucket: a pin by identity in the owner of its space (`LentHoldings.pins`); else a queued
-   * holder's in the owner it reports, the statement's own in its lent owner, else, lending none,
-   * in the one owner counted (#71 r4 E3: beside two, no figure can say); else in no owner. Each
-   * bucket counts its live pins once, as a union (two snapshots keeping one hold count it once),
-   * and its owner's figure at that union, so each byte counts once. A holder's pin is retired
-   * when it is served, and its owner's figure is read again at the pins left: what the owner
-   * still keeps for queued work stays, a hold only the served holder's snapshot kept goes (the
-   * review's A2 and retired-pin cases). An owner freed keeps only the pins still in it.
-   */
-  #walk(
-    snapshot: HolderSnapshot,
-    pin: PinEntry | null,
-    lent: LentHoldings | undefined,
-    ownGrants: readonly Grant[],
-    request: Request | null,
-  ): HolderWalk {
-    const open = (grant: Grant): grant is GrantImpl => this.#open(grant);
-    const label = request?.label ?? "servableNow";
-    // A queued holder's owner as the snapshot read it; the statement's lent owner, read guarded.
-    const grantsOfOwner = (owner: LentHoldings): readonly Grant[] =>
-      snapshot.ownerGrants.get(owner) ?? grantsOf(owner, label);
-    let used = this.permanentBytes,
-      loaned = 0;
-    // One owner is one set of grants, whichever object reports it and in whatever order: two
-    // owners that share a grant are still two (#71 r10 review P2: keyed by the first grant, two
-    // owners sharing a bookkeeping grant listed first were counted as one figure).
-    const keys = new Map<LentHoldings, unknown>();
-    const keyOf = (owner: LentHoldings): unknown => {
-      let key = keys.get(owner);
-      if (key === undefined) {
-        const ids = [...new Set(grantsOfOwner(owner))].map(grantId);
-        key =
-          ids.length === 0 ? owner : ids.length === 1 ? ids[0] : ids.sort((x, y) => x - y).join();
-        keys.set(owner, key);
-      }
-      return key;
-    };
-    // Each owner counted once, in a bucket of its own; the bucket of no owner last.
-    interface Bin {
-      readonly owner: LentHoldings | null;
-      readonly loans: number;
-      readonly pins: Array<{ readonly at: number; readonly entry: PinEntry }>;
-      readonly lent: boolean;
-      /** Its queued holders whose owner's figure is known (they keep it live). */
-      holders: number;
-      /** Its figure threw (what it threw): its holders name nothing. */
-      unknown: { readonly error: unknown } | null;
-      from: number;
-      readonly raw: Map<Grant, number>;
-      credit: number;
-    }
-    const bins: Bin[] = [];
-    const binOf = new Map<unknown, number>();
-    const ownerOfGrant = new Map<Grant, number>();
-    const bySpace = new Map<PinSpace, number>();
-    const addOwner = (owner: LentHoldings, isLent: boolean) => {
-      const key = keyOf(owner);
-      if (binOf.has(key)) return;
-      let loans = 0;
-      for (const grant of new Set(grantsOfOwner(owner))) if (open(grant)) loans += grant.loan;
-      const at = bins.length;
-      bins.push({
-        owner,
-        loans,
-        pins: [],
-        lent: isLent,
-        holders: 0,
-        unknown: null,
-        from: 0,
-        raw: new Map(),
-        credit: 0,
-      });
-      binOf.set(key, at);
-      for (const grant of grantsOfOwner(owner)) ownerOfGrant.set(grant, at);
-      if (owner.pins !== undefined && !bySpace.has(owner.pins)) bySpace.set(owner.pins, at);
-    };
-    if (lent !== undefined) addOwner(lent, true);
-    for (const view of snapshot.holders)
-      if (view.owner !== null && view.request !== request) addOwner(view.owner, false);
-    const owners = bins.length;
-    const only = owners === 1 ? 0 : null;
-    const loose = bins.length;
-    bins.push({
-      owner: null,
-      loans: 0,
-      pins: [],
-      lent: false,
-      holders: 0,
-      unknown: null,
-      from: 0,
-      raw: new Map(),
-      credit: 0,
-    });
-    const spaceOf = (entry: PinEntry) =>
-      entry.set === null ? undefined : bySpace.get(entry.set.space);
-    // A pin by identity lies in its space's owner, else in none: never in another space's owner
-    // (the writer's account keeps its readers' holds even when only another owner is counted).
-    for (const [at, view] of snapshot.holders.entries()) {
-      const entry = view.keeps?.pin ?? null;
-      if (entry === null || view.request === request) continue;
-      const b =
-        entry.set !== null
-          ? (spaceOf(entry) ?? loose)
-          : view.owner === null
-            ? loose
-            : (binOf.get(keyOf(view.owner)) ?? loose);
-      bins[b]?.pins.push({ at, entry });
-    }
-    // The statement's own pin: never retired in its walk.
-    const waiter =
-      pin === null
-        ? null
-        : pin.set !== null
-          ? (spaceOf(pin) ?? loose)
-          : ((lent !== undefined ? binOf.get(keyOf(lent)) : undefined) ?? only ?? loose);
-    const unionAt = (bin: Bin, b: number) => unionOf(bin.pins, bin.from, b === waiter ? pin : null);
-    // Each owner's figure at every live set of its pins, read before the walk: one that throws
-    // leaves its owner unknown, its holders naming nothing (refused in the drain); the lent one's
-    // is the statement's own fault.
-    const figures = bins.map(() => new Map<number, number>());
-    for (const [b, bin] of bins.entries()) {
-      if (bin.owner === null) continue;
-      const owner = bin.owner;
-      for (let from = 0; from <= bin.pins.length; from++) {
-        bin.from = from;
-        const value = this.#figure(snapshot, owner, unionAt(bin, b));
-        if (typeof value !== "number") {
-          // The figure throws for this statement's own lent owner: its typed refusal.
-          if (bin.lent)
-            throw callbackFault(request?.label ?? "servableNow", "lent retained", value.error);
-          bin.unknown = value;
-          break;
-        }
-        // Test builds hold every owner to `LentHoldings.retained`'s contract: never more than its
-        // grants hold.
-        if (VERIFY_BOUND_MEMO) {
-          let held = 0;
-          for (const grant of new Set(grantsOfOwner(owner)))
-            if (this.#open(grant)) held += grant.held;
-          if (value > held) throw new OwnerFigureContractError(value, held);
-          // Placed: its amounts sum to the figure.
-          const placed =
-            owner.retainedIn === undefined
-              ? null
-              : placedShare(owner, [...new Set(grantsOfOwner(owner))], unionAt(bin, b), label, 0);
-          if (placed !== null && placed !== value)
-            throw new OwnerFigureContractError(value, placed);
-        }
-        figures[b]?.set(from, value);
-      }
-      bin.from = 0;
-    }
-    const holderBin = new Map<Request, number>();
-    // A holder whose owner's figure threw: counted as one that named nothing.
-    const unnamed = new Set<Request>();
-    const faulted = new Set<number>();
-    for (const { request: holder, owner } of snapshot.holders) {
-      if (owner === null || holder === request) continue;
-      const b = binOf.get(keyOf(owner));
-      const bin = b === undefined ? undefined : bins[b];
-      if (b === undefined || bin === undefined) continue;
-      if (bin.unknown !== null) {
-        // The drain refuses the first queued holder of it (typed); every other names nothing.
-        if (snapshot.refuse && !faulted.has(b)) {
-          faulted.add(b);
-          this.#refuseFaulted(holder, bin.unknown.error, "owner");
-        }
-        unnamed.add(holder);
-        continue;
-      }
-      bin.holders += 1;
-      holderBin.set(holder, b);
-    }
-    // Each grant counts once, by identity, whichever roles name it (#71 r8 P2, #71 r9). The
-    // statement's own grants count with it, for the whole walk. A grant a queued holder holds
-    // beside its owner's figure counts whole with the last such holder, until it is served:
-    // - one its statement keeps;
-    // - one its work names in `returns` that its own owner does not cover: another owner's
-    //   account (when it has an owner), or a grant of no owner another holder's statement keeps.
-    // An owner leaves such a grant out of its figure while a holder holds it (`keptElsewhere`),
-    // and a served job's return of it frees nothing then.
-    const counted = new Set<Grant>(ownGrants);
-    const own = new Set<Grant>(ownGrants);
-    const kept = new Set<Grant>();
-    for (const { request: holder, keeps } of snapshot.holders)
-      if (keeps !== null && holder !== request) for (const grant of keeps.grants) kept.add(grant);
-    const lastHolder = new Map<Grant, Request>();
-    const holdersLeft = new Map<Grant, number>();
-    const holds = new Map<Request, Grant[]>();
-    for (const { request: holder, keeps, returns, owner } of snapshot.holders) {
-      if (holder === request) continue;
-      const mine = owner === null ? undefined : binOf.get(keyOf(owner));
-      const grants = new Set<Grant>(keeps?.grants ?? []);
-      for (const { grant } of returns ?? []) {
-        const b = ownerOfGrant.get(grant);
-        // Another owner's account, named by a holder with an owner of its own (a holder of no
-        // owner returns what it names to the owner that covers it); or a grant of no owner
-        // another holder's statement keeps.
-        if (b !== undefined ? mine !== undefined && b !== mine : kept.has(grant)) grants.add(grant);
-      }
-      if (grants.size === 0) continue;
-      holds.set(holder, [...grants]);
-      for (const grant of grants) {
-        lastHolder.set(grant, holder);
-        holdersLeft.set(grant, (holdersLeft.get(grant) ?? 0) + 1);
-      }
-    }
-    const keptElsewhere = (grant: Grant) => own.has(grant) || (holdersLeft.get(grant) ?? 0) > 0;
-    // Named grants of no owner that no holder holds so: held whole until the last queued holder
-    // naming them is served, partly returned before (`credited`).
-    const named = new Set<Grant>();
-    let holding: Map<Grant, number> | null = null;
-    for (const [grant] of snapshot.named) {
-      if (ownerOfGrant.has(grant) || counted.has(grant) || lastHolder.has(grant) || !open(grant))
-        continue;
-      counted.add(grant);
-      named.add(grant);
-      used += grant.held;
-      loaned += grant.loan;
-    }
-    const keptBy = new Map<Request, { used: number; loaned: number }>();
-    for (const { request: holder, keeps } of snapshot.holders) {
-      if (holder === request) continue;
-      // Its retained input goes with it when it is served.
-      let u = keeps?.input ?? 0,
-        l = 0;
-      for (const grant of holds.get(holder) ?? [])
-        if (lastHolder.get(grant) === holder && !counted.has(grant) && open(grant)) {
-          counted.add(grant);
-          u += grant.held;
-          l += grant.loan;
-        }
-      if (keeps === null && u === 0 && l === 0) continue;
-      used += u;
-      loaned += l;
-      keptBy.set(holder, { used: u, loaned: l });
-    }
-    // Every holder up to the last one that names nothing is judged beside what is held now too.
-    let lastNameless = -1;
-    for (const [at, view] of snapshot.holders.entries())
-      if (view.request === request) break;
-      else if (view.nameless || unnamed.has(view.request)) lastNameless = at;
-    // Each owner's open grants, each once: its figure lies at most in those not kept elsewhere
-    // (`outside`).
-    const binGrants = bins.map((bin) =>
-      bin.owner === null
-        ? []
-        : [...new Set(grantsOfOwner(bin.owner))].filter((grant) => open(grant)),
-    );
-    const outside = (b: number) => {
-      let bytes = 0;
-      for (const grant of binGrants[b] ?? []) if (!keptElsewhere(grant)) bytes += grant.held;
-      return bytes;
-    };
-    const loansOut = (b: number) => {
-      let bytes = 0;
-      for (const grant of binGrants[b] ?? []) if (!keptElsewhere(grant)) bytes += grant.loan;
-      return bytes;
-    };
-    // Each bucket's state now, and what it holds (`bucketHolds`).
-    const bucketsNow = (): BucketState[] =>
-      bins.map((bin, b) => {
-        const union = unionAt(bin, b);
-        const owner = bin.owner;
-        // The grants kept elsewhere now, for the owner's placement (`LentHoldings.retainedIn`); an
-        // owner that places nothing is checked for the contract (`placedShare`).
-        const keptHere = (binGrants[b] ?? []).filter((grant) => keptElsewhere(grant));
-        const kept =
-          owner === null
-            ? null
-            : owner.retainedIn === undefined
-              ? (placedShare(owner, keptHere, union, label, outside(b)), null)
-              : keptHere;
-        return {
-          from: bin.from,
-          union,
-          figure: bin.unknown !== null ? 0 : (figures[b]?.get(bin.from) ?? 0),
-          credit: bin.credit,
-          outside: outside(b),
-          loansOut: loansOut(b),
-          share:
-            owner === null || kept === null
-              ? null
-              : placedShare(owner, kept, union, label, outside(b)),
-          shareAt:
-            owner === null || kept === null
-              ? null
-              : (pinned: number) => placedShare(owner, kept, pinned, label, outside(b)),
-          live: owner !== null && bin.unknown === null && (bin.lent || bin.holders > 0),
-        };
-      });
-    const total = (buckets: readonly BucketState[]) => {
-      let u = used,
-        l = loaned;
-      for (const [b, s] of buckets.entries()) {
-        const held = bucketHolds(s, s.union, s.figure, bins[b]?.loans ?? 0);
-        u += held.used;
-        l += held.loaned;
-      }
-      return { used: u, loaned: l };
-    };
-    // Holder growth is served before any admission, FIFO (GOVERNOR-WAIT-POLICY): a head that
-    // never fits blocks every request behind it, this one included. One that fits is served and
-    // its work finishes, returning of each grant it holds the bytes it names: per grant the most
-    // any served work names, never their sum (two jobs naming one account return it once).
-    const steps: HolderStep[] = [];
-    const credited = new Map<Grant, number>();
-    for (const [at, { request: ahead, returns }] of snapshot.holders.entries()) {
-      if (ahead === request) break;
-      if (!this.#holders.includes(ahead)) continue;
-      const buckets = bucketsNow();
-      const sum = total(buckets);
-      steps.push({
-        used: sum.used,
-        loaned: sum.loaned,
-        bytes: ahead.bytes,
-        whole: ahead.includesProgress,
-        judgedNow: at <= lastNameless,
-        buckets,
-      });
-      for (const { grant, bytes } of returns ?? []) {
-        // Held by the statement or another queued holder still: that one holds it.
-        if (!open(grant) || keptElsewhere(grant)) continue;
-        const b = ownerOfGrant.get(grant);
-        const bin = b === undefined ? undefined : bins[b];
-        if (bin !== undefined) {
-          const before = bin.raw.get(grant) ?? 0;
-          const most = Math.max(before, Math.min(Math.max(0, bytes), grant.held));
-          bin.raw.set(grant, most);
-          bin.credit += most - before;
+    for (let moved = true; moved;) {
+      moved = false;
+      for (const job of jobs) {
+        if (roomShortfall(this, state(), job.bytes, job.includesProgress) > 0) continue;
+        // It holds credit nobody named: served only once it fits beside what is held now.
+        if (unnamedJob(job) && roomShortfall(this, now, job.bytes, job.includesProgress) > 0)
           continue;
-        }
-        // Only a grant counted as named: one a holder held is freed with its last holder.
-        if (!named.has(grant)) continue;
-        const so = credited.get(grant) ?? 0;
-        let add = Math.max(0, Math.min(bytes, grant.held) - so);
-        holding ??= new Map(snapshot.named);
-        const left = (holding.get(grant) ?? 0) - 1;
-        holding.set(grant, left);
-        // The last queued holder of it is served: the rest of it is free too, its loan with it.
-        if (left === 0) {
-          add = grant.held - so;
-          loaned -= grant.loan;
-        }
-        credited.set(grant, so + add);
-        used -= add;
+        jobs.delete(job);
+        for (const { grant, bytes } of returnsOf.get(job) ?? [])
+          if (open(grant))
+            credited.set(
+              grant,
+              Math.max(credited.get(grant) ?? 0, Math.min(Math.max(0, bytes), grant.held)),
+            );
+        // Its owner's last queued job served, and no live member lent it: the rest is free.
+        const owner = ownerOfJob.get(job);
+        const entry = owner === undefined ? undefined : entryOf(owner);
+        if (entry !== undefined && --entry.jobs === 0 && entry.members.size === 0)
+          owners.delete(ownerKey(entry.owner));
+        jobsHeld = null;
+        stateCache = null;
+        moved = true;
       }
-      // Its statement goes on once it is served: what that statement keeps is finite now, its
-      // pin with it.
-      const kept = keptBy.get(ahead);
-      if (kept !== undefined) {
-        used -= kept.used;
-        loaned -= kept.loaned;
+      // Judged against the state at the sweep's start (#77 r3 review perf: reading it again after
+      // every member that leaves read each union again, members² unions). A member leaving only
+      // lowers it (each grant, union and owner's figure, by `LentHoldings.retained`'s contract),
+      // so whoever fits then fits after; the next sweep reads it again, and the order ends only
+      // after a sweep in which nobody moved: the same members are served.
+      const sweep = eager ? null : state();
+      for (const member of live) {
+        if (!reached(member.tier)) continue;
+        if (roomShortfall(this, sweep ?? state(), member.demand, member.whole) > 0) continue;
+        live.delete(member);
+        leave(member);
+        jobsHeld = null;
+        stateCache = null;
+        tiers[member.tier] = (tiers[member.tier] ?? 1) - 1;
+        moved = true;
       }
-      for (const grant of holds.get(ahead) ?? [])
-        holdersLeft.set(grant, (holdersLeft.get(grant) ?? 1) - 1);
-      for (const bin of bins)
-        while (bin.from < bin.pins.length && (bin.pins[bin.from]?.at ?? Infinity) <= at)
-          bin.from += 1;
-      // The last queued holder of an owner the statement does not hold the turn of is served:
-      // the rest of what it keeps is free, but the pins still in it.
-      const b = holderBin.get(ahead);
-      const bin = b === undefined ? undefined : bins[b];
-      if (bin !== undefined) bin.holders -= 1;
     }
-    const buckets = bucketsNow();
-    const sum = total(buckets);
-    return {
-      steps,
-      used: sum.used,
-      loaned: sum.loaned,
-      buckets,
-      bins,
-      bySpace,
-      only,
-      judged: steps.some((step) => step.judgedNow),
+    // What the blocked keep stays; maintenance never served keeps the tiers below it waiting.
+    const result = {
+      state: state(),
+      blocked: [...live],
+      jobsLeft: jobs.size,
+      refusedJobs: false,
     };
+    // An owner that broke the placement contract: the members keeping its grants are refused,
+    // typed (the drain), or the caller's own check throws (`servableNow`); in a check with no
+    // side effects otherwise, counted unplaced.
+    for (const { error, kept } of placementFaults.values())
+      for (const [member, grants] of counted) {
+        if (!grants.some((grant) => kept.includes(grant))) continue;
+        if (member.request === null) throw error;
+        if (refuse && this.#queueOf(member.request) !== null) {
+          this.#refuseFaulted(member.request, error, "owner placement");
+          result.refusedJobs = true;
+        }
+      }
+    if (refuse && figureFaults.size > 0)
+      for (const [job, owner] of ownerOfJob) {
+        const key = ownerKey(owner);
+        for (const [faulty, fault] of figureFaults)
+          if (ownerKey(faulty) === key && this.#holders.includes(job)) {
+            this.#refuseFaulted(job, fault, "owner retained");
+            result.refusedJobs = true;
+            break;
+          }
+      }
+    return result;
   }
 
-  /** A request's `holdings`, contained: a throw refuses that request (typed); null then. */
+  /**
+   * A holder's `returns`, contained: null when it names none or its callback threw (then, with
+   * `refuse`, the drain's, that request is refused, typed; `servableNow` has no side effects).
+   */
+  #returnsOf(holder: Request, refuse = true): readonly WorkReturn[] | null {
+    if (holder.returns === undefined) return null;
+    try {
+      return holder.returns();
+    } catch (error) {
+      if (refuse) this.#refuseFaulted(holder, error, "returns");
+      return null;
+    }
+  }
+
+  /** A holder's owner: its own, else its chain's (`HolderChain.holdings`); contained as above. */
+  #ownerOf(holder: Request, refuse = true): LentHoldings | null {
+    let owner: LentHoldings | undefined = holder.owner;
+    if (owner === undefined) {
+      const holdings = holder.chain?.holdings;
+      if (holdings === undefined) return null;
+      try {
+        owner = holdings();
+      } catch (error) {
+        if (refuse) this.#refuseFaulted(holder, error, "holder chain's holdings");
+        return null;
+      }
+    }
+    // Its grant list must be readable: a throw refuses the job, typed (#71 r10 review P2). Read
+    // once: the order reads this list (`OwnerAsRead`, #71 r11 review P3).
+    try {
+      return asRead(owner, owner.grants);
+    } catch (error) {
+      if (refuse) this.#refuseFaulted(holder, error, "owner grants");
+      return null;
+    }
+  }
+
+  /** A request's `holdings`, contained: a throw refuses that request (typed, with `refuse`). */
   #holdingsOf(request: Request, refuse = true): WaitingHoldings | null {
     if (request.holdings === null) return null;
     try {
@@ -2319,35 +2181,11 @@ export class Governor implements MemoryGovernor {
     }
   }
 
-  /** `#servable` for a queued request: its own callbacks' faults refuse it, typed (#71 r4 H2). */
-  #servableOf(
-    queue: Request[],
-    request: Request,
-    holdings: WaitingHoldings,
-    unasked: boolean,
-    snapshot: HolderSnapshot,
-  ): number | null {
-    try {
-      return this.#servable(holdings, request.includesProgress, unasked, request, snapshot);
-    } catch (error) {
-      if (
-        !(error instanceof GovernorCallbackError) &&
-        typeof (error as { sqlState?: unknown } | null)?.sqlState !== "string"
-      )
-        throw error;
-      if (queue.includes(request)) this.#reject(queue, request, error);
-      return null;
-    }
-  }
-
   /** A caller's callback threw inside the drain: that request is refused with a typed error, the
    * drain goes on, and nothing escapes through whichever release ran the drain. */
   #refuseFaulted(request: Request, error: unknown, callback: string): void {
-    for (const queue of [this.#loans, this.#reads, this.#holders, this.#admissions])
-      if (queue.includes(request)) {
-        this.#reject(queue, request, callbackFault(request.label, callback, error));
-        return;
-      }
+    const queue = this.#queueOf(request);
+    if (queue !== null) this.#reject(queue, request, callbackFault(request.label, callback, error));
   }
 
   registerPermanent(bytes: () => number, label = "owner lifetime holdings"): () => void {
@@ -2379,76 +2217,506 @@ export class Governor implements MemoryGovernor {
   }
 
   /**
-   * Every queued group above its bound (`NativeGrantGroupOptions.holdings`), wherever it sits:
-   * 53200 now, never a wait. Its own spillable grants count nothing here (their reclaim is not
-   * asked yet), so this refuses no more than the head check after reclaim would.
+   * GOVERNOR-WAIT-POLICY point 5 over every waiting statement at once (`#bank`): when a knot
+   * remains that no finite holder's release can untie, its youngest member (the request queued
+   * last) is refused with 53200, never left waiting, and the order is run again without it. One
+   * statement alone in its knot is the single-request bound. A refused request may have blocked
+   * others: the drain serves again then.
+   *
+   * Only a member of the knot is refused (#77 review P1), never a bystander that waits behind it:
+   * a request of a lower tier, or one that needs only the credit of a member whose transaction
+   * ends (a finite holder once that member is refused). A blocked member is in the knot when it
+   * cannot be served even with every other blocked member gone (it alone can never fit), or when
+   * its going lets another blocked member or queued maintenance proceed.
    */
-  #refuseAboveBound(): boolean {
-    let refused = false;
-    // Read once, when a waiter with holdings is checked.
-    let snapshot: HolderSnapshot | null = null;
-    // Every grant a bound read this pass (`#boundReads`); null once one could not be listed.
-    let reads: Set<Grant> | null = new Set<Grant>();
-    for (const queue of [this.#holders, this.#admissions])
-      for (const request of [...queue]) {
-        if (request.holdings === null || request.pending.size > 0) continue;
-        // Every change to a queue counts progress: unchanged, the request is still queued (no
-        // scan of the queue per waiter, #71 r9 perf).
-        const progress = this.#progress;
-        const holdings = this.#holdingsOf(request);
-        if (holdings === null) {
-          refused = true;
-          // A refusal changes the queue: the walks are read again.
-          snapshot = null;
-          continue;
-        }
-        if (reads !== null) {
-          for (const grant of holdings.grants) reads.add(grant);
-          const lent = holdings.lent;
-          if (lent !== undefined)
-            try {
-              for (const grant of lent.grants) reads.add(grant);
-            } catch {
-              // Its bound refuses it below (`grantsOf`); a move is judged in full meanwhile.
-              reads = null;
-            }
-        }
-        if (snapshot === null) {
-          snapshot = this.#holderSnapshot(true);
-          if (reads !== null) for (const grant of snapshot.covered) reads.add(grant);
-        }
-        const most = this.#servableOf(queue, request, holdings, true, snapshot);
-        if (most === null) {
-          refused = true;
-          snapshot = null;
-          continue;
-        }
-        if (this.#progress !== progress && !queue.includes(request)) continue;
-        if (request.bytes <= most) continue;
-        this.#reject(
-          queue,
-          request,
-          new MemoryAdmissionError(request.label, request.bytes, Math.max(0, most)),
-        );
-        refused = true;
-        snapshot = null;
-      }
-    this.#boundReads = reads;
-    return refused;
+  /** The inputs of the last knot check that found no knot (`#knotInputs`); null: none kept. */
+  #noKnotAt: readonly number[] | null = null;
+  /** Numbers standing for objects in `#knotInputs` (identity, never reused while held). */
+  readonly #inputIds = new WeakMap<object, number>();
+  #nextInputId = 1;
+  #inputId(of: object): number {
+    let id = this.#inputIds.get(of);
+    if (id === undefined) this.#inputIds.set(of, (id = this.#nextInputId++));
+    return id;
   }
 
   /**
-   * Every grant the last pass's bounds read (`#refuseAboveBound`): the waiters' own grants, their
-   * lent owners' accounts, and what queued holders keep, name or own. A move of bytes into
-   * another grant changes no bound (`#refuseDropped`). A grant joins these only through the
-   * governor (an admission, a carve or an adoption), each of which drains and lists them again.
-   * Null: unknown, judged in full.
+   * Everything `#bank` reads, as numbers, for the knot check's cache (#77 perf): the permanent
+   * holdings and the cap; each member's request, demand, class, tier, unasked, pin, pin membership
+   * and grants (each by identity, with what it holds and lends, whether it is open, spillable or
+   * idle credit), what its work names in `returns`, and its pin set by identity with its space's
+   * version (`PinSpace.version`: every union of subsets the order reads); each queued job's request,
+   * size, class, returns (grant, bytes) and owner; each owner's grants, pin space, and its figure
+   * at the pins that lie in it and at 0 (`LentHoldings.retained`'s contract makes those decide it);
+   * each union of pins; and, beside a job naming nothing, what is held now. Not what finite holders
+   * hold otherwise: the order releases them. Null when a callback throws (then the order runs, and
+   * refuses it), or a pin space has no version (then it always runs).
+   */
+  #knotInputs(members: readonly Member[]): number[] | null {
+    const out: number[] = [this.permanentBytes, this.capBytes, this.reserveBytes, members.length];
+    const grant = (g: Grant) => {
+      const live = g instanceof GrantImpl && g.governor === this && !g.closed;
+      out.push(
+        g instanceof GrantImpl ? g.serial : this.#inputId(g),
+        live ? 1 : 0,
+        live ? g.held : 0,
+        live ? g.loan : 0,
+        live && g.spillable ? 1 : 0,
+        live && this.#idleCredit.has(g) ? 1 : 0,
+      );
+    };
+    // Each owner by its place in this check (its grants are pushed with it below): a different
+    // set of owners, or another order, is another input.
+    const owners = new Map<unknown, { owner: LentHoldings; pins: number; at: number }>();
+    const ownerOf = (owner: LentHoldings) => {
+      const key = ownerKey(owner);
+      let entry = owners.get(key);
+      if (entry === undefined) owners.set(key, (entry = { owner, pins: 0, at: owners.size + 1 }));
+      return entry;
+    };
+    const unions = new Map<PinSpace, PinSet[]>();
+    try {
+      for (const m of members) {
+        const pinned = m.holdings.pinned?.() ?? 0;
+        out.push(
+          m.request === null ? 0 : m.request.seq,
+          m.demand,
+          m.whole ? 1 : 0,
+          m.unasked ? 1 : 0,
+          m.tier,
+          pinned,
+          m.holdings.retainedInput?.() ?? 0,
+          m.holdings.grants.length,
+        );
+        for (const g of m.holdings.grants) grant(g);
+        // What its own work names in `returns` (#71 r9).
+        out.push(m.named?.length ?? 0);
+        for (const g of m.named ?? []) grant(g);
+        const set = m.holdings.pins?.();
+        if (set !== undefined) {
+          // The set by identity, and its space's version: every union over these sets is then
+          // the same (`PinSpace.version`). A space without one: never cached.
+          const version = set.space.version?.();
+          if (version === undefined) return null;
+          out.push(this.#inputId(set.space), this.#inputId(set), version);
+          let union = unions.get(set.space);
+          if (union === undefined) unions.set(set.space, (union = []));
+          union.push(set);
+        } else out.push(0);
+        const lent = m.holdings.lent;
+        if (lent !== undefined) {
+          const entry = ownerOf(lent);
+          out.push(entry.at);
+          if (set === undefined) entry.pins += pinned;
+        } else out.push(0);
+      }
+      let unnamed = false;
+      for (const job of this.#holders) {
+        if (job.holdings !== null) continue;
+        out.push(job.seq, job.bytes, job.includesProgress ? 1 : 0);
+        const returns = job.returns?.() ?? null;
+        out.push(returns === null ? -1 : returns.length);
+        for (const { grant: g, bytes } of returns ?? []) {
+          grant(g);
+          out.push(bytes);
+        }
+        const owner = job.owner ?? job.chain?.holdings?.() ?? null;
+        if (owner !== null) {
+          const entry = ownerOf(owner);
+          out.push(entry.at);
+        } else out.push(0);
+        if (returns === null && job.owner === undefined) unnamed = true;
+      }
+      // Each union's value, and each owner's figure at the pins the order counts in it (its
+      // members' figures and the unions of its space) and at 0.
+      const unionValues = new Map<PinSpace, number>();
+      for (const [space, sets] of unions) {
+        const value = unionValue(space, sets);
+        unionValues.set(space, value);
+        out.push(this.#inputId(space), value);
+      }
+      for (const entry of owners.values()) {
+        out.push(
+          entry.owner.grants.length,
+          entry.owner.pins === undefined ? 0 : this.#inputId(entry.owner.pins),
+        );
+        for (const g of entry.owner.grants) grant(g);
+        const spaced =
+          entry.owner.pins === undefined ? 0 : (unionValues.get(entry.owner.pins) ?? 0);
+        out.push(retainedOf(entry.owner, entry.pins + spaced));
+        out.push(retainedOf(entry.owner, 0));
+        // Placed (`retainedIn`): its amounts have no stated shape in the pins, so no two reads
+        // decide them at the pins the order reads as members leave: never cached.
+        if (entry.owner.retainedIn !== undefined) return null;
+      }
+      if (unnamed) out.push(this.usedBytes, this.#loaned);
+    } catch {
+      return null;
+    }
+    return out;
+  }
+
+  /** `#allFit`'s owners, in the order's order (cleared at each check). */
+  readonly #allFitOwners = new Map<unknown, LentHoldings>();
+  /** What every waiting member keeps, kept across drains (`KnotLedger`). */
+  readonly #ledger = new KnotLedger({
+    open: (grant): grant is GrantImpl =>
+      grant instanceof GrantImpl && grant.governor === this && !grant.closed,
+    idle: (grant) => this.#idleCredit.has(grant),
+  });
+
+  /**
+   * `#bank`'s opening state (every job still queued), from the ledger, and whether every job and
+   * every member fits beside it (`#bank`'s `knotOnly` stop): then nothing is blocked, in any order.
+   * Null when a callback throws: the order runs, and refuses it.
+   */
+  #allFit(members: readonly Member[]): { fits: boolean; state: RoomState } | null {
+    const open = (grant: Grant): grant is GrantImpl =>
+      grant instanceof GrantImpl && grant.governor === this && !grant.closed;
+    const ledger = this.#ledger;
+    ledger.sync(members);
+    const totals = ledger.totals();
+    let used = this.permanentBytes + totals.used,
+      loaned = totals.loaned;
+    // Owners in the order's order: the members' lent owners, then the queued jobs' owners.
+    const owners = this.#allFitOwners;
+    owners.clear();
+    const jobs: Array<{ readonly job: Request; readonly returns: readonly WorkReturn[] | null }> =
+      [];
+    // An owner's grant list may be computed when read (the engine's writer): one that throws
+    // sends the check to the order, which refuses its request, typed.
+    try {
+      for (const member of members) {
+        const lent = member.holdings.lent;
+        if (lent !== undefined) {
+          const key = ownerKey(lent);
+          if (!owners.has(key)) owners.set(key, lent);
+        }
+      }
+      for (const job of this.#holders) {
+        if (job.holdings !== null) continue;
+        const returns = job.returns === undefined ? null : job.returns();
+        const raw = job.owner ?? job.chain?.holdings?.() ?? null;
+        // Its list read once (`OwnerAsRead`, #71 r11 review P3).
+        const owner = raw === null ? null : asRead(raw, raw.grants);
+        if (owner !== null) {
+          owner.retained(0);
+          const key = ownerKey(owner);
+          if (!owners.has(key)) owners.set(key, owner);
+        }
+        jobs.push({ job, returns });
+      }
+    } catch {
+      this.#boundReads = null;
+      return null;
+    }
+    // What the order reads (`#boundReads`): from what was just read, with no callback read again.
+    const reads = new Set<Grant>();
+    for (const member of members) {
+      for (const grant of member.holdings.grants) reads.add(grant);
+      for (const grant of member.named ?? []) reads.add(grant);
+    }
+    for (const owner of owners.values()) for (const grant of owner.grants) reads.add(grant);
+    for (const { returns } of jobs) for (const { grant } of returns ?? []) reads.add(grant);
+    this.#boundReads = reads;
+    // Pins by identity lie in the owner of their space (the first counted), else in none.
+    const unionIn = new Map<unknown, number>();
+    for (const [space, value] of totals.unions)
+      for (const [key, owner] of owners)
+        if (owner.pins === space) {
+          unionIn.set(key, (unionIn.get(key) ?? 0) + value);
+          break;
+        }
+    const lentGrants = new Set<Grant>();
+    for (const [key, owner] of owners) {
+      const pins = (totals.plainIn.get(key) ?? 0) + (unionIn.get(key) ?? 0);
+      let kept: number;
+      try {
+        kept = Math.max(0, retainedOf(owner, pins));
+      } catch (fault) {
+        if (fault instanceof OwnerFigureContractError) throw fault;
+        return null;
+      }
+      let loans = 0,
+        outside = 0;
+      const keptHere: Grant[] = [];
+      for (const grant of new Set(owner.grants)) {
+        lentGrants.add(grant);
+        // A grant a member keeps counts with it, whole, its loans its own; the owner's figure
+        // counts beside it, placed or as far as its other open grants hold it (as `#bank`).
+        if (!open(grant)) continue;
+        if (ledger.kept(grant)) {
+          keptHere.push(grant);
+          continue;
+        }
+        outside += grant.held;
+        loans += grant.loan;
+      }
+      let share: number | null;
+      try {
+        share = placedShare(owner, keptHere, pins, "the safety order", outside);
+      } catch {
+        // The contract broken, or the placement threw (all `placedShare` throws): the order
+        // refuses its members, typed.
+        return null;
+      }
+      kept = keptBeside(kept, share, outside);
+      used += kept;
+      loaned += Math.min(loans, kept);
+    }
+    // What queued maintenance holds while it waits, each grant once.
+    const held = new Set<GrantImpl>();
+    for (const { returns } of jobs)
+      for (const { grant } of returns ?? [])
+        if (open(grant) && !ledger.kept(grant) && !lentGrants.has(grant)) held.add(grant);
+    for (const grant of held) {
+      used += grant.held;
+      loaned += grant.loan;
+    }
+    const state: RoomState = { used, loaned, idle: 0 };
+    let now: RoomState | null = null;
+    for (const { job, returns } of jobs) {
+      if (roomShortfall(this, state, job.bytes, job.includesProgress) > 0)
+        return { fits: false, state };
+      // A job naming nothing is served only once it fits beside what is held now.
+      if (returns === null && job.owner === undefined) {
+        now ??= this.#heldNow(members);
+        if (roomShortfall(this, now, job.bytes, job.includesProgress) > 0)
+          return { fits: false, state };
+      }
+    }
+    for (const member of members)
+      if (roomShortfall(this, state, member.demand, member.whole) > 0)
+        return { fits: false, state };
+    return { fits: true, state };
+  }
+
+  /**
+   * The members the order must still judge once those it may serve first are gone, or null when
+   * none may go first (`#breakKnots`). A member that fits beside everything every member and job
+   * keeps (`opening`, `#allFit`'s state) fits after anyone leaves, a member leaving only lowering
+   * the state (`LentHoldings.retained`'s contract); so it goes first, in any order, when the order
+   * reaches its tier then: no member left to judge is in a tier before it, and, beyond the
+   * maintenance tier, no job is (a job that does not fit at once keeps every later tier waiting).
+   * The order over the rest then gives the same answer as the whole order.
+   */
+  #rest(members: readonly Member[], opening: RoomState): Member[] | null {
+    let jobWaits = false;
+    let now: RoomState | null = null;
+    for (const job of this.#holders) {
+      if (job.holdings !== null) continue;
+      const unnamed = job.returns === undefined && job.owner === undefined;
+      if (roomShortfall(this, opening, job.bytes, job.includesProgress) > 0) jobWaits = true;
+      else if (unnamed) {
+        now ??= this.#heldNow(members);
+        if (roomShortfall(this, now, job.bytes, job.includesProgress) > 0) jobWaits = true;
+      }
+      if (jobWaits) break;
+    }
+    // The first tier with a member that does not fit at once (or the maintenance tier's jobs).
+    let first = jobWaits ? TIER_MAINTENANCE : Infinity;
+    for (const member of members)
+      if (member.tier < first && roomShortfall(this, opening, member.demand, member.whole) > 0)
+        first = member.tier;
+    if (first === Infinity) return null;
+    // A later tier than `first` stays (with a job waiting, `first` is the maintenance tier, so
+    // that covers every statement tier; #77 r3 review finding 3).
+    const rest: Member[] = [];
+    for (const member of members)
+      if (member.tier > first || roomShortfall(this, opening, member.demand, member.whole) > 0)
+        rest.push(member);
+    return rest.length < members.length ? rest : null;
+  }
+
+  /** What is held now, less the members' own spillable grants whose reclaim is not asked yet. */
+  #heldNow(members: readonly Member[]): RoomState {
+    let ownSpillable = 0;
+    const seen = new Set<Grant>();
+    for (const member of members)
+      if (member.unasked)
+        for (const grant of member.holdings.grants)
+          if (
+            grant instanceof GrantImpl &&
+            grant.governor === this &&
+            !grant.closed &&
+            grant.spillable &&
+            !seen.has(grant)
+          ) {
+            seen.add(grant);
+            ownSpillable += grant.held;
+          }
+    return { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
+  }
+
+  #breakKnots(): boolean {
+    // No knot without a waiting statement; nothing kept for later (the ledger lets go of every
+    // member, as #71 r9 review P3's walk did).
+    if (this.#session.length === 0 && this.#admissions.length === 0 && this.#holders.length === 0) {
+      this.#ledger.clear();
+      this.#allFitOwners.clear();
+      return false;
+    }
+    let refused = false;
+    for (;;) {
+      const members = this.#members();
+      if (members.length === 0) {
+        this.#ledger.clear();
+        this.#allFitOwners.clear();
+        return refused;
+      }
+      // Everyone fits beside everything every member and job keeps at once: no knot, in any order.
+      // Decided from the ledger, which re-reads only the members whose inputs changed (#77 r4).
+      // A callback that changed a queue while the ledger was read (an owner's figure that
+      // cancels work): its answer is not this queue's; the order decides.
+      const progress = this.#progress;
+      const stats = Governor.knotCacheStats;
+      const quick = this.#allFit(members);
+      if (quick?.fits === true && this.#progress === progress) {
+        // Test builds: the order's own opening state must be the ledger's, and the order read
+        // eagerly must find no knot (`VERIFY_KNOT_CACHE`).
+        if (VERIFY_KNOT_CACHE) {
+          const order = this.#bank(members, false, [], true);
+          if (order.state.used !== quick.state.used || order.state.loaned !== quick.state.loaned)
+            throw new StaleKnotLedgerError(quick.state, order.state);
+          const eager = this.#bank(members, false, [], false, true).blocked;
+          if (eager.length > 0)
+            throw new KnotCacheInvariantError(
+              eager.map((member) => member.request?.label ?? "servableNow"),
+            );
+        }
+        if (stats !== null) {
+          stats.fits = (stats.fits ?? 0) + 1;
+          stats.rejudged = (stats.rejudged ?? 0) + this.#ledger.rejudged;
+        }
+        return refused;
+      }
+      // Not everyone fits at once. Those that fit beside everything kept, and that the order may
+      // serve before the rest (`#rest`), are served first in any order; what is left is the order
+      // over the rest alone, usually a member or two (#77 r2 review P2: the whole order, and the
+      // key of all its inputs, on every drain).
+      if (quick !== null && this.#progress === progress) {
+        const rest = this.#rest(members, quick.state);
+        if (rest !== null) {
+          const order = this.#bank(rest, true, [], true);
+          if (order.refusedJobs) {
+            this.#noKnotAt = null;
+            refused = true;
+            continue;
+          }
+          if (order.blocked.length === 0 && this.#progress === progress) {
+            // Test builds: the whole order read eagerly must find no knot either.
+            if (VERIFY_KNOT_CACHE) {
+              const eager = this.#bank(members, false, [], false, true).blocked;
+              if (eager.length > 0)
+                throw new KnotCacheInvariantError(
+                  eager.map((member) => member.request?.label ?? "servableNow"),
+                );
+            }
+            if (stats !== null) stats.rest = (stats.rest ?? 0) + 1;
+            return refused;
+          }
+        }
+      }
+      // The order depends only on its inputs (`#knotInputs`), never on what finite holders hold:
+      // with the same inputs as the last check that found no knot, it finds none again.
+      const inputs = this.#knotInputs(members);
+      const hit = inputs !== null && this.#noKnotAt !== null && sameInputs(inputs, this.#noKnotAt);
+      if (stats !== null) {
+        if (hit) stats.hits += 1;
+        else stats.misses += 1;
+      }
+      if (hit) {
+        // Test builds: the whole order, with no side effects and no shortcut, must agree
+        // (`VERIFY_KNOT_CACHE`).
+        if (VERIFY_KNOT_CACHE) {
+          const { blocked } = this.#bank(members, false, [], false, true);
+          if (blocked.length > 0)
+            throw new KnotCacheInvariantError(
+              blocked.map((member) => member.request?.label ?? "servableNow"),
+            );
+        }
+        return refused;
+      }
+      const { blocked, state, refusedJobs } = this.#bank(members, true, [], true);
+      // Jobs whose owner's figure threw were just refused: what was blocked was judged with them
+      // still queued. Judged again without them, never refused on that (#77 r3 review finding 6).
+      if (refusedJobs) {
+        this.#noKnotAt = null;
+        refused = true;
+        continue;
+      }
+      if (blocked.length === 0) {
+        // Test builds: the order's shortcuts (`LentHoldings.retained`'s contract) must agree with
+        // the order read eagerly: a figure that breaks the contract throws here, never a stall.
+        if (VERIFY_KNOT_CACHE) {
+          const eager = this.#bank(members, false, [], false, true).blocked;
+          if (eager.length > 0)
+            throw new KnotCacheInvariantError(
+              eager.map((member) => member.request?.label ?? "servableNow"),
+            );
+        }
+        this.#noKnotAt = inputs;
+        return refused;
+      }
+      this.#noKnotAt = null;
+      const member = this.#knotMember(members, blocked);
+      const request = member?.request;
+      if (request === null || request === undefined) return refused;
+      const queue = this.#queueOf(request);
+      if (queue === null) return refused;
+      this.#reject(
+        queue,
+        request,
+        new MemoryAdmissionError(
+          request.label,
+          request.bytes,
+          Math.max(0, roomMost(this, state, request.includesProgress)),
+        ),
+      );
+      refused = true;
+    }
+  }
+
+  /**
+   * The youngest member of a minimal knot (`#breakKnots`, #77 r2 review P1): starting from every
+   * blocked member, youngest first, a member is dropped when the members that are not blocked
+   * and the rest of the blocked still leave a knot without it; what remains is a core no smaller
+   * set of the blocked forms, and its youngest is refused. A request that only waits behind the
+   * knot (a lower tier, a chain of requests hanging off it, a keeper it frees nothing for) is
+   * dropped, never refused. One run of the safety order per blocked member, and only when a knot
+   * remains, never on a drain that makes progress.
+   */
+  #knotMember(members: readonly Member[], blocked: readonly Member[]): Member | undefined {
+    const blockedSet = new Set(blocked);
+    const others = members.filter((other) => !blockedSet.has(other));
+    let core = [...blocked].sort((a, b) => b.seq - a.seq);
+    for (const member of [...core]) {
+      const without = core.filter((other) => other !== member);
+      if (without.length > 0 && this.#bank([...others, ...without]).blocked.length > 0)
+        core = without;
+    }
+    return core[0];
+  }
+
+  #queueOf(request: Request): Request[] | null {
+    for (const queue of [this.#loans, this.#reads, this.#holders, this.#session, this.#admissions])
+      if (queue.includes(request)) return queue;
+    return null;
+  }
+
+  /**
+   * Every grant the last knot check's order read (`#allFit`, as it reads them): the members' own
+   * grants and what their work names, their lent owners' accounts, and what queued jobs return and
+   * their owners hold. A move of bytes into another grant changes no member's or job's room
+   * (`#refuseDropped`; #71 r12 review P3: every move ran the check). A grant joins these only
+   * through the governor (an admission, a carve or an adoption), each of which drains and lists
+   * them again. Null: unknown, judged in full.
    */
   #boundReads: Set<Grant> | null = null;
 
   /** A queued request that can never be served while the permanent holdings persist: 53200. */
   #refuseUnservable(): void {
-    for (const queue of [this.#holders, this.#admissions])
+    for (const queue of [this.#holders, this.#session, this.#admissions])
       for (const request of [...queue]) {
         const usable = this.usableCapacity(request.includesProgress);
         if (request.bytes > usable)
@@ -2468,8 +2736,15 @@ export class Governor implements MemoryGovernor {
   readonly #loans: Request[] = [];
   readonly #reads: Request[] = [];
   readonly #admissions: Request[] = [];
-  /** Holder growth (`holdsCredit`): served before any queued new admission. */
+  /** Holder growth (`holdsCredit`), the maintenance tier: served before any statement request. */
   readonly #holders: Request[] = [];
+  /**
+   * The session tier: requests of statements that keep credit while they wait (their holdings
+   * keep more than nothing: grants, pins, a lent writer's credit). Served before new admissions,
+   * so none waits behind a request that waits on the credit it keeps.
+   */
+  readonly #session: Request[] = [];
+  #seq = 0;
 
   #draining = false;
   #again = false;
@@ -2546,6 +2821,7 @@ export class Governor implements MemoryGovernor {
       this.#loans.length > 0 ||
       this.#reads.length > 0 ||
       this.#holders.length > 0 ||
+      this.#session.length > 0 ||
       this.#admissions.length > 0
     )
       return false;
@@ -2655,7 +2931,7 @@ export class Governor implements MemoryGovernor {
     // reclaimers may return more now (a publication covered what they keep), so a queued
     // admission asks each of them once more. A read still asks one holder at a time.
     if (bytes === 0)
-      for (const queue of [this.#holders, this.#admissions])
+      for (const queue of [this.#holders, this.#session, this.#admissions])
         for (const request of queue) if (request.readRoom === null) request.asked.clear();
     this.#drain();
   }
@@ -2663,7 +2939,7 @@ export class Governor implements MemoryGovernor {
   forget(grant: GrantImpl): void {
     this.#idleCredit.delete(grant);
     this.#grants.delete(grant);
-    for (const queue of [this.#loans, this.#reads, this.#holders, this.#admissions])
+    for (const queue of [this.#loans, this.#reads, this.#holders, this.#session, this.#admissions])
       for (const request of [...queue])
         if (request.grant === grant) {
           this.#progress++;
@@ -2684,13 +2960,35 @@ export class Governor implements MemoryGovernor {
       this.#again = true;
       return;
     }
+    // Nothing queued (the write path's every release): nothing to serve, refuse or check, so
+    // a release costs no more than it did before the R* order (#77 r2 review P3).
+    if (
+      this.#loans.length === 0 &&
+      this.#reads.length === 0 &&
+      this.#holders.length === 0 &&
+      this.#session.length === 0 &&
+      this.#admissions.length === 0
+    ) {
+      // The last waiter left by cancellation or refusal: nothing of it is kept for a later check
+      // (#77 r2 review P3: its holdings stayed reachable until the next knot check). Both are
+      // empty already on a release with nothing ever queued.
+      this.#ledger.clear();
+      if (this.#allFitOwners.size > 0) this.#allFitOwners.clear();
+      if (this.#turnstile.size > 0) this.#openTurnstile();
+      return;
+    }
     this.#draining = true;
     // A round that serves, refuses and withdraws nothing, yet goes round again, is a spin.
     const guard = retryGuard("governor drain");
     const queued = () =>
-      this.#loans.length + this.#reads.length + this.#holders.length + this.#admissions.length;
+      this.#loans.length +
+      this.#reads.length +
+      this.#holders.length +
+      this.#session.length +
+      this.#admissions.length;
     let progress = -1,
-      waiting = -1;
+      waiting = -1,
+      served: number;
     try {
       do {
         if (RETRY_GUARD_LIMIT !== null) {
@@ -2699,42 +2997,327 @@ export class Governor implements MemoryGovernor {
           waiting = queued();
         }
         this.#again = false;
+        served = this.#progress;
         if (this.#permanent.size > 0) this.#refuseUnservable();
         this.#serve(this.#loans, true);
         if (this.#loans.length === 0) {
           this.#serve(this.#reads, false);
           if (this.#reads.length === 0) {
-            // Holder growth first (GOVERNOR-WAIT-POLICY): new admissions wait while any holder
-            // request is queued, so none can take room a waiting holder needs.
-            this.#serve(this.#holders, false);
-            if (this.#holders.length === 0) this.#serve(this.#admissions, false);
+            // The maintenance tier first (GOVERNOR-WAIT-POLICY): statement requests wait while
+            // any holder growth is queued, so none can take room it needs. Scanned: work that
+            // fits is served though earlier work waits.
+            this.#serve(this.#holders, false, true);
+            if (this.#holders.length === 0) this.#serveStatements();
           }
         }
         // After serving: only a group still waiting is checked, so none that fits now is refused.
-        // A refused group may have blocked the ones behind it: serve again then.
-      } while (this.#refuseAboveBound() || this.#releasedDuringDrain());
-      // Nothing waits: no walk is kept for later (#71 r9 review P3, the last walk kept a finished
-      // owner's graph alive).
-      if (this.#holders.length === 0 && this.#admissions.length === 0) {
-        this.#lastWalk = null;
-      }
+        // A pass that served something goes round again first; the knot check (a few runs of the
+        // safety order) runs only on a pass that served nothing (#77 review P2). A refused group
+        // may have blocked the ones behind it: serve again then.
+      } while (this.#progress !== served || this.#breakKnots() || this.#releasedDuringDrain());
     } finally {
       this.#draining = false;
     }
+    if (this.#turnstile.size > 0) this.#openTurnstile();
+  }
+
+  /**
+   * The session tier, then new admissions. A request whose statement now keeps credit moves from
+   * the admissions to the session tier, in arrival order. The session tier is scanned and goes
+   * before the admissions, except that once it has been served past the admissions' head
+   * `SESSION_BYPASS_LIMIT` times while that head does not need the session tier's credit (it fits
+   * beside everything waiting session requests keep), the head goes first: served when it fits,
+   * and until then nothing of the session tier is (bounded fairness; no knot, since the head
+   * waits only for finite holders).
+   */
+  #serveStatements(): void {
+    for (const request of [...this.#admissions]) {
+      if (request.holdings === null) continue;
+      const raw = this.#holdingsOf(request);
+      if (raw === null || !this.#admissions.includes(request)) continue;
+      // Its callbacks guarded (#71 r4 H2): a throw refuses it, typed.
+      const guarded = guardedHoldings(raw);
+      if ("fault" in guarded) {
+        this.#refuseFaulted(request, guarded.fault, guarded.callback);
+        continue;
+      }
+      if (!this.#keeps(guarded.holdings)) continue;
+      this.#admissions.splice(this.#admissions.indexOf(request), 1);
+      let at = this.#session.findIndex((other) => other.seq > request.seq);
+      if (at < 0) at = this.#session.length;
+      this.#session.splice(at, 0, request);
+    }
+    const head = this.#admissions[0];
+    if (
+      head !== undefined &&
+      this.#session.length > 0 &&
+      head.bypassed >= SESSION_BYPASS_LIMIT &&
+      !this.#needsSession(head)
+    ) {
+      // The head alone, not the admissions behind it (#77 r3 review finding 9).
+      this.#serve(this.#admissions, false, false, true, head);
+      if (this.#admissions[0] === head) return;
+    }
+    // Aging within the session tier (#77 r3 review finding 4): its oldest request, once younger
+    // ones have been served past it `SESSION_BYPASS_LIMIT` times, goes first while it does not need
+    // the credit the session tier keeps (it waits only for finite holders, so no knot): served when
+    // it fits, and until then nothing younger of the session tier is.
+    const oldest = this.#session[0];
+    if (
+      oldest !== undefined &&
+      oldest.passed >= SESSION_BYPASS_LIMIT &&
+      !this.#needsSession(oldest)
+    ) {
+      this.#serve(this.#session, false, false, false, oldest);
+      if (this.#session[0] === oldest) return;
+    }
+    const before = this.#progress;
+    const waiting = [...this.#session];
+    this.#serve(this.#session, false, true);
+    const served = waiting.filter((request) => !this.#session.includes(request));
+    const now = this.#admissions[0];
+    if (now !== undefined && served.length > 0 && this.#progress !== before)
+      now.bypassed += served.length;
+    // Each session request still waiting is passed by every younger one served.
+    for (const request of this.#session)
+      for (const other of served) if (other.seq > request.seq) request.passed += 1;
+    if (this.#session.length === 0) this.#serve(this.#admissions, false);
+  }
+
+  /** Requests waiting in each queue now (tests observe a request queued, never by timing). */
+  get queueLengths(): {
+    readonly loans: number;
+    readonly reads: number;
+    readonly holders: number;
+    readonly session: number;
+    readonly admissions: number;
+  } {
+    return {
+      loans: this.#loans.length,
+      reads: this.#reads.length,
+      holders: this.#holders.length,
+      session: this.#session.length,
+      admissions: this.#admissions.length,
+    };
+  }
+
+  /** Credit-free writers waiting at the turnstile (`turnstile`). */
+  readonly #turnstile = new Set<() => void>();
+
+  /** Writers waiting at the turnstile now (tests observe it, never by timing). */
+  get turnstileWaiters(): number {
+    return this.#turnstile.size;
+  }
+
+  /**
+   * The turnstile before a credit-free writer takes the writer turn (a new transaction, an
+   * autocommit write): null when open, else a cancellable wait. It closes once `WRITER_TURN_LIMIT`
+   * writer turns have completed while the same statement request waited longest (`#turnstileHead`:
+   * of the session tier and the admissions, since a real query's prepared grants promote it), so
+   * continuous writers cannot starve it; it opens when that request leaves its queue, or when
+   * the writer goes idle and the request still cannot be served (the writer's turns are not what
+   * it waits for: another batch of turns may go). A writer at the turnstile holds nothing, so no
+   * request waits on it (a writer that keeps credit, `BeginOptions.holdsCredit`, skips it).
+   */
+  turnstile(signal?: AbortSignal): Promise<void> | null {
+    const head = this.#turnstileHead();
+    if (head === undefined || head.turns < WRITER_TURN_LIMIT) {
+      this.#writerIdle = false;
+      return null;
+    }
+    return new Promise<void>((resolve, reject) => {
+      const open = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        this.#turnstile.delete(open);
+        reject(abortReason(signal));
+      };
+      if (signal?.aborted === true) {
+        abort();
+        return;
+      }
+      signal?.addEventListener("abort", abort, { once: true });
+      this.#turnstile.add(open);
+    });
+  }
+
+  /**
+   * A writer turn ended (`idle`: no writer holds or waits for it now). It counts against the
+   * statement request waiting longest (`turnstile`).
+   */
+  writerTurnEnded(idle: boolean): void {
+    // Nothing waits and nobody is at the turnstile: the writer's hot path pays nothing more
+    // (#77 r2 review P3).
+    if (
+      this.#turnstile.size === 0 &&
+      this.#session.length === 0 &&
+      this.#admissions.length === 0 &&
+      this.#holders.length === 0
+    ) {
+      this.#writerIdle = idle;
+      return;
+    }
+    const head = this.#turnstileHead();
+    if (head !== undefined) head.turns += 1;
+    this.#writerIdle = idle;
+    this.#drain();
+    this.#openTurnstile();
+  }
+
+  /** No writer holds or waits for the turn since the last one ended (`writerTurnEnded`). */
+  #writerIdle = false;
+
+  /** The statement request waiting longest, of the session tier and the admissions. */
+  #turnstileHead(): Request | undefined {
+    const session = this.#session[0],
+      admission = this.#admissions[0];
+    if (session === undefined) return admission;
+    if (admission === undefined) return session;
+    return session.seq < admission.seq ? session : admission;
+  }
+
+  #openTurnstile(): void {
+    const head = this.#turnstileHead();
+    // The writer is idle and the head still waits with no reclaim pending: what the writer's turns
+    // keep is not what it waits for. Another batch of turns may go.
+    if (
+      head !== undefined &&
+      head.turns >= WRITER_TURN_LIMIT &&
+      this.#writerIdle &&
+      head.pending.size === 0
+    )
+      head.turns = 0;
+    if (head !== undefined && head.turns >= WRITER_TURN_LIMIT) return;
+    const waiting = [...this.#turnstile];
+    this.#turnstile.clear();
+    for (const open of waiting) open();
+  }
+
+  /** Whether a statement keeps any credit while it waits (the session tier). */
+  #keeps(holdings: WaitingHoldings): boolean {
+    for (const grant of holdings.grants)
+      if (grant instanceof GrantImpl && grant.governor === this && !grant.closed && grant.held > 0)
+        return true;
+    const pinned = holdings.pinned?.() ?? 0;
+    if ((holdings.retainedInput?.() ?? 0) > 0) return true;
+    if (pinned > 0) return true;
+    // The figure read once, guarded (`guardedHoldings`): never read again here.
+    if (holdings instanceof GuardedHoldings) return holdings.lentFigure > 0;
+    return (holdings.lent?.retained(pinned) ?? 0) > 0;
+  }
+
+  /**
+   * Whether `request` could not fit beside what waiting session requests keep: each grant once,
+   * pins by identity as one union per space, a figure on its own, each lent owner once by its one
+   * figure at the pins that lie in it, as the safety order counts them (`#bank`). Never too
+   * little: the fairness exceptions this decides may only serve a request that needs none of the
+   * session tier's credit (#77 r3 review finding 3: a pin every session waiter kept was counted
+   * once per waiter, and the admissions head was passed without bound).
+   */
+  #needsSession(request: Request): boolean {
+    let used = this.permanentBytes,
+      loaned = 0;
+    const grants = new Set<GrantImpl>();
+    const unions = new Map<PinSpace, PinSet[]>();
+    const owners = new Map<unknown, { readonly owner: LentHoldings; pins: number }>();
+    for (const waiting of [...this.#session]) {
+      const raw = waiting.holdings === null ? null : this.#holdingsOf(waiting);
+      if (raw === null) continue;
+      const guarded = guardedHoldings(raw);
+      if ("fault" in guarded) {
+        this.#refuseFaulted(waiting, guarded.fault, guarded.callback);
+        continue;
+      }
+      const holdings = guarded.holdings;
+      for (const grant of holdings.grants)
+        if (grant instanceof GrantImpl && grant.governor === this && !grant.closed)
+          grants.add(grant);
+      used += Math.max(0, holdings.retainedInput?.() ?? 0);
+      const set = holdings.pins?.();
+      const pinned = holdings.pinned?.() ?? 0;
+      if (set === undefined) used += pinned;
+      else {
+        let sets = unions.get(set.space);
+        if (sets === undefined) unions.set(set.space, (sets = []));
+        sets.push(set);
+      }
+      const lent = holdings.lent;
+      if (lent !== undefined) {
+        const key = ownerKey(lent);
+        let entry = owners.get(key);
+        if (entry === undefined) owners.set(key, (entry = { owner: lent, pins: 0 }));
+        if (set === undefined) entry.pins += pinned;
+      }
+    }
+    const unionOf = new Map<PinSpace, number>();
+    for (const [space, sets] of unions) {
+      const value = unionValue(space, sets);
+      unionOf.set(space, value);
+      used += value;
+    }
+    for (const { owner, pins } of owners.values()) {
+      const spaced = owner.pins === undefined ? 0 : (unionOf.get(owner.pins) ?? 0);
+      try {
+        used += Math.max(0, retainedOf(owner, pins + spaced));
+      } catch (error) {
+        if (error instanceof OwnerFigureContractError) throw error;
+        // A figure that throws: everything it holds (never too little).
+        for (const grant of owner.grants) used += grant.held;
+      }
+    }
+    for (const grant of grants) {
+      used += grant.held;
+      loaned += grant.loan;
+    }
+    return (
+      roomShortfall(this, { used, loaned, idle: 0 }, request.bytes, request.includesProgress) > 0
+    );
   }
 
   /** Whether a queue served before `queue` holds a request: loans, then reads, then holder
    * growth, then new admissions (GOVERNOR-WAIT-POLICY). */
   #preempted(queue: Request[]): boolean {
-    for (const higher of [this.#loans, this.#reads, this.#holders]) {
+    for (const higher of [this.#loans, this.#reads, this.#holders, this.#session]) {
       if (higher === queue) return false;
       if (higher.length > 0) return true;
     }
     return false;
   }
 
-  #serve(queue: Request[], loan: boolean): void {
-    for (let head = queue[0]; head !== undefined; head = queue[0]) {
+  /**
+   * Serves `queue`. FIFO (`scan` false): a head that does not fit waits, and so does every request
+   * behind it. Work-conserving (`scan`): a request that does not fit waits and the next is tried,
+   * in arrival order (the maintenance and session tiers: none of them waits behind another that
+   * fits only later).
+   */
+  #serve(
+    queue: Request[],
+    loan: boolean,
+    scan = false,
+    ahead = false,
+    /** Only this request, FIFO: it is served when it is the head and fits, nothing after it. */
+    only?: Request,
+  ): void {
+    const waiting = new Set<Request>();
+    const next = () => (scan ? queue.find((request) => !waiting.has(request)) : queue[0]);
+    // Whether any grant could be asked to spill: read once per pass, not once per waiting
+    // request (#77 r3 review perf: a scanned tier copied every grant for each request).
+    let spillable: boolean | null = null;
+    const anySpillable = () => {
+      if (spillable === null) {
+        spillable = false;
+        for (const grant of this.#grants)
+          if (grant.spillable) {
+            spillable = true;
+            break;
+          }
+      }
+      return spillable;
+    };
+    for (let head = next(); head !== undefined; head = next()) {
+      if (only !== undefined && head !== only) return;
       const request = head;
       let wholeMinimum = loan || request.includesProgress;
       // Parallel column reads may share a grant. Re-evaluate its missing room after another
@@ -2756,7 +3339,7 @@ export class Governor implements MemoryGovernor {
         return fits && pooled() === credit && demand() === needed;
       };
       if (!room(wholeMinimum)) {
-        for (const grant of [...this.#grants]) {
+        for (const grant of anySpillable() ? [...this.#grants] : []) {
           if (
             !grant.spillable ||
             (grant === request.grant && request.readRoom === null) ||
@@ -2806,34 +3389,23 @@ export class Governor implements MemoryGovernor {
             this.#reject(queue, request, new ReadStepBoundaryError());
             continue;
           }
-          // GOVERNOR-WAIT-POLICY point 5, again as holdings settle: never served while it waits.
-          // Not while a reclaim it asked for is pending: its own holdings may still shrink.
-          const holdings =
-            request.pending.size === 0 && request.holdings !== null
-              ? this.#holdingsOf(request)
-              : undefined;
-          if (holdings === null) continue;
-          const most =
-            holdings === undefined
-              ? undefined
-              : this.#servableOf(queue, request, holdings, false, this.#holderSnapshot(true));
-          if (most === null) continue;
-          if (most !== undefined && demand() > most) {
-            this.#reject(
-              queue,
-              request,
-              new MemoryAdmissionError(request.label, demand(), Math.max(0, most)),
-            );
+          // GOVERNOR-WAIT-POLICY point 5 for a waiting request is the drain's knot check
+          // (`#breakKnots`), after this round: its spillable grants count once its reclaim asks
+          // have settled.
+          if (scan) {
+            waiting.add(request);
             continue;
           }
           return;
         }
       }
-      // A callback may have cancelled or served the head while we asked for room.
-      if (queue[0] !== request) continue;
+      // A callback may have cancelled or served it while we asked for room.
+      const at = queue.indexOf(request);
+      if (at < 0 || (!scan && at !== 0)) continue;
       // Or queued a higher-priority request (reclaim and eviction callouts can enqueue): grant
-      // nothing from this queue then; the drain serves the higher queue first.
-      if (this.#preempted(queue)) return;
+      // nothing from this queue then; the drain serves the higher queue first. (`ahead`: the
+      // admissions' head served before the session tier, `#serveStatements`.)
+      if (ahead ? this.#preempted(this.#session) : this.#preempted(queue)) return;
       // Its signal aborted, and its own listener has not run yet (an earlier listener of that
       // signal released what it waited for, and this drain ran inside it): withdrawn, never served
       // (#71 r9 review P2). An already-aborted `endsWaitOnly` admission's first attempt is not.
@@ -2842,7 +3414,7 @@ export class Governor implements MemoryGovernor {
         continue;
       }
       this.#progress++;
-      queue.shift();
+      queue.splice(at, 1);
       // Its owner's record leaves in this drain. A throwing hook refuses this request only: nothing
       // was taken yet, and the error (its SQLSTATE) is the request's, never the drain's caller's.
       const fault = this.#leave(request);
@@ -2894,7 +3466,9 @@ export class Governor implements MemoryGovernor {
             ? "read"
             : queue === this.#holders
               ? "holder"
-              : "admission",
+              : queue === this.#session
+                ? "session"
+                : "admission",
         wanted,
       );
       // Idle credit and any loan are installed: the holdings are complete.
@@ -2917,6 +3491,10 @@ export class Governor implements MemoryGovernor {
       | "parts"
       | "bound"
       | "holdings"
+      | "seq"
+      | "bypassed"
+      | "passed"
+      | "turns"
       | "aborted"
       | "withdraw"
     > & { includesProgress?: boolean; holdings?: (() => WaitingHoldings) | null },
@@ -2931,8 +3509,10 @@ export class Governor implements MemoryGovernor {
       // The one attempt an already-aborted `endsWaitOnly` admission gets (below).
       let first = false;
       const cancel = () => {
-        const index = queue.indexOf(entry);
-        if (index >= 0) queue.splice(index, 1);
+        // Its queue now: promotion may have moved it to the session tier (`#serveStatements`).
+        const current = this.#queueOf(entry) ?? queue;
+        const index = current.indexOf(entry);
+        if (index >= 0) current.splice(index, 1);
         this.#progress++;
         // Withdrawn before the drain below: its owner's record must not outlive it there.
         this.#leave(entry);
@@ -2941,13 +3521,16 @@ export class Governor implements MemoryGovernor {
       };
       const entry: Request = {
         ...request,
+        seq: ++this.#seq,
+        bypassed: 0,
+        passed: 0,
+        turns: 0,
         includesProgress: request.includesProgress ?? false,
         holdings: request.holdings ?? null,
         asked: new Set(),
         pending: new Set(),
         readRoom,
         parts,
-        bound: null,
         resolve,
         reject,
         detach: () => {
@@ -2966,17 +3549,17 @@ export class Governor implements MemoryGovernor {
         } finally {
           first = false;
         }
-        if (queue.includes(entry)) cancel();
+        if (this.#queueOf(entry) !== null) cancel();
         return;
       }
       signal?.addEventListener("abort", cancel, { once: true });
-      this.#watchStall(queue, entry);
+      this.#watchStall(entry);
       this.#drain();
     });
   }
 
   /** Test builds: rejects `entry` once it has waited `stallAfterMs` with no progress. */
-  #watchStall(queue: Request[], entry: Request): void {
+  #watchStall(entry: Request): void {
     const afterMs = Governor.stallAfterMs;
     if (afterMs === null) return;
     const queuedAt = new Error().stack?.split("\n").slice(3, 16).join("\n") ?? "";
@@ -2986,7 +3569,8 @@ export class Governor implements MemoryGovernor {
       since = Date.now();
     const timer = setInterval(
       () => {
-        if (!queue.includes(entry)) {
+        const current = this.#queueOf(entry);
+        if (current === null) {
           clearInterval(timer);
           return;
         }
@@ -3010,15 +3594,19 @@ export class Governor implements MemoryGovernor {
           holders.set(grant.label, holder);
         }
         this.#reject(
-          queue,
+          current,
           entry,
           new GovernorStallError(
             { label: entry.label, bytes: entry.bytes, includesProgress: entry.includesProgress },
             entry.includesProgress ? this.capBytes : this.capBytes - this.reserveBytes,
             this.usedBytes,
-            [...this.#loans, ...this.#reads, ...this.#holders, ...this.#admissions].map(
-              (request) => request.label,
-            ),
+            [
+              ...this.#loans,
+              ...this.#reads,
+              ...this.#holders,
+              ...this.#session,
+              ...this.#admissions,
+            ].map((request) => request.label),
             [...holders]
               .filter(([, holder]) => holder.held > 0)
               .map(([label, holder]) => ({ label, ...holder })),
@@ -3199,6 +3787,7 @@ export class Governor implements MemoryGovernor {
       this.#loans.length > 0 ||
       this.#reads.length > 0 ||
       this.#holders.length > 0 ||
+      this.#session.length > 0 ||
       this.#admissions.length > 0
     )
       return false;
@@ -3330,8 +3919,9 @@ export class Governor implements MemoryGovernor {
 
   /**
    * Bytes moved between grants (`transferCredit`, `creditMoved`): nothing new fits, since what is
-   * used is unchanged, but a waiter keeping the grant they moved into may now be above its bound.
-   * Such a waiter is refused now (#71 r11 review P2), and only then are the ones behind it served.
+   * used is unchanged, but a waiter keeping the grant they moved into may now be one the order can
+   * never serve. The knot check runs now (`#breakKnots`: it refuses, never serves; #71 r11 review
+   * P2), and only after a refusal are the ones behind it served.
    * Nothing is served otherwise: credit one owner moves between its accounts mid-step stays that
    * owner's. A full drain here handed a writer's just-moved credit to queued holder growth, and
    * the writer's step went round without progress.
@@ -3341,14 +3931,14 @@ export class Governor implements MemoryGovernor {
       this.#again = true;
       return;
     }
-    if (this.#holders.length === 0 && this.#admissions.length === 0) return;
-    // A grant no waiter's bound reads: no bound changed (#71 r12 review P3: every move judged
-    // every waiter, 10–25 µs at 100 waiters).
+    if (this.#holders.length === 0 && this.#session.length === 0 && this.#admissions.length === 0)
+      return;
+    // A grant no member's or job's room reads: nothing changed for the order (#71 r12 review P3).
     if (this.#boundReads?.has(target) === false) return;
     this.#draining = true;
     let refused: boolean;
     try {
-      refused = this.#refuseAboveBound();
+      refused = this.#breakKnots();
     } finally {
       this.#draining = false;
     }
@@ -3376,6 +3966,7 @@ export class Governor implements MemoryGovernor {
       this.#loans.length > 0 ||
       this.#reads.length > 0 ||
       this.#holders.length > 0 ||
+      this.#session.length > 0 ||
       this.#admissions.length > 0
     )
       return null;
@@ -3434,6 +4025,7 @@ export class Governor implements MemoryGovernor {
           this.#loans.length > 0 ||
           this.#reads.length > 0 ||
           this.#holders.length > 0 ||
+          this.#session.length > 0 ||
           this.#admissions.length > 0
         )
           return false;

@@ -242,8 +242,10 @@ it("counts a queued holder's retained input until it is served", async () => {
       (error: unknown) => String((error as { sqlState?: string }).sqlState ?? error),
     );
   await new Promise<void>((resolve) => setImmediate(resolve));
-  // Alone the load fits (1 + 16 ≤ 17.5); beside the reader's 1 MiB it never can (18 > 17.5).
-  expect(g.servableNow({ grants: [reader] })).toBeLessThanOrEqual(0);
+  // Its input stays while it waits: the reader's bound counts it, in no owner. Under R*'s safety
+  // order (memory/README.md "Admission order (R*)") the reader may be served before the load,
+  // beside it: 17.5 − 1 (its own grant) − 16 (the load's input) = 0.5 MiB, not 16.5.
+  expect(g.servableNow({ grants: [reader] })).toBe(M / 2);
   stop.abort(new Error("cleanup"));
   expect(await load).toMatch(/cleanup/);
   finite.close();

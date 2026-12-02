@@ -18,6 +18,8 @@ import {
   Governor,
   type Grant,
   type LentHoldings,
+  type PinSet,
+  type PinSpace,
   type WaitingHoldings,
 } from "../memory/governor.js";
 import { ReaderRegistry, ViewPinSpace } from "../write/state.js";
@@ -207,6 +209,10 @@ it("refuses a holder whose owner's figure throws only at a waiter's pin (typed)"
     chain = g.openHolderChain("writer", "writer");
   const w = await g.admit({ label: "writer", minimumBytes: 6 * M, spillable: false });
   const f = await g.admit({ label: "finite", minimumBytes: 10 * M, spillable: false });
+  // The waiter's pin by identity in the owner's space, as the engine reports it (a figure pin of a
+  // statement lending none counts beside every owner under R*, #77 r3).
+  const space: PinSpace = { union: (sets) => (sets.length > 0 ? M : 0) };
+  const pin: PinSet = { space };
   let throws = 0;
   const holder = outcome(
     g.admitGroup({
@@ -215,6 +221,7 @@ it("refuses a holder whose owner's figure throws only at a waiter's pin (typed)"
       holdsCredit: chain,
       owner: {
         grants: [w],
+        pins: space,
         retained: (p) => {
           if (p > 0) {
             throws += 1;
@@ -231,7 +238,7 @@ it("refuses a holder whose owner's figure throws only at a waiter's pin (typed)"
       label: "reader",
       minimumBytes: M,
       spillable: false,
-      holdings: () => ({ grants: [], pinned: () => M }),
+      holdings: () => ({ grants: [], pins: () => pin }),
     }),
   );
   await turn();

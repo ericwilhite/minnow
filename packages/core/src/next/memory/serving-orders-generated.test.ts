@@ -3,10 +3,11 @@
  * `orders.test.ts` as a seeded property): two queued holders and two waiting statements over a
  * writer account of eight 1 MiB regions, each pin a set of regions.
  *
- * Law (GOVERNOR-WAIT-POLICY points 5–6, memory/README.md "Holder inventory"): a statement above
- * its bound is refused 53200, and its bound is what it could get once everything finite is
- * released and the queue ahead is served FIFO. So no statement is refused when the FIFO serving
- * order finishes: here, every request is served.
+ * Law (GOVERNOR-WAIT-POLICY points 5–6, memory/README.md "Holder inventory", "Admission order
+ * (R*)"): a statement is refused 53200 only when no safety order could serve it once everything
+ * finite is released. So no statement is refused, or left waiting, when the FIFO serving order
+ * finishes: here, every request is served. (#71's FIFO governor also checks each bound against
+ * the exact FIFO bound, `exactBound`; R*'s safety order is not FIFO.)
  *
  * The oracle is physical and independent of the governor: what each live request holds, region
  * by region, in the FIFO order (holders first: H, then J; then R, then S). Each must fit beside
@@ -24,10 +25,9 @@
  * its figure lies in W (#71 r10 review P1 3): R keeps that account whole, and the writer places
  * its figure in W (`retainedIn`, the placement contract), so it counts beside it, exactly.
  *
- * Once every finite holder has finished, a request is left waiting only in a knot (`leftWaiting`):
- * the first one waiting could be served if the others ended, and cannot fit beside what they keep.
- * Breaking knots is R* (#77, which requires every request to settle). A request whose bound is
- * above what can come back is never left waiting (#71 r10 review P1 3).
+ * Once every finite holder has finished, no request is left waiting: R* refuses a knot's member
+ * (memory/README.md "Knots"), and a bound above what can come back is no bound (#71 r10 review
+ * P1 3).
  *
  * Pins are reported by identity (`WaitingHoldings.pins` in W's `PinSpace`), or as figures
  * (`pinned`), which are exact only when the pins are disjoint and one owner is counted (beside
@@ -117,28 +117,38 @@ function fifoFinishes(c: Case): boolean {
   return true;
 }
 
+/** Every order of `xs`. */
+function permutations<T>(xs: readonly T[]): T[][] {
+  if (xs.length <= 1) return [[...xs]];
+  return xs.flatMap((x, i) =>
+    permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map((rest) => [x, ...rest]),
+  );
+}
+
 /**
- * Why requests are left waiting once every finite holder has finished, or null when that is a
- * knot (R*, #77): the first one waiting (holders first, FIFO) waits for room that comes back only
- * when another one waiting ends: it fits once they end (`exactBound`, or a holder's own bound),
- * and does not fit beside what they keep. With figures that are not exact, a statement's bound is
- * not checked.
+ * Whether some order R* may serve in finishes (#77 r3 review: the governor must serve wherever its
+ * own order would, not only where FIFO does): the maintenance tier first (H's growth and J), then
+ * the session tier (a statement that keeps credit: R, and S when it keeps any), then the
+ * admissions, in any order within a tier; each request fitting beside what the live ones hold.
  */
-function leftWaiting(c: Case, settled: readonly string[]): string | null {
-  const waiting = names.filter((_, i) => settled[i] === "pending");
-  const first = waiting[0];
-  if (first === undefined) return null;
-  const alone =
-    first === "H"
-      ? ORDINARY - physical(c, ["H", "J"])
-      : first === "J"
-        ? ORDINARY - physical(c, ["J"])
-        : exact(c)
-          ? exactBound(c, first)
-          : Infinity;
-  if (ask(c, first) > alone) return `${first} waits for room that cannot come back`;
-  if (physical(c, waiting) + ask(c, first) <= ORDINARY) return `${first} waits though it fits`;
-  return null;
+function tierOrderFinishes(c: Case): boolean {
+  const session: Name[] = c.sHeld > 0 ? ["R", "S"] : ["R"];
+  const admissions: Name[] = c.sHeld > 0 ? [] : ["S"];
+  for (const first of permutations<Name>(["H", "J"]))
+    for (const second of permutations(session))
+      for (const third of permutations(admissions)) {
+        let live: Name[] = [...names];
+        let ok = true;
+        for (const n of [...first, ...second, ...third]) {
+          if (physical(c, live) + ask(c, n) > ORDINARY) {
+            ok = false;
+            break;
+          }
+          live = live.filter((k) => k !== n);
+        }
+        if (ok) return true;
+      }
+  return false;
 }
 
 /** W's regions as a pin space: a set's union counts each region once. */
@@ -279,6 +289,13 @@ const cases: fc.Arbitrary<Case> = fc.record({
 
 /** Figures carry the law only where they are exact: disjoint pins, one owner. */
 const exact = (c: Case) => c.identity || (!c.two && !c.hPins.some((r) => c.rPins.includes(r)));
+/**
+ * Where R*'s refusals carry the FIFO law: as `exact`, and R's pin (it lends no owner) by identity
+ * or none. A figure pin that lies in no owner the order can name counts on its own in R* (#77 r3:
+ * placed in the one owner counted, it hid that owner's account and left a knot unrefused), so
+ * there R may be refused early, never left waiting (memory/README.md "Knots").
+ */
+const rStarExact = (c: Case) => exact(c) && (c.identity || c.rPins.length === 0);
 
 /** The reviewer's grid (orders.test.ts): 576 cases a report kind, each pin of 2 or 4 regions. */
 it("refuses none of the reviewer's grid when the FIFO order finishes", async () => {
@@ -309,10 +326,10 @@ it("refuses none of the reviewer's grid when the FIFO order finishes", async () 
                   };
                   const bounded = await replay(c, true);
                   expect(bounded.used).toBe(0);
-                  expect(leftWaiting(c, bounded.settled), JSON.stringify(c)).toBe(null);
+                  expect(bounded.settled, JSON.stringify(c)).not.toContain("pending");
                   if (!fifoFinishes(c)) continue;
                   if (identity) finishes += 1;
-                  if (exact(c) && bounded.settled.some((outcome) => outcome !== "served"))
+                  if (rStarExact(c) && bounded.settled.some((outcome) => outcome !== "served"))
                     refused.push(JSON.stringify({ c, settled: bounded.settled }));
                 }
   // 168 of the 576 finish in FIFO order (the reviewer's count).
@@ -330,25 +347,20 @@ for (const seed of seedsFor("next-serving-orders", [0x71b1, 0x71b2]))
         const fifo = fifoFinishes(c);
         const bounded = await replay(c, true);
         expect(bounded.used, `${context}: drains to zero`).toBe(0);
-        // Every finite holder has finished: nothing is left waiting but in a knot.
-        expect(leftWaiting(c, bounded.settled), `${context}: ${String(bounded.settled)}`).toBe(
-          null,
-        );
-        const listed = c.listed && c.rHeld > 0;
-        if (listed) {
+        // R* (memory/README.md "Admission order (R*)") serves in its safety order, work-
+        // conserving, not FIFO: a statement's bound is judged beside the waiting statements its
+        // tier serves first, and may serve it ahead of a holder that cannot fit, so the FIFO
+        // bound (`exactBound`, #71's law) is not its bound either way. Its law here is the one
+        // below: no request is refused or left waiting when the FIFO order finishes.
+        void exactBound;
+        // R*'s liveness (memory/README.md "Knots"): once the finite holder goes, every request
+        // is served or refused 53200, never left waiting, whether or not any order finishes.
+        expect(bounded.settled, `${context}: none left waiting`).not.toContain("pending");
+        if (c.listed && c.rHeld > 0) {
           reach.reach("the writer lists a waiting statement's own account");
           if (bounded.settled[2] === "53200")
             reach.reach("a statement whose own account the writer lists, refused");
         }
-        // Each bound is exact where the reports carry it: no more (never left waiting for what
-        // it could not get) and no less (never refused what it could).
-        if (exact(c))
-          for (const waiter of ["R", "S"] as const) {
-            const want = exactBound(c, waiter);
-            const got = bounded.bounds[waiter];
-            if (want <= 0) expect(got, `${context}: ${waiter}'s bound`).toBeLessThanOrEqual(0);
-            else expect(got, `${context}: ${waiter}'s bound`).toBe(want);
-          }
         if (fifo) {
           // The oracle agrees with the governor's own unbounded replay.
           const unbounded = await replay(c, false);
@@ -356,7 +368,7 @@ for (const seed of seedsFor("next-serving-orders", [0x71b1, 0x71b2]))
             names.map(() => "served"),
           );
           reach.reach("the FIFO order finishes");
-          if (exact(c)) {
+          if (rStarExact(c)) {
             expect(bounded.settled, `${context}: no false refusal`).toEqual(
               names.map(() => "served"),
             );
@@ -372,6 +384,14 @@ for (const seed of seedsFor("next-serving-orders", [0x71b1, 0x71b2]))
         } else {
           reach.reach("the FIFO order does not finish");
           if (bounded.settled.includes("53200")) reach.reach("a statement refused");
+        }
+        // Wherever an order R* may serve in finishes (exhaustive over the tiers' orders), every
+        // request is served, though FIFO's would not finish.
+        if (tierOrderFinishes(c) && rStarExact(c)) {
+          expect(bounded.settled, `${context}: served where R*'s order finishes`).toEqual(
+            names.map(() => "served"),
+          );
+          if (!fifo) reach.reach("an R* order finishes where FIFO's does not");
         }
       }),
       { seed, numRuns: 400 },

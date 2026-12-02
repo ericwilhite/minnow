@@ -140,7 +140,11 @@ it("refuses the request judged, typed, when an owner's placement throws", async 
 
 // The grants a bound reads beyond the waiter's own (`#boundReads`): its lent owner's accounts, and
 // a queued holder's owner's. A move into either is judged at once.
-for (const into of ["the lent owner's account", "a queued job's owner account"] as const)
+for (const into of [
+  "the lent owner's account",
+  "a queued job's owner account",
+  "a grant a queued job names",
+] as const)
   it(`refuses a waiter at once when bytes move into ${into}`, async () => {
     const g = new Governor(20 * M),
       stop = new AbortController();
@@ -152,13 +156,15 @@ for (const into of ["the lent owner's account", "a queued job's owner account"] 
     const owner: LentHoldings = { grants: [W], retained: () => W.held };
     const chain = g.openHolderChain("writer", "writer");
     const job =
-      into === "a queued job's owner account"
+      into !== "the lent owner's account"
         ? g
             .admitGroup({
               label: "owner work",
               holdsCredit: chain,
-              owner,
-              returns: () => [],
+              // Its owner's account, or a grant its work names and holds until it is served.
+              ...(into === "a queued job's owner account"
+                ? { owner, returns: () => [] }
+                : { returns: () => [{ grant: W, bytes: 0 }] }),
               signal: stop.signal,
               // Fits beside W once the finite holders end, but not beside W grown by 1 MiB.
               grants: [

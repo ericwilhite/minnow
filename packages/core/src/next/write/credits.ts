@@ -269,6 +269,25 @@ export class WriteCredits {
     this.#workingMinimum = work;
   }
 
+  /**
+   * The owner's own work served and running now (a merge holding its credit, a flush writing),
+   * beyond the work whose growth is queued (`queuedOwnWork`): the engine reports it. While any
+   * runs, what this owner holds is finite: that work ends and returns it, and its end wakes the
+   * queue, so every bound is decided again then, exactly (R* PR 2, per-work release).
+   */
+  bindRunningWork(running: () => number): void {
+    this.#runningWork = running;
+  }
+  #runningWork: () => number = () => 0;
+  /** The owner's work whose growth waits in the governor now (one record each). */
+  get queuedOwnWork(): number {
+    return this.#queuedWork.size;
+  }
+  /** Whether the owner's own work is running (`bindRunningWork`). */
+  get workRunning(): boolean {
+    return this.#runningWork() > 0;
+  }
+
   /** Includes the funded handoff before the private account is returned. */
   /**
    * The bytes this owner's growth waits for in the governor, by whether it may use the progress
@@ -846,11 +865,14 @@ export class WriteCredits {
           ...(holdings === undefined
             ? {
                 ...(this.#owner === null ? {} : { owner: this.#owner() }),
+                // While other work of the owner runs, what it holds is finite (`bindRunningWork`).
                 returns: () =>
-                  accounts.map((account, i) => ({
-                    grant: account,
-                    bytes: Math.max(0, account.held - (floors[i] ?? 0)),
-                  })),
+                  this.workRunning
+                    ? []
+                    : accounts.map((account, i) => ({
+                        grant: account,
+                        bytes: Math.max(0, account.held - (floors[i] ?? 0)),
+                      })),
               }
             : {}),
           onLeave: leave,

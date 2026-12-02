@@ -13,7 +13,8 @@
  * could never be served beside what its statement keeps, judged when it is decided and again when
  * the queue changes; otherwise it is served once the finite holders release, never left waiting.
  * "Could never be served" is the shadow model below, written from the policy, not from the
- * governor: every finite holder released; the owner's queued growth served FIFO by the room rule
+ * governor: every finite holder released; the owner's queued growth served in any order (the
+ * maintenance tier is scanned) by the room rule
  * (every request fits the cap; one that is not a private-progress group also fits cap − reserve,
  * where loans do not count); each served job returns the open accounts it names (each once); a
  * job that never fits blocks the step behind it.
@@ -126,8 +127,8 @@ const anyHistory: fc.Arbitrary<History> = fc
   .map((drawn) => ({
     ...drawn,
     loan: drawn.statement === 0 ? 0 : drawn.loan,
-    // A cancel from a drain withdraws a job queued behind the one being served (FIFO: never one
-    // served before it; a served growth cancelled before it runs is servable-queue.test.ts's).
+    // A cancel from a drain withdraws a job that arrived after the one being served (a served
+    // growth cancelled before it runs is servable-queue.test.ts's).
     cancel:
       drawn.cancel.kind !== "during"
         ? drawn.cancel
@@ -154,11 +155,13 @@ const cancelShaped: fc.Arbitrary<History> = fc
     account: fc.integer({ min: 4, max: 8 }),
     finite: fc.integer({ min: 10, max: 14 }),
     trigger: fc.record({ ask: fc.integer({ min: 8, max: 16 }), progress: fc.boolean() }),
-    victim: fc.record({ ask: fc.integer({ min: 1, max: 10 }), progress: fc.boolean() }),
+    // At least the trigger's ask, in its class: the scan never serves it before the trigger.
+    extra: fc.integer({ min: 0, max: 4 }),
     progress: fc.boolean(),
     offset: fc.nat(7),
   })
-  .map(({ statement, account, finite, trigger, victim, progress, offset }) => {
+  .map(({ statement, account, finite, trigger, extra, progress, offset }) => {
+    const victim = { ask: trigger.ask + extra, progress: trigger.progress };
     // The step lands between its bound without the victim's return and its bound with it.
     const kept = statement + account;
     const without = progress ? C - kept : Math.min(C - kept, C - R - kept);
@@ -249,7 +252,9 @@ const x1Shaped: fc.Arbitrary<History> = fc
       finite: [finite],
       jobs: [
         { ask, progress: false, returns: [0] },
-        ...(work ? [{ ask: 1, progress: false, returns: [0] }] : []),
+        // R* (#77): the maintenance tier is scanned, so work that fits now is served at once; it
+        // asks what fits only once the finite holder and the statement holder are gone.
+        ...(work ? [{ ask: ask - extra, progress: false, returns: [0] }] : []),
       ],
       step: { bytes: 1, progress: false },
       cancel: { kind: "none" },
@@ -302,7 +307,39 @@ const importShaped: fc.Arbitrary<History> = fc
     } satisfies History;
   });
 
+/**
+ * #77 (R*): a job naming nothing that does not fit beside what is held now but fits once the
+ * finite holder goes, and a small step behind it: the order serves nothing below such a job, so
+ * the step is refused conservatively where waiting would have served it (the reach "refused
+ * behind a holder naming nothing", which the other shapes reach too rarely under R*).
+ */
+const namelessShaped: fc.Arbitrary<History> = fc
+  .record({
+    account: fc.integer({ min: 2, max: 6 }),
+    statement: fc.integer({ min: 1, max: 4 }),
+    ask: fc.integer({ min: 3, max: 6 }),
+    extra: fc.integer({ min: 0, max: 2 }),
+    step: fc.integer({ min: 1, max: 4 }),
+  })
+  .map(({ account, statement, ask, extra, step }) => ({
+    statement,
+    loan: 0,
+    accounts: [account],
+    finite: [C - R - statement - account - ask + 1 + extra],
+    jobs: [{ ask, progress: false, returns: [] }],
+    step: { bytes: Math.min(step, C - R - statement - account - ask), progress: false },
+    cancel: { kind: "none" as const },
+    turn: true,
+    lentLoan: 0,
+    floor: 0,
+    lifetime: 0,
+    pinned: 0,
+    unnamed: 0,
+    report: "nameless" as const,
+  }));
+
 const history: fc.Arbitrary<History> = fc.oneof(
+  { weight: 1, arbitrary: namelessShaped },
   { weight: 1, arbitrary: x1Shaped },
   { weight: 1, arbitrary: importShaped },
   { weight: 3, arbitrary: anyHistory },
@@ -359,18 +396,20 @@ function predict(h: History): Predicted {
       if (!running.includes(cancel.job)) cancelOf(cancel.job);
     }
   };
+  // The maintenance tier is scanned: in arrival order, every queued job that fits is served.
   const drain = () => {
-    for (let head = queue[0]; head !== undefined; head = queue[0]) {
-      const spec = h.jobs[head];
-      if (spec === undefined || !fits(room, spec.ask, spec.progress)) return;
-      queue.shift();
-      serve(head);
+    for (const job of [...queue]) {
+      const spec = h.jobs[job];
+      if (spec === undefined || !queue.includes(job) || !fits(room, spec.ask, spec.progress))
+        continue;
+      queue.splice(queue.indexOf(job), 1);
+      serve(job);
     }
   };
   // Enqueued in order, synchronously: one served at once runs until a later turn.
   h.jobs.forEach((spec, job) => {
     if (cancelled.has(job)) return;
-    if (queue.length === 0 && fits(room, spec.ask, spec.progress)) serve(job);
+    if (fits(room, spec.ask, spec.progress)) serve(job);
     else queue.push(job);
   });
   const settle = () => {
@@ -394,35 +433,54 @@ function predict(h: History): Predicted {
   const queued = [...queue];
   if (queue.length === 0 && fits(room, h.step.bytes, h.step.progress))
     return { outcome: "served at once", queued };
-  // The bound: finite holders released, the statement's and the open accounts' credit kept.
+  // The bound: finite holders released, the statement's and the open accounts' credit kept,
+  // except what running jobs name (they finish and return it).
   const bound = (jobs: readonly number[]) => {
+    const returning = new Set(running.flatMap((job) => h.jobs[job]?.returns ?? []));
     const kept: Room = {
       used:
-        h.statement + h.loan + [...open].reduce((sum, index) => sum + (h.accounts[index] ?? 0), 0),
+        h.statement +
+        h.loan +
+        [...open]
+          .filter((index) => !returning.has(index))
+          .reduce((sum, index) => sum + (h.accounts[index] ?? 0), 0),
       loaned: h.loan,
     };
+    // Any order (the tier is scanned): serve whatever fits until nothing does.
     const credited = new Set<number>();
-    for (const job of jobs) {
-      const spec = h.jobs[job];
-      if (spec === undefined) continue;
-      if (!fits(kept, spec.ask, spec.progress)) return Math.min(0, most(kept, h.step.progress));
-      for (const index of spec.returns)
-        if (open.has(index) && !credited.has(index)) {
-          credited.add(index);
-          kept.used -= h.accounts[index] ?? 0;
-        }
+    const left = new Set(jobs);
+    for (let moved = true; moved;) {
+      moved = false;
+      for (const job of left) {
+        const spec = h.jobs[job];
+        if (spec === undefined || !fits(kept, spec.ask, spec.progress)) continue;
+        left.delete(job);
+        moved = true;
+        for (const index of spec.returns)
+          if (open.has(index) && !returning.has(index) && !credited.has(index)) {
+            credited.add(index);
+            kept.used -= h.accounts[index] ?? 0;
+          }
+      }
     }
-    return most(kept, h.step.progress);
+    return left.size > 0 ? Math.min(0, most(kept, h.step.progress)) : most(kept, h.step.progress);
   };
   if (h.step.bytes > bound(queue)) return { outcome: "refused at once", queued };
-  const cancel = h.cancel;
-  if (cancel.kind === "during") {
-    const trigger = queue.indexOf(cancel.trigger);
-    const victim = queue.indexOf(cancel.job);
-    // Served in turn, the trigger withdraws a job still queued behind it.
-    if (trigger >= 0 && victim > trigger) {
-      const rest = queue.filter((job) => job !== cancel.job);
-      if (h.step.bytes > bound(rest)) return { outcome: "refused after a cancel", queued };
+  // The finite holders release one at a time; each release drains the queue (a served trigger may
+  // withdraw a job), and the step's bound is checked after every drain, as the governor does.
+  // Only a withdrawal can lower it.
+  for (const bytes of h.finite) {
+    room.used -= bytes;
+    drain();
+    if (h.step.bytes > bound(queue)) return { outcome: "refused after a cancel", queued };
+    while (running.length > 0) {
+      const job = running.shift();
+      const spec = job === undefined ? undefined : h.jobs[job];
+      if (spec === undefined) continue;
+      room.used -= spec.ask;
+      for (const index of spec.returns) if (open.delete(index)) room.used -= h.accounts[index] ?? 0;
+      drain();
+      if (h.step.bytes > bound(queue)) return { outcome: "refused after a cancel", queued };
     }
   }
   return { outcome: "served after release", queued };
@@ -778,7 +836,20 @@ for (const seed of seedsFor("next-servable-queue", [0x71a1, 0x71a2]))
           // refusal is the conservative default's (#71 r3 P2): a wait could have served it.
           if (replay.actual.startsWith("served") && result.unnamedBlocked)
             reach.reach("refused behind a holder naming nothing");
-          else
+          // A figure pin of a statement that lends no owner counts beside the owner's figure,
+          // not inside it (#77 r3: placed in the one owner counted, it hid an account when it lay
+          // in an owner no waiter names, and a knot went unrefused): early, a declared limit
+          // (memory/README.md "Knots"; engine statements pin by identity). Only that double count
+          // is accepted (#77 r3 review finding 4): the policy with the pin counted once more
+          // beside the owner (as memory the statement keeps outside it) must refuse it too.
+          else if (replay.actual.startsWith("served") && (h.pinned ?? 0) > 0 && !h.turn) {
+            const doubled = predict({ ...judged, statement: judged.statement + (h.pinned ?? 0) });
+            expect(
+              doubled.outcome.startsWith("refused"),
+              `${context}: refused beyond the pin's double count (${doubled.outcome})`,
+            ).toBe(true);
+            reach.reach("a loose figure pin counted beside its owner, early");
+          } else
             expect(
               replay.actual.startsWith("served"),
               `${context}: refused, yet served unbounded (${replay.actual})`,

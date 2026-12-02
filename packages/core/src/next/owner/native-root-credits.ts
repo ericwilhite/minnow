@@ -5,7 +5,7 @@ import type {
   NativeWriteStepBoundary,
   NativeWriteStepOptions,
 } from "../access/native-write-step.js";
-import type { Grant, MemoryGovernor } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor } from "../memory/governor.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import { releaseIdle } from "../write/budget.js";
 
@@ -21,6 +21,8 @@ export interface NativeRootCreditScope {
       signal: AbortSignal,
       options?: NativeWriteStepOptions,
     ): Promise<NativeWriteStepBoundary>;
+    /** The writer's holdings the statement keeps while it waits (it holds the writer turn). */
+    writerHoldings?(): LentHoldings | null;
   };
   /** Only a proven complete step can select this mode; pass it unchanged to both ports. */
   readonly includesProgress?: boolean;
@@ -93,8 +95,19 @@ export class NativeRootCredits {
       let grants: readonly Grant[] | null = null;
       try {
         boundary.check();
+        // The statement holds the writer turn and its credit while the root opens: bounded by
+        // them, in the session tier (GOVERNOR-WAIT-POLICY point 5).
+        const lent = scope.statement.writerHoldings?.() ?? null;
         grants = await scope.governor.admitGroup({
           label: "native root open",
+          ...(lent === null
+            ? {}
+            : {
+                holdings: () => ({
+                  grants: [],
+                  lent: scope.statement.writerHoldings?.() ?? lent,
+                }),
+              }),
           signal: AbortSignal.any([scope.signal, boundary.invalidated]),
           includesProgress: scope.includesProgress === true,
           grants: ROLES.map((role) => ({

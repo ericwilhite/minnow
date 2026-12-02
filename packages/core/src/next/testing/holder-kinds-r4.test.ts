@@ -169,6 +169,9 @@ it("E1 range-cursor-shaped holder in the engine-bound writer chain: reader left 
  * Two owner chains (exclusive owner work), H1 named (returns its account), H2 naming nothing.
  * Cap 20 (ordinary 17.5). GA 2 (H1's), GB 6 (H2's owner keeps it until H2 is served), S 4.
  * H1 asks 9: 2 + 6 + 4 + 9 = 21 > 17.5, never; H2 (1) waits behind H1 (FIFO): S never served.
+ * R* (#77): the maintenance tier is served work-conserving, so a nameless H2 that fits now is
+ * served at once and leaves the queue (its credit is then a finite holder's); H2 asks 6 here
+ * (12 + 6 > 17.5), so it stays queued beside H1, the case this is about.
  */
 async function e2(bounded: boolean) {
   // The stall guard watches only the reader's step (armed just before it queues).
@@ -190,7 +193,7 @@ async function e2(bounded: boolean) {
   );
   const h2 = outcome(
     g.admitGroup({
-      ...group("H2 nameless", 1 * M),
+      ...group("H2 nameless", 6 * M),
       holdsCredit: b,
       nameless: true,
       signal: stop.signal,

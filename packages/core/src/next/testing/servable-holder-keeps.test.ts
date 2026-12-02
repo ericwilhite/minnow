@@ -244,10 +244,10 @@ it("B2 the turn holder's statement step (WriteCredits.growTo with holdings) besi
   credits.close();
   expect(g.usedBytes).toBe(0);
   expect(wFirst, "the turn holder's step waits").toBe("pending");
-  expect({ bound: bound <= 0, first }, "the reader is refused at once").toEqual({
-    bound: true,
-    first: "53200",
-  });
+  // The reader and the turn holder's step need each other's credit: a knot, its youngest member
+  // (the reader) refused at once (the R* knot check; `bound` is what servableNow reports beside it).
+  void bound;
+  expect(first, "the reader is refused at once").toBe("53200");
   expect(final === "53200" || w === "53200").toBe(true);
 });
 
@@ -299,11 +299,17 @@ async function a3(bounded: boolean) {
   return { bound, first, final, grew, used: g.usedBytes };
 }
 
-it("A3 a turn-less reader's pin inside the writer's account is counted twice", async () => {
+// A declared limit under R* (#77 r3): a figure pin of a statement that lends no owner counts on
+// its own, beside the owner's figure, so this reader is refused early, typed, never left waiting.
+// Placed in the one owner counted (#71 r3 A3's fix, which #71's FIFO walk keeps), it hid that
+// owner's account when the pin lay in an owner no waiter names, and a knot went unrefused
+// (serving-orders-generated, `two` with figures). Engine statements pin by identity in their
+// space's owner, where A3's law holds (the identity cases above).
+it("A3 a turn-less reader's figure pin inside the writer's account: early under R*, declared", async () => {
   const bounded = await a3(true);
   const unbounded = await a3(false);
   expect(unbounded.final).toBe("served");
-  expect(bounded.final).toBe("served");
+  expect(bounded.final).toBe("53200");
 });
 
 /**
@@ -558,5 +564,59 @@ it("credits a grant two queued holders name once, and frees it whole at its last
   await Promise.all(jobs);
   for (const grant of [F, S, A]) grant.close();
   writer.close();
+  expect(g.usedBytes).toBe(0);
+});
+
+it("B4 a writer-chain cursor carrying its statement's holdings counts the writer once, so a reader waits and is served", async () => {
+  // A range cursor of the writer chain carries its statement's holdings, the writer's figure lent
+  // (#71 r4: as the engine's cursor does; a cursor naming nothing is credit nobody named whatever
+  // its chain carries). Writer 4, reader 4, finite 8; the cursor asks 5: 4 + 4 + 5 fits once F
+  // releases, so the reader's step waits and is served. Counted as credit nobody named, the cursor
+  // would not fit beside what is held now: the reader refused at once.
+  Governor.stallAfterMs = 1_500;
+  const g = new Governor(20 * M);
+  const credits = await WriteCredits.open(g, { rows: 4 * M, metadata: 0, commits: 0, merge: 0 });
+  expect(credits.rows.allocate(4 * M)).toBe(true);
+  credits.bindOwner(() => ({
+    grants: credits.grants(),
+    retained: (pinned) =>
+      Math.max(0, credits.grants().reduce((sum, grant) => sum + grant.held, 0) - pinned),
+  }));
+  const reader = await g.admit({ label: "reader", minimumBytes: 4 * M, spillable: false });
+  const F = await g.admit({ label: "finite", minimumBytes: 8 * M, spillable: false });
+  const cursor = g
+    .admit({
+      label: "range cursor",
+      minimumBytes: 5 * M,
+      spillable: false,
+      holdsCredit: credits.holderChain,
+      holdings: () => ({
+        grants: [],
+        lent: {
+          grants: credits.grants(),
+          retained: (pinned) =>
+            Math.max(0, credits.grants().reduce((sum, grant) => sum + grant.held, 0) - pinned),
+        },
+      }),
+    })
+    .then(
+      (grant) => {
+        grant.close();
+        return "served";
+      },
+      (e: unknown) => reasonNoState(e),
+    );
+  expect(await Promise.race([cursor, turn()])).toBe("pending");
+  const step = outcome(
+    g.admitGroup({ ...group("reader step", 1 * M), holdings: () => ({ grants: [reader] }) }),
+  );
+  expect(await Promise.race([step, turn()]), "the reader waits").toBe("pending");
+  F.close();
+  expect(await cursor).toBe("served");
+  expect(await step, "served once F releases").toBe("served");
+  reader.close();
+  credits.rows.free(4 * M);
+  credits.close();
+  await turn();
   expect(g.usedBytes).toBe(0);
 });

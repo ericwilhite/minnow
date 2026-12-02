@@ -89,7 +89,17 @@ async function importCancelled(step: Step) {
   g.admit = async (options) => {
     if (options.label === "native owner startup") {
       check(options.label, options.holdings?.());
-      if (step === "the reopen fits") stop.abort(reason);
+      if (step === "the reopen fits") {
+        // It must fit at once to be this step: memory a just-closed path still frees (its caches
+        // release asynchronously) is waited for first. Then it is admitted and the import is
+        // cancelled in the same turn.
+        for (let i = 0; i < 200 && !g.canAdmitNow(options.minimumBytes, false); i++)
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(g.canAdmitNow(options.minimumBytes, false), "the reopen fits at once").toBe(true);
+        const admitted = single(options);
+        stop.abort(reason);
+        return admitted;
+      }
       if (step === "the startup waits") await fillAndCancel(1 << 20);
     }
     return single(options);

@@ -8,11 +8,12 @@
  * F-shared-account: a statement's own grant an owner lists). Each grant counts once, by identity,
  * whatever role names it.
  *
- * Law (GOVERNOR-WAIT-POLICY points 5–6, `MemoryGovernor.servableNow`): a waiting statement's bound
- * is what it could get once everything finite is released and the holders ahead are served FIFO,
- * each fitting beside what the live requests hold; at most 0 when one cannot. So the reader's
- * bound equals the oracle's, before and after a holder withdraws, and when the FIFO order
- * finishes nothing is refused or left waiting.
+ * Law (GOVERNOR-WAIT-POLICY points 5–6, memory/README.md "Admission order (R*)", "Knots"): a
+ * statement is refused 53200 only when no safety order could serve it once everything finite is
+ * released. So when the FIFO order finishes nothing is refused or left waiting, and once the finite
+ * holder goes the reader is served or refused, never left waiting (R*'s liveness). (#71's law
+ * is the exact FIFO bound, `exactBound`, checked there; R*'s safety order is work-conserving, so
+ * its bound may be higher, a holder that cannot fit is passed by, or lower.)
  *
  * The owner that lists the grant places its figure by account (`LentHoldings.retainedIn`: the
  * outer statement's grant whole, its own account beyond the pins), as the contract requires of an
@@ -231,16 +232,12 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
           grants: h.readerKeeps ? [readerGrant, common] : [readerGrant],
           pins: () => ({ space: spaceOf(1), mask: 1 }) as MaskSet,
         };
-        const check = (ids: readonly number[], stage: string) => {
-          const observed = Math.max(0, g.servableNow(reader) / M);
-          expect(observed, `${context}: the reader's bound ${stage}`).toBe(exactBound(h, ids));
-        };
         await turns();
-        check(all, "with every holder queued");
+        // R*: the bound is the safety order's, not FIFO's (header); it never throws.
+        expect(Number.isFinite(g.servableNow(reader)), `${context}: a bound`).toBe(true);
         stops[h.withdrawn]?.abort(new Error("withdrawn"));
         await turns();
         const left = all.filter((i) => i !== h.withdrawn);
-        check(left, "after the withdrawal");
         const stop = new AbortController();
         let result = "pending";
         const read = g
@@ -263,6 +260,13 @@ for (const seed of seedsFor("next-holder-grants", [0x71c1, 0x71c2]))
         finite.close();
         await turns();
         const feasible = exactBound(h, left) > 0;
+        // R*'s liveness for the reader: it keeps only its own grant, and nothing finite stays in
+        // its way once the finite holder has gone, so it is served or refused, never left
+        // waiting. (A holder may still wait: for the reader's grant, which the reader holds as a
+        // finite holder once it has been served.)
+        expect(result, `${context}: the reader settles`).not.toBe("pending");
+        // Placed by account (the contract), an owner's figure over a grant another role keeps is
+        // exact: where FIFO finishes, the reader and every holder are served, overlap or not.
         if (feasible) {
           expect(result, `${context}: the reader, FIFO finishing`).toBe("served");
           expect(

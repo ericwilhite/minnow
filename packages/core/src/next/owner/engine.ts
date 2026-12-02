@@ -64,6 +64,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
  */
 import type { CatalogView } from "../access/catalog.js";
 import type { CommitRequest, Durability } from "../access/write-path.js";
+import type { StatementHoldings } from "../memory/governor.js";
 import type { SequenceSession } from "../exec/executor.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
@@ -159,6 +160,13 @@ export interface EngineSession {
   readonly catalogVersion: number;
   /** Read-only owner inspection. Never retain this catalog across admission/await. */
   inspectionCatalog?(): CatalogView;
+  /**
+   * What this session keeps while one of its requests waits (GOVERNOR-WAIT-POLICY point 5; the
+   * session tier): the writer's holdings while its transaction holds the turn, a read-only
+   * transaction's pin, by identity (`StatementHoldings`: two sessions keeping one hold count it
+   * once). Null when it keeps nothing.
+   */
+  waitHoldings?(): StatementHoldings | null;
   /**
    * Plans `text` against that catalog. Plans of committed catalogs are shared across sessions;
    * plans against a transaction's uncommitted schema stay private to the session and are dropped

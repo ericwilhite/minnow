@@ -104,8 +104,15 @@ export const HOLDER_INVENTORY: readonly Row[] = [
   },
 ];
 
-/** Sites that forward their caller's holder growth unchanged (its report included). */
-const FORWARDING: Readonly<Record<string, number>> = { "exec/preparation.ts": 2 };
+/**
+ * Sites that forward their caller's holder growth unchanged (its report included), and
+ * `holdsCredit:` sites that are not holder growth: a session's `BeginOptions.holdsCredit` (#77's
+ * turnstile flag: it holds a read pin while it waits for the turn).
+ */
+const FORWARDING: Readonly<Record<string, number>> = {
+  "exec/preparation.ts": 2,
+  "owner/compose.ts": 1,
+};
 
 const ALL = { lower: null, upper: null };
 
