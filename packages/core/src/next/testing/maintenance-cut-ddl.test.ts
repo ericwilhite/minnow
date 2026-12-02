@@ -57,6 +57,8 @@ const caseArb = fc.record({
   kind: fc.constantFrom(...KINDS),
   phase: fc.constantFrom("before" as const, "after" as const),
   indexed: fc.boolean(),
+  /** The maintained table has no primary key: a merge can only be its secondary index's. */
+  keyless: fc.boolean(),
   actions: fc.array(fc.constantFrom(...ACTIONS), { minLength: 1, maxLength: 4 }),
 });
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
@@ -68,14 +70,18 @@ interface Model {
   ownerColumn: string;
 }
 
-async function create(path: WritePathImpl, name: string): Promise<number> {
+async function create(path: WritePathImpl, name: string, keyless = false): Promise<number> {
   let id = 0;
   await autocommit(path, async (st) => {
     id =
       (
         await st.changeCatalog({
           kind: "createTable",
-          table: tableInput(name, [column("id", INT, false), column("v", INT)]),
+          table: tableInput(
+            name,
+            [column("id", INT, false), column("v", INT)],
+            keyless ? { primaryKey: null } : {},
+          ),
         })
       ).id ?? 0;
   });
@@ -147,10 +153,14 @@ async function apply(path: WritePathImpl, model: Model, action: Action, step: nu
         st.changeCatalog({
           kind: "alterTable",
           tableId: def.id,
-          table: tableInput("own", [
-            { ...column("id", INT, false), id: def.columns[0]?.id ?? 0 },
-            { ...column(name, INT), id: def.columns[1]?.id ?? 0 },
-          ]),
+          table: tableInput(
+            "own",
+            [
+              { ...column("id", INT, false), id: def.columns[0]?.id ?? 0 },
+              { ...column(name, INT), id: def.columns[1]?.id ?? 0 },
+            ],
+            def.primaryKey === null ? { primaryKey: null } : {},
+          ),
         }),
       );
       model.ownerColumn = name;
@@ -204,6 +214,20 @@ async function check(path: WritePathImpl, model: Model, h: Harness, label: strin
   expect(path.failure, `${label}: the write path did not fail`).toBeNull();
   await path.quiesce();
   await h.space.audit();
+  // The durable root agrees with its catalog (format/manifest.ts "Checkpoints and replay"): a
+  // table root carries runs only for an index that catalog has (#86 r2 review: a merge kept a
+  // dropped index's runs). Checked when the root's catalog is the current one.
+  const root = path.state().root;
+  if (root.catalogVersion === path.catalog.version)
+    for (const table of root.tables) {
+      const def = path.catalog.table(table.tableId);
+      for (const index of [table.keyIndex, ...table.secondaryIndexes])
+        if (index !== null && index.runs.length > 0)
+          expect(
+            def?.indexes.some((entry) => entry.id === index.indexId),
+            `${label}: the root carries runs only for indexes its catalog has (${String(index.indexId)})`,
+          ).toBe(true);
+    }
   const view = path.pin();
   try {
     for (const name of ["own", "sib"]) {
@@ -269,7 +293,7 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
           ownerColumn: "v",
         };
         try {
-          const own = await create(path, "own");
+          const own = await create(path, "own", c.keyless);
           const sib = await create(path, "sib");
           if (c.indexed) {
             await createIndex(path, "own", "own_v");
@@ -368,18 +392,42 @@ for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
 
 /** The review's two findings, and each kind with its owner dropped. */
 const PINNED: Case[] = [
+  // #86 r2 review: an index dropped while a merge waits (the merge's own index, or another).
+  { kind: "merge", phase: "before", indexed: true, keyless: false, actions: ["drop index owner"] },
+  { kind: "merge", phase: "after", indexed: true, keyless: false, actions: ["drop index owner"] },
+  // The merge is of the index being dropped (no primary key to merge instead).
+  { kind: "merge", phase: "before", indexed: true, keyless: true, actions: ["drop index owner"] },
   // #86 finding 1: the sibling's unbuilt index holds the cut between the owner's new index and
   // its DROP, so the selected catalog keeps the owner with an index this flush never encoded.
   {
     kind: "flush",
     phase: "before",
     indexed: false,
+    keyless: false,
     actions: ["index owner", "index sibling", "insert sibling", "drop owner"],
   },
-  { kind: "flush", phase: "before", indexed: false, actions: ["index owner", "drop owner"] },
-  { kind: "flush", phase: "after", indexed: true, actions: ["drop owner"] },
-  { kind: "merge", phase: "before", indexed: false, actions: ["drop owner"] },
-  { kind: "merge", phase: "after", indexed: true, actions: ["drop owner"] },
-  { kind: "recycle", phase: "before", indexed: true, actions: ["drop owner", "insert sibling"] },
-  { kind: "stage", phase: "after", indexed: true, actions: ["index sibling", "drop owner"] },
+  {
+    kind: "flush",
+    phase: "before",
+    indexed: false,
+    keyless: false,
+    actions: ["index owner", "drop owner"],
+  },
+  { kind: "flush", phase: "after", indexed: true, keyless: false, actions: ["drop owner"] },
+  { kind: "merge", phase: "before", indexed: false, keyless: false, actions: ["drop owner"] },
+  { kind: "merge", phase: "after", indexed: true, keyless: false, actions: ["drop owner"] },
+  {
+    kind: "recycle",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    actions: ["drop owner", "insert sibling"],
+  },
+  {
+    kind: "stage",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    actions: ["index sibling", "drop owner"],
+  },
 ];

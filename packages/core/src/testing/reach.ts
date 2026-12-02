@@ -12546,6 +12546,7 @@ export const DIRECTORY_CACHE_LATE_REACH = [
 export const FLUSH_FAILURE_TYPED_REACH = [
   "invariant typed",
   "store error kept",
+  "classified refusal kept",
   "reopened",
 ] as const;
 

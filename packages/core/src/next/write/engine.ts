@@ -7173,8 +7173,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (root.keyIndex !== null) carried.add(root.keyIndex.indexId);
       for (const index of root.secondaryIndexes) carried.add(index.indexId);
       if (def.indexes.some((index) => !carried.has(index.id))) return false;
+      // An index the cut's catalog no longer has, dropped (the current catalog lacks it too):
+      // assembly leaves it out of the root (`#dropped`), which retires the runs the previous root
+      // had for it. Runs this publication made for it would be reachable from no root (#86 r2
+      // review: a merge of a dropped index published them).
+      const previous = this.#root.tables.find((table) => table.tableId === tableId);
+      for (const index of [root.keyIndex, ...root.secondaryIndexes]) {
+        if (index === null || !this.#droppedIndex(def, index.indexId)) continue;
+        const before = [previous?.keyIndex, ...(previous?.secondaryIndexes ?? [])].find(
+          (other) => other?.indexId === index.indexId,
+        );
+        const known = new Set((before?.runs ?? []).map((run) => runExtent(run).offset));
+        if (index.runs.some((run) => !known.has(runExtent(run).offset))) return false;
+      }
     }
     return true;
+  }
+
+  /** An index `def` (a cut's catalog entry) lacks and the current catalog has no longer either. */
+  #droppedIndex(def: TableDef, indexId: number): boolean {
+    return (
+      !def.indexes.some((index) => index.id === indexId) &&
+      this.#catalog.table(def.id)?.indexes.some((index) => index.id === indexId) !== true
+    );
   }
 
   /**
@@ -7325,14 +7346,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const tables: TableRoot[] = [];
     for (const def of catalog.tables) {
       const state = this.#tables.get(def.id);
-      const replaced = changed.get(def.id);
-      if (replaced !== undefined) {
+      const changedRoot = changed.get(def.id);
+      if (changedRoot !== undefined) {
         // Merge/staging roots may copy a previous replay version even though this
-        // publication advances the catalog. Physical group IDs stay independent.
+        // publication advances the catalog. Physical group IDs stay independent. A merge also
+        // copies its other index roots from the previous root: one for an index dropped since
+        // goes (its previous runs are retired below; `#cutAdmits` declined any new ones).
+        const kept = (index: IndexRoot | null) =>
+          index !== null && !this.#droppedIndex(def, index.indexId);
+        const keyIndex = kept(changedRoot.keyIndex) ? changedRoot.keyIndex : null;
+        const secondaryIndexes = changedRoot.secondaryIndexes.filter(kept);
         tables.push(
-          replaced.schemaVersion === def.schemaVersion
-            ? replaced
-            : { ...replaced, schemaVersion: def.schemaVersion },
+          changedRoot.schemaVersion === def.schemaVersion &&
+            keyIndex === changedRoot.keyIndex &&
+            secondaryIndexes.length === changedRoot.secondaryIndexes.length
+            ? changedRoot
+            : { ...changedRoot, schemaVersion: def.schemaVersion, keyIndex, secondaryIndexes },
         );
         continue;
       }
@@ -7791,6 +7820,11 @@ export class WritePathInvariantError extends Error {
 
 /** The write path's failure: an invariant's bare TypeError or RangeError arrives typed. */
 function typedFailure(error: unknown): Error {
+  // An error that already carries its class (a SQLSTATE or a Minnow code) is kept as it is: a
+  // typed RangeError such as MetadataAllocationTooLargeError (53200) is a refusal, not a bug
+  // (#86 r2 review).
+  const typed = error as { sqlState?: unknown; code?: unknown } | null;
+  if (typeof typed?.sqlState === "string" || typeof typed?.code === "string") return error as Error;
   if (error instanceof TypeError || error instanceof RangeError)
     return new WritePathInvariantError(error.message, { cause: error });
   return error instanceof Error ? error : new Error(String(error));

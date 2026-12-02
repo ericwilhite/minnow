@@ -17,6 +17,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createReach, FLUSH_FAILURE_TYPED_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { MetadataAllocationTooLargeError } from "../write/budget.js";
 import { WritePathInvariantError, type WritePathImpl } from "../write/engine.js";
 import {
   autocommit,
@@ -41,7 +42,12 @@ async function keys(path: WritePathImpl, table: number): Promise<number[]> {
 }
 
 const caseArb = fc.record({
-  error: fc.constantFrom("TypeError" as const, "RangeError" as const, "store" as const),
+  error: fc.constantFrom(
+    "TypeError" as const,
+    "RangeError" as const,
+    "store" as const,
+    "typed RangeError" as const,
+  ),
   rows: fc.integer({ min: 3, max: 9 }),
   writes: fc.integer({ min: 1, max: 5 }),
 });
@@ -65,9 +71,12 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
             hook.armed = false;
             if (c.error === "TypeError") throw new TypeError("a test invariant");
             if (c.error === "RangeError") throw new RangeError("a test bound");
+            if (c.error === "typed RangeError") throw typedRange;
             throw store;
           },
         });
+        // A RangeError that carries its own class (53200): kept, not wrapped (#86 r2 review).
+        const typedRange = new MetadataAllocationTooLargeError(512 << 20, 256 << 20);
         let path = await h.open();
         const model: number[] = [];
         try {
@@ -99,6 +108,10 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
           if (c.error === "store") {
             expect(failure, "a store's error is kept as it is").toBe(store);
             reach.reach("store error kept");
+          } else if (c.error === "typed RangeError") {
+            expect(failure, "a classified RangeError is kept as it is").toBe(typedRange);
+            expect(failure).toMatchObject({ sqlState: "53200" });
+            reach.reach("classified refusal kept");
           } else {
             expect(failure).toBeInstanceOf(WritePathInvariantError);
             expect(failure).toMatchObject({
@@ -128,6 +141,7 @@ for (const seed of seedsFor("next-flush-failure-typed", [0x86d, 0x86e]))
           [{ error: "TypeError", rows: 5, writes: 3 }],
           [{ error: "RangeError", rows: 5, writes: 3 }],
           [{ error: "store", rows: 5, writes: 3 }],
+          [{ error: "typed RangeError", rows: 5, writes: 3 }],
         ],
       },
     );
