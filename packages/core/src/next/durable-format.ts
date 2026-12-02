@@ -16,14 +16,14 @@
  * The native vocabulary/profile guard below catches an unassigned vocabulary extension.
  * The independent native writer ledger also guards read-optional fields before acquisition.
  */
-/** Shared reference-table envelope; the manifest also carries its logical format version15. */
+/** Shared reference-table envelope; the manifest also carries its logical format version16. */
 export const METADATA_ENVELOPE_VERSION = 1;
 /** Root reader capability; incompatible nested bytes advance this or the exact manifest barrier. */
-export const DURABLE_READER_VERSION = 12;
-export const MANIFEST_FORMAT_VERSION = 15;
+export const DURABLE_READER_VERSION = 13;
+export const MANIFEST_FORMAT_VERSION = 16;
 export const ROOT_SLOT_HEADER_BYTES = 16;
 /** Profile8 escape: two independently checked u32 capability selectors precede the manifest. */
-export const DURABLE_WRITER_VERSION = 12;
+export const DURABLE_WRITER_VERSION = 13;
 export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;
 export const ROOT_SLOT_PAYLOAD_OFFSET = ROOT_SLOT_HEADER_BYTES + ROOT_SLOT_CAPABILITY_BYTES;
@@ -283,6 +283,7 @@ export const DURABLE_CODECS = {
     "alterTable",
     "createTrigger",
     "dropTrigger",
+    "truncateTable",
   ],
   jsonNumber: ["NaN", "Infinity", "-Infinity", "-0"],
   indexKeyLimit: ["scalar", "tuple"],
@@ -612,6 +613,7 @@ export const CATALOG_CHANGE_FIELDS = {
   dropFts: ["ftsId"],
   createTrigger: ["trigger"],
   dropTrigger: ["triggerId"],
+  truncateTable: ["tableId"],
 } as const;
 
 export const DURABLE_FORMATS = {
@@ -1119,6 +1121,7 @@ export const NATIVE_READER_PROFILES: Readonly<
   10: Object.freeze({ manifest: 13, vocabulary: 3997453788 }),
   11: Object.freeze({ manifest: 14, vocabulary: 3266998012 }),
   12: Object.freeze({ manifest: 15, vocabulary: 1157799046 }),
+  13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
 });
 
 /** Required rewrite capability includes even fields that are optional for reading.
@@ -1129,6 +1132,7 @@ export const NATIVE_WRITER_PROFILES: typeof NATIVE_READER_PROFILES = Object.free
   10: Object.freeze({ manifest: 13, vocabulary: 3997453788 }),
   11: Object.freeze({ manifest: 14, vocabulary: 3266998012 }),
   12: Object.freeze({ manifest: 15, vocabulary: 1157799046 }),
+  13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
 });
 
 function canonicalVocabulary(value: unknown): string {

@@ -167,6 +167,12 @@ export interface EngineHooks {
   undoFreeze(tableId: number, created: Memtable, frozen: Memtable | null): void;
   /** Creates (or, with null, removes) the in-memory state of a table this transaction creates. */
   createTableState(def: TableDef | null, tableId: number): void;
+  /**
+   * TRUNCATE: replaces the table's storage with an empty state for this transaction; returns the
+   * replaced state, which `restoreTableState` puts back when the truncate is undone.
+   */
+  truncateTableState(tableId: number, seq: number): unknown;
+  restoreTableState(tableId: number, replaced: unknown): void;
   /** Adds an index's delta to the table's live memtable (createIndex). */
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
@@ -257,6 +263,13 @@ export type Undo =
       /** A change staging made durable (a staged memtable's own index puts): nothing to undo. */
       readonly kind: "staged";
       readonly statement: number;
+    }
+  | {
+      /** TRUNCATE's storage swap (`EngineHooks.truncateTableState`): undone by restoring it. */
+      readonly kind: "truncate";
+      readonly statement: number;
+      readonly tableId: number;
+      readonly replaced: unknown;
     };
 
 /** What a commit's `publishedRows` effect names for one table (the engine's staging). */
@@ -581,9 +594,11 @@ export class TransactionImpl implements WriteTransaction {
       inserts.length = 0;
       deletes?.clear();
     };
-    for (const entry of this.undo) {
+    const dropped = this.discardedByTruncate();
+    for (const [at, entry] of this.undo.entries()) {
       switch (entry.kind) {
         case "rows": {
+          if (dropped(at)) break;
           const range = inserts.find((candidate) => candidate.memtable === entry.memtable);
           if (range === undefined)
             inserts.push({
@@ -596,6 +611,7 @@ export class TransactionImpl implements WriteTransaction {
         }
         case "memDelete":
         case "groupDelete": {
+          if (dropped(at)) break;
           deletes ??= new Map();
           let list = deletes.get(entry.tableId);
           if (list === undefined) {
@@ -625,6 +641,27 @@ export class TransactionImpl implements WriteTransaction {
     for (const mutation of ftsMutationScan(this)) if (mutation !== null) effects.push(mutation);
     if (this.ftsEffect) effects.push(this.ftsEffect);
     return effects;
+  }
+
+  /**
+   * Which undo entries a later TRUNCATE of their table in this transaction discarded: its earlier
+   * rows and deletes went with the storage the truncate replaced, so no commit body carries them
+   * (replay starts the table empty). Both body encoders (this file's small one and
+   * stream-body.ts) and their sizing and delete-order passes use this one rule.
+   */
+  discardedByTruncate(): (at: number) => boolean {
+    let lastTruncate: Map<number, number> | null = null;
+    for (const [at, entry] of this.undo.entries())
+      if (entry.kind === "truncate") (lastTruncate ??= new Map()).set(entry.tableId, at);
+    if (lastTruncate === null) return () => false;
+    const last = lastTruncate;
+    return (at) => {
+      const entry = this.undo[at];
+      if (entry === undefined) return false;
+      if (entry.kind !== "rows" && entry.kind !== "memDelete" && entry.kind !== "groupDelete")
+        return false;
+      return (last.get(entry.tableId) ?? -1) > at;
+    };
   }
 
   /** Conservative temporary object/array bound; large workspaces use the streaming codec. */
@@ -761,6 +798,9 @@ function undoEntry(tx: TransactionImpl, entry: Undo): void {
       break;
     case "staged":
       break;
+    case "truncate":
+      tx.hooks.restoreTableState(entry.tableId, entry.replaced);
+      break;
   }
 }
 
@@ -824,6 +864,8 @@ interface ParentCheck {
 }
 
 export class StatementImpl implements Statement {
+  /** Tables this statement truncated: checked against foreign keys when it ends. */
+  #truncated: Set<number> | null = null;
   readonly ordinal: number;
   readonly seq: number;
   readonly tx: TransactionImpl;
@@ -1305,13 +1347,30 @@ export class StatementImpl implements Statement {
           this.guard(() => {
             this.tx.hooks.reserveRollback?.();
             this.tx.undo.push({ kind: "catalog", statement: this.ordinal, before, logged });
-            if (logged.some((change) => change.op === "createTable"))
+            if (
+              logged.some((change) => change.op === "createTable" || change.op === "truncateTable")
+            )
               this.tx.hooks.assignRollback?.();
             this.tx.catalog = catalog;
             const work: Array<MaybePromise<void>> = [];
             for (const entry of logged) {
               if (entry.op === "createTable")
                 this.tx.hooks.createTableState(entry.table, entry.table.id);
+              if (entry.op === "truncateTable") {
+                const replaced = this.tx.hooks.truncateTableState(
+                  entry.tableId,
+                  pendingSeq(this.ordinal),
+                );
+                // Pushed after the catalog entry: undone first, so the storage is restored
+                // before the catalog is.
+                this.tx.undo.push({
+                  kind: "truncate",
+                  statement: this.ordinal,
+                  tableId: entry.tableId,
+                  replaced,
+                });
+                (this.#truncated ??= new Set()).add(entry.tableId);
+              }
               if (entry.op === "createIndex") work.push(this.#backfill(entry.index));
             }
             return settle(all(work), () => ({ id }));
@@ -1386,6 +1445,20 @@ export class StatementImpl implements Statement {
   }
 
   end(signal?: AbortSignal): Promise<void> {
+    if (this.#truncated !== null) {
+      const refused = this.#truncateRefusal(this.#truncated);
+      // Through the failure guard: after the refusal only rollback is valid (access/modify.ts).
+      // The guard fails the statement and throws synchronously (a closed statement's state error
+      // instead of the refusal).
+      if (refused !== null)
+        try {
+          void this.guard(() => {
+            throw refused;
+          });
+        } catch (error) {
+          return Promise.reject(error instanceof Error ? error : refused);
+        }
+    }
     this.tx.hooks.checkNativeStepReady?.(this);
     this.#signal =
       signal && this.#signal && signal !== this.#signal
@@ -1435,6 +1508,28 @@ export class StatementImpl implements Statement {
         await this.#verify();
       }),
     ).then(finish);
+  }
+
+  /**
+   * PostgreSQL's TRUNCATE (heap_truncate_check_FKs): a table another table's enforced foreign key
+   * references is truncated only with that table in the same statement (0A000 otherwise).
+   */
+  #truncateRefusal(truncated: ReadonlySet<number>): CatalogChangeError | null {
+    for (const tableId of truncated) {
+      const parent = this.tx.catalog.table(tableId);
+      if (parent === undefined) continue;
+      for (const child of this.tx.catalog.tables)
+        if (
+          child.id !== tableId &&
+          !truncated.has(child.id) &&
+          child.foreignKeys.some((key) => key.enforced && key.parentTableId === tableId)
+        )
+          return new CatalogChangeError(
+            `cannot truncate a table referenced in a foreign key constraint: table "${child.name}" references "${parent.name}"`,
+            "0A000",
+          );
+    }
+    return null;
   }
 
   #releaseViews(): void {
@@ -2721,6 +2816,13 @@ export class TableWriterImpl implements TableWriter {
     const snapshot = this.#inputView ?? this.statement.view;
     snapshot.check();
     const view = snapshot.internalTable(this.tableId);
+    // Locators of a storage generation this statement's TRUNCATE replaced name rows that are gone
+    // (row ids continue past them, so none names a row of the new generation): they target
+    // nothing, as a row already removed is skipped (#88 review: a saved locator deleted the
+    // replacement row).
+    const gone =
+      view.tableView.generation !==
+      this.statement.tx.hooks.state().tables.get(this.tableId)?.generation;
     const locatorValues = locators.data.values;
     const tracker = this.#uniqueTargets ? undefined : this.statement.targets;
     let touched =
@@ -2741,6 +2843,7 @@ export class TableWriterImpl implements TableWriter {
         )
           throw new TypeError("An update or delete target has a null locator");
         snapshot.check();
+        if (gone) continue;
         const rowId = view.rowId(locatorValues[row] ?? 0);
         const keep = (seen: boolean) => {
           if (seen) {

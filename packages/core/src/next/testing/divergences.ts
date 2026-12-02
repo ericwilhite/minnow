@@ -634,6 +634,20 @@ export const FAILED_PREPARE_KEEPS_TRANSACTION = {
 } as const;
 
 /**
+ * TRUNCATE keeps older snapshots: a snapshot pinned before a TRUNCATE commits keeps reading the
+ * rows it saw (write/engine.ts `truncateTableState`, state.ts `resolveTableView`). PostgreSQL
+ * documents its TRUNCATE as not MVCC-safe: once it commits, a transaction whose snapshot predates
+ * it sees the table empty. Minnow keeps the safer behaviour by ruling.
+ */
+export const TRUNCATE_KEEPS_OLDER_SNAPSHOTS = {
+  id: "truncate-keeps-older-snapshots",
+  ruling:
+    "lead 2026-12-01: keep the safer behaviour; record it here, in the changelog and the docs",
+  authority:
+    "PostgreSQL 18 docs, TRUNCATE (Notes): TRUNCATE is not MVCC-safe; after truncation the table appears empty to concurrent transactions whose snapshot was taken before the truncation",
+} as const;
+
+/**
  * Found by #63's generator (Neon's review), not changed by it: a simple CASE whose test is an
  * untyped literal (`CASE '1' WHEN i THEN 1 END`, `CASE NULL WHEN 1 ...`) is typed text by
  * PostgreSQL's transformCaseExpr, so a non-text WHEN is "operator does not exist: text =

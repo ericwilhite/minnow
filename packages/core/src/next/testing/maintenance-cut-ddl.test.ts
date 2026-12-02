@@ -15,8 +15,9 @@
  *
  * Generated: maintenance kind (flush, merge, recycle, stage) × the boundary it waits at (before or
  * after its cut) × whether the maintained table has a secondary index × one to four catalog or row
- * changes while it waits (drop, index, drop index or rename on the maintained table; index, drop or
- * insert on a sibling). Afterwards: no write-path failure, an audit, rows and index probes match the
+ * changes while it waits (drop, index, drop index, rename or truncate on the maintained table;
+ * index, drop, insert or truncate on a sibling; the maintained table truncated in a transaction
+ * held open until the maintenance finishes, then rolled back). Afterwards: no write-path failure, an audit, rows and index probes match the
  * model, and the same after a reopen (which cross-checks each root's extent list against a walk)
  * and after one more write and reopen.
  */
@@ -56,6 +57,9 @@ const ACTIONS = [
   // A stage only: its transaction rolls back while the stage waits, then another transaction
   // commits a row to the same table (#86 r3 review: the rolled-back rows became durable with it).
   "roll back the stager",
+  "truncate owner",
+  "truncate sibling",
+  "truncate owner rolled back",
 ] as const;
 type Action = (typeof ACTIONS)[number];
 
@@ -167,6 +171,12 @@ async function createIndex(path: WritePathImpl, table: string, name: string): Pr
   });
 }
 
+/** What an action may need of the paused maintenance: releasing it, and its completion. */
+interface Paused {
+  readonly resume: () => void;
+  readonly work: Promise<unknown>;
+}
+
 /** Applies `action` and records it in the model; false when it does not apply. */
 /** The staging transaction, once the stage kind has begun it. */
 interface Stager {
@@ -196,6 +206,7 @@ async function apply(
   action: Action,
   step: number,
   stager: Stager,
+  paused: Paused,
 ) {
   const owner = model.rows.has("own");
   const sibling = model.rows.has("sib");
@@ -255,6 +266,33 @@ async function apply(
         }),
       );
       model.ownerColumn = name;
+      return true;
+    }
+    case "truncate owner":
+    case "truncate sibling": {
+      const name = action === "truncate owner" ? "own" : "sib";
+      if (!model.rows.has(name)) return false;
+      const id = tableId(path, name) ?? 0;
+      await autocommit(path, (st) => st.changeCatalog({ kind: "truncateTable", tableId: id }));
+      model.rows.set(name, []);
+      return true;
+    }
+    case "truncate owner rolled back": {
+      // The maintenance finishes while the truncate is open (it may install into the replaced
+      // generation), then the truncate rolls back: the rows it replaced are the table's again
+      // (#88 review: the rollback restored a released directory).
+      if (!owner) return false;
+      const id = tableId(path, "own") ?? 0;
+      const tx = await path.begin();
+      try {
+        const st = tx.statement({ rules });
+        await st.changeCatalog({ kind: "truncateTable", tableId: id });
+        await st.end();
+        paused.resume();
+        await paused.work;
+      } finally {
+        tx.rollback();
+      }
       return true;
     }
     case "insert sibling": {
@@ -443,10 +481,15 @@ async function history(c: Case, reach: Reach<(typeof MAINTENANCE_CUT_DDL_REACH)[
     let applied = 0;
     const changes = (async () => {
       for (const [step, action] of c.actions.entries())
-        if (await apply(path, model, action, step, stager)) {
+        if (await apply(path, model, action, step, stager, { resume, work })) {
           applied += 1;
-          reach.reach(`${c.kind} ${action.endsWith("owner") ? "owner" : "sibling"} change`);
+          const owned = action.endsWith("owner") || action === "truncate owner rolled back";
+          reach.reach(`${c.kind} ${owned ? "owner" : "sibling"} change`);
           if (action === "drop owner") reach.reach(`${c.kind} owner dropped`);
+          if (action === "truncate owner") reach.reach(`${c.kind} owner truncated`);
+          if (action === "truncate sibling") reach.reach(`${c.kind} sibling truncated`);
+          if (action === "truncate owner rolled back")
+            reach.reach(`${c.kind} owner truncate rolled back`);
           if (action === "roll back the stager") reach.reach(`stage rolled back at ${c.phase}`);
         }
     })();
@@ -570,6 +613,90 @@ const PINNED: Case[] = [
     emptied: false,
     actions: ["roll back the stager", "index sibling"],
   },
+  // #88 review P1 1: a flush or merge prepared before a TRUNCATE published the replaced
+  // generation under the truncate's catalog (rows came back; the retirement walk released
+  // storage the merged root still named).
+  {
+    kind: "flush",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate owner"],
+  },
+  {
+    kind: "flush",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate owner"],
+  },
+  {
+    kind: "merge",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate owner"],
+  },
+  {
+    kind: "merge",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate owner"],
+  },
+  // #88 review P1 2: a root assembled before another table's TRUNCATE is adopted into the
+  // generation it carried, not the one the truncate made.
+  {
+    kind: "flush",
+    phase: "after",
+    indexed: false,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate sibling"],
+  },
+  {
+    kind: "merge",
+    phase: "after",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate sibling"],
+  },
+  // #88 review P1 4: maintenance installed into a generation an open TRUNCATE replaced, then the
+  // truncate rolled back.
+  {
+    kind: "flush",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate owner rolled back"],
+  },
+  {
+    kind: "merge",
+    phase: "before",
+    indexed: true,
+    keyless: false,
+    emptied: false,
+    actions: ["truncate owner rolled back"],
+  },
+  // The slot holders queue the truncates behind them (their reach entries count the change).
+  ...(["recycle", "stage"] as const).flatMap((kind) =>
+    (["truncate owner", "truncate sibling", "truncate owner rolled back"] as const).map(
+      (action): Case => ({
+        kind,
+        phase: "before",
+        indexed: true,
+        keyless: false,
+        emptied: false,
+        actions: [action],
+      }),
+    ),
+  ),
   // #86 r2 review: an index dropped while a merge waits (the merge's own index, or another).
   {
     kind: "merge",

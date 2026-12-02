@@ -236,6 +236,13 @@ export type CatalogChange =
   | { readonly kind: "createTable"; readonly table: TableInput }
   | { readonly kind: "alterTable"; readonly tableId: number; readonly table: TableInput }
   | { readonly kind: "dropTable"; readonly tableId: number }
+  /**
+   * TRUNCATE: the table keeps its id and definition, and its rows are replaced by empty storage
+   * (write/engine.ts `truncateTableState`). Foreign keys are the statement's to check: a table an
+   * enforced foreign key of another table references is truncated only with that table in the
+   * same statement (write/transaction.ts `StatementImpl.end`).
+   */
+  | { readonly kind: "truncateTable"; readonly tableId: number }
   | { readonly kind: "createIndex"; readonly index: Omit<IndexDef, "id" | "kind" | "invalid"> }
   | { readonly kind: "dropIndex"; readonly indexId: number }
   | { readonly kind: "createSequence"; readonly sequence: Omit<SequenceDef, "id"> }

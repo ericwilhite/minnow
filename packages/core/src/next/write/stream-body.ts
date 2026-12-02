@@ -91,6 +91,8 @@ async function* effects(
   check: () => void,
 ): AsyncGenerator<Effect> {
   const undo = tx.undo;
+  // Rows and deletes a later TRUNCATE in this transaction discarded (the small encoder's rule).
+  const discarded = tx.discardedByTruncate();
   for (let start = 0; start < undo.length;) {
     let end = start;
     while (end < undo.length && undo[end]?.kind !== "catalog") {
@@ -102,7 +104,7 @@ async function* effects(
     for (let i = start; i < end; i++) {
       if ((i & 1023) === 0) await pause(check);
       const entry = need(undo[i]);
-      if (entry.kind !== "rows") continue;
+      if (entry.kind !== "rows" || discarded(i)) continue;
       if (emitted.has(entry.memtable)) continue;
       emitted.add(entry.memtable);
       const memtable = entry.memtable;
@@ -114,6 +116,7 @@ async function* effects(
           const previous = need(undo[k]);
           if (
             previous.kind === "rows" &&
+            !discarded(k) &&
             previous.memtable.tableId === memtable.tableId &&
             previous.memtable.staged !== null &&
             previous.memtable.rowCount > 0
@@ -129,7 +132,8 @@ async function* effects(
       for (let k = i + 1; k < end; k++) {
         if ((k & 1023) === 0) await pause(check);
         const next = need(undo[k]);
-        if (next.kind === "rows" && next.memtable === memtable) to = next.before + next.count;
+        if (next.kind === "rows" && next.memtable === memtable && !discarded(k))
+          to = next.before + next.count;
       }
       for (let from = entry.before; from < to;) {
         const count = Math.min(to - from, MEMORY_CHUNK_ROWS - (from % MEMORY_CHUNK_ROWS));
@@ -142,14 +146,14 @@ async function* effects(
     for (let i = start; i < end; i++) {
       if ((i & 1023) === 0) await pause(check);
       const entry = need(undo[i]);
-      if (!isDelete(entry)) continue;
+      if (!isDelete(entry) || discarded(i)) continue;
       if (deleted.has(entry.tableId)) continue;
       deleted.add(entry.tableId);
       let count = 0;
       for (let k = start; k < end; k++) {
         if ((k & 1023) === 0) await pause(check);
         const next = need(undo[k]);
-        if (isDelete(next) && next.tableId === entry.tableId) count++;
+        if (isDelete(next) && next.tableId === entry.tableId && !discarded(k)) count++;
       }
       yield {
         kind: "deletes",
@@ -172,6 +176,7 @@ async function* effects(
 async function* deletes(
   undo: readonly Undo[],
   effect: Extract<Effect, { kind: "deletes" }>,
+  discarded: (at: number) => boolean,
   check: () => void,
 ): AsyncGenerator<Delete> {
   let ordered = true;
@@ -179,7 +184,7 @@ async function* deletes(
   for (let k = effect.start; k < effect.end; k++) {
     if ((k & 1023) === 0) await pause(check);
     const entry = need(undo[k]);
-    if (!isDelete(entry) || entry.tableId !== effect.tableId) continue;
+    if (!isDelete(entry) || entry.tableId !== effect.tableId || discarded(k)) continue;
     if (entry.rowId < last) ordered = false;
     last = entry.rowId;
   }
@@ -187,7 +192,7 @@ async function* deletes(
     for (let k = effect.start; k < effect.end; k++) {
       if ((k & 1023) === 0) await pause(check);
       const entry = need(undo[k]);
-      if (isDelete(entry) && entry.tableId === effect.tableId) yield entry;
+      if (isDelete(entry) && entry.tableId === effect.tableId && !discarded(k)) yield entry;
     }
     return;
   }
@@ -202,6 +207,7 @@ async function* deletes(
       if (
         !isDelete(entry) ||
         entry.tableId !== effect.tableId ||
+        discarded(k) ||
         entry.rowId < rowId ||
         (entry.rowId === rowId && k <= position)
       )
@@ -324,6 +330,7 @@ export async function streamBody(
   }
   if (tx.ftsEffect) count++;
   writer.varuint(count);
+  const discarded = tx.discardedByTruncate();
   let orderOffset = 0;
   for await (const effect of effects(tx, staged, check)) {
     await pause(check);
@@ -402,7 +409,7 @@ export async function streamBody(
               if (!isDelete(entry)) throw new Error("Invalid deletion order");
               yield entry;
             }
-          } else yield* deletes(tx.undo, effect, check);
+          } else yield* deletes(tx.undo, effect, discarded, check);
         };
         const rowBytes = effect.count * 8;
         if (writer.intersects(rowBytes))
@@ -412,7 +419,7 @@ export async function streamBody(
         for (let k = effect.start; k < effect.end; k++) {
           if ((k & 1023) === 0) await pause(check);
           const entry = need(tx.undo[k]);
-          if (!isDelete(entry) || entry.tableId !== effect.tableId) continue;
+          if (!isDelete(entry) || entry.tableId !== effect.tableId || discarded(k)) continue;
           keyBytes += uintLength(entry.keys.length);
           for (const key of entry.keys) keyBytes += uintLength(key.length) + key.length;
         }
@@ -451,6 +458,7 @@ export async function sortDeleteOrder(
   check: () => void,
 ): Promise<void> {
   let offset = 0;
+  const discarded = tx.discardedByTruncate();
   const less = (a: number, b: number): boolean => {
     const left = need(tx.undo[a]);
     const right = need(tx.undo[b]);
@@ -463,7 +471,8 @@ export async function sortDeleteOrder(
     for (let k = effect.start; k < effect.end; k++) {
       if ((k & 1023) === 0) await pause(check);
       const entry = need(tx.undo[k]);
-      if (isDelete(entry) && entry.tableId === effect.tableId) order[offset + length++] = k;
+      if (isDelete(entry) && entry.tableId === effect.tableId && !discarded(k))
+        order[offset + length++] = k;
     }
     const sift = (root: number, size: number): void => {
       const value = order[offset + root] ?? 0;

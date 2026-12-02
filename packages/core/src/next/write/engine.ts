@@ -143,7 +143,7 @@ export type EngineInput = OpenWritePathInput & {
   };
 };
 import { CatalogChangeError, type TableDef } from "../access/catalog.js";
-import { FROZEN_MEMTABLE_CAP_BYTES, MAX_LSN } from "../access/snapshot.js";
+import { FROZEN_MEMTABLE_CAP_BYTES, MAX_LSN, PENDING_BASE } from "../access/snapshot.js";
 import type { Space, SpacePin, ByteBudget } from "../access/space.js";
 import {
   WritePathClosedError,
@@ -329,6 +329,12 @@ export const IDLE_GARBAGE_BYTES = 16 * 1024 * 1024;
 const MINIMUM_BYTES = RECOVERY_SCAN_BYTES + 4 * 1024 * 1024;
 /** Pending-build record, boxed LSNs and map capacity, including its retained DROP boundary. */
 const PENDING_INDEX_BYTES = 256;
+/**
+ * Resident bytes one extent costs a retirement walk's inventory (`#tableExtents`): the ref object
+ * and its numbers, the inventory array slot, the dedup set entry, and the copies into the
+ * publication's retired list and the pending retirements.
+ */
+const RETIREMENT_ENTRY_BYTES = 160;
 
 /** One merge to run: every run of `plan.level` of one index. */
 interface MergeJob {
@@ -357,6 +363,26 @@ interface TableState {
   metadataBytes: number;
   /** Large transactions' staged rows not yet folded into `groups`, by staging id. */
   stagings: Map<number, Staging>;
+  /**
+   * TRUNCATE (`truncateTableState`): the state this one replaced while the truncate is pending
+   * (in its transaction, then until its commit is durable), else null. Roots, their cuts and
+   * maintenance use the committed end of this chain (`#committedState`); a pending table is not
+   * flushed, merged or staged, so no root carries an uncommitted or undurable truncate.
+   */
+  pendingTruncate: TableState | null;
+  /** The LSN of the committed TRUNCATE that made this state (null for any other state). */
+  truncatedLsn: number | null;
+  /**
+   * The table's storage generation: unique to this state within the write path (a TRUNCATE's
+   * empty state is a new one; a rollback puts the replaced state, and its generation, back).
+   * Every maintenance product (`#productOf`), every root's table entry (`#carriersBy`,
+   * `#rootGenerations`) and every view link names the generation it belongs to, and a root cut,
+   * an adoption and a retirement compare it: the table id and schema version cannot tell two
+   * generations apart (TRUNCATE keeps both).
+   */
+  readonly generation: number;
+  /** The state whose `view.replaced` links this one (a TRUNCATE's successor), else null. */
+  successor: TableState | null;
 }
 
 /** Pins and residual deltas a staging publication made and has not installed yet. */
@@ -1307,10 +1333,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const runs = new Map<number, readonly RunRef[]>();
         for (const index of [table.keyIndex, ...table.secondaryIndexes])
           if (index !== null) runs.set(index.indexId, index.runs);
+        const generation = this.#nextGeneration++;
         const state: TableState = {
           tableId: table.tableId,
           view: {
             tableId: table.tableId,
+            generation,
             groups,
             runs,
             groupDeletes: new GroupDeletes(),
@@ -1326,6 +1354,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
           stagings: new Map(),
           pages,
           metadataBytes,
+          pendingTruncate: null,
+          truncatedLsn: null,
+          generation,
+          successor: null,
         };
         // Planning totals come from the table's statistics blob: one read per table, never a
         // group root (Gate A reopen). Its parse charge stays with the table's metadata.
@@ -1349,6 +1381,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             `Table ${String(table.tableId)} has groups but no statistics`,
           );
         this.#tables.set(table.tableId, state);
+        this.#rootGenerations.set(table.tableId, state.generation);
       }
       this.#publishState();
     } finally {
@@ -1660,6 +1693,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     if (change.op === "dropTable") this.#dropTableState(change.tableId);
+    if (change.op === "truncateTable") this.#replayTruncate(change.tableId, lsn);
     if (change.op === "dropSequence") this.sequences.drop(change.sequenceId);
     if (change.op === "createIndex") {
       const state = this.#tables.get(change.index.tableId);
@@ -1672,6 +1706,30 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     if (change.op === "dropIndex") this.#dropIndexBuild(change.indexId, lsn);
+  }
+
+  /**
+   * Replay of TRUNCATE at `lsn`: the table's rows so far are replaced by an empty state, unless
+   * its root already reflects the truncate (its checkpoint covers `lsn`). The replaced root's
+   * extents are retired by the next root, which carries the empty table.
+   */
+  #replayTruncate(tableId: number, lsn: number): void {
+    const replaced = this.#tables.get(tableId);
+    if (replaced === undefined || replaced.flushedThroughLsn >= lsn) return;
+    this.truncateTableState(tableId, PENDING_BASE);
+    const state = need(this.#tables.get(tableId));
+    state.pendingTruncate = null;
+    state.truncatedLsn = lsn;
+    state.createdLsn = lsn;
+    state.flushedThroughLsn = lsn - 1;
+    const { replaced: _replaced, ...view } = state.view;
+    void _replaced;
+    this.#setView(state, view);
+    this.#summaries.delete(tableId);
+    replaced.successor = null;
+    // The next root carries this generation and retires the loaded root's entry for the replaced
+    // one (`#rootGenerations` still names it).
+    this.#releaseTableState(replaced);
   }
 
   /** Replay of createIndex: entries for every live row, with the creating commit's seq. */
@@ -1996,6 +2054,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   #setView(state: TableState, view: TableView, budget?: ByteBudget): void {
     state.view = view;
+    // A TRUNCATE's successor links this state's view for older readers: it follows, so the
+    // published state retains the view (and directory) a maintenance install or a finalize gave
+    // the replaced state, and a rollback that restores it finds what it last had (#88 review).
+    for (let linked = state; linked.successor !== null; linked = linked.successor) {
+      const successor = linked.successor;
+      const link = successor.view.replaced;
+      if (link === undefined) break;
+      successor.view = { ...successor.view, replaced: { view: linked.view, lsn: link.lsn } };
+    }
     this.#publishState(budget);
   }
 
@@ -2157,10 +2224,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       });
       return;
     }
+    const generation = this.#nextGeneration++;
     this.#tables.set(tableId, {
       tableId,
       view: {
         tableId,
+        generation,
         groups: GroupDirectory.EMPTY,
         runs: new Map(),
         groupDeletes: new GroupDeletes(),
@@ -2176,8 +2245,214 @@ export class WritePathImpl implements WritePath, EngineHooks {
       stagings: new Map(),
       pages: [],
       metadataBytes: 0,
+      pendingTruncate: null,
+      truncatedLsn: null,
+      generation,
+      successor: null,
     });
     this.#publishState();
+  }
+
+  // ── TRUNCATE (catalog op `truncateTable`) ──────────────────────────────────────────────────
+
+  /**
+   * Replaces the table's storage with an empty state for the open transaction (TRUNCATE): its
+   * own later statements write and read the new state; every reader bounded below `seq` (the
+   * truncating statement's own pending sequence: committed readers, and the statement's own
+   * start view whenever it is first read) still reads the replaced one through the view's
+   * `replaced` link. Returns the replaced state, which `restoreTableState` puts back on rollback.
+   * Row ids continue past every id the replaced state has handed out, unflushed memtables
+   * included (format/manifest.ts "Groups": row ids are never reused).
+   */
+  truncateTableState(tableId: number, seq: number): unknown {
+    const replaced = this.#tables.get(tableId);
+    if (replaced === undefined) throw new RangeError(`Table ${String(tableId)} has no state`);
+    let nextRowId = Math.max(replaced.nextRowId, replaced.root?.nextRowId ?? 0);
+    for (const memtable of replaced.view.memtables)
+      nextRowId = Math.max(nextRowId, memtable.rowIdEnd);
+    const generation = this.#nextGeneration++;
+    const state: TableState = {
+      tableId,
+      view: {
+        tableId,
+        generation,
+        groups: GroupDirectory.EMPTY,
+        runs: new Map(),
+        groupDeletes: new GroupDeletes(),
+        foldedThrough: 0,
+        groupSources: new Map(),
+        memtables: [],
+        replaced: { view: replaced.view, lsn: seq },
+      },
+      root: null,
+      createdLsn: 0,
+      flushedThroughLsn: 0,
+      nextRowId,
+      nextGroupId: 1,
+      stagings: new Map(),
+      pages: [],
+      metadataBytes: 0,
+      pendingTruncate: replaced,
+      truncatedLsn: null,
+      generation,
+      successor: null,
+    };
+    this.#tables.set(tableId, state);
+    replaced.successor = state;
+    try {
+      this.#publishState();
+    } catch (error) {
+      replaced.successor = null;
+      this.#tables.set(tableId, replaced);
+      throw error;
+    }
+    return replaced;
+  }
+
+  /** Undoes `truncateTableState` (rollback, ROLLBACK TO): the replaced state is current again. */
+  restoreTableState(tableId: number, replaced: unknown): void {
+    const previous = replaced as TableState;
+    const current = this.#tables.get(tableId);
+    previous.successor = null;
+    this.#tables.set(tableId, previous);
+    this.#withRollbackReserve(() => {
+      this.#publishState();
+    });
+    if (current !== undefined && current !== previous) this.#releaseTableState(current);
+  }
+
+  /** `state` is current for its table, or a state a pending TRUNCATE of it replaced. */
+  #ownsState(state: TableState): boolean {
+    if (this.#releasedStates.has(state)) return false;
+    for (
+      let current = this.#tables.get(state.tableId) ?? null;
+      current !== null;
+      current = current.pendingTruncate
+    )
+      if (current === state) return true;
+    return false;
+  }
+
+  /** The state roots, cuts and adoption use for `state`'s table: the committed end of its chain. */
+  #committedState(state: TableState): TableState {
+    let current = state;
+    while (current.pendingTruncate !== null) current = current.pendingTruncate;
+    return current;
+  }
+
+  #committedTable(tableId: number): TableState | undefined {
+    const state = this.#tables.get(tableId);
+    return state === undefined ? undefined : this.#committedState(state);
+  }
+
+  /** Every table state still owned: the current ones, and the states pending TRUNCATEs replaced. */
+  *#ownedStates(): Generator<TableState> {
+    for (const state of this.#tables.values())
+      for (
+        let current: TableState | null = state;
+        current !== null;
+        current = current.pendingTruncate
+      )
+        yield current;
+  }
+
+  /** States whose memory a TRUNCATE, rollback or DROP already handed to `#releaseTableState`. */
+  readonly #releasedStates = new WeakSet<TableState>();
+
+  /**
+   * Gives back a state no longer current (a committed TRUNCATE's predecessor, a rolled-back
+   * truncate's empty state): its memtables, staging sources and metadata charge, once older
+   * readers are done (they may still read it), and after a flush still writing it (it abandons).
+   */
+  #releaseTableState(state: TableState): void {
+    if (this.#releasedStates.has(state)) return;
+    this.#releasedStates.add(state);
+    for (const staging of state.stagings.values())
+      for (const source of staging.sources) source.release();
+    state.stagings.clear();
+    this.shared.readers.holdUntilOlderClose(
+      () => {
+        const release = () => {
+          for (const memtable of state.view.memtables) memtable.releaseAll();
+          this.#chargeMetadata(-state.metadataBytes);
+          state.metadataBytes = 0;
+          residentChanged();
+          this.#dropRunReaders([...state.view.runs.values()].flat());
+        };
+        const flushing = this.#flushing.get(state);
+        if (flushing === undefined) release();
+        else void flushing.then(release, release);
+      },
+      () => this.#tableStateBytes(state),
+      "resident",
+    );
+  }
+
+  /**
+   * At commit (LSN `lsn`) of a transaction that truncated `tableId`: the states its transaction
+   * made between are dropped, and the table's view reads the last committed state below `lsn`.
+   * The table stays pending until `lsn` is durable (`#finalizeTruncate`): until then no root may
+   * carry the empty table, as a DROP keeps its table until durable.
+   */
+  #commitTruncate(tableId: number, lsn: number): void {
+    const state = this.#tables.get(tableId);
+    if (state?.pendingTruncate == null || state.truncatedLsn !== null) return;
+    let predecessor = state.pendingTruncate;
+    while (predecessor.pendingTruncate !== null && predecessor.truncatedLsn === null) {
+      this.#releaseTableState(predecessor);
+      predecessor = predecessor.pendingTruncate;
+    }
+    state.pendingTruncate = predecessor;
+    state.truncatedLsn = lsn;
+    predecessor.successor = state;
+    this.#setView(state, { ...state.view, replaced: { view: predecessor.view, lsn } });
+    const wait = this.#appender.durable(lsn);
+    if (wait === null) this.#finalizeTruncate(state);
+    else
+      void wait.then(
+        () => {
+          this.#finalizeTruncate(state);
+        },
+        () => undefined,
+      );
+  }
+
+  /**
+   * A committed TRUNCATE is durable: the empty state is the table's committed state. The next
+   * root carries its generation, and so retires everything the root before it reached for the
+   * replaced generation (`#nextRootIf`, from the exact table entry that root installed). The
+   * replaced state's memory goes once older readers are done. Earlier pending truncates finalize
+   * first. The link to it leaves the state's view even when a younger transaction's truncate owns
+   * the table now (its link follows, `#setView`): a rollback of that one must not bring it back.
+   */
+  #finalizeTruncate(state: TableState): void {
+    const predecessor = state.pendingTruncate;
+    if (predecessor === null || state.truncatedLsn === null || this.#closed) return;
+    if (predecessor.pendingTruncate !== null) this.#finalizeTruncate(predecessor);
+    if (predecessor.pendingTruncate !== null) return; // still pending (closed meanwhile)
+    const lsn = state.truncatedLsn;
+    state.pendingTruncate = null;
+    state.createdLsn = lsn;
+    state.flushedThroughLsn = Math.max(state.flushedThroughLsn, lsn - 1);
+    // Dropped meanwhile (or by the same commit): its DROP retires what the durable root reached,
+    // and releases the chain.
+    if (this.#releasedStates.has(state) || this.#catalog.table(state.tableId) === undefined) return;
+    this.#summaries.delete(state.tableId);
+    predecessor.successor = null;
+    this.#releaseTableState(predecessor);
+    if (state.view.replaced !== undefined) {
+      const { replaced: _replaced, ...view } = state.view;
+      void _replaced;
+      this.#setView(state, view);
+    }
+    this.#scheduleFlush();
+  }
+
+  /** Every committed TRUNCATE whose LSN is durable, finalized now (a recycle's cut covers it). */
+  #finalizeDurableTruncates(): void {
+    for (const state of this.#tables.values())
+      if (state.truncatedLsn !== null && state.truncatedLsn <= this.durableLsn)
+        this.#finalizeTruncate(state);
   }
 
   /**
@@ -2595,7 +2870,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#ftsMetadataBytes +
       (this.#ftsMutations === null ? 0 : FTS_MUTATION_BASE_BYTES);
     const readers = new Set<RunReader>();
-    for (const state of this.#tables.values()) {
+    for (const state of this.#ownedStates()) {
       metadata += state.metadataBytes + state.view.groups.chargedBytes;
       for (const runs of state.view.runs.values())
         for (const run of runs) {
@@ -2888,31 +3163,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const dropped = [...this.#droppedStates];
     this.#droppedStates.clear();
     for (const [tableId, state] of dropped) {
-      if (state !== undefined) {
-        for (const staging of state.stagings.values())
-          for (const source of staging.sources) source.release();
-        state.stagings.clear();
-      }
       this.#summaries.delete(tableId);
       // Older readers may still read its memtables (ruling 5): their memory goes when they close,
-      // and after a flush of the table still writing them (it abandons at its publish).
-      if (state !== undefined)
-        this.shared.readers.holdUntilOlderClose(
-          () => {
-            const release = () => {
-              for (const memtable of state.view.memtables) memtable.releaseAll();
-              this.#chargeMetadata(-state.metadataBytes);
-              state.metadataBytes = 0;
-              residentChanged();
-              this.#dropRunReaders([...state.view.runs.values()].flat());
-            };
-            const flushing = this.#flushing.get(state);
-            if (flushing === undefined) release();
-            else void flushing.then(release, release);
-          },
-          () => this.#tableStateBytes(state),
-          "resident",
-        );
+      // and after a flush of the table still writing them (it abandons at its publish). A pending
+      // TRUNCATE's replaced states go with it.
+      for (let current = state ?? null; current !== null; current = current.pendingTruncate)
+        this.#releaseTableState(current);
     }
   }
 
@@ -2962,7 +3218,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#pendingIndexes.size * PENDING_INDEX_BYTES +
       this.#ftsMetadataBytes +
       (this.#ftsMutations?.bytes ?? 0);
-    for (const state of this.#tables.values())
+    for (const state of this.#ownedStates())
       total += state.metadataBytes + state.view.groups.chargedBytes;
     // The resident parts of the index runs opened (fences, block refs, Bloom filters).
     for (const reader of this.#runReaders.values())
@@ -2983,7 +3239,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #retainState(state: WriteState): void {
     const root = this.#roots.get(state.root);
     if (root !== undefined) root.refs += 1;
-    for (const view of state.tables.values()) view.groups.retain();
+    for (const view of state.tables.values())
+      for (const each of linkedViews(view)) each.groups.retain();
   }
 
   /**
@@ -3029,10 +3286,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (pinned.length === 0) return 0;
     const currentDirs = new Set<object>();
     const currentChunks = new Set<object>();
-    for (const view of current.tables.values()) {
-      currentDirs.add(view.groups);
-      for (const chunk of view.groups.chunks) currentChunks.add(chunk);
-    }
+    for (const view of current.tables.values())
+      for (const each of linkedViews(view)) {
+        currentDirs.add(each.groups);
+        for (const chunk of each.groups.chunks) currentChunks.add(chunk);
+      }
     const seen = new Set<object>();
     let bytes = 0;
     const count = (object: object, charge: number) => {
@@ -3046,26 +3304,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
       count(held.pin, held.pin.bytes ?? 0);
       const root = this.#roots.get(state.root);
       if (root !== undefined && state.root !== current.root) count(root, root.bytes);
-      for (const view of state.tables.values()) {
-        const groups = view.groups;
-        if (!currentDirs.has(groups)) count(groups, groups.charge);
-        for (const chunk of groups.chunks)
-          if (!currentChunks.has(chunk)) count(chunk, chunk.charge);
-      }
+      // A TRUNCATE's replaced views stay reachable through `replaced` (`linkedViews`).
+      for (const view of state.tables.values())
+        for (const { groups } of linkedViews(view)) {
+          if (!currentDirs.has(groups)) count(groups, groups.charge);
+          for (const chunk of groups.chunks)
+            if (!currentChunks.has(chunk)) count(chunk, chunk.charge);
+        }
     }
     return bytes;
   }
 
   /** The last holder of `state` is gone. */
   #releaseState(state: WriteState): void {
-    for (const view of state.tables.values()) view.groups.release();
+    for (const view of state.tables.values())
+      for (const each of linkedViews(view)) each.groups.release();
     this.#releaseRoot(state.root);
   }
 
   /** Total bytes of every table's memtables (live, frozen, retained). */
   #memtableBytes(): number {
     let total = 0;
-    for (const state of this.#tables.values())
+    for (const state of this.#ownedStates())
       for (const memtable of state.view.memtables) total += memtable.bytes;
     return total;
   }
@@ -3296,13 +3556,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * did not otherwise change, review B3-p2b-3 C3), so later publications build on what is durable.
    */
   #adoptTableRoots(root: ManifestRoot): void {
+    // Each entry goes to the generation the root carried for it, fixed at its cut: never to a
+    // state a TRUNCATE made since (#88 review: a sibling's root reattached retired storage).
+    const carried = this.#carriersBy.get(root);
+    if (carried === undefined) throw new TypeError("An adopted root must name its carriers");
     for (const table of root.tables) {
-      const state = this.#tables.get(table.tableId);
+      const state = carried.states.get(table.tableId);
       if (state === undefined) continue;
       // Construction is provisional; only this post-publication adoption installs it.
       state.root = table;
       state.flushedThroughLsn = Math.max(state.flushedThroughLsn, table.flushedThroughLsn);
     }
+    this.#rootGenerations.clear();
+    for (const [tableId, generation] of carried.generations)
+      this.#rootGenerations.set(tableId, generation);
     const ftsCovered = this.#ftsCoveredBy.get(root);
     if (ftsCovered !== undefined) {
       this.#ftsCoveredLsn = Math.max(this.#ftsCoveredLsn, ftsCovered);
@@ -3534,6 +3801,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #freezeBlockingTails(): boolean {
     let froze = false;
     for (const state of this.#tables.values()) {
+      if (state.pendingTruncate !== null) continue; // flushes once its truncate is durable
       const memtables = state.view.memtables;
       const last = memtables[memtables.length - 1];
       const previous = memtables[memtables.length - 2];
@@ -3657,7 +3925,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   #stayingRowBytes(): number {
     let total = 0;
-    for (const state of this.#tables.values())
+    for (const state of this.#ownedStates())
       for (const memtable of state.view.memtables) total += memtable.bytes;
     return total;
   }
@@ -4154,13 +4422,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       let deletes = 0;
       let unordered = false;
       let previousRow = -Infinity;
+      // Deletes a later TRUNCATE in this transaction discarded are not in the body.
+      const discarded = tx.discardedByTruncate();
       for (let k = 0; k < tx.undo.length; k++) {
         if ((k & 1023) === 0) {
           this.#check();
           if (taskClock.due()) await yieldTask();
         }
         const entry = need(tx.undo[k]);
-        if (entry.kind === "memDelete" || entry.kind === "groupDelete") {
+        if ((entry.kind === "memDelete" || entry.kind === "groupDelete") && !discarded(k)) {
           deletes++;
           unordered ||= entry.rowId < previousRow;
           previousRow = entry.rowId;
@@ -4269,6 +4539,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             state.flushedThroughLsn = lsn - 1;
           }
         }
+        if (change.op === "truncateTable") this.#commitTruncate(change.tableId, lsn);
         if (change.op === "dropTable") {
           // Strict readers pin the durable LSN: keep the state until the drop is durable.
           const tableId = change.tableId;
@@ -4353,6 +4624,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #nextFlushReady(): true | null {
     for (const state of this.#tables.values()) {
       if (this.#catalog.table(state.tableId) === undefined) continue;
+      // A pending TRUNCATE's table flushes once the truncate is durable (`#finalizeTruncate`).
+      if (state.pendingTruncate !== null) continue;
       const memtables = state.view.memtables;
       let through = 0;
       for (let k = 0; k < memtables.length; k++) {
@@ -4376,8 +4649,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   statistics(tableId: number): TableSummary | null {
     const def = this.#catalog.table(tableId);
-    const state = this.#tables.get(tableId);
+    let state = this.#tables.get(tableId);
     if (def === undefined || state === undefined) return null;
+    // The committed table: an open transaction's TRUNCATE is not yet (a committed one is, even
+    // before it is durable).
+    while (state.pendingTruncate !== null && state.truncatedLsn === null)
+      state = state.pendingTruncate;
     // Only groups with deletions above the bitmaps are visited (not every group).
     let rowCount = state.view.groups.liveRowCount;
     const changed = new Set<number>(state.view.groupDeletes.byGroup.keys());
@@ -4437,7 +4714,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let memtableBytes = 0;
     let frozen = 0;
     let runs = 0;
-    for (const state of this.#tables.values()) {
+    for (const state of this.#ownedStates()) {
       for (const memtable of state.view.memtables) {
         memtableBytes += memtable.bytes;
         if (awaitsFlush(memtable)) frozen += 1;
@@ -4475,7 +4752,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   residentBytes(): number {
     let total = 0;
-    for (const state of this.#tables.values())
+    for (const state of this.#ownedStates())
       for (const memtable of state.view.memtables) total += memtable.bytes;
     for (const reader of this.#runReaders.values())
       if (!(reader instanceof Promise)) total += reader.bytes;
@@ -4553,12 +4830,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
         source.release();
       }
       this.#pendingStagedSources = [];
-      for (const state of this.#tables.values()) {
+      for (const state of this.#ownedStates()) {
         for (const staging of state.stagings.values())
           for (const source of staging.sources) source.release();
         state.stagings.clear();
       }
-      for (const state of this.#tables.values())
+      for (const state of this.#ownedStates())
         for (const memtable of state.view.memtables) memtable.staged?.extents.close();
       for (const memtable of this.#published) memtable.staged?.extents.close();
       await Promise.allSettled(this.#stagingRuns);
@@ -4590,8 +4867,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#credits.close({ keepRowsForReaders: true });
       // Readers keep the closed engine's rows; a new engine may take the governor.
       this.#ownerClaim?.release();
+      const owned = [...this.#ownedStates()];
       this.shared.readers.holdUntilOlderClose(() => {
-        for (const state of this.#tables.values())
+        for (const state of owned)
           for (const memtable of state.view.memtables) memtable.releaseAll();
         for (const memtable of this.#published) memtable.releaseAll();
         this.#arenaPool.close();
@@ -4606,7 +4884,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * This does not touch the appender or publish: open may fail before either is ready. */
   async #releaseOwned(): Promise<void> {
     this.keys.close();
-    for (const state of this.#tables.values())
+    for (const state of this.#ownedStates())
       for (const memtable of state.view.memtables) memtable.releaseAll();
     for (const memtable of this.#published) memtable.releaseAll();
     this.#currentPin?.release();
@@ -4782,6 +5060,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** The table's live memtable when it holds unflushed content of any kind: rows, index key
    * deltas (inserts, tombstones, updates) or deletions (no transaction is open: all committed). */
   #liveContent(state: TableState): Memtable | null {
+    if (state.pendingTruncate !== null) return null; // flushes once its truncate is durable
     const memtable = state.view.memtables[state.view.memtables.length - 1];
     return memtable?.state === "live" &&
       (memtable.rowCount > 0 || hasDeltaEntries(memtable) || memtable.deletions.size > 0)
@@ -4863,6 +5142,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #nextFlush(): Promise<void> | null {
     for (const state of this.#tables.values()) {
       if (this.#catalog.table(state.tableId) === undefined) continue;
+      // A pending TRUNCATE's table flushes once the truncate is durable (`#finalizeTruncate`).
+      if (state.pendingTruncate !== null) continue;
       const memtables = state.view.memtables;
       const set: Memtable[] = [];
       let through = 0;
@@ -5253,7 +5534,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const next = await this.#nextRootIf(
         writer,
         retired,
-        new Map([[state.tableId, tableRoot]]),
+        new Map([[state.tableId, this.#madeFrom(state, tableRoot)]]),
         delta,
         null,
         admits,
@@ -5315,7 +5596,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.maintenance.flushRunBytes += runExtent(run).length;
             this.maintenance.flushRunEntries += run.entryCount;
           }
-      const live = this.#tables.get(state.tableId) === state;
+      // Live: the table's current state, or one a pending TRUNCATE replaced (still owned; older
+      // readers and a rollback reach it through the successor's link).
+      const live = this.#ownsState(state);
       if (live) {
         if (growth < 0) this.#chargeMetadata(growth);
         state.metadataBytes = metadataBytes;
@@ -5378,6 +5661,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
       const nextView: TableView = {
         tableId: state.tableId,
+        generation: state.generation,
         groups,
         runs,
         groupDeletes: current.groupDeletes,
@@ -5447,6 +5731,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (tx === null || this.#recovering || this.#closed) return null;
     let out: Map<TableState, Memtable[]> | null = null;
     for (const state of this.#tables.values()) {
+      // A table this transaction truncated keeps its rows resident: a staging root would carry
+      // its empty storage before the truncate commits.
+      if (state.pendingTruncate !== null) continue;
       const committed = this.#catalog.table(state.tableId);
       const now = tx.catalog.table(state.tableId);
       if (
@@ -5732,7 +6019,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           nextRowId: Math.max(base.nextRowId, end),
           staged: entry === null ? others : [...others, entry],
         };
-        changed.set(state.tableId, tableRoot);
+        changed.set(state.tableId, this.#madeFrom(state, tableRoot));
         const stagingId = id;
         const sources = memtables.map((memtable) => partOf(memtable).extents);
         installs.push(() => {
@@ -6415,6 +6702,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // end.
       await this.#flushes;
       this.#check();
+      // Every committed TRUNCATE is durable now (no transaction is open): its empty state is the
+      // table's committed one before the recycle's root is built.
+      this.#finalizeDurableTruncates();
       const quiet = new Map<number, TableRoot>();
       // Tables with an index build first: until they flush, the others' roots may be held back.
       const building = new Set(
@@ -6433,12 +6723,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // must not mistake it for a published checkpoint and settle an index build.
           const atCut = this.#catalogAt(cut).table(state.tableId);
           if (atCut !== undefined)
-            quiet.set(state.tableId, {
-              ...(state.root === null
-                ? emptyTableRoot(atCut, state.nextRowId, cut)
-                : withCatalogIndexes(state.root, atCut, true)),
-              flushedThroughLsn: cut,
-            });
+            quiet.set(
+              state.tableId,
+              this.#madeFrom(state, {
+                ...(state.root === null
+                  ? emptyTableRoot(atCut, state.nextRowId, cut)
+                  : withCatalogIndexes(state.root, atCut, true)),
+                flushedThroughLsn: cut,
+              }),
+            );
           continue;
         }
         if (last?.state === "live") {
@@ -6485,10 +6778,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
         )
           quiet.delete(tableId);
         else
-          quiet.set(tableId, {
-            ...withCatalogIndexes(state.root ?? prepared, atCut, true),
-            flushedThroughLsn: cut,
-          });
+          quiet.set(
+            tableId,
+            this.#madeFrom(state, {
+              ...withCatalogIndexes(state.root ?? prepared, atCut, true),
+              flushedThroughLsn: cut,
+            }),
+          );
       }
       writer = this.#space.beginWrite("log recycle", { ownershipBudget: this.#metadataBudget });
       this.#metadataWriters++;
@@ -6648,7 +6944,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     let best: MergeJob | null = null;
     for (const state of this.#tables.values()) {
       const def = this.#catalog.table(state.tableId);
-      if (def === undefined || state.root === null) continue;
+      if (def === undefined || state.root === null || state.pendingTruncate !== null) continue;
       for (const index of def.indexes) {
         const runs = state.view.runs.get(index.id) ?? [];
         const plan = planMerge(runs, this.#mergePolicy.fanIn);
@@ -6812,7 +7108,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const selected = await this.#nextRootIf(
         writer,
         retired,
-        new Map([[state.tableId, tableRoot]]),
+        new Map([[state.tableId, this.#madeFrom(state, tableRoot)]]),
         delta,
         null,
         null,
@@ -7077,7 +7373,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       before = globalLsn;
       for (const pending of this.#pendingIndexes.values()) {
         if (pending.droppedAt !== null && globalLsn >= pending.droppedAt) continue;
-        const state = this.#tables.get(pending.tableId);
+        const state = this.#committedTable(pending.tableId);
         const covered =
           changed.get(pending.tableId)?.flushedThroughLsn ?? state?.flushedThroughLsn ?? 0;
         if (covered >= pending.lsn) continue;
@@ -7172,7 +7468,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const state = this.#tables.get(pending.tableId);
       const last = state?.view.memtables[state.view.memtables.length - 1];
       if (
-        state === undefined ||
+        state?.pendingTruncate !== null ||
         last?.state !== "live" ||
         state.flushedThroughLsn >= pending.lsn ||
         quietTable(state) ||
@@ -7212,6 +7508,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #cutAdmits(changed: ReadonlyMap<number, TableRoot>, globalLsn: number): boolean {
     const catalog = this.#catalogAt(globalLsn);
     for (const [tableId, root] of changed) {
+      // The product's storage generation is the table's committed one (a TRUNCATE committed
+      // since it was made replaced it: the table id and schema version still match, #88 review).
+      const source = this.#productOf.get(root);
+      if (source === undefined)
+        throw new TypeError("A changed table root must name the state it was made from");
+      const committed = this.#committedTable(tableId);
+      if (committed !== undefined && committed.generation !== source.generation) return false;
       const def = catalog.table(tableId);
       if (def === undefined) {
         if (this.#catalog.table(tableId) !== undefined) return false;
@@ -7237,6 +7540,32 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     return true;
   }
+
+  /** Maintenance products (changed table roots) by the state, and so generation, they came from. */
+  readonly #productOf = new WeakMap<TableRoot, TableState>();
+
+  #madeFrom(state: TableState, root: TableRoot): TableRoot {
+    this.#productOf.set(root, state);
+    return root;
+  }
+
+  /**
+   * For each assembled root, until it is adopted: the state each table entry came from (its
+   * adoption installs there) and each entry's generation (an entry kept from the previous root
+   * for a dropped table keeps that root's generation and has no state).
+   */
+  readonly #carriersBy = new WeakMap<
+    ManifestRoot,
+    {
+      readonly states: ReadonlyMap<number, TableState>;
+      readonly generations: ReadonlyMap<number, number>;
+    }
+  >();
+
+  /** The generation of each table entry of the installed root (`#root`). */
+  readonly #rootGenerations = new Map<number, number>();
+
+  #nextGeneration = 1;
 
   /** An index `def` (a cut's catalog entry) lacks and the current catalog has no longer either. */
   #droppedIndex(def: TableDef, indexId: number): boolean {
@@ -7272,13 +7601,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.rootCutsDeclined += 1;
       return "cut";
     }
+    // Each table's generation is fixed in the cut's own observation: the root carries it, its
+    // adoption installs into it, and a TRUNCATE finalized during the awaits below is carried
+    // (and the generation it replaced retired) by the next root (#88 review).
+    const carriers = new Map<number, TableState>();
+    for (const state of this.#tables.values())
+      carriers.set(state.tableId, this.#committedState(state));
     // Capture quiet-build coverage in the same synchronous observation as the catalog cut.
     // Later rows may arrive during the awaits below: their index deltas stay in memtables/WAL
     // after this cut, but cannot revoke its already-promised empty index/checkpoint. Rechecking
     // live quietness later admitted a catalog index without its root (seed703).
     const settled = new Map<number, number>();
     for (const pending of this.#pendingIndexes.values()) {
-      const state = this.#tables.get(pending.tableId);
+      const state = this.#committedTable(pending.tableId);
       if (
         state !== undefined &&
         (pending.droppedAt === null || pending.droppedAt > globalLsn) &&
@@ -7368,7 +7703,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const walks = [...this.#unclaimedWalks];
       const found: ExtentRef[] = [];
       for (const stub of walks)
-        for (const extent of await this.#tableExtents(stub)) found.push(extent);
+        for (const extent of await this.#tableExtents(stub, publication)) found.push(extent);
       this.#unclaimedWalks = this.#unclaimedWalks.filter((stub) => !walks.includes(stub));
       for (const extent of found) this.#pendingRetire.push(extent);
     }
@@ -7392,10 +7727,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       retireOnce(retired, oldCatalog);
     }
     const tables: TableRoot[] = [];
+    const entryStates = new Map<number, TableState>();
+    const entryGenerations = new Map<number, number>();
     for (const def of catalog.tables) {
-      const state = this.#tables.get(def.id);
+      // A pending TRUNCATE's table: its committed state (the root never carries a truncate that
+      // is uncommitted or not yet durable), as of the cut.
+      const state = carriers.get(def.id);
+      if (state !== undefined) {
+        entryStates.set(def.id, state);
+        entryGenerations.set(def.id, state.generation);
+      }
       const changedRoot = changed.get(def.id);
       if (changedRoot !== undefined) {
+        // The product's own generation (`#cutAdmits` held it to the committed one; a table
+        // dropped since has no state to adopt it).
+        entryGenerations.set(def.id, need(this.#productOf.get(changedRoot)).generation);
         // Merge/staging roots may copy a previous replay version even though this
         // publication advances the catalog. Physical group IDs stay independent. A merge also
         // copies its other index roots from the previous root: one for an index dropped since
@@ -7431,6 +7777,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // drop and its frames name the table, so the root keeps the table as the previous root
         // had it, and its extents stay reachable until a root covers the drop.
         const kept = this.#root.tables.find((previous) => previous.tableId === def.id);
+        entryGenerations.set(def.id, this.#rootGenerations.get(def.id) ?? 0);
         if (kept !== undefined) tables.push(withCatalogIndexes(kept, def, true));
         else tables.push(emptyTableRoot(def, 1, globalLsn));
         continue;
@@ -7466,11 +7813,24 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (def?.indexes.some((index) => !has.has(index.id)) === true)
         throw new TypeError("A root's table must carry every index its catalog has");
     }
+    // A table whose generation changed (a TRUNCATE this root is the first to carry): everything
+    // the previous root's entry reached goes, derived from that exact installed entry (a flush,
+    // merge or staging installed after the truncate was finalized is in it, #88 review).
+    const replacedGenerations = new Set<number>();
+    for (const table of tables) {
+      const before = this.#root.tables.find((previous) => previous.tableId === table.tableId);
+      if (before === undefined) continue;
+      const was = this.#rootGenerations.get(table.tableId);
+      if (was === undefined || was === entryGenerations.get(table.tableId)) continue;
+      replacedGenerations.add(table.tableId);
+      retireOnce(retired, await this.#tableExtents(before, publication));
+    }
     // Indexes a table's previous root had and its new root lacks were dropped: their runs go.
     // (Found by the R25 delta test: they were left allocated and unreachable.)
     for (const table of tables) {
       const before = this.#root.tables.find((previous) => previous.tableId === table.tableId);
-      if (before === undefined || before === table) continue;
+      if (before === undefined || before === table || replacedGenerations.has(table.tableId))
+        continue;
       const kept = new Set(
         [table.keyIndex, ...table.secondaryIndexes]
           .filter((index): index is IndexRoot => index !== null)
@@ -7494,7 +7854,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // Tables the previous root had and this one lacks were dropped: retire everything they reach.
     for (const previous of this.#root.tables)
       if (!tables.some((table) => table.tableId === previous.tableId))
-        retireOnce(retired, await this.#tableExtents(previous));
+        retireOnce(retired, await this.#tableExtents(previous, publication));
     const clients = this.ledger.checkpoint().map((entry) => ({
       ...entry,
       outcomes: entry.outcomes.filter((outcome) => outcome.lsn <= globalLsn),
@@ -7530,6 +7890,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (ftsThrough > this.#ftsCoveredLsn) this.#ftsCoveredBy.set(next, ftsThrough);
     if (settled.size > 0) this.#settles.set(next, settled.size);
     if (drained.length > 0) this.#drainedBy.set(next, drained);
+    this.#carriersBy.set(next, { states: entryStates, generations: entryGenerations });
     return next;
   }
 
@@ -7564,14 +7925,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (settles !== undefined) this.#settles.set(next, settles);
     const drained = this.#drainedBy.get(root);
     if (drained !== undefined) this.#drainedBy.set(next, drained);
+    const carried = this.#carriersBy.get(root);
+    if (carried !== undefined) this.#carriersBy.set(next, carried);
     return next;
   }
 
-  /** Every extent one table of the current root reaches (for a dropped table's retirement). */
-  async #tableExtents(table: TableRoot): Promise<ExtentRef[]> {
+  /** Metadata bytes charged now for retirement walks' inventories (`#tableExtents`). */
+  retirementInventoryBytes = 0;
+
+  /**
+   * Every extent one table of the current root reaches (a dropped or truncated table's
+   * retirement). The inventory grows with the table's extent count, so each entry is charged to
+   * the metadata budget for the life of `publication` (#88 review: it was uncharged); a refusal is
+   * the publication's metadata retry.
+   */
+  async #tableExtents(table: TableRoot, publication: DeltaPublication): Promise<ExtentRef[]> {
     const single: ManifestRoot = { ...this.#root, tables: [table] };
     const extents: ExtentRef[] = [];
-    const seen = new Set<string>();
+    const seen = new Set<number>();
+    let charged = 0;
+    publication.holdUntilSettled(() => {
+      this.#chargeMetadata(-charged);
+      this.retirementInventoryBytes -= charged;
+    });
     // Use the worker deadline across tables, publications and prior exec/write work.
     // A cached metadata promise is not a task boundary.
     // Through the metadata budget: a refused read is retried after growth (the publication runs
@@ -7593,9 +7969,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // The table's own structures only: not the catalog, nor the root's extent list pages.
       if (reached.tableId === null) continue;
       const extent = "extent" in reached.ref ? reached.ref.extent : reached.ref;
-      const key = `${String(extent.offset)}:${String(extent.length)}`;
-      if (!seen.has(key)) {
-        seen.add(key);
+      // Extents of one space never overlap: the offset names one.
+      if (!seen.has(extent.offset)) {
+        this.#chargeMetadata(RETIREMENT_ENTRY_BYTES);
+        charged += RETIREMENT_ENTRY_BYTES;
+        this.retirementInventoryBytes += RETIREMENT_ENTRY_BYTES;
+        seen.add(extent.offset);
         extents.push(extent);
       }
     }
@@ -7638,6 +8017,19 @@ function withCatalogIndexes(root: TableRoot, def: TableDef, addBuilt = false): T
  * No unpublished data: no rows, index entries or deletions outside published memtables and the
  * folded bitmaps. Every frame of the table so far is in its published state.
  */
+/**
+ * A table view and the views TRUNCATEs replaced, which a write state's readers may still reach
+ * through `replaced` (state.ts `resolveTableView`): the state holds each one's directory.
+ */
+function* linkedViews(view: TableView): Generator<TableView> {
+  for (
+    let current: TableView | undefined = view;
+    current !== undefined;
+    current = current.replaced?.view
+  )
+    yield current;
+}
+
 function quietTable(state: TableState): boolean {
   return !(
     state.view.memtables.some(
@@ -8173,10 +8565,20 @@ class DeltaPublication {
   }
 
   /** Commits (durable) or aborts the attempt, once. Never throws: a sink failure fails the path. */
+  /** Charges held for the life of this publication (a retirement walk's inventory). */
+  #held: Array<() => void> = [];
+
+  holdUntilSettled(release: () => void): void {
+    this.#held.push(release);
+  }
+
   async settle(): Promise<void> {
     try {
       this.#settle();
     } finally {
+      const held = this.#held;
+      this.#held = [];
+      for (const release of held) release();
       this.#retirementInventory = undefined;
       const resident = this.#residentStaged;
       this.#residentStaged = undefined;

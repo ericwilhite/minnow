@@ -34,6 +34,12 @@ export interface Outcome {
   readonly uncertain: Map<number, Array<number | "deleted" | "absent">>;
   /** Ids one transaction inserted: after any crash, all of them or none (atomic commit). */
   readonly atomic?: number[][];
+  /**
+   * One transaction that removes `before` and adds `after` (an insert-truncate-insert commit):
+   * after any crash exactly one side holds, all of `before` and none of `after`, or the reverse.
+   * Two independent atomic groups would also accept both sides, or neither (#88 review).
+   */
+  readonly replacements?: Array<{ readonly before: number[]; readonly after: number[] }>;
 }
 
 export async function probe(
@@ -259,16 +265,42 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
       `a transaction's ${String(group.length)} rows, all or none`,
     ).toContain(present);
   }
-  // Indexes agree with the rows.
+  for (const { before, after } of outcome.replacements ?? []) {
+    const old = before.every((id) => rows.has(id)) && after.every((id) => !rows.has(id));
+    const fresh = before.every((id) => !rows.has(id)) && after.every((id) => rows.has(id));
+    expect(
+      old || fresh,
+      `one transaction replaced ${String(before.length)} rows with ${String(after.length)}: before or after, never both or neither`,
+    ).toBe(true);
+  }
+  // Indexes agree with the rows: every present key is found, and no absent one (a removed
+  // generation's entries must not answer), in the primary and the secondary index.
   const def = path.catalog.table(t);
   const ids = [...rows.keys()];
   if (ids.length > 0)
     expect((await probe(path, t, def?.primaryKey ?? 0, ids)).length).toBe(ids.length);
+  const known = new Set([...outcome.acked.keys(), ...outcome.uncertain.keys()]);
+  const absent = [...known].filter((id) => !rows.has(id));
+  for (let from = 0; from < absent.length; from += 60)
+    expect(
+      await probe(path, t, def?.primaryKey ?? 0, absent.slice(from, from + 60)),
+      "absent keys have no primary-key entry",
+    ).toEqual([]);
   const secondary = def?.indexes.find((index) => index.name === "v_idx");
-  if (secondary !== undefined && ids.length > 0) {
-    const values = [...new Set(rows.values())].slice(0, 60);
-    const expected = [...rows.values()].filter((value) => values.includes(value)).length;
-    expect((await probe(path, t, secondary.id, values)).length).toBe(expected);
+  if (secondary !== undefined) {
+    const candidates = new Set<number>(rows.values());
+    for (const value of outcome.acked.values()) if (value !== "deleted") candidates.add(value);
+    for (const states of outcome.uncertain.values())
+      for (const value of states) if (typeof value === "number") candidates.add(value);
+    const all = [...candidates];
+    for (let from = 0; from < all.length; from += 60) {
+      const values = all.slice(from, from + 60);
+      const expected = [...rows.values()].filter((value) => values.includes(value)).length;
+      expect(
+        (await probe(path, t, secondary.id, values)).length,
+        "secondary-index entries match the present rows",
+      ).toBe(expected);
+    }
   }
   await path.quiesce();
   await harness.space.audit();
@@ -302,7 +334,12 @@ export async function sweep(
   let crashes = 0;
   for (let at = Number(process.env.MINNOW_CRASH_STEP ?? 0); at < steps; at++) {
     const disk = new SimDisk({ seed: at, crashAtStep: at });
-    const outcome: Outcome = { acked: new Map(), uncertain: new Map(), atomic: [] };
+    const outcome: Outcome = {
+      acked: new Map(),
+      uncertain: new Map(),
+      atomic: [],
+      replacements: [],
+    };
     try {
       await run(make(disk), outcome);
     } catch (error) {

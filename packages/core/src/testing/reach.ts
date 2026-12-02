@@ -6135,6 +6135,7 @@ export const CATALOG_LOG_SHAPE_REACH = [
   "dropView",
   "createType",
   "dropType",
+  "truncateTable",
   "missing required field",
   "contradictory field",
 ] as const;
@@ -6498,9 +6499,9 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader12 barrier",
-  "writer12 barrier",
-  "manifest15 barrier",
+  "reader13 barrier",
+  "writer13 barrier",
+  "manifest16 barrier",
   "commit body9",
   "wide sequence preserved",
   "checksummed roundtrip",
@@ -12612,7 +12613,9 @@ export const FLUSH_FAILURE_TYPED_REACH = [
 /**
  * Maintenance waiting at its root selection while tables and indexes change
  * (next/testing/maintenance-cut-ddl.test.ts): each kind with a change to its own table and to a
- * sibling, its own table dropped, each boundary, and the abandon paths the changes force.
+ * sibling, its own table dropped, each boundary, and the abandon paths the changes force; each
+ * kind with its own table or the sibling truncated, and its own table's truncate held open over
+ * it and rolled back (storage generations, #88 review).
  */
 export const MAINTENANCE_CUT_DDL_REACH = [
   "flush owner change",
@@ -12643,6 +12646,18 @@ export const MAINTENANCE_CUT_DDL_REACH = [
   "stage rolled back at before",
   "stage rolled back at after",
   "power loss after a rolled-back stage",
+  "flush owner truncated",
+  "flush sibling truncated",
+  "flush owner truncate rolled back",
+  "merge owner truncated",
+  "merge sibling truncated",
+  "merge owner truncate rolled back",
+  "recycle owner truncated",
+  "recycle sibling truncated",
+  "recycle owner truncate rolled back",
+  "stage owner truncated",
+  "stage sibling truncated",
+  "stage owner truncate rolled back",
   "reopened",
 ] as const;
 
@@ -12660,6 +12675,25 @@ export const REFUSAL_FLUSH_ROOTS_REACH = [
   "flush cut moved",
   "every table written after a refusal",
   "written after a reopen",
+] as const;
+
+/**
+ * TRUNCATE's storage swap in the write path (next/testing/truncate-storage.test.ts): each
+ * transaction outcome over a truncate, the foreign-key rule, an older snapshot's rows, flushes and
+ * reopens after a truncate.
+ */
+export const TRUNCATE_STORAGE_REACH = [
+  "autocommit",
+  "committed in a transaction",
+  "rolled back",
+  "savepoint undone",
+  "foreign key refusal",
+  "parent with child",
+  "older snapshot keeps rows",
+  "reader during an open truncate",
+  "staged rows in a truncating transaction",
+  "flushed",
+  "reopened after a truncate",
 ] as const;
 
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */

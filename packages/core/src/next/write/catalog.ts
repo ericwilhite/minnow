@@ -109,6 +109,8 @@ export type CatalogOperation =
       readonly sequences: readonly SequenceDef[];
     }
   | { readonly op: "dropTable"; readonly tableId: number }
+  /** TRUNCATE: the definition is unchanged; the table's storage is replaced at this version. */
+  | { readonly op: "truncateTable"; readonly tableId: number }
   | { readonly op: "createIndex"; readonly index: IndexDef }
   | { readonly op: "invalidateIndex"; readonly tableId: number; readonly indexId: number }
   | { readonly op: "dropIndex"; readonly tableId: number; readonly indexId: number }
@@ -329,6 +331,17 @@ export class Catalog implements CatalogView {
                 "2BP01",
               );
         return [{ op: "dropTable", tableId: table.id }];
+      }
+      case "truncateTable": {
+        const table = this.#requireTable(change.tableId);
+        // A full-text index keeps its own postings: emptying them comes with TRUNCATE's owner
+        // support; until then it is refused rather than left stale.
+        if (this.fts.some((def) => def.tableId === table.id))
+          throw new CatalogChangeError(
+            `TRUNCATE of ${table.name} is not supported: it has a full-text index`,
+            "0A000",
+          );
+        return [{ op: "truncateTable", tableId: table.id }];
       }
       case "createIndex": {
         const input = change.index;
@@ -954,6 +967,11 @@ export class Catalog implements CatalogView {
         if (!triggers.some((t) => t.id === change.triggerId))
           throw new StoreCorruptionError("Unknown dropped trigger identity");
         triggers = triggers.filter((t) => t.id !== change.triggerId);
+        break;
+      case "truncateTable":
+        // Only the version moves: the table's storage is the write path's (engine.ts).
+        if (!this.table(change.tableId))
+          throw new StoreCorruptionError("Unknown truncated catalog table");
         break;
       case "createFts":
       case "upsertFts": {

@@ -20,7 +20,8 @@ import { capabilityCatalog, futureRecord } from "./catalog-capability.test-suppo
 import { column, INT, TEXT, tableInput } from "./test-support.js";
 
 const code = "MINNOW_CATALOG_UNSUPPORTED";
-type InputChange = Exclude<CatalogChange, { kind: `drop${string}` }>;
+// Drops and TRUNCATE carry only ids: no record operand to inspect.
+type InputChange = Exclude<CatalogChange, { kind: `drop${string}` } | { kind: "truncateTable" }>;
 interface Entry {
   kind: CatalogRecordKind;
   operand: string;

@@ -211,6 +211,7 @@ it.each(seedsFor("next-catalog-log-shape", [0xb760, 0xb761]))(
         },
       },
       { op: "dropTrigger", triggerId: 1 },
+      { op: "truncateTable", tableId: 1 },
     ];
     const operations: LoggedChange[] = inputs.map((operation) => ({
       ...operation,
