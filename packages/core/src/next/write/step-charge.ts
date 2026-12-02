@@ -5,6 +5,9 @@
  * this before they append, so a memtable append never meets a refused charge it could have
  * waited for. A step is at most `MEMORY_CHUNK_ROWS` rows.
  */
+/* eslint-disable @typescript-eslint/prefer-for-of -- Replay charges every step of every commit
+   here: a `for...of` iterator per loop was 4.8 MB of allocation per 25 opens of 2,048 wide rows
+   in commits of 8, and its GC most of their replay's extra CPU (#70 round 13). */
 import { orderedSlabBytes } from "./ordered-entries.js";
 import type { TableDef } from "../access/catalog.js";
 import { MAX_LSN } from "../access/snapshot.js";
@@ -156,6 +159,33 @@ function denseAppend(vector: Vector, plan: RowPlan, chunkHasNulls: boolean): boo
 }
 
 /**
+ * The most an arena of `initial` bytes, `filled` of them used, holds at once while the step's values
+ * of `vector` arrive one at a time (`ColumnChunk.#copyBytes`: past its length it doubles until the
+ * values fit, the replaced arena beside the new one during the copy).
+ */
+function arenaGrowthPeak(vector: Vector, plan: RowPlan, initial: number, filled = 0): number {
+  const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
+  let capacity = initial,
+    used = filled,
+    peak = initial;
+  for (let i = plan.from; i < plan.from + plan.count; i++) {
+    sourceSlot(vector, plan.rows === null ? i : (plan.rows[i] ?? 0), slot);
+    if (slot.index < 0 || slot.flat.data.layout !== "varlen") continue;
+    const offsets = slot.flat.data.offsets;
+    const length = (offsets[slot.index + 1] ?? 0) - (offsets[slot.index] ?? 0);
+    if (length === 0) continue;
+    if (used + length > capacity) {
+      let size = capacity * 2;
+      while (size < used + length) size *= 2;
+      peak = Math.max(peak, capacity + size);
+      capacity = size;
+    }
+    used += length;
+  }
+  return peak;
+}
+
+/**
  * What the step's rows open before they are stored: each new chunk's fixed arrays for every
  * column (`newChunkBytes`), and for a new memtable its key deltas and summary arrays. A step
  * takes at most `MEMORY_CHUNK_ROWS` rows; the live memtable (when it can take rows, as
@@ -166,7 +196,8 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
   const columns = t.def.columns;
   let chunkSet = 0,
     varlen = 0;
-  for (const [c, column] of columns.entries()) {
+  for (let c = 0; c < columns.length; c++) {
+    const column = need(columns[c]);
     chunkSet += newChunkBytes(column.type);
     if (layoutOf(column.type) !== "varlen") continue;
     varlen++;
@@ -187,18 +218,27 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
       chunkSet +=
         t.replay === true
           ? plan.count > 1
-            ? size + half - 256
+            ? // Replay's exact charge follows the arena as its values arrive, one resize at a
+              // time, the replaced arena beside the new one (#70 round 12 review, P1: a NULL
+              // and one 8 MiB value were quoted a replaced 8 MiB half that never exists, and the
+              // open was refused up to 40 MiB where main opened at 38). The bound too: it is a
+              // quote other work waits behind.
+              half === 0
+              ? size - 256
+              : arenaGrowthPeak(vector, plan, 256) - 256
             : 0
           : Math.max(0, size + half - 256 - 2 * data);
     }
   }
   // A new memtable's key deltas start empty: their growth for the rows it may take.
   let freshDeltas = 0;
-  for (const index of t.def.indexes)
+  for (let i = 0; i < t.def.indexes.length; i++) {
+    const index = need(t.def.indexes[i]);
     if (!t.invalid(index.id)) {
       const added = deltaKeys(t, input, plan, index.columnIds);
       freshDeltas += freshDeltaAppendBytes(added.keys, added.entries, added.keyBytes);
     }
+  }
   const memtable = (limit: number) =>
     t.def.indexes.length * freshDeltaBytes(t) +
     freshDeltas +
@@ -244,12 +284,12 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
   const live = t.live();
   if (live !== undefined && intoLiveChunks(t, live, plan)) {
     let lazy = 0;
-    for (const list of live.chunks) lazy += list.at(-1)?.lazyBytes ?? 0;
+    for (let c = 0; c < live.chunks.length; c++) lazy += live.chunks[c]?.at(-1)?.lazyBytes ?? 0;
     return growth(t, columns, plan) + lazy + deltaGrowth(t, columns, plan);
   }
   let fresh = 0;
-  for (const vector of columns) {
-    const data = inputBytes(vector, plan);
+  for (let c = 0; c < columns.length; c++) {
+    const data = inputBytes(need(columns[c]), plan);
     // Replay: a one-row step's one resize; several rows' arenas are charged in `opening`.
     fresh += t.replay === true ? (plan.count === 1 ? oneRowArenaBytes(data) : 0) : 2 * data;
   }
@@ -323,12 +363,13 @@ export function keyBytes(
 ): number {
   if (t.replay !== true) {
     let wanted = 32 * plan.count * columnIds.length;
-    for (const id of columnIds) wanted += 2 * inputBytes(t.key(columns, id), plan);
+    for (let i = 0; i < columnIds.length; i++)
+      wanted += 2 * inputBytes(t.key(columns, need(columnIds[i])), plan);
     return wanted;
   }
   let wanted = 0;
-  for (const id of columnIds) {
-    const vector = t.key(columns, id);
+  for (let i = 0; i < columnIds.length; i++) {
+    const vector = t.key(columns, need(columnIds[i]));
     wanted +=
       plan.count * (1 + keyValueBytes(vector.type)) +
       (t.bound === true ? 2 * inputBytes(vector, plan) : keyInputBytes(vector, plan));
@@ -372,10 +413,21 @@ export function deltaGrowth(t: StepTable, columns: readonly Vector[], plan: RowP
   // delta arrays are its opening's.
   if (!usable && t.replay === true) return 0;
   let bytes = 0;
-  for (const index of t.def.indexes) {
+  for (let i = 0; i < t.def.indexes.length; i++) {
+    const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
-    const added = deltaKeys(t, columns, plan, index.columnIds);
     const delta = usable ? live.deltas.get(index.id) : undefined;
+    // A bound (and a live insert) counts every row a new key: no distinct-key pass, no object.
+    if (t.replay === true && t.bound === true) {
+      if (delta !== undefined)
+        bytes += delta.appendBytes(
+          plan.count,
+          plan.count,
+          keyBytes(t, columns, plan, index.columnIds),
+        );
+      continue;
+    }
+    const added = deltaKeys(t, columns, plan, index.columnIds);
     if (delta !== undefined) bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes);
     // A live step's ordered-entry growth, as its order now stands, or from none for a memtable
     // the step opens (#70 round 10 review: a sparse index's slab was allocated outside any
@@ -556,6 +608,13 @@ export function growth(t: StepTable, columns: readonly Vector[], plan: RowPlan):
     // One row resizes an arena once (`ColumnChunk.#putBytes` jumps to the size it needs), and
     // so does a dense append of several (`denseAppend`).
     const once = plan.count === 1 || denseAppend(vector, plan, chunk.validity !== null);
+    // Replay's exact charge follows the values as they arrive (`arenaGrowthPeak`): a replaced
+    // half exists only where an earlier value resized the arena first.
+    if (!once && t.replay === true) {
+      const used = chunk.offsets?.[chunk.length] ?? 0;
+      bytes += arenaGrowthPeak(vector, plan, arena.length, used) - arena.length;
+      continue;
+    }
     bytes += size + (once ? 0 : Math.max(0, size / 2 - arena.length));
   }
   return bytes;
@@ -580,10 +639,12 @@ export function keyBytesBound(
   limit = Infinity,
 ): number {
   let bytes = 0;
-  for (const index of t.def.indexes) {
+  for (let i = 0; i < t.def.indexes.length; i++) {
+    const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
     bytes += plan.count * 17 * index.columnIds.length;
-    for (const id of index.columnIds) bytes += 2 * inputBytes(t.key(columns, id), plan);
+    for (let k = 0; k < index.columnIds.length; k++)
+      bytes += 2 * inputBytes(t.key(columns, need(index.columnIds[k])), plan);
     if (bytes > limit) return bytes;
   }
   return bytes;
@@ -627,22 +688,24 @@ export function leafBytes(entries: number, existing = 0): number {
 export function replayEntryBytes(t: StepTable, columns: readonly Vector[], plan: RowPlan): number {
   let batch = 0,
     leaves = 0;
-  for (const index of t.def.indexes) {
+  // The live memtable's entries count once per step, not per index (#70 round 13: the charge of a
+  // small commit's step was about 4% of its replay).
+  const live = t.live();
+  const takes = t.backfill === true || takesRows(t, live, plan.count);
+  for (let i = 0; i < t.def.indexes.length; i++) {
+    const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
+    const bytes = keyBytes(t, columns, plan, index.columnIds);
+    // The largest key matters only past the batch target (`keyWriterBytes`): a lookup of the
+    // key's column type otherwise spent for nothing.
     batch = Math.max(
       batch,
       keyWriterBytes(
-        keyBytes(t, columns, plan, index.columnIds),
-        indexMaximumKeyBytes(index, t.def),
+        bytes,
+        bytes <= BATCH_TARGET_BYTES ? bytes : indexMaximumKeyBytes(index, t.def),
       ),
     );
-    const live = t.live();
-    leaves += leafBytes(
-      plan.count,
-      t.backfill === true || takesRows(t, live, plan.count)
-        ? (live?.deltas.get(index.id)?.entryCount ?? 0)
-        : 0,
-    );
+    leaves += leafBytes(plan.count, takes ? (live?.deltas.get(index.id)?.entryCount ?? 0) : 0);
   }
   // The offsets: one array of `count + 1` beside the batch's first 65 (`reserveOffsets`).
   return KEY_BATCH_BYTES + batch + 4 * (plan.count + 1) + leaves + 64 + 8 * t.def.columns.length;

@@ -37,6 +37,7 @@ import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
 import { layoutOf } from "../types.js";
 import { KeyDelta } from "./key-hash.js";
 import { charged, UNCHARGED, type Charge } from "./bytes.js";
+import { MarkTable } from "./mark-table.js";
 import { need } from "./bytes.js";
 import { residentChanged } from "./resident-epoch.js";
 
@@ -211,8 +212,22 @@ export class Memtable {
   chunks: ColumnChunk[][];
   rowCount = 0;
   readonly deltas: Map<number, KeyDelta>;
-  /** Deleted positions of this memtable's rows → seq of the delete. */
-  readonly deletions = new Map<number, number>();
+  /**
+   * Deleted positions of this memtable's rows → seq of the delete, charged to the write path's
+   * grant as they grow (not to `bytes`: marks do not make a memtable full). #70 round 12 review,
+   * P1: a `Map` of them was never charged, 29.6 MB beside 1,048,576 replayed deletes.
+   */
+  readonly deletions: MarkTable;
+  /**
+   * Published as a group source (`TableView.groupSources`): its marks outlive its rows, read by
+   * views until a later flush folds them, and go when that source is dropped, not at `releaseAll`.
+   */
+  get marksOutlive(): boolean {
+    return this.deletions.outlives;
+  }
+  set marksOutlive(outlive: boolean) {
+    this.deletions.outlives = outlive;
+  }
   #markRows: number[] = [];
   #markSeqs: number[] = [];
   state: "live" | "frozen" | "staged" | "published" = "live";
@@ -265,6 +280,7 @@ export class Memtable {
     readonly deltaObjects = 0,
   ) {
     this.#counter = new Counter(charge, pool);
+    this.deletions = new MarkTable(charge);
     if (copyColumns) {
       const bytes = 64 + columns.length * 8;
       charged(this.#counter, bytes);
@@ -648,6 +664,12 @@ export class Memtable {
       this.#ownedColumnBytes = 0;
     }
     this.#dropSummaries();
+    if (!this.marksOutlive) this.deletions.clear();
+  }
+
+  /** What `releaseAll` returns: its bytes, and its marks unless they outlive it as a source. */
+  get releaseBytes(): number {
+    return this.#counter.bytes + (this.marksOutlive ? 0 : this.deletions.bytes);
   }
 
   deltasDropped = false;
