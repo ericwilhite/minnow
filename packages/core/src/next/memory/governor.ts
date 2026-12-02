@@ -1284,6 +1284,10 @@ class GrantImpl implements Grant {
     if (bytes > this.allocated) throw new RangeError(`${this.label} freed more than it allocated`);
     this.allocated -= bytes;
     this.governor.activity++;
+    // Freed bytes are idle credit an owner keeps (`LentHoldings.retained`): a waiter's bound may
+    // have dropped below what it asks, judged again now (it was left waiting until an unrelated
+    // wake, or the stall detector).
+    if (bytes > 0) this.governor.creditMoved(this);
   }
 
   tryGrow(bytes: number): boolean {
@@ -3910,9 +3914,10 @@ export class Governor implements MemoryGovernor {
   }
 
   /**
-   * Credit moved into an open grant (a carved or adopted grant gave back to its parent): every
-   * waiter's bound is judged again, so one that can no longer be served is refused now
-   * (`NativeGrantGroupOptions.holdings`: never left waiting). Nothing queued: nothing to do.
+   * Credit moved into an open grant (a carved or adopted grant gave back to its parent), or freed
+   * in one (`Grant.free`: idle now, kept by its owner): every waiter's bound is judged again, so
+   * one that can no longer be served is refused now (`NativeGrantGroupOptions.holdings`: never
+   * left waiting). Nothing queued, or no waiter's bound reads the grant: nothing to do.
    */
   creditMoved(target: Grant): void {
     this.#refuseDropped(target);

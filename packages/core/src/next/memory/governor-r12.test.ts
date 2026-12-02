@@ -217,3 +217,61 @@ for (const into of [
     expect(g.usedBytes).toBe(0);
     expect(observed).toBe("53200");
   });
+
+// A free is idle credit its owner keeps (`LentHoldings.retained`, as the writer's
+// `retainedWhileOpen` counts its accounts' idle bytes): a waiter lending that owner is judged
+// again at once (#89 r3 review, the alone stall: `Grant.free` woke nothing, and the step waited
+// until the stall detector). A free in a grant no bound reads judges nobody.
+it("refuses a waiter at once when its lent owner frees bytes it keeps idle", async () => {
+  const g = new Governor(20 * M),
+    stop = new AbortController();
+  const W = await g.admit({ label: "owner account", minimumBytes: 4 * M, spillable: false });
+  const U = await g.admit({ label: "unread account", minimumBytes: M, spillable: false });
+  expect(W.allocate(4 * M)).toBe(true);
+  expect(U.allocate(M)).toBe(true);
+  const F = await g.admit({
+    label: "finite",
+    minimumBytes: g.capBytes - g.reserveBytes - g.usedBytes,
+    spillable: false,
+  });
+  let reads = 0;
+  // The owner keeps only its idle credit: its allocations come back once the statement ends.
+  const owner: LentHoldings = { grants: [W], retained: () => W.held - W.allocated };
+  // Fits once F and U end and W's allocations come back, but not beside 2 MiB W keeps idle.
+  const ask = g.capBytes - g.reserveBytes - M;
+  let state = "pending";
+  const waiting = g
+    .admit({
+      label: "statement",
+      minimumBytes: ask,
+      spillable: false,
+      signal: stop.signal,
+      holdings: () => {
+        reads++;
+        return { grants: [], lent: owner };
+      },
+    })
+    .then(
+      (grant) => {
+        grant.close();
+        state = "served";
+      },
+      (error: unknown) => {
+        state = answerOf(error);
+      },
+    );
+  await turn();
+  expect(state).toBe("pending");
+  const before = reads;
+  U.free(M);
+  await turn();
+  expect({ reads: reads - before, state }).toEqual({ reads: 0, state: "pending" });
+  W.free(2 * M);
+  await turn();
+  const observed = state;
+  stop.abort();
+  await waiting;
+  for (const grant of [W, U, F]) grant.close();
+  expect(g.usedBytes).toBe(0);
+  expect(observed).toBe("53200");
+});

@@ -632,6 +632,11 @@ export class WriteCredits {
     };
   }
 
+  /** The newest waiting hold's floor on the row account (`holdRowsWhileWaiting`); 0 when none. */
+  get rowWaitFloor(): number {
+    return this.#rowWait;
+  }
+
   /** Keep the next metadata step prepaid in addition to actual native live allocations. */
   prepareMetadata(
     bytes: number,

@@ -2158,7 +2158,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       definition !== undefined && def.columns !== this.#def(tableId).columns,
       this.#nativeProgress,
     );
-    this.#setView(state, { ...state.view, memtables: [...memtables, memtable] });
+    this.#freezing(() => {
+      this.#setView(state, { ...state.view, memtables: [...memtables, memtable] });
+    });
     if (frozen !== null && !this.#recovering) this.#scheduleFlush();
     return { memtable, created: true, frozen };
   }
@@ -2812,7 +2814,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   reserveRollback(): void {
     if (this.#rollbackSpare > 0 || this.#holder === null) return;
-    this.#chargeRollbackPin();
+    this.#freezing(() => {
+      this.#chargeRollbackPin();
+    });
     this.#rollbackSpare = pinBytes(STATE_PIN);
   }
 
@@ -3148,9 +3152,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
       try {
         if (!this.#metadataBudget.allocate(bytes)) throw new ParseBudgetError(bytes);
       } catch (error) {
-        if (!this.#stepPin(bytes)) throw error;
+        if (!this.#stepPin(bytes)) {
+          // A step's freeze pin its hold cannot fund: the typed refusal (53200), as a rollback
+          // reserve's (`#chargeRollbackPin`); it escaped as an untyped ParseBudgetError (#89 r3
+          // review P2-1).
+          if (this.#stepFreeze && error instanceof ParseBudgetError)
+            throw new MemtableMemoryError(bytes);
+          throw error;
+        }
         if (!this.#metadataBudget.allocate(bytes)) throw new ParseBudgetError(bytes);
       }
+  }
+
+  /** A step's freeze is charging its pins (`reserveRollback`, `liveMemtable`'s publication): the
+   * only charges `#stepPin` funds (#89 r3 review P3-4: any charge of one pin could spend them). */
+  #stepFreeze = false;
+  #freezing<T>(charge: () => T): T {
+    if (this.#stepHold === null) return charge();
+    this.#stepFreeze = true;
+    try {
+      return charge();
+    } finally {
+      this.#stepFreeze = false;
+    }
   }
 
   /**
@@ -3159,13 +3183,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * a queued admission the step was admitted ahead of. Whether it moved that credit.
    */
   #stepPin(bytes: number): boolean {
-    const step = this.#stepRows;
-    if (step === null || this.#stepPins === 0 || bytes > pinBytes(STATE_PIN)) return false;
+    if (!this.#stepFreeze || this.#stepPins === 0 || bytes > pinBytes(STATE_PIN)) return false;
+    const floor = this.#credits.rowWaitFloor;
     if (!this.#credits.governor.transferCredit(this.#grant, this.#metadataBudget.grant, bytes))
       return false;
     this.#stepPins -= 1;
     this.maintenance.stepPins += 1;
-    this.#holdStep(step.bytes, step.growth);
+    // The hold keeps its floor less the pin moved: the rows the step has appended are in that floor
+    // already. Its whole need held again counted them twice, above what the row account holds (#89
+    // r3 review P2-2).
+    const rows = this.#credits.rows;
+    const previous = this.#stepHold;
+    this.#stepHold = this.#credits.holdRowsWhileWaiting(
+      Math.max(0, floor - bytes - rows.allocated - rows.loaned),
+    );
+    previous?.();
     return true;
   }
 
@@ -3432,7 +3464,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
   admit(bytes: number, growth?: () => number, wait?: RowsWait, rows?: number): MaybePromise<void> {
     // The pins its freezes need beyond what the metadata step prepays: for each memtable its rows
     // may open, its rollback reserve and the new state's pin, held with its rows (`#stepPin`).
-    this.#stepPins = rows === undefined ? 0 : 2 * (1 + Math.ceil(rows / this.#memtableRows));
+    // `#insertRows` opens at most ceil(rows ÷ `#memtableRows`) memtables, each with the new state's
+    // pin, and reserves a rollback pin on a round only once the previous reserve was assigned to a
+    // memtable it opened: a first round that continues the transaction's memtable reserves one the
+    // next round then uses. Two per memtable opened, exactly (#89 r3 review P3-1: the `+ 1` held
+    // two spare pins; an instrumented count over 604 steps never exceeded this, and met it in 479).
+    this.#stepPins = rows === undefined ? 0 : 2 * Math.ceil(rows / this.#memtableRows);
     // The step's rows are held from here to its last allocation (`stepStored`): a growth its
     // relief or its wait is granted lands in the row account, and the drain that granted it may
     // serve a queued admission whose reclaim would take them back before the append (G1). Until
@@ -3494,11 +3531,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #stepNeed(bytes: number, growth: (() => number) | undefined): number {
     return bytes + (growth?.() ?? 0) + this.#stepPins * pinBytes(STATE_PIN);
   }
-  /** The step `#stepHold` holds for, to hold again once a pin has used its credit. */
-  #stepRows: { readonly bytes: number; readonly growth: (() => number) | undefined } | null = null;
 
   #holdStep(bytes: number, growth: (() => number) | undefined, heldOnly = false): void {
-    this.#stepRows = { bytes, growth };
     let need = this.#stepNeed(bytes, growth);
     if (heldOnly) {
       const rows = this.#credits.rows;
@@ -3539,7 +3573,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
   stepStored(): void {
     const release = this.#stepHold;
     this.#stepHold = null;
-    this.#stepRows = null;
     this.#stepPins = 0;
     release?.();
   }
@@ -3567,7 +3600,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
         signal?.throwIfAborted();
         this.#check();
         const need = this.#stepNeed(bytes, growth);
-        if (this.#headroom(need)) return;
+        if (this.#headroom(need)) {
+          // Held in the turn that found it fits, as `#funded` does (#89 r3 review P3-2: on the first
+          // round only `admit`'s idle-credit hold covered it until the re-arm, microtasks later).
+          this.#holdStep(bytes, growth);
+          return;
+        }
         // Progress: the free row credit it reached (it rises as the waits are served).
         guard.round(this.#grant.held - this.#grant.allocated);
         // The rows it holds stay while it waits, and after, until it stores them (the step's

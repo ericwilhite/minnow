@@ -105,6 +105,8 @@ import type {
   WaitingHoldings,
 } from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
+import { isBudgetRefusal } from "./memory-read.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
   NativeWriteStepBoundary,
@@ -1580,6 +1582,13 @@ export class StatementImpl implements Statement {
             "missingParent",
             check.key,
           );
+    } catch (error) {
+      // A check's read refused memory beside other sessions: the typed refusal (53200), before
+      // the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step
+      // beside a queued request completed (#89 r3 review P3-3); the read's funding is R* PR 4's.
+      if (isBudgetRefusal(error))
+        throw new MemoryAdmissionError("statement constraint check", error.bytes, 0);
+      throw error;
     } finally {
       // `current` belongs to the statement (released with it).
     }

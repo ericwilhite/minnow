@@ -14238,6 +14238,11 @@ export const STEP_HOLD_REACH = [
   "a step whose relief flushed committed rows",
   "a flush whose metadata outgrew the writer's idle credit beside a step",
   "a step's rollback pin funded from its hold",
+  // #89 r3 review P2-1, P2-2.
+  "a request queued before the step",
+  "a step's pin funded with no idle metadata",
+  "a step's pins beside a snapshot of the old state",
+  "a pin moved after the step appended rows",
 ] as const;
 
 /**

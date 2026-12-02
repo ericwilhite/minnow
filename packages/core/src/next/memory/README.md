@@ -236,8 +236,11 @@ sum)`, so each counts once. An owner's figure is never more than its grants hold
   check at once, which refuses a member the order can no longer serve and serves nothing; only a
   refusal serves those behind it (#71 r11 review P2: a waiter keeping that grant waited until an
   unrelated wake; a full drain there gave a writer's moved credit to queued holder growth and its
-  step spun; `memory/governor-r11.test.ts`, `memory/serving-parent-generated.test.ts`). A move of
-  idle credit drains as before. While an owner's own work waits as holder growth, its accounts
+  step spun; `memory/governor-r11.test.ts`, `memory/serving-parent-generated.test.ts`). So do
+  bytes an owner frees in a grant it keeps (`Grant.free`): they are idle credit its figure counts
+  (`retainedWhileOpen` counts each account's idle bytes), and a waiter lending it may now be above
+  its bound (#89 r3: nothing judged it, and a write step waited until the stall detector). A free
+  in a grant no bound reads judges nobody. A move of idle credit drains as before. While an owner's own work waits as holder growth, its accounts
   gain no ordinary memory (growth is refused while anything is queued, new admissions queue
   behind it, a loan comes from the reserve), so a queued job never comes to need more than it
   could get (the #77 r3 review's question; `memory/job-owner-growth.test.ts`). One owner is one set of grants,
@@ -455,9 +458,12 @@ the idle row credit already held: the full need would count beside the memtable 
 the writer's minimum, and that flush's metadata growth would be refused as above the cap, failing
 the write path. The full need is held in the same turn as the check that finds the step's rows
 fit, before any queued admission can be served. It includes the state pins the step's memtable
-freezes may still reserve (its rollback reserve, the new state's pin): when the metadata account
-cannot grow for one past a queued admission, that pin's credit moves from the hold to the
-metadata account. A wait refreshes the hold each round. One
+freezes may still reserve (its rollback reserve, the new state's pin), two per memtable it may
+open: when the metadata account cannot grow for one past a queued admission, that pin's credit
+moves from the hold to the metadata account, and the hold keeps its floor less the pin (the rows
+the step already appended are in that floor). Only a freeze's own charges spend these pins; a
+freeze's pin the hold cannot fund is refused 53200, before the step's effect. A wait refreshes
+the hold each round, and holds the full need in the turn that finds it fits. One
 floor stands at a time, the newest hold's: a release clears it only while it is still that hold,
 by identity. A transaction reserves one state
 pin for each undo it records that republishes the writer's state (a memtable freeze, a table it
