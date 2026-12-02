@@ -758,6 +758,21 @@ export const DML_PLANNED_BEFORE_THE_TURN = {
 } as const;
 
 /**
+ * KNOWN BUG, on main too (found by the CREATE TABLE AS writer-turn generator, #87 r7; reported to
+ * the lead): a SELECT with an error in both its select list and its WHERE reports the WHERE's
+ * (`SELECT a + 1 FROM t WHERE missing = 1` over a text `a` answers 42703 for `missing`).
+ * PostgreSQL analyses the select list first (transformSelectStmt: transformTargetList before
+ * transformWhereClause) and reports its error (42883, text + integer). Both refuse the
+ * statement; only which error is reported differs.
+ */
+export const WHERE_BEFORE_SELECT_LIST = {
+  id: "where-before-select-list",
+  ruling: "known bug, on main too (#87 r7, 2026-12-02): reported to the lead",
+  authority:
+    "PostgreSQL transformSelectStmt: the target list is transformed before the WHERE clause, so its error is reported first; observed in PGlite",
+} as const;
+
+/**
  * Found by #63's generator (Neon's review), not changed by it: a simple CASE whose test is an
  * untyped literal (`CASE '1' WHEN i THEN 1 END`, `CASE NULL WHEN 1 ...`) is typed text by
  * PostgreSQL's transformCaseExpr, so a non-text WHEN is "operator does not exist: text =

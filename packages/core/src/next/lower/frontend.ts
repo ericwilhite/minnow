@@ -89,7 +89,22 @@ export function parseStatement(text: string): NativeStatement {
   const ctas = createTableAsParts(text);
   const parsed = compileWithDeclaredTypes(() => compileStatement(ctas?.compiled ?? text));
   if (parsed.kind === "create-table-as") {
-    if (ctas === undefined) throw new TypeError("CREATE TABLE AS was parsed without its query");
+    // PostgreSQL's lexer takes only six characters as whitespace; any other byte at or above 0x80
+    // (a no-break space, U+00A0) belongs to an identifier (scan.l `ident_cont`), where the
+    // shipped tokenizer splits words on any Unicode space. When the two disagree on a word the
+    // statement is not the one PostgreSQL reads: refused as PostgreSQL refuses a keyword it
+    // cannot find (`CREATE\u00a0TABLE`, `AS\u00a0SELECT`), never as an internal error (#87 r6
+    // review). Quoted names and strings keep their characters.
+    const split = statementTokens(text, Infinity).find(
+      (token) => token.kind === "word" && /\s/u.test(token.text),
+    );
+    if (ctas === undefined || split !== undefined)
+      throw new PlanningError(
+        split === undefined
+          ? "syntax error"
+          : `syntax error at or near "${text.slice(split.start, split.end)}"`,
+        "42601",
+      );
     return { ...parsed, querySql: ctas.querySql, ...(ctas.noData ? { noData: true } : {}) };
   }
   const drop = catalogDrop(parsed);

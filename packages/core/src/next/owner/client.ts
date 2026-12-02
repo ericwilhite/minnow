@@ -1503,7 +1503,7 @@ export class ProtocolClient {
       cancelRequested: false,
       abandoned: false,
       fallback:
-        body.t === "statement" && body.text === null && body.prepared !== null
+        body.t === "statement" && body.prepared !== null
           ? (this.#preparedFallbacks.get(body.prepared) ?? null)
           : null,
       resolve,
@@ -1591,8 +1591,17 @@ export class ProtocolClient {
     const releases = this.#takeReleases();
     // A resend goes to a new connection, where a prepared handle does not exist: its SQL and
     // prepared types go with it as the fallback the protocol defines (the request's identity is
-    // its header).
-    const fallback = retry ? pending.fallback : null;
+    // its header). A request by handle that carries its SQL anyway (the facade's prepared
+    // statements, `cursor({prepared})`) carries the types too, on every send: the owner plans
+    // that SQL whenever it does not hold the handle (another connection, or a handle prepared in
+    // a transaction), and must not infer the types again (#87 r6 review).
+    const body = pending.body;
+    const text = body.t === "statement" ? body.text : null;
+    const fallback =
+      pending.fallback !== null &&
+      (retry ? (text ?? pending.fallback.text) : text) === pending.fallback.text
+        ? pending.fallback
+        : null;
     port.postMessage({
       ...(fallback === null
         ? pending.body

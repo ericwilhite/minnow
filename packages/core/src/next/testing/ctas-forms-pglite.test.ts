@@ -124,6 +124,16 @@ const CASES: Case[] = [
     target: "c_temp_data",
     tag: "SELECT",
   },
+  // #87 r6 review: a no-break space (U+00A0) is not white space to PostgreSQL's lexer (bytes
+  // 0x80 and above start or continue an identifier), so both are syntax errors (42601), not an
+  // internal error or a created table.
+  { sql: "CREATE\u00a0TABLE c_nbsp AS SELECT i FROM src", target: "c_nbsp" },
+  { sql: "CREATE TABLE c_nbsp2 AS\u00a0SELECT i AS x FROM src WITH NO DATA", target: "c_nbsp2" },
+  {
+    sql: 'CREATE TABLE "c\u00a0nbsp3" AS SELECT i FROM src',
+    target: '"c\u00a0nbsp3"',
+    tag: "SELECT",
+  },
 ];
 
 type Outcome =
@@ -216,7 +226,10 @@ const COMMENTS = [
 /**
  * The query's last tokens spell the clause in a token that is not one (#87 r6: the clause is read
  * from tokens, never from text): a string literal, an escape string, a dollar-quoted string, or a
- * quoted name (PostgreSQL: a quoted identifier is never a keyword).
+ * quoted name (PostgreSQL: a quoted identifier is never a keyword). Or they hold a comment opener
+ * inside a string, before the clause (#87 r6 review: a detector that strips comments from the
+ * text, blind to strings, reads `'--' <> '/*' WITH NO DATA` as no clause; PostgreSQL's scanner
+ * reads both as string constants).
  */
 const LITERALS = [
   { kind: "no literal", tokens: [] },
@@ -224,14 +237,21 @@ const LITERALS = [
   { kind: "escape string", tokens: ["WHERE", "'x'", "<>", "E'WITH NO DATA'"] },
   { kind: "dollar-quoted string", tokens: ["WHERE", "'x'", "<>", "$q$WITH NO DATA$q$"] },
   { kind: "quoted name", tokens: ["AS", '"WITH NO DATA"'] },
+  { kind: "comment opener in a literal", tokens: ["WHERE", "'--'", "<>", "$q$/*$q$"] },
+  { kind: "comment opener in a literal", tokens: ["WHERE", "$q$--$q$", "<>", "'/*'"] },
 ] as const;
 
 const formArb = fc.record({
   clause: fc.constantFrom("none" as const, "data" as const, "no data" as const),
   temp: fc.boolean(),
   ifNotExists: fc.boolean(),
-  /** Where the comment goes: before token `at` (taken modulo the gaps; after the last is last). */
-  at: fc.nat({ max: 24 }),
+  /**
+   * Where the comment goes: before token `at` (taken modulo the gaps; after the last is last); or,
+   * as often, a gap counted from the end: after the last token (-1), before it (-2), or before the
+   * one before it (-3), inside a clause when there is one (#87 r6 review: drawn over every gap,
+   * "inside the clause" was met only by an example).
+   */
+  at: fc.oneof(fc.nat({ max: 24 }), fc.integer({ min: -3, max: -1 })),
   comment: fc.integer({ min: 0, max: COMMENTS.length - 1 }),
   literal: fc.integer({ min: 0, max: LITERALS.length - 1 }),
 });
@@ -268,7 +288,7 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
             ...(form.clause === "no data" ? ["WITH", "NO", "DATA"] : []),
           ];
           const comment = COMMENTS[form.comment] ?? COMMENTS[0];
-          const gap = form.at % (tokens.length + 1);
+          const gap = form.at < 0 ? tokens.length + 1 + form.at : form.at % (tokens.length + 1);
           // Leading whitespace only makes sense before the statement.
           const at = comment.kind === "leading whitespace" ? 0 : gap;
           let sql = "";
@@ -304,7 +324,7 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
         }),
         {
           seed,
-          numRuns: 48,
+          numRuns: 128,
           examples: [
             // #87 r2 review: a trailing comment that reads like the clause, and comments inside a
             // real clause and the header, and leading whitespace.

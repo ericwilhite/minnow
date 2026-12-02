@@ -1,5 +1,5 @@
 import { ownedController, ownedSignal } from "../signals.js";
-import { ctasReplaySummary } from "../lower/create.js";
+import { replaySummary } from "../lower/create.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -191,30 +191,6 @@ const errorCode = (error: unknown): string => {
   }
   return "Error";
 };
-
-/**
- * A type without its modifiers, as PostgreSQL fixes a prepared statement's `param_types` (type
- * OIDs only): a decimal without precision and scale, text without its length. CHAR keeps
- * `fixed`, since `bpchar` is its own type.
- */
-function withoutModifiers(type: PhysicalType): PhysicalType {
-  switch (type.kind) {
-    case "decimal":
-      return type.precision === null && type.scale === null
-        ? type
-        : { kind: "decimal", precision: null, scale: null };
-    case "text":
-      return type.maxLength === undefined
-        ? type
-        : { kind: "text", ...(type.fixed === true ? { fixed: true } : {}) };
-    case "array": {
-      const element = withoutModifiers(type.element);
-      return element === type.element ? type : { kind: "array", element };
-    }
-    default:
-      return type;
-  }
-}
 
 const isPromise = (value: unknown): value is Promise<unknown> =>
   typeof value === "object" &&
@@ -1178,13 +1154,13 @@ class Connection {
     lowering: { text: string | null } = { text: null },
   ): PlannedStatement {
     const { text, prepared } = request;
-    // Records the text being lowered: when lowering throws, it stays (`statementFailed`). A
-    // prepared statement's types are fixed without their modifiers, as PostgreSQL fixes
-    // `param_types` (type OIDs, no typmod): a re-plan after the target column's precision or
-    // length changed assigns to the new column (#87 r5 review).
+    // Records the text being lowered: when lowering throws, it stays (`statementFailed`). The
+    // lowerer fixes parameter types without their modifiers, as PostgreSQL fixes `param_types`
+    // (lower/coerce.ts `ParameterTypes`): a re-plan after the target column's precision or length
+    // changed assigns to the new column (#87 r5 review), and so does the first plan (r6 review).
     const plan = (sql: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement => {
       lowering.text = sql;
-      const planned = session.plan(sql, parameterTypes?.map(withoutModifiers));
+      const planned = session.plan(sql, parameterTypes);
       lowering.text = null;
       return planned;
     };
@@ -1282,10 +1258,10 @@ class Connection {
       return;
     }
     const counts = outcome.counts;
-    // A CREATE TABLE AS answers from its text and recorded counts: planned now, its target exists
-    // (42P07, or an IF NOT EXISTS skip) and the plan says nothing of what it did (#87 review).
-    // A request by prepared handle carries no text: the handle's own SQL, not a plan of it
-    // (re-planning a committed copy fails, its target exists; #87 r2 review).
+    // A replay answers from the statement's text and its recorded counts, not from a plan of it
+    // today (#87 review: a CREATE TABLE AS's target exists now; #87 r6 review: a renamed column
+    // leaves a committed INSERT or UPDATE unplannable). A request by prepared handle carries no
+    // text: the handle's own SQL (#87 r2 review).
     const text =
       request.t === "statement"
         ? (request.text ??
@@ -1295,17 +1271,19 @@ class Connection {
           planned?.text ??
           null)
         : null;
-    const ctas = text === null ? null : ctasReplaySummary(text, counts);
-    // Rows the caller asked for are not kept by the ledger: say so, never answer with none. A
-    // request by prepared handle that no longer plans, and is no CREATE TABLE AS, cannot say
-    // whether it returned rows: unknown is not none (#87 r5 review: a closed handle's INSERT ...
-    // RETURNING replayed with zero rows).
+    const summary = text === null ? null : replaySummary(text, counts);
+    // Rows the caller asked for are not kept by the ledger: say so, never answer with none. Whether
+    // the statement returned rows comes from the statement (a query, or RETURNING), whatever the
+    // caller asked for; a statement whose text is unknown cannot say, and unknown is not none
+    // (#87 r5 and r6 reviews: a replayed INSERT ... RETURNING answered zero rows, and a prepared
+    // CREATE TABLE answered that its rows were lost).
+    const returnsRows =
+      request.t === "statement" &&
+      (planned !== null && !(summary?.createTableAs ?? false)
+        ? planned.kind === "query" || (planned.kind === "modify" && planned.columns.length > 0)
+        : (summary?.returnsRows ?? true));
     const wantedRows =
-      (request.t === "statement" &&
-        request.result.wantRows &&
-        (planned === null
-          ? request.prepared !== null && ctas === null
-          : planned.kind === "modify" && planned.columns.length > 0)) ||
+      (request.t === "statement" && request.result.wantRows && returnsRows) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
     if (wantedRows) {
       this.post({
@@ -1324,10 +1302,11 @@ class Connection {
       frames: [],
       summary: {
         command:
-          ctas?.command ??
+          (summary?.createTableAs === true ? summary.command : null) ??
           planned?.lowered.command ??
+          summary?.command ??
           (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
-        rowCount: ctas === null ? rows : ctas.rowCount,
+        rowCount: summary?.createTableAs === true ? summary.rowCount : rows,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
         replayed: true,

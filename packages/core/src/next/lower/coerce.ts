@@ -48,7 +48,35 @@ export interface Typed {
 
 const NO_TYPES: ReadonlyArray<PhysicalType | null> = [];
 
-/** Placeholder types by `$n` index, fixed by the first position that types each one. */
+/**
+ * A placeholder's type as PostgreSQL fixes it: a type OID with no modifier (`param_types`, at
+ * Parse and at every re-analysis). A decimal has no precision or scale, text no length; CHAR keeps
+ * `fixed`, since `bpchar` is a type of its own. A position with a modifier casts the placeholder to
+ * it (an assignment to `numeric(4,2)` checks its precision there: 22003, #87 r6 review).
+ */
+function parameterType(type: PhysicalType): PhysicalType {
+  switch (type.kind) {
+    case "decimal":
+      return type.precision === null && type.scale === null
+        ? type
+        : { kind: "decimal", precision: null, scale: null };
+    case "text":
+      return type.maxLength === undefined
+        ? type
+        : { kind: "text", ...(type.fixed === true ? { fixed: true } : {}) };
+    case "array": {
+      const element = parameterType(type.element);
+      return element === type.element ? type : { kind: "array", element };
+    }
+    default:
+      return type;
+  }
+}
+
+/**
+ * Placeholder types by `$n` index, fixed by the first position that types each one, or given (a
+ * prepared statement's, at re-analysis); either way without modifiers (`parameterType`).
+ */
 export class ParameterTypes {
   readonly #types: Array<PhysicalType | null>;
   /** The placeholders the statement's text names (`namedPlaceholders`); null: all of them. */
@@ -58,7 +86,10 @@ export class ParameterTypes {
     fixed: ReadonlyArray<PhysicalType | null> = [],
     named: ReadonlySet<number> | null = null,
   ) {
-    this.#types = Array.from({ length: count }, (_, index) => fixed[index] ?? null);
+    this.#types = Array.from({ length: count }, (_, index) => {
+      const type = fixed[index] ?? null;
+      return type === null ? null : parameterType(type);
+    });
     this.#named = named;
   }
   get count(): number {
@@ -72,8 +103,9 @@ export class ParameterTypes {
       throw new PlanningError(`There is no parameter $${String(index + 1)}`, "42P02");
     const current = this.#types[index] ?? null;
     if (current !== null) return current;
-    this.#types[index] = type;
-    return type;
+    const fixed = parameterType(type);
+    this.#types[index] = fixed;
+    return fixed;
   }
   /** The types fixed so far, for `restore`. */
   snapshot(): ReadonlyArray<PhysicalType | null> {

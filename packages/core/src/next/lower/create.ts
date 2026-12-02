@@ -621,26 +621,55 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
 }
 
 /**
- * What a replayed CREATE TABLE AS answers (owner/server.ts `#replay`), from its text and the
- * counts its commit recorded, never from today's catalog (where its target now exists): `SELECT n`
- * when it copied n rows into its target, `CREATE TABLE AS` when it copied none (WITH NO DATA, or
- * IF NOT EXISTS over an existing relation). Null for any other statement.
+ * What a replayed statement answers (owner/server.ts `#replay`), from its text and the counts its
+ * commit recorded, never from today's catalog (where a CREATE TABLE AS's target now exists, or a
+ * column the statement named may be gone). Null when the text does not parse.
+ *
+ * - `returnsRows`: the statement returns rows (a query, or a modify with RETURNING). The ledger
+ *   keeps no rows, so such a replay answers that its rows were lost; any other statement answers
+ *   its tag (#87 r6 review: a prepared CREATE TABLE replayed as \"its returned rows were lost\").
+ * - A CREATE TABLE AS answers `SELECT n` when it copied n rows into its target, `CREATE TABLE AS`
+ *   when it copied none (WITH NO DATA, or IF NOT EXISTS over an existing relation).
  */
-export function ctasReplaySummary(
+export function replaySummary(
   text: string,
   counts: Readonly<Record<string, number>>,
-): { readonly command: string; readonly rowCount: number | null } | null {
+): {
+  readonly command: string;
+  /** Null: the statement's own counts. */
+  readonly rowCount: number | null;
+  readonly returnsRows: boolean;
+  readonly createTableAs: boolean;
+} | null {
   let parsed: ReturnType<typeof parseAny>;
   try {
     parsed = parseAny(text);
   } catch {
     return null;
   }
-  if ("query" in parsed || parsed.statement.kind !== "create-table-as") return null;
-  const copied = counts[parsed.statement.table];
-  return parsed.statement.noData !== true && copied !== undefined
-    ? { command: "SELECT", rowCount: copied }
-    : { command: "CREATE TABLE AS", rowCount: null };
+  if ("query" in parsed)
+    return { command: "SELECT", rowCount: null, returnsRows: true, createTableAs: false };
+  const statement = parsed.statement;
+  if (statement.kind === "create-table-as") {
+    const copied = counts[statement.table];
+    return statement.noData !== true && copied !== undefined
+      ? { command: "SELECT", rowCount: copied, returnsRows: false, createTableAs: true }
+      : { command: "CREATE TABLE AS", rowCount: null, returnsRows: false, createTableAs: true };
+  }
+  const statementClass = classifyStatement(statement);
+  // An INSERT, UPDATE or DELETE carries `returning` or `returningItems` (engine/query.ts) when
+  // it has a RETURNING clause; other statements have neither.
+  const { returning: list, returningItems } = statement as {
+    readonly returning?: unknown;
+    readonly returningItems?: readonly unknown[];
+  };
+  const returning = list !== undefined || (returningItems?.length ?? 0) > 0;
+  return {
+    command: statementClass.command,
+    rowCount: null,
+    returnsRows: statementClass.kind === "query" || (statementClass.kind === "modify" && returning),
+    createTableAs: false,
+  };
 }
 
 export function createLowerer(): Lowerer {
