@@ -300,6 +300,13 @@ export interface WriteTransaction {
    * statement is open or the transaction is not open.
    */
   commit(request: CommitRequest | null): Promise<CommitReceipt>;
+  /**
+   * The commit records its request even when the transaction changed nothing: it writes a frame
+   * carrying only the request, so a resend replays the recorded answer instead of running again.
+   * For a statement whose answer depends on what it found, where running it again could have an
+   * effect the original did not (an IF NOT EXISTS that skipped: its target may be gone by then).
+   */
+  recordRequest(): void;
   /** Undoes everything and frees the writer slot. Idempotent; a no-op after commit. */
   rollback(): void;
 }
@@ -309,7 +316,8 @@ export interface Savepoint {
 }
 
 export interface CommitReceipt {
-  /** False for a no-effect transaction: no frame, nothing recorded (the owner settles). */
+  /** False for a no-effect transaction: no frame, nothing recorded (the owner settles), unless
+   * it recorded its request (`WriteTransaction.recordRequest`). */
   readonly wrote: boolean;
   /** The commit's LSN, or the base LSN when nothing was written. */
   readonly lsn: number;

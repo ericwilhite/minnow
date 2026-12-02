@@ -66,7 +66,6 @@ import {
 import { resultColumn } from "./result.js";
 import { lowerTableRules } from "./rules.js";
 import { classifyStatement } from "./statement.js";
-import { ctasDataClause } from "./ctas.js";
 import { integerLiteralValue } from "./literals.js";
 import { createTriggerChange, protectTriggerChange } from "./triggers.js";
 import { rowOutputName } from "../../engine/json-call-sources.js";
@@ -90,18 +89,6 @@ const SETTINGS: Readonly<Record<string, string>> = {
   is_superuser: "on",
   max_identifier_length: "63",
 };
-
-/**
- * The query of `CREATE TABLE [IF NOT EXISTS] name AS query`, as written: the compiled statement
- * keeps no text of it, and its follow-up INSERT must lower it again at the new catalog version.
- */
-
-function ctasQueryText(text: string): string {
-  const match =
-    /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")+"|[^\s(]+)\s+AS\s+/iu.exec(text);
-  if (match === null) throw new PlanningError("Malformed CREATE TABLE AS", "42601");
-  return text.slice(match[0].length).replace(/;\s*$/u, "");
-}
 
 interface Planning {
   readonly builder: PlanBuilder;
@@ -265,16 +252,7 @@ const TRANSACTION_ACTIONS = {
 
 /** `Lowerer.lower` before its errors are translated (lower/errors.ts `frontEndError`). */
 function lowerStatement(text: string, context: LoweringContext): LoweredStatement {
-  // CREATE TABLE … AS … WITH [NO] DATA: the front end does not parse the clause (and keeps
-  // refusing it); lowering strips it and decides whether the follow-up INSERT runs.
-  const ctasData = ctasDataClause(text);
-  const source = ctasData === null ? text : text.slice(0, ctasData.index);
-  const noData = ctasData?.noData ?? false;
-  const parsed = parseAny(source);
-  // Candidate matching deliberately preserves the legacy header grammar. Only the
-  // parsed statement kind distinguishes CTAS from AS inside ordinary DDL names/defaults.
-  if (ctasData !== null && ("query" in parsed || parsed.statement.kind !== "create-table-as"))
-    throw new PlanningError("WITH [NO] DATA requires CREATE TABLE AS", "42601");
+  const parsed = parseAny(text);
   if ("query" in parsed) return lowerSelect(text, parsed.query, context);
   const statement = parsed.statement;
   const statementClass = classifyStatement(statement);
@@ -610,6 +588,11 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           checks: [],
         },
       };
+      // WITH NO DATA, from the parsed statement only (#87 r2 review: a comment that read like
+      // the clause emptied the copy).
+      const noData = statement.noData === true;
+      if (statement.querySql === undefined)
+        throw new TypeError("CREATE TABLE AS was parsed without its query text");
       return {
         ...(noData ? skipped : base),
         kind: "ddl",
@@ -621,9 +604,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           : insertSelectText(
               statement.table,
               columns.map((column) => column.name),
-              statement.queryStart === undefined
-                ? ctasQueryText(source)
-                : source.slice(statement.queryStart).replace(/;\s*$/u, ""),
+              statement.querySql,
             ),
       };
     }
@@ -651,16 +632,15 @@ export function ctasReplaySummary(
   text: string,
   counts: Readonly<Record<string, number>>,
 ): { readonly command: string; readonly rowCount: number | null } | null {
-  const data = ctasDataClause(text);
   let parsed: ReturnType<typeof parseAny>;
   try {
-    parsed = parseAny(data === null ? text : text.slice(0, data.index));
+    parsed = parseAny(text);
   } catch {
     return null;
   }
   if ("query" in parsed || parsed.statement.kind !== "create-table-as") return null;
   const copied = counts[parsed.statement.table];
-  return data?.noData !== true && copied !== undefined
+  return parsed.statement.noData !== true && copied !== undefined
     ? { command: "SELECT", rowCount: copied }
     : { command: "CREATE TABLE AS", rowCount: null };
 }

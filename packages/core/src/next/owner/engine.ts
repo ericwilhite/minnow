@@ -110,6 +110,12 @@ export interface RunContext {
   readonly windowBytes: number;
   /** Upper bound on rows per frame, or null. */
   readonly frameRows: number | null;
+  /**
+   * The statement runs from a prepared handle: its parameter types were fixed when it was
+   * prepared (and told to the client), as PostgreSQL fixes a prepared statement's. A statement
+   * sent as text has its parameter types inferred whenever it is planned.
+   */
+  readonly preparedParameters?: boolean;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */

@@ -1291,6 +1291,9 @@ class Connection {
         : null,
       windowBytes: result?.windowBytes ?? 2 * BATCH_TARGET_BYTES,
       frameRows: result?.frameRows ?? null,
+      ...(request.t === "statement" && request.prepared !== null
+        ? { preparedParameters: true }
+        : {}),
       ...(result?.recycle === true ? { outputBuffers: this.#returnPool() } : {}),
     };
   }

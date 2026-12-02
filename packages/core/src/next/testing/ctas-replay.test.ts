@@ -6,7 +6,9 @@
  * write gets `done` with `summary.replayed: true` and the original counts"); PostgreSQL's tags for
  * CREATE TABLE AS (`SELECT n` when the query ran, `CREATE TABLE AS` otherwise). #87 review: the
  * replay of `SELECT 1` answered `STATEMENT 0`, planned again against a catalog where its target
- * now existed.
+ * now existed. #87 r2 ruling: a skipped IF NOT EXISTS is recorded too (its commit writes a frame
+ * carrying only the request), so a resend replays the skip instead of running again: run again
+ * after its target was dropped, it would create the table, an effect the original never had.
  */
 import { expect, it } from "vitest";
 import { setup, until } from "./live-runtime.test-support.js";
@@ -62,11 +64,11 @@ it("a replayed CREATE TABLE AS answers its original result", async () => {
         (message) => message.t === "done" && "seq" in message && message.seq === at,
       )[1];
       const original = (first as { summary: { lsn: number | null } }).summary;
-      // A skip writes nothing (no LSN): nothing is recorded, so the duplicate runs again and
-      // answers the same. A copy or WITH NO DATA committed: the ledger answers it.
+      // Every form is recorded (a skip by its request alone): the ledger answers the duplicate.
+      expect(original.lsn, `${entry.sql}: recorded`).not.toBeNull();
       expect(second, `${entry.sql}: replayed`).toMatchObject({
         summary: {
-          replayed: original.lsn !== null,
+          replayed: true,
           command: entry.command,
           rowCount: entry.rowCount,
           lsn: original.lsn,
@@ -82,3 +84,49 @@ it("a replayed CREATE TABLE AS answers its original result", async () => {
     await db.close();
   }
 });
+
+for (const restart of [false, true])
+  it(`a resent IF NOT EXISTS skip answers the skip after its target is dropped${restart ? ", across an owner change" : ""}`, async () => {
+    const db = await setup();
+    try {
+      await db.client.query("CREATE TABLE kept (i INT)");
+      const sql = "CREATE TABLE IF NOT EXISTS kept AS SELECT 2 AS i";
+      let c = raw(db.server);
+      const request = c.statement(1, sql);
+      c.deliver(request);
+      const first = await c.reply(1);
+      expect(first).toMatchObject({
+        t: "done",
+        summary: { command: "CREATE TABLE AS", rowCount: null, replayed: false },
+      });
+      await db.client.query("DROP TABLE kept");
+      if (restart) {
+        await db.changeOwner();
+        c = raw(db.server);
+      }
+      c.deliver({ ...request, retry: true });
+      await until(
+        () =>
+          c.replies.filter(
+            (message) => message.t === "done" && "seq" in message && message.seq === 1,
+          ).length === (restart ? 1 : 2),
+      );
+      const resent = c.replies.filter(
+        (message) => message.t === "done" && "seq" in message && message.seq === 1,
+      )[restart ? 0 : 1];
+      expect(resent, "the original answer").toMatchObject({
+        summary: {
+          command: "CREATE TABLE AS",
+          rowCount: null,
+          replayed: true,
+          lsn: (first as { summary: { lsn: number | null } }).summary.lsn,
+        },
+      });
+      await expect(
+        db.client.query("SELECT * FROM kept"),
+        "no table was created",
+      ).rejects.toMatchObject({ sqlState: "42P01" });
+    } finally {
+      await db.close();
+    }
+  });

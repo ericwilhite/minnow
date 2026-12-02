@@ -5,7 +5,6 @@ import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
-import { ctasDataClause } from "../lower/ctas.js";
 
 it.each(seedsFor("next-ctas-data-clause", [0xb4e9, 0xb4ea]))(
   "classifies CTAS clauses against PostgreSQL (seed %i)",
@@ -19,7 +18,6 @@ it.each(seedsFor("next-ctas-data-clause", [0xb4e9, 0xb4ea]))(
       "default AS",
       "column AS",
       "comment AS",
-      "candidate false positive",
       "not CTAS",
       "case",
       "semicolon",
@@ -72,16 +70,11 @@ it.each(seedsFor("next-ctas-data-clause", [0xb4e9, 0xb4ea]))(
               expect(result.kind).toBe("ddl");
               if (result.kind !== "ddl") throw new Error("Expected CTAS DDL");
               expect(result.followUp === null).toBe(noData);
-              expect(ctasDataClause(sql)?.noData).toBe(noData);
               reach.reach(noData ? "WITH NO DATA" : "WITH DATA");
             } else {
               expect(state).toBe("42601");
-              // Candidate matching may find AS inside names/literals/comments; the
-              // parsed statement kind must still reject the CTAS-only suffix.
-              if (kind !== 3) {
-                expect(ctasDataClause(sql)).not.toBeNull();
-                reach.reach("candidate false positive");
-              }
+              // AS inside a name, literal or comment does not make a CTAS: the parser refuses the
+              // CTAS-only clause after a plain CREATE TABLE.
               let actual: unknown;
               try {
                 core.lowerer.lower(sql, core.context());
@@ -121,75 +114,75 @@ it.each(seedsFor("next-ctas-data-clause", [0xb4e9, 0xb4ea]))(
 );
 
 it.each(seedsFor("next-ctas-scanner-budget", [0xb4eb, 0xb4ec]))(
-  "bounds backward character work without timing (seed %i)",
-  (seed) => {
-    const reach = createReach("CTAS scan budget", [
+  "reads WITH [NO] DATA from the parsed statement, past long padding and AS in names (seed %i)",
+  async (seed) => {
+    const core = await new StorageCore().open();
+    const reach = createReach("CTAS clause from the parser", [
       "spaces",
       "tabs",
       "no clause",
       "NO DATA",
       "DATA",
-      "budget",
       "qualified header",
       "column header",
       "nested comment header",
     ]);
-    fc.assert(
-      fc.property(
-        fc.integer({ min: 1, max: 1024 }),
-        fc.boolean(),
-        fc.boolean(),
-        fc.boolean(),
-        fc.integer({ min: 0, max: 3 }),
-        (length, noData, clause, tabs, headerShape) => {
-          reach.beginHistory();
-          const pad = (tabs ? "\t" : " ").repeat(length);
-          const header =
-            headerShape === 1
-              ? `"s${pad}.AS"."t""AS"`
-              : headerShape === 2
-                ? `copy ("a${pad}(,)", "b""AS")`
-                : headerShape === 3
-                  ? `/*${"/*".repeat(length)} AS ${"*/".repeat(length)}*/ copy`
-                  : "copy";
-          const sql = `CREATE TABLE ${header} AS SELECT '${pad}AS WITH NO DATA' AS v${clause ? `${pad}WITH${pad}${noData ? `NO${pad}` : ""}DATA` : ""}${pad};${pad}`;
-          // eslint-disable-next-line @typescript-eslint/unbound-method -- Preserved receiver below.
-          const original = String.prototype.charCodeAt;
-          let reads = 0;
-          String.prototype.charCodeAt = function (this: string, index: number) {
-            if (++reads > 2 * sql.length + 128)
-              throw new Error("CTAS classification exceeded its linear character budget");
-            return original.call(this, index);
-          };
-          let result: ReturnType<typeof ctasDataClause>;
-          try {
-            result = ctasDataClause(sql);
-          } finally {
-            String.prototype.charCodeAt = original;
-          }
-          expect(result === null).toBe(!clause);
-          if (result) expect(result.noData).toBe(noData);
-          reach.reach(tabs ? "tabs" : "spaces");
-          reach.reach(clause ? (noData ? "NO DATA" : "DATA") : "no clause");
-          reach.reach("budget");
-          if (headerShape === 1) reach.reach("qualified header");
-          if (headerShape === 2) reach.reach("column header");
-          if (headerShape === 3) reach.reach("nested comment header");
+    try {
+      fc.assert(
+        fc.property(
+          fc.integer({ min: 1, max: 1024 }),
+          fc.boolean(),
+          fc.boolean(),
+          fc.boolean(),
+          fc.integer({ min: 0, max: 3 }),
+          (length, noData, clause, tabs, headerShape) => {
+            reach.beginHistory();
+            const pad = (tabs ? "\t" : " ").repeat(length);
+            const header =
+              headerShape === 1
+                ? `"s${pad}.AS"."t""AS"`
+                : headerShape === 2
+                  ? `copy ("a${pad}(,)", "b""AS")`
+                  : headerShape === 3
+                    ? `/*${"/*".repeat(length)} AS ${"*/".repeat(length)}*/ copy`
+                    : "copy";
+            const sql = `CREATE TABLE ${header} AS SELECT '${pad}AS WITH NO DATA' AS v${clause ? `${pad}WITH${pad}${noData ? `NO${pad}` : ""}DATA` : ""}${pad};${pad}`;
+            let lowered: ReturnType<typeof core.lowerer.lower> | null = null;
+            try {
+              lowered = core.lowerer.lower(sql, core.context());
+            } catch (error) {
+              // A qualified name or a column list is refused (one namespace; no CTAS column
+              // list yet), never misread.
+              expect(headerShape === 1 || headerShape === 2, String(error)).toBe(true);
+            }
+            if (lowered !== null) {
+              expect(lowered.kind).toBe("ddl");
+              if (lowered.kind === "ddl")
+                expect(lowered.followUp === null, sql.slice(0, 80)).toBe(clause && noData);
+            }
+            reach.reach(tabs ? "tabs" : "spaces");
+            reach.reach(clause ? (noData ? "NO DATA" : "DATA") : "no clause");
+            if (headerShape === 1) reach.reach("qualified header");
+            if (headerShape === 2) reach.reach("column header");
+            if (headerShape === 3) reach.reach("nested comment header");
+          },
+        ),
+        {
+          seed,
+          numRuns: 16,
+          examples: [
+            [1024, true, true, false, 0],
+            [1024, false, true, true, 0],
+            [1024, false, false, false, 0],
+            [1024, true, true, false, 1],
+            [1024, true, true, false, 2],
+            [1024, true, true, false, 3],
+          ],
         },
-      ),
-      {
-        seed,
-        numRuns: 16,
-        examples: [
-          [1024, true, true, false, 0],
-          [1024, false, true, true, 0],
-          [1024, false, false, false, 0],
-          [1024, true, true, false, 1],
-          [1024, true, true, false, 2],
-          [1024, true, true, false, 3],
-        ],
-      },
-    );
-    reach.assertReached();
+      );
+      reach.assertReached();
+    } finally {
+      await core.close();
+    }
   },
 );

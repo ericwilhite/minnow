@@ -1683,10 +1683,12 @@ export type CompiledStatement =
       ifNotExists?: boolean;
       parameterCount?: number;
       /**
-       * next/ only: where the query starts in the parsed text (its first token), so the rebuild's
-       * follow-up INSERT copies the query as written, past any header modifier or comment.
+       * next/ only: the query as written, from its first token to its last (no header, no
+       * `WITH [NO] DATA`, no comment around it), so the rebuild's follow-up INSERT copies it.
        */
-      queryStart?: number;
+      querySql?: string;
+      /** next/ only: `WITH NO DATA` (the table is created empty). */
+      noData?: boolean;
     }
   | { kind: "drop-table"; table: string; ifExists?: boolean; parameterCount?: number }
   | {
@@ -8910,13 +8912,26 @@ class Parser {
       this.#keyword("AS");
       const queryStart = this.#peek().start;
       const query = this.#queryExpression("(create table as)");
+      const queryEnd = this.tokens[this.#index - 1]?.end ?? queryStart;
+      // next/ (declared-types parsing) reads `WITH [NO] DATA` from the tokens, so a comment can
+      // neither fake the clause nor split it (#87 r2 review); 0.x keeps refusing it here.
+      let noData = false;
+      if (recordDeclaredTypes && this.#isKeyword("WITH")) {
+        this.#keyword("WITH");
+        if (this.#isKeyword("NO")) {
+          this.#keyword("NO");
+          noData = true;
+        }
+        this.#keyword("DATA");
+      }
       this.#take("eof");
       return {
         kind: "create-table-as",
         table,
         query,
         ...(ifNotExists ? { ifNotExists: true } : {}),
-        ...(recordDeclaredTypes ? { queryStart } : {}),
+        ...(recordDeclaredTypes ? { querySql: this.text.slice(queryStart, queryEnd) } : {}),
+        ...(noData ? { noData: true } : {}),
       };
     }
     this.#expectPunctuation("(");
@@ -11700,7 +11715,10 @@ class Parser {
     if (
       this.#peek().kind === "identifier" &&
       !clauseKeywords.has(this.#peek().text.toUpperCase()) &&
-      !this.#isKeyword("ON")
+      !this.#isKeyword("ON") &&
+      // WITH is reserved in PostgreSQL: next/ ends a source there (CREATE TABLE … AS SELECT …
+      // FROM t WITH [NO] DATA); 0.x keeps reading it as an alias.
+      !(recordDeclaredTypes && this.#isKeyword("WITH"))
     ) {
       return this.#identifier();
     }
