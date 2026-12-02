@@ -88,7 +88,7 @@ wait with the signal's reason (an `AbortError` unless you abort with a reason of
 that is not an `Error` can arrive wrapped in one), and nothing of the write is kept. Other
 listeners on your signal cannot change this: one that stops the abort event's propagation still
 lets the write be cancelled, whether it was waiting to be sent or running. A write aborted before
-it is sent, also while the client copies its parameters, is never sent. Two statements that each keep memory
+it is sent, also while the database client copies its parameters, is never sent. Two statements that each keep memory
 the other needs do not wait for each other: the one that asked last is refused with SQLSTATE
 53200 when they come to need each other's memory, whether that is when it asks or later, while
 it waits (another transaction's snapshot came to keep more), and the other goes on. Where a statement's

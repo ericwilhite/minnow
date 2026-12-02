@@ -276,3 +276,104 @@ it.each(["refused handshake", "request pending at close"])(
     }
   },
 );
+
+it("a signal getter that closes the client keeps nothing for the caller's signal", async () => {
+  // #84 round 9 review, P3 (main the same): `#request` read `options.signal` again after
+  // registering the request. A getter that closed the client on a later read settled the request,
+  // and the next read bound a listener for it on the caller's signal's follower, which nothing
+  // removed: 24 of 24 closed clients stayed reachable while the caller's signal lived.
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const owner = await publicOwner();
+  const caller = new AbortController(); // Kept for the whole test, as an app's signal is.
+  const refs: Array<WeakRef<ProtocolClient>> = [],
+    outcomes = new Set<string>();
+  try {
+    const cycle = async (closeAt: number): Promise<void> => {
+      const client = new ProtocolClient(),
+        channel = new MessageChannel();
+      Object.assign(client, { payload: new Uint8Array(1 << 20) });
+      refs.push(new WeakRef(client));
+      owner.server.accept(channel.port2);
+      await client.connect(channel.port1);
+      let reads = 0;
+      const options = {
+        get signal() {
+          if (++reads === closeAt) client.close();
+          return caller.signal;
+        },
+      } as { signal?: AbortSignal };
+      outcomes.add(
+        await client.query("SELECT 1", [], options).then(
+          () => "resolved",
+          (error: unknown) => (error as Error).name,
+        ),
+      );
+      channel.port2.close();
+    };
+    // The close at the getter's first read, and at a second read if there is one.
+    for (let i = 0; i < 24; i++) await cycle(1 + (i % 2));
+    for (let i = 0; i < 12; i++) {
+      await turn();
+      gc();
+    }
+    expect(getEventListeners(ownedSignal(caller.signal), "abort").length, "engine listeners").toBe(
+      0,
+    );
+    expect(refs.filter((ref) => ref.deref() !== undefined).length, "clients reachable").toBe(0);
+    expect([...outcomes].every((name) => name === "ClientClosedError" || name === "resolved")).toBe(
+      true,
+    );
+  } finally {
+    await owner.close();
+  }
+});
+
+it("a kept rejection of a mutation given up on keeps no closed client", async () => {
+  // #84 round 9 review, P3 (main the same): `giveUp` rejected a sent mutation with an
+  // `OutcomeUnknownError`, and its cause, made in `giveUp` with unformatted stacks. V8 keeps an
+  // unformatted stack's receivers, so 24 of 24 closed clients stayed reachable while their
+  // callers kept the rejections.
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const owner = await publicOwner();
+  const refs: Array<WeakRef<ProtocolClient>> = [],
+    errors: unknown[] = [];
+  try {
+    const cycle = async (): Promise<void> => {
+      // client <-> relay <-> owner; the relay swallows statements, so one stays sent, unanswered.
+      const a = new MessageChannel(),
+        b = new MessageChannel();
+      a.port2.onmessage = (event: MessageEvent<{ t: string }>) => {
+        if (event.data.t !== "statement") b.port1.postMessage(event.data);
+      };
+      b.port1.onmessage = (event: MessageEvent) => {
+        a.port2.postMessage(event.data);
+      };
+      const client = new ProtocolClient();
+      refs.push(new WeakRef(client));
+      owner.server.accept(b.port2);
+      await client.connect(a.port1);
+      const work = client
+        .query("INSERT INTO nowhere VALUES (1)", [], { mutation: true })
+        .catch((error: unknown) => error);
+      await turn();
+      client.giveUp("unit test");
+      errors.push(await work);
+      client.close();
+      a.port2.close();
+      b.port1.close();
+    };
+    for (let i = 0; i < 24; i++) await cycle();
+    for (let i = 0; i < 12; i++) {
+      await turn();
+      gc();
+    }
+    expect(new Set(errors.map((error) => (error as Error).name))).toEqual(
+      new Set(["OutcomeUnknownError"]),
+    );
+    expect(refs.filter((ref) => ref.deref() !== undefined).length, "clients reachable").toBe(0);
+  } finally {
+    await owner.close();
+  }
+});

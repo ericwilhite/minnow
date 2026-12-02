@@ -650,7 +650,11 @@ export class ProtocolClient {
           pending.frames.length = 0; // Buffered frames already returned their owner credit.
           pending.columns = null;
           pending.dictionaries = new StreamDictionaries();
-          const error = new OutcomeUnknownError("unresponsive", { cause });
+          // Formatted, with its cause: a kept rejection otherwise keeps this client (#84 round 9
+          // review, P3: 24 of 24 closed clients reachable while their callers kept the errors).
+          const error = formatted(
+            new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
+          );
           if (pending.cursor !== null) {
             if (pending.cursor instanceof ExportQueue) {
               const window =
@@ -1416,8 +1420,11 @@ export class ProtocolClient {
     cursor: CursorQueue | null = null,
     options: ProtocolCallOptions = {},
   ): ProtocolTask {
-    if (options.signal?.aborted)
-      return this.#refuse(new CancelledError(), cursor, options.signal.reason);
+    // Read once: a getter runs caller code, which may close this client. A later read that closed
+    // it bound a listener for the settled request on the caller's signal's follower, which nothing
+    // removed (#84 round 9 review, P3: 24 of 24 closed clients kept while the signal lived).
+    const signal = options.signal;
+    if (signal?.aborted) return this.#refuse(new CancelledError(), cursor, signal.reason);
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
     if (this.#unreachable !== null) {
@@ -1500,7 +1507,7 @@ export class ProtocolClient {
       pending.mutation = options.mutation === true;
     if (this.#pending.get(seq) !== pending)
       return { seq, promise, retired, sent: () => pending.sent };
-    if (options.signal) this.#bindSignal(pending, options.signal);
+    if (signal) this.#bindSignal(pending, signal);
     if (this.#pending.has(seq)) this.#send(pending, false);
     this.onActivity?.();
     return { seq, promise, retired, sent: () => pending.sent };

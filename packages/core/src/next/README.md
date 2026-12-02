@@ -1864,11 +1864,13 @@ and the owner import it directly.
 - Work that recurs within a statement (a read, a lease, a growth wait) never makes an
   `AbortSignal.any` of a long-lived signal. Node links each composite to its sources and drops it
   through a FinalizationRegistry callback that walks all of a source's dependants per collected one,
-  as a task of its own: a spilling GROUP BY under a 24 MiB cap made 400,000 of them and ran tasks of
-  2-6 s, and a trigger UPDATE of 8,000 rows made 336,000 (native steps, root funding, row bindings,
-  checks and follows) and took 31 s instead of 5. Two forms replace it (`signals.ts`):
-  - `sharedSignal`, the native composite made once per distinct tuple of sources and reused while
-    they live, for sources that outlive the work (a statement's, an owner's): a credit growth, a
+  as a task of its own: a spilling GROUP BY under a 24 MiB cap made 400,000 of them, and a trigger
+  UPDATE of 8,000 rows made 336,000 (native steps, root funding, row bindings, checks and follows).
+  How long that cleanup blocks depends on the platform and the Node version: tasks of 2-6 s on the
+  Mac first measured, seconds on Linux with Node 22, little on Linux with Node 24 and 26 (the
+  changelog gives the measured figures). Two forms replace it (`signals.ts`):
+  - `sharedSignal`, the follower of a native composite (below), made once per distinct tuple of
+    sources and reused while they live, for sources that outlive the work (a statement's, an owner's): a credit growth, a
     statement's memory waits, a retirement cursor's window refills, and a transaction's signal
     with its calls' (in a cache of the transaction's own, `sharedSignalCache`, so its pairs go
     with it). It aborts with the first aborted source's reason and puts no listener on the
@@ -1897,7 +1899,10 @@ and the owner import it directly.
     round 8 review, P1: simulated leases abandoned at power loss grew `crash-sweep-native` to
     3.16 GB). `ownedSignal` and `sharedSignal` return a plain owned follower of the composite
     (`Follower` in `signals.ts`), which the composite's one listener aborts through a `WeakRef`.
-    A FinalizationRegistry removes that listener once the follower is collected; it reaches the
+    So a follower lives only while the signals it follows, or the follower itself, are
+    reachable: a site that listens on it keeps one of them for as long as its listener must run
+    (`testing/cancel-after-gc.test.ts`). A FinalizationRegistry removes that listener once the
+    follower is collected; it reaches the
     composite only weakly too, since it keeps what it holds until then, and an aborted
     composite's reason may reach the follower (a write path's `WritePathClosedError` reaches the
     path, its lease and the follower of its own signal: closed databases stayed for good).

@@ -493,7 +493,9 @@ it.each(seedsFor("next-native-boundary-listeners", [0xb605]))(
         const active = new Map<AbortSignal, Set<unknown>>();
         // Each foreign signal's follower listens once on its native composite for as long as
         // the follower lives, by design (`Follower` in signals.ts): metadata per signal, made on
-        // its first use and reused, never per operation. Counted apart and held constant.
+        // its first use and reused, never per operation. Counted apart and held constant, and
+        // only `follower` may add one. What that listener holds is the lifetime suites' to check
+        // (lock-loss-lifetime, unsent-request-cancel, transaction-pair-cache).
         const composites = new Set<AbortSignal>(),
           followers = new Map<AbortSignal, Set<unknown>>();
         const any = AbortSignal.any.bind(AbortSignal);
@@ -506,6 +508,10 @@ it.each(seedsFor("next-native-boundary-listeners", [0xb605]))(
           .spyOn(AbortSignal.prototype, "addEventListener")
           .mockImplementation(function (this: AbortSignal, type, listener, options) {
             if (type === "abort") {
+              // A composite's listener must be a follower's own (`follower` in signals.ts), not
+              // one per signal from anywhere else (#84 round 9 review, P3).
+              if (composites.has(this))
+                expect(new Error().stack).toMatch(/\bfollower \(.*signals\.ts/);
               const held = composites.has(this) ? followers : active;
               let listeners = held.get(this);
               if (!listeners) {

@@ -72,6 +72,13 @@ export function ownedController(): AbortController {
  * source's listener that stops the event's propagation cannot keep it from running, as the
  * composite is a separate event target. Its controller lives as long as it does (`controllers`),
  * and once it is collected its listener leaves the composite (`unfollow`).
+ *
+ * So a follower lives only while every signal it follows, or the follower itself, is reachable
+ * (`ownedOf` and the `sharedSignal` slots are keyed by the sources). Hold one of them for as long
+ * as a listener on the follower must run: one that holds neither is never aborted, where Node
+ * kept a listened-on composite while its sources could abort. Every engine site keeps the
+ * followed signal, or removes its listener through the same signal (#84 round 9 review, P3;
+ * `testing/cancel-after-gc.test.ts`).
  */
 interface Follower {
   readonly signal: AbortSignal;
@@ -120,7 +127,8 @@ function follower(sources: readonly AbortSignal[]): Follower {
 /**
  * An engine-owned signal that aborts with `signal`: `signal` itself when the engine made it, else
  * one follower per signal, reused (`Follower`). A listener of `signal` that stops the event's
- * propagation cannot keep it from ending (see the module doc).
+ * propagation cannot keep it from ending (see the module doc). Keep `signal` or the result
+ * reachable while a listener on the result must run (`Follower`).
  */
 export function ownedSignal(signal: AbortSignal): AbortSignal {
   if (OWNED.has(signal)) return signal;
