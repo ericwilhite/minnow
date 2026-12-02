@@ -1769,12 +1769,59 @@ and the owner import it directly.
   emitted row's own copy once its minimum is over the cap (the aggregate result recipe),
   instead of the source's read envelope a second time; modifications keep their envelope.
   `testing/wide-row-read-need.test.ts` holds key reads beside and of wide rows to an
-  independently derived need. A one-row read of a resident, unretained memtable chunk still
-  funds the format's worst-case metadata of a publication that may happen first
-  (`MEMORY_READ_RESIDENT_BYTES`).
+  independently derived need. When a key read's selected rows lie in one memtable chunk, sizing
+  retains that chunk up front (`QueryRuntime.retainSourceRow`, `prepareRead({ locator })`): the
+  read sizes and executes over the retained chunk, and funds no publication it would not read
+  (`MEMORY_READ_RESIDENT_BYTES`). A publication meanwhile lends the chunk's columns, charged to
+  the write owner, until the query ends (`testing/retained-key-read.test.ts`). Only the table's one
+  source retains this way: a second source of the table (UNION ALL, a self-join) may read another
+  memtable and keeps the whole-table retry. A stored key's locator, or one in a memtable already
+  published to a stored group, retains nothing and builds no segment wrapper
+  (`TableSnapshot.readRecipeBytes`, answered from the group directory and the memtable's
+  publication). A recipe builds no wrapper list of its own: it reads through the view's
+  wrappers, which the view builds one at a time as they are read (`TableSnapshotImpl.segmentAt`)
+  and, once a reader is past `SPARSE_SEGMENTS` of them, as its one list (`buildSegments`, keeping
+  those already built), never a second index of every wrapper
+  (`testing/scan-segment-map.test.ts`). A key read's sizing visits only the segments its source
+  lists (`page/read-bounds.ts` `boundSource`), so it builds no wrapper for the others
+  (`testing/retained-key-read-lifetime.test.ts`). A retained read takes the emitted-row result
+  sizing, as an over-cap read does.
+  `testing/retained-key-read-generated.test.ts` generates key count, key spread (one chunk, two
+  chunks, a chunk boundary, stored, missing), one source or several, and a publication between
+  sizing and execution (`RETAINED_KEY_READ_REACH`).
+  A table of one segment (`TableSnapshot.segmentCount`, counted without building the list) is
+  retained whole, as the over-cap retry does, its grant charged what the installed recipe keeps:
+  the table's price (`TableSnapshot.wholeRecipeBytes`: the memtable's physical columns, or a
+  published memtable's replacement group reader) and the runtime's bookkeeping of it
+  (`RECIPE_INSTALL_BYTES`, and `RECIPE_RUNTIME_BYTES` for a runtime's first recipe), measured
+  against the live grant by `testing/whole-recipe-bytes.test.ts`. Up-front retention
+  (`retainSourceRow`) is opportunistic: a read retains only when the grant is there at once
+  (`tryAdmit`), never waits for it, and otherwise takes the path sizing without it takes. The
+  over-cap retry's whole recipe (`retryResidentSources`) is the read's own need: when its grant is
+  not there at once it is admitted through the preparation facade, which waits holding nothing,
+  carrying what the statement keeps (`besides`), as main's retry waits for its tail recipes. A
+  recipe goes at the phase change after the producer that read it
+  (`testing/retained-recipe-phase.test.ts`). `testing/retained-key-admission.test.ts` generates
+  table shapes, widths, an unselected wide row in the key's chunk, and queries (keys, spread keys,
+  aggregates), bisects the smallest fitting cap with and without up-front retention
+  (`QueryRuntime.retainUpFront`), checks that every larger cap fits, and leaves free credit at
+  retention's boundaries beside the read's writer's or another statement's holding: the read is
+  served wherever sizing without retention serves it and never waits where that does not. Its
+  staggered dimension starts six copies of the read 0 or 1 ms apart on one governor, just above
+  the smallest cap that fits one: they take turns and each is served
+  (`RETAINED_KEY_ADMISSION_REACH`). A preparation admission that waits holding nothing carries
+  what its statement keeps (`PreparationGovernor.besides`), so it is refused rather than left
+  waiting on its own writer. A snapshot keeps the memory segments that borrow a chunk
+  (`SnapshotImpl.noteBorrow`, dropped when the borrow ends), not every table view it hands out, and
+  ends their borrows at its release, a recipe's own segments included; the views a query opens to
+  choose a retention use one module-level deny budget, so a transaction keeps no finished query.
+  The recipe's segment facade returns the generic `Array.prototype` methods, so a caller's
+  methods, iteration and spread read each index through the caller's own facade.
 - Caches are evicted before anything spills. Several may register (the space's page cache, the
   decoded directory and metadata caches, the inflated-page cache); eviction takes the entry unused
-  longest across all of them (`oldestUnusedAt`).
+  longest across all of them (`oldestUnusedAt`). An unregistered cache leaves the governor's
+  table once it holds nothing (a query's root cache stayed there, with the query's preparation
+  governor, for the governor's life).
 - Progress loans are scheduled before admissions and may use the reserve: a queued admission,
   growth or the cache never delays a loan, and a loan waits only for earlier loans to be repaid.
   Progress follows if each loan covers one bounded step. A loan belongs to its grant from the

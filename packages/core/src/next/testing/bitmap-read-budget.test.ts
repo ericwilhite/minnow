@@ -151,6 +151,12 @@ it("bounds a scan's bitmap read and reads it through the scan's own budget", asy
               return new Proxy(real, {
                 get(t, k) {
                   if (k === "segments") return t.segments.map(hideBitmap);
+                  // Sizing reaches segments one at a time too (`segmentAt`, #82 round 6).
+                  if (k === "segmentAt")
+                    return (index: number) => {
+                      const segment = t.segmentAt(index);
+                      return segment === undefined ? undefined : hideBitmap(segment);
+                    };
                   const value: unknown = Reflect.get(t, k, t);
                   return typeof value === "function" ? (value as () => unknown).bind(t) : value;
                 },

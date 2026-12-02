@@ -5858,6 +5858,8 @@ export const SOURCE_READ_RECIPE_REACH = [
   "invisible suffix excluded",
   "producer handoff",
   "zero resources before owner pin release",
+  // #82 round 6: a preparation that waits releases its recipe (and the recipe's grant) first.
+  "waiting attempt holds no lease",
 ] as const;
 
 /** Source ownership is checked after native column reads, not just before admission. */
@@ -6373,6 +6375,61 @@ export const FTS_JSON_REACH = [
   "CASE demand",
   "owned parameters across cut",
   "drained",
+] as const;
+
+/** testing/retained-key-read-generated.test.ts (#82 review, P3). */
+/** next/testing/retained-key-admission.test.ts (#82 round 3 review, P2). */
+/** testing/retained-recipe-phase.test.ts (#82 round 4 review, P1). */
+export const RETAINED_RECIPE_PHASE_REACH = [
+  "a restore refused",
+  "a restore served",
+  "a retained recipe closed at the phase",
+  "a 3 MiB parameter",
+  "two keys",
+] as const;
+
+export const RETAINED_KEY_ADMISSION_REACH = [
+  "shape one row",
+  "shape chunks",
+  "shape stored and resident",
+  "shape two memtables",
+  // #82 round 4 review (P2): mixed keys beside many stored groups.
+  "shape many groups",
+  "form key",
+  "form in",
+  "form mixed",
+  // #82 round 6 review (P1s): keys spread over chunks and groups; an aggregate over the retained
+  // chunk; an unselected wide row beside the key; free credit at retention's boundary beside a
+  // writer's holding.
+  "form spread",
+  "form aggregate",
+  "a wide unselected row beside the key",
+  "room below a whole recipe",
+  "room between the recipes",
+  "beside a writer, rows",
+  "beside a writer, refused",
+  "beside another holder, rows",
+  "beside another holder, waited",
+  // #82 round 5 review (P2): twelve one-segment tables in one UNION, each recipe charged.
+  "shape fanout",
+  "fanout charged",
+  "retention lowered the need",
+  "retention needed no more",
+  // #82 round 8 review (P1): copies of the read 0 and 1 ms apart take turns, each served.
+  "staggered 0 ms apart",
+  "staggered 1 ms apart",
+  "staggered reads took turns",
+] as const;
+
+export const RETAINED_KEY_READ_REACH = [
+  "one chunk retained",
+  "several chunks",
+  "several sources",
+  "stored key",
+  "missing key",
+  "published during the read",
+  "lent while read",
+  "wrappers prepaid",
 ] as const;
 
 export const FTS_CANCEL_REACH = [

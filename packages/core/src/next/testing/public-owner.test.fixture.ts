@@ -7,9 +7,16 @@ import { ChunkReader } from "../page/reader.js";
 import { StorageCore } from "./storage-core.js";
 
 export async function publicOwner(
-  options: { planCacheBytes?: number; capBytes?: number; transactionIdleTimeoutMs?: number } = {},
+  options: {
+    planCacheBytes?: number;
+    capBytes?: number;
+    transactionIdleTimeoutMs?: number;
+    /** The write path's memtable rows and tuning (write/test-support.ts `Harness`). */
+    memtableRows?: number;
+    tuning?: ConstructorParameters<typeof StorageCore>[1];
+  } = {},
 ) {
-  const core = new StorageCore();
+  const core = new StorageCore(options.memtableRows, options.tuning);
   if (options.capBytes !== undefined)
     Object.defineProperty(core.harness, "governor", { value: new Governor(options.capBytes) });
   await core.open();

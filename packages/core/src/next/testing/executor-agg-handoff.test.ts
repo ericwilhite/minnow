@@ -369,8 +369,8 @@ it.each(seedsFor("next-aggregation-sql-handoff", [0xb4cb, 0xb4cc]))(
             }
             const retirement = vi
               .spyOn(QueryRuntime.prototype, "suspendProducer")
-              .mockImplementation(async function (this: QueryRuntime, sink, pool) {
-                await suspendProducer.call(this, sink, pool);
+              .mockImplementation(async function (this: QueryRuntime, sink, pool, tables) {
+                await suspendProducer.call(this, sink, pool, tables);
                 if (
                   this.request.governor === governor &&
                   cancel &&

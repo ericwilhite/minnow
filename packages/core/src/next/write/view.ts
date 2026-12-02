@@ -32,8 +32,10 @@ import {
   type ProbeResume,
 } from "../access/key-index.js";
 import {
+  PUBLISHED_RECIPE_BYTES,
   SnapshotReleasedError,
   UnknownTableError,
+  wholeRecipeBytes,
   type ChunkOutput,
   type ChunkResult,
   type MemoryOutputNeed,
@@ -82,6 +84,13 @@ import {
   type WriteState,
 } from "./state.js";
 import { need, byteString } from "./bytes.js";
+
+/**
+ * What one segment wrapper (`GroupSegmentImpl`, `MemorySegmentImpl`) holds live, with its slot
+ * in the view's segment array: about 220 bytes measured (#82 review: 512 wrappers, 18.3 MB
+ * across 160 reads).
+ */
+export const SEGMENT_WRAPPER_BYTES = 256;
 
 const settle = <T, R>(
   value: MaybePromise<T>,
@@ -259,7 +268,7 @@ class GroupSegmentImpl implements GroupSegment {
       if (this.#root === null) {
         this.#root = held.value;
         if (this.portable) this.#portableRoot = held;
-        else this.view.snapshot.hold(held);
+        else this.view.snapshot.hold(held, held.value);
       }
       return this.#root;
     });
@@ -357,6 +366,28 @@ class MemorySegmentImpl implements MemorySegment {
   #retained: readonly MemoryColumn[] | null = null;
   #retainedChunk = -1;
 
+  /** Borrows `chunk` (giving back the one it borrowed before) until the borrow ends or the
+   * snapshot is released, which then ends it (`SnapshotImpl.noteBorrow`). */
+  #borrow(chunk: number): void {
+    this.memtable.borrow(chunk, this.borrowed);
+    this.borrowed = chunk;
+    this.view.snapshot.noteBorrow(this);
+  }
+
+  /** It holds a borrow or a retained chunk now. */
+  get borrowing(): boolean {
+    return this.borrowed >= 0 || this.#retained !== null;
+  }
+
+  /** Ends its retained chunk and its borrow (the snapshot is released). */
+  endBorrow(): void {
+    this.releaseResident();
+    if (this.borrowed >= 0) {
+      this.memtable.unborrow(this.borrowed);
+      this.borrowed = -1;
+    }
+  }
+
   #storedIndex(columnId: number): number {
     // The ordinary path keeps its O(1) lookup. Only a catalog-only ALTER needs remapping.
     return this.memtable.schemaVersion === this.view.schemaVersion
@@ -378,8 +409,7 @@ class MemorySegmentImpl implements MemorySegment {
     )
       return null;
     const columns = this.memtable.chunks.map((list) => need(list[index]));
-    this.memtable.borrow(index, this.borrowed);
-    this.borrowed = index;
+    this.#borrow(index);
     this.#retained = columns;
     this.#retainedChunk = index;
     return () => this.releaseResident();
@@ -391,6 +421,8 @@ class MemorySegmentImpl implements MemorySegment {
     this.#reads?.invalidateHints();
     if (this.borrowed >= 0) this.memtable.unborrow(this.borrowed);
     this.borrowed = -1;
+    // Its borrow is over: the snapshot need not keep it (nor its table view) any longer.
+    this.view.snapshot.dropBorrow(this);
   }
 
   #bounded(): MemoryReads {
@@ -532,8 +564,7 @@ class MemorySegmentImpl implements MemorySegment {
       };
     const published = this.memtable.published;
     if (published === null) {
-      this.memtable.borrow(chunk, this.borrowed);
-      this.borrowed = chunk;
+      this.#borrow(chunk);
       const stored = this.memtable.chunks[columnIndex]?.[chunk];
       if (stored === undefined) throw new RangeError("A memtable chunk is missing");
       return { kind: "resident", vector: stored.view(length), firstRow: first };
@@ -579,8 +610,7 @@ class MemorySegmentImpl implements MemorySegment {
     const published = this.memtable.published;
     if (published === null) {
       // One borrowed chunk per segment, charged to the write path until the borrow ends.
-      this.memtable.borrow(chunk, this.borrowed);
-      this.borrowed = chunk;
+      this.#borrow(chunk);
       const c = columnIndex;
       const stored = this.memtable.chunks[c]?.[chunk];
       if (stored === undefined) throw new RangeError("A memtable chunk is missing");
@@ -752,12 +782,21 @@ function columnIndex(def: TableDef): ReadonlyMap<number, number> {
   return index;
 }
 
+/** Segments a view builds one at a time (`segmentAt`) before it builds its list instead. */
+export const SPARSE_SEGMENTS = 16;
+
 export class TableSnapshotImpl implements TableSnapshot {
   readonly tableId: number;
   readonly schemaVersion: number;
   readonly columns: readonly ColumnDef[];
   #segments: readonly Segment[] | null = null;
-  readonly #columnIndex: ReadonlyMap<number, number>;
+  /**
+   * Wrappers built one at a time (`segmentAt`), reused by the list when it is built. Made on first
+   * use, as the column index is: a view that only quotes a recipe and declines (a stored key read's
+   * `retainSourceRow`) builds neither (#82 round 8 review: 100k stored point reads, +3%).
+   */
+  #built: Map<number, Segment> | null = null;
+  #columnIndex: ReadonlyMap<number, number> | null = null;
 
   constructor(
     readonly snapshot: SnapshotImpl,
@@ -768,37 +807,151 @@ export class TableSnapshotImpl implements TableSnapshot {
     this.tableId = def.id;
     this.schemaVersion = def.schemaVersion;
     this.columns = def.columns;
-    this.#columnIndex = columnIndex(def);
+  }
+
+  /**
+   * `TableSnapshot.readRecipeBytes`: from the group directory and the memtable list, so a stored
+   * point read builds no segment wrapper (#82 review: a probe of a stored key built one per segment,
+   * 512 in a 2,048-group table, uncharged and kept by the transaction's pin). A key in a memtable
+   * already published to a stored group retains nothing either (#82 round 2 review: an older
+   * transaction's 40 reads built 20,520 wrappers and lent nothing). A point recipe builds one
+   * wrapper, for its own memtable, never the table's list (#82 round 2 review: 2,049 wrappers,
+   * 524,544 B, refused a read main served).
+   */
+  get segmentCount(): number {
+    return this.tableView.groups.count + this.tableView.memtables.length;
+  }
+
+  get residentSegmentCount(): number {
+    let resident = 0;
+    for (const memtable of this.tableView.memtables)
+      if (memtable.visibleRows(this.snapshot.bound) > 0) resident++;
+    return resident;
+  }
+
+  /**
+   * The segment at `index`, built alone on first use: a read builds the wrappers it uses, not the
+   * table's whole list (#82 round 4 review, P2: a mixed-key read beside 64 stored groups funded 64
+   * wrappers it never read, 16,640 B more than main; P3: one short facade operation built all 129).
+   * Like the list (`segments`), it is the view's and lives as long as the view.
+   */
+  segmentAt(index: number): Segment | undefined {
+    this.snapshot.checkRead();
+    const listed = this.#segments?.[index];
+    if (listed !== undefined) return listed;
+    const built = this.#built?.get(index);
+    if (built !== undefined) return built;
+    // A reader past a few segments is walking the table: it gets the list, which keeps those
+    // already built, as main's did, and no second index of them (#82 round 6 review, P2: a full
+    // scan over 2,048 groups grew a map of all 2,048 wrappers per view, 492-500 KB against
+    // 465 KB for the list).
+    if ((this.#built?.size ?? 0) >= SPARSE_SEGMENTS) return this.segments[index];
+    const segment = this.#make(index);
+    if (segment !== undefined) (this.#built ??= new Map()).set(index, segment);
+    return segment;
+  }
+
+  #make(index: number): Segment | undefined {
+    const groups = this.tableView.groups;
+    if (!Number.isSafeInteger(index) || index < 0) return undefined;
+    if (index < groups.count) return new GroupSegmentImpl(index, groups, index, this);
+    const memtable = this.tableView.memtables[index - groups.count];
+    return memtable === undefined ? undefined : new MemorySegmentImpl(index, memtable, this);
+  }
+
+  readRecipeBytes(locator: number): number | null {
+    this.snapshot.checkRead();
+    if (!Number.isSafeInteger(locator) || locator < 0) return null;
+    const memtable =
+      this.tableView.memtables[Math.floor(locator / 65536) - this.tableView.groups.count];
+    // No memtable there (a stored group), or one already published to a stored group.
+    if (memtable?.published !== null) return null;
+    // The retention's control, as main charged it, by the memtable's physical columns (one chunk
+    // reference each), which a catalog-only ALTER leaves as they were (#82 round 7 review, P3:
+    // 1,278 of 1,280 columns dropped, a point recipe charged 9,248 B kept 13,432 B). The wrapper
+    // it reads through is the view's.
+    return 8192 + 1024 + memtable.columns.length * 16;
+  }
+
+  /**
+   * `TableSnapshot.wholeRecipeBytes`: a one-segment table's whole recipe, by what it keeps. A
+   * resident memtable's retained chunk references are its physical columns (`Memtable.columns`,
+   * which a catalog-only ALTER leaves as they were); a published one is read through a replacement
+   * group instead.
+   */
+  wholeRecipeBytes(): number {
+    this.snapshot.checkRead();
+    const memtable =
+      this.tableView.groups.count === 0 && this.tableView.memtables.length === 1
+        ? this.tableView.memtables[0]
+        : undefined;
+    if (memtable === undefined) return wholeRecipeBytes(this.columns.length);
+    return memtable.published !== null
+      ? PUBLISHED_RECIPE_BYTES
+      : wholeRecipeBytes(memtable.columns.length);
+  }
+
+  /** The table's segment wrappers, reusing those built one at a time (`segmentAt`). */
+  buildSegments(): Segment[] {
+    const segments: Segment[] = [];
+    const total = this.tableView.groups.count + this.tableView.memtables.length;
+    // Those built one at a time are reused; the others are made for the list alone, with no
+    // second index of them (#82 round 5 review, P2: a dense build filled and dropped a map the
+    // size of the directory, 57 KB at 2,048 groups, uncharged).
+    for (let index = 0; index < total; index++)
+      segments.push(need(this.#built?.get(index) ?? this.#make(index)));
+    this.#built = null;
+    return segments;
   }
 
   /** Admission fallback: retain one existing chunk per native tail. No-options callers
    * keep the single-segment contract; multiple tails require prepaid metadata.
    * Query close and snapshot close both release retention. */
   prepareRead(options?: TableReadRecipeOptions): TableReadRecipe | null {
-    const segments = this.segments;
     const locator = options?.locator;
+    // A stored (or published) key retains nothing: answered before any wrapper is built.
+    if (locator !== undefined && this.readRecipeBytes(locator) === null) return null;
+    const groups = this.tableView.groups.count;
     const selected = locator === undefined ? null : Math.floor(locator / 65536);
+    // A recipe reads through the view's wrappers, built one at a time as they are used
+    // (`segmentAt`): no list of its own, nothing built for segments the read never reaches (#82
+    // round 4 review, P2: the whole-table recipe funded a wrapper for every stored group, 16,640 B
+    // more than main beside 64 of them).
+    const at = (index: number): Segment | undefined => this.segmentAt(index);
+    const total = groups + this.tableView.memtables.length;
+    const target = selected === null ? null : at(selected);
+    const memories: MemorySegmentImpl[] = [];
+    if (selected === null)
+      for (let index = groups; index < total; index++) {
+        const segment = at(index);
+        if (segment instanceof MemorySegmentImpl) memories.push(segment);
+      }
     if (
       locator !== undefined &&
       (!Number.isSafeInteger(locator) ||
         locator < 0 ||
-        !segments[selected ?? -1] ||
-        locator % 65536 >= need(segments[selected ?? -1]).rowCount)
+        target === undefined ||
+        target === null ||
+        locator % 65536 >= target.rowCount)
     )
       throw new RangeError("Invalid source-recipe locator");
+    // Each retained memtable's control and its column references. A point recipe's are the
+    // memtable's physical columns, as `readRecipeBytes` quotes them; the over-cap retry's tails
+    // keep the price it asked for (`QueryRuntime.retryResidentSources`, catalog columns).
     let memory = 0;
-    if (selected !== null) {
-      if (segments[selected] instanceof MemorySegmentImpl) memory = 1;
+    if (target !== null && target !== undefined) {
+      if (target instanceof MemorySegmentImpl) memory = 1024 + target.memtable.columns.length * 16;
     } else
-      for (const segment of segments)
-        if (segment instanceof MemorySegmentImpl && segment.rowCount > 0) memory++;
-    if (memory === 0 || (segments.length !== 1 && options === undefined)) return null;
+      for (const segment of memories)
+        if (segment.rowCount > 0) memory += 1024 + this.columns.length * 16;
+    if (memory === 0 || (total !== 1 && options === undefined)) return null;
     // A source may contain stored groups and several small native tails. Retain
     // only each tail's existing single chunk, all still charged to the write owner.
     // The query prepays every retained-column reference, replacement and close token.
-    const bytes = options ? 8192 + memory * (1024 + this.columns.length * 16) : 0;
+    const bytes = options ? 8192 + memory : 0;
     if (bytes > 0 && !options?.budget.allocate(bytes)) return null;
-    const chosen = selected === null ? segments : [need(segments[selected])];
+    const chosen: readonly Segment[] =
+      target !== null && target !== undefined ? [target] : memories;
     const closes: Array<() => void> = [];
     const replacements = new Map<number, GroupSegment>();
     let live = true;
@@ -844,15 +997,26 @@ export class TableSnapshotImpl implements TableSnapshot {
         });
         closes.push(() => reader.release());
       }
-      if (replacements.size === 0) return { table: this, close };
+      if (replacements.size === 0 && options === undefined) return { table: this, close };
       const liveRows = () => this.liveRowCount;
+      // Each segment a reader asks for, built then and alone: a short array operation builds what
+      // it reads (#82 round 4 review, P3: one iterator step built all 129 wrappers).
+      const segmentAt = (index: number): Segment | undefined =>
+        index < 0 || index >= total ? undefined : (replacements.get(index) ?? at(index));
       const facade = new Proxy<readonly Segment[]>([], {
-        has: (_target, key) => Reflect.has(segments, key),
-        get: (_target, key, receiver): unknown => {
-          if (typeof key !== "string" || !/^\d+$/u.test(key))
-            return Reflect.get(segments, key, receiver);
-          const index = Number(key);
-          return replacements.get(index) ?? segments[index];
+        has: (_target, key) =>
+          typeof key === "string" && /^\d+$/u.test(key)
+            ? Number(key) < total
+            : Reflect.has([], key),
+        // Array methods and iteration are the generic `Array.prototype` ones, unbound: called on
+        // this facade, or on a facade over it (exec/read-table.ts), they read each index through
+        // the caller, lazily (#82 round 3 review, P2: a method bound to a dense copy built 129
+        // wrappers uncharged, and an iterator over this facade bypassed the executor's
+        // query-funded group reads).
+        get: (_target, key): unknown => {
+          if (key === "length") return total;
+          if (typeof key === "string" && /^\d+$/u.test(key)) return segmentAt(Number(key));
+          return Reflect.get(Array.prototype, key) as unknown;
         },
       });
       return {
@@ -876,15 +1040,7 @@ export class TableSnapshotImpl implements TableSnapshot {
   /** Built on first use (point reads and inserts never need them). */
   get segments(): readonly Segment[] {
     this.snapshot.checkRead();
-    if (this.#segments === null) {
-      const segments: Segment[] = [];
-      const groups = this.tableView.groups;
-      for (let position = 0; position < groups.count; position++)
-        segments.push(new GroupSegmentImpl(segments.length, groups, position, this));
-      for (const memtable of this.tableView.memtables)
-        segments.push(new MemorySegmentImpl(segments.length, memtable, this));
-      this.#segments = segments;
-    }
+    this.#segments ??= this.buildSegments();
     return this.#segments;
   }
 
@@ -916,6 +1072,9 @@ export class TableSnapshotImpl implements TableSnapshot {
       else if (active !== null && active.borrowed >= 0) {
         active.memtable.unborrow(active.borrowed);
         active.borrowed = -1;
+        // Its borrow ended: the snapshot keeps it no longer (#82 round 4 review, P2: an export of
+        // 24 resident tables kept all 24 finished segments to its footer, main one).
+        this.snapshot.dropBorrow(active);
       }
       active = null;
     };
@@ -948,25 +1107,13 @@ export class TableSnapshotImpl implements TableSnapshot {
     }
   }
 
-  /** Ends every memory segment's borrow (the snapshot is released). */
-  endBorrows(): void {
-    if (this.#segments === null) return;
-    for (const segment of this.#segments) {
-      if (segment instanceof MemorySegmentImpl) segment.releaseResident();
-      if (segment instanceof MemorySegmentImpl && segment.borrowed >= 0) {
-        segment.memtable.unborrow(segment.borrowed);
-        segment.borrowed = -1;
-      }
-    }
-  }
-
   column(columnId: number): ColumnDef | undefined {
-    const index = this.#columnIndex.get(columnId);
+    const index = (this.#columnIndex ??= columnIndex(this.def)).get(columnId);
     return index === undefined ? undefined : this.columns[index];
   }
 
   columnIndex(columnId: number): number {
-    const index = this.#columnIndex.get(columnId);
+    const index = (this.#columnIndex ??= columnIndex(this.def)).get(columnId);
     if (index === undefined)
       throw new RangeError(`Table ${String(this.tableId)} has no column ${String(columnId)}`);
     return index;
@@ -1092,9 +1239,7 @@ export class SnapshotImpl implements Snapshot {
   table(tableId: number, options: TableReadOptions): TableSnapshotImpl {
     this.checkRead();
     const { def, view } = this.#def(tableId);
-    const table = new TableSnapshotImpl(this, def, view, options.budget);
-    (this.#handed ??= []).push(table);
-    return table;
+    return new TableSnapshotImpl(this, def, view, options.budget);
   }
 
   /** The write path's own table view (constraint checks, index probes): one per table. */
@@ -1133,17 +1278,55 @@ export class SnapshotImpl implements Snapshot {
     this.releaseInternal();
   }
 
-  /** Table snapshots handed out (their memory segments' borrows end with the snapshot). */
-  #handed: TableSnapshotImpl[] | null = null;
+  /**
+   * Memory segments that borrowed a chunk of this snapshot's memtables: their borrows end with
+   * the snapshot, a recipe's own segments included. Segments, not the table views handed out:
+   * a view that holds no borrow is not kept (#82 round 3 review, P1: every handed-out view stayed
+   * until the transaction ended, three for each stored read, so a long read-only transaction
+   * grew with the statements it ran; and P3: a recipe's private segment escaped the release).
+   * Segments whose borrow has ended are dropped as the set grows.
+   */
+  #borrowing: Set<{ readonly borrowing: boolean; endBorrow(): void }> | null = null;
+  #pruneAt = 64;
+
+  /** `segment`'s borrow ended before the release. */
+  dropBorrow(segment: { readonly borrowing: boolean; endBorrow(): void }): void {
+    this.#borrowing?.delete(segment);
+  }
+
+  /** `segment` borrows a chunk until it ends the borrow or this snapshot is released. */
+  noteBorrow(segment: { readonly borrowing: boolean; endBorrow(): void }): void {
+    const borrowing = (this.#borrowing ??= new Set());
+    borrowing.add(segment);
+    if (borrowing.size < this.#pruneAt) return;
+    for (const held of borrowing) if (!held.borrowing) borrowing.delete(held);
+    this.#pruneAt = Math.max(64, 2 * borrowing.size);
+  }
 
   /** Metadata the snapshot's segments hold (group roots), released with it. */
   #holds: Array<{ release(): void }> | null = null;
 
-  /** Keeps `held` until the snapshot is released (at once, if it already is). */
-  hold(held: { release(): void }): void {
+  /** Holds by what they hold (`hold`'s `key`): one per object. */
+  #heldKeys: WeakSet<object> | null = null;
+
+  /**
+   * Keeps `held` until the snapshot is released (at once, if it already is). With a `key` (the
+   * object held), a second hold of the same object is given back at once: the first keeps it until
+   * the release (#82 round 3 review, P1: every stored read of a long read-only transaction added a
+   * hold of the same group root).
+   */
+  hold(held: { release(): void }, key?: object): void {
     if (this.#released) {
       held.release();
       return;
+    }
+    if (key !== undefined) {
+      const keys = (this.#heldKeys ??= new WeakSet());
+      if (keys.has(key)) {
+        held.release();
+        return;
+      }
+      keys.add(key);
     }
     (this.#holds ??= []).push(held);
   }
@@ -1195,7 +1378,8 @@ export class SnapshotImpl implements Snapshot {
     notify?.();
     if (this.#holds !== null) for (const held of this.#holds) held.release();
     this.#holds = null;
-    if (this.#handed !== null) for (const table of this.#handed) table.endBorrows();
+    if (this.#borrowing !== null) for (const segment of this.#borrowing) segment.endBorrow();
+    this.#borrowing = null;
     if (this.#cursors !== null) for (const cursor of this.#cursors) cursor.close();
     if ((this.#cursors?.size ?? 0) === 0) this.#releasePin();
   }

@@ -124,10 +124,10 @@ it.each(seedsFor("next-aggregation-handoff-await-cancel", [0xb4e3, 0xb4e4]))(
             const suspend = QueryRuntime.prototype.suspendProducer;
             const retirement = vi
               .spyOn(QueryRuntime.prototype, "suspendProducer")
-              .mockImplementation(async function (this: QueryRuntime, sink, pool) {
+              .mockImplementation(async function (this: QueryRuntime, sink, pool, tables) {
                 idleTarget = pool;
                 cancelAt("suspend");
-                await suspend.call(this, sink, pool);
+                await suspend.call(this, sink, pool, tables);
                 cancelAt("retired");
               });
             // eslint-disable-next-line @typescript-eslint/unbound-method -- Invoked with .call(this).

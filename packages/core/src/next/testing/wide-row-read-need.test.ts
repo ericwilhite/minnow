@@ -28,13 +28,7 @@
  * - at 64 MiB, copying a 6 MiB value is refused with a typed 53200 (the write path's memtable,
  *   25,178,288 bytes).
  * - named remaining terms of a one-row read's admission:
- *   - a memtable read that fits without the over-cap retry funds the metadata of a publication
- *     that may happen before it opens: the format's worst case, `MEMORY_READ_RESIDENT_BYTES`
- *     (19,279,872 bytes); its real peak beside a 6 MiB value is about 2.8 MB. Fix 4 retains the
- *     chunk instead;
- *   - such a fitting read also keeps its result step's source envelope (four copies of the row's
- *     values, less the window), because fix 2 applies over the cap only;
- *   - a stored read bound counts a selected large value four times (`4 * values`), while its fetch
+ *  *   - a stored read bound counts a selected large value four times (`4 * values`), while its fetch
  *     allocates two: `2 x` the value (38,203,972 admitted, 18,975,756 real peak, for 6 MiB). The
  *     stored selected-value factor is a follow-up.
  * - at 64 MiB, `ORDER BY` over a 3 MiB value and its 3 MiB copy asks 64,041,638 bytes: within the
@@ -48,7 +42,8 @@
  * the four-copy envelope (the one-row fix is scoped to reads by key), so scans are held to the
  * success law only.
  */
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { QueryRuntime } from "../exec/run.js";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { MAX_READ_BYTES } from "../storage/extents.js";
@@ -103,8 +98,13 @@ it.each(cases)(
     // at a time here, so that set is exactly the query's grants. Their summed holdings, at their
     // peak, are what the read held.
     const seen = new WeakSet();
-    const query = new WeakSet();
-    const holdings = { on: false, current: 0, peak: 0 };
+    // A new set per read (below): a grant of an earlier read, released while a later one runs (its
+    // result grant, after delivery), is not that read's (#82 review: the 6 MiB read was reported
+    // 1,048,576 bytes low, 20,397,608 for 21,446,184).
+    let query = new WeakSet();
+    const holdings = { on: false, current: 0, peak: 0, retained: false };
+    // Read through a call: the observer sets it while a read runs.
+    const retained = (): boolean => holdings.retained;
     Governor.observeHoldings = (grant, delta) => {
       if (!seen.has(grant)) {
         seen.add(grant);
@@ -114,6 +114,23 @@ it.each(cases)(
       holdings.current += delta;
       holdings.peak = Math.max(holdings.peak, holdings.current);
     };
+    // A row's chunk retained up front (exec/run.ts `retainSourceRow`). Retention is opportunistic
+    // (the lead's rule on #82 round 6): a read whose grant is not there at once takes main's path
+    // and its envelope, so only a retention that happened earns the emitted-row sizing. A source
+    // recipe the over-cap retry takes is main's path, not this one.
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+    const retainSourceRow = QueryRuntime.prototype.retainSourceRow;
+    vi.spyOn(QueryRuntime.prototype, "retainSourceRow").mockImplementation(function (
+      this: QueryRuntime,
+      ...args: Parameters<QueryRuntime["retainSourceRow"]>
+    ) {
+      const outcome = retainSourceRow.apply(this, args);
+      const note = (done: boolean) => {
+        if (done && holdings.on) holdings.retained = true;
+        return done;
+      };
+      return outcome instanceof Promise ? outcome.then(note) : note(outcome);
+    });
     const owner = await publicOwner({ capBytes: cap * MiB });
     const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     const governor = owner.core.harness.governor;
@@ -206,9 +223,11 @@ it.each(cases)(
       for (const read of reads) {
         const derived = need(read.rowBytes);
         const capacity = governor.usableCapacity(true);
+        query = new WeakSet();
         holdings.on = true;
         holdings.current = 0;
         holdings.peak = 0;
+        holdings.retained = false;
         const outcome = await db.query(read.sql).then(
           (result) =>
             read.unordered === true
@@ -254,20 +273,23 @@ it.each(cases)(
           expect(refused.bytes, "a refusal only above the cap").toBeGreaterThan(refused.capacity);
         } else expect(outcome).toEqual(read.expected);
         // Named remaining terms (Limits), not a blanket allowance:
-        // - a memtable read that fit without the over-cap retry funds the resident envelope of a
-        //   publication that may happen first (`MEMORY_READ_RESIDENT_BYTES`; fix 4 retains the
-        //   chunk instead);
-        // - a query that fits keeps its result step's source envelope, four copies of the row's
-        //   values (fix 2 applies over the cap only, so fitting queries size as before);
         // - a stored read bound counts a selected large value four times, its fetch allocates two
-        //   (`2 x` that value; the stored selected-value factor, a follow-up).
+        //   (`2 x` that value; the stored selected-value factor, a follow-up);
+        // - a memtable read that retained its row's chunk has none: it takes the emitted-row
+        //   result sizing (#82 review, P2: it kept four copies of the row, 23.5 MB for a 3 MiB
+        //   value at 64 MiB, where main held 12.0 MB). One that did not (a flush published the
+        //   row before the read, or the recipe's grant was not there at once: retention is
+        //   opportunistic) takes main's path and main's terms: its chunk's publication worst
+        //   case and its result step's source envelope, four copies of the row's values.
         const allowed =
           derived +
           (stored === true
             ? read.rowBytes === row
               ? 2 * width
               : 0
-            : MEMORY_READ_RESIDENT_BYTES + 4 * read.rowBytes);
+            : retained()
+              ? 0
+              : MEMORY_READ_RESIDENT_BYTES + 4 * read.rowBytes);
         if (read.byKey === true && Array.isArray(outcome)) {
           expect(holdings.peak, `${read.sql}: its holdings were measured`).toBeGreaterThan(0);
           expect(holdings.peak, `${read.sql}: holds no more than its need`).toBeLessThanOrEqual(
@@ -276,6 +298,7 @@ it.each(cases)(
         }
       }
     } finally {
+      vi.restoreAllMocks();
       await db.close();
       await owner.close();
       Governor.observeHoldings = null;

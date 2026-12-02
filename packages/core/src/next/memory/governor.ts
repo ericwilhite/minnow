@@ -3993,9 +3993,15 @@ export class Governor implements MemoryGovernor {
     this.assertMutable();
     if (!this.#caches.includes(cache)) this.#caches.push(cache);
     if (!this.#cacheHeld.has(cache)) this.#cacheHeld.set(cache, 0);
-    const held = (bytes: number) =>
-      this.#cacheHeld.set(cache, (this.#cacheHeld.get(cache) ?? 0) + bytes);
     let active = true;
+    const held = (bytes: number): void => {
+      const now = (this.#cacheHeld.get(cache) ?? 0) + bytes;
+      // An unregistered cache leaves the table once it holds nothing (#82 round 3 review: every
+      // query's root cache stayed, and with it the query's preparation governor, for the
+      // governor's whole life).
+      if (!active && now === 0) this.#cacheHeld.delete(cache);
+      else this.#cacheHeld.set(cache, now);
+    };
     return {
       takeFrom: (source: unknown, bytes: number): boolean => {
         this.assertMutable();
