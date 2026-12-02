@@ -291,10 +291,18 @@ class Resources {
   }
 }
 
+/**
+ * Test seam: true sizes an over-cap query as main did, one-row scan batches before retention and
+ * no ladder (`sizeSources`), the strategy the ladder must not make refuse more
+ * (testing/scan-batch-ladder.test.ts).
+ */
+export const SCAN_LADDER = { oneRowFirst: false };
+
 /** Validate kernels with small compiler scratch, never constructing breaker pools or grants.
  * Kernel buffers are affine in capacity at multiples of 32 (validity words and power-of-two
  * decimal scratch included). Two small probes retain the fixed term and measure the per-row
  * term; execution still allocates its real buffers only from the admitted grant. */
+
 export function measureCompilerBuffers<T>(
   plan: { readonly parameters: PhysicalPlan["parameters"]; readonly resolveCall: CallResolver },
   input: readonly PhysicalType[],
@@ -1725,6 +1733,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     ? (owner?.terminalBatchTarget(2 * target) ?? target)
                     : target,
                   boundedMemory: true,
+                  ...(batchRows === undefined ? {} : { spanRows: batchRows }),
                   ...(pageConsumer === undefined ? {} : { pageConsumer }),
                   readWindowBytes: terminalFull ? runtime.sourceWindow(rel.id) : 0,
                   ...(output === undefined
@@ -4446,7 +4455,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const fixedMinimums = entries.map((entry) => entry.minimum);
       let windows = true,
         resultSizing = false,
-        retainTried = false;
+        retainTried = false,
+        // Each aggregate input column's largest value, measured once the query was over its cap
+        // (`boundedSourceRows`), with or without a batch bound: a later phase (an aggregate's
+        // restore) is sized by it, not the worst case (#85 review, P1: retention fitted the first
+        // phase with the ordinary batch, and the restore then asked 30,859,876 B of 25,165,824).
+        rowFacts = false;
       // The rows a bounded scan's batch may hold (null: the ordinary batch). An over-cap minimum
       // halves it, down to the largest batch that fits (the ladder below).
       let scanRows: number | null = null;
@@ -4532,7 +4546,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             const segments = selection(found ?? undefined);
             const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined));
             bounds.set(source.id, bound);
-            if (bound.batchRows !== undefined) {
+            if (bound.batchRows !== undefined || rowFacts) {
               if (boundedColumns === null) {
                 boundedColumns = new Map();
                 for (const planner of aggregatePlanners.values())
@@ -4763,11 +4777,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         // cap for a 1M-row GROUP BY over a text column), so only retention lowers it. A batch of
         // one row instead made that query 1,000,000 batches: 272 aggregate passes, 812 MB
         // re-spilled and 137 s, against 1.6 s for the same rows stored (#spill-perf).
+        const ladder =
+          overCap && scanRows !== 1 && sources.some((source) => boundedScans.has(source.id));
+        if (SCAN_LADDER.oneRowFirst && ladder) {
+          scanRows = 1;
+          windows = false;
+          continue;
+        }
         if (overCap && !retainTried && !(fallback !== null && aggregatePlanners.size === 0)) {
           retainTried = true;
+          rowFacts = true;
           if (yield* readValue(runtime.retryResidentSources(sources))) continue;
         }
-        if (overCap && scanRows !== 1 && sources.some((source) => boundedScans.has(source.id))) {
+        if (ladder) {
           // No producer is open. Shrink the real read step before declaring its complete
           // minimum irreducible: interval-wide multi-blob payloads need not coexist. A ladder:
           // each step halves the batch's rows, so the scan keeps the largest batch that fits,

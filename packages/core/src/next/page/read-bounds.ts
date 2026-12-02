@@ -707,17 +707,19 @@ export function boundSource(
                     let large = 0;
                     const batch = source.batchRows;
                     if (batch !== undefined && batch < to - from) {
-                      // A sliding sum over the last `batch` rows (one row: each row's own).
-                      const window = new Float64Array(batch);
+                      // A sliding sum over the last `batch` physical rows (one row: each row's
+                      // own): the scan's batch spans at most that many (exec/table-scan.ts
+                      // `spanRows`), live or not. The row leaving the window is read again, not
+                      // kept: no array (#85 review, P2: a 1,024-row window was 8 KB the sizing
+                      // grant never saw).
+                      const rowBytes = (row: number) =>
+                        picked !== null && !picked.includes(row)
+                          ? 0
+                          : reader.largeValueBytes(row, row + 1);
                       let sum = 0;
                       for (let row = from; row < to; row++) {
-                        const bytes =
-                          picked !== null && !picked.includes(row)
-                            ? 0
-                            : reader.largeValueBytes(row, row + 1);
-                        const slot = (row - from) % batch;
-                        sum += bytes - (window[slot] ?? 0);
-                        window[slot] = bytes;
+                        sum += rowBytes(row);
+                        if (row - from >= batch) sum -= rowBytes(row - batch);
                         large = Math.max(large, sum);
                         if ((row & 1023) === 0) {
                           const pause = pauseIfDue(task);

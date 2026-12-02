@@ -249,6 +249,14 @@ export interface TableScanOptions {
    * payload decode; predicates/deletions inspect vectorized ranges first. Zero ends the source.
    * Update between batches. A breaker or separate filter starts a new domain. Default: full batches. */
   readonly rowsNeeded?: () => number;
+  /**
+   * The most physical rows of a group one batch may span, deleted or filtered rows included: the
+   * sizing that bounded the scan's batch (page/read-bounds.ts `batchRows`) bounds the large values
+   * of that many consecutive rows. A gather takes only the positions within it of its first, and
+   * a dense decode only a range that short (#85 review, P1: eight live rows three apart gathered
+   * 544,009 B of values the bound had sized at 204,004 B, and the read was denied untyped).
+   */
+  readonly spanRows?: number;
   /** Synchronous work between the scan's task yields (default `YIELD_INTERVAL_MS`). */
   readonly yieldIntervalMs?: number;
   /** The clock in ms (default `performance.now`); injectable for tests. */
@@ -579,6 +587,22 @@ export class TableScan implements BatchSource {
     this.stats.yields += 1;
     yield* this.#wait(yieldTask());
     afterYield(this.#clock);
+  }
+
+  /** The first `take` positions' longest prefix within `spanRows` physical rows (at least one). */
+  #withinSpan(positions: ArrayLike<number>, take: number): number {
+    const limit = this.#options.spanRows;
+    if (limit === undefined || take <= 1) return take;
+    const end = (positions[0] ?? 0) + limit;
+    let lo = 1,
+      hi = take;
+    // The first index at or past `end` (positions ascend).
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if ((positions[mid] ?? 0) >= end) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
   }
 
   #rowsNeeded(): number {
@@ -1366,7 +1390,11 @@ export class TableScan implements BatchSource {
     const fresh = group.fresh;
     group.fresh = false;
     const wanted = this.#rowsNeeded();
-    let dense = fresh && count >= span * DENSE_SELECTION && count <= wanted;
+    let dense =
+      fresh &&
+      count >= span * DENSE_SELECTION &&
+      count <= wanted &&
+      span <= (this.#options.spanRows ?? Infinity);
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
@@ -1395,7 +1423,10 @@ export class TableScan implements BatchSource {
       this.stats.denseBatches += 1;
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
-    let take = this.#residual === null ? Math.min(count, wanted) : count;
+    let take = this.#withinSpan(
+      positions,
+      this.#residual === null ? Math.min(count, wanted) : count,
+    );
     yield* this.#loadPages(group, specForRows(positions, take));
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
     // grant (halving until it holds the prefix's working set, or one row under a loan).
@@ -1453,7 +1484,11 @@ export class TableScan implements BatchSource {
     const fresh = group.fresh;
     group.fresh = false;
     const wanted = this.#rowsNeeded();
-    let dense = fresh && count >= span * DENSE_SELECTION && count <= wanted;
+    let dense =
+      fresh &&
+      count >= span * DENSE_SELECTION &&
+      count <= wanted &&
+      span <= (this.#options.spanRows ?? Infinity);
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
@@ -1487,7 +1522,10 @@ export class TableScan implements BatchSource {
       this.stats.denseBatches += 1;
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
-    let take = this.#residual === null ? Math.min(count, wanted) : count;
+    let take = this.#withinSpan(
+      positions,
+      this.#residual === null ? Math.min(count, wanted) : count,
+    );
     yield* this.#loadPages(group, specForRows(positions, take));
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
     // grant (halving until it holds the prefix's working set, or one row under a loan).

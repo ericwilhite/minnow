@@ -169,6 +169,10 @@ conservative byte target. LIMIT and column widths choose real bounded read batch
 measured oversized values still determine the required progress space. A one-row sort loan
 retries one row before requesting another step. When a query's minimum does not fit its cap,
 it first keeps rows still in memory where they are, then halves the batch of each unfiltered
-scan (1,024 rows, then 512, and so on) and runs at the first size that fits. It is refused only
-when a single row does not fit. These internal 1.0 paths remain unpublished;
+scan (1,024 rows, then 512, and so on) and runs at the first size that fits. A batch never spans
+more stored rows than its size, deleted rows included, so the largest values its size was planned
+for are the most it reads. Once over its cap, the query also measures the largest value of each
+column an aggregate keeps, so an aggregate that spills restores within that, not a worst case. A
+query that fits this way can still be refused later, for example while an aggregate restores what
+it spilled, but only where one-row batches would be refused too. These internal 1.0 paths remain unpublished;
 released 0.x execution behavior is unchanged.

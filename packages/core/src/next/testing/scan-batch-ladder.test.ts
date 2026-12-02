@@ -20,8 +20,11 @@ import fc from "fast-check";
 import { afterAll, expect, it, vi } from "vitest";
 import { createReach, SCAN_BATCH_LADDER_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { SCAN_LADDER } from "../exec/plan.js";
 import { QueryRuntime } from "../exec/run.js";
-import { Governor } from "../memory/governor.js";
+import { TableScan } from "../exec/table-scan.js";
+import { Governor, type Grant } from "../memory/governor.js";
+import { ChunkReader } from "../page/reader.js";
 import type { ReadBound } from "../page/read-bounds.js";
 import { BATCH_ROWS } from "../vector/vector.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -38,15 +41,34 @@ interface Case {
   readonly stored: boolean;
   readonly rows: number;
   readonly query: "group" | "distinct" | "order";
+  /**
+   * The text widths along the table: every row `width` wide; the first 210 rows short and the rest
+   * wide (a source whose width changes within it); or every third row wide and the rows between
+   * deleted after they are written (live rows physically apart); or NULL groups and values
+   * among mixed widths (a few of 120 KB, every fifth of 68 KB, the rest 800 B), one row then
+   * updated and restored (the #85 review's restore dataset).
+   */
+  readonly shape: "uniform" | "skew" | "sparse" | "mixed";
+  /**
+   * Another holder keeps two thirds of the cap while the query is sized and lets go as it
+   * reserves: the batch is sized small, and the scan's byte target is not (the #85 review's
+   * finding 1 at 24 MiB with 8 MiB free).
+   */
+  readonly peer: boolean;
 }
 
 const caseArb: fc.Arbitrary<Case> = fc.record({
   capMiB: fc.constantFrom(6, 8, 12, 16, 24),
   width: fc.constantFrom(200, 20_000, 100_000),
   stored: fc.boolean(),
-  rows: fc.constantFrom(200, 400),
+  rows: fc.constantFrom(128, 200, 400),
   query: fc.constantFrom<Case["query"]>("group", "distinct", "order"),
+  shape: fc.constantFrom<Case["shape"]>("uniform", "skew", "sparse", "mixed"),
+  peer: fc.boolean(),
 });
+
+const widthOf = (c: Case, i: number) =>
+  c.shape === "uniform" || (c.shape === "skew" ? i >= 210 : i % 3 === 0) ? c.width : 8;
 
 const QUERIES: Record<Case["query"], string> = {
   group: "SELECT g, max(s) AS m, count(*) AS n FROM t GROUP BY g",
@@ -64,16 +86,30 @@ async function run(c: Case, reachIt: boolean): Promise<void> {
     await core.writeBatch(
       "insertBatch",
       "t",
-      Array.from({ length: c.rows }, (_, i) => ({
-        id: i,
-        g: i % 37,
-        s: "v".repeat(c.width) + String(i % 101),
-      })),
+      Array.from({ length: c.rows }, (_, i) =>
+        c.shape === "mixed"
+          ? {
+              id: i,
+              g: i % 11 === 0 ? null : i % 7,
+              s:
+                i % 13 === 0
+                  ? null
+                  : String.fromCharCode(97 + (i % 5)).repeat(
+                      i >= 31 && i <= 34 ? 120_000 : i % 5 === 0 ? 68_000 : 800,
+                    ),
+            }
+          : { id: i, g: i % 37, s: "v".repeat(widthOf(c, i)) + String(i % 101) },
+      ),
     );
     if (c.stored) {
       await core.harness.path.recycleLog();
       await core.harness.path.quiesce();
     }
+    if (c.shape === "mixed") {
+      await core.execute("UPDATE t SET g = 9 WHERE id = 1");
+      await core.execute("UPDATE t SET g = 1 WHERE id = 1");
+    }
+    if (c.shape === "sparse") await core.execute("DELETE FROM t WHERE id % 3 <> 0");
     const expected = await core.execute(QUERIES[c.query]);
     const governor = new Governor(c.capMiB << 20);
     // Each sizing pass's bound for the scan, and whether resident sources were retained.
@@ -84,7 +120,23 @@ async function run(c: Case, reachIt: boolean): Promise<void> {
     /* eslint-disable @typescript-eslint/unbound-method -- restored below */
     const sourceBounds = QueryRuntime.prototype.sourceBounds;
     const retry = QueryRuntime.prototype.retryResidentSources;
+    const scanNext = TableScan.prototype.next;
+    const reserve = QueryRuntime.prototype.reserve;
+    const loadValuesOf = ChunkReader.prototype.loadValuesOf;
     /* eslint-enable @typescript-eslint/unbound-method */
+    // Every batch the capped query's scan emits: its rows (#85 review, P2: a lower bound on the
+    // batch count let single batches past the bound).
+    const batches: number[] = [];
+    let capped = false;
+    vi.spyOn(TableScan.prototype, "next").mockImplementation(function (this: TableScan) {
+      const item = scanNext.call(this);
+      const note = (value: Awaited<typeof item>) => {
+        if (capped && value !== null)
+          batches.push(value.batch.selection?.count ?? value.batch.length);
+        return value;
+      };
+      return item instanceof Promise ? item.then(note) : note(item);
+    });
     vi.spyOn(QueryRuntime.prototype, "sourceBounds").mockImplementation(function (
       this: QueryRuntime,
       bounds: ReadonlyMap<number, ReadBound>,
@@ -94,6 +146,7 @@ async function run(c: Case, reachIt: boolean): Promise<void> {
           (bound) => bound.batchRows !== 1 || bounds.size === 1,
         );
         passes.push(scan?.batchRows ?? null);
+        ioBound = scan?.batchRows === undefined ? Infinity : scan.io;
         events.push("pass");
       }
       sourceBounds.call(this, bounds);
@@ -116,14 +169,49 @@ async function run(c: Case, reachIt: boolean): Promise<void> {
       const prepared = prepare(plan);
       return { ...prepared, execute: (request) => prepared.execute({ ...request, governor }) };
     });
+    // The large values one load brings in, against the sizing's I/O bound for the scan (a gather
+    // of live rows apart loaded more than the bound sized: #85 review, P1).
+    let ioBound = Infinity,
+      loaded = 0;
+    vi.spyOn(ChunkReader.prototype, "loadValuesOf").mockImplementation(function (
+      this: ChunkReader,
+      rows,
+      start = 0,
+      end = rows.length,
+    ) {
+      if (capped) loaded = Math.max(loaded, this.largeValueBytesOf(rows, start, end));
+      return loadValuesOf.call(this, rows, start, end);
+    });
+    let peer: Grant | null = null;
+    if (c.peer) {
+      const bytes = governor.capBytes - Math.floor(governor.capBytes / 3);
+      peer = await governor.admit({
+        label: "another holder",
+        minimumBytes: bytes,
+        spillable: false,
+      });
+      vi.spyOn(QueryRuntime.prototype, "reserve").mockImplementation(function (
+        this: QueryRuntime,
+        ...args: Parameters<QueryRuntime["reserve"]>
+      ) {
+        peer?.close();
+        peer = null;
+        return reserve.apply(this, args);
+      });
+    }
     let outcome: unknown;
+    capped = true;
     try {
       outcome = await core.execute(QUERIES[c.query]);
     } catch (error) {
       outcome = error;
     } finally {
       vi.restoreAllMocks();
+      peer?.close();
     }
+    expect(loaded, "a load's large values within the sizing's I/O bound").toBeLessThanOrEqual(
+      ioBound,
+    );
     // A ladder: from the ordinary batch, each laddered step is half the one before.
     const steps = passes.filter((rows): rows is number => rows !== null);
     // The first step halves the ordinary batch: never straight to one row (main's cliff).
@@ -152,13 +240,37 @@ async function run(c: Case, reachIt: boolean): Promise<void> {
       expect(outcome).toMatchObject({ sqlState: "53200" });
       if (steps.at(-1) === 1) {
         if (reachIt) reach.reach("refused after one row");
-      } else
-        // Sized within the cap, then refused for the execution's fixed buffers, which no batch
-        // size changes (as on main: 7,874,980 B at 6 MiB whatever the batch).
+      } else {
+        // Sized within the cap, then refused later (the execution's fixed buffers, a restore
+        // phase): only if main's strategy, one-row batches before retention, is refused too. A
+        // batch size that changes it is the ladder's to find (#85 review, P1: retention fitted
+        // the first phase with the ordinary batch, and the restore then asked 30,859,876 B of
+        // 25,165,824 where main's one-row batches returned every group).
+        const control = new Governor(c.capMiB << 20);
+        vi.spyOn(core.executor, "prepare").mockImplementation((plan) => {
+          const prepared = prepare(plan);
+          return {
+            ...prepared,
+            execute: (request) => prepared.execute({ ...request, governor: control }),
+          };
+        });
+        SCAN_LADDER.oneRowFirst = true;
+        let main: unknown = null;
+        try {
+          await core.execute(QUERIES[c.query]);
+        } catch (error) {
+          main = error;
+        } finally {
+          SCAN_LADDER.oneRowFirst = false;
+          vi.restoreAllMocks();
+        }
         expect(
-          outcome.message,
-          `refused before the one-row step: ${JSON.stringify(passes)}`,
-        ).toMatch(/fixed-buffers/);
+          main,
+          `refused where one-row batches are not: ${JSON.stringify(passes)}`,
+        ).toMatchObject({ sqlState: "53200" });
+        expect(control.usedBytes).toBe(0);
+        if (reachIt) reach.reach("refused where one-row batches are too");
+      }
     } else {
       const result = outcome as Awaited<ReturnType<StorageCore["execute"]>>;
       if (
@@ -173,14 +285,17 @@ async function run(c: Case, reachIt: boolean): Promise<void> {
       );
       const last = passes.at(-1) ?? null;
       // The scan ran at that bound: no batch above it (the executor enforces the row bound).
-      const scan = core.lastProfile?.operators.find((operator) => operator.relId === 1);
-      if (last !== null && scan !== undefined)
-        expect(scan.batchesOut, `batches of at most ${String(last)} rows`).toBeGreaterThanOrEqual(
-          Math.ceil(scan.rowsOut / last),
-        );
+      if (last !== null) {
+        const largest = Math.max(0, ...batches);
+        expect(largest, `every batch within ${String(last)} rows`).toBeLessThanOrEqual(last);
+        if (reachIt && c.shape === "skew" && last > 1 && largest === last)
+          reach.reach("a skewed source's batch at its bound");
+      }
       if (reachIt) {
         if (last === null) reach.reach("ordinary batch");
         else if (last > 1) reach.reach("a laddered batch size");
+        if (c.shape === "sparse" && c.stored && last !== null && last > 1)
+          reach.reach("live rows apart under a laddered batch");
       }
     }
     expect(governor.peakBytes, "peak within the cap").toBeLessThanOrEqual(governor.capBytes);
@@ -207,11 +322,115 @@ for (const seed of seedsFor("next-scan-batch-ladder", [0x1add, 0x1ade]))
         numRuns: 16,
         endOnFailure: true,
         examples: [
-          [{ capMiB: 8, width: 100_000, stored: true, rows: 400, query: "group" }],
-          [{ capMiB: 16, width: 100_000, stored: true, rows: 400, query: "group" }],
-          [{ capMiB: 8, width: 100_000, stored: false, rows: 400, query: "group" }],
-          [{ capMiB: 8, width: 2_000, stored: false, rows: 400, query: "group" }],
-          [{ capMiB: 6, width: 20_000, stored: true, rows: 400, query: "group" }],
+          [
+            {
+              capMiB: 8,
+              width: 100_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "uniform",
+            },
+          ],
+          [
+            {
+              capMiB: 16,
+              width: 100_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "uniform",
+            },
+          ],
+          [
+            {
+              capMiB: 8,
+              width: 100_000,
+              stored: false,
+              rows: 400,
+              query: "group",
+              shape: "uniform",
+            },
+          ],
+          [
+            {
+              capMiB: 8,
+              width: 2_000,
+              stored: false,
+              rows: 400,
+              query: "group",
+              shape: "uniform",
+              peer: false,
+            },
+          ],
+          [
+            {
+              capMiB: 6,
+              width: 20_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "uniform",
+              peer: false,
+            },
+          ],
+          // #85 review: live rows three apart (P1), and a width change within the source (P2).
+          [
+            {
+              capMiB: 6,
+              width: 68_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "sparse",
+              peer: false,
+            },
+          ],
+          [
+            {
+              capMiB: 24,
+              width: 68_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "sparse",
+              peer: true,
+            },
+          ],
+          [
+            {
+              capMiB: 8,
+              width: 100_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "skew",
+              peer: false,
+            },
+          ],
+          [
+            {
+              capMiB: 8,
+              width: 100_000,
+              stored: true,
+              rows: 400,
+              query: "group",
+              shape: "skew",
+              peer: false,
+            },
+          ],
+          // #85 review, finding 2: the restore dataset at 24 MiB.
+          [
+            {
+              capMiB: 24,
+              width: 800,
+              stored: true,
+              rows: 128,
+              query: "group",
+              shape: "mixed",
+              peer: false,
+            },
+          ],
         ],
       },
     );
