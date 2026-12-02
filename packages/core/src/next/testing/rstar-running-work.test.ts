@@ -13,7 +13,7 @@
  * (`tuning.flushMetadataBytes`) that cannot fit beside the statement's memory.
  */
 import { afterEach, expect, it } from "vitest";
-import { Governor, type Grant } from "../memory/governor.js";
+import { Governor, GovernorStallError, type Grant } from "../memory/governor.js";
 import { WriteCredits } from "../write/credits.js";
 import {
   autocommit,
@@ -110,31 +110,29 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
         spillable: false,
       }),
     );
-    // A flush starts and, writing its groups, waits in the governor for 14 MiB of metadata (more
-    // than the writer's idle credit, and more than the statement leaves).
+    // The statement takes the writer turn at once: no other writer holds it.
+    const begun = await within(path.begin(), 1_000);
+    if (begun === PENDING) throw new Error("the writer turn is not free at once");
+    const tx = begun;
+    const statement = tx.statement({ rules });
+    // The statement's rows freeze the live memtable of committed rows, so its flush starts and,
+    // writing its groups, waits in the governor for 14 MiB of metadata (more than the writer's
+    // idle credit, and more than the statement leaves). (The flush was started by autocommit
+    // inserts before: each insert's commit then waited for its buffers behind that flush with the
+    // writer turn held, so `begin()` got the turn only once the test-only stall watcher rejected
+    // the commit's wait, and the flush's own wait raced the same watcher: #86 r4 CI.)
     flushExtra = 14 * MiB;
     watching = true;
     for (let k = 0; k < 8 && waits.length === 0; k++) {
-      const wrote = autocommit(path, (s) =>
-        s.table(t).insert(batch(ints([id++]), texts(["f".repeat(1000)])), null),
-      );
-      writes.push(wrote.catch((error: unknown) => error));
-      await within(wrote, 200);
+      const wrote = statement.table(t).insert(batch(ints([id++]), texts(["f".repeat(1000)])), null);
+      writes.push(Promise.resolve(wrote).catch((error: unknown) => error));
+      // One write at a time: a row that waits ends the loop (the expectations below say why).
+      if ((await within(Promise.resolve(wrote), 200)) === PENDING) break;
     }
     flushExtra = 0;
-    console.error(
-      "DBG",
-      JSON.stringify(waits),
-      JSON.stringify(governor.queueLengths),
-      JSON.stringify(path.maintenanceState),
-      governor.usedBytes,
-      JSON.stringify(path.writerHoldings().grants.map((g) => [g.held, g.allocated])),
-    ); // DBG
     expect(waits, "the flush waits in the governor").toContain("complete grow write path metadata");
     expect(path.maintenanceState.flushes, "while writing its groups").toBeGreaterThan(0);
 
-    const tx = await path.begin();
-    const statement = tx.statement({ rules });
     try {
       const lent = statement.writerHoldings();
       if (lent === null) throw new Error("a writable statement holds the writer turn");
@@ -155,23 +153,10 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
       // The merge is the writer's own work, running: what the writer holds is finite.
       expect(await within(request, 500), "beside running work it waits").toBe(PENDING);
       resume.resolve();
-      const resumed = performance.now();
       const decided = await within(request, 3_000);
-      // #86 r4 review: this stalled in CI only (coverage 7/7, Node 22 3/4); the state after the
-      // merge resumes tells whether the merge ended, abandoned, or waited, and when.
-      console.error(
-        "DBG after resume",
-        Math.round(performance.now() - resumed),
-        decided === PENDING ? "pending" : (decided as { name?: string }).name,
-        JSON.stringify(governor.queueLengths),
-        JSON.stringify(path.maintenanceState),
-        JSON.stringify({
-          merges: path.maintenance.merges,
-          mergesAbandoned: path.maintenance.mergesAbandoned,
-          rootCutsDeclined: path.maintenance.rootCutsDeclined,
-        }),
-        governor.usedBytes,
-      ); // DBG
+      expect(decided, "decided by the merge's end, not the stall watcher").not.toBeInstanceOf(
+        GovernorStallError,
+      );
       // The merge ends; its end decides the request again, exactly: the flush, served first,
       // can never be served beside the statement's memory, and nor can anything it asks.
       expect(decided).toMatchObject({
@@ -180,12 +165,15 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
       });
       for (const grant of held.splice(0)) grant.close();
       expect(await within(merge, 5_000), "the merge completes").not.toBe(PENDING);
+      // The statement's rows are written once the flush is served (none ended by the watcher).
+      for (const outcome of await Promise.all(writes))
+        expect(outcome, "the statement's rows").not.toBeInstanceOf(Error);
     } finally {
       statement.rollback();
       tx.rollback();
     }
-    await Promise.all(writes);
     await path.quiesce();
+    // No waiter anywhere was ended by the stall watcher: a stalled flush or merge fails the path.
     expect(path.failure).toBeNull();
   } finally {
     resume.resolve();
