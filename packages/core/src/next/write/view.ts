@@ -863,8 +863,11 @@ export class TableSnapshotImpl implements TableSnapshot {
       this.tableView.memtables[Math.floor(locator / 65536) - this.tableView.groups.count];
     // No memtable there (a stored group), or one already published to a stored group.
     if (memtable?.published !== null) return null;
-    // The retention's control, as main charged it: the wrapper it reads through is the view's.
-    return 8192 + 1024 + this.columns.length * 16;
+    // The retention's control, as main charged it, by the memtable's physical columns (one chunk
+    // reference each), which a catalog-only ALTER leaves as they were (#82 round 7 review, P3:
+    // 1,278 of 1,280 columns dropped, a point recipe charged 9,248 B kept 13,432 B). The wrapper
+    // it reads through is the view's.
+    return 8192 + 1024 + memtable.columns.length * 16;
   }
 
   /**
@@ -929,15 +932,20 @@ export class TableSnapshotImpl implements TableSnapshot {
         locator % 65536 >= target.rowCount)
     )
       throw new RangeError("Invalid source-recipe locator");
+    // Each retained memtable's control and its column references. A point recipe's are the
+    // memtable's physical columns, as `readRecipeBytes` quotes them; the over-cap retry's tails
+    // keep the price it asked for (`QueryRuntime.retryResidentSources`, catalog columns).
     let memory = 0;
     if (target !== null && target !== undefined) {
-      if (target instanceof MemorySegmentImpl) memory = 1;
-    } else for (const segment of memories) if (segment.rowCount > 0) memory++;
+      if (target instanceof MemorySegmentImpl) memory = 1024 + target.memtable.columns.length * 16;
+    } else
+      for (const segment of memories)
+        if (segment.rowCount > 0) memory += 1024 + this.columns.length * 16;
     if (memory === 0 || (total !== 1 && options === undefined)) return null;
     // A source may contain stored groups and several small native tails. Retain
     // only each tail's existing single chunk, all still charged to the write owner.
     // The query prepays every retained-column reference, replacement and close token.
-    const bytes = options ? 8192 + memory * (1024 + this.columns.length * 16) : 0;
+    const bytes = options ? 8192 + memory : 0;
     if (bytes > 0 && !options?.budget.allocate(bytes)) return null;
     const chosen: readonly Segment[] =
       target !== null && target !== undefined ? [target] : memories;

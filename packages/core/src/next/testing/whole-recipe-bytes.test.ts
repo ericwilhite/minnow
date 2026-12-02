@@ -124,3 +124,162 @@ for (const columns of [2, 32, 128])
           await core.close();
         }
       }, 120_000);
+
+/**
+ * A point recipe (`retainSourceRow`, a memtable of more than one chunk or a table of several
+ * segments) keeps a chunk reference per physical column, so it is priced by the memtable's
+ * physical columns, not the catalog's. #82 round 7 review (P3): 1,278 of 1,280 columns dropped by
+ * a catalog-only ALTER, a point recipe charged 9,248 B kept 13,294-13,432 B.
+ */
+it("a point recipe is charged by the memtable's physical columns after catalog-only drops", async () => {
+  const physical = 1280;
+  const names = Array.from({ length: physical - 1 }, (_, i) => `x${String(i)}`);
+  // Two rows a memtable: three rows make two memtable segments, so the key read takes a point
+  // recipe rather than retaining the table whole.
+  // The log is never recycled, so the memtables stay resident through the ALTERs.
+  const core = await new StorageCore(2, { logRecycleBytes: 2 ** 32 }).open();
+  let reader: Snapshot | undefined;
+  try {
+    await core.execute(
+      `CREATE TABLE t(id INT PRIMARY KEY, ${names.map((name) => `${name} INT`).join(", ")})`,
+    );
+    await core.writeBatch(
+      "insertBatch",
+      "t",
+      Array.from({ length: 3 }, (_, id) => ({
+        id,
+        ...Object.fromEntries(names.map((name) => [name, 1])),
+      })),
+    );
+    for (const name of names.slice(1)) await core.execute(`ALTER TABLE t DROP COLUMN ${name}`);
+    reader = core.harness.path.pin();
+    const id = reader.catalog.tableByName("t")?.id;
+    if (id === undefined) throw new Error("table t");
+    const budget = {
+      allocate: () => false,
+      free: () => undefined,
+    } as unknown as TableReadOptions["budget"];
+    const pinned = reader;
+    const points = 512;
+    const views = Array.from({ length: points }, () => pinned.table(id, { budget }));
+    for (const view of views) {
+      if (view instanceof Promise) throw new Error("a resident view");
+      expect(view.columns, "the catalog's columns").toHaveLength(2);
+      expect(view.segmentCount, "segments").toBeGreaterThan(1);
+      const segment = view.segmentAt?.(0);
+      expect(segment?.kind).toBe("memory");
+    }
+    const view = { table: (index: number) => views[index], pages: pinned.pages } as never;
+    const plan = { root: { op: "scan" }, clockSlot: null, parameters: [] } as never;
+    const kept: number[] = [];
+    let held = 0;
+    for (let round = 0; round < 4; round++) {
+      const governor = new Governor(128 << 20);
+      const preparation = new PreparationGovernor(governor);
+      const runtime = new QueryRuntime(
+        plan,
+        { governor, queryId: 1, parameters: [] } as never,
+        view,
+        new AbortController().signal,
+        null,
+        preparation,
+      );
+      const before = await heap();
+      for (let index = 0; index < points; index++) {
+        const installed = runtime.retainSourceRow(index, 0);
+        expect(installed instanceof Promise ? await installed : installed, "a point recipe").toBe(
+          true,
+        );
+      }
+      const during = await heap();
+      held = governor.usedBytes / points;
+      await runtime.close();
+      preparation.close();
+      expect(governor.usedBytes, "every recipe's charge returned").toBe(0);
+      kept.push((during - before) / points);
+    }
+    kept.sort((a, b) => a - b);
+    const median = ((kept[1] ?? 0) + (kept[2] ?? 0)) / 2;
+    const rounds = kept.map((k) => k.toFixed(0)).join(", ");
+    expect(held, `charged at least what one keeps (rounds ${rounds})`).toBeGreaterThanOrEqual(
+      median,
+    );
+  } finally {
+    reader?.release();
+    await core.close();
+  }
+}, 600_000);
+
+/**
+ * One whole recipe in each of many runtimes, as a key read installs it: the runtime's first
+ * recipe allocates its bookkeeping's backing stores, which a runtime sharing 1,024 recipes spreads
+ * thin (`RECIPE_RUNTIME_BYTES`). #82 round 7 review (an earlier reviewer's probe,
+ * `single-runtime-heap`): charged 2,036 B, kept 2,195-2,322 B; published, 4,352 B against 4,369-
+ * 4,391 B.
+ */
+for (const published of [false, true])
+  it(`one whole recipe per runtime (${published ? "published" : "resident"}) is charged what it keeps`, async () => {
+    const core = await new StorageCore(8192).open();
+    const runtimes = 1536;
+    const pins: Snapshot[] = [];
+    try {
+      await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)");
+      await core.writeBatch("insertBatch", "t", [{ id: 1, v: 1 }]);
+      for (let i = 0; i < 4 * runtimes; i++) pins.push(core.harness.path.pin());
+      if (published) {
+        await core.harness.path.recycleLog();
+        await core.harness.path.quiesce();
+      }
+      const id = pins[0]?.catalog.tableByName("t")?.id;
+      if (id === undefined) throw new Error("table t");
+      const budget = {
+        allocate: () => false,
+        free: () => undefined,
+      } as unknown as TableReadOptions["budget"];
+      const plan = { root: { op: "scan" }, clockSlot: null, parameters: [] } as never;
+      const kept: number[] = [];
+      let held = 0;
+      for (let round = 0; round < 4; round++) {
+        const governor = new Governor(128 << 20);
+        const cases = pins.slice(round * runtimes, (round + 1) * runtimes).map((pin, i) => {
+          const table = pin.table(id, { budget });
+          if (table instanceof Promise) throw new Error("a resident view");
+          expect(table.segmentAt?.(0)?.kind).toBe("memory");
+          const preparation = new PreparationGovernor(governor);
+          const runtime = new QueryRuntime(
+            plan,
+            { governor, queryId: i + 1, parameters: [] } as never,
+            { table: () => table, pages: pin.pages } as never,
+            new AbortController().signal,
+            null,
+            preparation,
+          );
+          return { runtime, preparation };
+        });
+        const before = await heap();
+        for (const { runtime } of cases) {
+          const installed = runtime.retryResidentSources([{ tableId: id }]);
+          expect(installed instanceof Promise ? await installed : installed).toBe(true);
+        }
+        const during = await heap();
+        held = governor.usedBytes / runtimes;
+        for (const { runtime, preparation } of cases) {
+          await runtime.close();
+          preparation.close();
+        }
+        expect(governor.usedBytes, "every recipe's charge returned").toBe(0);
+        kept.push((during - before) / runtimes);
+      }
+      kept.sort((a, b) => a - b);
+      const median = ((kept[1] ?? 0) + (kept[2] ?? 0)) / 2;
+      const rounds = kept.map((k) => k.toFixed(0)).join(", ");
+      expect(held, `charged at least what one keeps (rounds ${rounds})`).toBeGreaterThanOrEqual(
+        median,
+      );
+      // Each runtime pays its first recipe's stores: not far above what it keeps.
+      expect(held, `and not far above it (rounds ${rounds})`).toBeLessThanOrEqual(median * 1.25);
+    } finally {
+      for (const pin of pins) pin.release();
+      await core.close();
+    }
+  }, 300_000);

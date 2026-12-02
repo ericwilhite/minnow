@@ -4322,7 +4322,26 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 } else if ("left" in node && "right" in node) {
                   visitRemaining(node.left);
                   if (!state.savedJoins.get(node.id)?.buildComplete) visitRemaining(node.right);
+                } else if (node.op === "recursive") {
+                  // Its tables are read in the later phase too, so their recipes stay (#82 round
+                  // 7 review, P3: left unwalked, a table only a recursive CTE read lost its recipe
+                  // at the phase change). Only `tablesRead`: walked into `remaining`, its inputs'
+                  // entries joined the next phase's reservation and refused reads main served.
+                  readsIn(node.base);
+                  readsIn(node.step);
                 } else if ("input" in node) visitRemaining(node.input);
+              };
+              const readsIn = (node: Rel): void => {
+                if ("tableId" in node && typeof node.tableId === "number")
+                  tablesRead.add(node.tableId);
+                if ("inputs" in node) for (const input of node.inputs) readsIn(input);
+                else if ("left" in node && "right" in node) {
+                  readsIn(node.left);
+                  readsIn(node.right);
+                } else if (node.op === "recursive") {
+                  readsIn(node.base);
+                  readsIn(node.step);
+                } else if ("input" in node) readsIn(node.input);
               };
               visitRemaining(plan.root);
               await runtime.suspendProducer(sink, idle.pool, tablesRead);

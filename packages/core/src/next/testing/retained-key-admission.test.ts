@@ -25,8 +25,9 @@
  * Both sides are funded: main's retry built the table's segment list uncharged before its
  * admission, and retained a one-segment table whole at no charge; here the retry builds no list
  * (`residentSegmentCount`), and a whole one-segment recipe is charged its measured size
- * (`wholeRecipeBytes` and the runtime's `RECIPE_INSTALL_BYTES`, about 2,036 B installed at two
- * columns; #82 round 5 review, P2, and round 6 review, P2). The property compares
+ * (`wholeRecipeBytes` and the runtime's `RECIPE_INSTALL_BYTES`, and for a runtime's first recipe
+ * `RECIPE_RUNTIME_BYTES`: about 2,324 B installed at two columns; #82 round 5 review, P2, round 6
+ * review, P2, and round 8). The property compares
  * funded sizings; matching main's under-count is not the goal (the lead's ruling on #82 round 4).
  * The fanout shape reads twelve one-segment tables in one query, so twelve whole recipes are
  * charged at once, and every recipe asks at least the object floor plus 8 B a column.
@@ -43,7 +44,11 @@ import {
   type MemoryGovernor,
 } from "../memory/governor.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
-import { RECIPE_INSTALL_BYTES, wholeRecipeBytes } from "../access/snapshot.js";
+import {
+  RECIPE_INSTALL_BYTES,
+  RECIPE_RUNTIME_BYTES,
+  wholeRecipeBytes,
+} from "../access/snapshot.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -73,7 +78,8 @@ interface Case {
 }
 
 /** A two-column whole recipe, and a one-memtable point recipe at two columns (exec/run.ts). */
-const WHOLE = wholeRecipeBytes(2) + RECIPE_INSTALL_BYTES;
+/** A key read's whole recipe: its runtime's first. */
+const WHOLE = wholeRecipeBytes(2) + RECIPE_INSTALL_BYTES + RECIPE_RUNTIME_BYTES;
 const POINT = 8192 + 1024 + 2 * 16;
 
 const caseArb: fc.Arbitrary<Case> = fc.record({

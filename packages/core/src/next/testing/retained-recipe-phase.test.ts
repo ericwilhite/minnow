@@ -167,3 +167,78 @@ for (const seed of seedsFor("next-retained-recipe-phase", [0x82c1, 0x82c2]))
       },
     );
   });
+
+/**
+ * A table that only a recursive CTE in a later phase reads is among the tables that phase reads,
+ * so its recipe stays (exec/plan.ts `visitRemaining`). #82 round 7 review (P3): the walk followed
+ * `inputs`, `left`/`right` and `input` only, never a recursive CTE's `base` and `step`. The fix
+ * names the CTE's tables only; the phase's admission entries stay main's (walked into the
+ * remaining relations, the restore was refused at 48-54 MiB where main returned rows).
+ */
+it("a recursive CTE read after the phase change keeps its table's recipe", async () => {
+  const core = await new StorageCore(2).open();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver
+  const suspend = QueryRuntime.prototype.suspendProducer;
+  const phases: Array<ReadonlySet<number>> = [];
+  let governor: Governor | undefined;
+  try {
+    vi.spyOn(QueryRuntime.prototype, "suspendProducer").mockImplementation(async function (
+      this: QueryRuntime,
+      ...args: Parameters<QueryRuntime["suspendProducer"]>
+    ) {
+      phases.push(new Set(args[2] ?? []));
+      return suspend.apply(this, args);
+    });
+    await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)");
+    await core.writeBatch(
+      "insertBatch",
+      "t",
+      Array.from({ length: 2100 }, (_, id) => ({ id, v: id })),
+    );
+    await core.execute("CREATE TABLE u(id INT PRIMARY KEY, v INT)");
+    await core.writeBatch("insertBatch", "u", [
+      { id: 1, v: 5 },
+      { id: 2, v: 7 },
+    ]);
+    const u = core.harness.path.catalog.tableByName("u")?.id;
+    if (u === undefined) throw new Error("table u");
+    const prepare = core.executor.prepare.bind(core.executor);
+    vi.spyOn(core.executor, "prepare").mockImplementation((plan) => {
+      const prepared = prepare(plan);
+      return {
+        ...prepared,
+        execute: (request) =>
+          prepared.execute({ ...request, governor: governor ?? request.governor }),
+      };
+    });
+    const sql =
+      "WITH RECURSIVE r(n) AS (SELECT v FROM u UNION ALL SELECT n + 1 FROM r WHERE n < 9) " +
+      "SELECT MAX(CAST($1 AS TEXT)) AS x FROM t WHERE id IN (2050, 2051) " +
+      "EXCEPT SELECT CAST(n AS TEXT) FROM r";
+    const value = "p".repeat(1 << 20);
+    let changed = 0;
+    for (let mib = 20; mib <= 72; mib += 2) {
+      phases.length = 0;
+      governor = new Governor(mib << 20);
+      let outcome: string;
+      try {
+        const result = await core.execute(sql, [value]);
+        if (result.kind !== "rows" || !("batches" in result)) throw new TypeError("rows");
+        const rows = oracleRows(result);
+        outcome = rows.length === 1 && rows[0]?.x === value ? "the row" : "wrong rows";
+      } catch (error) {
+        outcome = String((error as { sqlState?: string }).sqlState ?? error);
+      }
+      expect(["the row", "53200"], `${String(mib)} MiB`).toContain(outcome);
+      expect(governor.usedBytes, `${String(mib)} MiB: everything returned`).toBe(0);
+      for (const read of phases) {
+        changed++;
+        expect(read.has(u), `${String(mib)} MiB: the CTE's table among a later phase's`).toBe(true);
+      }
+    }
+    expect(changed, "phase changes").toBeGreaterThan(0);
+  } finally {
+    vi.restoreAllMocks();
+    await core.close();
+  }
+});

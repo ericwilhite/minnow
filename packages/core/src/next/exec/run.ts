@@ -7,6 +7,7 @@ import type { Operator } from "./pipeline.js";
 import type { MaybePromise } from "../access/key-index.js";
 import {
   RECIPE_INSTALL_BYTES,
+  RECIPE_RUNTIME_BYTES,
   SnapshotReleasedError,
   wholeRecipeBytes,
 } from "../access/snapshot.js";
@@ -536,16 +537,19 @@ export class QueryRuntime {
    * columns' references, or a published memtable's replacement group) and this runtime's
    * bookkeeping of it (`RECIPE_INSTALL_BYTES`). #82 round 5 review, P2: left uncharged, a 12-table
    * UNION held twelve; round 6, P2: charged 804 B, an installed two-column recipe kept 1,988 B, a
-   * published one 4,325 B. False when the table gives no recipe.
+   * published one 4,325 B; round 8: a runtime's first recipe, `RECIPE_RUNTIME_BYTES` more. False
+   * when the table gives no recipe.
    */
   #retainWhole(tableId: number, table: TableSnapshot): MaybePromise<boolean> {
     const options = {
       label: `query#${String(this.request.queryId)}/source-recipe`,
       // What the recipe keeps (the table's own price: physical columns, or a published
-      // replacement), and what this runtime keeps to hold it (#82 round 6 review, P2).
+      // replacement), and what this runtime keeps to hold it (#82 round 6 review, P2), its first
+      // recipe's backing stores too (`RECIPE_RUNTIME_BYTES`).
       minimumBytes:
         (table.wholeRecipeBytes?.() ?? wholeRecipeBytes(table.columns.length)) +
-        RECIPE_INSTALL_BYTES,
+        RECIPE_INSTALL_BYTES +
+        (this.#sourceRecipes.size === 0 ? RECIPE_RUNTIME_BYTES : 0),
       spillable: false,
     };
     const bind = (grant: Grant): boolean => {

@@ -14,6 +14,7 @@
  * pinned (a transaction's snapshot outlives its statements).
  */
 import { afterEach, expect, it, vi } from "vitest";
+import { PreparationGovernor } from "../exec/preparation.js";
 import { QueryRuntime } from "../exec/run.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -189,3 +190,77 @@ it.each([24, 32, 64])(
     }
   },
 );
+
+/**
+ * Retention is opportunistic: a read retains only when its recipe's grant is there at once
+ * (`tryAdmit`), and never queues for one. #82 round 7 review (P3): the committed suite could not
+ * see a retention that waited (`admit` for the whole or the point recipe); beside a finite
+ * competitor the mutant queued `query#1/source-recipe` (2,036 B whole at the time, 9,248 B point). Law: the
+ * lead's rule on #82 round 6, retention never waits.
+ */
+// One chunk (the whole recipe is tried, then the point recipe) and two chunks (the point recipe).
+it.each([
+  { rows: 1, chunks: "one chunk" },
+  { rows: 2300, chunks: "two chunks" },
+])("declines retention at once beside a competing grant ($chunks)", async ({ rows }) => {
+  const core = await new StorageCore(8192).open();
+  const governor = new Governor(16 << 20);
+  const preparation = new PreparationGovernor(governor);
+  let runtime: QueryRuntime | undefined;
+  let occupied: Grant | undefined;
+  try {
+    await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v INT)");
+    await core.writeBatch(
+      "insertBatch",
+      "t",
+      Array.from({ length: rows }, (_, id) => ({ id, v: id })),
+    );
+    const reader = core.harness.path.pin();
+    try {
+      runtime = new QueryRuntime(
+        { root: { op: "scan" }, parameters: [], clockSlot: null } as never,
+        { governor, parameters: [], queryId: 1 } as never,
+        reader,
+        new AbortController().signal,
+        null,
+        preparation,
+      );
+      // All but 128 B of the usable cap, held by another reader.
+      const bytes = governor.capBytes - governor.reserveBytes - 128;
+      occupied = await governor.admit({
+        label: "other reader",
+        minimumBytes: bytes,
+        spillable: false,
+      });
+      expect(occupied.allocate(bytes)).toBe(true);
+      const queued: string[] = [];
+      for (const target of [preparation, governor] as const) {
+        const admit = target.admit.bind(target);
+        vi.spyOn(target, "admit").mockImplementation((options) => {
+          queued.push(options.label);
+          return admit(options);
+        });
+        const group = target.admitGroup.bind(target);
+        vi.spyOn(target, "admitGroup").mockImplementation((options) => {
+          queued.push(options.label);
+          return group(options);
+        });
+      }
+      const id = reader.catalog.tableByName("t")?.id;
+      if (id === undefined) throw new Error("table t");
+      const result = runtime.retainSourceRow(id, rows - 1);
+      // The competitor leaves only after the read has chosen: a queued retention would be served.
+      occupied.close();
+      expect(result instanceof Promise ? await result : result, "retained").toBe(false);
+      expect(queued, "admissions queued for retention").toEqual([]);
+    } finally {
+      await runtime?.close();
+      reader.release();
+    }
+  } finally {
+    occupied?.close();
+    preparation.close();
+    await core.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+});

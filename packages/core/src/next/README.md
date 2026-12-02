@@ -1793,10 +1793,11 @@ and the owner import it directly.
   retained whole, as the over-cap retry does, its grant charged what the installed recipe keeps:
   the table's price (`TableSnapshot.wholeRecipeBytes`: the memtable's physical columns, or a
   published memtable's replacement group reader) and the runtime's bookkeeping of it
-  (`RECIPE_INSTALL_BYTES`), measured against the live grant by
-  `testing/whole-recipe-bytes.test.ts`. Retention is opportunistic: a read retains only when the
-  grant is there at once (`tryAdmit`), never waits for it, and otherwise takes the path sizing
-  without it takes; a recipe goes at the phase change after the producer that read it
+  (`RECIPE_INSTALL_BYTES`, and `RECIPE_RUNTIME_BYTES` for a runtime's first recipe), measured
+  against the live grant by `testing/whole-recipe-bytes.test.ts`. Retention is opportunistic: a
+  read retains only when the grant is there at once (`tryAdmit`), never waits for it, and
+  otherwise takes the path sizing without it takes; a recipe goes at the phase change after the
+  producer that read it
   (`testing/retained-recipe-phase.test.ts`). `testing/retained-key-admission.test.ts` generates
   table shapes, widths, an unselected wide row in the key's chunk, and queries (keys, spread keys,
   aggregates), bisects the smallest fitting cap with and without up-front retention

@@ -558,6 +558,16 @@ export const PUBLISHED_RECIPE_BYTES = 3120;
  * What a query's runtime keeps for each installed source recipe beside the recipe itself: its
  * grant, the grant's meter, the close wrapper and the runtime's map and set entries (#82 round 6
  * review, P2: 1,988 B installed for a two-column recipe charged 804 B). Measured with V8 over
- * 2,048 installed recipes: about 1,216 B at any column count.
+ * 2,048 installed recipes: about 1,216 B at any column count; charged with 48 B to spare, as the
+ * column price at 128 columns sat within a byte of the measurement (round 8).
  */
-export const RECIPE_INSTALL_BYTES = 1232;
+export const RECIPE_INSTALL_BYTES = 1264;
+
+/**
+ * What a query's runtime keeps beside `RECIPE_INSTALL_BYTES` for its first source recipe: the
+ * first entries of its grant list, recipe map and grant set allocate their backing stores. #82
+ * round 7 review (an earlier reviewer's probe): one whole recipe per runtime kept 2,195-2,322 B for
+ * 2,036 B charged (published, 4,369-4,391 B for 4,352 B); `RECIPE_INSTALL_BYTES` was measured with
+ * 2,048 recipes sharing one runtime. Measured: `testing/whole-recipe-bytes.test.ts`.
+ */
+export const RECIPE_RUNTIME_BYTES = 256;
