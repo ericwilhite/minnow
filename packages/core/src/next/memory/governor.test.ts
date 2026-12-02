@@ -2,6 +2,7 @@
 import { setFlagsFromString } from "node:v8";
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { runInNewContext } from "node:vm";
+import { ownedSignal } from "../signals.js";
 import { describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { VarlenBuilder } from "../vector/varlen.js";
@@ -22,20 +23,23 @@ const settle = async () => {
 };
 
 /** A signal that counts its live abort listeners. */
+/** A caller's signal, and the listeners the engine keeps on it: on its owned signal, where the
+ * engine listens (next/signals.ts; #84 round 3 review: never on the caller's own). */
 function countingSignal() {
   const controller = new AbortController();
   let live = 0;
   const signal = controller.signal;
-  const add = signal.addEventListener.bind(signal);
-  const remove = signal.removeEventListener.bind(signal);
-  signal.addEventListener = ((...args: Parameters<typeof add>) => {
+  const owned = ownedSignal(signal);
+  const add = owned.addEventListener.bind(owned);
+  const remove = owned.removeEventListener.bind(owned);
+  owned.addEventListener = ((...args: Parameters<typeof add>) => {
     live += 1;
     add(...args);
-  }) as typeof signal.addEventListener;
-  signal.removeEventListener = ((...args: Parameters<typeof remove>) => {
+  }) as typeof owned.addEventListener;
+  owned.removeEventListener = ((...args: Parameters<typeof remove>) => {
     live -= 1;
     remove(...args);
-  }) as typeof signal.removeEventListener;
+  }) as typeof owned.removeEventListener;
   return { controller, signal, live: () => live };
 }
 

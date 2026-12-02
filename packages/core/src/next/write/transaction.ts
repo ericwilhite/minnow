@@ -1,3 +1,4 @@
+import { sharedSignal } from "../signals.js";
 import { captureRekey, LIVE_REKEY_TRANSACTION_BYTES } from "./live-rekeys.js";
 import type { RekeyEffect } from "../access/changes.js";
 import { ftsMutationScan } from "./fts-undo.js";
@@ -960,9 +961,12 @@ export class StatementImpl implements Statement {
     const signals = [this.#signal, this.waitSignal].filter(
       (signal): signal is AbortSignal => signal !== undefined && signal !== null,
     );
-    const [only] = signals;
-    const signal =
-      only === undefined ? undefined : signals.length === 1 ? only : AbortSignal.any(signals);
+    const [only, second] = signals;
+    let signal = only;
+    // One composite per pair of the statement's signals, not one per write step, for every
+    // pair (next/signals.ts `sharedSignal`; it cached only the last pair, so alternating
+    // executors composed again on every switch).
+    if (only !== undefined && second !== undefined) signal = sharedSignal([only, second]);
     if (holdings === undefined && signal === undefined) return undefined;
     return {
       ...(holdings === undefined ? {} : { holdings }),

@@ -10,6 +10,7 @@
  *   whose lock is stolen closes its handles at once (`InvalidStateError` afterwards).
  * - There is no scratch space: spill stays in memory (ruling on B1's open questions).
  */
+import { followAbort } from "../signals.js";
 import {
   OwnershipLostError,
   type AcquireOptions,
@@ -102,13 +103,19 @@ class MemoryLease implements OwnerLease {
   readonly epoch: number;
   readonly files: FileSet;
   readonly #lock: HeldLock;
+  /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
+   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
+  /** Removes the loss listener: a provider may keep its loss signal alive after a voluntary
+   * release, and the listener would keep this closed lease reachable (#84 round 5 review, P2). */
+  readonly #unwatch: () => void;
 
   constructor(lock: HeldLock, files: FileSet, epoch: number) {
     this.#lock = lock;
     this.files = files;
     this.epoch = epoch;
-    lock.lost.addEventListener("abort", () => {
+    this.#unwatch = followAbort(lock.lost, () => {
       this.#lose();
     });
   }
@@ -135,6 +142,7 @@ class MemoryLease implements OwnerLease {
   }
 
   async release(): Promise<void> {
+    this.#unwatch();
     this.#lose();
     this.#lock.release();
   }

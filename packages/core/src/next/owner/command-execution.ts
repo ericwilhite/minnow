@@ -1,6 +1,7 @@
 /** Native command boundary over the root's paid registries. The action executor owns
  * complete child input capture and writes; this boundary owns incremental checkpoints.
  * This wiring alone neither supplies a compiled body host nor enables SQL firing. */
+import { ownedController, ownedSignal } from "../signals.js";
 import type {
   CommandToken,
   NativeCommandBoundary,
@@ -89,7 +90,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
     if (!scope.charge.allocate(this.#bytes))
       throw new RangeError("Native execution must be admitted");
     try {
-      this.#stop = new AbortController();
+      this.#stop = ownedController();
       // At most three serial body frames: one action and its incremental check per frame,
       // plus the single image helper. No task/descriptor collection grows with row count.
       this.#jobs = Array.from({ length: 2 * scope.frames + 2 }, () => null);
@@ -118,7 +119,7 @@ export class NativeCommandExecution implements NativeCommandBoundary {
     if (at < 0) invalid();
     const stop = this.#stop ?? invalid(),
       rootSignal = this.scope.signal,
-      operation = new AbortController(),
+      operation = ownedController(),
       combined = operation.signal;
     const rootAbort = () => operation.abort(rootSignal.reason as unknown),
       callerAbort = () => {
@@ -127,9 +128,10 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         this.scope.abortRoot(reason);
       },
       closeAbort = () => operation.abort(stop.signal.reason as unknown);
-    rootSignal.addEventListener("abort", rootAbort, { once: true });
-    if (signal !== rootSignal) signal.addEventListener("abort", callerAbort, { once: true });
-    stop.signal.addEventListener("abort", closeAbort, { once: true });
+    ownedSignal(rootSignal).addEventListener("abort", rootAbort, { once: true });
+    if (signal !== rootSignal)
+      ownedSignal(signal).addEventListener("abort", callerAbort, { once: true });
+    ownedSignal(stop.signal).addEventListener("abort", closeAbort, { once: true });
     if (rootSignal.aborted) rootAbort();
     if (signal.aborted) callerAbort();
     if (stop.signal.aborted) closeAbort();
@@ -146,9 +148,9 @@ export class NativeCommandExecution implements NativeCommandBoundary {
         throw reason;
       });
     const pending = work.finally(() => {
-      rootSignal.removeEventListener("abort", rootAbort);
-      if (signal !== rootSignal) signal.removeEventListener("abort", callerAbort);
-      stop.signal.removeEventListener("abort", closeAbort);
+      ownedSignal(rootSignal).removeEventListener("abort", rootAbort);
+      if (signal !== rootSignal) ownedSignal(signal).removeEventListener("abort", callerAbort);
+      ownedSignal(stop.signal).removeEventListener("abort", closeAbort);
       if (this.#jobs[at] === pending) this.#jobs[at] = null;
     });
     this.#jobs[at] = pending;

@@ -1,5 +1,6 @@
 /** Bounded native index reconstruction. Rows are never collected: one scalar row, a small
  * sorted delta, and online merge levels. FK scratch is private until footer validation. */
+import { ownedController } from "../signals.js";
 import type { CatalogView, ForeignKeyDef, IndexDef, TableDef } from "../access/catalog.js";
 import {
   ReadDeniedError,
@@ -44,7 +45,7 @@ async function* entries(
   const account = new SnapshotAccount(budget);
   account.take(1024);
   try {
-    const signal = work.signal ?? new AbortController().signal;
+    const signal = work.signal ?? ownedController().signal;
     for (const ref of runs) {
       const bytes = rangeRunBytes(ref, 1);
       account.take(bytes);

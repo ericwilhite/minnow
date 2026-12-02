@@ -1,6 +1,7 @@
 /** Bounded external aggregation: sort group keys plus a total input ordinal,
  * then finish one group's transitions. No transition states are merged.
  */
+import { ownedController, ownedOrNone } from "../../signals.js";
 import type { Rel } from "../../ir/ir.js";
 import type { Grant } from "../../memory/governor.js";
 import type { PhysicalType } from "../../types.js";
@@ -82,7 +83,7 @@ export class ExternalAggregateOperator implements Operator {
   readonly #calls: ExternalCall[] = [];
   readonly #ordinal: FlatVector & { data: { layout: "f64"; values: Float64Array } };
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
-  readonly #controller = new AbortController();
+  readonly #controller = ownedController();
   readonly #parentAbort: () => void;
   #nextOrdinal = 0;
   #started = false;
@@ -169,7 +170,7 @@ export class ExternalAggregateOperator implements Operator {
       sink,
     );
     this.#parentAbort = () => this.abort(shared.signal?.reason);
-    shared.signal?.addEventListener("abort", this.#parentAbort, { once: true });
+    ownedOrNone(shared.signal)?.addEventListener("abort", this.#parentAbort, { once: true });
     if (shared.signal?.aborted) this.#parentAbort();
   }
   check(): void {
@@ -284,7 +285,7 @@ export class ExternalAggregateOperator implements Operator {
       this.#pool.free(8 * BATCH_ROWS);
       this.#pool.close();
       this.grants.close();
-      this.shared.signal?.removeEventListener("abort", this.#parentAbort);
+      ownedOrNone(this.shared.signal)?.removeEventListener("abort", this.#parentAbort);
       const errors = all
         .filter((r): r is PromiseRejectedResult => r.status === "rejected")
         .map((r) => r.reason as unknown);

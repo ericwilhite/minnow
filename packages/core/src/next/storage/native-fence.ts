@@ -2,6 +2,7 @@
  * Recovery advances the durable generation rather than stealing an opener's coordination lock.
  * Lock loss notification is an optimization, never the authority for a generation transition.
  */
+import { followAbort, ownedController } from "../signals.js";
 import { OwnerUnresponsiveError, OwnershipLostError } from "./contract.js";
 import {
   DEFAULT_ACQUIRE_TIMEOUT_MS,
@@ -21,9 +22,13 @@ import {
 
 export const PUBLICATION_GATE_TIMEOUT_MS = 1_000;
 export class NativeAuthority implements HeldLock {
-  readonly #lost = new AbortController();
+  readonly #lost = ownedController();
   #current: HeldLock;
   readonly #held = new Set<HeldLock>();
+  /** Removes each held lock's loss listener: a provider may keep its loss signal alive after a
+   * voluntary release (#84 round 5 review, P2: 24 releases left 24 listeners and 24 closed
+   * authorities reachable). */
+  readonly #unwatch = new Map<HeldLock, () => void>();
   #identity: OwnerIdentity;
   #chain: Promise<void> = Promise.resolve();
   constructor(
@@ -47,16 +52,27 @@ export class NativeAuthority implements HeldLock {
     const lost = () => {
       if (this.#current === lock) this.#lost.abort(new OwnershipLostError(this.#identity.epoch));
     };
-    if (lock.lost.aborted) lost();
-    else lock.lost.addEventListener("abort", lost, { once: true });
+    if (lock.lost.aborted) {
+      lost();
+      return;
+    }
+    // On the provider's signal's owned follower: whatever another listener of the provider's
+    // signal does with its event, this one runs (#84 round 4 review).
+    this.#unwatch.set(lock, followAbort(lock.lost, lost));
+  }
+  /** Releases `lock` and stops watching it. */
+  #let(lock: HeldLock): void {
+    this.#unwatch.get(lock)?.();
+    this.#unwatch.delete(lock);
+    lock.release();
+    this.#held.delete(lock);
   }
   guard(): void {
     if (this.lost.aborted) throw new OwnershipLostError(this.#identity.epoch);
   }
   release(): void {
     this.#lost.abort(new OwnershipLostError(this.#identity.epoch));
-    for (const lock of this.#held) lock.release();
-    this.#held.clear();
+    for (const lock of [...this.#held]) this.#let(lock);
   }
   /** One chain per authority, not per session. The caller reserves its own write order first. */
   publication(
@@ -110,8 +126,7 @@ export class NativeAuthority implements HeldLock {
             await advance(expected, next);
             this.guard();
             this.#identity = next;
-            obsolete.release();
-            this.#held.delete(obsolete);
+            this.#let(obsolete);
           } catch (failure) {
             replacement?.release();
             gate.release();

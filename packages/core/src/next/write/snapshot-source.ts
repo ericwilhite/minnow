@@ -1,3 +1,4 @@
+import { ioLink, ownedController, ownedOrNone } from "../signals.js";
 import { SnapshotSourceChangedError } from "../snapshot-errors.js";
 export { SnapshotSourceChangedError };
 /** One load path: immutable exact-offset reads. One-shot producers spool at the owner edge. */
@@ -61,15 +62,21 @@ export class SnapshotSourcePrefix {
     try {
       const scratch = new Uint8Array(size),
         digest = new PrefixDigest();
-      const readSignal = signal ?? new AbortController().signal;
+      const readSignal = signal ?? ownedController().signal;
       for (let offset = 0; offset < this.offset;) {
         readSignal.throwIfAborted();
         const into = scratch.subarray(0, Math.min(size, this.offset - offset));
+        // The source is code outside the engine: each read gets a target of its own, as the
+        // replay's reads do (#84 round 5 review, P2: verifying a retry's prefix handed every
+        // read the load's own signal).
+        const io = ioLink(readSignal);
         try {
-          await source.readInto(offset, into, readSignal);
+          await source.readInto(offset, into, io.signal);
         } catch {
           readSignal.throwIfAborted();
           throw new SnapshotSourceChangedError();
+        } finally {
+          io.release();
         }
         digest.add(into);
         offset += into.length;
@@ -107,7 +114,7 @@ export function snapshotBlob(blob: Blob): ReplayableSnapshotInput {
 }
 /** Frame-aware bounded pulling preserves backpressure at the footer/publication boundary. */
 export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
-  readonly controller = new AbortController();
+  readonly controller = ownedController();
   #offset = 0;
   readonly #digest = new PrefixDigest();
   #remaining = 64;
@@ -125,7 +132,7 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     if (!Number.isSafeInteger(source.byteLength) || source.byteLength < 0)
       throw new SnapshotFormatError("Invalid snapshot source length");
     this.#abort = () => this.controller.abort(signal?.reason);
-    signal?.addEventListener("abort", this.#abort, { once: true });
+    ownedOrNone(signal)?.addEventListener("abort", this.#abort, { once: true });
     if (signal?.aborted === true) this.#abort();
   }
   [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array> {
@@ -161,7 +168,14 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     snapshotTake(this.budget, count * 2 + 128);
     this.#held = count * 2 + 128;
     const bytes = new Uint8Array(count);
-    await this.source.readInto(this.#offset, bytes, this.controller.signal);
+    // The source is the application's: a target of its own per read, never the reader's owned
+    // signal (#84 round 4 review). The destination stays charged until the read settles (`return`).
+    const io = ioLink(this.controller.signal);
+    try {
+      await this.source.readInto(this.#offset, bytes, io.signal);
+    } finally {
+      io.release();
+    }
     this.controller.signal.throwIfAborted();
     this.#digest.add(bytes);
     this.#offset += count;
@@ -182,7 +196,7 @@ export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
     // Started reads own the destination until they settle. The loader also awaits close().
     await this.#pending?.catch(() => undefined);
     this.#free();
-    this.signal?.removeEventListener("abort", this.#abort);
+    ownedOrNone(this.signal)?.removeEventListener("abort", this.#abort);
     return { done: true, value: undefined };
   }
   async close(): Promise<void> {

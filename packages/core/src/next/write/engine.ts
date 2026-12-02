@@ -1,3 +1,4 @@
+import { ownedController, ownedOrNone } from "../signals.js";
 import { idleGarbageOverBound } from "./idle-garbage.js";
 import { RetrySpinError, retryGuard } from "../memory/retry-guard.js";
 import { StagedExtents, EMPTY_STAGED_EXTENTS } from "./staged-extents.js";
@@ -617,7 +618,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     release: (buffer: Uint8Array) => this.#commitBuffers.release(buffer),
     reserve: (bytes: number) => this.#commitBuffers.reserve(bytes),
   };
-  readonly #commitAbort = new AbortController();
+  readonly #commitAbort = ownedController();
   readonly #abortCommit = () => this.#commitAbort.abort(this.#signal?.reason);
   readonly #session: StoreSession;
   readonly #space: Space;
@@ -645,7 +646,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Writers and maintenance waiting for the slot, FIFO; `take` claims it for the waiter. */
   readonly #queue: Array<{
     resolve: () => void;
-    reject: (error: unknown) => void;
+    reject: (error: Error) => void;
     take: () => void;
   }> = [];
   #flushes: Promise<void> = Promise.resolve();
@@ -936,7 +937,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#stageFault = input.tuning?.stageFault ?? null;
     this.#now = input.options.now ?? Date.now;
     this.#signal = input.options.signal;
-    this.#signal?.addEventListener("abort", this.#abortCommit, { once: true });
+    ownedOrNone(this.#signal)?.addEventListener("abort", this.#abortCommit, { once: true });
     this.#root = root;
     this.#catalog = catalog;
     this.#baseCatalog = catalog;
@@ -1279,7 +1280,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     } catch (error) {
       if (engine !== null) {
         engine.#closed = true;
-        engine.#signal?.removeEventListener("abort", engine.#abortCommit);
+        ownedOrNone(engine.#signal)?.removeEventListener("abort", engine.#abortCommit);
         await engine.#releaseOwned();
       }
       commitBuffers?.close();
@@ -3789,21 +3790,39 @@ export class WritePathImpl implements WritePath, EngineHooks {
       take();
       return;
     }
+    if (signal?.aborted === true) {
+      const reason: unknown = signal.reason;
+      throw reason instanceof Error ? reason : new Error("Aborted", { cause: reason });
+    }
+    // The waiter's listener goes on the caller signal's owned signal (next/signals.ts), and is
+    // removed when the slot is handed over (#84 round 3 review, P2: a successful hand-off left it
+    // on the caller's signal, which kept every closed write path reachable while the signal
+    // lived, 32 paths and 256 listeners on one caller).
+    const owned = ownedOrNone(signal);
     await new Promise<void>((resolve, reject) => {
-      const waiter = { resolve, reject, take };
-      this.#queue.push(waiter);
-      signal?.addEventListener(
-        "abort",
-        () => {
-          const index = this.#queue.indexOf(waiter);
-          if (index >= 0) {
-            this.#queue.splice(index, 1);
-            const reason: unknown = signal.reason;
-            reject(reason instanceof Error ? reason : new Error("Aborted", { cause: reason }));
-          }
+      const cancel = (): void => {
+        const index = this.#queue.indexOf(waiter);
+        if (index >= 0) {
+          this.#queue.splice(index, 1);
+          const reason: unknown = signal?.reason;
+          reject(reason instanceof Error ? reason : new Error("Aborted", { cause: reason }));
+        }
+      };
+      // Every way out removes the listener: the hand-off, and a close's rejection (#84 round 4
+      // review: closing with queued writers left 56 listeners and every closed path reachable).
+      const waiter = {
+        resolve: () => {
+          owned?.removeEventListener("abort", cancel);
+          resolve();
         },
-        { once: true },
-      );
+        reject: (error: Error) => {
+          owned?.removeEventListener("abort", cancel);
+          reject(error);
+        },
+        take,
+      };
+      this.#queue.push(waiter);
+      owned?.addEventListener("abort", cancel, { once: true });
     });
   }
 
@@ -4855,7 +4874,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Native rollback/accounts still close even when a controller cleanup reports an error.
       commandFailure = { reason };
     }
-    this.#signal?.removeEventListener("abort", this.#abortCommit);
+    ownedOrNone(this.#signal)?.removeEventListener("abort", this.#abortCommit);
     if (this.#idleTimer !== null) clearTimeout(this.#idleTimer);
     this.#idleTimer = null;
     // A sliced admission calculation retains its input state until cancellation settles.

@@ -1,3 +1,4 @@
+import { sharedSignal, sharedSignalCache } from "../signals.js";
 import type { CatalogDescription, ExplainDescription } from "./inspection.js";
 /** Internal 1.0 facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher.
  * Live external-store binding is added on B8's runtime; public barrels are held for cutover. */
@@ -17,7 +18,7 @@ import type {
   SqlExecutor,
 } from "./api.js";
 import { resultColumn } from "./api.js";
-import { ProtocolClient } from "./client.js";
+import { ProtocolClient, type ProtocolTask } from "./client.js";
 import { callResult, callTask, type RequestBody } from "./client-call.js";
 import { clientCursor } from "./client-cursor.js";
 import { writeColumns } from "./client-input.js";
@@ -50,10 +51,16 @@ class ClientSql implements SqlExecutor {
     private readonly scope: Scope | null = null,
     private readonly scopeSignal?: AbortSignal,
   ) {}
+  /** The transaction's composites, its own: they go with it (#84 round 4 review: in the module's
+   * cache, 32 retired transactions' pairs with 32 call signals, 1,024, stayed while the signals
+   * lived). */
+  readonly #pairs = sharedSignalCache();
   private signal(signal?: AbortSignal): AbortSignal | undefined {
     if (this.scopeSignal === undefined) return signal;
     if (signal === undefined || signal === this.scopeSignal) return this.scopeSignal;
-    return AbortSignal.any([this.scopeSignal, signal]);
+    // One composite per distinct pair, reused while both live (next/signals.ts), not one per
+    // statement (#84 round 3 review: 512 for 512 statements of one transaction on one call signal).
+    return sharedSignal([this.scopeSignal, signal], this.#pairs);
   }
   protected check(): void {
     if (this.shared.closing) throw new ClientClosedError();
@@ -296,14 +303,13 @@ export class MinnowDatabaseClient extends ClientSql {
     };
     const tx = new ClientSql(this.shared, session, scope, signal);
     const run = async () => {
+      let begin: ProtocolTask | null = null;
       try {
-        await this.track(
-          callTask(
-            this.shared.protocol,
-            this.shared.protocol.send({ t: "begin", session, readOnly }),
-            signal,
-          ),
+        begin = this.shared.protocol.send(
+          { t: "begin", session, readOnly },
+          signal === undefined ? {} : { signal },
         );
+        await this.track(callTask(this.shared.protocol, begin, signal));
         this.check();
         signal?.throwIfAborted();
         const value = await body(tx);
@@ -330,13 +336,17 @@ export class MinnowDatabaseClient extends ClientSql {
         scope.active = false;
         await Promise.allSettled([...scope.cursors].map((cursor) => cursor.close()));
         await Promise.allSettled([...scope.calls]);
-        try {
-          await this.track(
-            this.shared.protocol.send({ t: "rollback", session, retire: true }).promise,
-          );
-        } catch {
-          /* Preserve terminal cause, including unknown effect. */
-        }
+        // A BEGIN no owner saw opened nothing there: no ROLLBACK to send, nor a reply to wait for
+        // from an owner that may never connect (#84 round 4 review: cancelled before the first
+        // connection, the transaction stayed pending on its ROLLBACK).
+        if (begin === null || begin.sent())
+          try {
+            await this.track(
+              this.shared.protocol.send({ t: "rollback", session, retire: true }).promise,
+            );
+          } catch {
+            /* Preserve terminal cause, including unknown effect. */
+          }
         throw error;
       } finally {
         scope.active = false;

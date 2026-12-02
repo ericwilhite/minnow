@@ -1,6 +1,7 @@
 /** A resident full numeric sort: payload once, typed words once, row-ID LSD, one gather.
  * Refusal/reclamation replays the payload into the existing external sorter before emitting.
  */
+import { ownedController, ownedOrNone } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import { layoutOf } from "../types.js";
 import {
@@ -77,7 +78,7 @@ export class ColumnarSortOperator implements Operator {
   #dictionaries: Array<SortDictionary | null> = [];
   #dictionaryInitialized = false;
   readonly #slice: Slice;
-  readonly #abort = new AbortController();
+  readonly #abort = ownedController();
   readonly #onAbort: () => void;
   readonly closed: Promise<void>;
   readonly #resolveClosed: () => void;
@@ -130,7 +131,7 @@ export class ColumnarSortOperator implements Operator {
     this.#resolveClosed = resolve;
     this.#rejectClosed = reject;
     this.#onAbort = () => this.abort(context.signal?.reason);
-    context.signal?.addEventListener("abort", this.#onAbort, { once: true });
+    ownedOrNone(context.signal)?.addEventListener("abort", this.#onAbort, { once: true });
     context.grant.onReclaimRequest(() => this.reclaim());
   }
 
@@ -697,7 +698,7 @@ export class ColumnarSortOperator implements Operator {
   #close(failure?: { readonly reason: unknown }): void {
     if (this.#done) return;
     this.#done = true;
-    this.context.signal?.removeEventListener("abort", this.#onAbort);
+    ownedOrNone(this.context.signal)?.removeEventListener("abort", this.#onAbort);
     this.#dropScratch();
     this.#store.close();
     this.#dropDictionaries();

@@ -2,6 +2,7 @@
  * Every namespace shares one file. Record count changes disk use, never resident metadata.
  * Readers supply one prepaid record buffer; no decoded descriptors are retained here.
  */
+import { ownedController } from "../signals.js";
 import type { SpillFile, SpillPageRef, SpillService } from "../spill/contract.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -48,7 +49,7 @@ export const REGISTRY_DIRECTORY_WORK = {
   appends: 0,
 };
 export class RegistryDirectory {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #signal: AbortSignal | null = null;
   #path: Uint8Array | null = null;
   #leaves: Leaf[] = [];

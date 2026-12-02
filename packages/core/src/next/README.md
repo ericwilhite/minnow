@@ -1861,6 +1861,57 @@ and the owner import it directly.
 - `abort` releases grants, spill files and transferred batches.
 - The driver adds no cancellation machinery without a signal, and with one each wait removes its
   listener, so a long stream retains nothing per batch.
+- Work that recurs within a statement (a read, a lease, a growth wait) never makes an
+  `AbortSignal.any` of a long-lived signal. Node links each composite to its sources and drops it
+  through a FinalizationRegistry callback that walks all of a source's dependants per collected one,
+  as a task of its own: a spilling GROUP BY under a 24 MiB cap made 400,000 of them and ran tasks of
+  2-6 s, and a trigger UPDATE of 8,000 rows made 336,000 (native steps, root funding, row bindings,
+  checks and follows) and took 31 s instead of 5. Two forms replace it (`signals.ts`):
+  - `sharedSignal`, the native composite made once per distinct tuple of sources and reused while
+    they live, for sources that outlive the work (a statement's, an owner's): a credit growth, a
+    statement's memory waits, a retirement cursor's window refills, and a transaction's signal
+    with its calls' (in a cache of the transaction's own, `sharedSignalCache`, so its pairs go
+    with it). It keeps the native semantics and puts no listener on the sources.
+  - `linkSignals`, for a tuple with a source made per call or per row (a page read's step and
+    caller signals in `exec/read-step.ts`, a native step's own request, a trigger row's command
+    root, a scoped sort grant): a controller with one listener
+    per source, released on every exit path (`withLinkedSignal` for a synchronous throw too). A
+    listener can be kept from running (an earlier listener of the source stops the event), so the
+    work checks the sources themselves (`check()`) after each wait and before it returns, and
+    takes the reason of the first aborted source in order. A memo entry and a memory read forward
+    the caller's signal into a controller they own the same way (`write/memory-read.ts`).
+  - No engine listener goes on a signal that code outside the engine also listens on, since that
+    code can stop the abort event's propagation (#84 round 2 review: a read then waited for its
+    I/O, an admission for an unrelated holder, and a cancelled preparation committed). A caller's
+    signal is followed by one engine-owned composite (`ownedSignal`, made once per signal, so once
+    per statement), and every listener goes on that, the client's included (`owner/client-call.ts`,
+    `owner/client.ts`: an unsent request is checked again before it is sent); signals the engine
+    makes are owned already (`ownedController`). Provider signals (a lock's or a lease's loss)
+    are the providers' own and keep their listeners.
+  - An owned signal is never handed to code outside the engine: owned marks who may listen, not
+    who may receive it (#84 round 3 review: a page reader stopped its read's owned signal and
+    borrowed through a scoped grant with it, which then never woke). Each consumer (a page read, a
+    reader's I/O) gets `ioLink`: an ordinary controller of its own, forwarded by one engine
+    listener and released when the consumer is done, so one consumer cannot stop another's
+    cancellation either. Handed back to the engine, it is followed through the owned signal it came
+    from, with no composite: a published memory read's per-read target meets a read step's signal
+    in `linkSignals`, not in a native tuple.
+  - Waits that resume check their sources before they commit anything: root funding's zero-growth
+    return, a native root's opening after its admission, a registry command after each reload, a
+    read step before its fallback read. A read cancelled while its reader fails ends with the
+    cancellation's reason, and a snapshot or memo closed by the caller's own listener keeps it.
+    `testing/stopped-caller-signals.test.ts`, `testing/stopped-caller-gates.test.ts` (generated
+    over seventeen owner gates and the signal's lifetime) and
+    `testing/published-read-signals.test.ts` (generated over a published read's reader and the
+    caller's listeners) pin it.
+
+  `testing/abort-signal-reads.test.ts` counts composites per statement (a spilling GROUP BY,
+  writes over an index, a trigger UPDATE and parent key updates through the native owner) and the
+  longest task of that GROUP BY; `testing/signal-links.test.ts` pins a page read's cancellation
+  under a stopped or nested abort, the listeners left on error paths, and the composites of
+  recurring waits, admissions and refills; `testing/memory-read-memo-signals.test.ts` a memo that
+  reopens per read.
+
 - Each edge holds at most one in-flight batch, plus whatever credits the producer has handed out
   as transfers.
 
@@ -3374,8 +3425,11 @@ not require a home cache directory.
   this explicit failure; reload its contexts to replace it. A connect request id is deduplicated
   within one instance's 1,024-entry cache; restart or eviction can create another connection,
   while SQL commit identity remains protected by the ledger.
-- Requests issued before the first connection are sent on that connection, once and in issue
-  order. After the first `unreachable` status, `unresponsiveAfterMs` (10 s by default) bounds
+- Requests issued before the first connection, or during its handshake, are sent on that
+  connection once and in issue order: one queue and one sender (`ProtocolClient` `#outbox`,
+  `#pump`) post every request in issue order once the connection's welcome came and the requests
+  issued before it were queued, also those issued while another is being posted and across a
+  reconnect. Only a request that was sent on the old connection can lose its session. After the first `unreachable` status, `unresponsiveAfterMs` (10 s by default) bounds
   waiting requests: `OwnerUnreachableError` reports effect `none` for a never-sent request and
   `unknown` for an unanswered sent request. A sent BEGIN or unknown statement keeps its session
   lost until an explicit end. After the deadline, new requests fail immediately with `none` and

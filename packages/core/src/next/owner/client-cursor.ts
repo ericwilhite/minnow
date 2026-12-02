@@ -1,4 +1,5 @@
 /** Ordinary cursor binding. Credit is returned on handout; held Result buffers never recycle. */
+import { ownedOrNone } from "../signals.js";
 import type { Cursor, CursorOptions, Param, Row } from "./api.js";
 import { resultColumn } from "./api.js";
 import type { ProtocolClient } from "./client.js";
@@ -32,7 +33,10 @@ export function clientCursor<TRow = Row>(
   ] as const)
     if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0))
       throw new RangeError(`${label} must be a positive safe integer`);
-  const raw = client.cursor(sql, structuredClone(params), {
+  // Cloning can run the caller's code, which may abort: checked again, nothing sent then.
+  const input = structuredClone(params);
+  options.signal?.throwIfAborted();
+  const raw = client.cursor(sql, input, {
     session,
     queryOnly: true,
     ...(prepared === null ? {} : { prepared }),
@@ -46,10 +50,10 @@ export function clientCursor<TRow = Row>(
   const end = () => {
     if (ended) return;
     ended = true;
-    options.signal?.removeEventListener("abort", abort);
+    ownedOrNone(options.signal)?.removeEventListener("abort", abort);
     retired();
   };
-  options.signal?.addEventListener("abort", abort, { once: true });
+  ownedOrNone(options.signal)?.addEventListener("abort", abort, { once: true });
   if (options.signal?.aborted) abort();
   const columns = raw.columns
     .then((meta) => meta.map(resultColumn))

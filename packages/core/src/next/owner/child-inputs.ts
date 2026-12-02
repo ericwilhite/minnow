@@ -1,5 +1,6 @@
 /** Complete OLD inputs for one RI action. Scalar handles and immutable row packets share
  * the root directory; neither input count nor row count adds resident metadata/files. */
+import { ownedController, ownedSignal } from "../signals.js";
 import type { RowImageRef, RowTargetRange } from "../access/statement-command.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { StatementImpl } from "../write/transaction.js";
@@ -47,7 +48,7 @@ const viewOf = (bytes: Uint8Array) =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 export class NativeChildInputs {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: NativeChildInputScope | null;
   #record: Uint8Array | null = null;
   #nextInput = 0;
@@ -82,7 +83,7 @@ export class NativeChildInputs {
   #work<T>(signal: AbortSignal, run: (stop: AbortSignal) => Promise<T>): Promise<T> {
     this.#check(signal);
     if (this.#pending) invalid();
-    const operation = new AbortController(),
+    const operation = ownedController(),
       root = this.scope.signal,
       closed = this.#stop.signal,
       rootAbort = () => operation.abort(root.reason as unknown),
@@ -92,9 +93,9 @@ export class NativeChildInputs {
         this.scope.abortRoot(reason);
       },
       closeAbort = () => operation.abort(closed.reason as unknown);
-    root.addEventListener("abort", rootAbort, { once: true });
-    if (signal !== root) signal.addEventListener("abort", callerAbort, { once: true });
-    closed.addEventListener("abort", closeAbort, { once: true });
+    ownedSignal(root).addEventListener("abort", rootAbort, { once: true });
+    if (signal !== root) ownedSignal(signal).addEventListener("abort", callerAbort, { once: true });
+    ownedSignal(closed).addEventListener("abort", closeAbort, { once: true });
     if (root.aborted) rootAbort();
     if (signal !== root && signal.aborted) callerAbort();
     if (closed.aborted) closeAbort();
@@ -109,9 +110,9 @@ export class NativeChildInputs {
         throw reason;
       })
       .finally(() => {
-        root.removeEventListener("abort", rootAbort);
-        if (signal !== root) signal.removeEventListener("abort", callerAbort);
-        closed.removeEventListener("abort", closeAbort);
+        ownedSignal(root).removeEventListener("abort", rootAbort);
+        if (signal !== root) ownedSignal(signal).removeEventListener("abort", callerAbort);
+        ownedSignal(closed).removeEventListener("abort", closeAbort);
         if (this.#pending === pending) this.#pending = null;
       });
     this.#pending = pending;

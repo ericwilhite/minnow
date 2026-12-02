@@ -1,4 +1,5 @@
 /** Cancelled commands leave no listener/reaction list on independently stalled maintenance. */
+import { ownedSignal } from "../signals.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createReach, COMMAND_MAINTENANCE_WAIT_REACH } from "../../testing/reach.js";
@@ -27,7 +28,8 @@ it.each(seedsFor("next-command-maintenance-wait", [0xb5f2]))(
           for (let row = 0; row < count; row++) {
             const stop = new AbortController(),
               reason = new Error(`cancel command ${String(row)}`),
-              remove = vi.spyOn(stop.signal, "removeEventListener");
+              // Where the wait listens: the caller's owned signal (next/signals.ts).
+              remove = vi.spyOn(ownedSignal(stop.signal), "removeEventListener");
             const state = { settled: false };
             const pending = maintenance.wait(start, stop.signal).then(
               () => null,
@@ -52,7 +54,7 @@ it.each(seedsFor("next-command-maintenance-wait", [0xb5f2]))(
           reach.reach("cancelled listeners removed");
           reach.reach("later command attaches");
           const stop = new AbortController(),
-            remove = vi.spyOn(stop.signal, "removeEventListener"),
+            remove = vi.spyOn(ownedSignal(stop.signal), "removeEventListener"),
             last = waitCommandMaintenance(work, stop.signal),
             reason = new Error("native maintenance failed");
           await expect(waitCommandMaintenance(work, new AbortController().signal)).rejects.toThrow(

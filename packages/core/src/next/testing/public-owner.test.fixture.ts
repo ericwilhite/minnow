@@ -3,7 +3,7 @@ import { Governor } from "../memory/governor.js";
 import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerServer } from "../owner/server.js";
-import { ChunkReader } from "../page/reader.js";
+import { directChunkReads } from "../exec/scan.js";
 import { StorageCore } from "./storage-core.js";
 
 export async function publicOwner(
@@ -26,7 +26,7 @@ export async function publicOwner(
     writePath: core.harness.path,
     governor: core.harness.governor,
     spill: core.spill,
-    reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
+    reads: directChunkReads,
   });
   const server = new OwnerServer(engine, {
     ownerId: "public-owner",

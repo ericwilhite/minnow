@@ -28,6 +28,7 @@ import { drive, type Operator, type PushResult, type Transfer } from "./pipeline
 import { reclaimingReader } from "./reclaim-reader.js";
 import type { ChunkReads } from "./scan.js";
 import type { SpaceReader } from "../access/space.js";
+import { ownedController, withLinkedSignal } from "../signals.js";
 import { SortOperator, sortMinimumBytes } from "./sort.js";
 import { TableScan, type TableScanOptions } from "./table-scan.js";
 
@@ -164,9 +165,17 @@ export function selectedSegment(source: Segment, index: number, rows: Uint16Arra
 export function scopedGrant(grant: Grant, minimum: number): Grant {
   let closed = false;
   let loan: Loan | null = null;
-  const abort = new AbortController();
-  const signalFor = (signal?: AbortSignal) =>
-    signal === undefined ? abort.signal : AbortSignal.any([abort.signal, signal]);
+  const abort = ownedController();
+  // A wait's signal, linked for that wait only (next/signals.ts: not an `AbortSignal.any` per
+  // call on the view's long-lived signal).
+  const waitWith = <T>(
+    signal: AbortSignal | undefined,
+    wait: (signal: AbortSignal) => Promise<T>,
+    dispose?: (value: T) => void,
+  ) =>
+    // `withLinkedSignal`: released on every exit, a synchronous refusal included (#84 review: 64
+    // listeners left by 64 refusals), and the outcome checked against the sources themselves.
+    withLinkedSignal(signal === undefined ? [abort.signal] : [signal, abort.signal], wait, dispose);
   return {
     get label() {
       return grant.label;
@@ -196,10 +205,16 @@ export function scopedGrant(grant: Grant, minimum: number): Grant {
     makeRoom: (n, signal) =>
       closed
         ? Promise.resolve(false)
-        : (grant.makeRoom?.(n, signalFor(signal)) ?? Promise.resolve(false)),
+        : grant.makeRoom === undefined
+          ? Promise.resolve(false)
+          : waitWith(signal, (linked) => grant.makeRoom?.(n, linked) ?? Promise.resolve(false)),
     async borrow(n, signal) {
       if (closed) throw new GrantClosedError(grant.label);
-      const value = await grant.borrow(n, signalFor(signal));
+      const value = await waitWith(
+        signal,
+        (linked) => grant.borrow(n, linked),
+        (late) => late.repay(),
+      );
       if (abort.signal.aborted) {
         value.repay();
         throw new GrantClosedError(grant.label);
@@ -255,7 +270,7 @@ export interface LateFetchContext {
 }
 
 export class LateFetchOperator implements Operator {
-  readonly #abort = new AbortController();
+  readonly #abort = ownedController();
   readonly #ordinal: ReturnType<CompileContext["arena"]["flat"]>;
   readonly #inputColumns: Vector[];
   readonly #outputColumns: Vector[];

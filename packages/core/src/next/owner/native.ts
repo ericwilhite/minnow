@@ -24,7 +24,7 @@ import { loadSnapshot, validateSnapshotScope } from "../write/snapshot-load.js";
 import { snapshotSpoolGrants, spoolSnapshotInput } from "../write/snapshot-source.js";
 import { SnapshotScopeError } from "../snapshot-errors.js";
 import { FIXED_CACHE_BYTES } from "../storage/page-cache.js";
-import { ChunkReader } from "../page/reader.js";
+import { directChunkReads } from "../exec/scan.js";
 import { composeEngine, type CatalogOwnerEngine } from "./compose.js";
 import type { StatementPlanner } from "./planner.js";
 import { SNAPSHOT_TRANSFER_BYTES } from "./snapshot-api.js";
@@ -505,7 +505,7 @@ export async function openNativeOwnerEngine(
       governor,
       spill,
       snapshots: operations,
-      reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
+      reads: directChunkReads,
       async closeStorage() {
         if (closed) return;
         closed = true;

@@ -1,4 +1,5 @@
 /** A borrowed producer may stall forever; cancellation must not inherit its cleanup lifetime. */
+import { ownedOrNone } from "../signals.js";
 export async function* snapshotInput<T>(
   source: AsyncIterable<T>,
   signal?: AbortSignal,
@@ -16,8 +17,8 @@ export async function* snapshotInput<T>(
             reason instanceof Error ? reason : new DOMException("Snapshot cancelled", "AbortError"),
           );
         };
-        signal?.addEventListener("abort", abort, { once: true });
-        remove = () => signal?.removeEventListener("abort", abort);
+        ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
+        remove = () => ownedOrNone(signal)?.removeEventListener("abort", abort);
       });
       let step: IteratorResult<T>;
       try {

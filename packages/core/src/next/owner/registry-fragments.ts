@@ -2,6 +2,7 @@
  * Complete scalar destinations are prepaid by the image helper; copying and I/O use two
  * fixed <=64KiB buffers, and every fragment passes through the root task clock.
  */
+import { ownedController } from "../signals.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { SpillFile, SpillPageRef, SpillService } from "../spill/contract.js";
 import { SpillCorruptionError } from "../spill/contract.js";
@@ -17,7 +18,7 @@ export interface RegistryPayload {
   readonly length: number;
 }
 export class RegistryFragments {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #signal: AbortSignal | null = null;
   #charge: ByteCharge | null = null;
   #checkpoint: (() => MaybePromise<void>) | null;

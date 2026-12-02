@@ -22,6 +22,7 @@
  * IndexedDB transaction semantics. These states are a subset of what the contract allows; the
  * contract's guarantee 4 is wider (any byte may revert independently).
  */
+import { followAbort, ownedOrNone } from "../signals.js";
 import { FileScratch, FileStoreSession, FILE_NAMES, type FileSet } from "./file-store.js";
 import { acquireFenced, type HeldLock, type LockManagerLike } from "./fence.js";
 import {
@@ -325,8 +326,15 @@ export class SimLocks implements LockManagerLike {
   }
 
   request(name: string, options: { steal?: boolean; signal?: AbortSignal }): Promise<HeldLock> {
+    // As Web Locks: an already aborted request is refused, never granted nor queued (#84 round 4
+    // review: a free lock was granted, a busy one queued behind a listener that never ran).
+    if (options.signal?.aborted === true)
+      return Promise.reject(namedError("AbortError", "Lock request aborted"));
     const state = this.#state(name);
     const make = (): HeldLock => {
+      // The holder's loss signal goes to the lock's holder, code outside the engine: a plain
+      // controller, which the engine follows through its owned signal (#84 round 5 review, P2:
+      // an owned one let a provider wrapper's listener stop the engine's).
       const holder = { controller: new AbortController() };
       state.holder = holder;
       return {
@@ -346,7 +354,7 @@ export class SimLocks implements LockManagerLike {
     return new Promise((resolve, reject) => {
       const waiter = {
         grant: () => {
-          options.signal?.removeEventListener("abort", cancel);
+          ownedOrNone(options.signal)?.removeEventListener("abort", cancel);
           resolve(make());
         },
       };
@@ -355,7 +363,7 @@ export class SimLocks implements LockManagerLike {
         if (index >= 0) state.queue.splice(index, 1);
         reject(namedError("AbortError", "Lock request aborted"));
       };
-      options.signal?.addEventListener("abort", cancel, { once: true });
+      ownedOrNone(options.signal)?.addEventListener("abort", cancel, { once: true });
       state.queue.push(waiter);
     });
   }
@@ -377,7 +385,12 @@ export class SimLease implements OwnerLease {
   /** The spill scratch file, opened under the same fence (`StorageBackend.scratch`). */
   readonly scratch: SyncFile;
   readonly #lock: HeldLock;
+  /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
+   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
+  /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
+  #unwatch: () => void = () => undefined;
   readonly #disk: SimDisk;
   readonly #fence: "handle" | "epoch";
   #frozen = false;
@@ -398,7 +411,7 @@ export class SimLease implements OwnerLease {
     this.scratch = scratch;
     this.epoch = epoch;
     // An owner whose lock is stolen closes its handles immediately (probe: the handle is the fence).
-    lock.lost.addEventListener("abort", () => {
+    this.#unwatch = followAbort(lock.lost, () => {
       if (this.#frozen) this.#lossPending = true;
       else this.#lose();
     });
@@ -446,6 +459,7 @@ export class SimLease implements OwnerLease {
   }
 
   async release(): Promise<void> {
+    this.#unwatch();
     this.#close();
     if (!this.#lost.signal.aborted) this.#lost.abort(new OwnershipLostError(this.epoch));
     this.#lock.release();

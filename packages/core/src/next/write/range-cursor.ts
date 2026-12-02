@@ -1,4 +1,5 @@
 /** Lazy, charged (key,rowId) merge under one captured snapshot bound. */
+import { ownedController, ownedSignal } from "../signals.js";
 import {
   IndexCorruptionError,
   type IndexCursor,
@@ -32,7 +33,7 @@ import type { ViewIndex } from "./view.js";
 const EMPTY = new Uint8Array(0);
 const CLOSED = new Error("Index cursor closed");
 export class StreamingRangeCursor implements IndexCursor {
-  readonly #abort = new AbortController();
+  readonly #abort = ownedController();
   readonly #unwatch: () => void;
   readonly #direction: number;
   #closed = false;
@@ -65,8 +66,8 @@ export class StreamingRangeCursor implements IndexCursor {
         this.#abort.abort(admitted.signal.reason);
         this.close();
       };
-      admitted.signal.addEventListener("abort", cancel, { once: true });
-      this.#unlink = () => admitted.signal.removeEventListener("abort", cancel);
+      ownedSignal(admitted.signal).addEventListener("abort", cancel, { once: true });
+      this.#unlink = () => ownedSignal(admitted.signal).removeEventListener("abort", cancel);
       if (admitted.signal.aborted) cancel();
     }
     // Transfer only after every throwing constructor step. A failed open leaves

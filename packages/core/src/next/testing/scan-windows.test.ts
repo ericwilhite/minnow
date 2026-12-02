@@ -17,6 +17,7 @@ import type { GroupSegment, TableSnapshot } from "../access/snapshot.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { beginTask, taskClock } from "../exec/pipeline.js";
 import { chunkReads, type ChunkReads } from "../exec/scan.js";
+import { ownedSignal, signalIdentity } from "../signals.js";
 import { TableScan } from "../exec/table-scan.js";
 import { writeGroup } from "../page/test-support.js";
 import { ChunkReader, dataAddress } from "../page/reader.js";
@@ -204,6 +205,52 @@ describe("coalesced scan window task lifecycle", () => {
     },
     120_000,
   );
+  it("a forwarding factory keeps the window's cross-column coalescing", async () => {
+    // #84 round 5 review, P3: a target per open made a forwarding factory's readers fail the
+    // window's signal check (page/reader.ts `loadTogether`): 16 leases of at most 3 references
+    // where the engine's own factory made 9 of up to 24.
+    const source = await fixtureOf();
+    const runs: Array<{ rows: number; leases: number; most: number; calls: number }> = [];
+    for (const forwarding of [false, true]) {
+      const ctx = context(source.data, () => undefined),
+        budget = countingBudget(Infinity),
+        arena = new OutputArena(budget, 2048);
+      const leases: number[] = [];
+      const read: typeof ctx.pages.read = (refs, options) => {
+        leases.push(refs.length);
+        return ctx.pages.read(refs, options);
+      };
+      const scan = new TableScan({
+        table: source.table(8),
+        pages: { ...ctx.pages, read },
+        // A shallow copy calls the same methods, but is not the engine's own factory.
+        reads: forwarding ? { ...chunkReads } : chunkReads,
+        budget,
+        columns: [1, 2, 3, 4, 5, 6, 7, 8],
+        filter: null,
+        emitLocator: false,
+        readWindowBytes: 64 * 1024 * 1024,
+        context: { arena, params: { slots: [] }, input: [] },
+      });
+      let rows = 0;
+      try {
+        for (let item; (item = await scan.next()) !== null;) {
+          rows += item.batch.length;
+          item.transfer?.release();
+        }
+      } finally {
+        scan.close();
+        arena.close();
+        ctx.close();
+      }
+      expect(budget.used).toBe(0);
+      runs.push({ rows, leases: leases.length, most: Math.max(...leases), calls: ctx.calls() });
+    }
+    const [own, forwarded] = runs;
+    expect(own?.rows).toBe(ROWS);
+    expect(forwarded, "the forwarding factory reads as the engine's own").toEqual(own);
+  });
+
   it.each(seedsFor("next-window-scan-cancel", [0xb2c3, 0xb2c4]))(
     "a blocked native read drains, but cancel starts no more backend calls (seed %i)",
     async (seed) => {
@@ -298,11 +345,26 @@ describe("coalesced scan window task lifecycle", () => {
               expect(await pending).toBeNull();
               expect(ctx.calls(), "cancel must not start another backend read").toBe(atCancel);
               reach.reach("no backend calls after cancel");
-              const firstSignal = [...(signals[0] ?? [])][0];
-              expect(firstSignal, "scan-owned signal must reach readers").toBeDefined();
-              expect(signals[0]?.size).toBe(1);
-              expect(firstSignal?.aborted).toBe(true);
-              expect([...storageSignals].every((s) => s === firstSignal)).toBe(true);
+              // An injected `ChunkReads` gets a target of its own per open, never one the engine
+              // listens on, aborted with the scan, its storage reads under them; the group's
+              // targets share one identity, so the window still coalesces them (#84 round 4
+              // review: every open shared the scan's owned signal; round 5: a target per open
+              // split the window; round 6: one target per group let a reader's listener hide its
+              // sibling's cancel).
+              const opened = [...(signals[0] ?? [])];
+              const firstSignal = opened[0];
+              expect(firstSignal, "the scan's signal must reach readers").toBeDefined();
+              expect(opened.length, "a target for each open").toBe(columns);
+              expect(
+                new Set(opened.map((signal) => signalIdentity(signal))).size,
+                "one identity for the group's targets",
+              ).toBe(1);
+              expect(
+                opened.filter((signal) => signal !== undefined && ownedSignal(signal) === signal),
+                "owned signals handed to the injected reads",
+              ).toEqual([]);
+              expect(opened.every((signal) => signal?.aborted === true)).toBe(true);
+              expect([...storageSignals].every((signal) => opened.includes(signal))).toBe(true);
               reach.reach("signal forwarded to storage");
               scan.close();
               arena.close();
@@ -329,7 +391,7 @@ describe("coalesced scan window task lifecycle", () => {
                 expect(rows).toBe(ROWS);
                 const retrySignal = [...(signals[1] ?? [])][0];
                 expect(retrySignal).toBeDefined();
-                expect(retrySignal).not.toBe(firstSignal);
+                expect(opened.includes(retrySignal)).toBe(false);
                 expect(retrySignal?.aborted).toBe(false);
                 reach.reach("fresh signal retry");
               } finally {

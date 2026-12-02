@@ -1,5 +1,6 @@
 /** Native graph assembly inside an ALREADY admitted root. No governor admission, root
  * commit or SQL enablement occurs here. Caller owns grants, bound rules and preparation. */
+import { ownedController } from "../signals.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { BoundParameters } from "../exec/executor.js";
@@ -158,7 +159,7 @@ export class NativeCommandRoot {
   private constructor(scope: NativeCommandRootScope, bytes: number) {
     this.#scope = scope;
     this.#base = bytes;
-    const stop = new AbortController();
+    const stop = ownedController();
     this.#stop = stop;
     this.#signal = AbortSignal.any([scope.signal, stop.signal]);
   }

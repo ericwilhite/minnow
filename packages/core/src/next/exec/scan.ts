@@ -205,6 +205,17 @@ export interface ChunkReads {
   ): MaybePromise<void>;
 }
 
+/** B2 readers alone, without the shared one-pass slabs (the owners' readers). */
+export const directChunkReads: ChunkReads = {
+  open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options),
+};
+
+/** Whether `reads` is one of the engine's own (`chunkReads`, `directChunkReads`): a scan hands its
+ * owned signal only to those (exec/table-scan.ts). */
+export function engineChunkReads(reads: ChunkReads): boolean {
+  return reads === chunkReads || reads === directChunkReads;
+}
+
 /** Ordinary B2 readers, including shared one-pass slabs for full-scan row windows. */
 export const chunkReads: ChunkReads = {
   open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options),

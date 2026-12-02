@@ -1,0 +1,204 @@
+/**
+ * A mutation cancelled before its client first connects is not committed when the client
+ * connects, through the facade or the protocol client, and a handshake cancelled before the owner
+ * attaches does not accept the owner's later welcome (#84 round 3 review).
+ *
+ * Round 4 (#84 round 4 review): a statement aborted while the client clones its parameters (a
+ * getter on them aborts) is never sent, connected or not, and calls cancelled before the first
+ * connection, a callback transaction among them, settle with the caller's reason at once.
+ */
+// eslint-disable-next-line no-restricted-imports -- Test-only listener count.
+import { getEventListeners } from "node:events";
+// eslint-disable-next-line no-restricted-imports -- Test-only GC access for the lifetime check.
+import { setFlagsFromString } from "node:v8";
+// eslint-disable-next-line no-restricted-imports -- Test-only GC access for the lifetime check.
+import { runInNewContext } from "node:vm";
+import { expect, it, vi } from "vitest";
+import { ownedSignal } from "../signals.js";
+import { ProtocolClient } from "../owner/client.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
+const turn = () => new Promise((r) => setImmediate(r));
+function need<T>(value: T | undefined): T {
+  if (value === undefined) throw new Error("missing");
+  return value;
+}
+it.each(["facade", "protocol"])(
+  "an unsent %s mutation stays cancelled on first connect",
+  async (entry) => {
+    const o = await publicOwner(),
+      client = new ProtocolClient(),
+      ports = new MessageChannel();
+    const other = new MinnowDatabaseClient(o.client, {
+      ready: Promise.resolve(),
+    });
+    const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+    try {
+      await other.execute("CREATE TABLE q(id int PRIMARY KEY)");
+      const a = new AbortController();
+      a.signal.addEventListener("abort", (e) => e.stopImmediatePropagation(), {
+        once: true,
+      });
+      const sql = "INSERT INTO q VALUES (1)";
+      const result = (
+        entry === "facade"
+          ? db.execute(sql, [], { signal: a.signal })
+          : client.query(sql, [], { signal: a.signal, mutation: true })
+      ).then(
+        () => "committed",
+        (e: unknown) => e,
+      );
+      a.abort(new Error("caller"));
+      const first = await Promise.race([result, turn().then(() => "pending")]);
+      o.server.accept(ports.port2);
+      await client.connect(ports.port1);
+      const terminal = await result,
+        rows = Number(need((await other.query("SELECT count(*) n FROM q")).rows()[0]).n);
+      console.log({
+        entry,
+        first: first === a.signal.reason ? "caller" : first,
+        terminal: terminal === a.signal.reason ? "caller" : terminal,
+        rows,
+      });
+      expect(rows).toBe(0);
+    } finally {
+      client.close();
+      ports.port1.close();
+      ports.port2.close();
+      await o.close();
+      expect(o.core.harness.governor.usedBytes).toBe(0);
+    }
+  },
+);
+it("cancelling a handshake before the owner attaches does not accept its later welcome", async () => {
+  const o = await publicOwner(),
+    client = new ProtocolClient(),
+    ports = new MessageChannel(),
+    a = new AbortController();
+  try {
+    a.signal.addEventListener("abort", (e) => e.stopImmediatePropagation(), {
+      once: true,
+    });
+    const p = client.connect(ports.port1, a.signal).then(
+      () => "connected",
+      (e: unknown) => (e as { code?: unknown }).code,
+    );
+    a.abort();
+    await turn();
+    o.server.accept(ports.port2);
+    expect(await p).not.toBe("connected");
+  } finally {
+    client.close();
+    ports.port1.close();
+    ports.port2.close();
+    await o.close();
+  }
+});
+
+it.each([false, true])(
+  "an abort during parameter capture sends nothing (stopped listener: %s)",
+  async (stopped) => {
+    const o = await publicOwner();
+    const db = new MinnowDatabaseClient(o.client, { ready: Promise.resolve() });
+    const caller = new AbortController(),
+      reason = new Error("cancelled while preparing input");
+    if (stopped)
+      caller.signal.addEventListener("abort", (e) => e.stopImmediatePropagation(), { once: true });
+    try {
+      await db.execute("CREATE TABLE t(id int PRIMARY KEY)");
+      const post = vi.spyOn(o.channel.port1, "postMessage");
+      const params: number[] = [1];
+      Object.defineProperty(params, 0, {
+        enumerable: true,
+        get() {
+          caller.abort(reason);
+          return 1;
+        },
+      });
+      const result: unknown = await db
+        .execute("INSERT INTO t VALUES ($1)", params, { signal: caller.signal })
+        .catch((e: unknown) => e);
+      const sent = post.mock.calls.map(([message]) => (message as { t?: string }).t);
+      post.mockRestore();
+      expect(sent, "no request posted").not.toContain("statement");
+      expect(result, "the caller's reason, itself").toBe(reason);
+      expect((await db.query("SELECT id FROM t")).rows(), "nothing written").toEqual([]);
+    } finally {
+      await o.close();
+    }
+    expect(o.core.harness.governor.usedBytes).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  "calls cancelled before the first connection settle with the caller's reason (stopped listener: %s)",
+  async (stopped) => {
+    const client = new ProtocolClient();
+    const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+    const caller = new AbortController(),
+      reason = new Error("application closed");
+    if (stopped) caller.signal.addEventListener("abort", (e) => e.stopImmediatePropagation());
+    const options = { signal: caller.signal };
+    let entered = 0;
+    const calls: Record<string, Promise<unknown>> = {
+      select: db.query("SELECT 1", [], options),
+      insert: db.execute("INSERT INTO t VALUES (2)", [], options),
+      update: db.execute("UPDATE t SET id = 3", [], options),
+      delete: db.execute("DELETE FROM t", [], options),
+      ddl: db.execute("CREATE TABLE t(id int)", [], options),
+      prepare: db.prepare("SELECT 1", options),
+      cursor: db.cursor("SELECT 1", [], options).next(),
+      transaction: db.transaction(async () => {
+        entered++;
+        await Promise.resolve();
+      }, options),
+    };
+    const status: Record<string, string> = {};
+    for (const [key, call] of Object.entries(calls))
+      call.then(
+        () => (status[key] = "success"),
+        (e: unknown) => (status[key] = e === reason ? "caller" : String(e)),
+      );
+    caller.abort(reason);
+    await turn();
+    await turn();
+    const early = { ...status };
+    // Nothing left waiting for an owner that never connected (#84 round 4 review: the
+    // transaction's ROLLBACK was).
+    const pending = client.pendingCount;
+    client.close();
+    await Promise.allSettled(Object.values(calls));
+    expect(entered, "the transaction's callback never ran").toBe(0);
+    expect(early).toEqual(Object.fromEntries(Object.keys(calls).map((k) => [k, "caller"])));
+    expect(pending, "requests left pending").toBe(0);
+  },
+);
+
+it("a handshake refused because its signal was already aborted keeps nothing alive", async () => {
+  // #84 round 5 review, P2: the client listened on the aborted signal, then refused without the
+  // listener ever running or being removed; 24 refused connects kept 24 listeners and 24 closed
+  // clients reachable.
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const caller = AbortSignal.abort(new Error("retired"));
+  const refs: Array<WeakRef<ProtocolClient>> = [];
+  const refuse = async (): Promise<void> => {
+    const client = new ProtocolClient(),
+      channel = new MessageChannel();
+    refs.push(new WeakRef(client));
+    try {
+      await expect(client.connect(channel.port1, caller)).rejects.toThrow();
+    } finally {
+      client.close();
+      channel.port2.close();
+    }
+  };
+  for (let i = 0; i < 24; i++) await refuse();
+  for (let i = 0; i < 12; i++) {
+    await turn();
+    gc();
+  }
+  expect(getEventListeners(ownedSignal(caller), "abort").length, "engine listeners").toBe(0);
+  expect(getEventListeners(caller, "abort").length, "listeners on the caller's signal").toBe(0);
+  expect(refs.filter((ref) => ref.deref() !== undefined).length, "clients reachable").toBe(0);
+});

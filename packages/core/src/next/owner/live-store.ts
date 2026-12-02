@@ -1,4 +1,5 @@
 /** Private decoded external store over the native live protocol. No polling or SQL replay. */
+import { ioLink, ownedController } from "../signals.js";
 import type { Param, Result, Row } from "./api.js";
 import {
   ProtocolClient,
@@ -83,7 +84,7 @@ export class NativeLiveStore<R extends object = Row> {
   #handle: ClientLiveHandle | null = null;
   #listeners = 0;
   #token = 0;
-  #abort: AbortController | null = new AbortController();
+  #abort: AbortController | null = ownedController();
   #closed = false;
   #replacement: DatabaseReplacedError | null = null;
   #starting = false;
@@ -229,7 +230,7 @@ export class NativeLiveStore<R extends object = Row> {
     if (this.#closed || this.#replacement !== null) return;
     this.#token++;
     this.#abort?.abort();
-    this.#abort = new AbortController();
+    this.#abort = ownedController();
     this.#state.loading();
   }
   #settle(): void {
@@ -365,7 +366,20 @@ export class NativeLiveStore<R extends object = Row> {
               summary: input.summary,
             });
       if (!this.#current(token, signal)) return;
-      const rows = await (this.#options.decode?.(adapted, signal) ?? result.rows());
+      const decode = this.#options.decode;
+      let rows: readonly R[];
+      if (decode === undefined) rows = result.rows();
+      else {
+        // The decoder is the application's: it gets a target of its own, never the store's
+        // owned signal (#84 round 4 review: a nested SELECT given it put an engine listener on
+        // the decoder's own target).
+        const io = ioLink(signal);
+        try {
+          rows = await decode(adapted, io.signal);
+        } finally {
+          io.release();
+        }
+      }
       if (!this.#current(token, signal)) return;
       if (this.#options.maxRows !== undefined && rows.length > this.#options.maxRows)
         throw new RangeError("Live query exceeded its window limit");

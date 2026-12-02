@@ -2,6 +2,7 @@
  * Each subscription owns one dirty bit and at most one unacknowledged result. A sweep pins
  * its complete cohort synchronously, executes at most eight at once and delivers together.
  */
+import { ownedController } from "../signals.js";
 import {
   CHANGE_LISTENER_BYTES,
   type ChangeFeed,
@@ -252,7 +253,7 @@ export class LiveRuntime {
         error,
         ended,
         metadata,
-        abort: new AbortController(),
+        abort: ownedController(),
         tables: [],
         dependencyBytes: 0,
         dependenciesKnown: false,

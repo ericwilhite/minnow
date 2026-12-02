@@ -1,3 +1,4 @@
+import { ownedController, ownedOrNone, ownedSignal } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The client side of election (election.ts): keeps one `ProtocolClient` connected to the
@@ -274,7 +275,7 @@ export class OwnerConnector {
   /** Connects (electing this context if needed). Idempotent while a connection attempt runs. */
   start(): Promise<void> {
     if (this.#connecting !== null) return this.#connecting;
-    const attempt = new AbortController();
+    const attempt = ownedController();
     this.#attempt = attempt;
     this.#attemptWait = new Promise<never>((_, reject) => {
       attempt.signal.addEventListener("abort", () => reject(attemptFailure(attempt.signal)), {
@@ -509,20 +510,20 @@ export class OwnerConnector {
   /** Connects the client on `port`; false when it must try again (skew handled). */
   async #attach(port: MessagePort): Promise<boolean> {
     // The owner holds the host lock: a grant to this watch means it died mid-handshake.
-    const abandon = new AbortController();
+    const abandon = ownedController();
     const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
     const onGone = () => {
       abandon.abort();
     };
-    watch.gone.addEventListener("abort", onGone, { once: true });
+    ownedSignal(watch.gone).addEventListener("abort", onGone, { once: true });
     const signal = this.#attempt?.signal;
-    signal?.addEventListener("abort", onGone, { once: true });
+    ownedOrNone(signal)?.addEventListener("abort", onGone, { once: true });
     if (signal?.aborted) onGone();
     const timer = setTimeout(onGone, this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS);
     const done = () => {
       clearTimeout(timer);
-      watch.gone.removeEventListener("abort", onGone);
-      signal?.removeEventListener("abort", onGone);
+      ownedSignal(watch.gone).removeEventListener("abort", onGone);
+      ownedOrNone(signal)?.removeEventListener("abort", onGone);
       watch.stop();
     };
     try {
@@ -573,7 +574,7 @@ export class OwnerConnector {
   async #host(): Promise<boolean> {
     const database = this.#options.database;
     if (this.#status === "closed") return false;
-    const waiting = new AbortController();
+    const waiting = ownedController();
     const starting: Starting = {
       waiting,
       handle: null,
@@ -585,7 +586,7 @@ export class OwnerConnector {
     };
     this.#registered.push(onRegistered);
     const signal = this.#attempt?.signal;
-    signal?.addEventListener("abort", onRegistered, { once: true });
+    ownedOrNone(signal)?.addEventListener("abort", onRegistered, { once: true });
     if (signal?.aborted) onRegistered();
     let lock: HeldLock;
     try {
@@ -597,7 +598,7 @@ export class OwnerConnector {
       return false; // another context registered while we queued, or closed
     } finally {
       this.#registered = this.#registered.filter((wake) => wake !== onRegistered);
-      signal?.removeEventListener("abort", onRegistered);
+      ownedOrNone(signal)?.removeEventListener("abort", onRegistered);
     }
     const start = this.#options.startOwner;
     if (start === null || this.#starting !== starting || signal?.aborted) {
@@ -737,7 +738,7 @@ export class OwnerConnector {
         reject(attemptFailure(signal));
       };
       const finish = () => {
-        signal?.removeEventListener("abort", onAbort);
+        ownedOrNone(signal)?.removeEventListener("abort", onAbort);
         if (timer !== null) clearTimeout(timer);
         timer = null;
         this.#brokerReplies.delete(nonce);
@@ -791,7 +792,7 @@ export class OwnerConnector {
           port.postMessage(request);
         },
       });
-      signal?.addEventListener("abort", onAbort, { once: true });
+      ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) onAbort();
       else attemptNow();
     });
@@ -803,13 +804,13 @@ export class OwnerConnector {
       const signal = this.#attempt?.signal;
       const done = () => {
         clearTimeout(timer);
-        signal?.removeEventListener("abort", done);
+        ownedOrNone(signal)?.removeEventListener("abort", done);
         this.#registered = this.#registered.filter((wake) => wake !== done);
         resolve();
       };
       const timer = setTimeout(done, ms);
       this.#registered.push(done);
-      signal?.addEventListener("abort", done, { once: true });
+      ownedOrNone(signal)?.addEventListener("abort", done, { once: true });
       if (signal?.aborted) done();
     });
   }
@@ -836,7 +837,7 @@ export class OwnerConnector {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
-        signal.removeEventListener("abort", cancel);
+        ownedSignal(signal).removeEventListener("abort", cancel);
         channel.close();
         resolve(owner);
       };
@@ -844,7 +845,7 @@ export class OwnerConnector {
       const timer = setTimeout(cancel, 200);
       // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
       // this timer and channel alive until the discovery timeout.
-      signal.addEventListener("abort", cancel, { once: true });
+      ownedSignal(signal).addEventListener("abort", cancel, { once: true });
       if (signal.aborted) {
         cancel();
         return;

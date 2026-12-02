@@ -1,3 +1,4 @@
+import { ownedController } from "../signals.js";
 import { DeferredGrant } from "./deferred-grant.js";
 /** Owned, compact result frames. Borrowed input is copied; authorized dedicated input stays charged through frame credit. */
 import type { MaybePromise } from "../access/key-index.js";
@@ -73,7 +74,7 @@ export class ResultSink implements Operator {
   #zeroSent = 0;
   readonly #dictionaries: ResultDictionaries;
   #dictionaryPlan: DictionaryPlan | null = null;
-  readonly #abort = new AbortController();
+  readonly #abort = ownedController();
   readonly #frames = new Set<FrameStore>();
   readonly #ownedAllocations = new Set<ResultBuffers>();
   readonly #creditWaiters = new Set<() => void>();

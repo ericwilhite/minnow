@@ -27,6 +27,7 @@
  * timestamps). RANGE offsets need one numeric ORDER BY key. Decimal and interval arguments are
  * refused (TypeError) for aggregate arguments; value functions gather any supported type.
  */
+import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
@@ -314,7 +315,7 @@ export class WindowOperator implements Operator {
   #ordinals: BigInt64Array | null = null;
   #phaseWork: Promise<unknown> | null = null;
   #aborting: Promise<void> | null = null;
-  readonly #cancel = new AbortController();
+  readonly #cancel = ownedController();
   readonly #grant: Grant;
 
   constructor(spec: WindowSpec, context: WindowContext, downstream: Operator) {

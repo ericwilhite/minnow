@@ -9,11 +9,20 @@ import { StepLoans } from "../../memory/step-loans.js";
 import { ReservedGrant } from "../admission.js";
 import { Governor } from "../../memory/governor.js";
 import { MemorySpillService } from "../../spill/memory-spill.js";
-import { ArraySource, CollectSink, batchesOf, TEXT, DBL, type Row } from "../join-fixtures.js";
+import {
+  ArraySource,
+  CollectSink,
+  ResolvedBlockSink,
+  batchesOf,
+  TEXT,
+  DBL,
+  type Row,
+} from "../join-fixtures.js";
 import { I64, col, sqlLiteral } from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
-import { drive } from "../pipeline.js";
+import { YIELD_INTERVAL_MS, drive } from "../pipeline.js";
 import { HybridAggregateOperator } from "./hybrid.js";
+import { HashTape } from "./hash-tape.js";
 import { KeyBatch, encodeKeyBatch } from "../../keys/key-encoding.js";
 import { xxHash32 } from "../../hash/xxhash32.js";
 import { texts, UNCHARGED } from "../kernels/test-support.js";
@@ -216,3 +225,119 @@ it.each(seedsFor("aggregate-hybrid-new-groups", [0xb4b5, 0xb4b6]))(
   },
   180000,
 );
+
+/**
+ * The spilled output loop yields once its slice is due (R23.4; PR #81 review, A-1): over the
+ * in-memory spill service every tape read settles in a microtask, so a loop that checks no deadline
+ * emits all its spilled groups in one task whatever its downstream does. The sink's first push
+ * Every push of the sink spends a whole slice and queues an immediate; any task yield runs it, so
+ * the next push must find it run (phase order, not timing).
+ */
+/**
+ * Its spilled output paces itself: the slice is spent in the downstream push (`push`), or by the
+ * decode of an output batch after the tape's directory already paced its page (`decode`: #84 round
+ * 2 review, only this one rejects dropping the check before each push).
+ */
+for (const spend of ["push", "decode"] as const)
+  it(`its spilled output yields a task once the slice is due (spent in the ${spend})`, async () => {
+    const governor = new Governor(32 << 20),
+      hashMinimum = 512 << 10,
+      ioMinimum = 2 << 20;
+    const grant = await governor.admit({
+      label: "hybrid",
+      minimumBytes: hashMinimum + ioMinimum,
+      spillable: true,
+    });
+    const native = await governor.admitGroup({
+      label: "hybrid extras",
+      grants: ["hash", "io"].flatMap((name) => [
+        { label: `${name}/fixed`, minimumBytes: 0, spillable: false },
+        { label: `${name}/growth`, minimumBytes: 0, spillable: true },
+        { label: `${name}/progress`, minimumBytes: 0, spillable: false },
+      ]),
+    });
+    const part = (index: number) => {
+      const value = native[index];
+      if (!value) throw new Error("Missing hybrid native part");
+      return value;
+    };
+    const extras = [0, 3].map(
+      (offset) =>
+        new ReservedGrant(
+          part(offset),
+          part(offset + 1),
+          0,
+          null,
+          false,
+          () => part(offset + 2).close(),
+          true,
+        ),
+    );
+    const filler = await governor.admit({
+      label: "temporarily pinned competitor",
+      minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+      spillable: false,
+    });
+    const spill = new MemorySpillService(),
+      arena = new OutputArena(grant, 2048);
+    const spin = () => {
+      const start = performance.now();
+      while (performance.now() - start <= YIELD_INTERVAL_MS);
+    };
+    // A slice is spent (in the push, or in decoding the batch about to be pushed) and an immediate
+    // queued; the next push must find it run.
+    const state = { pushes: 0, unyielded: 0, pending: null as { ran: boolean } | null };
+    const spend_ = () => {
+      spin();
+      const marker = { ran: false };
+      state.pending = marker;
+      setImmediate(() => {
+        marker.ran = true;
+      });
+    };
+    /* eslint-disable-next-line @typescript-eslint/unbound-method -- restored below */
+    const read = HashTape.prototype.read;
+    if (spend === "decode")
+      HashTape.prototype.read = async function* (this: HashTape, types) {
+        for await (const batch of read.call(this, types)) {
+          // The output tape carries the group key and three aggregate states.
+          if (types.length === 4) spend_();
+          yield batch;
+        }
+      };
+    const sink = new ResolvedBlockSink();
+    const push = sink.push.bind(sink);
+    sink.push = (batch) => {
+      if (state.pending !== null && !state.pending.ran) state.unyielded++;
+      state.pushes++;
+      if (spend === "push") spend_();
+      return push(batch);
+    };
+    const operator = new HybridAggregateOperator(
+      rel,
+      { arena, input, params: { slots: [] } },
+      { grant, extras, hashMinimum, ioMinimum, spill, queryId: 101, pendingPasses: 64 },
+      sink,
+    );
+    const groups = 6000;
+    const rows: Row[] = Array.from({ length: groups * 3 }, (_, i) => [`k${String(i % groups)}`, 1]);
+    try {
+      await drive(
+        new ArraySource(batchesOf(input, rows, { batchRows: 512, dictionary: true })),
+        operator,
+      );
+      expect(operator.profile.spilledRows, "the groups spilled").toBeGreaterThan(0);
+      expect(state.pushes, "several pushes").toBeGreaterThan(1);
+      expect(state.unyielded, "pushes with no task yield since the one before").toBe(0);
+      expect(sink.rows).toBe(groups);
+    } finally {
+      HashTape.prototype.read = read;
+      operator.abort(new Error("cleanup"));
+      await operator.closed;
+      arena.close();
+      for (const g of extras) g.close();
+      grant.close();
+      filler.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }, 120000);

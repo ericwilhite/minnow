@@ -1,3 +1,4 @@
+import { ownedController } from "../signals.js";
 import { makeResidentWriterInput } from "./writer-resident.js";
 import { createWriterExtentView } from "./writer-view.js";
 import {
@@ -1010,7 +1011,7 @@ class Space implements ExtentSpace {
     try {
       this.accepting();
       options.signal?.throwIfAborted();
-      const stop = new AbortController(),
+      const stop = ownedController(),
         signal =
           options.signal === undefined
             ? stop.signal

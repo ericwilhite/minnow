@@ -1,3 +1,4 @@
+import { ownedController, ownedSignal } from "../signals.js";
 import { SnapshotHandleError } from "../snapshot-errors.js";
 export { SnapshotHandleError };
 /** Connection-scoped, bounded portable archive transport. Native storage is supplied by the
@@ -82,7 +83,7 @@ export class SnapshotConnection {
   #closed = false;
   #opening: AbortController | undefined;
   #openingDone: Promise<string> | undefined;
-  readonly #lifetime = new AbortController();
+  readonly #lifetime = ownedController();
   constructor(readonly operations: OwnerSnapshotOperations) {}
 
   get active(): boolean {
@@ -95,7 +96,7 @@ export class SnapshotConnection {
     if (op === "snapshotExportOpen" || op === "snapshotImportOpen") {
       if (this.#flow !== undefined || this.#opening !== undefined)
         throw new SnapshotHandleError("Close this connection's active snapshot first");
-      const opening = new AbortController();
+      const opening = ownedController();
       this.#opening = opening;
       try {
         const started = this.#open(
@@ -123,7 +124,7 @@ export class SnapshotConnection {
     if (flow.busy === true) throw new SnapshotHandleError("A snapshot step is already pending");
     flow.busy = true;
     const abort = () => flow.abort.abort(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    ownedSignal(signal).addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
     try {
       if (op === "snapshotExportRead") {
@@ -149,7 +150,7 @@ export class SnapshotConnection {
       return null;
     } finally {
       flow.busy = false;
-      signal.removeEventListener("abort", abort);
+      ownedSignal(signal).removeEventListener("abort", abort);
     }
   }
 
@@ -179,7 +180,7 @@ export class SnapshotConnection {
     });
     const [grant, work] = grants;
     if (grant === undefined) throw new Error("Missing snapshot transport admission");
-    const abort = new AbortController(),
+    const abort = ownedController(),
       id = crypto.randomUUID();
     const workSignal = AbortSignal.any([abort.signal, signal, this.#lifetime.signal]);
     if (!grant.allocate(SNAPSHOT_TRANSFER_BYTES + 1024)) {
@@ -200,7 +201,7 @@ export class SnapshotConnection {
         available.reject(workSignal.reason);
         consumed.reject(workSignal.reason);
       };
-      workSignal.addEventListener("abort", aborted, { once: true });
+      ownedSignal(workSignal).addEventListener("abort", aborted, { once: true });
       const done = Promise.resolve()
         .then(() =>
           this.operations.export(
@@ -247,7 +248,7 @@ export class SnapshotConnection {
       });
       void done
         .finally(() => {
-          workSignal.removeEventListener("abort", aborted);
+          ownedSignal(workSignal).removeEventListener("abort", aborted);
           grant.close();
           work.close();
         })
@@ -268,7 +269,7 @@ export class SnapshotConnection {
         waiting.reject(workSignal.reason);
         consumed.reject(workSignal.reason);
       };
-      workSignal.addEventListener("abort", aborted, { once: true });
+      ownedSignal(workSignal).addEventListener("abort", aborted, { once: true });
       const iterator: AsyncIterator<Uint8Array> = {
         next: () => {
           ready.resolve(undefined);
@@ -305,7 +306,7 @@ export class SnapshotConnection {
       });
       void done
         .finally(() => {
-          workSignal.removeEventListener("abort", aborted);
+          ownedSignal(workSignal).removeEventListener("abort", aborted);
           for (const part of grants) part.close();
         })
         .catch(() => undefined);

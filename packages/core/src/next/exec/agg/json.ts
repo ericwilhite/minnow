@@ -1,3 +1,4 @@
+import { ownedController, ownedSignal } from "../../signals.js";
 import { SemanticStep } from "../semantic-step.js";
 import { SequenceTransition, isSequenceAggregate, sequenceSortTypes } from "./sequence.js";
 import { arrayElementTag } from "../../vector/array-value.js";
@@ -133,7 +134,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   readonly io: SpillIo;
   readonly slice = new Slice(YIELD_INTERVAL_MS);
   readonly memory: JsonMemory;
-  readonly #controller = new AbortController();
+  readonly #controller = ownedController();
   readonly #grants: SortGrants;
   readonly #ownGrant: Grant;
   readonly #semanticStep: SemanticStep;
@@ -302,7 +303,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
         )
       : null;
     this.#abortParent = () => this.abort(shared.signal.reason);
-    shared.signal.addEventListener("abort", this.#abortParent, { once: true });
+    ownedSignal(shared.signal).addEventListener("abort", this.#abortParent, { once: true });
     shared.dispose(() => this.#close());
     if (shared.signal.aborted) this.#abortParent();
   }
@@ -557,7 +558,7 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
       this.pool.free(14 * BATCH_ROWS + 4096);
       this.pool.close();
       this.#grants.close();
-      this.shared.signal.removeEventListener("abort", this.#abortParent);
+      ownedSignal(this.shared.signal).removeEventListener("abort", this.#abortParent);
       const failures = results.filter(
         (r): r is PromiseRejectedResult =>
           r.status === "rejected" &&

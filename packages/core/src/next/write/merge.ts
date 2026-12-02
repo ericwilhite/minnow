@@ -40,6 +40,7 @@
  *   extents; the extent space's two-generation reclaim and the readers' pins keep older views'
  *   runs readable. A crash before the publish leaves orphans the next open frees.
  */
+import { ownedController } from "../signals.js";
 import type { ExtentRef, RunRef } from "../format/manifest.js";
 import { requireBits, RUN_CODEC } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage/contract.js";
@@ -528,7 +529,7 @@ async function mergeHeads(
   make: (k: number, signal: AbortSignal) => MergeHead,
 ): Promise<MergeOutput> {
   const { writer, grant, policy, outputBudget } = input;
-  const signal = input.signal ?? new AbortController().signal;
+  const signal = input.signal ?? ownedController().signal;
   const cursors: MergeHead[] = [];
   const heap = new Heap();
   const runs: RunRef[] = [];
