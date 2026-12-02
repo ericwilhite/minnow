@@ -325,7 +325,12 @@ export class StorageCore implements NextCore {
     return execution;
   }
   async close(): Promise<void> {
-    await Promise.allSettled([...this.#executions].map((execution) => execution.settled()));
+    // The adapter owns its executions: it cancels them, then waits for their retirement. An
+    // unread result would otherwise keep its execution, and so this close, waiting (#83 round 4
+    // review, P3: a constant SELECT's queued frame held the close through 2,000 turns).
+    const executions = [...this.#executions];
+    for (const execution of executions) execution.cancel(new Error("The storage adapter closed"));
+    await Promise.allSettled(executions.map((execution) => execution.settled()));
     return this.harness.close();
   }
 }

@@ -12,6 +12,7 @@ import { DATA_ALIGN, type ScratchSpace } from "../storage/contract.js";
 import type { ByteBudget } from "../storage/extents.js";
 import { snapshotInput } from "./snapshot-iterator.js";
 import { snapshotTake, snapshotPace } from "./snapshot-stage.js";
+import { untilAborted } from "../task.js";
 
 /** Refusal of a replay that no longer names the original bytes, not a retryable IO error. */
 
@@ -105,31 +106,6 @@ export function snapshotBlob(blob: Blob): ReplayableSnapshotInput {
     },
   };
 }
-/** `work`, or the abort's reason once `signal` aborts, whichever comes first. */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  // The abort's reason as it is, whatever its type (the caller's reason is the outcome).
-  // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-  if (signal.aborted) return Promise.reject(signal.reason as unknown);
-  return new Promise<T>((resolve, reject) => {
-    const abort = (): void => {
-      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-      reject(signal.reason as unknown);
-    };
-    signal.addEventListener("abort", abort, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener("abort", abort);
-        resolve(value);
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", abort);
-        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-        reject(error);
-      },
-    );
-  });
-}
-
 /** Frame-aware bounded pulling preserves backpressure at the footer/publication boundary. */
 export class SnapshotReplay implements AsyncIterableIterator<Uint8Array> {
   readonly controller = new AbortController();

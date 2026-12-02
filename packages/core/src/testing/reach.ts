@@ -11198,6 +11198,20 @@ export const LIVE_RUNTIME_REACH = [
  * is parked, by the read's kind, the consumer, the transaction and the abort reason. A kind is
  * reached once its case parked and every law held; the law states once a case checked them.
  */
+/** testing/scan-retirement.test.ts (#83 round 4 review, P1: the ordered fetch's payload read). */
+export const SCAN_RETIREMENT_REACH = [
+  "retired filtered",
+  "retired ordered index fetch",
+  "retired generic top-N",
+  "retired index range",
+  "retired point read",
+  "retired aggregate",
+  "first load parked",
+  "a later load parked",
+  "error reason",
+  "primitive reason",
+] as const;
+
 export const PARKED_READ_OUTCOME_REACH = [
   "parked selection",
   "parked backend",

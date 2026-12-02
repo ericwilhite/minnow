@@ -113,6 +113,7 @@ import {
 } from "./errors.js";
 import type { WireInputColumn } from "./frame.js";
 import type { OwnerLedger } from "./outcomes.js";
+import { untilAborted } from "../task.js";
 import type {
   LoweredModify,
   LoweredStatement,
@@ -1352,27 +1353,39 @@ class ComposedSession implements EngineSession {
       };
     };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = execute(this.#tx).then(({ command, rowCount, counts }) => {
+      const work = execute(this.#tx);
+      // The outcome is the caller's reason as soon as it cancels: a pre-commit read the command
+      // makes (a prefix image, a command check, a constraint's index read) cannot hold it. The
+      // command's memory is back when it ends (`cleaned`), and the session's next request waits
+      // for that (#83 round 4 review, P1: the run and the connected request stayed pending).
+      const done = untilAborted(work, context.signal).then(({ command, rowCount, counts }) => {
         for (const [table, rows] of Object.entries(counts))
           this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
         return { command, rowCount, counts, lsn: null };
       });
-      // executeNativeCommand returns once its executions have ended: its memory is back with
-      // its outcome.
-      return plainRun({
+      const run = plainRun({
         results: emptyStream(),
         done: this.#abortOnFailure(done),
         reachedCommit: false,
         commits: false,
       });
+      return { ...run, cleaned: cleanedAfter([run.done, work]) };
     }
     return this.#autocommit(
       lowered.columns,
-      (tx) => ({
-        executed: execute(tx),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
+      (tx) => {
+        const work = execute(tx);
+        return {
+          // Before the commit, which starts after it: the caller's reason at once (above).
+          executed: untilAborted(work, context.signal),
+          acknowledge: () => undefined,
+          abort: () => undefined,
+          retired: work.then(
+            () => undefined,
+            () => undefined,
+          ),
+        };
+      },
       context,
     );
   }
@@ -1395,8 +1408,8 @@ class ComposedSession implements EngineSession {
       }>;
       readonly acknowledge: () => void;
       readonly abort: (reason: unknown) => void;
-      /** The statement's execution retired (`Execution.settled()`); none for a native body,
-       * which has ended its executions when it reports. */
+      /** The statement's execution retired (`Execution.settled()`), or a native body or DDL
+       * change ended: its outcome may come first, on a cancel before the commit. */
       readonly retired?: Promise<void> | undefined;
     },
     context: RunContext,
@@ -1512,9 +1525,18 @@ class ComposedSession implements EngineSession {
       }
     };
     const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    // The outcome is the caller's reason as soon as it cancels, before the commit: a backfill's
+    // read (CREATE INDEX) cannot hold it (#83 round 4 review, P1). The change's memory is back
+    // when it and its follow-up end (`cleaned`, and the rollback after it).
+    const ended = (work: Promise<void>): Promise<void> =>
+      work.then(
+        () => cleanedAfter([retired]),
+        () => cleanedAfter([retired]),
+      );
     if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(() => outcome));
-      const settle = () => cleanedAfter([retired]);
+      const work = apply(this.#tx);
+      const done = this.#abortOnFailure(untilAborted(work, context.signal).then(() => outcome));
+      const settle = () => ended(work);
       return {
         results: emptyStream(),
         done,
@@ -1525,14 +1547,15 @@ class ComposedSession implements EngineSession {
     }
     return this.#autocommit(
       [],
-      (tx) => ({
-        executed: apply(tx).then(() => ({ ...outcome, tables: [] })),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-        get retired() {
-          return retired;
-        },
-      }),
+      (tx) => {
+        const work = apply(tx);
+        return {
+          executed: untilAborted(work, context.signal).then(() => ({ ...outcome, tables: [] })),
+          acknowledge: () => undefined,
+          abort: () => undefined,
+          retired: ended(work),
+        };
+      },
       context,
     );
   }
@@ -1779,6 +1802,9 @@ class ComposedSession implements EngineSession {
       }
     })();
     run.done.catch(() => undefined);
+    // Its memory is back when the commit, its log append included, has ended (#83 round 4 review,
+    // P2: `cleaned` was the placeholder, resolved while the append was still pending).
+    run.cleaned = cleanedAfter([run.done]);
     return run;
   }
 

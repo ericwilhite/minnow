@@ -108,14 +108,17 @@
  *
  * Native `settled()` is a separate resource fence for owner retirement. It also drains
  * deferred launch/program and sizing work after cancellation, and a table scan's read in flight
- * when the execution was cancelled: the plan's own scan or a late fetch's payload scan. The
+ * when the execution was cancelled: the plan's own scan or a late fetch's payload scan (the
+ * ordered index fetch's included). The
  * plan's resources wait for that scan's `closed` before they retire its grant, and the runtime's
  * close waits for them, because memory a read in flight may still write into cannot be returned
  * early. `executed` and `delivered` do not wait for any read: `cancel()` rejects `executed` with
  * the abort reason while the producer still runs, whatever it awaits (a scan's chunk or
- * physical read, an indexed row read, a conflict fetch, a dictionary probe, a spill read), and
- * also while a write drains its rows; once its statement's end has begun, the write reports its
- * own outcome. `settled()`, and so `Run.cleaned` and an owner's close, wait for the reads; one
+ * physical read, an indexed row read, a conflict fetch, a dictionary probe, a spill read), also
+ * while a write drains its rows and while its statement's end validates or cascades: all of that
+ * is before the commit, which the owner starts only after `executed`; once the commit has begun,
+ * the write reports the commit's outcome. `settled()` waits for the statement's end too, and so
+ * `Run.cleaned` and an owner's close wait for every read; one
  * the storage never answers keeps them pending (storage reads take no abort signal).
  * Cancellation still reaches admission and IO immediately.
  * The fence is allocated only when requested.

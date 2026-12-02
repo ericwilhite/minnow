@@ -1618,7 +1618,6 @@ export class QueryExecution implements Execution {
   #async = false;
   #settling = false;
   /** The statement's end (the DML completion point) has begun (`#finish`). */
-  #ending = false;
   /** Every runtime this execution made (a preparation restart makes another). */
   readonly #runtimes: QueryRuntime[] = [];
   #delivered = false;
@@ -1746,6 +1745,9 @@ export class QueryExecution implements Execution {
     }
   }
 
+  /** The runtime's close, then a write's input retirement and statement end, once started. */
+  #cleanup: Promise<unknown> | null = null;
+
   /** Resource retirement is independent of all existing outcome/delivery completions. */
   settled(): Promise<void> {
     let fence = retirements.get(this);
@@ -1766,6 +1768,9 @@ export class QueryExecution implements Execution {
     await sizingSettled(this.#controller.signal);
     for (const runtime of this.#runtimes)
       await Promise.resolve(runtime.closing).catch(() => undefined);
+    // A write's statement end, which may still read (foreign keys, cascades) after a cancel has
+    // already settled the outcome (#83 round 4 review, P1).
+    await this.#cleanup?.catch(() => undefined);
   }
 
   async #retire(): Promise<void> {
@@ -1811,9 +1816,11 @@ export class QueryExecution implements Execution {
       // the producer, its grants and its reads stay alive for retirement (`settled()`), which
       // still waits for them (#83 round 3 review, P1: a producer awaiting an indexed row read, a
       // point fetch, a dictionary probe or a physical scan read kept `executed` pending until
-      // the read answered, also while a write drains its rows). Not once its statement's end has
-      // begun: that is the write's completion point, and it reports its own outcome.
-      if (!this.#ending) this.#reject(error);
+      // the read answered, also while a write drains its rows). Also while its statement's end
+      // validates or cascades: that is before the commit, the write's completion point, which the
+      // owner starts only after this outcome (#83 round 4 review, P1: a statement end's foreign-
+      // key read kept the outcome and the connected request pending, with no commit begun).
+      this.#reject(error);
     }
   }
 
@@ -2063,13 +2070,13 @@ export class QueryExecution implements Execution {
                   // Cancelled while the rows drained: its outcome has been reported; the
                   // statement does not end.
                   this.#controller.signal.throwIfAborted();
-                  this.#ending = true;
                   return this.request.statement?.end(this.#controller.signal);
                 })
                 .finally(() => this.request.rowRules?.close());
             });
       if (cleanup instanceof Promise) {
         this.#async = true;
+        this.#cleanup = cleanup;
         cleanup
           .then(complete, (error: unknown) => {
             this.#settling = false;

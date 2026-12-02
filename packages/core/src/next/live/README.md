@@ -85,9 +85,11 @@ charges until they drain. Dispose cancels admission/execution and owner close dr
 forwards `Execution.settled()`, including deferred launch, program, delivery and sizing-job
 cleanup, and every read still in flight when the run was cancelled: its memory is back before
 `cleaned` resolves, so before the owner's close does. `Run.cleaned` is required on every run
-(owner/engine.ts), writes included; a run with no execution settles it with its outcome. `Run.done`
-rejects without waiting for any read, and a read the storage never answers keeps `cleaned`
-pending. The cohort launcher installs its work fence before synchronous planning/admission,
+(owner/engine.ts), writes included: a native command's or a DDL change's run settles it when its
+work has ended, and a commit's when the commit, its log append included, has ended. `Run.done`
+rejects without waiting for any read before the commit (a write's statement end, a native
+command's checks and an index backfill included), and a read the storage never answers keeps
+`cleaned` pending. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.

@@ -167,9 +167,10 @@ it.each(["before", "after"])("handles cancellation %s statement completion", asy
       await ending;
       if (when === "before") execution.cancel("cancel deferred checks");
       resume();
-      if (when === "before")
-        await expect(execution.executed).rejects.toMatchObject({ sqlState: "57014" });
-      else expect((await execution.executed).rowCount).toBe(1);
+      // Before the commit, a cancel is the outcome, also once the statement's checks have run
+      // (#83 round 4 review, P1; the lead's ruling: prompt until the commit boundary). After its
+      // end, the statement's rows stay staged in the transaction, which the caller rolls back.
+      await expect(execution.executed).rejects.toMatchObject({ sqlState: "57014" });
       await execution.delivered.catch(() => undefined);
       const probe = tx.statement({ rules });
       const table = probe.catalog.tableByName("cancel_dml");

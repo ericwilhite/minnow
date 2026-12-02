@@ -83,14 +83,14 @@ async function check(testCase: ParkedReadCase): Promise<void> {
     seen.executedCauses.map((cause) => cause === reason),
     `${label}: executed carries the caller's reason`,
   ).toEqual(Array.from({ length: seen.executions }, () => true));
-  if (seen.executions > 0) {
-    expect(seen.doneWhileParked, `${label}: Run.done rejected while parked`).toBe("rejected");
-    if (seen.clientWhileParked !== null)
-      expect(seen.clientWhileParked, `${label}: the request rejected while parked`).toBe(
-        "rejected",
-      );
-    reach.reach("outcome rejected while parked");
-  } else reach.reach("no execution at the parked read");
+  // Every run, with an execution or not (a native command's, a DDL's): before its commit, the
+  // outcome is the caller's (#83 round 4 review, P1: the native writes and the index backfill,
+  // with no execution at the read, kept their run and the connected request pending).
+  expect(seen.doneWhileParked, `${label}: Run.done rejected while parked`).toBe("rejected");
+  if (seen.clientWhileParked !== null)
+    expect(seen.clientWhileParked, `${label}: the request rejected while parked`).toBe("rejected");
+  reach.reach("outcome rejected while parked");
+  if (seen.executions === 0) reach.reach("no execution at the parked read");
   expect(seen.runs, `${label}: the statement's run`).toBeGreaterThan(0);
   for (const error of seen.doneErrors)
     expect(carries(error, reason), `${label}: Run.done carries the caller's reason`).toBe(true);
