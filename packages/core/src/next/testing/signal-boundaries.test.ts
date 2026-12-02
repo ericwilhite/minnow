@@ -11,7 +11,12 @@
  *   cannot hide the next one's cancellation.
  * - The storage layer's Web Locks adapter, and the leases every backend hands out, give their
  *   callers plain signals the engine does not listen on directly.
- * - A handshake superseded before its welcome settles, and its client can be collected.
+ * - A handshake superseded before its welcome settles, and its client can be collected, also while
+ *   the caller keeps the rejection (#84 round 7 review, P2: its unformatted stack kept the client).
+ * - A released I/O target keeps no reference to its former parent or that parent's later reason
+ *   (#84 round 7 review, P2: 64 released targets kept 64 parents and their 64 KiB reasons).
+ * - A disconnected client lets go of every cancelled request's signal and body, open or closed
+ *   (#84 round 7 review, P2: the outbox kept all 64 after close).
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";
@@ -23,7 +28,7 @@ import { expect, it } from "vitest";
 import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { ChunkReader } from "../page/reader.js";
-import { ownedSignal } from "../signals.js";
+import { ioLink, ownedController, ownedSignal } from "../signals.js";
 import type { ChunkReads } from "../exec/scan.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { NativeAuthority } from "../storage/native-fence.js";
@@ -242,4 +247,76 @@ it("a handshake superseded before its welcome settles, and its client goes", asy
   expect(seen.settled, "superseded handshakes settled").toBe(24);
   expect(getEventListeners(ownedSignal(caller.signal), "abort").length, "listeners left").toBe(0);
   expect(clients.filter((ref) => ref.deref() !== undefined).length, "clients reachable").toBe(0);
+});
+
+it("a superseded handshake's rejection, kept by the caller, keeps no closed client", async () => {
+  const clients: Array<WeakRef<ProtocolClient>> = [];
+  const errors: unknown[] = [];
+  // One function a cycle: a loop's last iteration would keep its locals in this frame.
+  const cycle = async (): Promise<void> => {
+    const client = new ProtocolClient(),
+      first = new MessageChannel(),
+      second = new MessageChannel();
+    clients.push(new WeakRef(client));
+    const replaced = client.connect(first.port1).catch((error: unknown) => {
+      errors.push(error);
+    });
+    const next = client.reconnect(second.port1).catch(() => undefined);
+    client.close();
+    first.port2.close();
+    second.port2.close();
+    await Promise.all([replaced, next]);
+  };
+  for (let i = 0; i < 24; i++) await cycle();
+  for (let i = 0; i < 12; i++) {
+    await turn();
+    gc();
+  }
+  expect(errors, "the rejections are kept").toHaveLength(24);
+  expect(clients.filter((ref) => ref.deref() !== undefined).length, "clients reachable").toBe(0);
+});
+
+it("a released I/O target keeps no reference to its former parent or a later reason", async () => {
+  const cycles = Array.from({ length: 64 }, () => {
+    const parent = ownedController(),
+      link = ioLink(parent.signal);
+    const reason = new Uint8Array(65536);
+    const kept = { parent: new WeakRef(parent.signal), reason: new WeakRef(reason) };
+    link.release();
+    parent.abort(reason);
+    return { target: link.signal, ...kept };
+  });
+  for (let i = 0; i < 12; i++) {
+    await turn();
+    gc();
+  }
+  expect(cycles.filter((c) => !c.target.aborted).length, "released targets stay live").toBe(64);
+  expect(cycles.filter((c) => c.parent.deref() !== undefined).length, "parents kept").toBe(0);
+  expect(cycles.filter((c) => c.reason.deref() !== undefined).length, "reasons kept").toBe(0);
+});
+
+it("a disconnected client lets go of its cancelled requests, open and closed", async () => {
+  const client = new ProtocolClient();
+  const db = new MinnowDatabaseClient(client, { ready: Promise.resolve() });
+  const signals: Array<WeakRef<AbortSignal>> = [];
+  const cycle = async (): Promise<void> => {
+    const stop = new AbortController();
+    signals.push(new WeakRef(stop.signal));
+    const work = db.execute("INSERT INTO t VALUES ($1)", [new Uint8Array(65536)], {
+      signal: stop.signal,
+    });
+    stop.abort("offline");
+    await expect(work).rejects.toBe("offline");
+  };
+  for (let i = 0; i < 64; i++) await cycle();
+  const alive = async () => {
+    for (let i = 0; i < 12; i++) {
+      await turn();
+      gc();
+    }
+    return signals.filter((ref) => ref.deref() !== undefined).length;
+  };
+  expect(await alive(), "signals kept while disconnected").toBe(0);
+  client.close();
+  expect(await alive(), "signals kept after close").toBe(0);
 });

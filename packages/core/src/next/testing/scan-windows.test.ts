@@ -285,6 +285,9 @@ describe("coalesced scan window task lifecycle", () => {
               new Set<AbortSignal | undefined>(),
               new Set<AbortSignal | undefined>(),
             ];
+            // Read at open, while the target is linked: a released target drops its parent (#84
+            // round 8), and the window coalesces only while its readers are open.
+            const identities = new Set<AbortSignal | undefined>();
             const storageSignals = new Set<AbortSignal | undefined>();
             const read: typeof ctx.pages.read = (refs, options) => {
               if (inWindow && attempt === 0) storageSignals.add(options.signal);
@@ -294,6 +297,7 @@ describe("coalesced scan window task lifecycle", () => {
             const reads: ChunkReads = {
               open(p, c, options) {
                 signals[attempt]?.add(options.signal);
+                if (attempt === 0) identities.add(signalIdentity(options.signal));
                 return chunkReads.open(p, c, options);
               },
               loadTogether(loads) {
@@ -355,10 +359,13 @@ describe("coalesced scan window task lifecycle", () => {
               const firstSignal = opened[0];
               expect(firstSignal, "the scan's signal must reach readers").toBeDefined();
               expect(opened.length, "a target for each open").toBe(columns);
+              expect(identities.size, "one identity for the group's targets").toBe(1);
+              expect([...identities][0], "the scan's work").toBeDefined();
+              // Released with the scan, a target no longer shares its group's identity.
               expect(
                 new Set(opened.map((signal) => signalIdentity(signal))).size,
-                "one identity for the group's targets",
-              ).toBe(1);
+                "released targets keep no parent",
+              ).toBe(columns);
               expect(
                 opened.filter((signal) => signal !== undefined && ownedSignal(signal) === signal),
                 "owned signals handed to the injected reads",

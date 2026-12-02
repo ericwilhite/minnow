@@ -416,7 +416,11 @@ export class ProtocolClient {
    * while an earlier one's parameters were being copied, or while a replaced connection's drain
    * ran, was posted ahead of requests issued before it). A drain rebuilds it from `#pending`.
    */
-  #outbox: Array<{ readonly pending: Pending; readonly retry: boolean }> = [];
+  #outbox: Array<
+    | { readonly pending: Pending; readonly retry: boolean }
+    /** A message that must follow the requests queued before it (a prepared handle's release). */
+    | { readonly pending: null; readonly post: (port: MessagePort) => void }
+  > = [];
   /** `#pump` is posting: a request it causes (a getter, a callback) waits behind it. */
   #pumping = false;
   #prepared = 0;
@@ -692,7 +696,12 @@ export class ProtocolClient {
     // 24 closed clients reachable).
     const superseded = this.#welcome;
     this.#welcome = null;
-    superseded?.reject(new OwnerUnreachableError("a newer connection replaced this handshake"));
+    // Its stack formatted at once: V8 keeps an unformatted stack's receivers, this client among
+    // them, for as long as the caller keeps the error (#84 round 7 review, P2: 24 kept
+    // supersession errors kept 24 closed clients).
+    superseded?.reject(
+      formatted(new OwnerUnreachableError("a newer connection replaced this handshake")),
+    );
     this.#port = port;
     this.#drained = false;
     this.#generation++;
@@ -717,7 +726,7 @@ export class ProtocolClient {
         this.#welcome = null;
         this.#port = null;
         port.close();
-        reject(new OwnerUnreachableError("the owner did not answer the handshake"));
+        reject(formatted(new OwnerUnreachableError("the owner did not answer the handshake")));
       };
       ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });
       this.#welcome = {
@@ -760,11 +769,13 @@ export class ProtocolClient {
     this.#port?.close();
     const welcome = this.#welcome;
     this.#welcome = null;
-    welcome?.reject(new ClientClosedError());
+    welcome?.reject(formatted(new ClientClosedError()));
     for (const pending of [...this.#pending.values()]) this.#fail(pending, new ClientClosedError());
     this.#sessions.clear();
     this.#lostCauses.clear();
     this.#preparedKinds.clear();
+    this.#heldReleases.clear();
+    this.#outbox = [];
     this.#session0.transaction = "idle";
   }
 
@@ -990,8 +1001,31 @@ export class ProtocolClient {
   /** Releases a connection-scoped prepared handle. It cannot survive a reconnect. */
   unprepare(id: number): void {
     this.#preparedKinds.delete(id);
-    if (!this.#closed) this.#port?.postMessage({ t: "unprepare", id });
+    if (this.#closed) return;
+    // After the requests issued before it that use the handle have finished: the owner releases a
+    // handle at once, while an execution may still wait behind its session (#84 round 7 review,
+    // P2: a release posted at once overtook an execution issued before it, which then failed with
+    // "Prepared statement 1 does not exist"). A reconnect drops it with the handle.
+    const uses = new Set<number>();
+    for (const pending of this.#pending.values())
+      if ((pending.body as { prepared?: unknown }).prepared === id) uses.add(pending.seq);
+    if (uses.size > 0) this.#heldReleases.set(id, uses);
+    else this.#queueUnprepare(id);
   }
+
+  /** Posts a prepared handle's release behind every request queued before it. */
+  #queueUnprepare(id: number): void {
+    this.#outbox.push({
+      pending: null,
+      post: (port) => {
+        port.postMessage({ t: "unprepare", id });
+      },
+    });
+    this.#pump();
+  }
+
+  /** Prepared handles released while requests issued before still use them: id → their seqs. */
+  readonly #heldReleases = new Map<number, Set<number>>();
 
   execute(
     id: number,
@@ -1483,8 +1517,13 @@ export class ProtocolClient {
     try {
       while (this.#outbox.length > 0 && this.#ready()) {
         const next = this.#outbox.shift();
+        if (next === undefined) continue;
+        if (next.pending === null) {
+          if (this.#port !== null) next.post(this.#port);
+          continue;
+        }
         // Settled meanwhile (cancelled before it was sent, the client closed): not sent.
-        if (next === undefined || this.#pending.get(next.pending.seq) !== next.pending) continue;
+        if (this.#pending.get(next.pending.seq) !== next.pending) continue;
         this.#post(next.pending, next.retry);
       }
     } finally {
@@ -1571,8 +1610,20 @@ export class ProtocolClient {
     const pending = this.#pending.get(seq);
     if (pending === undefined) return;
     this.#pending.delete(seq);
+    // A settled request leaves the queue now, not when the pump next runs: a disconnected client
+    // may never pump again, and the entry holds the request's body and signal (#84 round 7 review,
+    // P2: 64 cancelled offline INSERTs kept their signals and 64 KiB parameters past close).
+    if (!pending.sent) {
+      const at = this.#outbox.findIndex((entry) => entry.pending === pending);
+      if (at >= 0) this.#outbox.splice(at, 1);
+    }
     pending.cancelCleanup?.();
     pending.cancelCleanup = null;
+    for (const [id, uses] of this.#heldReleases)
+      if (uses.delete(seq) && uses.size === 0) {
+        this.#heldReleases.delete(id);
+        if (!this.#closed) this.#queueUnprepare(id);
+      }
     this.#sequencer.resolve(seq);
     if (pending.control && pending.session === 0) this.#session0.unresolvedControl--;
     pending.retire();
@@ -1978,4 +2029,10 @@ function emptySummary(): StatementSummary {
     transaction: "idle",
     catalogVersion: 0,
   };
+}
+
+/** `error` with its stack formatted now, so it keeps no receiver of the frames that made it. */
+function formatted<E extends Error>(error: E): E {
+  void error.stack;
+  return error;
 }

@@ -383,7 +383,17 @@ export class RegistryCommands {
       }
     };
     const pending = run()
-      .catch((reason: unknown) => {
+      .catch((error: unknown) => {
+        // A rejected wait (a checkpoint on the command's root, a read) reports the sources in
+        // their order, as every check after a wait does: an earlier caller's abort is the reason,
+        // not the root's (#84 round 7 review, P2: a checkpoint that rejected on the owner's
+        // signal replaced the caller's reason with `CancelledError`).
+        let reason = error;
+        try {
+          verify();
+        } catch (ordered) {
+          reason = ordered;
+        }
         this.#failure = { reason };
         throw reason;
       })

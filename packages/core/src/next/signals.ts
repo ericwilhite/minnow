@@ -133,10 +133,16 @@ export function ioLink(signal: AbortSignal): IoLink {
   // The target first, then its follower: an engine listener on the follower that reads the
   // target (`linkSignals`' check of its sources) finds it aborted. The target's own listeners
   // cannot keep the follower's from running: they are separate event targets.
+  // Released, it no longer coalesces with its parent's other readers, and keeps no reference to
+  // the parent or a later abort reason (#84 round 7 review, P2: 64 released targets kept their
+  // former parents and those parents' 64 KiB reasons alive).
+  const unparent = (): void => {
+    parents.delete(controller.signal);
+  };
   if (owned.aborted) {
     controller.abort(owned.reason);
     follower.abort(owned.reason);
-    return { signal: controller.signal, release: NONE };
+    return { signal: controller.signal, release: unparent };
   }
   const forward = (): void => {
     controller.abort(owned.reason);
@@ -150,6 +156,7 @@ export function ioLink(signal: AbortSignal): IoLink {
       if (released) return;
       released = true;
       owned.removeEventListener("abort", forward);
+      unparent();
     },
   };
 }
