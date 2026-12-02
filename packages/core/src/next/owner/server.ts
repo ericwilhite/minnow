@@ -1153,9 +1153,12 @@ class Connection {
     lowering: { text: string | null } = { text: null },
   ): PlannedStatement {
     // Records the text being lowered: when lowering throws, it stays (`statementFailed`).
-    const plan = (sql: string): PlannedStatement => {
+    const plan = (
+      sql: string,
+      parameterTypes?: PlannedStatement["parameters"],
+    ): PlannedStatement => {
       lowering.text = sql;
-      const planned = session.plan(sql);
+      const planned = session.plan(sql, parameterTypes);
       lowering.text = null;
       return planned;
     };
@@ -1168,10 +1171,13 @@ class Connection {
       if (text !== null && text !== entry.text)
         throw new ProtocolError("Prepared fallback SQL does not match its handle");
       // Re-planned against the session's catalog when it differs (the planned entry stays the
-      // shared one, so a transaction's private plan never outlives it).
+      // shared one, so a transaction's private plan never outlives it), with the types it was
+      // prepared with: PostgreSQL's re-analysis keeps a prepared statement's parameter types, and
+      // refuses with the planner's SQLSTATE a plan they no longer fit (#87 r4 review: a handle run
+      // after a committed column swap inferred them again and committed another row).
       return entry.planned.catalogVersion === session.catalogVersion
         ? entry.planned
-        : plan(entry.text);
+        : plan(entry.text, entry.planned.parameters);
     }
     if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
     return plan(text);

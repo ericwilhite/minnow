@@ -427,6 +427,13 @@ export class ProtocolClient {
   #prepared = 0;
   /** Prepared id → its statement kind, as the owner's front end classified it (`Prepared`). */
   readonly #preparedKinds = new Map<number, PreparedStatementKind>();
+  /**
+   * Prepared id → its SQL, sent as the request's fallback text when a request by that id is
+   * resent on a new connection (protocol.ts `StatementRequest.text`): the handle is gone there,
+   * and the ledger's answer to a recorded request needs the statement's command (#87 r4 review:
+   * a resent prepared CREATE TABLE AS answered `STATEMENT 1`).
+   */
+  readonly #preparedTexts = new Map<number, string>();
   /** Releases waiting for a request to ride on, by target. */
   readonly #releases = new Map<number, { through: number; bytes: number }>();
   #releaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -588,9 +595,9 @@ export class ProtocolClient {
   #resendPending(): void {
     const outbox: Array<{ readonly pending: Pending; readonly retry: boolean }> = [];
     // In send order. Nothing is decided here: every request that was sent goes back to the new
-    // owner unchanged, whose ledger answers it (a recorded outcome, or a refusal saying what its
-    // absence proves). A request that depended on the old connection is not resendable, so the
-    // new owner never runs it.
+    // owner unchanged (a request by prepared handle also carries its SQL, `#send`), whose ledger
+    // answers it (a recorded outcome, or a refusal saying what its absence proves). A request
+    // that depended on the old connection is not resendable, so the new owner never runs it.
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
       if (pending.sentOn === this.#generation) continue;
       const { session, kind } = pending;
@@ -783,6 +790,7 @@ export class ProtocolClient {
     this.#preparedKinds.clear();
     this.#heldReleases.clear();
     this.#outbox = [];
+    this.#preparedTexts.clear();
     this.#session0.transaction = "idle";
   }
 
@@ -983,6 +991,7 @@ export class ProtocolClient {
     readonly retired: Promise<void>;
   } {
     const id = ++this.#prepared;
+    this.#preparedTexts.set(id, sql);
     const task = this.#request(
       {
         t: "prepare",
@@ -1008,6 +1017,7 @@ export class ProtocolClient {
   /** Releases a connection-scoped prepared handle. It cannot survive a reconnect. */
   unprepare(id: number): void {
     this.#preparedKinds.delete(id);
+    this.#preparedTexts.delete(id);
     if (this.#closed) return;
     // After the requests issued before it that use the handle have finished: the owner releases a
     // handle at once, while an execution may still wait behind its session (#84 round 7 review,
@@ -1565,8 +1575,15 @@ export class ProtocolClient {
     pending.sent = true;
     pending.sentOn = this.#generation;
     const releases = this.#takeReleases();
+    // A resend goes to a new connection, where a prepared handle does not exist: its SQL goes
+    // with it as the fallback the protocol defines (the request's identity is its header).
+    const body = pending.body;
+    const fallback =
+      retry && body.t === "statement" && body.text === null && body.prepared !== null
+        ? (this.#preparedTexts.get(body.prepared) ?? null)
+        : null;
     port.postMessage({
-      ...pending.body,
+      ...(fallback === null ? body : { ...body, text: fallback }),
       ...(releases === null ? {} : { releases }),
       seq: pending.seq,
       sentAtMs: pending.sentAtMs,

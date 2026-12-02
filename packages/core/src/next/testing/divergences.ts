@@ -678,6 +678,21 @@ export const TEXT_VALUE_FOR_NUMERIC_PARAMETER = {
 } as const;
 
 /**
+ * KNOWN BUG, the mirror of TEXT_VALUE_FOR_NUMERIC_PARAMETER (found by the CREATE TABLE AS
+ * writer-turn generator at 64 runs, #87 r5; reported to the lead, ruling pending): a number bound
+ * to a parameter typed text (`textcol = $1` with `[-2]`) is refused with 22023 ("text value
+ * expected", exec/parameters.ts). PostgreSQL receives every parameter as text, so `-2` is the
+ * text '-2' and the statement runs. Here PostgreSQL does not refuse at all.
+ */
+export const NUMBER_VALUE_FOR_TEXT_PARAMETER = {
+  id: "number-value-for-text-parameter",
+  ruling:
+    "known bug (#87 r5, 2026-12-02): reported to the lead with TEXT_VALUE_FOR_NUMERIC_PARAMETER",
+  authority:
+    "PostgreSQL: parameters arrive as text and textin accepts any text; observed in PGlite",
+} as const;
+
+/**
  * KNOWN BUG, not an accepted divergence (lead, 2026-12-02: already filed for a separate fix; the
  * matcher stays until then). Found by the CREATE TABLE AS writer-turn generator (#87 r3):
  * `real + integer` is typed real here; PostgreSQL resolves it to `float4 + float8` (the integer
