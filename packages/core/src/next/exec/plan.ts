@@ -74,7 +74,13 @@ import {
   exceptMinimumBytes,
   type ExceptCheckpoint,
 } from "./except.js";
-import { readValue, boundSource, type ReadSource, type ReadBound } from "../page/read-bounds.js";
+import {
+  readValue,
+  boundSource,
+  trackSizing,
+  type ReadSource,
+  type ReadBound,
+} from "../page/read-bounds.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { batchTargetFor, type Grant } from "../memory/governor.js";
 import { jsonLiteralBytes, jsonInputsBounded, phaseRetainingParents } from "./json-plan.js";
@@ -1720,6 +1726,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   emitLocator: rel.emitLocator,
                   context,
                   loans: { borrow: (bytes) => grant.borrow(bytes, runtime.signal) },
+                  // An aborted scan's read in flight settles before the execution does.
+                  retire: (work) => {
+                    trackSizing(runtime.signal, work);
+                  },
                   // Larger batches remain restricted to explicit relinquishing export consumers.
                   targetBytes: runtime.request.outputBuffers
                     ? (owner?.terminalBatchTarget(2 * target) ?? target)
