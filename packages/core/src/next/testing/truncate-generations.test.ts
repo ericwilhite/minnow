@@ -518,9 +518,29 @@ const allocate = Object.getOwnPropertyDescriptor(MetadataBudget.prototype, "allo
   this: MetadataBudget,
   bytes: number,
 ) => boolean;
+const retry = Object.getOwnPropertyDescriptor(MetadataBudget.prototype, "retry")
+  ?.value as MetadataBudget["retry"];
 afterEach(() => {
   MetadataBudget.prototype.allocate = allocate;
+  MetadataBudget.prototype.retry = retry;
 });
+
+/**
+ * The memtables table `t` has in the published state now, each counted once its memory is given
+ * back (`releaseAll`): the replaced generation's, when a TRUNCATE follows.
+ */
+function watchMemtables(path: WritePathImpl, t: number) {
+  const memtables = [...(path.state().tables.get(t)?.memtables ?? [])];
+  const released = new Set<object>();
+  for (const memtable of memtables) {
+    const release = memtable.releaseAll.bind(memtable);
+    memtable.releaseAll = () => {
+      released.add(memtable);
+      release();
+    };
+  }
+  return { count: memtables.length, released };
+}
 
 /**
  * Refuses, once, the next metadata charge a TRUNCATE's finalize makes while `armed` (its state's
@@ -557,54 +577,64 @@ const macrotask = () => new Promise((resolve) => setImmediate(resolve));
  * to the replaced generation stayed on the published state. Now the committed state changes at
  * once and its publication is deferred and retried, as a DROP's.
  */
-it("a refused finalize publication is retried, never an unhandled rejection", async () => {
-  const { refusal, stop } = refuseFinalize();
-  const h = new Harness("strict", "sim", 4, undefined, { merges: { mode: "off" } });
-  try {
-    let path = await h.open();
-    const t = await create(path, "items", true);
-    await autocommit(path, (st) => insert(st, t, [1, 2, 3, 4]));
-    await path.recycleLog();
-    refusal.armed = true;
-    const tx = await path.begin();
-    let st = tx.statement({ rules });
-    await truncate(st, t);
-    await st.end();
-    st = tx.statement({ rules });
-    await insert(st, t, [5]);
-    await st.end();
-    const receipt = await tx.commit(null);
-    await receipt.durable;
-    for (let k = 0; k < 100 && path.state().tables.get(t)?.replaced !== undefined; k++)
-      await macrotask();
-    expect(refusal.refused, "the finalize's publication was refused").toBe(1);
-    expect(refusal.unhandled, "no unhandled rejection").toEqual([]);
-    expect(path.failure, "the path has not failed").toBeNull();
-    expect(
-      path.state().tables.get(t)?.replaced,
-      "the retried publication drops the link",
-    ).toBeUndefined();
-    const view = path.pin();
+for (const refused of [false, true])
+  it(`a ${refused ? "refused" : "funded"} finalize publication is retried, never an unhandled rejection`, async () => {
+    const { refusal, stop } = refuseFinalize();
+    const h = new Harness("strict", "sim", 64, undefined, { merges: { mode: "off" } });
     try {
-      await check(view, t, [5], [1, 2, 3, 4, 5]);
+      let path = await h.open();
+      const t = await create(path, "items", true);
+      await autocommit(path, (st) => insert(st, t, [1, 2, 3, 4]));
+      await path.recycleLog();
+      // And two rows in a memtable: the replaced generation holds memory.
+      await autocommit(path, (st) => insert(st, t, [10, 11]));
+      const replaced = watchMemtables(path, t);
+      expect(replaced.count, "the replaced generation has a memtable").toBeGreaterThan(0);
+      refusal.armed = refused;
+      const tx = await path.begin();
+      let st = tx.statement({ rules });
+      await truncate(st, t);
+      await st.end();
+      st = tx.statement({ rules });
+      await insert(st, t, [5]);
+      await st.end();
+      const receipt = await tx.commit(null);
+      await receipt.durable;
+      for (let k = 0; k < 100 && path.state().tables.get(t)?.replaced !== undefined; k++)
+        await macrotask();
+      expect(refusal.refused, "the finalize's publication was refused").toBe(refused ? 1 : 0);
+      expect(refusal.unhandled, "no unhandled rejection").toEqual([]);
+      expect(path.failure, "the path has not failed").toBeNull();
+      expect(
+        path.state().tables.get(t)?.replaced,
+        "the retried publication drops the link",
+      ).toBeUndefined();
+      // #88 r5 review P2: once a state without the link is current (and no older reader is open),
+      // the replaced generation's memory is given back, while the path is open.
+      expect(replaced.released.size, "the replaced memtables are released while open").toBe(
+        replaced.count,
+      );
+      const view = path.pin();
+      try {
+        await check(view, t, [5], [1, 2, 3, 4, 5, 10, 11]);
+      } finally {
+        view.release();
+      }
+      path = await h.reopen();
+      const reopened = path.pin();
+      try {
+        await check(reopened, t, [5], [1, 2, 3, 4, 5, 10, 11]);
+      } finally {
+        reopened.release();
+      }
+      await path.quiesce();
+      await h.space.audit();
     } finally {
-      view.release();
+      stop();
+      await h.close();
     }
-    path = await h.reopen();
-    const reopened = path.pin();
-    try {
-      await check(reopened, t, [5], [1, 2, 3, 4, 5]);
-    } finally {
-      reopened.release();
-    }
-    await path.quiesce();
-    await h.space.audit();
-  } finally {
-    stop();
-    await h.close();
-  }
-  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
-});
+    expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+  });
 
 /**
  * #88 r4 review P2: two committed truncates of one table become durable in one log group, and
@@ -687,6 +717,166 @@ it("a refused finalize leaves no truncate pending to hold another table's flushe
     await h.space.audit();
   } finally {
     stop();
+    gate.armed = false;
+    gate.resume.resolve();
+    await h.close();
+  }
+  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+});
+
+/**
+ * #88 r5 review P2: the finalize's publication stays deferred (every pin refused, its growth
+ * refused 53200, as under lasting pressure) until the path closes. The replaced generation is
+ * still owned meanwhile (`#ownedStates`), so the close gives its memory back.
+ */
+it("a close while the finalize's publication is deferred releases the replaced generation", async () => {
+  const unhandled: string[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(String((reason as { name?: string } | null)?.name ?? reason));
+  };
+  process.on("unhandledRejection", onUnhandled);
+  const deferral = { armed: false, refused: 0 };
+  const stack = () => {
+    const limit = Error.stackTraceLimit;
+    Error.stackTraceLimit = 60;
+    const trace = new Error().stack ?? "";
+    Error.stackTraceLimit = limit;
+    return trace;
+  };
+  MetadataBudget.prototype.allocate = function (bytes: number) {
+    if (deferral.armed && bytes > 0) {
+      const trace = stack();
+      if (
+        trace.includes("pinState") &&
+        (trace.includes("publishDeferred") || trace.includes("MetadataBudget.retry"))
+      ) {
+        deferral.refused += 1;
+        throw new MetadataPressure(bytes, this.grant.allocated + bytes);
+      }
+    }
+    return allocate.call(this, bytes);
+  };
+  const refusingRetry: MetadataBudget["retry"] = function (
+    this: MetadataBudget,
+    work,
+    check,
+    grow,
+    ...rest
+  ) {
+    const refuse = deferral.armed && stack().includes("publishDeferred");
+    // The original, for this work (its own result type).
+    return retry.call(
+      this,
+      work,
+      check,
+      refuse
+        ? () => Promise.reject(Object.assign(new Error("growth refused"), { sqlState: "53200" }))
+        : grow,
+      ...rest,
+    ) as ReturnType<typeof work>;
+  };
+  MetadataBudget.prototype.retry = refusingRetry;
+  const h = new Harness("strict", "sim", 64, undefined, { merges: { mode: "off" } });
+  try {
+    const path = await h.open();
+    const t = await create(path, "items", true);
+    await autocommit(path, (st) => insert(st, t, [1, 2, 3, 4]));
+    await path.recycleLog();
+    await autocommit(path, (st) => insert(st, t, [10, 11]));
+    const replaced = watchMemtables(path, t);
+    expect(replaced.count, "the replaced generation has a memtable").toBeGreaterThan(0);
+    deferral.armed = true;
+    const tx = await path.begin();
+    const st = tx.statement({ rules });
+    await truncate(st, t);
+    await st.end();
+    await (
+      await tx.commit(null)
+    ).durable;
+    for (let k = 0; k < 5; k++) await macrotask();
+    expect(deferral.refused, "the finalize's publication was refused").toBeGreaterThan(0);
+    expect(
+      path.state().tables.get(t)?.replaced,
+      "still deferred: the link is published",
+    ).toBeDefined();
+    expect(replaced.released.size, "nothing released while a state links it").toBe(0);
+    await path.close();
+    expect(replaced.released.size, "the close released the replaced memtables").toBe(
+      replaced.count,
+    );
+    expect(unhandled, "no unhandled rejection").toEqual([]);
+    deferral.armed = false;
+    const reopened = await h.reopen();
+    const view = reopened.pin();
+    try {
+      await check(view, t, [], [1, 2, 3, 4, 10, 11]);
+    } finally {
+      view.release();
+    }
+    await h.space.audit();
+  } finally {
+    deferral.armed = false;
+    process.off("unhandledRejection", onUnhandled);
+    await h.close();
+  }
+  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+});
+
+/**
+ * #88 r5 review P2 (since stage 1): under strict durability, a TRUNCATE and then a DROP of the
+ * same table, durable in one log group. The truncate's finalize cut the chain before its
+ * dropped-table return, and the DROP's state work (once it is durable) walks that chain: the
+ * replaced generation was released by neither, and held its memory until close (the governor
+ * grew by about 0.13 MiB a round). Each round's replaced memtables must go while the path is open,
+ * and the governor must stay flat.
+ */
+it("a strict TRUNCATE then DROP in one log group releases the replaced generation while open", async () => {
+  const h = new Harness("strict", "sim", 4096, undefined, { merges: { mode: "off" } });
+  const gate = gatedLog(h);
+  const used: number[] = [];
+  try {
+    const path = await h.open();
+    for (let round = 0; round < 12; round++) {
+      const t = await create(path, `t${String(round)}`);
+      await autocommit(path, (st) =>
+        insert(
+          st,
+          t,
+          Array.from({ length: 2000 }, (_, k) => k + 1),
+        ),
+      );
+      const replaced = watchMemtables(path, t);
+      expect(replaced.count).toBeGreaterThan(0);
+      gate.armed = true;
+      let tx = await path.begin();
+      let st = tx.statement({ rules });
+      await truncate(st, t);
+      await st.end();
+      const truncated = await tx.commit(null);
+      await gate.entered.promise;
+      gate.armed = false;
+      tx = await path.begin();
+      st = tx.statement({ rules });
+      await st.changeCatalog({ kind: "dropTable", tableId: t });
+      await st.end();
+      const dropped = await tx.commit(null);
+      expect(path.durableLsn, "both commits wait for one log flush").toBeLessThan(truncated.lsn);
+      gate.resume.resolve();
+      await truncated.durable;
+      await dropped.durable;
+      gate.entered = deferred();
+      gate.resume = deferred();
+      for (let k = 0; k < 5; k++) await macrotask();
+      await path.quiesce();
+      expect(replaced.released.size, `round ${String(round)}: replaced memtables released`).toBe(
+        replaced.count,
+      );
+      used.push(h.governor.usedBytes);
+    }
+    expect(path.failure).toBeNull();
+    const second = used[1] ?? 0;
+    expect(Math.max(...used.slice(1)), "the governor stays flat").toBe(second);
+  } finally {
     gate.armed = false;
     gate.resume.resolve();
     await h.close();

@@ -2458,9 +2458,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     state.pendingTruncate = null;
     state.createdLsn = lsn;
     state.flushedThroughLsn = Math.max(state.flushedThroughLsn, lsn - 1);
-    // Dropped meanwhile (or by the same commit): its DROP retires what the durable root reached,
-    // and releases the chain.
-    if (this.#releasedStates.has(state) || this.#catalog.table(state.tableId) === undefined) return;
+    // Dropped meanwhile (or by the same commit): its DROP retires what the durable root reached.
+    // The chain is cut above, so a DROP whose state work runs later (strict: once it is durable)
+    // no longer reaches the replaced state: it is released here (#88 r5 review P2: it was held
+    // until close). Releasing twice is a no-op.
+    if (this.#releasedStates.has(state) || this.#catalog.table(state.tableId) === undefined) {
+      this.#releaseTableState(predecessor);
+      return;
+    }
     this.#summaries.delete(state.tableId);
     predecessor.successor = null;
     this.#replacedStates.push(predecessor);
