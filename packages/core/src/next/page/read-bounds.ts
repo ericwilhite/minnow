@@ -98,8 +98,9 @@ function run<T>(
 }
 
 export interface ReadSource {
-  /** Pressure-only unfiltered scan step. The executor enforces this row bound. */
-  readonly batchRows?: 1;
+  /** Pressure-only unfiltered scan step: at most this many rows a batch (a power of two, the
+   * largest that fits: exec/plan.ts's ladder). The executor enforces this row bound. */
+  readonly batchRows?: number;
   /** A physical locator is selected before decoding, with no pushed predicates.
    * At most one data page per column is live, rather than a whole scan interval. */
   readonly selectedRow?: true;
@@ -132,7 +133,7 @@ export interface ReadSource {
   readonly locators?: Float64Array;
 }
 export interface ReadBound {
-  readonly batchRows?: 1;
+  readonly batchRows?: number;
   readonly retain?: boolean;
   readonly bytes: number;
   readonly io: number;
@@ -699,14 +700,27 @@ export function boundSource(
                   if (page.largeRegion) {
                     const from = Math.max(w * span, page.firstRow),
                       to = Math.min(rows, (w + 1) * span, page.firstRow + page.rowCount);
-                    // An enforced one-row scan never assembles all large values in
-                    // this metadata interval together. Keep encoded page/directory
-                    // overlap unchanged; only the decoded multi-blob payload is a max.
+                    // An enforced bounded scan never assembles all large values in this
+                    // metadata interval together, only one batch's: the most any
+                    // `batchRows` consecutive rows hold. Keep encoded page/directory
+                    // overlap unchanged; only the decoded multi-blob payload is bounded.
                     let large = 0;
-                    if (source.batchRows === 1) {
+                    const batch = source.batchRows;
+                    if (batch !== undefined && batch < to - from) {
+                      // A sliding sum over the last `batch` physical rows (one row: each row's
+                      // own): the scan's batch spans at most that many (exec/table-scan.ts
+                      // `spanRows`), live or not. The row leaving the window is read again, not
+                      // kept: no array (#85 review, P2: a 1,024-row window was 8 KB the sizing
+                      // grant never saw).
+                      const rowBytes = (row: number) =>
+                        picked !== null && !picked.includes(row)
+                          ? 0
+                          : reader.largeValueBytes(row, row + 1);
+                      let sum = 0;
                       for (let row = from; row < to; row++) {
-                        if (picked !== null && !picked.includes(row)) continue;
-                        large = Math.max(large, reader.largeValueBytes(row, row + 1));
+                        sum += rowBytes(row);
+                        if (row - from >= batch) sum -= rowBytes(row - batch);
+                        large = Math.max(large, sum);
                         if ((row & 1023) === 0) {
                           const pause = pauseIfDue(task);
                           if (pause) yield pause;

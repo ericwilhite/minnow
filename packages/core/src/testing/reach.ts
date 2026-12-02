@@ -2367,6 +2367,23 @@ export const FLUSH_ROLLBACK_REACH = [
   "later committed row survives publication and reopen",
 ] as const;
 
+/** testing/scan-batch-ladder.test.ts: a capped scan keeps the largest batch that fits. */
+export const SCAN_BATCH_LADDER_REACH = [
+  "ordinary batch",
+  "a laddered batch size",
+  "refused after one row",
+  "stored rows",
+  "rows in memory",
+  "retained before laddering",
+  // #85 review: live rows apart in a stored group (P1); a batch held to its bound in a source
+  // whose widths change (P2).
+  "live rows apart under a laddered batch",
+  "a skewed source's batch at its bound",
+  // A refusal after a pass that fitted, which main's one-row strategy also refuses (#85 review,
+  // P1: retention fitted the first phase and the restore was refused where main's was not).
+  "refused where one-row batches are too",
+] as const;
+
 export const ROOT_CREDIT_REACH = [
   "five overlapping root frames prepaid",
   "large frame credit and encoded compatibility",

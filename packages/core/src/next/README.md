@@ -1333,7 +1333,20 @@ The read-side pushdown the executor's scan uses; four calls and one helper:
     reads; direct TableScan callers still opt in with `readWindowBytes`. Filtered/deleted groups
     retain selective reads. Resident shared loads preserve synchronous `next()` steps until a task yield is due. A refused
     optional window drops partial loads and shrinks before
-    falling back to batch reads. Window planning, cached installation, sorting and read/page
+    falling back to batch reads. When a query's minimum does not fit its cap, the planner
+    (`exec/plan.ts` `sizeSources`) first retains its resident sources, then halves the batch of
+    each unfiltered scan, from 1,024 rows down, and keeps the first size whose minimum fits. The
+    scan's demand never asks for more rows than that bound, its gathers and dense decodes span at
+    most that many physical rows (`TableScanOptions.spanRows`), and `page/read-bounds.ts` sizes
+    large values over the heaviest run of that many consecutive rows, live or deleted, with no
+    window array. Once over the cap, sizing measures each aggregate input column's largest value
+    (`boundedSourceRows`) with or without a batch bound, so a restore phase is sized by it. A
+    later phase may still refuse, but only where main's strategy (one-row batches before
+    retention, `SCAN_LADDER.oneRowFirst`) refuses too: `testing/scan-batch-ladder.test.ts`
+    generates width shapes (uniform, a width change within the source, live rows apart after
+    deletions, NULLs among mixed widths), a holder that leaves as the query reserves, checks every
+    batch against the bound and every large-value load against the sizing's I/O bound, and reruns
+    a late refusal with one-row batches. Window planning, cached installation, sorting and read/page
     continuations use the same R23.5 task clock as the scan/driver through B1's `task.ts`
     extraction. Already-resolved storage promises do not restart it. Missing pages are claimed
     before a yield so concurrent loads share their completion; started siblings still drain on

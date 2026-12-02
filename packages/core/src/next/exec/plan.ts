@@ -291,10 +291,18 @@ class Resources {
   }
 }
 
+/**
+ * Test seam: true sizes an over-cap query as main did, one-row scan batches before retention and
+ * no ladder (`sizeSources`), the strategy the ladder must not make refuse more
+ * (testing/scan-batch-ladder.test.ts).
+ */
+export const SCAN_LADDER = { oneRowFirst: false };
+
 /** Validate kernels with small compiler scratch, never constructing breaker pools or grants.
  * Kernel buffers are affine in capacity at multiples of 32 (validity words and power-of-two
  * decimal scratch included). Two small probes retain the fixed term and measure the per-row
  * term; execution still allocates its real buffers only from the admitted grant. */
+
 export function measureCompilerBuffers<T>(
   plan: { readonly parameters: PhysicalPlan["parameters"]; readonly resolveCall: CallResolver },
   input: readonly PhysicalType[],
@@ -1696,10 +1704,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 const countedSink = count(runtime, rel, outputSink);
                 const pageConsumer =
                   pageScan && !fts.enabled && !books ? countedSink.pageConsumer : undefined;
-                const oneRow = runtime.sourceBatchRows(rel.id) !== undefined;
-                const demand = oneRow
-                  ? () => Math.min(rowsNeeded?.() ?? BATCH_ROWS, 1)
-                  : rowsNeeded;
+                const batchRows = runtime.sourceBatchRows(rel.id);
+                const demand =
+                  batchRows !== undefined
+                    ? () => Math.min(rowsNeeded?.() ?? BATCH_ROWS, batchRows)
+                    : rowsNeeded;
                 const scanDemand = pageConsumer
                   ? () => {
                       for (const stop of stops) if (stop()) return 0;
@@ -1724,6 +1733,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     ? (owner?.terminalBatchTarget(2 * target) ?? target)
                     : target,
                   boundedMemory: true,
+                  ...(batchRows === undefined ? {} : { spanRows: batchRows }),
                   ...(pageConsumer === undefined ? {} : { pageConsumer }),
                   readWindowBytes: terminalFull ? runtime.sourceWindow(rel.id) : 0,
                   ...(output === undefined
@@ -4444,8 +4454,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     const sizeSources = function* (): SlicedJob<void> {
       const fixedMinimums = entries.map((entry) => entry.minimum);
       let windows = true,
-        singleRows = false,
-        resultSizing = false;
+        resultSizing = false,
+        retainTried = false,
+        // Each aggregate input column's largest value, measured once the query was over its cap
+        // (`boundedSourceRows`), with or without a batch bound: a later phase (an aggregate's
+        // restore) is sized by it, not the worst case (#85 review, P1: retention fitted the first
+        // phase with the ordinary batch, and the restore then asked 30,859,876 B of 25,165,824).
+        rowFacts = false;
+      // The rows a bounded scan's batch may hold (null: the ordinary batch). An over-cap minimum
+      // halves it, down to the largest batch that fits (the ladder below).
+      let scanRows: number | null = null;
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
@@ -4487,7 +4505,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 {
                   ...source,
                   windowBytes: windows ? source.windowBytes : 0,
-                  ...(singleRows && boundedScans.has(source.id) ? { batchRows: 1 as const } : {}),
+                  ...(scanRows !== null && boundedScans.has(source.id)
+                    ? { batchRows: scanRows }
+                    : {}),
                   ...(runtime.request.outputBuffers && source.windowBytes > 0
                     ? { retain: false }
                     : {}),
@@ -4526,7 +4546,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             const segments = selection(found ?? undefined);
             const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined));
             bounds.set(source.id, bound);
-            if (bound.batchRows === 1) {
+            if (bound.batchRows !== undefined || rowFacts) {
               if (boundedColumns === null) {
                 boundedColumns = new Map();
                 for (const planner of aggregatePlanners.values())
@@ -4752,21 +4772,33 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           plainSized.on = true;
           continue;
         }
-        if (overCap && !singleRows && sources.some((source) => boundedScans.has(source.id))) {
-          // No producer is open. Shrink the real read step before declaring its complete
-          // minimum irreducible: interval-wide multi-blob payloads need not coexist.
-          // Enforce the same bound in TableScan, not just in the sizing arithmetic.
-          singleRows = true;
+        // Retain the resident sources before shrinking any batch: a memtable read otherwise funds
+        // the worst case of its chunk's publication, whatever its batch holds (25 MB of a 24 MiB
+        // cap for a 1M-row GROUP BY over a text column), so only retention lowers it. A batch of
+        // one row instead made that query 1,000,000 batches: 272 aggregate passes, 812 MB
+        // re-spilled and 137 s, against 1.6 s for the same rows stored (#spill-perf).
+        const ladder =
+          overCap && scanRows !== 1 && sources.some((source) => boundedScans.has(source.id));
+        if (SCAN_LADDER.oneRowFirst && ladder) {
+          scanRows = 1;
           windows = false;
           continue;
         }
-        // Preserve an existing cheaper strategy before changing source retention.
-        if (
-          overCap &&
-          !(fallback !== null && aggregatePlanners.size === 0) &&
-          (yield* readValue(runtime.retryResidentSources(sources)))
-        )
+        if (overCap && !retainTried && !(fallback !== null && aggregatePlanners.size === 0)) {
+          retainTried = true;
+          rowFacts = true;
+          if (yield* readValue(runtime.retryResidentSources(sources))) continue;
+        }
+        if (ladder) {
+          // No producer is open. Shrink the real read step before declaring its complete
+          // minimum irreducible: interval-wide multi-blob payloads need not coexist. A ladder:
+          // each step halves the batch's rows, so the scan keeps the largest batch that fits,
+          // never one row unless only one row fits. The scan's demand asks for no more rows than
+          // the bound (the read path's byte hints already hold wide values to it).
+          scanRows = Math.max(1, Math.floor((scanRows ?? BATCH_ROWS) / 2));
+          windows = false;
           continue;
+        }
         break;
       }
       if (
