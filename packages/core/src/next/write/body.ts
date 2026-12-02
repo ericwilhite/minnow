@@ -23,7 +23,7 @@
  *     9 ftsMutation   varuint tableId, varuint schemaVersion (reference-free keyed history)
  */
 import { DURABLE_CODECS, DURABLE_FORMATS, requireTag } from "../durable-format.js";
-import type { BodyEffect, CommitFrameBody } from "../format/log-frame.js";
+import type { BodyEffect, CommitFrameBody, RequestFailure } from "../format/log-frame.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { SMALL_COMMIT_BYTES } from "./commit-buffers.js";
 import { ByteReader, ByteWriter } from "./bytes.js";
@@ -51,6 +51,11 @@ export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array
       writer.string(JSON.stringify(request.counts));
     } finally {
       release?.();
+    }
+    if (request.failure === undefined) writer.u8(0);
+    else {
+      writer.u8(1);
+      writer.string(JSON.stringify(request.failure));
     }
   }
   writer.varuint(body.effects.length);
@@ -138,7 +143,9 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
       const sequence = reader.varuint();
       const sentAtMs = reader.f64();
       const counts = JSON.parse(reader.string()) as Record<string, number>;
-      request = { clientId, sequence, sentAtMs, counts };
+      request = readFlag(reader)
+        ? { clientId, sequence, sentAtMs, counts, failure: readFailure(reader.string()) }
+        : { clientId, sequence, sentAtMs, counts };
     }
     const effects: BodyEffect[] = [];
     const count = reader.varuint();
@@ -149,6 +156,16 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
     if (error instanceof LogCorruptionError) throw error;
     throw new LogCorruptionError(`A commit body is malformed: ${String(error)}`);
   }
+}
+
+/** A recorded refusal: a code, and a SQLSTATE or null. */
+function readFailure(text: string): RequestFailure {
+  const value = JSON.parse(text) as unknown;
+  if (typeof value !== "object" || value === null) throw new TypeError("Bad request failure");
+  const { code, sqlState } = value as { code?: unknown; sqlState?: unknown };
+  if (typeof code !== "string" || (sqlState !== null && typeof sqlState !== "string"))
+    throw new TypeError("Bad request failure");
+  return { code, sqlState };
 }
 
 function readFlag(reader: ByteReader): boolean {

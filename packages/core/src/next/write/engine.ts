@@ -162,7 +162,7 @@ import {
   type WritePath,
   type WritePathStats,
 } from "../access/write-path.js";
-import { RequestLedger } from "../format/ledger.js";
+import { RequestLedger, type Outcome } from "../format/ledger.js";
 import {
   LogCorruptionError,
   newestLogHeader,
@@ -990,6 +990,44 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#unbindMetadataCaches = bindMetadataCaches(input.space, caches);
   }
 
+  async recordOutcome(request: CommitRequest): Promise<CommitReceipt> {
+    this.#check();
+    const ready = this.#credits.prepareCommit(this.#commitAbort.signal);
+    if (ready instanceof Promise) {
+      await ready;
+      this.#check();
+    }
+    // The request's own strings bound the frame (a code, a SQLSTATE, the counts' table names).
+    const bytes =
+      1024 +
+      2 * jsonBound(request.counts, SMALL_COMMIT_BYTES) +
+      4 * JSON.stringify(request.failure ?? null).length;
+    if (!this.#commitBuffers.grant.allocate(bytes))
+      throw new Error("Bounded request-record workspace was exhausted");
+    let lsn: number;
+    try {
+      const appended = this.#appender.append(
+        encodeBody({ request, effects: [] }, this.#sequenceBody),
+      );
+      lsn = appended instanceof Promise ? await appended : appended;
+      this.#check();
+    } finally {
+      this.#commitBuffers.grant.free(bytes);
+    }
+    this.#afterAppend();
+    const receipt = new Receipt(lsn, this.#appender);
+    const record = () => {
+      this.ledger.record(
+        hexId(request.clientId),
+        request.sequence,
+        requestOutcome(request, lsn, this.#now()),
+      );
+    };
+    if (this.durability === "strict") void receipt.durable.then(record, () => undefined);
+    else record();
+    return receipt;
+  }
+
   #logSequence(sequenceId: number, reservedThrough: bigint): MaybePromise<number> {
     const ready = this.#credits.prepareCommit(this.#commitAbort.signal);
     if (ready instanceof Promise)
@@ -1677,12 +1715,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     if (body.request !== null && decisions[body.effects.length] === true)
-      this.ledger.record(hexId(body.request.clientId), body.request.sequence, {
-        kind: "committed",
-        lsn,
-        counts: body.request.counts,
-        recordedAtMs: this.#now(),
-      });
+      this.ledger.record(
+        hexId(body.request.clientId),
+        body.request.sequence,
+        requestOutcome(body.request, lsn, this.#now()),
+      );
   }
 
   async #replayCatalog(effect: BodyEffect, lsn: number): Promise<void> {
@@ -4976,12 +5013,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const receipt = new Receipt(lsn, this.#appender);
     if (request !== null) {
       const record = () => {
-        this.ledger.record(hexId(request.clientId), request.sequence, {
-          kind: "committed",
-          lsn,
-          counts: request.counts,
-          recordedAtMs: this.#now(),
-        });
+        this.ledger.record(
+          hexId(request.clientId),
+          request.sequence,
+          requestOutcome(request, lsn, this.#now()),
+        );
       };
       if (this.durability === "strict") void receipt.durable.then(record, () => undefined);
       else record();
@@ -8446,6 +8482,22 @@ function* linkedViews(view: TableView): Generator<TableView> {
     current = current.replaced?.view
   )
     yield current;
+}
+
+/**
+ * The ledger outcome a commit frame's request records: its counts, or the refusal it carries
+ * (format/ledger.ts "Outcomes by kind").
+ */
+function requestOutcome(request: CommitRequest, lsn: number, recordedAtMs: number): Outcome {
+  return request.failure === undefined
+    ? { kind: "committed", lsn, counts: request.counts, recordedAtMs }
+    : {
+        kind: "failed",
+        code: request.failure.code,
+        sqlState: request.failure.sqlState,
+        lsn,
+        recordedAtMs,
+      };
 }
 
 function quietTable(state: TableState): boolean {

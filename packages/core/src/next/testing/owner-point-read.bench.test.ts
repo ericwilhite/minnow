@@ -209,6 +209,7 @@ function stubEngine(): OwnerEngine {
     durability: "strict",
     catalogVersion: 1,
     ledger: new RequestLedger(),
+    recordFailure: () => Promise.reject(new Error("Point benchmark stub records no refusal")),
     plan: () => planned,
     durable: () => null,
     openSession: () => session,

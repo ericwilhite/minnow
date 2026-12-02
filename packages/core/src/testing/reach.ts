@@ -3015,6 +3015,7 @@ export const WRITE_REQUEST_BUFFER_STATES = [
   "single-buffer metadata",
   "sequence UTF-8",
   "no unowned string buffer",
+  "recorded refusal",
 ] as const;
 
 /** B3/B5: async sequence callers stop at cancellation before continuing batched inputs. */
@@ -6613,10 +6614,10 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader13 barrier",
-  "writer13 barrier",
-  "manifest16 barrier",
-  "commit body9",
+  "reader14 barrier",
+  "writer14 barrier",
+  "manifest17 barrier",
+  "commit body10",
   "wide sequence preserved",
   "checksummed roundtrip",
 ] as const;
@@ -14811,4 +14812,29 @@ export const CTAS_COMMENT_REACH = [
   "no clause",
   "WITH DATA",
   "WITH NO DATA",
+] as const;
+
+/**
+ * Every served standalone request answered once (next/testing/request-outcomes.test.ts): each
+ * request kind, with and without a change in between, resent on the same owner and after an
+ * owner change, its first answer a success and a refusal.
+ */
+export const REQUEST_OUTCOME_REACH = [
+  "create if not exists skip",
+  "drop if exists skip",
+  "create index if not exists skip",
+  "create table as skip",
+  "update matching no row",
+  "delete matching no row",
+  "insert that conflicts",
+  "refused while planned",
+  "refused while running",
+  "write with an effect",
+  "changed in between",
+  "unchanged in between",
+  "resent same owner",
+  "resent after an owner change",
+  "resent after a log recycle and an owner change",
+  "first answer done",
+  "first answer refused",
 ] as const;

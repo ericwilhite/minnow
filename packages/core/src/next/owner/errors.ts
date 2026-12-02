@@ -315,9 +315,14 @@ export class SequenceStateError extends Error {
 export class RecordedFailureError extends Error {
   override readonly name = "RecordedFailureError";
   readonly code: string;
-  constructor(code: string) {
-    super(`The request already failed with ${code}; this is its recorded outcome`);
+  /** The original refusal's PostgreSQL SQLSTATE, when it had one (a resend gets it back). */
+  readonly sqlState?: string;
+  constructor(code: string, sqlState: string | null = null) {
+    super(
+      `The request already failed with ${sqlState === null ? code : `${code} (${sqlState})`}; this is its recorded outcome`,
+    );
     this.code = code;
+    if (sqlState !== null) this.sqlState = sqlState;
   }
 }
 

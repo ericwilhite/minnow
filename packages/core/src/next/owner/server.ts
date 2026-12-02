@@ -192,6 +192,27 @@ const errorCode = (error: unknown): string => {
   return "Error";
 };
 
+/** The commands whose PostgreSQL tag carries a row count. */
+const ROW_COUNT_COMMANDS: ReadonlySet<string> = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "SELECT",
+  "COPY",
+  "FETCH",
+  "MOVE",
+]);
+
+/** The PostgreSQL SQLSTATE an error carries, or null. */
+const sqlStateOf = (error: unknown): string | null => {
+  const state =
+    typeof error === "object" && error !== null
+      ? (error as { sqlState?: unknown }).sqlState
+      : undefined;
+  return typeof state === "string" ? state : null;
+};
+
 const isPromise = (value: unknown): value is Promise<unknown> =>
   typeof value === "object" &&
   value !== null &&
@@ -1138,11 +1159,16 @@ class Connection {
         engine.ledger.record(this.clientId, request.seq, {
           kind: "failed",
           code: errorCode(planError),
+          sqlState: sqlStateOf(planError),
           recordedAtMs: now,
         });
       else this.#finishLedger(request, planned, before, session, null, true, planError);
-      this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
-      return;
+      const refused = () => {
+        this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
+      };
+      const recording = this.#recordRefusal(request, planned, before, planError);
+      if (recording === null) return refused();
+      return recording.then(refused);
     }
     return this.#execute(request, planned, slot, session, before);
   }
@@ -1250,10 +1276,11 @@ class Connection {
       (outcome.kind === "statement" && outcome.status === "failed")
     ) {
       const code = outcome.kind === "failed" ? outcome.code : (outcome.code ?? "Error");
+      const sqlState = outcome.kind === "failed" ? (outcome.sqlState ?? null) : null;
       this.post({
         t: "error",
         seq: request.seq,
-        error: toWireError(new RecordedFailureError(code)),
+        error: toWireError(new RecordedFailureError(code, sqlState)),
       });
       return;
     }
@@ -1296,18 +1323,26 @@ class Connection {
     }
     let rows = 0;
     for (const value of Object.values(counts)) rows += value;
+    const command =
+      (summary?.createTableAs === true ? summary.command : null) ??
+      planned?.lowered.command ??
+      summary?.command ??
+      (request.t === "commit" ? "COMMIT" : request.t.toUpperCase());
     this.post({
       t: "done",
       seq: request.seq,
       columns: null,
       frames: [],
       summary: {
-        command:
-          (summary?.createTableAs === true ? summary.command : null) ??
-          planned?.lowered.command ??
-          summary?.command ??
-          (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
-        rowCount: summary?.createTableAs === true ? summary.rowCount : rows,
+        command,
+        // A row count only where PostgreSQL's tag has one (a write); DDL and COMMIT have none,
+        // as their first answer had none. A CREATE TABLE AS answers its own (`SELECT n`).
+        rowCount:
+          summary?.createTableAs === true
+            ? summary.rowCount
+            : request.t === "write" || ROW_COUNT_COMMANDS.has(command)
+              ? rows
+              : null,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
         replayed: true,
@@ -1517,13 +1552,18 @@ class Connection {
       }
     } catch (error) {
       this.#finishLedger(request, planned, before, session, null, true, error);
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(this.#mapError(error, running)),
-      });
-      finish();
-      return;
+      const mapped = this.#mapError(error, running);
+      const refused = () => {
+        this.post({ t: "error", seq: request.seq, error: toWireError(mapped) });
+      };
+      const recording = this.#recordRefusal(request, planned, before, mapped, run);
+      if (recording === null) {
+        refused();
+        finish();
+        return;
+      }
+      goAsync();
+      return recording.then(refused).finally(finish);
     }
     goAsync();
     running.run = run;
@@ -1851,10 +1891,12 @@ class Connection {
         failure = runError;
       });
       this.#finishLedger(request, planned, before, session, null, true, failure, run);
+      const mapped = this.#mapError(failure, running);
+      await this.#recordRefusal(request, planned, before, mapped, run);
       this.post({
         t: "error",
         seq: request.seq,
-        error: toWireError(this.#mapError(failure, running)),
+        error: toWireError(mapped),
       });
       if (stream.posted.length === 0) this.#streams.delete(request.seq);
     }
@@ -1906,6 +1948,35 @@ class Connection {
     return error;
   }
 
+  /**
+   * A standalone request refused before its commit (while it was planned, or while it ran), but
+   * not a query or a transaction control: records the refusal durably (`OwnerEngine.
+   * recordFailure`), so a resend is refused the same way after an owner change too (format/
+   * ledger.ts "Outcomes by kind"). The caller answers once it settles; the in-memory record made
+   * first stands if the durable one cannot be written. Null when it does not apply.
+   */
+  #recordRefusal(
+    request: Request,
+    planned: PlannedStatement | null,
+    before: AnsweredRequest["before"],
+    error: unknown,
+    run?: Run | SyncRun | null,
+  ): Promise<void> | null {
+    if (request.t !== "statement" && request.t !== "write") return null;
+    // Past its commit boundary a failure's outcome is the write path's to tell (the ledger then
+    // settles it); a synchronous point read never commits.
+    if (before !== "idle" || (run != null && "reachedCommit" in run && run.reachedCommit))
+      return null;
+    if (planned !== null && (planned.kind === "query" || planned.control !== null)) return null;
+    if (this.#state === "closed") return null;
+    return this.#server.engine
+      .recordFailure(
+        { clientId: this.#clientBytes, sequence: request.seq, sentAtMs: request.sentAtMs },
+        { code: errorCode(error), sqlState: sqlStateOf(error) },
+      )
+      .catch(() => undefined);
+  }
+
   /** Applies `ledgerAction` to an answered request. */
   #finishLedger(
     request: Request,
@@ -1943,6 +2014,7 @@ class Connection {
         ledger.record(this.clientId, request.seq, {
           kind: "failed",
           code: errorCode(error),
+          sqlState: sqlStateOf(error),
           recordedAtMs: now,
         });
         return;

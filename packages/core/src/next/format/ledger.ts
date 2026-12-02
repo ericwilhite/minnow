@@ -33,8 +33,15 @@
  * - `execute`: first sight; run it.
  *
  * ## Outcomes by kind of request
- * - **Commit** (an autocommit write, or COMMIT): exactly once. A durable `committed` outcome
- *   (below), recorded once the commit is durable.
+ * - **Commit** (an autocommit write or DDL, or COMMIT): exactly once. A durable `committed` outcome
+ *   (below), recorded once the commit is durable, also when it changed nothing (an IF [NOT] EXISTS
+ *   that skipped, a write that matched no row): its commit writes a frame carrying only the
+ *   request, because running it again could have an effect the original did not (a resent
+ *   `DROP ... IF EXISTS` after the table was created again would drop the new one).
+ * - **A refused standalone request** (refused while it was planned, or while it ran before its
+ *   commit), except a query: its refusal is a durable `failed` outcome, recorded by a frame
+ *   carrying only the request and its failure (`CommitFrameBody.request.failure`), so a resend is
+ *   refused the same way, also after an owner change; never run against a schema changed since.
  * - **Statement inside an open transaction** (`transaction` scope): it changed the transaction's
  *   state, so running it twice would apply it twice. It records a `statement` (or `failed`)
  *   outcome, in memory only, keyed by its `(clientId, sessionId, generation)` (ruling R16.1). A
@@ -42,8 +49,8 @@
  * - **Standalone queries** (reads, including `SELECT nextval(...)`, and anything else that is not
  *   a commit) are **at-least-once** (ruling R16.2): they are `settle`d, which records nothing, so a
  *   retry runs them again. A `nextval` whose answer was lost is a sequence gap, which PostgreSQL
- *   allows. Only commits are exactly-once.
- * - **Failure**: a `failed` outcome, in memory only.
+ *   allows. A standalone query refused while it ran is settled the same way.
+ * - **Failure** inside a transaction: a `statement` or `failed` outcome, in memory only.
  *
  * ## Sessions (`endSession`, review A1-5 finding 2)
  * `endSession(clientId, sessionId, generation, nowMs)` closes that generation of that session (and any
@@ -67,10 +74,11 @@
  * retryable. Other disconnected-session fences keep the existing two-window expiry.
  *
  * ## Durability and bounds
- * - Committed outcomes are durable: the commit's log frame carries the request (log-frame.ts
- *   `CommitFrameBody.request`), and the root's ledger checkpoints them (`globalLsn`, replay.ts).
- *   Failed outcomes live in memory only: after an owner restart a retried failure re-executes,
- *   which is safe because the failed attempt changed nothing.
+ * - Committed outcomes and recorded refusals are durable: the log frame carries the request
+ *   (log-frame.ts `CommitFrameBody.request`, with `failure` for a refusal), and the root's ledger
+ *   checkpoints them (`globalLsn`, replay.ts). A refusal inside a transaction, and one whose
+ *   record could not be written (the write path failed), live in memory only: after an owner
+ *   restart such a retry re-executes. Re-executing it may succeed where the original did not.
  * - An outcome is kept until the client acknowledges it (`resolvedThrough`) or
  *   `CLIENT_RETRY_WINDOW_MS` after it was recorded, whichever is first. Any retry the receiver
  *   accepts was sent within the window before now, and its original was recorded after it was
@@ -108,7 +116,18 @@ export type Outcome =
       readonly counts: Readonly<Record<string, number>>;
       readonly recordedAtMs: number;
     }
-  | { readonly kind: "failed"; readonly code: string; readonly recordedAtMs: number }
+  | {
+      readonly kind: "failed";
+      readonly code: string;
+      /** The refusal's SQLSTATE, replayed to a resend; null when it had none. */
+      readonly sqlState?: string | null;
+      /**
+       * Durable when present: the LSN of the request-only frame that recorded the refusal
+       * (format/log-frame.ts `CommitFrameBody.request.failure`). Absent: in memory only.
+       */
+      readonly lsn?: number;
+      readonly recordedAtMs: number;
+    }
   /** A statement inside an open transaction: session-scoped, never durable. */
   | {
       readonly kind: "statement";
@@ -124,7 +143,7 @@ export type Admission =
   | { readonly kind: "duplicate"; readonly outcome: Outcome }
   | { readonly kind: "expired" | "stale" | "window" | "sessionLost" };
 
-/** The durable form, in the manifest root (committed outcomes only). */
+/** The durable form, in the manifest root (committed outcomes and durably recorded refusals). */
 export interface ClientLedgerEntry {
   readonly clientId: string;
   readonly resolvedThrough: number;
@@ -133,6 +152,8 @@ export interface ClientLedgerEntry {
     readonly lsn: number;
     readonly counts: Readonly<Record<string, number>>;
     readonly recordedAtMs: number;
+    /** A recorded refusal (its counts are empty). */
+    readonly failure?: { readonly code: string; readonly sqlState: string | null };
   }>;
 }
 
@@ -256,7 +277,10 @@ export class RequestLedger {
   record(clientId: string, sequence: number, outcome: Outcome): boolean {
     const client = this.#client(clientId, outcome.recordedAtMs);
     const owner = client.inFlight.get(sequence) ?? null;
-    if (owner === null && outcome.kind !== "committed") return false;
+    // Without an admission only a durable outcome (a replayed frame) is recorded.
+    const durable =
+      outcome.kind === "committed" || (outcome.kind === "failed" && outcome.lsn !== undefined);
+    if (owner === null && !durable) return false;
     client.inFlight.delete(sequence);
     if (sequence <= client.resolvedThrough) return false;
     client.outcomes.set(sequence, { outcome, owner });
@@ -306,7 +330,7 @@ export class RequestLedger {
     return count;
   }
 
-  /** The durable checkpoint: committed outcomes only. */
+  /** The durable checkpoint: committed outcomes and durably recorded refusals. */
   checkpoint(): ClientLedgerEntry[] {
     return [...this.#clients].map(([clientId, client]) => ({
       clientId,
@@ -321,7 +345,17 @@ export class RequestLedger {
                 recordedAtMs: outcome.recordedAtMs,
               },
             ]
-          : [],
+          : outcome.kind === "failed" && outcome.lsn !== undefined
+            ? [
+                {
+                  sequence,
+                  lsn: outcome.lsn,
+                  counts: {},
+                  recordedAtMs: outcome.recordedAtMs,
+                  failure: { code: outcome.code, sqlState: outcome.sqlState ?? null },
+                },
+              ]
+            : [],
       ),
     }));
   }
@@ -334,12 +368,21 @@ export class RequestLedger {
       client.resolvedThrough = entry.resolvedThrough;
       for (const outcome of entry.outcomes)
         client.outcomes.set(outcome.sequence, {
-          outcome: {
-            kind: "committed",
-            lsn: outcome.lsn,
-            counts: outcome.counts,
-            recordedAtMs: outcome.recordedAtMs,
-          },
+          outcome:
+            outcome.failure === undefined
+              ? {
+                  kind: "committed",
+                  lsn: outcome.lsn,
+                  counts: outcome.counts,
+                  recordedAtMs: outcome.recordedAtMs,
+                }
+              : {
+                  kind: "failed",
+                  code: outcome.failure.code,
+                  sqlState: outcome.failure.sqlState,
+                  lsn: outcome.lsn,
+                  recordedAtMs: outcome.recordedAtMs,
+                },
           owner: null,
         });
     }

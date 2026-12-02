@@ -489,6 +489,18 @@ export class StandinWritePath implements WritePath {
     }
   }
 
+  /** `WritePath.recordOutcome`: a frame with only the request, recorded as a commit's is. */
+  recordOutcome(request: CommitRequest): Promise<CommitReceipt> {
+    const lsn = ++this.appliedLsn;
+    if (this.durability === "relaxed") this.#record(lsn, request);
+    else this.#pendingOutcomes.push({ lsn, request });
+    const durable = new Promise<void>((resolve) => {
+      this.#durableWaiters.push({ lsn, resolve });
+    });
+    this.#scheduleFlush();
+    return Promise.resolve({ wrote: true, lsn, durable });
+  }
+
   commit(tx: StandinTransaction, request: CommitRequest | null): CommitReceipt {
     const wrote = tx.wrote || (request !== null && tx.recordsRequest);
     let lsn = tx.baseLsn;
@@ -514,12 +526,19 @@ export class StandinWritePath implements WritePath {
     const clientId = [...request.clientId]
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
-    this.ledger.record(clientId, request.sequence, {
-      kind: "committed",
-      lsn,
-      counts: request.counts,
-      recordedAtMs: this.#now(),
-    });
+    this.ledger.record(
+      clientId,
+      request.sequence,
+      request.failure === undefined
+        ? { kind: "committed", lsn, counts: request.counts, recordedAtMs: this.#now() }
+        : {
+            kind: "failed",
+            code: request.failure.code,
+            sqlState: request.failure.sqlState,
+            lsn,
+            recordedAtMs: this.#now(),
+          },
+    );
   }
 
   #scheduleFlush(): void {

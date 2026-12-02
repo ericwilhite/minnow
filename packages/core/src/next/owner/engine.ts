@@ -65,6 +65,7 @@ import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import type { CatalogView } from "../access/catalog.js";
 import type { CommitRequest, Durability } from "../access/write-path.js";
 import type { StatementHoldings } from "../memory/governor.js";
+import type { RequestFailure } from "../format/log-frame.js";
 import type { SequenceSession } from "../exec/executor.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
@@ -274,6 +275,17 @@ export interface OwnerEngine {
   readonly catalogVersion: number;
   /** The write path's ledger (B3 `WritePath.ledger`), as the owner uses it. */
   readonly ledger: OwnerLedger;
+  /**
+   * Records a standalone request's refusal durably: a commit frame carrying only the request and
+   * its failure (format/ledger.ts "Outcomes by kind"), so a resend is refused the same way, also
+   * after an owner change. Resolves once that frame is durable (strict) or appended (relaxed); the
+   * ledger then holds the outcome. Needs no writer turn (`WritePath.recordOutcome`).
+   */
+  recordFailure(
+    request: Omit<CommitRequest, "counts" | "failure">,
+    failure: RequestFailure,
+    signal?: AbortSignal,
+  ): Promise<void>;
   /** Parses, rewrites and lowers `text`, or returns the cached plan. Throws SQL errors. */
   plan(text: string): PlannedStatement;
   /**

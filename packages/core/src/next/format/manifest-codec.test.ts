@@ -393,12 +393,26 @@ const client: fc.Arbitrary<ClientLedgerEntry> = fc.record({
   clientId,
   resolvedThrough: lsn,
   outcomes: fc.array(
-    fc.record({
-      sequence: lsn,
-      lsn,
-      counts: fc.dictionary(countKey, fc.double(), { maxKeys: 4 }),
-      recordedAtMs: fc.double(),
-    }),
+    fc.oneof(
+      fc.record({
+        sequence: lsn,
+        lsn,
+        counts: fc.dictionary(countKey, fc.double(), { maxKeys: 4 }),
+        recordedAtMs: fc.double(),
+      }),
+      // A recorded refusal (format/ledger.ts "Outcomes by kind"): no counts, a code, a SQLSTATE
+      // or none.
+      fc.record({
+        sequence: lsn,
+        lsn,
+        counts: fc.constant({}),
+        recordedAtMs: fc.double(),
+        failure: fc.record({
+          code: fc.string({ maxLength: 24 }),
+          sqlState: fc.option(fc.string({ minLength: 5, maxLength: 5 }), { nil: null }),
+        }),
+      }),
+    ),
     { maxLength: 5 },
   ),
 });

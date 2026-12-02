@@ -26,6 +26,8 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
         fc.record({
           size: fc.constantFrom(1, 300000),
           token: fc.constantFrom("x", "😀", '\\\u0000"', "\ud800"),
+          /** A recorded refusal (format/ledger.ts): both encoders write its code and SQLSTATE. */
+          failed: fc.boolean(),
         }),
         async (s) => {
           reach.beginHistory();
@@ -93,7 +95,11 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
               sequence: 1,
               sentAtMs: 1234,
               counts,
+              ...(s.failed
+                ? { failure: { code: `MINNOW_${s.token}`, sqlState: s.size > 1 ? "23505" : null } }
+                : {}),
             };
+            if (s.failed) reach.reach("recorded refusal");
             const expected = encodeBody({ request, effects: tx.effects(new ByteWriter()) });
             const large = expected.length > SMALL_COMMIT_BYTES;
             reach.reach(large ? "streamed metadata" : "single-buffer metadata");
@@ -132,7 +138,15 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
           expect(h.governor.usedBytes).toBe(0);
         },
       ),
-      { seed, numRuns: 8 },
+      {
+        seed,
+        numRuns: 8,
+        // A recorded refusal through each encoder (the small one and the streamed one).
+        examples: [
+          [{ size: 1, token: "x", failed: true }],
+          [{ size: 300000, token: "😀", failed: true }],
+        ],
+      },
     );
   }, 120_000);
 it("reaches both request encoders", () => reach.assertReached());

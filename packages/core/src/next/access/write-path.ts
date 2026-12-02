@@ -254,6 +254,13 @@ export interface WritePath {
   pin(options?: PinOptions): Snapshot;
   /** Waits for the writer slot (FIFO) and for backpressure. */
   begin(options?: BeginOptions): Promise<WriteTransaction>;
+  /**
+   * Records a request's outcome with no transaction: a standalone frame carrying only `request`
+   * (a refusal: its `failure`), as a sequence frame needs no writer slot either. The ledger holds
+   * the outcome once the frame is durable (strict) or appended (relaxed): format/ledger.ts
+   * "Outcomes by kind".
+   */
+  recordOutcome(request: CommitRequest): Promise<CommitReceipt>;
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */
   durable(lsn: number): Promise<void> | null;
   /**
