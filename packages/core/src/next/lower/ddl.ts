@@ -592,7 +592,7 @@ function existingTable(catalog: CatalogView, name: string): TableDef {
   return table;
 }
 
-function relationExists(catalog: CatalogView, name: string): boolean {
+export function relationExists(catalog: CatalogView, name: string): boolean {
   return (
     catalog.tableByName(name) !== undefined ||
     catalog.views.some((view) => view.name === name) ||

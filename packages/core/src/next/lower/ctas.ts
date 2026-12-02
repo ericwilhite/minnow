@@ -2,7 +2,9 @@
  * The caller must validate the parsed CTAS kind: AS may occur inside a name/literal.
  * Unbounded lookbehind made Node 22 rescan the whole prefix at every position.
  */
-const START = /^\s*CREATE\s+TABLE\b/iu;
+// The persistence modifiers the parser accepts and ignores (engine/query.ts): TEMP, TEMPORARY,
+// UNLOGGED, optionally after GLOBAL or LOCAL.
+const START = /^\s*CREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\b/iu;
 
 export interface CtasDataClause {
   readonly index: number;

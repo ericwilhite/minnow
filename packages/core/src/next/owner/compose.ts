@@ -1,3 +1,4 @@
+import type { PhysicalType } from "../types.js";
 import { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
@@ -439,8 +440,18 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */
-  lower(text: string, catalog: CatalogView): PlannedStatement {
-    return toPlanned(this.#options.planner.lower(text, this.#context(catalog)));
+  lower(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: ReadonlyArray<PhysicalType | null>,
+  ): PlannedStatement {
+    const context = this.#context(catalog);
+    return toPlanned(
+      this.#options.planner.lower(
+        text,
+        parameterTypes === undefined ? context : { ...context, parameterTypes },
+      ),
+    );
   }
 
   #drifted(statement: LoweredStatement): boolean {
@@ -1095,7 +1106,7 @@ class ComposedSession implements EngineSession {
       case "modify":
         return this.#modify(lowered, boundParameters(statement, params), context);
       case "ddl":
-        return this.#ddl(lowered, context);
+        return this.#ddl(lowered, params, context);
       case "transactionControl":
         return this.#control(lowered, context);
       case "utility":
@@ -1437,9 +1448,28 @@ class ComposedSession implements EngineSession {
     return run;
   }
 
-  #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
-    /** Resolves with the follow-up's row count (CREATE TABLE AS reports `SELECT n`), or null. */
-    const apply = async (tx: WriteTransaction): Promise<number | null> => {
+  #ddl(
+    planned: Extract<LoweredStatement, { kind: "ddl" }>,
+    params: readonly WireValue[],
+    context: RunContext,
+  ): Run {
+    /**
+     * CREATE TABLE AS resolves whole under the writer turn (#69 r9: a waiting write runs by name
+     * after the holder): its columns, its rows and its tag come from one plan of its query, made
+     * against the catalog it creates the table in. Planned before the turn (autocommit), against a
+     * catalog the holder has since changed, it is planned again (#87 review: a queued copy kept
+     * the old column names and copied the renamed columns' values).
+     */
+    const ctas = planned.command === "SELECT" || planned.command === "CREATE TABLE AS";
+    const apply = async (
+      tx: WriteTransaction,
+    ): Promise<{ command: string; rowCount: number | null; target: string | null }> => {
+      let lowered = planned;
+      if (ctas && tx.catalog.version !== planned.catalogVersion) {
+        const again = this.#engine.lower(planned.text, tx.catalog, planned.parameters).lowered;
+        if (again.kind !== "ddl") throw new TypeError("CREATE TABLE AS planned as another kind");
+        lowered = again;
+      }
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1451,68 +1481,75 @@ class ComposedSession implements EngineSession {
         statement.rollback();
         throw error;
       }
-      if (lowered.followUp !== null) {
-        // CREATE TABLE AS fills the table it just created: the follow-up is planned against this
-        // transaction's catalog, which has it (the committed one does not, in autocommit).
-        const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog);
-        const followUp = plannedFollowUp.lowered;
-        if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
-        if (followUp.plan.root.op !== "modify")
-          throw new TypeError("Missing follow-up modification");
-        const rowRules = new StatementRules(
-          tx.catalog,
-          followUp.plan.root.tableId,
-          this.#rules(() => tx.catalog),
-          followUp.plan.root,
+      const target = lowered.change?.kind === "createTable" ? lowered.change.table.name : null;
+      if (lowered.followUp === null) return { command: lowered.command, rowCount: null, target };
+      // CREATE TABLE AS fills the table it just created: the follow-up is planned against this
+      // transaction's catalog, which has it (the committed one does not, in autocommit), with the
+      // statement's own parameters.
+      const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog, lowered.parameters);
+      const followUp = plannedFollowUp.lowered;
+      if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
+      if (followUp.plan.root.op !== "modify") throw new TypeError("Missing follow-up modification");
+      const rowRules = new StatementRules(
+        tx.catalog,
+        followUp.plan.root.tableId,
+        this.#rules(() => tx.catalog),
+        followUp.plan.root,
+      );
+      const next = tx.statement({
+        rules: (id) => rowRules.table(id),
+        targets: rowRules.targets,
+        signal: context.signal,
+      });
+      let execution: Execution;
+      try {
+        execution = this.#execute(
+          followUp.plan,
+          boundParameters(plannedFollowUp, params),
+          context,
+          { snapshot: null, statement: next, rowRules },
+          "atExecuted",
         );
-        const next = tx.statement({
-          rules: (id) => rowRules.table(id),
-          targets: rowRules.targets,
-          signal: context.signal,
-        });
-        let execution: Execution;
-        try {
-          execution = this.#execute(
-            followUp.plan,
-            boundParameters(plannedFollowUp, []),
-            context,
-            { snapshot: null, statement: next, rowRules },
-            "atExecuted",
-          );
-        } catch (error) {
-          next.rollback();
-          throw error;
-        }
-        // The follow-up returns no rows. Its stream is read to the end, not cancelled: cancelling
-        // it cancels the execution (exec/result.ts `ResultStream.cancel`).
-        const drained = (async () => {
-          for (;;) {
-            const frame = await execution.results.next();
-            if (frame === null) return;
-            frame.release();
-          }
-        })();
-        drained.catch(() => undefined);
-        const summary = await execution.executed;
-        await drained;
-        return summary.rowCount;
+      } catch (error) {
+        next.rollback();
+        throw error;
       }
-      return null;
+      // The follow-up returns no rows. Its stream is read to the end, not cancelled: cancelling
+      // it cancels the execution (exec/result.ts `ResultStream.cancel`).
+      const drained = (async () => {
+        for (;;) {
+          const frame = await execution.results.next();
+          if (frame === null) return;
+          frame.release();
+        }
+      })();
+      drained.catch(() => undefined);
+      const summary = await execution.executed;
+      await drained;
+      return { command: lowered.command, rowCount: summary.rowCount, target };
     };
-    const outcome = (rowCount: number | null) => ({
-      command: lowered.command,
-      rowCount,
-      counts: null,
-      lsn: null,
-    });
+    /** A copy records its rows by target, so a replay reports `SELECT n` (server.ts `#replay`). */
+    const countsOfCopy = (done: { rowCount: number | null; target: string | null }) =>
+      done.rowCount === null || done.target === null ? null : { [done.target]: done.rowCount };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(outcome));
+      const done = this.#abortOnFailure(
+        apply(this.#tx).then((result) => {
+          for (const [table, rows] of Object.entries(countsOfCopy(result) ?? {}))
+            this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+          return { command: result.command, rowCount: result.rowCount, counts: null, lsn: null };
+        }),
+      );
       return { results: emptyStream(), done, reachedCommit: false, commits: false };
     }
     return this.#autocommit(
       [],
       (tx) => ({
-        executed: apply(tx).then((rowCount) => ({ ...outcome(rowCount), tables: [] })),
+        executed: apply(tx).then((result) => ({
+          command: result.command,
+          rowCount: result.rowCount,
+          counts: countsOfCopy(result),
+          tables: [],
+        })),
         acknowledge: () => undefined,
         abort: () => undefined,
       }),

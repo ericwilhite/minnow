@@ -95,6 +95,7 @@ const caseArb = fc.record({
     "cancel running" as const,
     "cancel after executed" as const,
     "memory" as const,
+    "startup refusal" as const,
   ),
 });
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
@@ -215,6 +216,8 @@ for (const seed of seedsFor("next-ctas-pglite", [0xc7a5, 0xc7a6]))
           // Set by the engine wrapper below (a closure): not narrowed to its initial value.
           let landed = false as boolean;
           let clientAbort: AbortController | null = null;
+          // The CTAS statement's full tag (summary.command), checked against the rule below.
+          let ownTag: string | null = null;
           const o = await setup(32 * MiB, (engine) => {
             // The engine's own prepare (owner/compose.ts `ComposedEngine.prepare`), wrapped.
             const native = engine as unknown as { prepare(plan: PhysicalPlan): PreparedPlan };
@@ -280,10 +283,15 @@ for (const seed of seedsFor("next-ctas-pglite", [0xc7a5, 0xc7a6]))
           let shape: string[] = [];
           let rows = "[]";
           const ctas = ctasText(c);
+          const ifNotExists = c.existing === "if not exists" ? "IF NOT EXISTS " : "";
+          // A startup refusal: the executor refuses the follow-up's cast when it starts (0A000,
+          // a synchronous throw after the table was created; PostgreSQL supports the cast).
           const faulted =
             c.fault === "memory"
-              ? `CREATE TABLE ${c.existing === "if not exists" ? "IF NOT EXISTS " : ""}copied AS SELECT id, ${Array.from({ length: 40 }, () => "v").join(" || ")} AS w FROM wide`
-              : ctas;
+              ? `CREATE TABLE ${ifNotExists}copied AS SELECT id, ${Array.from({ length: 40 }, () => "v").join(" || ")} AS w FROM wide`
+              : c.fault === "startup refusal"
+                ? `CREATE TABLE ${ifNotExists}copied AS SELECT 'abcd'::varchar(2) AS v`
+                : ctas;
           const { statements, at } = script(c, faulted);
           try {
             await q(SOURCE);
@@ -297,7 +305,9 @@ for (const seed of seedsFor("next-ctas-pglite", [0xc7a5, 0xc7a6]))
               reach.reach("flushed source");
             }
             for (const [index, sql] of statements.entries()) {
-              const cancelling = index === at && c.fault !== "none" && c.fault !== "memory";
+              const cancelling =
+                index === at &&
+                (c.fault === "cancel running" || c.fault === "cancel after executed");
               if (cancelling) {
                 armed = true;
                 clientAbort = new AbortController();
@@ -308,6 +318,7 @@ for (const seed of seedsFor("next-ctas-pglite", [0xc7a5, 0xc7a6]))
                   [],
                   cancelling ? (clientAbort?.signal ?? undefined) : undefined,
                 );
+                if (index === at) ownTag = r.summary.command;
                 minnowOutcomes.push({
                   ok: true,
                   command: r.summary.command.split(" ")[0] ?? "",
@@ -349,9 +360,29 @@ for (const seed of seedsFor("next-ctas-pglite", [0xc7a5, 0xc7a6]))
           // outcome (42P07 over an existing table, a skip, a cancel that came too late) is
           // compared with PostgreSQL running the same statement.
           // A client whose own signal cancelled the request is told with that signal's reason.
-          const landedCodes = c.fault === "memory" ? ["53200"] : ["57014", String(CLIENT_REASON)];
+          const landedCodes =
+            c.fault === "memory"
+              ? ["53200"]
+              : c.fault === "startup refusal"
+                ? ["0A000"]
+                : ["57014", String(CLIENT_REASON)];
           const failed =
             c.fault !== "none" && own !== undefined && !own.ok && landedCodes.includes(own.code);
+          if (c.fault === "startup refusal" && c.existing === "none") {
+            expect(own, "the executor refuses the cast at startup").toEqual({
+              ok: false,
+              code: "0A000",
+            });
+            reach.reach("startup refusal");
+          }
+          // The full tag, by PostgreSQL's rule (CreateCommandTag, ExecCreateTableAs): `SELECT n`
+          // when the query ran, `CREATE TABLE AS` for WITH NO DATA or an IF NOT EXISTS skip.
+          if (own?.ok === true)
+            expect(ownTag, "the full command tag").toBe(
+              c.existing === "if not exists" || c.clause.includes("NO DATA")
+                ? "CREATE TABLE AS"
+                : "SELECT",
+            );
           if (c.fault === "memory" && c.existing === "none") {
             expect(own, "a memory refusal is the typed 53200").toEqual({
               ok: false,
@@ -501,4 +532,8 @@ const PINNED: Case[] = [
   { ...BASE, fault: "cancel after executed" },
   { ...BASE, mode: "commit", fault: "cancel after executed" },
   { ...BASE, mode: "savepoint", flushed: true },
+  // #87 review: a refusal when the follow-up starts, inside a savepoint (its statement rolled back
+  // at once, so ROLLBACK TO works and the name can be reused).
+  { ...BASE, mode: "savepoint", fault: "startup refusal" },
+  { ...BASE, fault: "startup refusal" },
 ];

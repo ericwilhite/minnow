@@ -1682,6 +1682,11 @@ export type CompiledStatement =
       query: CompiledQuery;
       ifNotExists?: boolean;
       parameterCount?: number;
+      /**
+       * next/ only: where the query starts in the parsed text (its first token), so the rebuild's
+       * follow-up INSERT copies the query as written, past any header modifier or comment.
+       */
+      queryStart?: number;
     }
   | { kind: "drop-table"; table: string; ifExists?: boolean; parameterCount?: number }
   | {
@@ -8903,6 +8908,7 @@ class Parser {
     if (this.#isKeyword("AS")) {
       // T172: CREATE TABLE name AS SELECT ... takes its columns from the query's own schema.
       this.#keyword("AS");
+      const queryStart = this.#peek().start;
       const query = this.#queryExpression("(create table as)");
       this.#take("eof");
       return {
@@ -8910,6 +8916,7 @@ class Parser {
         table,
         query,
         ...(ifNotExists ? { ifNotExists: true } : {}),
+        ...(recordDeclaredTypes ? { queryStart } : {}),
       };
     }
     this.#expectPunctuation("(");
