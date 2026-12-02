@@ -17,6 +17,7 @@ import type { RunReader } from "./runs.js";
 import type { PinSet, PinSpace } from "../memory/governor.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { residentEpoch } from "./resident-epoch.js";
+import { MemtableMemoryError, type Charge } from "./bytes.js";
 
 /**
  * Deletions of rows in durable groups: group id → position → seq. One instance per table for the
@@ -24,11 +25,46 @@ import { residentEpoch } from "./resident-epoch.js";
  * `foldedThrough < seq ≤ bound` (older ones are in its root's bitmaps), so a publish that folds
  * entries into bitmaps never changes what an older view sees.
  */
+/**
+ * What one deletion mark of a durable row costs while it lives (a `Map<number, number>` entry: key,
+ * value and chain slots, a bucket, and the table's doubling headroom), and one group's map of them.
+ * #70 round 11 review measured 28.2 B a mark (29.6 MB live for 1,048,576 replayed deletes).
+ */
+export const GROUP_DELETE_MARK_BYTES = 32;
+export const GROUP_DELETE_MAP_BYTES = 128;
+
 export class GroupDeletes {
   readonly byGroup = new Map<number, Map<number, number>>();
+  /**
+   * Pays for the marks while they live: each new mark and group map is charged as it is added and
+   * freed when it is removed or pruned (folded into the bitmaps every reader uses). #70 round 11
+   * review, P1: a replay of a million deletes kept 29.6 MB of marks the governor never saw.
+   */
+  readonly #charge: Charge | null;
+  #bytes = 0;
+
+  constructor(charge: Charge | null = null) {
+    this.#charge = charge;
+  }
+
+  /** Bytes charged for the marks held now. */
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  /** At most what adding `marks` marks over `groups` groups not seen yet charges. */
+  static bytesFor(marks: number, groups: number): number {
+    return marks * GROUP_DELETE_MARK_BYTES + groups * GROUP_DELETE_MAP_BYTES;
+  }
 
   add(groupId: number, position: number, seq: number): void {
     let positions = this.byGroup.get(groupId);
+    const bytes =
+      (positions === undefined ? GROUP_DELETE_MAP_BYTES : 0) +
+      (positions?.has(position) === true ? 0 : GROUP_DELETE_MARK_BYTES);
+    if (this.#charge !== null && !this.#charge.allocate(bytes))
+      throw new MemtableMemoryError(bytes);
+    this.#bytes += bytes;
     if (positions === undefined) {
       positions = new Map();
       this.byGroup.set(groupId, positions);
@@ -37,7 +73,25 @@ export class GroupDeletes {
   }
 
   remove(groupId: number, position: number): void {
-    this.byGroup.get(groupId)?.delete(position);
+    const positions = this.byGroup.get(groupId);
+    if (positions?.delete(position) !== true) return;
+    let bytes = GROUP_DELETE_MARK_BYTES;
+    if (positions.size === 0) {
+      this.byGroup.delete(groupId);
+      bytes += GROUP_DELETE_MAP_BYTES;
+    }
+    this.#release(bytes);
+  }
+
+  /** Frees every mark: the table's write state is gone (dropped, or the write path closed). */
+  clear(): void {
+    this.byGroup.clear();
+    this.#release(this.#bytes);
+  }
+
+  #release(bytes: number): void {
+    this.#bytes -= bytes;
+    this.#charge?.free(bytes);
   }
 
   restamp(groupId: number, position: number, seq: number): void {
@@ -55,10 +109,19 @@ export class GroupDeletes {
 
   /** Forgets positions deleted with seq ≤ `through` (folded into bitmaps every reader uses). */
   prune(through: number): void {
+    let freed = 0;
     for (const [groupId, positions] of this.byGroup) {
-      for (const [position, seq] of positions) if (seq <= through) positions.delete(position);
-      if (positions.size === 0) this.byGroup.delete(groupId);
+      for (const [position, seq] of positions)
+        if (seq <= through) {
+          positions.delete(position);
+          freed += GROUP_DELETE_MARK_BYTES;
+        }
+      if (positions.size === 0) {
+        this.byGroup.delete(groupId);
+        freed += GROUP_DELETE_MAP_BYTES;
+      }
     }
+    if (freed > 0) this.#release(freed);
   }
 
   get size(): number {

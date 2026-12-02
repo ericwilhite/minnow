@@ -1,46 +1,342 @@
 /** Write-maintained order: bounded leaf moves, no read-time cardinality-sized permutation. */
-import { charged, need, type Charge } from "./bytes.js";
+import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 
 const LEAF = 64;
-const LEAF_BYTES = LEAF * 4 + 64;
-interface Leaf {
-  readonly entries: Int32Array;
-  count: number;
+/** A leaf's slots in its slab: its entry count, then its 64 entries. */
+const STRIDE = LEAF + 1;
+/** The most leaves a slab holds (its mask, its first slot, has a bit per leaf). */
+const SLAB_LEAVES = 16;
+/** What a slab of `leaves` leaves allocates: its slots and mask in one Int32Array, the array's
+ * view and buffer headers (256, as write/key-hash.ts counts an array) and its places in the slab
+ * lists. */
+function slabBytes(leaves: number): number {
+  return (1 + leaves * STRIDE) * 4 + 256 + 16;
 }
+/**
+ * A full slab: 16 leaves' slots and its mask in one Int32Array. A leaf of its own (its array,
+ * its headers and an object: 606 bytes measured, #70 round 8 review) is gone: a slab's leaves
+ * share one array (#70 round 9 review: an UPDATE of 8,192 indexed rows held 2,360 leaves,
+ * 1.36 MB at 576 bytes each, and was refused at 32 MiB where main committed). An order's slabs
+ * grow from one leaf, doubling to 16 (#70 round 10 review: a full slab for an index's first leaf
+ * charged 4,436 B to a two-row table, and 256 such tables in one transaction were refused at
+ * 32 MiB where main committed them at 24).
+ */
+export const ORDERED_SLAB_BYTES = slabBytes(SLAB_LEAVES);
+/** A leaf's share of a full slab. */
+export const ORDERED_LEAF_BYTES = Math.ceil(ORDERED_SLAB_BYTES / SLAB_LEAVES);
+/**
+ * What opening `leaves` new leaves may allocate in slabs, whatever slab size the order has grown
+ * to (the free leaves of slabs already made are used first): the most of the slabs made from
+ * each starting size until they hold `leaves`.
+ */
+export function orderedSlabBytes(leaves: number): number {
+  if (leaves <= 0) return 0;
+  // A first leaf alone is a slab of one held without a directory (`SOLO_BYTES`, less than a
+  // slab of one); a second leaf makes the directory.
+  if (leaves > 1) return slabsBytes(leaves) + DIRECTORY_BYTES;
+  return slabsBytes(leaves);
+}
+function slabsBytes(leaves: number): number {
+  let most = 0;
+  for (let start = 1; start <= SLAB_LEAVES; start *= 2) {
+    let bytes = 0,
+      held = 0;
+    for (let size = start; held < leaves; size = Math.min(SLAB_LEAVES, size * 2)) {
+      bytes += slabBytes(size);
+      held += size;
+    }
+    most = Math.max(most, bytes);
+  }
+  return most;
+}
+/** The leaf list's array (its 4-byte leaf ids) and its headers. */
+const ORDER_HEADER_BYTES = 256;
+const NO_ORDER = new Int32Array(0);
+/** The leaf list of an order whose one leaf is its solo slab: shared, never written. */
+const SOLO_ORDER = Int32Array.of(0);
+/**
+ * An order's first leaf: a slab of one held alone, with no directory and no leaf list of its own
+ * (the shared `SOLO_ORDER`): its slots and the array's headers. #70 round 11 review, P2: the
+ * first slab, its leaf list and the directory cost about 1 KB an out-of-order index (536 + 272 B
+ * charged, the directory not), and a transaction of 256 tables of four indexes was refused at
+ * 24,064 KiB where main committed it.
+ */
+export const ORDERED_SOLO_BYTES = (1 + STRIDE) * 4 + 256;
+/**
+ * A slab directory (`Slabs`): its object and three arrays, made with an order's second leaf
+ * (#70 round 11 review, P2: it was not charged; about 245 B an order measured with one slab, 361 B
+ * with two, over 8,192 orders).
+ */
+const DIRECTORY_BYTES = 384;
+
+/** An order's slab directory: made with its first slab, dropped with its last (#70 round 10
+ * review: an order that never needed a leaf held three empty lists). */
+interface Slabs {
+  /** The slabs (a freed one leaves a hole, reused first). */
+  readonly slabs: Array<Int32Array | undefined>;
+  /** Slabs with a free leaf (possibly stale: checked when taken). */
+  readonly partial: number[];
+  /** Freed slab indexes. */
+  readonly holes: number[];
+  /** Live slabs. */
+  live: number;
+  /** Free leaves across the live slabs. */
+  free: number;
+  /** The leaves the next new slab holds. */
+  next: number;
+}
+
+/** A slab's mask with every leaf in use. */
+function fullMask(slab: Int32Array): number {
+  return (1 << ((slab.length - 1) / STRIDE)) - 1;
+}
+
+/** What an order charges its memory to and compares its entries with: its key delta. */
+export interface OrderHost {
+  /** Charges `bytes` before they are allocated; false (or a throw) refuses them. */
+  orderAllocate(bytes: number): boolean;
+  orderFree(bytes: number): void;
+  /** Negative, zero or positive as entry `a` sorts before, with, or after entry `b`. */
+  orderCompare(a: number, b: number): number;
+}
+
+/** What an order allocates: a slab of leaves, its first leaf alone, its directory, or its list. */
+export type OrderSite = "slab" | "solo" | "directory" | "list";
+
 export class OrderedEntries {
-  #leaves: Array<Leaf | undefined> = [];
+  /** The site of the latest charge an order asked for, set just before it asks: for tests that
+   * refuse one kind of allocation (#70 round 11 review, P3: a refusal was credited as a slab's
+   * whatever it refused). */
+  static site: OrderSite = "slab";
+  #dir: Slabs | null = null;
+  /** The first leaf's slab while it is the only leaf (no directory yet). */
+  #solo: Int32Array | null = null;
+  /** The leaves in order: each leaf's id (its slab × 16 + its place in the slab). */
+  #order = NO_ORDER;
   #capacity = 0;
   #count = 0;
   #linear = 0;
   version = 0;
-  constructor(
-    readonly charge: Charge,
-    readonly compare: (a: number, b: number) => number,
-  ) {}
+  /** Charges and comparisons go to the order's owner itself (`KeyDelta`): no charge object or
+   * closures per order (#70 round 10 review). */
+  constructor(readonly host: OrderHost) {}
 
-  #leaf(): Leaf {
-    charged(this.charge, LEAF_BYTES);
+  /** For tests and standalone use: an order over `charge` and `compare`. */
+  static over(charge: Charge, compare: (a: number, b: number) => number): OrderedEntries {
+    return new OrderedEntries({
+      orderAllocate: (bytes) => charge.allocate(bytes),
+      orderFree: (bytes) => {
+        charge.free(bytes);
+      },
+      orderCompare: compare,
+    });
+  }
+
+  /**
+   * The most `leaves` new leaves may allocate from here: the free leaves of its slabs first, then
+   * new slabs from the size the next one takes, doubling to 16; and the leaf list's growth, the
+   * new array beside the old. A live insert's step admits it (#70 round 10 review: the slab was
+   * allocated outside any admission, and refused where main's smaller leaf still fitted).
+   */
+  growthBytes(leaves: number): number {
+    if (leaves <= 0) return 0;
+    let bytes = 0;
+    let missing = leaves - (this.#dir?.free ?? 0);
+    let next = this.#dir?.next ?? 1;
+    if (this.#dir === null) {
+      if (this.#solo === null) {
+        // The first leaf, alone.
+        bytes += ORDERED_SOLO_BYTES;
+        missing--;
+      }
+      // The directory, which adopts the solo slab (its places in the lists), for the second.
+      if (missing > 0) bytes += DIRECTORY_BYTES + 16;
+      next = 2;
+    }
+    for (let size = next; missing > 0; size = Math.min(SLAB_LEAVES, size * 2)) {
+      bytes += slabBytes(size);
+      missing -= size;
+    }
+    const needed = this.#count + leaves;
+    if (needed > this.#capacity) {
+      let capacity = Math.max(4, this.#capacity * 2);
+      while (capacity < needed) capacity *= 2;
+      // The last growth's array beside the one before it.
+      bytes += ORDER_HEADER_BYTES + capacity * 4 + ORDER_HEADER_BYTES + (capacity / 2) * 4;
+    }
+    return bytes;
+  }
+
+  /** The leaves in order. */
+  get leafCount(): number {
+    return this.#count;
+  }
+
+  /** Slab directory size, for tests: slots made (live or holes) and live slabs. */
+  get slabSlots(): { readonly slots: number; readonly live: number } {
+    // A solo leaf is one slab, held without a directory.
+    if (this.#solo !== null) return { slots: 1, live: 1 };
+    return { slots: this.#dir?.slabs.length ?? 0, live: this.#dir?.live ?? 0 };
+  }
+
+  #slab(id: number): Int32Array {
+    return this.#solo ?? need(this.#dir?.slabs[id >>> 4]);
+  }
+  /** A leaf id's count slot in its slab (its entries follow). */
+  #base(id: number): number {
+    return 1 + (id & (SLAB_LEAVES - 1)) * STRIDE;
+  }
+  #id(i: number): number {
+    return this.#order[i] ?? 0;
+  }
+  /** A new, empty leaf: a free one of a slab already made, or the first of a new slab. Nothing
+   * changes when its slab is refused. */
+  #leaf(): number {
+    if (this.#dir === null && this.#solo === null && this.#count === 0) return this.#soloLeaf();
+    const adopted = this.#dir === null;
+    if (adopted) this.#adopt();
+    const dir = need(this.#dir);
+    let s = -1;
+    while (dir.partial.length > 0) {
+      const at = dir.partial[dir.partial.length - 1] ?? 0;
+      const slab = dir.slabs[at];
+      if (slab !== undefined && (slab[0] ?? 0) !== fullMask(slab)) {
+        s = at;
+        break;
+      }
+      dir.partial.pop();
+    }
+    if (s < 0) {
+      const size = dir.next,
+        bytes = slabBytes(size);
+      let slab: Int32Array;
+      try {
+        this.#allocate(bytes, "slab");
+        try {
+          slab = new Int32Array(1 + size * STRIDE);
+        } catch (error) {
+          this.host.orderFree(bytes);
+          throw error;
+        }
+      } catch (error) {
+        // A refused slab keeps nothing: not the directory this add made either.
+        if (adopted) this.#unadopt();
+        throw error;
+      }
+      s = dir.holes.pop() ?? dir.slabs.length;
+      dir.slabs[s] = slab;
+      dir.partial.push(s);
+      dir.live++;
+      dir.free += size;
+      dir.next = Math.min(SLAB_LEAVES, size * 2);
+    }
+    dir.free--;
+    const slab = need(dir.slabs[s]);
+    const mask = slab[0] ?? 0;
+    const free = ~mask & (mask + 1);
+    slab[0] = mask | free;
+    if ((mask | free) === fullMask(slab)) dir.partial.pop();
+    const id = (s << 4) | (31 - Math.clz32(free));
+    slab[this.#base(id)] = 0;
+    return id;
+  }
+  /** Charges `bytes`, or throws: a refusal (false) as `MemtableMemoryError`, a host's own throw as
+   * it is. Nothing is changed before it succeeds. */
+  #allocate(bytes: number, site: OrderSite): void {
+    OrderedEntries.site = site;
+    if (!this.host.orderAllocate(bytes)) throw new MemtableMemoryError(bytes);
+  }
+  /** The first leaf: a slab of one, alone (`ORDERED_SOLO_BYTES`), its leaf id 0. */
+  #soloLeaf(): number {
+    this.#allocate(ORDERED_SOLO_BYTES, "solo");
+    let slab: Int32Array;
     try {
-      return { entries: new Int32Array(LEAF), count: 0 };
+      slab = new Int32Array(1 + STRIDE);
     } catch (error) {
-      this.charge.free(LEAF_BYTES);
+      this.host.orderFree(ORDERED_SOLO_BYTES);
+      throw error;
+    }
+    slab[0] = 1;
+    this.#solo = slab;
+    return 0;
+  }
+  /** A second leaf is coming: a directory adopts the solo slab as its slab 0 (leaf id 0 stays). */
+  #adopt(): void {
+    const solo = this.#solo;
+    const bytes = DIRECTORY_BYTES + (solo === null ? 0 : slabBytes(1) - ORDERED_SOLO_BYTES);
+    this.#allocate(bytes, "directory");
+    this.#dir =
+      solo === null
+        ? { slabs: [], partial: [], holes: [], live: 0, free: 0, next: 1 }
+        : { slabs: [solo], partial: [], holes: [], live: 1, free: 0, next: 2 };
+    this.#solo = null;
+  }
+  /** Back to the solo slab: the directory this add made goes with a refusal after it. */
+  #unadopt(): void {
+    const dir = need(this.#dir);
+    this.#solo = need(dir.slabs[0]);
+    this.#dir = null;
+    this.host.orderFree(DIRECTORY_BYTES + slabBytes(1) - ORDERED_SOLO_BYTES);
+  }
+  /** Gives back an empty leaf; a slab with no leaf left is freed, and the directory with the
+   * last one (with the leaf list, then empty). */
+  #freeLeaf(id: number): void {
+    if (this.#solo !== null) {
+      // The solo leaf: the order is empty again.
+      this.#solo = null;
+      this.host.orderFree(ORDERED_SOLO_BYTES);
+      this.#order = NO_ORDER;
+      return;
+    }
+    const dir = need(this.#dir);
+    const s = id >>> 4,
+      slab = need(dir.slabs[s]);
+    const mask = slab[0] ?? 0,
+      left = mask & ~(1 << (id & (SLAB_LEAVES - 1)));
+    slab[0] = left;
+    dir.free++;
+    if (left === 0) {
+      dir.free -= (slab.length - 1) / STRIDE;
+      dir.slabs[s] = undefined;
+      dir.holes.push(s);
+      dir.live--;
+      this.host.orderFree(slabBytes((slab.length - 1) / STRIDE));
+      if (dir.live === 0) {
+        this.#dir = null;
+        this.host.orderFree(DIRECTORY_BYTES);
+        if (this.#count === 0 && this.#capacity > 0) {
+          this.host.orderFree(ORDER_HEADER_BYTES + this.#capacity * 4);
+          this.#order = NO_ORDER;
+          this.#capacity = 0;
+        }
+      }
+    } else if (mask === fullMask(slab)) dir.partial.push(s);
+  }
+  /** Room in the leaf list for `leaf`, just made; a refusal gives the leaf back. */
+  #place(leaf: number): void {
+    try {
+      this.#grow();
+    } catch (error) {
+      this.#freeLeaf(leaf);
+      // Still on the shared list with one leaf: the directory was made by this add.
+      if (this.#dir?.live === 1 && this.#count === 1 && this.#capacity === 0) this.#unadopt();
       throw error;
     }
   }
   #grow(): void {
     if (this.#count < this.#capacity) return;
     const capacity = Math.max(4, this.#capacity * 2),
-      bytes = 64 + capacity * 8;
-    charged(this.charge, bytes);
+      bytes = ORDER_HEADER_BYTES + capacity * 4;
+    this.#allocate(bytes, "list");
     try {
-      const grown = new Array<Leaf | undefined>(capacity);
-      for (let i = 0; i < this.#count; i++) grown[i] = this.#leaves[i];
-      this.#leaves = grown;
+      const grown = new Int32Array(capacity);
+      grown.set(this.#order);
+      this.#order = grown;
     } catch (error) {
-      this.charge.free(bytes);
+      this.host.orderFree(bytes);
       throw error;
     }
-    if (this.#capacity) this.charge.free(64 + this.#capacity * 8);
+    if (this.#capacity) this.host.orderFree(ORDER_HEADER_BYTES + this.#capacity * 4);
     this.#capacity = capacity;
   }
   /** First entry for which cmp(entry) >= 0; sentinel after the last leaf at EOF. */
@@ -49,42 +345,55 @@ export class OrderedEntries {
       hi = this.#count;
     while (lo < hi) {
       const m = (lo + hi) >>> 1,
-        leaf = need(this.#leaves[m]);
-      if (cmp(leaf.entries[leaf.count - 1] ?? 0) < 0) lo = m + 1;
+        id = this.#id(m),
+        slab = this.#slab(id),
+        base = this.#base(id);
+      if (cmp(slab[base + (slab[base] ?? 0)] ?? 0) < 0) lo = m + 1;
       else hi = m;
     }
     if (lo === this.#count) return lo * LEAF;
-    const leaf = need(this.#leaves[lo]);
+    const id = this.#id(lo),
+      slab = this.#slab(id),
+      base = this.#base(id);
     let a = 0,
-      b = leaf.count;
+      b = slab[base] ?? 0;
     while (a < b) {
       const m = (a + b) >>> 1;
-      if (cmp(leaf.entries[m] ?? 0) < 0) a = m + 1;
+      if (cmp(slab[base + 1 + m] ?? 0) < 0) a = m + 1;
       else b = m;
     }
     return lo * LEAF + a;
   }
+  /** The entry count of the leaf at `i` in order. */
+  #countAt(i: number): number {
+    const id = this.#id(i);
+    return this.#slab(id)[this.#base(id)] ?? 0;
+  }
   #tailAt(position: number): number {
     if (position < 0) return -1;
-    const leaf = this.#leaves[Math.floor(position / LEAF)],
+    const i = Math.floor(position / LEAF),
       at = position % LEAF;
-    return leaf === undefined || at >= leaf.count ? -1 : (leaf.entries[at] ?? -1);
+    if (i >= this.#count) return -1;
+    const id = this.#id(i),
+      slab = this.#slab(id),
+      base = this.#base(id);
+    return at >= (slab[base] ?? 0) ? -1 : (slab[base + 1 + at] ?? -1);
   }
   #tailStep(position: number, direction: number): number {
     const i = Math.floor(position / LEAF),
       at = position % LEAF;
     if (direction < 0) {
       if (at > 0) return position - 1;
-      return i > 0 ? (i - 1) * LEAF + need(this.#leaves[i - 1]).count - 1 : -1;
+      return i > 0 ? (i - 1) * LEAF + this.#countAt(i - 1) - 1 : -1;
     }
-    return at + 1 < (this.#leaves[i]?.count ?? 0) ? position + 1 : (i + 1) * LEAF;
+    return at + 1 < (i < this.#count ? this.#countAt(i) : 0) ? position + 1 : (i + 1) * LEAF;
   }
   #tailFirst(direction: number): number {
     return direction > 0
       ? 0
       : this.#count === 0
         ? -1
-        : (this.#count - 1) * LEAF + need(this.#leaves[this.#count - 1]).count - 1;
+        : (this.#count - 1) * LEAF + this.#countAt(this.#count - 1) - 1;
   }
   /** Negative positions −(entry+2) name the implicit prefix; nonnegative positions name leaves. */
   /** An already ordered append prefix is implicit entry ids, requiring no per-entry storage. */
@@ -110,7 +419,7 @@ export class OrderedEntries {
       y = this.at(b);
     if (x < 0) return y < 0 ? -1 : b;
     if (y < 0) return a;
-    return this.compare(x, y) * direction < 0 ? a : b;
+    return this.host.orderCompare(x, y) * direction < 0 ? a : b;
   }
   seek(cmp: (entry: number) => number): number {
     return this.#choose(this.#prefixSeek(cmp), this.#tailSeek(cmp), 1);
@@ -127,7 +436,7 @@ export class OrderedEntries {
     const entry = this.at(position);
     if (entry < 0) return direction < 0 ? this.first(-1) : -1;
     const cmp = (e: number) => {
-      const c = this.compare(e, entry);
+      const c = this.host.orderCompare(e, entry);
       return direction > 0 && c === 0 ? -1 : c;
     };
     let a: number, b: number;
@@ -153,49 +462,73 @@ export class OrderedEntries {
     if (
       this.#count === 0 &&
       entry === this.#linear &&
-      (entry === 0 || afterLast || this.compare(entry - 1, entry) < 0)
+      (entry === 0 || afterLast || this.host.orderCompare(entry - 1, entry) < 0)
     ) {
       this.#linear++;
       this.version++;
       return;
     }
-    const last = this.#leaves[this.#count - 1];
-    const position =
-      last !== undefined &&
-      (afterLast || this.compare(last.entries[last.count - 1] ?? 0, entry) < 0)
-        ? (this.#count - 1) * LEAF + last.count
-        : this.#tailSeek((e) => this.compare(e, entry));
+    let position: number;
+    if (this.#count > 0) {
+      const id = this.#id(this.#count - 1),
+        slab = this.#slab(id),
+        base = this.#base(id),
+        count = slab[base] ?? 0;
+      position =
+        afterLast || this.host.orderCompare(slab[base + count] ?? 0, entry) < 0
+          ? (this.#count - 1) * LEAF + count
+          : this.#tailSeek((e) => this.host.orderCompare(e, entry));
+    } else position = this.#tailSeek((e) => this.host.orderCompare(e, entry));
     let i = Math.floor(position / LEAF),
       at = position % LEAF;
     if (i === this.#count) {
-      const last = this.#leaves[i - 1];
-      if (last !== undefined && last.count < LEAF) {
+      const count = i > 0 ? this.#countAt(i - 1) : LEAF;
+      if (count < LEAF) {
         i--;
-        at = last.count;
+        at = count;
       } else {
-        this.#grow();
+        // The leaf, then its place in the list; a refused list gives the leaf back, so a refusal
+        // keeps nothing and leaves the count as it was (#70 round 10 review, P1: the count rose
+        // before the slab was refused; round 11 review, P3: a list grown before a refused slab
+        // stayed charged).
         const leaf = this.#leaf();
-        this.#leaves[this.#count++] = leaf;
+        if (this.#solo !== null) {
+          // The first leaf, alone: its list is the shared one, never written.
+          this.#order = SOLO_ORDER;
+          this.#count = 1;
+        } else {
+          this.#place(leaf);
+          this.#order[this.#count++] = leaf;
+        }
       }
     }
-    let leaf = need(this.#leaves[i]);
-    if (leaf.count === LEAF) {
-      this.#grow();
+    const id = this.#id(i);
+    let slab = this.#slab(id),
+      base = this.#base(id);
+    if ((slab[base] ?? 0) === LEAF) {
       const right = this.#leaf();
-      right.entries.set(leaf.entries.subarray(LEAF / 2));
-      right.count = LEAF / 2;
-      for (let k = this.#count; k > i + 1; k--) this.#leaves[k] = this.#leaves[k - 1];
-      this.#leaves[i + 1] = right;
+      this.#place(right);
+      // The directory may have adopted the solo slab: the left leaf's slab is the same array.
+      slab = this.#slab(id);
+      const rightSlab = this.#slab(right),
+        rightBase = this.#base(right);
+      for (let k = 0; k < LEAF / 2; k++)
+        rightSlab[rightBase + 1 + k] = slab[base + 1 + LEAF / 2 + k] ?? 0;
+      rightSlab[rightBase] = LEAF / 2;
+      this.#order.copyWithin(i + 2, i + 1, this.#count);
+      this.#order[i + 1] = right;
       this.#count++;
-      leaf.count = LEAF / 2;
+      slab[base] = LEAF / 2;
       if (at >= LEAF / 2) {
-        leaf = right;
+        slab = rightSlab;
+        base = rightBase;
         at -= LEAF / 2;
       }
     }
-    leaf.entries.copyWithin(at + 1, at, leaf.count);
-    leaf.entries[at] = entry;
-    leaf.count++;
+    const count = slab[base] ?? 0;
+    slab.copyWithin(base + 2 + at, base + 1 + at, base + 1 + count);
+    slab[base + 1 + at] = entry;
+    slab[base] = count + 1;
     this.version++;
   }
   remove(entry: number): void {
@@ -206,17 +539,20 @@ export class OrderedEntries {
       this.version++;
       return;
     }
-    const position = this.#tailSeek((e) => this.compare(e, entry));
+    const position = this.#tailSeek((e) => this.host.orderCompare(e, entry));
     if (this.#tailAt(position) !== entry) throw new TypeError("Ordered delta entry is missing");
     const i = Math.floor(position / LEAF),
       at = position % LEAF,
-      leaf = need(this.#leaves[i]);
-    leaf.entries.copyWithin(at, at + 1, leaf.count);
-    leaf.count--;
-    if (leaf.count === 0) {
-      for (let k = i; k + 1 < this.#count; k++) this.#leaves[k] = this.#leaves[k + 1];
-      this.#leaves[--this.#count] = undefined;
-      this.charge.free(LEAF_BYTES);
+      id = this.#id(i),
+      slab = this.#slab(id),
+      base = this.#base(id),
+      count = slab[base] ?? 0;
+    slab.copyWithin(base + 1 + at, base + 2 + at, base + 1 + count);
+    slab[base] = count - 1;
+    if (count === 1) {
+      this.#order.copyWithin(i, i + 1, this.#count);
+      this.#count--;
+      this.#freeLeaf(id);
     }
     this.version++;
   }

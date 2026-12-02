@@ -1,4 +1,5 @@
 /** Fixed-run-count cardinality law: only the shared cache may grow with directory cardinality. */
+import { ENTRY_OVERHEAD } from "../storage/page-cache.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -39,15 +40,18 @@ function reader(h: Harness, ref: RunRef): ViewIndex {
 }
 /** Eviction, not a test-only cache reset: exercise the governor's ordinary pressure path. */
 function evict(h: Harness): void {
-  const bytes = h.space.stats.cache.residentBytes + h.space.stats.cache.poolBytes;
-  const grant = need(
-    h.governor.tryAdmit({
+  // The cache's charge is its bytes and each entry's overhead (`ENTRY_OVERHEAD`): ask for more
+  // until every entry is gone.
+  for (let extra = 0; h.space.stats.cache.residentBytes > 0; extra += 16 * ENTRY_OVERHEAD) {
+    if (extra > 1024 * ENTRY_OVERHEAD) break;
+    const bytes = h.space.stats.cache.residentBytes + h.space.stats.cache.poolBytes + extra;
+    const grant = h.governor.tryAdmit({
       label: "evict navigation metadata",
       minimumBytes: h.governor.capBytes - h.governor.reserveBytes - h.governor.usedBytes + bytes,
       spillable: false,
-    }),
-  );
-  grant.close();
+    });
+    grant?.close();
+  }
   expect(h.space.stats.cache.residentBytes).toBe(0);
 }
 async function measure(

@@ -1,17 +1,40 @@
 /** Frozen backfill belongs to the catalog; a SQL NULL needs only one bounded scalar slot. */
 import type { ColumnDef } from "../access/catalog.js";
 import { allocateData, type ConstantVector, type FlatVector } from "../vector/vector.js";
+/**
+ * One NULL scalar per physical type, shared: every reader only reads it, and the type is all it
+ * holds (#70 round 10 review: an index build's read made a scalar, its validity and its data for
+ * every unused column of every chunk it returned, 645,736 B for 1,024 columns; one per column
+ * would still have made one per column).
+ *
+ * Only a type that is its kind alone is shared for the module's life: a fixed, small set. A
+ * parameterized type (a VARCHAR length, a decimal's precision, an enum's labels) has its scalar
+ * held by the type object, which lives with the catalog that uses it (#70 round 11 review, P2: a
+ * global map keyed by the whole type kept one scalar per distinct VARCHAR length after every
+ * database that used them closed, 15 MB for 16,384 lengths).
+ */
+const kindScalars = new Map<string, FlatVector>();
+const typeScalars = new WeakMap<ColumnDef["type"], FlatVector>();
+
 export function missingScalar(column: ColumnDef): FlatVector {
-  return (
-    column.missing ?? {
+  if (column.missing !== null) return column.missing;
+  const type = column.type;
+  const plain = Object.keys(type).length === 1;
+  let scalar = plain ? kindScalars.get(type.kind) : typeScalars.get(type);
+  if (scalar === undefined) {
+    scalar = {
       form: "flat",
-      type: column.type,
+      type,
       length: 1,
       validity: new Uint32Array(1),
-      data: allocateData(column.type, 1),
-    }
-  );
+      data: allocateData(type, 1),
+    };
+    if (plain) kindScalars.set(type.kind, scalar);
+    else typeScalars.set(type, scalar);
+  }
+  return scalar;
 }
+
 export function missingVector(column: ColumnDef, length: number): ConstantVector {
   return { form: "constant", type: column.type, length, value: missingScalar(column) };
 }
