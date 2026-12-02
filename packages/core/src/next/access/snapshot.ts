@@ -232,6 +232,28 @@ export interface TableSnapshot {
    * publication. It never changes visibility, and close releases the retention.
    * Multiple small native tails require a prepaid budget for recipe metadata. */
   prepareRead?(options?: TableReadRecipeOptions): TableReadRecipe | null;
+  /**
+   * What `prepareRead({ budget, locator })` allocates from its budget (its retained-column
+   * references, close token, and the segment wrappers it builds), or null when the locator names no
+   * unpublished memory chunk (a stored group): then it builds and retains nothing. Never builds
+   * the segments itself.
+   */
+  readRecipeBytes?(locator: number): number | null;
+  /**
+   * What `prepareRead()` without options keeps while it lives, for a one-segment table: a
+   * resident memtable's retained-column references (its physical columns, not the catalog's), or
+   * a published one's replacement group reader. Not the runtime's bookkeeping of the installed
+   * recipe (`RECIPE_INSTALL_BYTES`).
+   */
+  wholeRecipeBytes?(): number;
+  /** How many segments `segments` lists, without building them (#82 round 3 review: deciding
+   * on the one-segment strategy built every wrapper). */
+  readonly segmentCount?: number;
+  /** The segment at `index` alone, without building the others (#82 round 5 review, P2: sizing
+   * and a stored point read built every wrapper through `segments`). */
+  segmentAt?(index: number): Segment | undefined;
+  /** How many of those segments are in memory with rows, without building them. */
+  readonly residentSegmentCount?: number;
 }
 
 export type Segment = GroupSegment | MemorySegment;
@@ -511,3 +533,31 @@ export class SnapshotReleasedError extends Error {
     this.name = "SnapshotReleasedError";
   }
 }
+
+/**
+ * What a whole-table recipe of a one-segment resident table keeps while it lives (`prepareRead()`
+ * without options): its retained-column references, close callbacks, the recipe and its snapshot
+ * borrow entry. Measured with V8 over 4,096 live recipes (#82 round 5 review): about 804 B for two
+ * physical columns, 1,044 B for 32 and 1,812 B for 128, 788 B plus 8 B a column. The columns are
+ * the memtable's physical ones, which a catalog-only ALTER leaves as they were (#82 round 6
+ * review, P2: 126 columns dropped left 128 retained and a price of two).
+ */
+export function wholeRecipeBytes(columns: number): number {
+  return 788 + 8 * columns;
+}
+
+/**
+ * What a whole recipe over a published memtable keeps: the replacement group, its `GroupRead`,
+ * the replacement map, closures and the segment facade (#82 round 6 review, P2: about 3,107 B at
+ * any column count, charged 804 B). Measured with V8 over 2,048 installed recipes:
+ * `whole-recipe-bytes.test.ts`.
+ */
+export const PUBLISHED_RECIPE_BYTES = 3120;
+
+/**
+ * What a query's runtime keeps for each installed source recipe beside the recipe itself: its
+ * grant, the grant's meter, the close wrapper and the runtime's map and set entries (#82 round 6
+ * review, P2: 1,988 B installed for a two-column recipe charged 804 B). Measured with V8 over
+ * 2,048 installed recipes: about 1,216 B at any column count.
+ */
+export const RECIPE_INSTALL_BYTES = 1232;

@@ -13,16 +13,30 @@ export function readTable(
 ): TableSnapshot {
   let last = -1,
     cached: Segment | undefined;
-  const original = table.segments;
+  // Each segment read alone when the view builds them one at a time (`segmentAt`): a point read
+  // builds only the wrapper it reads (#82 round 5 review, P2: a stored point read built every
+  // wrapper through the table's list). Otherwise the table's list, as before.
+  const lookup =
+    table.segmentAt === undefined
+      ? (index: number) => table.segments[index]
+      : (index: number) => table.segmentAt?.(index);
+  let length: number | undefined;
+  const count = (): number => (length ??= table.segmentCount ?? table.segments.length);
   // An empty facade avoids violating Proxy invariants for a frozen snapshot array.
-  // Native iteration/map read length/indices through the facade; no group-sized copy.
+  // Native iteration/map read length/indices through the facade; no group-sized copy: array
+  // methods are the generic `Array.prototype` ones, reading each index through this facade.
   const segments = new Proxy<readonly Segment[]>([], {
-    has: (_target, key) => Reflect.has(original, key),
-    get(_target, key, receiver): unknown {
+    has: (_target, key) =>
+      typeof key === "string" && /^\d+$/.test(key)
+        ? Number(key) < count()
+        : Reflect.has(Array.prototype, key),
+    get(_target, key): unknown {
+      if (key === "length") return count();
       if (typeof key !== "string" || !/^\d+$/.test(key))
-        return Reflect.get(original, key, receiver);
-      const index = Number(key),
-        source = original[index];
+        return Reflect.get(Array.prototype, key) as unknown;
+      const index = Number(key);
+      if (index >= count()) return undefined;
+      const source = lookup(index);
       if (source?.kind !== "group") return source;
       if (last === index) return cached;
       const root = new GroupRead(source.group.root, pages, budget, caches, table.tableId);

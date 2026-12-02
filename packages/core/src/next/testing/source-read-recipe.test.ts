@@ -8,6 +8,7 @@ import { Governor, type Grant } from "../memory/governor.js";
 import { LazyGroupRoot, type Memtable } from "../write/memtable.js";
 import { ChunkReader } from "../page/reader.js";
 import type { Execution } from "../exec/executor.js";
+import { QueryRuntime } from "../exec/run.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
@@ -97,21 +98,39 @@ it.each(seedsFor("next-source-read-recipe", [0xb744, 0xb745]))(
                 io.push(
                   options.grants.find((g) => g.label.endsWith("/read-step"))?.minimumBytes ?? 0,
                 );
-                if (!captured) {
+                if (!captured && mode === "cancel") {
                   captured = true;
-                  // Appending fills/publishes the old chunk. Rows3/4 are invisible to pinned.
-                  await core.writeBatch("insertBatch", "source_t", [
-                    { n: 3, p: null },
-                    { n: 4, p: null },
-                  ]);
-                  await core.writeBatch("insertBatch", "source_t", [{ n: 5, p: null }]);
-                  await core.harness.path.quiesce();
-                  expect(core.harness.path.stats().borrowedChunkBytes).toBeGreaterThan(0);
-                  reach.reach("owner-charged publication retention");
+                  await publish();
+                  // A preparation that would wait releases what it holds, its source recipe and
+                  // the recipe's grant among them, and waits holding nothing (exec/preparation.ts;
+                  // #82 round 5 review, P2: the recipe kept its state through the wait, uncharged).
+                  expect(
+                    core.harness.path.stats().borrowedChunkBytes,
+                    "a waiting attempt keeps no lease",
+                  ).toBe(0);
+                  reach.reach("waiting attempt holds no lease");
                   notify();
                 }
               }
               return admit(options);
+            };
+            // Appending fills/publishes the old chunk. Rows 3/4 are invisible to pinned.
+            const publish = async () => {
+              await core.writeBatch("insertBatch", "source_t", [
+                { n: 3, p: null },
+                { n: 4, p: null },
+              ]);
+              await core.writeBatch("insertBatch", "source_t", [{ n: 5, p: null }]);
+              await core.harness.path.quiesce();
+            };
+            // Otherwise the publication comes once the reservation is installed: the attempt
+            // that reads holds its retained chunk, which the publication lends it.
+            QueryRuntime.afterReservation = async () => {
+              if (captured || mode === "cancel") return;
+              captured = true;
+              await publish();
+              expect(core.harness.path.stats().borrowedChunkBytes).toBeGreaterThan(0);
+              reach.reach("owner-charged publication retention");
             };
             const sql =
               mode === "phases"
@@ -200,6 +219,7 @@ it.each(seedsFor("next-source-read-recipe", [0xb744, 0xb745]))(
             expect(core.spill.bytesInUse).toBe(0);
             reach.reach("zero resources before owner pin release");
           } finally {
+            QueryRuntime.afterReservation = null;
             execution?.cancel(new Error("source recipe test cleanup"));
             if (execution) await Promise.allSettled([execution.executed, execution.delivered]);
             competing?.close();

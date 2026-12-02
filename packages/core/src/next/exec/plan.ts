@@ -94,6 +94,7 @@ import {
 import type { ByteCharge } from "../vector/varlen.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
 import { BATCH_ROWS, type Batch, type Selection, type Vector } from "../vector/vector.js";
+import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { int64At } from "../vector/int64.js";
 import { HybridAggregateOperator, closeHybridPhase, type HybridPhase } from "./agg/hybrid.js";
 import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg/restored.js";
@@ -4303,10 +4304,14 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               // itself awaits consumer credit and can reject on cancellation.
               state.resume = cut;
               state.pending = null;
-              await runtime.suspendProducer(sink, idle.pool);
               const remaining = new Set<number>();
+              // Tables a later phase still reads (an EXCEPT's or a join's other input): their
+              // retained source recipes stay for it (`suspendProducer`).
+              const tablesRead = new Set<number>();
               const visitRemaining = (node: Rel): void => {
                 remaining.add(node.id);
+                if ("tableId" in node && typeof node.tableId === "number")
+                  tablesRead.add(node.tableId);
                 if (node.id === cut.rel) return;
                 if ("inputs" in node) {
                   for (let i = 0; i < node.inputs.length; i++) {
@@ -4320,6 +4325,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 } else if ("input" in node) visitRemaining(node.input);
               };
               visitRemaining(plan.root);
+              await runtime.suspendProducer(sink, idle.pool, tablesRead);
               const next = entries.filter((entry) => remaining.has(entry.owner));
               if (cut.kind === "json") {
                 const target = next.find((entry) => entry.rel.id === cut.rel),
@@ -4445,7 +4451,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const fixedMinimums = entries.map((entry) => entry.minimum);
       let windows = true,
         singleRows = false,
-        resultSizing = false;
+        resultSizing = false,
+        // A source's selected chunk was retained at sizing (`retainSourceRow`).
+        rowRetained = false;
       const boundedScans = new Set<number>();
       const collect = (rel: Rel): void => {
         if (rel.op === "scan" && rel.filter === null) boundedScans.add(rel.id);
@@ -4479,6 +4487,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 ...(found.locators === undefined ? {} : { locators: found.locators }),
               };
         const segmentsOf = (id: number) => selection(named.get(id));
+        // Sources per table: a chunk retained for one source must cover the table's every read.
+        const sourcesOf = new Map<number, number>();
+        for (const source of sources)
+          sourcesOf.set(source.tableId, (sourcesOf.get(source.tableId) ?? 0) + 1);
         try {
           for (const source of sources) {
             const sizeMain = (found?: WindowSegments) =>
@@ -4522,6 +4534,35 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             if (found !== null) {
               held.push(found);
               named.set(source.id, found);
+              // A read's selected rows in one memtable chunk: retain that chunk up front, so the
+              // read never funds the metadata of a publication it would not read (run.ts
+              // `retainSourceRow`). Modifications keep the writer's own memtables unborrowed.
+              // Only a table's one source: a second source of it (UNION ALL, a self-join) may read
+              // another memtable, which the one chunk does not cover, and it keeps the
+              // whole-table retry (`retryResidentSources`; #82 review: two keys in two memtables
+              // of one table were refused at 24 and 32 MiB, asking 32,857,456 bytes).
+              const first = found.locators?.[0];
+              if (
+                plan.root.op !== "modify" &&
+                first !== undefined &&
+                found.locators !== undefined &&
+                sourcesOf.get(source.tableId) === 1 &&
+                oneChunk(found.locators) &&
+                (yield* readValue(runtime.retainSourceRow(source.tableId, first)))
+              ) {
+                rowRetained = true;
+                // The emitted-row sizing (below) switched on in this pass when no source before
+                // this one was sized without it; otherwise the over-cap test reruns the pass.
+                if (
+                  source === sources[0] &&
+                  !resultSizing &&
+                  knownResult &&
+                  (resultSources.size > 0 || !aggregateResult)
+                ) {
+                  resultSizing = true;
+                  plainSized.on = true;
+                }
+              }
             }
             const segments = selection(found ?? undefined);
             const bound: ReadBound = yield* readValue(sizeMain(found ?? undefined));
@@ -4738,7 +4779,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           continue;
         }
         if (
-          overCap &&
+          // A retained chunk's read is sized below the envelope that made it over the cap: it
+          // keeps the cheaper emitted-row sizing it took then (#82 review: a 3 MiB value at
+          // 64 MiB held 23.5 MB, not 12.0 MB, without it).
+          (overCap || rowRetained) &&
           knownResult &&
           !resultSizing &&
           (resultSources.size > 0 || !aggregateResult)
@@ -4954,4 +4998,16 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     });
   };
   return fts.wrap(program, () => nextPhysicalId++);
+}
+
+/** Whether ascending `locators` all lie in one segment's one memory chunk (`BATCH_ROWS` rows). */
+function oneChunk(locators: Float64Array): boolean {
+  const first = locators[0],
+    last = locators[locators.length - 1];
+  if (first === undefined || last === undefined) return false;
+  return (
+    locatorSegment(first) === locatorSegment(last) &&
+    Math.floor(locatorPosition(first) / BATCH_ROWS) ===
+      Math.floor(locatorPosition(last) / BATCH_ROWS)
+  );
 }

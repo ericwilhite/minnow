@@ -1,3 +1,7 @@
+// eslint-disable-next-line no-restricted-imports -- Test-only GC access.
+import { setFlagsFromString } from "node:v8";
+// eslint-disable-next-line no-restricted-imports -- Test-only GC access.
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { VarlenBuilder } from "../vector/varlen.js";
@@ -193,6 +197,33 @@ describe("memory governor: cache, reclaim and lifecycle", () => {
     });
     expect({ grant, asked }).toEqual({ grant: null, asked: 0 });
     handle.release(cached);
+    expect(governor.usedBytes).toBe(0);
+  });
+
+  it("keeps no unregistered cache once it holds nothing", async () => {
+    // #82 round 3 review: every query's root cache stayed in the governor's table after it
+    // unregistered, and with it the query's preparation governor, for the governor's life.
+    setFlagsFromString("--expose-gc");
+    const gc = runInNewContext("gc") as () => void;
+    const governor = new Governor(16 * MiB);
+    const refs: Array<WeakRef<object>> = [];
+    const cycle = (): void => {
+      const cache = { evictableBytes: 0, evict: () => 0 };
+      refs.push(new WeakRef(cache));
+      const handle = governor.registerCache(cache);
+      expect(handle.charge(1024)).toBe(true);
+      handle.unregister();
+      // Still holding: kept until it gives its bytes back.
+      handle.release(1024);
+    };
+    for (let k = 0; k < 8; k++) cycle();
+    for (let k = 0; k < 4; k++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      gc();
+    }
+    expect(refs.filter((ref) => ref.deref() !== undefined).length, "caches still reachable").toBe(
+      0,
+    );
     expect(governor.usedBytes).toBe(0);
   });
 

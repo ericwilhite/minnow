@@ -282,14 +282,28 @@ export function boundSource(
     const single = source.singleValueBound === true;
     if (single && source.columns.length !== 1)
       throw new TypeError("Single-value sizing needs one column");
-    let listed = 0;
-    for (const [index, segment] of table.segments.entries()) {
+    // Only the segments the source lists, when it lists them (a key read's, in ascending order):
+    // the others are never touched, so a view that builds its segment wrappers on demand (a point
+    // read's recipe, write/view.ts `prepareRead`) builds none for them (#82 round 3: every key read
+    // built a wrapper per stored group, 2,049 beside 2,048 groups, kept by a transaction's view).
+    const listed = source.segments;
+    // One segment at a time when the view builds them so (`segmentAt`): a listed source reads
+    // only its own (#82 round 5 review, P2: a stored point read's sizing built every wrapper).
+    const lazy = table as {
+      readonly segmentAt?: (index: number) => (typeof table.segments)[number] | undefined;
+      readonly segmentCount?: number;
+    };
+    const segmentOf = (index: number) =>
+      lazy.segmentAt === undefined ? table.segments[index] : lazy.segmentAt(index);
+    const visits =
+      listed === undefined ? (lazy.segmentCount ?? table.segments.length) : listed.length;
+    for (let at = 0; at < visits; at++) {
       signal.throwIfAborted();
       if (remaining === 0) break;
-      if (source.segments !== undefined) {
-        while (listed < source.segments.length && (source.segments[listed] ?? 0) < index) listed++;
-        if (source.segments[listed] !== index) continue;
-      }
+      if (listed !== undefined && at > 0 && listed[at] === listed[at - 1]) continue;
+      const index = listed === undefined ? at : (listed[at] ?? 0);
+      const segment = segmentOf(index);
+      if (segment === undefined) continue;
       if (segment.rowCount === 0) continue;
       // LIMIT counts live rows. A sparse/deleted group may reach any stored position,
       // including its last page, before it produces the requested live prefix.

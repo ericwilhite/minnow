@@ -648,6 +648,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #labels = 0;
   /** Published memtables older readers may still hold (deltas, borrowed chunks). */
   readonly #published = new Set<Memtable>();
+  /** Memtables whose release a held release has claimed (`#claimRelease`). */
+  readonly #releaseClaimed = new WeakSet<Memtable>();
   readonly #governorCap: number;
   readonly #memtableRows: number;
   /** `EngineInput.tuning.flushMetadataBytes`. */
@@ -2122,12 +2124,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (state === undefined) return;
     const memtables = state.view.memtables.filter((memtable) => memtable !== created);
     // The emptied memtable leaves: its memory returns once no older reader can reach it.
-    if (memtables.length !== state.view.memtables.length)
+    if (memtables.length !== state.view.memtables.length) {
+      const held = this.#claimRelease([created]);
       this.shared.readers.holdUntilOlderClose(
-        () => created.releaseAll(),
-        () => created.bytes,
+        () => {
+          for (const memtable of held) memtable.releaseAll();
+        },
+        () => this.#memtableReleaseBytes(held),
         "resident",
       );
+    }
     if (
       frozen !== null &&
       frozen.state === "frozen" &&
@@ -5332,8 +5338,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#published.delete(memtable);
           }
         },
-        // What stays charged after the publish below: borrowed chunks and the key deltas.
-        () => flushed.reduce((sum, memtable) => sum + memtable.bytes, 0),
+        // What stays charged after the publish below: borrowed chunks and the key deltas, and the
+        // published group's pin this release returns too (#82 round 4 review, P1: left out, a
+        // phase that could never fit waited on it instead of being refused).
+        // The memtables with their staging pins, and the published group's pin.
+        () => this.#memtableReleaseBytes(flushed) + (pin.bytes ?? 0),
         "resident",
       );
       for (const memtable of set) {
@@ -5859,6 +5868,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
       pin: {
         generation: base.generation,
         label: base.label,
+        // What releasing it frees, as the pin it wraps says (#82 round 6 review, P1: the wrapper
+        // left it out, so a flush's held release did not count it).
+        get bytes(): number {
+          return base.bytes ?? 0;
+        },
         get released() {
           return base.released;
         },
@@ -6170,11 +6184,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       ...state.view,
       memtables: state.view.memtables.filter((memtable) => !gone.has(memtable)),
     });
+    const held = this.#claimRelease(gone);
     this.shared.readers.holdUntilOlderClose(
       () => {
-        for (const memtable of gone) memtable.releaseAll();
+        for (const memtable of held) memtable.releaseAll();
       },
-      () => [...gone].reduce((sum, memtable) => sum + memtable.bytes, 0),
+      () => this.#memtableReleaseBytes(held),
       "resident",
     );
   }
@@ -6893,9 +6908,45 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** What a dropped table's state returns once its older readers close (its release above). */
   #tableStateBytes(state: TableState): number {
-    let bytes = state.metadataBytes + this.#runReaderBytes([...state.view.runs.values()].flat());
-    for (const memtable of state.view.memtables) bytes += memtable.bytes;
+    return (
+      state.metadataBytes +
+      this.#runReaderBytes([...state.view.runs.values()].flat()) +
+      this.#memtableReleaseBytes(state.view.memtables)
+    );
+  }
+
+  /**
+   * What releasing `memtables` (`Memtable.releaseAll`) returns: their bytes and each staging pin
+   * still held, which a held release reports (`ReaderRegistry.holdUntilOlderClose`). Every held
+   * release that frees memtables counts them here (#82 round 6 review, P1: a flush counted its
+   * memtables' bytes but not their staging pins, 338 B each, and a restored phase waited on what
+   * only its own snapshot kept).
+   */
+  #memtableReleaseBytes(memtables: Iterable<Memtable>): number {
+    // (A memtable an earlier held release claimed is not passed here twice: `#claimRelease`.)
+    let bytes = 0;
+    for (const memtable of memtables) {
+      bytes += memtable.bytes;
+      const pin = memtable.staged?.pin;
+      if (pin !== undefined && !pin.released) bytes += pin.bytes ?? 0;
+    }
     return bytes;
+  }
+  /**
+   * Memtables a held release frees whose release no earlier held release has claimed, now claimed
+   * by it. An earlier release waits for no more readers than a later one, so it frees them first:
+   * the later one reports them nowhere (#82 round 6 review, P2: a rollback registered each staged
+   * memtable's release twice, once from `undoFreeze` and once from `#discardStagedRows`, and an
+   * older reader's exclusive bytes counted them twice, 894 B a memtable).
+   */
+  #claimRelease(memtables: Iterable<Memtable>): Memtable[] {
+    const claimed: Memtable[] = [];
+    for (const memtable of memtables)
+      if (!this.#releaseClaimed.has(memtable)) {
+        this.#releaseClaimed.add(memtable);
+        claimed.push(memtable);
+      }
+    return claimed;
   }
 
   #dropRunReaders(runs: readonly RunRef[]): void {

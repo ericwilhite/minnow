@@ -5,7 +5,11 @@ import { sourceValueBytes } from "./input-size-plan.js";
 import type { Operator } from "./pipeline.js";
 /** One query's admissions, resources and the executed/delivered lifecycle. */
 import type { MaybePromise } from "../access/key-index.js";
-import { SnapshotReleasedError } from "../access/snapshot.js";
+import {
+  RECIPE_INSTALL_BYTES,
+  SnapshotReleasedError,
+  wholeRecipeBytes,
+} from "../access/snapshot.js";
 import { sizingSettled } from "../page/read-bounds.js";
 import { checkRetries, macrotaskEpoch } from "../memory/retry-guard.js";
 import { QueryRoots, type RootColumns } from "../page/query-roots.js";
@@ -107,6 +111,13 @@ interface ResourcePhase {
   readonly aborters: Array<(reason: unknown) => void>;
 }
 const HANDOFF = new Error("Producer retired at aggregation phase handoff");
+/**
+ * The budget of the table views a query opens only to find what to retain: it allocates nothing.
+ * One module-level object, so a view the transaction keeps holds no query's scope (#82 round 3
+ * review, P1: two arrow functions made per call kept each finished query's runtime, and its
+ * parameters, alive for as long as a read-only transaction was open: 80 of 80, +46 MB).
+ */
+const DENY_ALL: ByteBudget = { allocate: () => false, free: () => undefined };
 
 /** Per-execution only: never retained by an immutable prepared plan. */
 export class QueryRuntime {
@@ -407,6 +418,8 @@ export class QueryRuntime {
     this.#readStep?.beforeDownstream();
   }
   readonly #sourceRecipes = new Map<number, TableReadRecipe>();
+  /** The grants of live source recipes: the query holds them until it closes, across phases. */
+  readonly #recipeGrants = new Set<Grant>();
   /** Sizing and execution must use the SAME retained source; never reopen after publication. */
   sourceView(): Pick<Snapshot, "table" | "pages"> {
     if (this.#sourceRecipes.size === 0) return this.view;
@@ -428,17 +441,26 @@ export class QueryRuntime {
       this.signal.throwIfAborted();
       if (this.#closed) throw new QueryCancelledError();
       if (!table.prepareRead) return;
-      if (this.plan.root.op !== "modify" && table.segments.length === 1) {
-        const recipe = table.prepareRead();
-        if (recipe) {
-          this.#sourceRecipes.set(tableId, recipe);
-          changed = true;
-        }
+      if (this.plan.root.op !== "modify" && (table.segmentCount ?? table.segments.length) === 1) {
+        const installed = this.#retainWhole(tableId, table);
+        if (installed instanceof Promise)
+          return installed.then((done) => {
+            if (done) changed = true;
+          });
+        if (installed) changed = true;
         return;
       }
-      let memory = 0;
-      for (const segment of table.segments)
-        if (segment.kind === "memory" && segment.rowCount > 0) memory++;
+      // Counted without building the table's list (#82 round 3 review: the retry built the whole
+      // list uncharged).
+      let memory = table.residentSegmentCount ?? -1;
+      if (memory < 0) {
+        memory = 0;
+        for (const segment of table.segments)
+          if (segment.kind === "memory" && segment.rowCount > 0) memory++;
+      }
+      // What main charged: the recipe builds no wrappers of its own; the ones a read uses are the
+      // view's, built as it reads them (#82 round 4 review, P2: funding a wrapper for every stored
+      // group needed 16,640 B more than main beside 64 of them).
       const bytes = 8192 + memory * (1024 + table.columns.length * 16);
       const options = {
         label: `query#${String(this.request.queryId)}/source-recipe`,
@@ -454,9 +476,11 @@ export class QueryRuntime {
             return;
           }
           this.#meter(grant, undefined);
+          this.#recipeGrants.add(grant);
           this.#sourceRecipes.set(tableId, {
             table: recipe.table,
             close: () => {
+              this.#recipeGrants.delete(grant);
               try {
                 recipe.close();
               } finally {
@@ -480,9 +504,7 @@ export class QueryRuntime {
         this.signal.throwIfAborted();
         const { tableId } = item.value;
         if (this.#sourceRecipes.has(tableId)) continue;
-        const table = this.view.table(tableId, {
-          budget: { allocate: () => false, free: () => undefined },
-        });
+        const table = this.view.table(tableId, { budget: DENY_ALL });
         const apply = (table: TableSnapshot): MaybePromise<boolean> => {
           const work = install(tableId, table);
           return work instanceof Promise ? work.then(next) : next();
@@ -492,6 +514,140 @@ export class QueryRuntime {
       return changed;
     };
     return next();
+  }
+
+  /**
+   * Retains, up front, the memtable chunk holding a key read's selected row (`locator`), so the
+   * read reads that resident data even if the memtable publishes before it opens, and its sizing
+   * funds no publication it will never read (write/memory-read.ts: a retained chunk has no resident
+   * envelope). The same retained source serves sizing and execution (`sourceView`) and is released
+   * at the phase change after the producer that read it, or at query end. Only the recipe's
+   * control is charged here (the chunk stays charged to the write owner), and only when its grant
+   * is there at once. False when the row is not in an unpublished memtable chunk, or the grant is
+   * not free: the read then takes the path it takes without retention.
+   */
+  /** Test seam: false sizes key reads as main did, retaining nothing up front (the over-cap
+   * retry, `retryResidentSources`, still does): the baseline of the admission property. */
+  static retainUpFront = true;
+
+  /**
+   * Retains a one-segment table whole (`prepareRead()` without options), charged what it keeps:
+   * the recipe at the table's measured price (`TableSnapshot.wholeRecipeBytes`: the physical
+   * columns' references, or a published memtable's replacement group) and this runtime's
+   * bookkeeping of it (`RECIPE_INSTALL_BYTES`). #82 round 5 review, P2: left uncharged, a 12-table
+   * UNION held twelve; round 6, P2: charged 804 B, an installed two-column recipe kept 1,988 B, a
+   * published one 4,325 B. False when the table gives no recipe.
+   */
+  #retainWhole(tableId: number, table: TableSnapshot): MaybePromise<boolean> {
+    const options = {
+      label: `query#${String(this.request.queryId)}/source-recipe`,
+      // What the recipe keeps (the table's own price: physical columns, or a published
+      // replacement), and what this runtime keeps to hold it (#82 round 6 review, P2).
+      minimumBytes:
+        (table.wholeRecipeBytes?.() ?? wholeRecipeBytes(table.columns.length)) +
+        RECIPE_INSTALL_BYTES,
+      spillable: false,
+    };
+    const bind = (grant: Grant): boolean => {
+      try {
+        this.signal.throwIfAborted();
+        if (this.#closed) throw new QueryCancelledError();
+        const recipe = table.prepareRead?.();
+        if (!recipe) {
+          grant.close();
+          return false;
+        }
+        this.#meter(grant, undefined);
+        this.#recipeGrants.add(grant);
+        this.#sourceRecipes.set(tableId, {
+          table: recipe.table,
+          close: () => {
+            this.#recipeGrants.delete(grant);
+            try {
+              recipe.close();
+            } finally {
+              grant.close();
+            }
+          },
+        });
+        return true;
+      } catch (error) {
+        grant.close();
+        throw error;
+      }
+    };
+    // Retention is opportunistic: its grant is taken only when it is there at once; otherwise
+    // the read takes main's path, never waiting for it (#82 round 6 review, P1: a writable
+    // transaction waited on its own first recipe grant with 803 B free, where main returned).
+    const grant = this.governor.tryAdmit(options);
+    return grant === null ? false : bind(grant);
+  }
+
+  retainSourceRow(tableId: number, locator: number): MaybePromise<boolean> {
+    if (!QueryRuntime.retainUpFront || this.#sourceRecipes.has(tableId)) return false;
+    const install = (table: TableSnapshot): MaybePromise<boolean> => {
+      this.signal.throwIfAborted();
+      if (this.#closed) throw new QueryCancelledError();
+      if (!table.prepareRead) return false;
+      // A stored group's locator, or a published key: nothing to retain, nothing admitted or
+      // built (#82 review), checked before any recipe (#82 round 4 review, P2: the one-segment
+      // shortcut below ran first, built wrappers for stored keys and retained published ones).
+      const bytes = table.readRecipeBytes
+        ? table.readRecipeBytes(locator)
+        : 8192 + 1024 + table.columns.length * 16;
+      if (bytes === null) return false;
+      // One segment: the whole-table recipe the over-cap retry uses (`retryResidentSources`),
+      // charged what it keeps (`#retainWhole`) and cheaper than a point recipe's; that strategy is
+      // used here too (#82 round 3 review, P2: the point recipe's 9,504 B refused a one-row read
+      // main served at 28 MiB, and made admission non-monotonic in the cap).
+      // When it cannot (a memtable of more than one chunk), the point recipe below is the cheaper
+      // strategy left.
+      const point = (): MaybePromise<boolean> => {
+        const options = {
+          label: `query#${String(this.request.queryId)}/source-recipe`,
+          minimumBytes: bytes,
+          spillable: false,
+        };
+        const bind = (grant: Grant): boolean => {
+          try {
+            this.signal.throwIfAborted();
+            const recipe = table.prepareRead?.({ budget: grant, locator });
+            if (!recipe) {
+              grant.close();
+              return false;
+            }
+            this.#meter(grant, undefined);
+            this.#recipeGrants.add(grant);
+            this.#sourceRecipes.set(tableId, {
+              table: recipe.table,
+              close: () => {
+                this.#recipeGrants.delete(grant);
+                try {
+                  recipe.close();
+                } finally {
+                  grant.close();
+                }
+              },
+            });
+            return true;
+          } catch (error) {
+            grant.close();
+            throw error;
+          }
+        };
+        // Opportunistic, as the whole recipe (`#retainWhole`): at once, or main's path.
+        const grant = this.governor.tryAdmit(options);
+        return grant === null ? false : bind(grant);
+      };
+      if (this.plan.root.op !== "modify" && (table.segmentCount ?? table.segments.length) === 1) {
+        const whole = this.#retainWhole(tableId, table);
+        if (whole instanceof Promise) return whole.then((done) => done || point());
+        if (whole) return true;
+      }
+      return point();
+    };
+    const table = this.view.table(tableId, { budget: DENY_ALL });
+    return table instanceof Promise ? table.then(install) : install(table);
   }
 
   table(id: number, budget: ByteBudget): MaybePromise<TableSnapshot> {
@@ -1068,13 +1224,25 @@ export class QueryRuntime {
       };
       return bound instanceof Promise ? bound.then(installed) : installed(bound);
     };
-    return admitted instanceof Promise
-      ? admitted.then((grants) => {
-          this.#wait += performance.now() - started;
-          return install(grants);
-        })
-      : install(admitted);
+    const reserved =
+      admitted instanceof Promise
+        ? admitted.then((grants) => {
+            this.#wait += performance.now() - started;
+            return install(grants);
+          })
+        : install(admitted);
+    const after = QueryRuntime.afterReservation;
+    if (after === null) return reserved;
+    const queryId = this.request.queryId;
+    return reserved instanceof Promise ? reserved.then(() => after(queryId)) : after(queryId);
   }
+
+  /**
+   * Test-only: awaited after a query's reservation is installed and before it executes, with its
+   * query id. Lets a test change the database between a query's sizing and its reads (a memtable
+   * publication beside a retained source). Null in production.
+   */
+  static afterReservation: ((queryId: number) => Promise<void>) | null = null;
 
   constructor(
     readonly plan: PhysicalPlan,
@@ -1302,7 +1470,12 @@ export class QueryRuntime {
 
   /** Called only after the old graph unwound and parameter copies were checkpointed.
    * Neither this operation nor resource scopes release the owner-held snapshot pin. */
-  async suspendProducer(sink: ProgramSink, idleCredit: Grant): Promise<void> {
+  async suspendProducer(
+    sink: ProgramSink,
+    idleCredit: Grant,
+    /** Tables a later phase still reads: their source recipes stay. */
+    tablesRead: ReadonlySet<number> = new Set(),
+  ): Promise<void> {
     if (!this.#handoff || this.#scope !== null || this.#atomicResult === null)
       throw new Error("Producer graph must retire before phase admission");
     // The modification spool's buffers share the result reservation parked below. RETURNING and
@@ -1333,6 +1506,20 @@ export class QueryRuntime {
       // Peak statistics are scalar now. Do not retain closed grant wrappers, their
       // metering closures and per-phase arrays for every later restore admission.
       this.#grants.length = 0;
+      // The producer that read the retained sources is gone. A source no later phase reads (the
+      // next restores what was built from it) has its recipe, retained chunks and grant go now,
+      // so no later phase keeps memory main's would not (#82 round 6 review, P1: an aggregate's
+      // restore kept 9,248 B of recipe and 16,644 B of lent writer chunks, refused 25,892 B above
+      // main's cap; round 4: a recipe dropped from the holdings but kept alive left the restore
+      // waiting). A table a later phase reads again (an EXCEPT's other input) keeps its recipe:
+      // that read was sized over the retained source, which a publication meanwhile must not
+      // replace.
+      for (const [tableId, recipe] of this.#sourceRecipes)
+        if (!tablesRead.has(tableId)) {
+          recipe.close();
+          this.#sourceRecipes.delete(tableId);
+        }
+      for (const grant of this.#recipeGrants) this.#grants.push(grant);
       this.#operatorGrants.clear();
     } catch (error) {
       target.close();
