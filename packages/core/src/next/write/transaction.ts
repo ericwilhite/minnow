@@ -88,7 +88,7 @@ import { freshDeltaAppendBytes, KEY_DELTA_INITIAL_BYTES, type KeyDelta } from ".
 import type { Memtable } from "./memtable.js";
 import { readRows } from "./rows.js";
 import { validateAlterNullability } from "./alter-validation.js";
-import type { GroupDeletes, Shared, WriteState } from "./state.js";
+import type { GroupDeletes, Shared, ViewPinSpace, WriteState } from "./state.js";
 import {
   SnapshotImpl,
   ViewIndex,
@@ -868,9 +868,35 @@ export class StatementImpl implements Statement {
     // executing query's, each held object once (#71 r6 P2: only the statement view counted).
     // By identity only (`StatementHoldings`, #71 r7): a figure could not say two keep one hold.
     const space = this.tx.hooks.shared.pins;
-    const pins = () => space.join([query?.pins?.(), ...this.#viewPins()]);
+    const pins = () => this.#joined(space, [query?.pins?.(), ...this.#viewPins()]);
     return { grants, ...(lent === undefined ? {} : { lent }), pins };
   }
+
+  /**
+   * The join of `sources`, the same object while they are the same sets (each memoized by its
+   * view or query): a waiting member keeps its identity from drain to drain, so the knot ledger
+   * reuses its part (#77 r2 review P3: a new set on every call re-read every transaction member).
+   * Its content is its sources', so an equal list joins to an equal set.
+   */
+  #joined(space: ViewPinSpace, sources: ReadonlyArray<PinSet | undefined>): PinSet {
+    const sets = sources.filter((set): set is PinSet => set !== undefined);
+    const last = this.#lastJoin;
+    if (
+      last !== null &&
+      last.space === space &&
+      last.sources.length === sets.length &&
+      last.sources.every((set, i) => set === sets[i])
+    )
+      return last.set;
+    const set = space.join(sets);
+    this.#lastJoin = { space, sources: sets, set };
+    return set;
+  }
+  #lastJoin: {
+    readonly space: ViewPinSpace;
+    readonly sources: readonly PinSet[];
+    readonly set: PinSet;
+  } | null = null;
 
   /** Every view this statement made whose pin is not released yet. */
   #views: SnapshotImpl[] = [];

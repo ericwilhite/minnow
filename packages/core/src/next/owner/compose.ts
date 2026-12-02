@@ -82,7 +82,7 @@ import {
   failedStatementTakesSnapshot,
 } from "../lower/snapshot-rule.js";
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
-import type { LentHoldings, MemoryGovernor } from "../memory/governor.js";
+import type { LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -615,6 +615,7 @@ class ComposedEngine implements CatalogOwnerEngine {
           () => catalogDescriptionBytes(catalog()),
           () => describeCatalog(catalog()),
           context?.signal,
+          () => session?.waitHoldings?.() ?? null,
         );
       const sql = args[0] as string;
       const plan = () => (session === undefined ? this.plan(sql) : session.plan(sql));
@@ -624,6 +625,7 @@ class ComposedEngine implements CatalogOwnerEngine {
         () => explainDescriptionBytes(plan()),
         () => describeExplain(plan()),
         context?.signal,
+        () => session?.waitHoldings?.() ?? null,
       );
     }
     if (op === "catalog")
@@ -777,6 +779,17 @@ class ComposedSession implements EngineSession {
   /** The catalog this session's statements see. */
   #catalog(): CatalogView {
     return this.#tx?.catalog ?? this.#readPin?.catalog ?? this.#writePath().catalog;
+  }
+
+  waitHoldings(): StatementHoldings | null {
+    if (this.#state !== "open") return null;
+    if (this.#tx !== null) return { grants: [], lent: this.#writePath().writerHoldings() };
+    const pin = this.#readPin;
+    if (pin === null) return null;
+    // By identity, as every engine statement reports its snapshots (#77 r3 review finding 2: as a
+    // figure, two sessions keeping one hold counted it twice, a false 53200).
+    const pinSet = pin.pinSet?.bind(pin);
+    return pinSet === undefined ? { grants: [] } : { grants: [], pins: pinSet };
   }
 
   inspectionCatalog(): CatalogView {
@@ -1596,7 +1609,8 @@ class ComposedSession implements EngineSession {
         this.#readPin = pin;
         this.#savepoints = this.#savepoints.map((entry) => ({ ...entry, savepoint: null }));
       } else if (!readOnly && this.#tx === null) {
-        const tx = await this.#writePath().begin({ signal });
+        // It holds the read pin while it waits for the turn (released once it has it).
+        const tx = await this.#writePath().begin({ signal, holdsCredit: this.#readPin !== null });
         this.#tx = tx;
         this.#readPin?.release();
         this.#readPin = null;

@@ -216,6 +216,12 @@ export interface BeginOptions {
   readonly label?: string;
   /** Cancels the wait for the writer slot or for backpressure (rejects with its reason). */
   readonly signal?: AbortSignal;
+  /**
+   * The caller keeps credit while it waits for the turn (a transaction's read pin, ROLLBACK TO
+   * restoring a read-write transaction): it does not wait at the governor's turnstile, which
+   * waits for requests that may need that credit.
+   */
+  readonly holdsCredit?: boolean;
 }
 
 export interface WritePath {
@@ -229,8 +235,9 @@ export interface WritePath {
   /** The owner registers a permanent grant it keeps beside the write path (scratch control),
    * so write growth's complete minimum includes it. Returns the unregistration. */
   retainOwnerHoldings(bytes: () => number): () => void;
-  /** The write owner's holdings by its one figure (`LentHoldings`): what owner work waiting
-   * beside the open path (native boot's scratch control) keeps. */
+  /** The write owner's holdings by its one figure (`LentHoldings`): what a session keeps while
+   * its transaction holds the turn, and what owner work waiting beside the open path (native
+   * boot's scratch control) keeps. */
   writerHoldings(): LentHoldings;
   readonly appliedLsn: number;
   readonly durableLsn: number;

@@ -147,6 +147,7 @@ export default tseslint.config(
       "packages/core/src/next/exec/pipeline.test.ts",
       // Exposes the collector through node:v8/node:vm: a finished owner is collected.
       "packages/core/src/next/memory/walk-lifetime.test.ts",
+      "packages/core/src/next/memory/ledger-lifetime.test.ts",
       // Unexported Node-only operator benchmarks read node:os for per-run host load.
       "packages/core/src/next/exec/window.bench.ts",
       "packages/core/src/next/exec/window-order.bench.ts",

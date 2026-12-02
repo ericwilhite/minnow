@@ -172,16 +172,19 @@ export function xxHash32(bytes: Uint8Array, seed = 0, start = 0, end = bytes.len
   // a counter per retry, and a loop spinning in microtasks would hang a page silently. So is the
   // holder-report check (packages/core/src/next/memory/governor.ts `REQUIRE_HOLDER_REPORTS`, as
   // vitest.config.ts sets it for Node): holder growth that reports nothing is an invariant error.
+  // And so is a knot the knot check's cache skipped (governor.ts `VERIFY_KNOT_CACHE`).
   define:
     process.env.MINNOW_NEXT_EXPORT_BENCH === "1" || process.env.MINNOW_OWNER_REOPEN === "1"
       ? {
           "globalThis.__MINNOW_RETRY_GUARD__": "64",
           "globalThis.__MINNOW_REQUIRE_HOLDER_REPORTS__": "true",
+          "globalThis.__MINNOW_VERIFY_KNOT_CACHE__": "true",
         }
       : {
           "globalThis.__MINNOW_VERIFY_CACHED_BYTES__": "true",
           "globalThis.__MINNOW_RETRY_GUARD__": "64",
           "globalThis.__MINNOW_REQUIRE_HOLDER_REPORTS__": "true",
+          "globalThis.__MINNOW_VERIFY_KNOT_CACHE__": "true",
         },
   // The browser conformance runner loads the same vendored SQLite Wasm and PGlite distributions
   // as the benchmark site. Serving this directory preserves each package's relative asset URLs.

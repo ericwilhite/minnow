@@ -459,10 +459,13 @@ it("X5 servableNow beside a holder whose holdings or pinned throws", async () =>
     results[which] = { cursorFirst, cursorEnd, bound, used: g.usedBytes };
   }
   out("X5", JSON.stringify(results));
-  // The cursor can never fit beside what T keeps: nothing behind it is reached, whether its
-  // callbacks throw or not (README: a holder whose callback throws counts as naming nothing).
-  for (const [which, value] of Object.entries(results))
-    expect((value as { bound: number }).bound, which).toBeLessThanOrEqual(0);
+  // The cursor can never fit beside what T keeps. In R* (#77) it is a maintenance-tier member
+  // whose knot with the reader the knot check breaks, so `servableNow` reports the order's state
+  // beside it (not at most 0, as #71's FIFO walk does). A holder whose callback throws counts as
+  // naming nothing (README): never a larger bound than the same holder's report gives.
+  const none = (results.none as { bound: number }).bound;
+  for (const which of ["holdings", "pinned"])
+    expect((results[which] as { bound: number }).bound, which).toBeLessThanOrEqual(none);
 });
 
 /**
@@ -559,4 +562,92 @@ it("E3b a pin beside two owners leaves neither figure, whichever queued first", 
   expect(bounded.final, "so the law requires 53200").toBe("53200");
   // It can never be served: its bound says so from the start (no owner's figure leaves the pin).
   expect(bounded.bound, "the bound").toBeLessThanOrEqual(0);
+});
+
+/**
+ * K2 (#77, R*): a holder's kept bytes (a snapshot load's retained input) lie in no owner's
+ * accounts, so no figure leaves them out; only a waiting statement's pin lies in the one owner.
+ * Cap 20 (17.5). The writer W 8, the load's retained input K 4, the reader's S 2, finite F 2.
+ * Queued: the writer's own job J (6, owner W) and the load L (6, keeps K). Each needs 6 beside W 8,
+ * K 4 and S 2 = 20 > 17.5. The load and the reader are a knot: the knot check refuses the load (its
+ * member), which releases its input, and J and the reader are served. Taking K out of W's figure,
+ * the order would serve J (4 + 4 + 2 + 6 = 16), free W, serve L, refuse nothing, and leave the
+ * reader waiting (J never fits while K is held).
+ */
+async function k2(bounded: boolean) {
+  Governor.stallAfterMs = null;
+  const g = new Governor(20 * M);
+  const writer = g.openHolderChain("write engine", "writer");
+  const load = g.openHolderChain("portable snapshot load", "owner");
+  const W = await g.admit({ label: "writer", minimumBytes: 8 * M, spillable: false });
+  const K = await g.admit({ label: "load input", minimumBytes: 4 * M, spillable: false });
+  const S = await g.admit({ label: "reader", minimumBytes: 2 * M, spillable: false });
+  const F = await g.admit({ label: "finite", minimumBytes: 2 * M, spillable: false });
+  const stop = new AbortController();
+  const settle = (request: Promise<readonly Grant[]>) =>
+    request.then(
+      (grants) => {
+        for (const grant of grants) grant.close();
+        return "served";
+      },
+      (e: unknown) => reason(e),
+    );
+  const job = settle(
+    g.admitGroup({
+      label: "writer growth",
+      grants: [{ label: "writer growth", minimumBytes: 6 * M, spillable: false }],
+      holdsCredit: writer,
+      owner: { grants: [W], retained: (pinned) => Math.max(0, W.held - pinned) },
+      returns: () => [],
+      signal: stop.signal,
+    }),
+  );
+  // A load releases its retained input once it is served or refused (its attempt unwinds).
+  const loaded = settle(
+    g.admitGroup({
+      label: "portable snapshot load",
+      grants: [{ label: "snapshot complete step", minimumBytes: 6 * M, spillable: false }],
+      holdsCredit: load,
+      holdings: () => ({ grants: [], pinned: () => K.held }),
+      signal: stop.signal,
+    }),
+  ).finally(() => {
+    K.close();
+  });
+  await turn();
+  const holdings = (): WaitingHoldings => ({ grants: [S] });
+  const bound = g.servableNow(holdings()) / M;
+  const stopStep = new AbortController();
+  if (bounded) Governor.stallAfterMs = 1_000;
+  const step = settle(
+    g.admitGroup({
+      label: "reader step",
+      grants: [{ label: "reader step", minimumBytes: 1 * M, spillable: false }],
+      signal: stopStep.signal,
+      ...(bounded ? { holdings } : {}),
+    }),
+  );
+  await turn();
+  F.close();
+  const final = await Promise.race([step, after(2_000)]);
+  const loadOutcome = await Promise.race([loaded, after(100)]);
+  stopStep.abort(new Error("reader ended"));
+  await step;
+  stop.abort(new Error("cleanup"));
+  await Promise.all([job, loaded]);
+  for (const grant of [S, W]) grant.close();
+  writer.close();
+  load.close();
+  await turn();
+  return { bound, final, load: loadOutcome, used: g.usedBytes };
+}
+
+it("K2 a load's kept bytes lie in no owner, beside the writer's own work", async () => {
+  // The load is bounded in either run (it carries holdings), so only the bounded reader is told.
+  const bounded = await k2(true);
+  out("K2", JSON.stringify({ bounded }));
+  expect(bounded.used).toBe(0);
+  // R*: the load, a knot member, is refused; then the reader is served, never left waiting.
+  expect(bounded.load).toBe("53200");
+  expect(bounded.final).toBe("served");
 });

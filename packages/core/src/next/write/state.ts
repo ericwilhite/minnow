@@ -286,6 +286,21 @@ export class ViewPinSpace implements PinSpace {
       : this.readers.version + this.stateVersion() + residentEpoch();
   }
 
+  /**
+   * `PinSpace.version`: changes whenever any union of this space may change: the reader
+   * registry's holds and readers, which states are pinned or current, and the resident epoch,
+   * which every resident figure a hold or a state reports moves (write/resident-epoch.ts; #77 r2
+   * review P1: left out, the knot ledger kept a union a grown hold had changed, and a knot went
+   * unrefused). NaN (never equal, so nothing keyed on it is reused) while a hold's figure is read
+   * live (`ReaderRegistry.liveFigures`), or without a state version while states are counted.
+   */
+  version(): number {
+    if (this.readers.liveFigures > 0) return NaN;
+    if (this.stateVersion !== undefined)
+      return this.readers.version + this.stateVersion() + residentEpoch();
+    return this.stateBytes === undefined ? this.readers.version + residentEpoch() : NaN;
+  }
+
   /** Several sets of this space as one (a statement's views); sets of another space are left out. */
   join(sets: Iterable<PinSet | undefined>): ViewPins {
     const readers: number[] = [];

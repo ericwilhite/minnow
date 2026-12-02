@@ -133,35 +133,43 @@ export class MetadataBudget implements ByteBudget {
       // same bytes and grows by just that much again.
       const lost = Math.max(0, funded - this.grant.held);
       const target = error.wanted + lost;
-      return this.#wait(target, check, grow).then(() => {
-        check();
-        // Progress: the credit this work's funding has reached (a grant above every earlier
-        // retry's). Only retries funded no further count toward the retry guard; asking for more
-        // is not progress when nothing more arrives.
-        // A retry after a macrotask (the wait ran a timer or I/O) is not a microtask spin.
-        const held = this.grant.held;
-        const now = macrotaskEpoch();
-        const next = held > reached || now !== epoch ? 0 : rounds + 1;
-        if (RETRY_GUARD_LIMIT !== null) checkRetries(`metadata ${this.grant.label}`, next);
-        // The credit was grown for this attempt: reclaim keeps it until the attempt settles.
-        // An attempt awaits (a lock, a writer) before it allocates; without this a queued
-        // request's reclaim could take it back in between, and grow and retry would repeat.
-        this.#funded.push(target);
-        const settle = () => {
-          const at = this.#funded.indexOf(target);
-          if (at >= 0) this.#funded.splice(at, 1);
-        };
-        let result: MaybePromise<T>;
-        try {
-          result = this.retry(work, check, grow, target, next, Math.max(reached, held), now);
-        } catch (error) {
+      // The credit grown for this attempt is the attempt's from the moment it arrives: reclaim
+      // keeps it until the attempt settles. Recorded before the growth, since the growth's own
+      // close drains the governor, and a reclaim that drain runs would take it back (and grow and
+      // retry would repeat forever: #77 r2 review P3). An attempt also awaits (a lock, a writer)
+      // before it allocates.
+      this.#funded.push(target);
+      const settle = () => {
+        const at = this.#funded.indexOf(target);
+        if (at >= 0) this.#funded.splice(at, 1);
+      };
+      return this.#wait(target, check, grow).then(
+        () => {
+          check();
+          // Progress: the credit this work's funding has reached (a grant above every earlier
+          // retry's). Only retries funded no further count toward the retry guard; asking for more
+          // is not progress when nothing more arrives.
+          // A retry after a macrotask (the wait ran a timer or I/O) is not a microtask spin.
+          const held = this.grant.held;
+          const now = macrotaskEpoch();
+          const next = held > reached || now !== epoch ? 0 : rounds + 1;
+          if (RETRY_GUARD_LIMIT !== null) checkRetries(`metadata ${this.grant.label}`, next);
+          let result: MaybePromise<T>;
+          try {
+            result = this.retry(work, check, grow, target, next, Math.max(reached, held), now);
+          } catch (error) {
+            settle();
+            throw error;
+          }
+          if (result instanceof Promise) return result.finally(settle);
           settle();
-          throw error;
-        }
-        if (result instanceof Promise) return result.finally(settle);
-        settle();
-        return result;
-      });
+          return result;
+        },
+        (failure: unknown) => {
+          settle();
+          throw failure;
+        },
+      );
     };
     try {
       const result = work();

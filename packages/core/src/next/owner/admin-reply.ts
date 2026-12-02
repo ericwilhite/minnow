@@ -1,5 +1,5 @@
 /** Own read-only metadata through MessagePort clone and receipt ACK, then relinquish it to the caller. */
-import type { Grant, MemoryGovernor } from "../memory/governor.js";
+import type { Grant, MemoryGovernor, WaitingHoldings } from "../memory/governor.js";
 export class OwnedAdminReply<T> {
   #value: T | null;
   #grant: Grant | null;
@@ -25,13 +25,18 @@ export async function inspectReply<T>(
   estimate: () => number,
   build: () => T,
   signal?: AbortSignal,
+  /** What its session keeps while it waits (a transaction's): then it is bounded, in the
+   * session tier (GOVERNOR-WAIT-POLICY point 5). */
+  holdings?: () => WaitingHoldings | null,
 ): Promise<OwnedAdminReply<T>> {
   for (;;) {
     signal?.throwIfAborted();
     const before = version(),
       bytes = estimate();
+    const kept = holdings?.() ?? null;
     const grants = await governor.admitGroup({
       label: "owner inspection",
+      ...(kept === null ? {} : { holdings: () => holdings?.() ?? kept }),
       grants: [{ label: "owner inspection reply", minimumBytes: bytes, spillable: false }],
       includesProgress: true,
       ...(signal === undefined ? {} : { signal }),

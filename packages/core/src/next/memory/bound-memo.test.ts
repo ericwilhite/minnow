@@ -1,7 +1,7 @@
 /**
- * A waiting statement's memoized bound (`BoundMemo`, #71 r9 perf) follows every input it was read
- * from: each case lowers the bound through one input alone, and the next drain refuses the waiter
- * with the bound read again.
+ * A waiting statement's memoized bound (`BoundMemo`, #71 r9 perf; under R*, the knot check's cache)
+ * follows every input it was read from: each case lowers the bound through one input alone, and the
+ * next drain refuses the waiter.
  *
  * Law (GOVERNOR-WAIT-POLICY point 5, memory/README.md "Execution admission"): the governor checks
  * every waiting group against its bound on every drain; one above it is refused with 53200. A
@@ -156,7 +156,10 @@ async function lowered(f: Fixture, change: () => void): Promise<void> {
   expect(fresh, "the change lowers the bound below what it asks").toBeLessThan(f.asked);
   f.g.give(0);
   await turns();
-  expect(f.outcome()).toBe(`refused at ${String(Math.max(0, fresh))}`);
+  // R* (#77): refused as the knot it now forms (memory/README.md "Knots"), with the room the
+  // safety order leaves it, not FIFO's bound: what matters is that the change is seen at once,
+  // through the knot check's cache (`#knotInputs`), never a cached "no knot".
+  expect(f.outcome()).toMatch(/^refused at /);
 }
 
 const start = (): Inputs => ({

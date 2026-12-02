@@ -186,3 +186,56 @@ it("bounds a statement without the writer turn by what the writer's queued growt
     Governor.stallAfterMs = null;
   }
 });
+
+it("counts the writer's holdings finite while its other work runs, and decides again when it ends", async () => {
+  // Per-work release (R* PR 2, lead ruling 2026-11-24): as N1b, but another job of the writer is
+  // running (served, not queued). It returns what the writer holds when it ends, and that end
+  // wakes the queue: until then the statement's step waits; then it is decided exactly (here
+  // 8 + 8 + 5 > 20: refused).
+  Governor.stallAfterMs = 2_000;
+  try {
+    const governor = new Governor(CAP);
+    const credits = await WriteCredits.open(governor, {
+      rows: 8 * MiB,
+      metadata: 0,
+      commits: 0,
+      merge: 0,
+    });
+    let running = 1;
+    credits.bindRunningWork(() => running);
+    expect(credits.rows.allocate(8 * MiB)).toBe(true);
+    const statement = await governor.admit({
+      label: "statement",
+      minimumBytes: 8 * MiB,
+      spillable: false,
+    });
+    const stop = new AbortController();
+    const grew = credits.growTo(credits.metadata, 5 * MiB, stop.signal, false).then(
+      () => "served",
+      (error: unknown) => (error as { sqlState?: string }).sqlState ?? (error as Error).message,
+    );
+    expect(await Promise.race([grew, turn()])).toBe("pending");
+    const step = governor
+      .admitGroup({
+        label: "statement step",
+        grants: [{ label: "statement step", minimumBytes: MiB, spillable: false }],
+        holdings: () => ({ grants: [statement] }),
+      })
+      .then(
+        () => "served",
+        (error: unknown) => (error as { sqlState?: string }).sqlState ?? (error as Error).name,
+      );
+    expect(await Promise.race([step, turn()]), "beside running work: it waits").toBe("pending");
+    // The running work ends (its release wakes the queue).
+    running = 0;
+    credits.notifyReclaimable();
+    expect(await step).toBe("53200");
+    statement.close();
+    expect(await grew).toBe("served");
+    credits.rows.free(8 * MiB);
+    credits.close();
+    expect(governor.usedBytes).toBe(0);
+  } finally {
+    Governor.stallAfterMs = null;
+  }
+});

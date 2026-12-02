@@ -161,8 +161,9 @@ release.
   small: nothing that could fit is refused.
 - While the writer's growth waits in the governor (a merge's credit, a flush's or merge's
   metadata), everything the writer holds counts, beyond its lifetime holding. That growth is
-  holder growth, served before every admission, so the bound runs the governor's own holder
-  queue ahead of the request as the drain runs it: FIFO, with the drain's room rule
+  holder growth (the maintenance tier, below), served before every statement request, so the
+  bound runs the governor's own maintenance queue as the drain runs it: scanned (any that fits is
+  served, in any order), with the drain's room rule
   (`roomShortfall`: every request fits the cap; an ordinary one also fits `cap − reserve`, where
   loans and idle credit do not count), from the state the statement could reach. A queued holder
   holds what its work holds until it is served, whether or not the statement holds the writer
@@ -183,79 +184,82 @@ release.
   it is served, its lent owner by the owner's one figure, and it is itself bounded by them. Every
   engine holder reports by one of these forms (the "Holder inventory" below). A queued holder
   that names none of `returns`, `owner` and `holdings` (only an external or unknown one) holds
-  credit nobody named: every holder up to it, and it, must fit beside what is held now, less the
-  waiting statement's own spillable grants whose reclaim is not asked yet, before anything behind
-  them counts. A statement may then be refused that waiting would have served, never left waiting
+  credit nobody named: it counts as served only once it fits beside what is held now, less the
+  waiting statements' own spillable grants whose reclaim is not asked yet. The drain serves the
+  maintenance tier work-conserving, so one still queued does not fit now, and nothing below it is
+  reached while it waits (#71's FIFO rule, every holder ahead of it judged beside what is held
+  now, decides nothing more here). A statement may then be refused that waiting would have served,
+  never left waiting
   (`testing/servable-holder-keeps.test.ts`, `testing/holder-kinds-r4.test.ts`). Every pin lies in an
   owner's accounts (`LentHoldings.retained`: the grants "hold too" what the statement's snapshots
-  pin), in one bucket of the walk: a pin reported by identity in the owner whose pin space it
-  belongs to (`LentHoldings.pins`, the writer's); else a queued holder's statement pin in the owner
-  it reports, the waiting statement's own in its lent owner, or, lending none, in the one owner
-  counted (beside two, no figure can say which holds it, and it counts on top of both); else in
-  no owner. Each bucket counts the union of its live pins once, and its owner's figure at that
-  union, `retained(union)`, so each byte counts once. A queued holder's pin is retired when the
-  holder is served (its statement goes on and closes its snapshot), and its owner's figure is
-  read again at the pins left: what the owner still keeps for its queued work stays counted, a
-  hold only the served holder's snapshot kept does not (#71 r6). An owner freed (its last queued
-  holder served, not lent) keeps only the pins still in it. An owner's figure is never more than
-  its grants hold (`LentHoldings.retained`; test builds throw `OwnerFigureContractError`). A pin
-  is counted whole beside a grant the statement keeps, even when its bytes lie inside that grant
-  (#71 r9 review P2; a declared limit, lead ruling 2026-11-30): the owner's report names a space
-  and its accounts, not which account holds which pinned bytes, and the engine's pins are not all
-  inside the writer's accounts (a reader hold can keep a grant of its own,
-  `write/statement-view-pins.test.ts`), so capping a pin at any account could count too little.
-  The cost is an early refusal FIFO would not make, typed 53200, never an admission past the cap
-  (`memory/shared-grant-pin-limit.test.ts`). Per-account pin reports by owners are R* PR 4's. An
-  owner's figure is placed by account when the owner says where it lies
-  (`LentHoldings.retainedIn`, #71 r11 review, lead ruling 2026-12-01): the figure less its share in
-  the grants the statement (or a queued holder) keeps, which count whole there, is what the owner
-  keeps beside them: exact. **The contract:** an owner whose grant a waiting statement or a queued
-  holder also keeps, beside other grants with bytes in them, places its figure (a figure alone
-  says how much of its grants stays, not which of them, and no single reading is right both when
-  it lies in the kept grant and when it lies elsewhere). TypeScript cannot say which grants a
-  statement will share, so test builds check it with the holder reports
-  (`MINNOW_REQUIRE_HOLDER_REPORTS`): the judged request is refused `OwnerPlacementRequiredError`
-  (SQLSTATE XX000). Production counts an unplaced figure beside the kept grants, as far as the
-  owner's other open grants hold it (`min(figure, outside)`, #71 r10 review P1 3: taken out of a
-  kept grant, it counted room that never came back and an impossible request waited forever):
-  never above what can come back. An owner whose every byte lies in kept grants needs no placement
-  (its figure can lie nowhere else), nor one whose kept grants hold nothing. Either way less what
-  its served work returned. No SQL path keeps its writer's account, so the engine's writer never
-  meets the contract (`memory/owner-figure-placement.test.ts`,
-  `memory/holder-grants-generated.test.ts`; the production fallback, with the contract off, in
-  `memory/owner-placement-production.test.ts`).
-  Bytes that move into an open grant (a carved or adopted grant that ends, `transferCredit`) judge
-  every waiter's bound again at once, and refuse one now above it (#71 r11 review P2: a waiter
-  keeping that grant waited until an unrelated wake; `memory/governor-r11.test.ts`,
-  `memory/serving-parent-generated.test.ts`). Only a refusal serves the waiters behind it: a move
-  between grants frees nothing, and credit an owner moves between its accounts mid-step stays its
-  own (a full drain there gave a writer's moved credit to queued holder growth, and its step went
-  round without progress). A move of idle credit drains as before. A move into a grant no waiter's
-  bound reads changes no bound and judges nothing (`#boundReads`: the waiters' own grants, their
-  lent owners' accounts and what queued holders keep, name or own, as the last pass listed them;
-  a grant joins those only through the governor, which drains; #71 r12 review P3: every move
-  judged every waiter, 10–25 µs at 100 waiters).
-  A queued holder's owner's grants are read once a pass, guarded (#71 r11 review P3). While an
-  owner's own work waits as holder growth, the owner's accounts gain no ordinary memory: growth of
-  any grant is refused while anything is queued, a new admission queues behind it, a loan comes
-  from the reserve (its ordinary room unchanged), and the engine moves credit into the writer's
-  accounts only from its other accounts or from what the job itself was admitted with. So a queued
-  job never comes to need more than it could get, and no job is refused (the #77 r3 review's
-  question; `memory/job-owner-growth.test.ts`). One owner is one set of grants, whatever
-  object reports it: two owners that share a grant stay two (keyed by the first grant, two owners
-  sharing a bookkeeping grant counted as one figure). Waiters that differ only in their pin
-  share one walk; a pin changes only its bucket, step by step (`memory/serving-orders-generated.test.ts`
-  checks the order against an exact oracle of the memory each request holds). Growth that never fits blocks every
+  pin). Pins reported by identity (`WaitingHoldings.pins`, a `PinSet`) count once per space as a
+  union, however many members keep the same hold, and lie in the owner of their space
+  (`LentHoldings.pins`, the writer's), else in none: never in another space's owner (#71 r6).
+  A pin reported as a figure (`pinned`) lies in the owner its member lends; a waiting statement's
+  that lends none (the session and admission tiers) counts on its own, beside every owner's figure
+  (#77 r3: placed in the one owner counted, it hid that owner's account when the pin lay in an
+  owner no waiter names, and a knot went unrefused; engine statements pin by identity, so only
+  figures from outside the engine refuse early here); a holder's kept bytes (a snapshot
+  load's) lie in none. Each owner's figure leaves out the pins counted in it, `retained(their
+sum)`, so each counts once. An owner's figure is never more than its grants hold (test builds
+  throw `OwnerFigureContractError`). A pin is counted whole beside a grant the statement keeps, even
+  when its bytes lie inside that grant (#71 r9 review P2; a declared limit, lead ruling
+  2026-11-30): the owner's report names a space and its accounts, not which account holds which
+  pinned bytes, and the engine's pins are not all inside the writer's accounts (a reader hold can
+  keep a grant of its own, `write/statement-view-pins.test.ts`). The cost is an early refusal,
+  typed 53200, never an admission past the cap (`memory/shared-grant-pin-limit.test.ts`);
+  per-account pin reports by owners are R* PR 4's. An owner's figure is placed by account when the
+  owner says where it lies (`LentHoldings.retainedIn`, #71 r11 review, lead ruling 2026-12-01; in
+  the order and the ledger's all-fit check alike): the figure less its share in the grants members
+  keep, which count whole there, is what the owner keeps beside them: exact. **The contract:** an
+  owner whose grant a member keeps, beside other grants with bytes in them, places its figure (a
+  figure alone says how much stays, not which grants hold it). Test builds check it
+  (`MINNOW_REQUIRE_HOLDER_REPORTS`): the members keeping such an owner's grants are refused
+  `OwnerPlacementRequiredError` (SQLSTATE XX000), and `servableNow` throws it for its own caller;
+  the knot check's cache reads each placement at the same pins as the figure. Production counts an
+  unplaced figure beside the kept grants, as far as the owner's other open grants hold it
+  (`min(figure, outside)`, #71 r10 review P1 3: taken out of a kept grant, it counted room that
+  never came back, the order seeing everyone fit), never above what can come back; an owner whose
+  every byte lies in kept grants needs no placement. Either way less what served work returned.
+  A loan in a grant a member keeps is that member's: an owner counts only its other grants' loans
+  (#71 r11 review P1). No SQL path keeps its writer's account, so the engine's writer never meets
+  the contract (`memory/owner-figure-placement.test.ts`, `memory/holder-grants-generated.test.ts`).
+  An owner's grant list is read guarded wherever it is read: where the order first meets the owner
+  (`OwnerAsRead`, whose list the order's state, `ownerKey` and the ledger then read), and in the
+  knot check's inputs, which read a queued job's owner again inside their own guard (#71 r11
+  review P3: read again, unguarded, a throw escaped through an unrelated release; #77 r4 review
+  finding 4: "once a pass" overstated it). A lent owner's figure is likewise read once, guarded,
+  and that value decides whether its statement keeps credit (`#keeps`; #77 r4 review finding 2: it
+  was read again, unguarded, and a throw escaped). The knot check caches no order beside an owner
+  that places its figure (`retainedIn` has no shape in the pins; #77 r4 review finding 1). Bytes that
+  move into an open grant (a carved or adopted grant that ends, `transferCredit`) run the knot
+  check at once, which refuses a member the order can no longer serve and serves nothing; only a
+  refusal serves those behind it (#71 r11 review P2: a waiter keeping that grant waited until an
+  unrelated wake; a full drain there gave a writer's moved credit to queued holder growth and its
+  step spun; `memory/governor-r11.test.ts`, `memory/serving-parent-generated.test.ts`). A move of
+  idle credit drains as before. While an owner's own work waits as holder growth, its accounts
+  gain no ordinary memory (growth is refused while anything is queued, new admissions queue
+  behind it, a loan comes from the reserve), so a queued job never comes to need more than it
+  could get (the #77 r3 review's question; `memory/job-owner-growth.test.ts`). One owner is one set of grants,
+  whatever object reports it (`ownerKey`): two owners that share a grant stay two (keyed by the
+  first grant, two owners sharing a bookkeeping grant counted as one figure). An owner figure that throws at the pins in it keeps everything the
+  owner holds there (never a larger bound), and the drain refuses the owner's queued jobs, typed
+  (#71 r6 P3). The order recomputes it as members leave, so a served member's pin goes back
+  to its owner's figure (#71's walk, whose figures are fixed at its start, keeps such a pin counted
+  instead; #71 r5 X1). Growth that never fits blocks every
   request behind it: the value is 0 or less. A `holdings`, `returns`, `owner` or `onLeave`
   callback that throws refuses only its own request, typed (`GovernorCallbackError`, SQLSTATE
   XX000, unless what it threw has a SQLSTATE), and the drain goes on; in `servableNow` (which has
-  no side effects) a holder whose callback throws counts as one that named nothing. A pin report
-  that throws counts the same way, never as 0, and an owner figure that throws only at a waiting
-  statement's pin leaves that owner's holders naming nothing (refused in the drain), never served
-  on the figure read without it (#71 r6 P3). An owner's placement (`retainedIn`) that throws
-  refuses the request judged, typed, never counted unplaced (#71 r12 review nit). Bound and drain
-  share one room rule and one order (`memory/servable-queue.test.ts`, generated in
-  `memory/servable-queue-generated.test.ts`, where every refusal is replayed unbounded). The
+  no side effects) a holder whose callback throws counts as one that named nothing. Bound and drain
+  share one room rule (`roomShortfall`) and serve the tiers in the same order
+  (`memory/servable-queue.test.ts`, generated in `memory/servable-queue-generated.test.ts`, where
+  every refusal is replayed unbounded). They differ in order within a tier: the bound (and the
+  knot check, `#bank`) serves the admissions in any order, where the drain serves them FIFO and
+  lets the admissions' head past the session tier after `SESSION_BYPASS_LIMIT`; and it leaves out
+  requests that carry no holdings (finite: they hold nothing while they wait). Both decide only
+  what can never be reached, which no order changes: who goes first does, never whether a request
+  is served once the finite holders release. A holder that carries its statement's holdings is a
+  member of the maintenance tier there, judged and refused like a waiting statement. The
   writer's record of its queued growth leaves the moment its request leaves the queue
   (`NativeGrantGroupOptions.onLeave`: served, withdrawn or refused), before the drain goes on, so
   no stale record makes a request look blocked. The queue is read once per drain pass, whatever the
@@ -274,10 +278,8 @@ release.
     one read live (`"live"`, the default: a governor grant's held bytes) is read on every call, and
     while one is registered no union is kept (#71 r10 review P2: a grant grown behind a kept
     figure left a request waiting for room that could not come back);
-  - the statement's bound is kept (`BoundMemo`) while the shared walk is equal by value to the
-    last pass's and its own figures are the same: its grants, its pin and its owner's figure. A
-    walk with a step judged beside what is held now (behind a holder that names nothing) is not
-    kept: what is held now changes with every grant.
+  - under the R* order the knot check's result is kept while every input it reads is the same
+    (`#knotInputs`, "Knots" below), in place of FIFO's per-statement bound memo (`BoundMemo`).
 
   - statements that lend one owner (the engine's writer holdings, one object for the engine's
     life) share one walk per pass, as statements that lend none do; with no holder queued and no
@@ -576,6 +578,163 @@ freed and repaid before the next local loan. The read lease's ownership conversi
 separate: its destination is charged before its I/O allocation is freed. `transferCredit`
 is never used on a live lease or loan-backed charge. There is no owner-level restart or
 spill service that can rescue a cycle involving pinned inputs.
+
+## Admission order (R*)
+
+Below loans and reads, three tiers (the admission-ordering council's design R*, 2026-11-24):
+
+1. **Maintenance** (holder growth, `holdsCredit`): the owner's own progress (a flush's, a
+   merge's, a native step's). Served before any statement request, and scanned: growth that fits
+   is served though earlier growth waits.
+2. **Session**: requests of statements that keep credit while they wait: their holdings keep
+   more than nothing (own grants, a snapshot's pins, the writer's holdings while their
+   transaction holds the turn). A request moves here from the admissions when its statement comes
+   to keep credit (a drop its snapshot is older than). Scanned, and served before new admissions,
+   so no statement waits behind a request that waits for the credit it keeps (the hang where
+   session A's next statement queued behind B, and B waited for A's rows). Every entry point of a
+   session that keeps credit carries its holdings: executor buffers and preparation, the write
+   path's row waits, the native root (`openRootCredits`), owner inspection (`EXPLAIN`,
+   `describeCatalog` through `EngineSession.waitHoldings`). The drain moves a request here only
+   once the maintenance tier is empty; the safety order judges one that keeps credit as this
+   tier wherever it is still queued, as the drain will serve it (#77 r3 review finding 1: judged
+   after every session member, it was refused 53200 although the drain served everyone;
+   `memory/tier-promotion.test.ts`).
+3. **Admissions**: requests of statements that keep nothing. FIFO.
+
+**Knots** (`Governor.#breakKnots`): the safety order (a banker's) runs over every waiting
+statement and the maintenance tier together, tiers in serving order, from the state they could
+reach (every finite holder released). What it never reaches is a knot no release can untie: each
+member waits for credit another keeps. Its youngest member is refused with 53200, and the order
+runs again. One member alone is the single-request bound above; two read-only transactions or a
+writer and a reader each keeping what the other needs are the knots it breaks. Pins several
+statements share are counted once (`WaitingHoldings.pins`, `Snapshot.pins`). Each grant counts once,
+whatever role names it (#71 r9): a member holds what its statement keeps and what its own work
+names in `returns` beyond its own lent owner's accounts; an owner's figure leaves out any of its
+grants a live member holds (a statement's own grant an owner lists, the #77 r3 review's finding
+10); a queued job holds what it names that no member and no live owner holds.
+
+Only a member of the knot is refused, never a bystander that waits behind it: a request of a
+lower tier, a chain of requests hanging off the knot, or one that needs only the credit of a
+member whose transaction ends once that member is refused. The governor finds a minimal knot
+(`#knotMember`): starting from every blocked request, youngest first, it drops each one whose
+going still leaves a knot among the rest (with every request that is not blocked); what remains
+is a core no smaller set forms, and its youngest member is refused
+(`memory/knot-bystander.test.ts`, `memory/knot-chain.test.ts`; generated over three and four
+waiters and queued maintenance in `memory/knot-generated.test.ts`, whose oracle checks the law
+itself: no refused statement would have been served once the other refusals were applied, and
+no younger waiter's going would have untied the knot instead). The check runs only on a drain
+pass that served nothing, at most one run of the order per blocked request. The order keeps
+what the waiting statements keep as running totals, and judges each sweep against the state at
+the sweep's start (a member leaving only lowers it, by `LentHoldings.retained`'s contract), so one
+run reads each union once per sweep, not once per member leaving (#77 r3 review: 450 µs per drain
+with 100 waiters; the same fixpoint). When every member and job fits beside everything kept at
+once, there is no knot in any order and the check stops there. The order's outcome depends only
+on its inputs (each member's request, demand, grants and what they hold and lend, what its work
+names in `returns`, its pin set by identity with its space's version, each queued job's size,
+returns and owner, each owner's grants, pin space and figure at the pins in it and at 0, each
+union of pins, the permanent holdings), never on what finite holders hold: a drain whose inputs
+are those of the last check that found no knot skips the order (`Governor.#knotInputs`;
+`memory/knot-cache.test.ts` forms a knot through each input alone). Two inputs stand for more
+than they read:
+
+- A space's version (`PinSpace.version`) changes whenever any union of its sets may: with each
+  member's set by identity, it stands for the union of every subset the order reads as members
+  leave (#77 r3 review finding 5: a change in overlap alone, every set's own union and the whole
+  kept, left a cached "no knot", a stall). The engine's `ViewPinSpace` gives one: the reader
+  registry's version, the state-pin version and the resident epoch, which every resident figure a
+  hold or a state reports moves (#77 r2 review P1: without the epoch, a hold that grew left the
+  ledger's union low and a knot unrefused; `testing/resident-version.test.ts`); never equal (NaN)
+  while a hold's figure is read live. A space without one is never cached
+  (`memory/knot-generated.test.ts` changes an overlap after queueing).
+- An owner's figure is read at 0 and at all the pins in it: by `LentHoldings.retained`'s contract
+  (constant, or `max(0, A − pinned)`) those decide it at every other pin, as the engine's writer
+  figure is.
+
+The cache and the order's shortcuts are also checked mechanically: in test builds
+(`MINNOW_VERIFY_KNOT_CACHE=1`, set for every suite by vitest.config.ts, and the browser lanes'
+define) every hit, and every check that finds no knot, also runs the whole order read eagerly (the
+state read again after every member that leaves, no all-fit stop) and throws
+`KnotCacheInvariantError` if it finds a knot the cache or a shortcut skipped
+(`memory/knot-cache-verify.test.ts` builds a figure that changes only at an unread value, and one
+that breaks the contract outright). A drain with
+nothing queued returns at once, so the write path's releases cost what they did before the R*
+order. A drain with waiting statements still reads every one of them; how often an input changes
+depends on the workload (the review's multi-session workload: 160–280 checks a second, about 15%
+misses), so the miss path is not only a benchmark's shape.
+
+**Per-member reuse** (`KnotLedger`, #77 r4). Before the key is built, the check asks the common
+question directly: does every job and every member fit beside everything all of them keep at
+once? Then nothing is blocked, in any order. What each member keeps (its kept grants, pin set,
+figure pin, retained input, lent owner and tier) is kept across drains by identity, and a member
+whose inputs are the same as at the last check is not read into the totals again; one that
+changed is taken out and added again, and one that left is taken out. Values are read at every
+check: each kept grant's held and loaned bytes, each pin space's union (again only when its
+members or its `PinSpace.version` changed, or it has no version), and each owner's figure. A
+callback that changes a queue while the ledger is read (an owner's figure that cancels work)
+voids its answer, and the order decides. The ledger lets go of every member once nothing waits,
+including when the last waiter leaves by cancellation or refusal and the drain returns at once
+(#77 r2 review P3, `memory/ledger-lifetime.test.ts`). A write transaction's statement reports the
+same pin set while its views are the same, so its part is reused too
+(`testing/statement-pin-identity.test.ts`).
+
+**The rest** (#77 r2 review P2). When not everyone fits at once, the members that fit beside
+everything all of them keep, and that the order may serve before the others (no member left to
+judge in a tier before theirs, and, beyond the maintenance tier, no job that does not fit), are
+served first: each fits after anyone leaves, a member leaving only lowering the state. The order
+then runs over the rest alone, usually a member or two (`Governor.#rest`). Only when the rest is
+blocked do the key and the whole order run as above. Test builds check every
+answer the ledger gives: the order's own opening state must equal the ledger's
+(`StaleKnotLedgerError`), and the order read eagerly must find no knot
+(`memory/knot-ledger.test.ts` changes one member's grant, pin set, space version or retained
+input until a knot forms).
+
+**Running work** (per-work release). The owner's work that is served and running (a merge
+holding its credit, a flush writing its groups) is finite: it ends and returns what it holds.
+The write path reports how much of it runs beyond the work whose growth is queued
+(`WriteCredits.bindRunningWork`). While any runs, the owner's queued growth returns nothing it is
+credited for, and what the writer lends a statement holding its turn counts as returning, so a
+request beside it waits rather than being refused for credit that work will return. The end of
+that work wakes the queue even while the writer stays busy (its queued growth keeps it so), and
+every bound beside it is decided again, exactly: served, or refused with 53200. A request that
+completes alone at a cap therefore completes beside finite holders. The count misses a merge
+waiting for its credit (before it runs) beside a flush writing its groups; there the writer's
+holdings count as staying, and the request is refused at once rather than left to wait
+(`testing/rstar-running-work.test.ts` holds both cases).
+
+**Bounded fairness.** Two bounds, each for a request that does not need the session tier's credit
+(it fits beside everything waiting session requests keep, counted as the safety order counts it:
+each grant once, pins by identity as one union per space, each lent owner once):
+
+- The admissions head goes first, alone, once the session tier has been served past it
+  `SESSION_BYPASS_LIMIT` times (#77 r3 review findings 3 and 9: a pin every session waiter kept
+  was counted once per waiter, and the whole admissions queue went ahead, not the head).
+- The oldest session request goes first once younger session requests have been served past it
+  `SESSION_BYPASS_LIMIT` times (aging, #77 r3 review finding 4: an 8 MiB request waited while 585
+  small steps were served). Until it is served, nothing younger of the session tier is.
+
+One drain pass serves at most one step of each session, so each is served once at most the limit
+plus one step per session was served past it (`memory/rstar-fairness-generated.test.ts`). A request
+that does need the session tier's credit waits for those sessions to end; never the reverse,
+which would be the hang again.
+
+And once `WRITER_TURN_LIMIT` writer turns have completed while the same statement request waited
+longest, credit-free writers (a new transaction, an autocommit write) wait at the turnstile before
+the writer turn (`Governor.turnstile`, `WritePath.begin`): the writer goes idle and its idle reclaim
+may return what the request needs. When the writer has gone idle (a turn ended with no writer, and
+no maintenance, waiting for the slot) and the request still cannot be served, another batch of
+turns goes. The request the turnstile waits for is the oldest waiting statement request, of the
+session tier or the admissions (a real query's prepared grants put it in the session tier). Every
+end of a turn of the writer slot is reported, a writer's, a cancelled `begin`'s and maintenance's
+(a log recycle) alike: every place that frees the slot ends the turn (`WritePathImpl.#endTurn`;
+#77 r3 review P1: a recycle freed it silently, and new writers stayed at the turnstile behind an
+unrelated read, `testing/turnstile-recycle.test.ts`). A writer at the turnstile holds nothing, so no
+request waits on it; one that keeps credit while it waits for the turn (ROLLBACK TO restoring a
+read-write transaction holds its read pin: `BeginOptions.holdsCredit`) skips it.
+
+`memory/rstar-ordering.test.ts` holds the laws over real queued requests;
+`testing/rstar-sessions-generated.test.ts` runs them over SQL sessions on a real owner (A keeps
+credit, B's wide read is observed queued, A's next read, write, trigger write or EXPLAIN must
+complete as it does alone).
 
 ## Liveness argument
 
