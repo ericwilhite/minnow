@@ -76,7 +76,8 @@ for (const store of STORES)
       });
 
 // P1 1, the other half: the slots can be read, but the reopen fails with a storage fault. Published,
-// the typed 53200 with the fault as cause; unpublished, the fault itself (the old database stands).
+// the typed 53200 with the reopen's fault as cause; unpublished, `ImportNotPublishedError` with the
+// publish's fault as cause and the reopen's beside it (the old database stands).
 for (const store of STORES)
   for (const wrote of [false, true])
     it(`a lost publish reply beside a failing reopen follows the slots (${store}, wrote ${String(wrote)})`, async () => {
@@ -114,11 +115,15 @@ for (const store of STORES)
         expect(result.message).toMatch(/published/);
         expect((result.cause as Error | undefined)?.message).toContain("root read failed");
       } else {
-        // Attempted, and the store shows nothing published: typed, the fault its cause (lead
-        // ruling 2026-12-01, #71 r11 review P2).
+        // Attempted, and the store shows nothing published: typed, the fault that stopped the
+        // publish its cause (lead ruling 2026-12-01, #71 r11 review P2), the reopen's beside it
+        // (#71 r12 review P3: the reopen's took the cause's place).
         expect(result.name).toBe("ImportNotPublishedError");
         expect(result.sqlState).toBe("58030");
-        expect((result.cause as Error | undefined)?.message).toContain("root read failed");
+        expect((result.cause as Error | undefined)?.message).toBe("the publish reply was lost");
+        expect((result as { reopenError?: Error }).reopenError?.message).toContain(
+          "root read failed",
+        );
       }
     });
 

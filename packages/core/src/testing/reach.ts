@@ -13999,6 +13999,18 @@ export const HOLDER_GRANTS_REACH = [
 ] as const;
 
 /**
+ * The production fallback for an owner that does not place its figure
+ * (next/memory/owner-placement-production.test.ts, #71 r12 review P3): test builds refuse such an
+ * owner (`OwnerPlacementRequiredError`), so this runs with that check off.
+ */
+export const OWNER_FIGURE_FALLBACK_REACH = [
+  "an unplaced figure lying in the kept grant, counted beside it (early)",
+  "an unplaced figure lying outside the kept grant, exact",
+  "a request above the fallback bound refused 53200",
+  "a request within the fallback bound served",
+] as const;
+
+/**
  * The serving-order property (next/memory/serving-orders-generated.test.ts, #71 r6 review): two
  * queued holders and two waiting statements over a writer account whose pins are sets of
  * regions, checked against an exact FIFO oracle.

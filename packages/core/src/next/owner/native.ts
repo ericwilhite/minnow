@@ -104,7 +104,8 @@ interface ImportAnswer {
  * - published: success when the owner reopened and cleaned up; else the typed 53200 saying it was
  *   published (`publishedUnopened`), the fault as its cause;
  * - not published: the caller's own reason when it cancelled, whatever else failed (#71 r8 P2,
- *   r10 review P2); after an attempt, `ImportNotPublishedError` with the fault as its cause; else
+ *   r10 review P2); after an attempt, `ImportNotPublishedError`, its cause the fault that stopped the
+ *   publish and a failed reopen beside it (`reopenError`); else
  *   (no attempt) the fault itself, so a bare storage error means no publish was attempted;
  * - unknown: `ImportOutcomeUnknownError` (40003), its cause what prevented the decision (the
  *   slots' read fault), even when the reopen failed too.
@@ -147,9 +148,21 @@ function importAnswer(input: {
     if (fault === undefined) return { fatal };
     if (signal.aborted) return { cancelled: true, fatal };
     // After an attempt, typed: the store failed as it published, and nothing was published (lead
-    // ruling 2026-12-01, #71 r11 review P2). A bare error means no publish was attempted.
-    if (publication !== "none")
-      return { error: new ImportNotPublishedError({ cause: fault.error }), fatal };
+    // ruling 2026-12-01, #71 r11 review P2). A bare error means no publish was attempted. Its
+    // cause is the fault that stopped the publish; a reopen that failed too is beside it (#71
+    // r12 review P3).
+    if (publication !== "none") {
+      const stopped = faults.load ?? fault;
+      return {
+        error: new ImportNotPublishedError({
+          cause: stopped.error,
+          ...(faults.reopen !== undefined && faults.reopen !== stopped
+            ? { reopenError: faults.reopen.error }
+            : {}),
+        }),
+        fatal,
+      };
+    }
     return {
       error:
         fault.error instanceof Error

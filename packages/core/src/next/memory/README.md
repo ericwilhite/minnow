@@ -219,16 +219,22 @@ release.
   owner's other open grants hold it (`min(figure, outside)`, #71 r10 review P1 3: taken out of a
   kept grant, it counted room that never came back and an impossible request waited forever):
   never above what can come back. An owner whose every byte lies in kept grants needs no placement
-  (its figure can lie nowhere else). Either way less what its served work returned. No SQL path
-  keeps its writer's account, so the engine's writer never meets the contract
-  (`memory/owner-figure-placement.test.ts`, `memory/holder-grants-generated.test.ts`).
+  (its figure can lie nowhere else), nor one whose kept grants hold nothing. Either way less what
+  its served work returned. No SQL path keeps its writer's account, so the engine's writer never
+  meets the contract (`memory/owner-figure-placement.test.ts`,
+  `memory/holder-grants-generated.test.ts`; the production fallback, with the contract off, in
+  `memory/owner-placement-production.test.ts`).
   Bytes that move into an open grant (a carved or adopted grant that ends, `transferCredit`) judge
   every waiter's bound again at once, and refuse one now above it (#71 r11 review P2: a waiter
   keeping that grant waited until an unrelated wake; `memory/governor-r11.test.ts`,
   `memory/serving-parent-generated.test.ts`). Only a refusal serves the waiters behind it: a move
   between grants frees nothing, and credit an owner moves between its accounts mid-step stays its
   own (a full drain there gave a writer's moved credit to queued holder growth, and its step went
-  round without progress). A move of idle credit drains as before.
+  round without progress). A move of idle credit drains as before. A move into a grant no waiter's
+  bound reads changes no bound and judges nothing (`#boundReads`: the waiters' own grants, their
+  lent owners' accounts and what queued holders keep, name or own, as the last pass listed them;
+  a grant joins those only through the governor, which drains; #71 r12 review P3: every move
+  judged every waiter, 10–25 µs at 100 waiters).
   A queued holder's owner's grants are read once a pass, guarded (#71 r11 review P3). While an
   owner's own work waits as holder growth, the owner's accounts gain no ordinary memory: growth of
   any grant is refused while anything is queued, a new admission queues behind it, a loan comes
@@ -246,7 +252,8 @@ release.
   no side effects) a holder whose callback throws counts as one that named nothing. A pin report
   that throws counts the same way, never as 0, and an owner figure that throws only at a waiting
   statement's pin leaves that owner's holders naming nothing (refused in the drain), never served
-  on the figure read without it (#71 r6 P3). Bound and drain
+  on the figure read without it (#71 r6 P3). An owner's placement (`retainedIn`) that throws
+  refuses the request judged, typed, never counted unplaced (#71 r12 review nit). Bound and drain
   share one room rule and one order (`memory/servable-queue.test.ts`, generated in
   `memory/servable-queue-generated.test.ts`, where every refusal is replayed unbounded). The
   writer's record of its queued growth leaves the moment its request leaves the queue
@@ -387,8 +394,9 @@ and when the cleanup failed:
 A caller that cancelled where the old database is shown to stand gets its own reason, whatever
 else failed, the reopen among them (#71 r8 review P2, #71 r10 review P2). Otherwise an import
 that attempted to publish answers `ImportNotPublishedError` (code `MINNOW_IMPORT_NOT_PUBLISHED`,
-SQLSTATE 58030 or its cause's), the store's fault as its `cause` (lead ruling 2026-12-01, #71 r11
-review P2), and one that never attempted answers the fault itself: a bare storage error from an
+SQLSTATE 58030 or its cause's), the store's fault that stopped the publish as its `cause` (lead
+ruling 2026-12-01, #71 r11 review P2), a reopen that failed too beside it (`reopenError`, #71 r12
+review P3: it took the cause's place), and one that never attempted answers the fault itself: a bare storage error from an
 import means no publish was attempted, and the old database stands (`testing/import-outcome-decider.test.ts`, `testing/snapshot-import-matrix.test.ts`,
 `testing/snapshot-import-abort-steps.test.ts`). A fault in the reopen or the cleanup leaves the
 owner stepping down.

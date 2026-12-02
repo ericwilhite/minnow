@@ -5307,7 +5307,8 @@ one slot holding a newer root proves it, whatever the other slot does. Then:
 - **Nothing published:** the import rejects with the caller's own abort reason when it cancelled,
   whatever else failed (the reopen among them). Otherwise, after a publish was attempted (the
   store refused it, or lost its reply and shows the old root), it rejects with
-  `ImportNotPublishedError` (code `MINNOW_IMPORT_NOT_PUBLISHED`), the store's fault as its `cause`;
+  `ImportNotPublishedError` (code `MINNOW_IMPORT_NOT_PUBLISHED`), the store's fault as its `cause`
+  and a failed reopen of the old database beside it (`reopenError`);
   before any attempt, with the fault itself. A bare storage error from an import therefore means no
   publish was attempted, and the old database stands.
 - **Published:** it succeeds when the owner reopened and cleaned up. Otherwise it rejects with

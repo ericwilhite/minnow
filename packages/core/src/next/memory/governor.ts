@@ -742,17 +742,21 @@ function placedShare(
   outside: number,
 ): number | null {
   if (owner.retainedIn === undefined) {
-    if (REQUIRE_HOLDER_REPORTS && grants.length > 0 && outside > 0)
+    // Ambiguous only beside a kept grant that holds bytes: with none, the figure lies outside
+    // (#71 r12 review nit).
+    if (REQUIRE_HOLDER_REPORTS && outside > 0 && grants.some((grant) => grant.held > 0))
       throw new OwnerPlacementRequiredError(label);
     return null;
   }
+  // A placement that throws refuses the request judged, typed, as every other callback does
+  // (#71 r12 review nit: counted unplaced, silently).
   try {
     let share = 0;
     for (const grant of grants)
       share += Math.min(grant.held, Math.max(0, owner.retainedIn(grant, pinned)));
     return share;
-  } catch {
-    return null;
+  } catch (error) {
+    throw callbackFault(label, "owner retainedIn", error);
   }
 }
 
@@ -1103,7 +1107,7 @@ class GrantImpl implements Grant {
       this.governor.activity++;
       // A waiter that keeps the parent keeps these bytes now: its bound may have dropped below
       // what it asks (#71 r11 review P2: left waiting until an unrelated wake refused it).
-      if (bytes > 0) this.governor.creditMoved();
+      if (bytes > 0) this.governor.creditMoved(parent);
     } else this.governor.give(bytes);
   }
 
@@ -2383,6 +2387,8 @@ export class Governor implements MemoryGovernor {
     let refused = false;
     // Read once, when a waiter with holdings is checked.
     let snapshot: HolderSnapshot | null = null;
+    // Every grant a bound read this pass (`#boundReads`); null once one could not be listed.
+    let reads: Set<Grant> | null = new Set<Grant>();
     for (const queue of [this.#holders, this.#admissions])
       for (const request of [...queue]) {
         if (request.holdings === null || request.pending.size > 0) continue;
@@ -2396,7 +2402,21 @@ export class Governor implements MemoryGovernor {
           snapshot = null;
           continue;
         }
-        snapshot ??= this.#holderSnapshot(true);
+        if (reads !== null) {
+          for (const grant of holdings.grants) reads.add(grant);
+          const lent = holdings.lent;
+          if (lent !== undefined)
+            try {
+              for (const grant of lent.grants) reads.add(grant);
+            } catch {
+              // Its bound refuses it below (`grantsOf`); a move is judged in full meanwhile.
+              reads = null;
+            }
+        }
+        if (snapshot === null) {
+          snapshot = this.#holderSnapshot(true);
+          if (reads !== null) for (const grant of snapshot.covered) reads.add(grant);
+        }
         const most = this.#servableOf(queue, request, holdings, true, snapshot);
         if (most === null) {
           refused = true;
@@ -2413,8 +2433,18 @@ export class Governor implements MemoryGovernor {
         refused = true;
         snapshot = null;
       }
+    this.#boundReads = reads;
     return refused;
   }
+
+  /**
+   * Every grant the last pass's bounds read (`#refuseAboveBound`): the waiters' own grants, their
+   * lent owners' accounts, and what queued holders keep, name or own. A move of bytes into
+   * another grant changes no bound (`#refuseDropped`). A grant joins these only through the
+   * governor (an admission, a carve or an adoption), each of which drains and lists them again.
+   * Null: unknown, judged in full.
+   */
+  #boundReads: Set<Grant> | null = null;
 
   /** A queued request that can never be served while the permanent holdings persist: 53200. */
   #refuseUnservable(): void {
@@ -3284,7 +3314,7 @@ export class Governor implements MemoryGovernor {
       // Idle credit that moved changes what a head can be served from.
       if (this.#idleCredit.has(source) || this.#idleCredit.has(target)) this.#drain();
       // Bytes that moved into a grant a waiter keeps lower its bound (#71 r11 review P2).
-      else this.#refuseDropped();
+      else this.#refuseDropped(target);
     }
     return true;
   }
@@ -3294,8 +3324,8 @@ export class Governor implements MemoryGovernor {
    * waiter's bound is judged again, so one that can no longer be served is refused now
    * (`NativeGrantGroupOptions.holdings`: never left waiting). Nothing queued: nothing to do.
    */
-  creditMoved(): void {
-    this.#refuseDropped();
+  creditMoved(target: Grant): void {
+    this.#refuseDropped(target);
   }
 
   /**
@@ -3306,12 +3336,15 @@ export class Governor implements MemoryGovernor {
    * owner's. A full drain here handed a writer's just-moved credit to queued holder growth, and
    * the writer's step went round without progress.
    */
-  #refuseDropped(): void {
+  #refuseDropped(target: Grant): void {
     if (this.#draining) {
       this.#again = true;
       return;
     }
     if (this.#holders.length === 0 && this.#admissions.length === 0) return;
+    // A grant no waiter's bound reads: no bound changed (#71 r12 review P3: every move judged
+    // every waiter, 10–25 µs at 100 waiters).
+    if (this.#boundReads?.has(target) === false) return;
     this.#draining = true;
     let refused: boolean;
     try {

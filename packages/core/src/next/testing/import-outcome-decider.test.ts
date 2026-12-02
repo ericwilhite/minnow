@@ -286,60 +286,85 @@ for (const store of STORES)
 // P2 (#71 r11 review): a publish attempted, and the store shows nothing published (it refused the
 // write, or the write tore the slot it wrote and the reply was lost). Uncancelled: typed, the
 // store's fault as its cause, never bare (lead ruling 2026-12-01); cancelled: the caller's reason.
+// When the reopen of the old database is refused too, the store's fault stays the cause and the
+// reopen's refusal is beside it (#71 r12 review P3: it took the cause's place, and its SQLSTATE).
 for (const store of STORES)
   for (const shape of ["refused", "torn new slot"] as const)
-    for (const cancel of [false, true])
-      it(`answers an attempted publish that did not land as not published (${store}, ${shape}, cancel ${String(cancel)})`, async () => {
-        const backend = backendFor(store);
-        await seedOld(backend);
-        const bytes = await archive(1);
-        const stop = new AbortController(),
-          reason = new Error("the caller withdrew");
-        // The slot a publish writes: the older one.
-        const seen = { armed: false, torn: false, publishes: 0, target: -1 };
-        wrapSessions(backend, (session, key) => {
-          if (key === "readRootSlot" && seen.torn) {
-            const read = session.readRootSlot?.bind(session);
-            return async (slot: 0 | 1) =>
-              slot === seen.target
-                ? new Uint8Array(ROOT_SLOT_MAX_BYTES).fill(0xa5)
-                : read === undefined
-                  ? null
-                  : read(slot);
+    for (const reopen of ["opens", "refused for memory"] as const)
+      for (const cancel of [false, true])
+        it(`answers an attempted publish that did not land as not published (${store}, ${shape}, cancel ${String(cancel)}, the reopen ${reopen})`, async () => {
+          const backend = backendFor(store);
+          await seedOld(backend);
+          const bytes = await archive(1);
+          const stop = new AbortController(),
+            reason = new Error("the caller withdrew");
+          // The slot a publish writes: the older one.
+          const seen = { armed: false, torn: false, publishes: 0, target: -1, reopenReads: 0 };
+          // Sessions the reopen opened (after the publish): their first read is refused.
+          const reopened = new WeakSet<StoreSession>();
+          const open = backend.open.bind(backend);
+          backend.open = async (lease: Parameters<typeof open>[0]) => {
+            const session = await open(lease);
+            if (seen.armed && seen.publishes > 0) reopened.add(session);
+            return session;
+          };
+          const refusal = Object.assign(new Error("the reopen was refused for memory"), {
+            sqlState: "53200",
+          });
+          wrapSessions(backend, (session, key) => {
+            if (key === "readRootSlot" && (seen.torn || reopen === "refused for memory")) {
+              const read = session.readRootSlot?.bind(session);
+              return async (slot: 0 | 1) => {
+                if (
+                  reopen === "refused for memory" &&
+                  reopened.has(session) &&
+                  ++seen.reopenReads === 1
+                )
+                  throw refusal;
+                if (seen.torn && slot === seen.target)
+                  return new Uint8Array(ROOT_SLOT_MAX_BYTES).fill(0xa5);
+                return read === undefined ? null : read(slot);
+              };
+            }
+            if (key === "publish" && seen.armed)
+              return async () => {
+                seen.publishes++;
+                if (shape === "torn new slot") {
+                  const read = session.readRootSlot?.bind(session);
+                  if (read === undefined) throw new Error("no slot reads");
+                  const [zero, one] = [
+                    decodeRootSlot(await read(0), true)?.sequence ?? -1,
+                    decodeRootSlot(await read(1), true)?.sequence ?? -1,
+                  ];
+                  seen.target = zero > one ? 1 : 0;
+                  seen.torn = true;
+                }
+                if (cancel) await abortAndSettle(stop, reason);
+                throw new Error(
+                  shape === "refused" ? "native publish rejected" : "the publish reply was lost",
+                );
+              };
+            return undefined;
+          });
+          const owner = await openOwner(backend, 64);
+          seen.armed = true;
+          const result = await outcome(owner.client.importSnapshot(bytes, { signal: stop.signal }));
+          seen.armed = false;
+          await owner.close();
+          expect(seen.publishes).toBe(1);
+          expect(await freshRows(backend, 64)).toEqual([[-1]]);
+          if (cancel) {
+            expect(result).toBe(reason);
+            return;
           }
-          if (key === "publish" && seen.armed)
-            return async () => {
-              seen.publishes++;
-              if (shape === "torn new slot") {
-                const read = session.readRootSlot?.bind(session);
-                if (read === undefined) throw new Error("no slot reads");
-                const [zero, one] = [
-                  decodeRootSlot(await read(0), true)?.sequence ?? -1,
-                  decodeRootSlot(await read(1), true)?.sequence ?? -1,
-                ];
-                seen.target = zero > one ? 1 : 0;
-                seen.torn = true;
-              }
-              if (cancel) await abortAndSettle(stop, reason);
-              throw new Error(
-                shape === "refused" ? "native publish rejected" : "the publish reply was lost",
-              );
-            };
-          return undefined;
+          if (result === "ok") throw new Error("the import succeeded");
+          expect(result.name).toBe("ImportNotPublishedError");
+          expect(result.sqlState).toBe("58030");
+          expect((result.cause as Error | undefined)?.message).toMatch(/rejected|lost/);
+          const beside = (result as { reopenError?: Error }).reopenError;
+          if (reopen === "opens") expect(beside).toBeUndefined();
+          else {
+            expect(seen.reopenReads, "the reopen's read was refused").toBeGreaterThan(0);
+            expect(beside?.message).toBe("the reopen was refused for memory");
+          }
         });
-        const owner = await openOwner(backend, 64);
-        seen.armed = true;
-        const result = await outcome(owner.client.importSnapshot(bytes, { signal: stop.signal }));
-        seen.armed = false;
-        await owner.close();
-        expect(seen.publishes).toBe(1);
-        expect(await freshRows(backend, 64)).toEqual([[-1]]);
-        if (cancel) {
-          expect(result).toBe(reason);
-          return;
-        }
-        if (result === "ok") throw new Error("the import succeeded");
-        expect(result.name).toBe("ImportNotPublishedError");
-        expect(result.sqlState).toBe("58030");
-        expect((result.cause as Error | undefined)?.message).toMatch(/rejected|lost/);
-      });

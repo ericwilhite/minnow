@@ -94,7 +94,13 @@ export class ImportNotPublishedError extends Error {
   readonly code = "MINNOW_IMPORT_NOT_PUBLISHED";
   readonly sqlState: string;
   override readonly name = "ImportNotPublishedError";
-  constructor(options?: ErrorOptions) {
+  /**
+   * When reopening the old database failed too (a memory refusal, say): that error. `cause` stays
+   * the storage error that stopped the publish (#71 r12 review P3: the reopen's refusal took its
+   * place, and with it the SQLSTATE).
+   */
+  readonly reopenError?: unknown;
+  constructor(options?: ErrorOptions & { readonly reopenError?: unknown }) {
     super(
       "The snapshot import was not published: the store failed as it published, and the old " +
         "database stands unchanged",
@@ -102,6 +108,7 @@ export class ImportNotPublishedError extends Error {
     );
     const own = (options?.cause as { sqlState?: unknown } | null | undefined)?.sqlState;
     this.sqlState = typeof own === "string" ? own : "58030";
+    if (options?.reopenError !== undefined) this.reopenError = options.reopenError;
   }
 }
 
