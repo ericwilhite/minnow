@@ -2453,6 +2453,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#scheduleFlush();
   }
 
+  /** The LSN of the oldest committed TRUNCATE that is still pending in a table's chain, if any. */
+  #pendingTruncateLsn(): number | null {
+    let lowest: number | null = null;
+    for (const head of this.#tables.values())
+      for (let state: TableState | null = head; state !== null; state = state.pendingTruncate)
+        if (state.pendingTruncate !== null && state.truncatedLsn !== null)
+          lowest = lowest === null ? state.truncatedLsn : Math.min(lowest, state.truncatedLsn);
+    return lowest;
+  }
+
   /**
    * Every committed TRUNCATE whose LSN is durable, finalized now (a root's cut covers it). One may
    * lie under a younger transaction's open truncate of the same table: the chain is walked, and
@@ -6728,6 +6738,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Every committed TRUNCATE is durable now (no transaction is open): its empty state is the
       // table's committed one before the recycle's root is built.
       this.#finalizeDurableTruncates();
+      // One still pending (a close began: its finalize no longer runs) holds every root below it
+      // (`#rootLsn`), so no root can cover the log: the recycle gives up, as for an unflushed
+      // build, and the log keeps the TRUNCATE for replay.
+      if (this.#pendingTruncateLsn() !== null) {
+        this.maintenance.recyclesAbandoned += 1;
+        return;
+      }
       const quiet = new Map<number, TableRoot>();
       // Tables with an index build first: until they flush, the others' roots may be held back.
       const building = new Set(
@@ -7389,6 +7406,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   #rootLsn(changed: ReadonlyMap<number, { readonly flushedThroughLsn: number }>): number {
     let globalLsn = Math.max(this.#root.globalLsn, this.durableLsn);
+    // A committed TRUNCATE still pending (not yet the table's committed state: its finalize has
+    // not run) is in no root this cut can carry, which holds the storage it replaced: the root
+    // claims below it, so replay applies it. Whatever kept it pending (#88 r3 review P1: close()
+    // suppressed its finalize, and a flush close() waited for claimed its LSN; the rows came back
+    // after a clean reopen).
+    const truncate = this.#pendingTruncateLsn();
+    if (truncate !== null) globalLsn = Math.min(globalLsn, truncate - 1);
     // A later build may lower the checkpoint into an earlier cancelled build's CREATE/DROP
     // interval. Revisit skipped drops until no newly exposed build holds it further back.
     let before: number;

@@ -72,22 +72,30 @@ const statementArb = fc.oneof(
     tables: fc.subarray([...NAMES], { minLength: 1 }),
   }),
 );
+/**
+ * Weighted to "none": a truncate a later transaction's staged commit follows, before anything
+ * flushes the pending build, is the shape the staging-past-the-global-LSN states need.
+ */
+const afterArb: fc.Arbitrary<After> = fc.oneof(
+  { arbitrary: fc.constant("none" as const), weight: 3 },
+  { arbitrary: fc.constant("flush" as const), weight: 1 },
+  { arbitrary: fc.constant("reopen" as const), weight: 2 },
+  { arbitrary: fc.constant("power loss" as const), weight: 2 },
+);
 const unitArb = fc.record({
   /** Before the unit: a row into `aside`, then an index on it, built while that row is unflushed. */
   build: fc.boolean(),
   statements: fc.array(statementArb, { minLength: 1, maxLength: 4 }),
   mode: fc.constantFrom("autocommit", "commit", "rollback", "savepoint"),
-  /**
-   * Weighted to "none": a truncate a later transaction's staged commit follows, before anything
-   * flushes the pending build, is the shape the staging-past-the-global-LSN states need.
-   */
-  after: fc.oneof(
-    { arbitrary: fc.constant("none" as const), weight: 3 },
-    { arbitrary: fc.constant("flush" as const), weight: 1 },
-    { arbitrary: fc.constant("reopen" as const), weight: 2 },
-    { arbitrary: fc.constant("power loss" as const), weight: 2 },
-  ),
+  after: afterArb,
 });
+/**
+ * What follows a unit. The two closes apply to a committing transaction only (`closeBranch`):
+ * another table's flush is held before its publish, and the write path closes in the commit's
+ * acknowledgment's own turn, then the flush goes on; "close" then opens a power-loss image of the
+ * closed store, "close, reopen" reopens it.
+ */
+type After = "none" | "flush" | "reopen" | "power loss" | "close" | "close, reopen";
 const anyCase = fc.record({
   memtableRows: fc.constantFrom(4, 64),
   units: fc.array(unitArb, { minLength: 2, maxLength: 7 }),
@@ -139,6 +147,38 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
           after,
         };
         return { memtableRows: 4, units: [flushed, truncate, stage, ...c.units.slice(0, 3)] };
+      }),
+  },
+  // A committed TRUNCATE of stored rows, acknowledged while another table's flush is held before
+  // its publish, and the write path closed in the acknowledgment's own turn (#88 r3 review P1:
+  // close() suppressed the truncate's finalize, the held flush's root claimed its LSN with the
+  // replaced storage, and the rows came back after a clean reopen).
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        anyCase,
+        fc.constantFrom("lone" as const, "parent" as const),
+        fc.integer({ min: 0, max: 5 }),
+        fc.constantFrom("close" as const, "close, reopen" as const),
+      )
+      .map(([c, table, rows, after]): Case => {
+        const flushed: Unit = {
+          build: false,
+          statements: [{ kind: "insert", table, rows: 3 }],
+          mode: "autocommit",
+          after: "flush",
+        };
+        const truncate: Unit = {
+          build: false,
+          statements: [
+            { kind: "truncate", tables: table === "parent" ? ["parent", "child"] : [table] },
+            ...(rows > 0 ? [{ kind: "insert" as const, table, rows }] : []),
+          ],
+          mode: "commit",
+          after,
+        };
+        return { memtableRows: 4, units: [flushed, truncate, ...c.units.slice(0, 3)] };
       }),
   },
   // A transaction that stages rows, then truncates their table.
@@ -224,7 +264,26 @@ const clone = (model: Model): Model =>
 /** One generated or pinned history; `reach` counts the states it enters. */
 async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[number]>) {
   reach.beginHistory();
-  const h = new Harness("strict", "sim", c.memtableRows);
+  const closes = c.units.some((unit) => unit.after === "close" || unit.after === "close, reopen");
+  /** A flush held before its publish (the close dimension): the next one to reach it waits. */
+  let hold: { reached: () => void; gate: Promise<void> } | null = null;
+  const h = new Harness(
+    "strict",
+    "sim",
+    c.memtableRows,
+    undefined,
+    closes
+      ? {
+          beforeFlushPublish: async () => {
+            const held = hold;
+            if (held === null) return;
+            hold = null;
+            held.reached();
+            await held.gate;
+          },
+        }
+      : {},
+  );
   let path = await h.open();
   let next = 1;
   try {
@@ -255,6 +314,14 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
       aside = (await st.changeCatalog({ kind: "createTable", table })).id ?? 0;
     });
     const asideModel: number[] = [];
+    /** The table whose flush the close dimension holds. */
+    let busy = 0;
+    const busyModel: number[] = [];
+    if (closes)
+      await autocommit(path, async (st) => {
+        const table = tableInput("busy", [column("id", INT, false), column("v", INT)]);
+        busy = (await st.changeCatalog({ kind: "createTable", table })).id ?? 0;
+      });
     let model: Model = { parent: [], child: [], lone: [] };
     /** Each table's last committed TRUNCATE (its LSN). */
     const truncatedAt = new Map<Name, number>();
@@ -277,6 +344,27 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
             },
           });
         });
+      }
+      const closing =
+        (unit.after === "close" || unit.after === "close, reopen") && unit.mode === "commit";
+      /** Releases the held flush (the close dimension). */
+      let release: (() => void) | null = null;
+      if (closing) {
+        let reachedFlush: () => void = () => undefined;
+        let releaseFlush: () => void = () => undefined;
+        const reached = new Promise<void>((resolve) => (reachedFlush = resolve));
+        const gate = new Promise<void>((resolve) => (releaseFlush = resolve));
+        hold = { reached: reachedFlush, gate };
+        // Two full memtables of `busy`: their flush starts, and is held before its publish.
+        for (let k = 0; k < 2; k++) {
+          const rows = Array.from({ length: c.memtableRows }, () => next++);
+          await autocommit(path, (st) =>
+            st.table(busy).insert(batch(ints(rows), ints(rows)), null),
+          );
+          busyModel.push(...rows);
+        }
+        await reached;
+        release = releaseFlush;
       }
       const pinned = path.pin();
       const seen = sorted(model);
@@ -398,8 +486,24 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
             model = savepointModel;
             truncating = savepointTruncating ?? new Set();
           } else model = working;
+          if (release !== null) {
+            // The pinned reader is checked now: the path closes at the acknowledgment.
+            expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
+            pinned.release();
+          }
           const receipt = await tx.commit(null);
           await receipt.durable;
+          if (release !== null) {
+            // The application closes in the acknowledgment's own turn, a flush held before its
+            // publish; then the flush goes on, and close() waits for it.
+            const publications = path.publications;
+            const closed = path.close();
+            release();
+            await closed;
+            reach.reach("closed at the acknowledgment, a flush held");
+            if (truncated && path.publications > publications)
+              reach.reach("a root published during that close");
+          }
           for (const name of truncating) truncatedAt.set(name, receipt.lsn);
           if (truncated) reach.reach("committed in a transaction");
         }
@@ -408,6 +512,32 @@ async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[num
         if (truncated) reach.reach("autocommit");
       }
       if (exact.discardedStaging) reach.reach("staged rows in a truncating transaction");
+      if (release !== null) {
+        // Closed at the acknowledgment: the store holds every acknowledged commit, read from a
+        // power-loss image of it ("close") or from a reopen ("close, reopen").
+        if (unit.after === "close") {
+          const lost = new Harness("strict", "sim", c.memtableRows, powerLossImage(h.disk));
+          try {
+            const reopened = await lost.open();
+            expect(await keys(reopened, ids), "rows of the closed store").toEqual(sorted(model));
+            expect(await asideRows(reopened, busy), "busy rows of the closed store").toEqual(
+              busyModel,
+            );
+            await reopened.quiesce();
+            await lost.space.audit();
+          } finally {
+            await lost.close();
+          }
+          expect(lost.governor.usedBytes, "the closed store's image returned everything").toBe(0);
+          if (truncated) reach.reach("power-loss image of the store closed at the acknowledgment");
+        }
+        path = await h.reopen();
+        expect(await keys(path, ids), "rows after a reopen").toEqual(sorted(model));
+        expect(await asideRows(path, busy), "busy rows after a reopen").toEqual(busyModel);
+        expect(await asideRows(path, aside), "aside after a reopen").toEqual(asideModel);
+        if (truncated) reach.reach("reopened after a close at the acknowledgment");
+        continue;
+      }
       // A reader pinned before the unit still sees what it saw (the divergence by ruling).
       expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
       if (truncated && seen.parent.length + seen.child.length + seen.lone.length > 0)

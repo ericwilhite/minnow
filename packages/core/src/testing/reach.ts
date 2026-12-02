@@ -12701,6 +12701,10 @@ export const TRUNCATE_STORAGE_REACH = [
   "index build pending elsewhere",
   "reopened with staging past the global LSN",
   "power loss with staging past the global LSN",
+  "closed at the acknowledgment, a flush held",
+  "a root published during that close",
+  "power-loss image of the store closed at the acknowledgment",
+  "reopened after a close at the acknowledgment",
 ] as const;
 
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */
