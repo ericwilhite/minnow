@@ -8,8 +8,9 @@
  * until the commit boundary; retirement waits for the reads) and exec/executor.ts `Execution`.
  *
  * Both sides of the boundary: the end runs and is then held, and the caller aborts in the hold
- * (prompt, rolled back whole); or the commit is held, and the caller aborts in it (the commit's
- * outcome, the write's effect).
+ * (prompt, rolled back whole, and the execution reports its cancellation after it retires, no
+ * success summary); or the commit is held, and the caller aborts in it (the commit's outcome, the
+ * write's effect).
  */
 import { expect, it } from "vitest";
 import { StatementImpl, TransactionImpl } from "../write/transaction.js";
@@ -77,7 +78,11 @@ for (const side of ["statement end", "commit"] as const)
             return commit.apply(this, args);
           };
         // The statement's execution: its retirement waits for the end it began.
-        const retired = { settled: false, executions: 0 };
+        const retired: { settled: boolean; executions: number; execution: Execution | null } = {
+          settled: false,
+          executions: 0,
+          execution: null,
+        };
         const engine = owner.engine as unknown as {
           prepare: (...args: unknown[]) => { execute: (request: unknown) => Execution };
         };
@@ -89,6 +94,7 @@ for (const side of ["statement end", "commit"] as const)
             execute: (request: unknown) => {
               const execution = prepared.execute(request);
               retired.executions++;
+              retired.execution ??= execution;
               void execution.settled().then(() => {
                 retired.settled = true;
               });
@@ -120,8 +126,16 @@ for (const side of ["statement end", "commit"] as const)
         const now = (await db.query("SELECT id, v FROM t ORDER BY id"))
           .rows()
           .map((row) => [Number((row as { id: unknown }).id), Number((row as { v: unknown }).v)]);
-        if (side === "statement end") expect(now, "rolled back whole").toEqual(BEFORE);
-        else {
+        if (side === "statement end") {
+          expect(now, "rolled back whole").toEqual(BEFORE);
+          // Retired, the rejected execution still reports its cancellation, and no success
+          // summary (#83 round 5 review, P2: it later read `{state: "executed", rows: 1}`).
+          await retired.execution?.settled();
+          expect(
+            { state: retired.execution?.state, summary: retired.execution?.summary },
+            "a rejected outcome advertises no success",
+          ).toEqual({ state: "cancelled", summary: null });
+        } else {
           expect(settled, "the commit's outcome").toBe("ended");
           expect(now, "the write's effect").toEqual(expected);
         }

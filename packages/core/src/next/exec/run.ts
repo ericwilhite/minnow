@@ -2031,6 +2031,10 @@ export class QueryExecution implements Execution {
         (this.request.statement === null || !this.#controller.signal.aborted)
       )
         this.#sink.complete();
+      // Rejected already (a cancel while the statement ended): the outcome stays the caller's
+      // cancellation, and no success is advertised beside it (#83 round 5 review, P2: a rejected
+      // INSERT later reported `{state: "executed", rows: 1}`). Its cleanup has finished.
+      if (this.#state === "cancelled") return;
       this.#summary = {
         rowCount:
           this.request.statement === null
