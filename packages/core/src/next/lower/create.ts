@@ -588,11 +588,9 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           checks: [],
         },
       };
-      // WITH NO DATA, from the parsed statement only (#87 r2 review: a comment that read like
+      // WITH NO DATA, from the statement's tokens only (#87 r2 review: a comment that read like
       // the clause emptied the copy).
       const noData = statement.noData === true;
-      if (statement.querySql === undefined)
-        throw new TypeError("CREATE TABLE AS was parsed without its query text");
       return {
         ...(noData ? skipped : base),
         kind: "ddl",

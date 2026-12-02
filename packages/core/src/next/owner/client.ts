@@ -259,9 +259,20 @@ interface Pending {
   cancelRequested: boolean;
   /** Caller got unknown; retain the wire identity, but no longer retain result payloads. */
   abandoned: boolean;
+  /**
+   * A request by prepared handle: the handle's SQL and prepared types, taken when it is issued
+   * and kept until it settles, so a resend has them even after `unprepare` (#87 r5 review).
+   */
+  readonly fallback: PreparedFallback | null;
   readonly resolve: (result: ClientResult) => void;
   readonly reject: (error: unknown) => void;
   readonly retire: () => void;
+}
+
+/** What a resend by prepared handle carries (protocol.ts `StatementRequest.parameterTypes`). */
+interface PreparedFallback {
+  readonly text: string;
+  readonly parameterTypes: readonly PhysicalType[];
 }
 
 /** Frames waiting for a cursor consumer. Metadata can arrive before a result ends. */
@@ -428,12 +439,11 @@ export class ProtocolClient {
   /** Prepared id → its statement kind, as the owner's front end classified it (`Prepared`). */
   readonly #preparedKinds = new Map<number, PreparedStatementKind>();
   /**
-   * Prepared id → its SQL, sent as the request's fallback text when a request by that id is
-   * resent on a new connection (protocol.ts `StatementRequest.text`): the handle is gone there,
-   * and the ledger's answer to a recorded request needs the statement's command (#87 r4 review:
-   * a resent prepared CREATE TABLE AS answered `STATEMENT 1`).
+   * Prepared id → its SQL and the parameter types the owner prepared it with, kept once the owner
+   * prepared it (a failed Prepare gives the caller no id to release: #87 r5 review). A request by
+   * that id takes them when it is issued (`Pending.fallback`).
    */
-  readonly #preparedTexts = new Map<number, string>();
+  readonly #preparedFallbacks = new Map<number, PreparedFallback>();
   /** Releases waiting for a request to ride on, by target. */
   readonly #releases = new Map<number, { through: number; bytes: number }>();
   #releaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -468,8 +478,9 @@ export class ProtocolClient {
   get retainedSessionCount(): number {
     return this.#sessions.size;
   }
+  /** Prepared handles whose kind or fallback (SQL and types) the client keeps. */
   get retainedPreparedCount(): number {
-    return this.#preparedKinds.size;
+    return Math.max(this.#preparedKinds.size, this.#preparedFallbacks.size);
   }
   get liveCount(): number {
     return this.#live.size;
@@ -790,7 +801,7 @@ export class ProtocolClient {
     this.#preparedKinds.clear();
     this.#heldReleases.clear();
     this.#outbox = [];
-    this.#preparedTexts.clear();
+    this.#preparedFallbacks.clear();
     this.#session0.transaction = "idle";
   }
 
@@ -991,7 +1002,6 @@ export class ProtocolClient {
     readonly retired: Promise<void>;
   } {
     const id = ++this.#prepared;
-    this.#preparedTexts.set(id, sql);
     const task = this.#request(
       {
         t: "prepare",
@@ -1017,7 +1027,7 @@ export class ProtocolClient {
   /** Releases a connection-scoped prepared handle. It cannot survive a reconnect. */
   unprepare(id: number): void {
     this.#preparedKinds.delete(id);
-    this.#preparedTexts.delete(id);
+    this.#preparedFallbacks.delete(id);
     if (this.#closed) return;
     // After the requests issued before it that use the handle have finished: the owner releases a
     // handle at once, while an execution may still wait behind its session (#84 round 7 review,
@@ -1492,6 +1502,10 @@ export class ProtocolClient {
       cancelCleanup: null,
       cancelRequested: false,
       abandoned: false,
+      fallback:
+        body.t === "statement" && body.text === null && body.prepared !== null
+          ? (this.#preparedFallbacks.get(body.prepared) ?? null)
+          : null,
       resolve,
       reject,
       retire,
@@ -1575,15 +1589,14 @@ export class ProtocolClient {
     pending.sent = true;
     pending.sentOn = this.#generation;
     const releases = this.#takeReleases();
-    // A resend goes to a new connection, where a prepared handle does not exist: its SQL goes
-    // with it as the fallback the protocol defines (the request's identity is its header).
-    const body = pending.body;
-    const fallback =
-      retry && body.t === "statement" && body.text === null && body.prepared !== null
-        ? (this.#preparedTexts.get(body.prepared) ?? null)
-        : null;
+    // A resend goes to a new connection, where a prepared handle does not exist: its SQL and
+    // prepared types go with it as the fallback the protocol defines (the request's identity is
+    // its header).
+    const fallback = retry ? pending.fallback : null;
     port.postMessage({
-      ...(fallback === null ? body : { ...body, text: fallback }),
+      ...(fallback === null
+        ? pending.body
+        : { ...pending.body, text: fallback.text, parameterTypes: fallback.parameterTypes }),
       ...(releases === null ? {} : { releases }),
       seq: pending.seq,
       sentAtMs: pending.sentAtMs,
@@ -1955,6 +1968,11 @@ export class ProtocolClient {
         const pending = this.#pending.get(message.seq);
         if (pending === undefined) return;
         this.#preparedKinds.set(message.id, message.statementKind);
+        if (pending.body.t === "prepare")
+          this.#preparedFallbacks.set(message.id, {
+            text: pending.body.text,
+            parameterTypes: message.parameters,
+          });
         this.#settle(message.seq);
         pending.resolve(
           makeResult(

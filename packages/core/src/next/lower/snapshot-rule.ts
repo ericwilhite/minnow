@@ -73,6 +73,9 @@ export interface LeadingToken {
   readonly text: string;
   /** Parenthesis depth before this token. */
   readonly depth: number;
+  /** Where the token starts in the text, and the index past its end. */
+  readonly start: number;
+  readonly end: number;
 }
 
 /**
@@ -131,6 +134,14 @@ function createTableHead(tokens: readonly LeadingToken[]): boolean {
  * AS only appears inside its element list, as in GENERATED ALWAYS AS).
  */
 function createTableAs(tokens: readonly LeadingToken[]): boolean {
+  const at = createTarget(tokens);
+  if (tokens[at]?.kind === "word" && tokens[at].text === "MATERIALIZED")
+    return tokens[at + 1]?.kind === "word" && tokens[at + 1]?.text === "VIEW";
+  return createTableAsKeyword(tokens) >= 0;
+}
+
+/** The index of the token after CREATE's persistence modifiers (TABLE, VIEW, ...). */
+function createTarget(tokens: readonly LeadingToken[]): number {
   let at = 1;
   const word = (index: number) => {
     const token = tokens[index];
@@ -138,13 +149,22 @@ function createTableAs(tokens: readonly LeadingToken[]): boolean {
   };
   if (word(at) === "LOCAL" || word(at) === "GLOBAL") at++;
   if (word(at) === "TEMP" || word(at) === "TEMPORARY" || word(at) === "UNLOGGED") at++;
-  if (word(at) === "MATERIALIZED") return word(at + 1) === "VIEW";
-  if (word(at) !== "TABLE") return false;
+  return at;
+}
+
+/**
+ * The index of a CREATE TABLE ... AS statement's AS among its tokens (`statementTokens`): the
+ * first AS outside every parenthesis after TABLE. -1 when the tokens start no CREATE TABLE AS.
+ */
+export function createTableAsKeyword(tokens: readonly LeadingToken[]): number {
+  const at = createTarget(tokens);
+  if (tokens[0]?.kind !== "word" || tokens[0].text !== "CREATE") return -1;
+  if (tokens[at]?.kind !== "word" || tokens[at].text !== "TABLE") return -1;
   for (let index = at + 1; index < tokens.length; index++) {
     const token = tokens[index];
-    if (token?.depth === 0 && token.kind === "word" && token.text === "AS") return true;
+    if (token?.depth === 0 && token.kind === "word" && token.text === "AS") return index;
   }
-  return false;
+  return -1;
 }
 
 /**
@@ -220,7 +240,7 @@ export function statementTokens(text: string, count: number): LeadingToken[] {
       } else index += 1;
     }
     const raw = text.slice(start, index);
-    tokens.push({ kind, text: kind === "word" ? asciiUpper(raw) : raw, depth });
+    tokens.push({ kind, text: kind === "word" ? asciiUpper(raw) : raw, depth, start, end: index });
     if (raw === "(" && kind === "punct") depth += 1;
     else if (raw === ")" && kind === "punct") depth = Math.max(0, depth - 1);
     skip();

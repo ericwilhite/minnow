@@ -12890,6 +12890,10 @@ export const CTAS_WRITER_TURN_REACH = [
   "parameter type changed",
   "prepared",
   "prepared, parameter type changed",
+  "prepared request lost, resent",
+  "prepared request lost, parameter type changed",
+  "assignment",
+  "prepared, assignment typmod changed",
   "reopened",
 ] as const;
 
@@ -14581,6 +14585,11 @@ export const CTAS_COMMENT_REACH = [
   "nested block comment",
   "leading whitespace",
   "fake clause in a comment",
+  "no literal",
+  "string literal",
+  "escape string",
+  "dollar-quoted string",
+  "quoted name",
   "before the statement",
   "inside the header",
   "inside the query",

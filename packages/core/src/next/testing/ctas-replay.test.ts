@@ -14,6 +14,7 @@ import { expect, it } from "vitest";
 import { setup, until } from "./live-runtime.test-support.js";
 import { raw } from "./owner-harness.js";
 import { mutationOwner } from "./mutation-owner.test-support.js";
+import { CommittedWithoutResultError } from "../owner/errors.js";
 
 const CASES = [
   { sql: "CREATE TABLE one_row AS SELECT 1 AS i", command: "SELECT", rowCount: 1, rows: 1 },
@@ -250,5 +251,85 @@ it("a copy resent inside its transaction replays its own count", async () => {
     expect((await db.client.query("SELECT * FROM x")).rows(), "one copy").toEqual([[7]]);
   } finally {
     await db.close();
+  }
+});
+
+for (const [label, sql, answer] of [
+  ["copy", "CREATE TABLE x AS SELECT 7 AS i", { command: "SELECT", rowCount: 1, replayed: true }],
+  ["skip", "CREATE TABLE IF NOT EXISTS t AS SELECT 7 AS i", { command: "CREATE TABLE AS" }],
+  ["insert", "INSERT INTO t VALUES (9, 1)", { command: "INSERT", rowCount: 1, replayed: true }],
+  ["insert returning", "INSERT INTO t VALUES (9, 1) RETURNING id", null],
+] as const)
+  it(`a prepared ${label} whose answer was lost, its handle closed, replays it after a reconnect`, async () => {
+    // #87 r5 review: the resend carried the handle's SQL only while the client kept the handle,
+    // so after unprepare it replayed `STATEMENT n`, and an INSERT ... RETURNING replayed zero
+    // rows. A request keeps its handle's SQL and types until it settles.
+    const f = await mutationOwner("direct", 0);
+    try {
+      await f.connect();
+      const { id } = await f.client.prepare(sql);
+      const done = () => f.packets.filter((m) => m.t === "done").length;
+      const before = done();
+      f.drop((m) => m.t === "done" || m.t === "error");
+      const pending = f.client.execute(id).then(
+        (result) => result.summary as unknown,
+        (error: unknown) => error,
+      );
+      await until(() => done() > before); // It committed; only its answer was lost.
+      f.client.unprepare(id);
+      f.drop(null);
+      await f.reconnect();
+      const result = await pending;
+      if (answer === null)
+        expect(result, "unknown rows are not none").toBeInstanceOf(CommittedWithoutResultError);
+      else expect(result, "the original answer").toMatchObject({ ...answer, replayed: true });
+      expect(f.client.retainedPreparedCount, "released once it settled").toBe(0);
+    } finally {
+      await f.close();
+    }
+  });
+
+it("a resend by a handle the owner no longer has, without its SQL, never answers with no rows", async () => {
+  // #87 r5 review: with no text and no handle there is no plan; a recorded request that asked
+  // for rows is answered CommittedWithoutResult, never a fabricated empty result.
+  const db = await setup();
+  try {
+    await db.client.query("CREATE TABLE t1 (i int)");
+    const c = raw(db.server);
+    c.deliver({ ...c.statement(1, ""), t: "prepare", id: 1, text: "INSERT INTO t1 VALUES (7)" });
+    expect(await c.reply(1)).toMatchObject({ t: "prepared" });
+    const run = c.statement(2, null as unknown as string, [], { prepared: 1, text: null });
+    c.deliver(run);
+    expect(await c.reply(2)).toMatchObject({ t: "done", summary: { command: "INSERT" } });
+    c.deliver({ t: "unprepare", id: 1 });
+    c.deliver({ ...run, retry: true });
+    await until(() => answers(c, 2).length === 2);
+    expect(answers(c, 2)[1]).toMatchObject({
+      t: "error",
+      error: { name: "CommittedWithoutResultError" },
+    });
+    expect((await db.client.query("SELECT * FROM t1")).rows(), "one insert").toEqual([[7]]);
+  } finally {
+    await db.close();
+  }
+});
+
+it("a failed Prepare leaves nothing in the client", async () => {
+  // #87 r5 review: the client kept the SQL of every Prepare it sent, and a failed one gives the
+  // caller no id to release.
+  const f = await mutationOwner("direct", 0);
+  try {
+    await f.connect();
+    for (let n = 0; n < 32; n++)
+      await expect(f.client.prepare(`SELECT * FROM missing_${String(n)}`)).rejects.toMatchObject({
+        sqlState: "42P01",
+      });
+    expect(f.client.retainedPreparedCount).toBe(0);
+    const { id } = await f.client.prepare("SELECT 1");
+    expect(f.client.retainedPreparedCount).toBe(1);
+    f.client.unprepare(id);
+    expect(f.client.retainedPreparedCount).toBe(0);
+  } finally {
+    await f.close();
   }
 });
