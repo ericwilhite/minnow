@@ -16,8 +16,11 @@
  * #77 review dimensions: a third waiter C (the same wide read, queued after B), B cancelled once
  * A's step is answered, six autocommit writers pipelined while B (a holding request: its
  * prepared grants put it in the session tier) waits, and a flush of the writer held writing its
- * groups through A's setup and step (running writer work, in a world of four-row memtables; it
- * ends on its own once A's step is sent, or after 400 ms). Each settles: served or refused typed;
+ * groups through A's step (running writer work, in a world of four-row memtables; it ends once
+ * A's step is sent). It starts once A's setup has ended, beside a read-only A only: a writable A
+ * holds the writer's turn, and a flush held through its setup was released by a 400 ms timer
+ * when the setup waited for it (relief and metadata growth wait for running flushes), so whether
+ * it ran during A's step was the machine's speed (#89 r3 review P2-4). Each settles: served or refused typed;
  * C is served once A ends; every writer completes. Until R* PR 3a (a write step keeps the rows it
  * was admitted until it has stored them) a writer here, and A's write step, could meet the write
  * path's memtable refusal beside B: the one declared exception, now gone (memory/rstar-ordering.test.ts
@@ -71,7 +74,10 @@ const history: fc.Arbitrary<History> = fc
   // Writers beside a read-only A only: beside a writable A they wait for its turn, not at the
   // turnstile, and the DDL in A's setup makes a queued autocommit's plan stale (0A000) on this
   // base (#69 plans on the turn instead).
-  .map((h) => (h.a === "writable" && h.writers ? { ...h, writers: false } : h));
+  .map((h) => (h.a === "writable" && h.writers ? { ...h, writers: false } : h))
+  // A running flush beside a read-only A only: it starts once A's setup has ended, and a writable
+  // A holds the writer's turn then.
+  .map((h) => (h.a === "writable" && h.running ? { ...h, running: false } : h));
 
 /**
  * A refusal: "53200", or "53200 memtable" for the write path's own memtable step, named apart so a
@@ -96,6 +102,10 @@ async function run(h: History, withB: boolean) {
   let holdFlush = false;
   const flush = { held: false };
   let releaseFlush: () => void = () => undefined;
+  let flushReached: () => void = () => undefined;
+  const reached = new Promise<void>((resolve) => {
+    flushReached = resolve;
+  });
   const w = await sqlWorld(
     h.cap,
     5,
@@ -104,13 +114,13 @@ async function run(h: History, withB: boolean) {
         if (!holdFlush) return Promise.resolve();
         holdFlush = false;
         flush.held = true;
+        flushReached();
         return new Promise<void>((resolve) => {
           const end = () => {
             flush.held = false;
             resolve();
           };
           releaseFlush = end;
-          setTimeout(end, 400);
         });
       },
     },
@@ -135,21 +145,8 @@ async function run(h: History, withB: boolean) {
     for (let k = 1; k <= 6; k++)
       await other.query("INSERT INTO big VALUES ($1, $2)", [k, "b".repeat(3_000_000)]);
     await other.query("INSERT INTO small VALUES (1)");
+    if (h.running) await other.query("CREATE TABLE flushed (id integer PRIMARY KEY)");
     await w.h.path.quiesce();
-    if (h.running) {
-      // A flush of the writer is held writing its groups (running work) through A's setup: four
-      // rows of a table of their own (B's read stays as it is) freeze a memtable (this world's
-      // memtables hold four rows) and it flushes.
-      await other.query("CREATE TABLE flushed (id integer PRIMARY KEY)");
-      holdFlush = true;
-      const held = () => flush.held;
-      for (let k = 1; k <= 8 && !held(); k++) {
-        await other.query(`INSERT INTO flushed VALUES (${String(k)})`);
-        for (let wait = 0; wait < 5 && !held(); wait++)
-          await new Promise((resolve) => setTimeout(resolve, 2));
-      }
-      holdFlush = false;
-    }
     if (h.a === "writable") {
       await a.query("BEGIN");
       for (let k = 2; k <= 3; k++)
@@ -169,6 +166,21 @@ async function run(h: History, withB: boolean) {
       await a.query("BEGIN READ ONLY");
       await a.query("SELECT id FROM small");
       await other.query("DROP TABLE dropped");
+    }
+    if (h.running) {
+      // A flush of the writer is held writing its groups (running work) once A's setup has ended:
+      // four rows of a table of their own (B's read stays as it is) freeze a memtable (this
+      // world's memtables hold four rows) and it flushes.
+      holdFlush = true;
+      const held = () => flush.held;
+      for (let k = 1; k <= 8 && !held(); k++) {
+        await other.query(`INSERT INTO flushed VALUES (${String(k)})`);
+        for (let wait = 0; wait < 5 && !held(); wait++)
+          await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      // Eight rows froze a memtable: its flush reaches the hold, however long it takes.
+      await reached;
+      holdFlush = false;
     }
     let bAnswer: Promise<string> | null = null;
     let bQueued = false;
@@ -270,7 +282,7 @@ async function run(h: History, withB: boolean) {
       }
       finite.close();
     }
-    // The running flush ends on its own once A's step is sent.
+    // The running flush ends once A's step is sent.
     setTimeout(releaseFlush, 20);
     const stepAnswer = await step;
     if (h.cancel) stopB.abort(new Error("B went away"));
