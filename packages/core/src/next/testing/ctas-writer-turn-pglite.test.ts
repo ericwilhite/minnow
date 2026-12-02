@@ -9,15 +9,25 @@
  * persisted `(a, b) = (10, 20)` after the holder swapped the two column names; PostgreSQL's serial
  * outcomes are `(a, b) = (1, 2)` and `(b, a) = (10, 20)`.
  *
- * Generated: the source rows × the holder's transaction (column names swapped, a column added with
- * a default, a column dropped, values updated, a row inserted; then COMMIT or ROLLBACK) × the
- * copy's select list (`*`, the two named columns, an expression over one).
+ * Generated: the source columns' types (int, bigint, real, double precision, text) × its rows
+ * (values that tell real and double apart: 16777216 and 16777217) × the holder's transaction
+ * (column names swapped, a column added with a default, a column dropped, values updated, a row
+ * inserted; then COMMIT or ROLLBACK) × the copy's select list (`*`, the two named columns, an
+ * expression over one) × an optional `WHERE col = $1` on either column, bound to a value of that
+ * column's original type. #87 r2 review: with a real and a double column swapped, the queued copy
+ * kept the parameter type inferred before the holder and copied row 1 where PostgreSQL copies
+ * row 2 (PostgreSQL types a parameter when it analyses the statement, after the holder).
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { createReach, CTAS_WRITER_TURN_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import {
+  COPY_PLANNED_BEFORE_THE_TURN,
+  REAL_INTEGER_ARITHMETIC_IS_REAL,
+  TEXT_VALUE_FOR_NUMERIC_PARAMETER,
+} from "./divergences.js";
 import { ProtocolClient } from "../owner/client.js";
 import { setup, until } from "./live-runtime.test-support.js";
 
@@ -36,11 +46,18 @@ const ACTIONS = {
 } as const;
 type Action = keyof typeof ACTIONS;
 
+const TYPES = ["INT", "BIGINT", "REAL", "DOUBLE PRECISION", "TEXT"] as const;
+type ColumnType = (typeof TYPES)[number];
+const VALUES = [-2, 0, 1, 5, 16777216, 16777217] as const;
+
 const caseArb = fc.record({
-  rows: fc.array(fc.tuple(fc.integer({ min: -5, max: 5 }), fc.integer({ min: -5, max: 5 })), {
+  types: fc.tuple(fc.constantFrom(...TYPES), fc.constantFrom(...TYPES)),
+  rows: fc.array(fc.tuple(fc.constantFrom(...VALUES), fc.constantFrom(...VALUES)), {
     minLength: 1,
     maxLength: 3,
   }),
+  /** `WHERE <column> = $1`, bound to the first row's value of that column; or no predicate. */
+  predicate: fc.constantFrom("none" as const, "a" as const, "b" as const),
   actions: fc.array(fc.constantFrom(...(Object.keys(ACTIONS) as Action[])), {
     minLength: 1,
     maxLength: 3,
@@ -56,6 +73,8 @@ function holderScript(c: Case): string[] {
   let dropped = false;
   let added = false;
   for (const action of c.actions) {
+    // Arithmetic on, or an integer into, a text column is no holder the copy can wait behind.
+    if ((action === "update" || action === "insert") && c.types.includes("TEXT")) continue;
     if (action === "drop") {
       if (dropped) continue;
       dropped = true;
@@ -77,13 +96,23 @@ type Image =
 const sortedRows = (rows: ReadonlyArray<readonly unknown[]>) =>
   JSON.stringify(rows.map((row) => JSON.stringify(row.map((value) => String(value)))).sort());
 
-const COPY = (c: Case) => `CREATE TABLE copied AS SELECT ${c.select} FROM src`;
+const literal = (type: ColumnType, value: number) =>
+  type === "TEXT" ? `'v${String(value)}'` : String(value);
+const COPY = (c: Case) =>
+  `CREATE TABLE copied AS SELECT ${c.select} FROM src${c.predicate === "none" ? "" : ` WHERE ${c.predicate} = $1`}`;
+/** The bound value: the first row's value of the predicate column, typed as that column was. */
+function params(c: Case): Array<number | string> {
+  if (c.predicate === "none") return [];
+  const column = c.predicate === "a" ? 0 : 1;
+  const value = c.rows[0]?.[column] ?? 0;
+  return [c.types[column] === "TEXT" ? `v${String(value)}` : value];
+}
 const INITIAL = (c: Case) => [
-  "CREATE TABLE src (a INT, b INT)",
+  `CREATE TABLE src (a ${c.types[0]}, b ${c.types[1]})`,
   ...(c.rows.length === 0
     ? []
     : [
-        `INSERT INTO src VALUES ${c.rows.map(([a, b]) => `(${String(a)}, ${String(b)})`).join(", ")}`,
+        `INSERT INTO src VALUES ${c.rows.map(([a, b]) => `(${literal(c.types[0], a)}, ${literal(c.types[1], b)})`).join(", ")}`,
       ]),
 ];
 
@@ -95,7 +124,7 @@ async function postgres(pg: PGlite, c: Case): Promise<Image> {
   for (const sql of holderScript(c)) await pg.exec(sql);
   await pg.exec(c.end);
   try {
-    await pg.exec(COPY(c));
+    await pg.query(COPY(c), params(c));
   } catch (error) {
     return { ok: false, code: (error as { code?: string }).code ?? String(error) };
   }
@@ -110,15 +139,112 @@ async function postgres(pg: PGlite, c: Case): Promise<Image> {
   };
 }
 
+type Db = Awaited<ReturnType<typeof setup>>;
+
+/** The copy's outcome read back through `db`. */
+async function image(db: Db, answered: { ok: true } | { ok: false; code: string }): Promise<Image> {
+  if (!answered.ok) return { ok: false, code: answered.code };
+  const r = await db.client.query("SELECT * FROM copied");
+  return {
+    ok: true,
+    columns: r.columns.map((column) => `${column.name}:${column.sqlType}`),
+    rows: sortedRows(r.rows()),
+  };
+}
+
+const settle = (run: Promise<unknown>) =>
+  run.then(
+    () => ({ ok: true as const }),
+    (error: unknown) => ({
+      ok: false as const,
+      code: (error as { sqlState?: string }).sqlState ?? String(error),
+    }),
+  );
+
+/**
+ * next/ serially, on a fresh owner: the holder's transaction, then the copy. Also the code a copy
+ * planned against the catalog before the holder fails with (null when that plan succeeds).
+ */
+async function serially(
+  c: Case,
+): Promise<{ readonly image: Image; readonly before: string | null }> {
+  const db = await setup();
+  try {
+    for (const sql of INITIAL(c)) await db.client.query(sql);
+    let before: string | null = null;
+    try {
+      db.engine.plan(COPY(c));
+    } catch (error) {
+      before = (error as { sqlState?: string }).sqlState ?? String(error);
+    }
+    await db.client.query("BEGIN");
+    for (const sql of holderScript(c)) await db.client.query(sql);
+    await db.client.query(c.end);
+    return {
+      image: await image(db, await settle(db.client.query(COPY(c), params(c)))),
+      before,
+    };
+  } finally {
+    await db.close();
+  }
+}
+
+/**
+ * next/'s serial outcome against PostgreSQL's: equal, or a registered divergence explains the one
+ * difference (divergences.ts), each matched narrowly.
+ */
+function agreesWithPostgres(c: Case, minnow: Image, pg: Image): string | null {
+  if (JSON.stringify(minnow) === JSON.stringify(pg)) return null;
+  // TEXT_VALUE_FOR_NUMERIC_PARAMETER: a text value bound to a numeric parameter.
+  if (
+    typeof params(c)[0] === "string" &&
+    !minnow.ok &&
+    !pg.ok &&
+    pg.code === "22P02" &&
+    minnow.code === "22023"
+  )
+    return TEXT_VALUE_FOR_NUMERIC_PARAMETER.id;
+  // REAL_INTEGER_ARITHMETIC_IS_REAL: the one expression column over a real is typed real where
+  // PostgreSQL resolves real + integer to double precision; its values are PostgreSQL's rounded
+  // to a real (float4).
+  const asReal = (rows: string) =>
+    JSON.stringify(
+      (JSON.parse(rows) as string[])
+        .map((row) => (JSON.parse(row) as string[]).map((value) => Math.fround(Number(value))))
+        .map((row) => JSON.stringify(row))
+        .sort(),
+    );
+  if (
+    c.select === "a + 1 AS x" &&
+    minnow.ok &&
+    pg.ok &&
+    asReal(minnow.rows) === asReal(pg.rows) &&
+    JSON.stringify(minnow.columns) === JSON.stringify(["x:real"]) &&
+    JSON.stringify(pg.columns) === JSON.stringify(["x:double precision"])
+  )
+    return REAL_INTEGER_ARITHMETIC_IS_REAL.id;
+  return "unexplained";
+}
+
 for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
   it(`a queued CREATE TABLE AS equals the serial outcome after the holder (seed ${String(seed)})`, async () => {
     const reach = createReach("CTAS behind a writer", CTAS_WRITER_TURN_REACH);
+    /** The registered divergences that explained a case (reported, not required). */
+    const explanations = new Set<string>();
     const pg = new PGlite();
     try {
       await fc.assert(
         fc.asyncProperty(caseArb, async (c) => {
           reach.beginHistory();
           const expected = await postgres(pg, c);
+          const serial = await serially(c);
+          const explained = agreesWithPostgres(c, serial.image, expected);
+          expect(
+            explained,
+            `next/'s serial outcome ${JSON.stringify(serial.image)} is PostgreSQL's ${JSON.stringify(expected)}`,
+          ).not.toBe("unexplained");
+          // A registered divergence explains next/'s serial outcome (not a state to reach).
+          if (explained !== null) explanations.add(explained);
           const db = await setup();
           const other = new ProtocolClient();
           const ports = new MessageChannel();
@@ -137,35 +263,45 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
             for (const sql of holderScript(c)) await holder(sql);
             waiting = false;
             // The copy is planned now, against the committed catalog, then waits for the turn.
-            const copy = other.query(COPY(c)).then(
-              (result) => ({ ok: true as const, result }),
-              (error: unknown) => ({
-                ok: false as const,
-                code: (error as { sqlState?: string }).sqlState ?? String(error),
-              }),
-            );
-            await until(() => waiting);
+            const early = { answered: false };
+            const copy = settle(other.query(COPY(c), params(c) as never)).then((result) => {
+              if (!waiting) early.answered = true;
+              return result;
+            });
+            await until(() => waiting || early.answered);
+            if (early.answered) {
+              // COPY_PLANNED_BEFORE_THE_TURN: a copy whose plan fails against the catalog the
+              // holder has not changed yet is refused at once, with that plan's code.
+              expect(serial.before, "the copy failed to plan before the holder").not.toBeNull();
+              expect(await copy, "refused with its plan's code").toEqual({
+                ok: false,
+                code: serial.before,
+              });
+              explanations.add(COPY_PLANNED_BEFORE_THE_TURN.id);
+              await holder(c.end);
+              return;
+            }
             reach.reach("copy waited for the turn");
             await holder(c.end);
-            const answered = await copy;
-            let actual: Image;
-            if (!answered.ok) actual = { ok: false, code: answered.code };
-            else {
-              const r = await holder("SELECT * FROM copied");
-              actual = {
-                ok: true,
-                columns: r.columns.map((column) => `${column.name}:${column.sqlType}`),
-                rows: sortedRows(r.rows()),
-              };
-            }
+            const actual = await image(db, await copy);
+            // The writer-turn law, exactly: the queued copy is the serial one.
             expect(actual, `serial outcome of ${JSON.stringify(holderScript(c))} ${c.end}`).toEqual(
-              expected,
+              serial.image,
             );
+            if (!actual.ok && !expected.ok) reach.reach("refused as PostgreSQL refuses");
             reach.reach(
               c.end === "COMMIT" ? "after a committed change" : "after a rolled-back change",
             );
             if (c.end === "COMMIT" && c.actions.includes("swap")) reach.reach("names swapped");
-            if (!expected.ok) reach.reach("refused as PostgreSQL refuses");
+            if (c.predicate !== "none") {
+              reach.reach("parameterized");
+              if (
+                c.end === "COMMIT" &&
+                holderScript(c).some((sql) => sql.includes("RENAME COLUMN b TO a")) &&
+                c.types[0] !== c.types[1]
+              )
+                reach.reach("parameter type changed");
+            }
             if (actual.ok) {
               await db.changeOwner();
               const reopened = await holder("SELECT * FROM copied");
@@ -185,13 +321,69 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
           numRuns: 24,
           examples: [
             // The review's case.
-            [{ rows: [[1, 2]], actions: ["swap", "update"], end: "COMMIT", select: "*" }],
-            [{ rows: [[1, 2]], actions: ["drop"], end: "COMMIT", select: "a, b" }],
-            [{ rows: [[1, 2]], actions: ["swap"], end: "ROLLBACK", select: "*" }],
+            [
+              {
+                types: ["INT", "INT"],
+                rows: [[1, 2]],
+                predicate: "none",
+                actions: ["swap", "update"],
+                end: "COMMIT",
+                select: "*",
+              },
+            ],
+            [
+              {
+                types: ["INT", "INT"],
+                rows: [[1, 2]],
+                predicate: "none",
+                actions: ["drop"],
+                end: "COMMIT",
+                select: "a, b",
+              },
+            ],
+            [
+              {
+                types: ["INT", "INT"],
+                rows: [[1, 2]],
+                predicate: "none",
+                actions: ["swap"],
+                end: "ROLLBACK",
+                select: "*",
+              },
+            ],
+            // #87 r2 review: a real and a double column swapped under a parameterized copy (row
+            // 2 is the serial outcome), and an int and a text column.
+            [
+              {
+                types: ["REAL", "DOUBLE PRECISION"],
+                // $1 is 16777217: a real stores it as 16777216; after the swap `a` is the double
+                // column, where only the second row holds 16777217.
+                rows: [
+                  [16777217, 16777216],
+                  [16777216, 16777217],
+                ],
+                predicate: "a",
+                actions: ["swap"],
+                end: "COMMIT",
+                select: "*",
+              },
+            ],
+            [
+              {
+                types: ["INT", "TEXT"],
+                rows: [[1, 5]],
+                predicate: "b",
+                actions: ["swap"],
+                end: "COMMIT",
+                select: "a, b",
+              },
+            ],
           ],
         },
       );
       reach.assertReached();
+      if (explanations.size > 0)
+        console.info(`registered divergences seen: ${[...explanations].sort().join(", ")}`);
     } finally {
       await pg.close();
     }

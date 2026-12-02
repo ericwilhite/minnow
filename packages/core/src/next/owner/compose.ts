@@ -1463,10 +1463,25 @@ class ComposedSession implements EngineSession {
     const ctas = planned.command === "SELECT" || planned.command === "CREATE TABLE AS";
     const apply = async (
       tx: WriteTransaction,
-    ): Promise<{ command: string; rowCount: number | null; target: string | null }> => {
+    ): Promise<{
+      command: string;
+      rowCount: number | null;
+      target: string | null;
+      skipped: boolean;
+    }> => {
       let lowered = planned;
       if (ctas && tx.catalog.version !== planned.catalogVersion) {
-        const again = this.#engine.lower(planned.text, tx.catalog, planned.parameters).lowered;
+        // Its parameters are typed against this catalog too, as PostgreSQL types them when it
+        // analyses the statement (after the holder, in the serial order): a type inferred from
+        // the old catalog bound a value the new column no longer compares equal to (#87 r2
+        // review). A prepared handle keeps the types it was prepared with (PostgreSQL fixes a
+        // prepared statement's parameter types); a re-plan they no longer fit is refused with
+        // the planner's SQLSTATE, as PostgreSQL's re-analysis refuses it.
+        const again = this.#engine.lower(
+          planned.text,
+          tx.catalog,
+          context.preparedParameters === true ? planned.parameters : undefined,
+        ).lowered;
         if (again.kind !== "ddl") throw new TypeError("CREATE TABLE AS planned as another kind");
         lowered = again;
       }
@@ -1482,7 +1497,10 @@ class ComposedSession implements EngineSession {
         throw error;
       }
       const target = lowered.change?.kind === "createTable" ? lowered.change.table.name : null;
-      if (lowered.followUp === null) return { command: lowered.command, rowCount: null, target };
+      // IF NOT EXISTS over an existing relation: nothing to create or copy.
+      const skipped = ctas && lowered.change === null;
+      if (lowered.followUp === null)
+        return { command: lowered.command, rowCount: null, target, skipped };
       // CREATE TABLE AS fills the table it just created: the follow-up is planned against this
       // transaction's catalog, which has it (the committed one does not, in autocommit), with the
       // statement's own parameters.
@@ -1526,7 +1544,7 @@ class ComposedSession implements EngineSession {
       drained.catch(() => undefined);
       const summary = await execution.executed;
       await drained;
-      return { command: lowered.command, rowCount: summary.rowCount, target };
+      return { command: lowered.command, rowCount: summary.rowCount, target, skipped: false };
     };
     /** A copy records its rows by target, so a replay reports `SELECT n` (server.ts `#replay`). */
     const countsOfCopy = (done: { rowCount: number | null; target: string | null }) =>
@@ -1544,12 +1562,19 @@ class ComposedSession implements EngineSession {
     return this.#autocommit(
       [],
       (tx) => ({
-        executed: apply(tx).then((result) => ({
-          command: result.command,
-          rowCount: result.rowCount,
-          counts: countsOfCopy(result),
-          tables: [],
-        })),
+        executed: apply(tx).then((result) => {
+          // A skip's answer depends on what it found: run again after the relation is dropped,
+          // it would create the table. Its commit records the request (a frame with no effect),
+          // so a resend replays the skip (owner/protocol.ts: a resent request is answered, never
+          // run again; #87 r2 ruling).
+          if (result.skipped) tx.recordRequest();
+          return {
+            command: result.command,
+            rowCount: result.rowCount,
+            counts: countsOfCopy(result),
+            tables: [],
+          };
+        }),
         acknowledge: () => undefined,
         abort: () => undefined,
       }),

@@ -12886,6 +12886,8 @@ export const CTAS_WRITER_TURN_REACH = [
   "after a rolled-back change",
   "names swapped",
   "refused as PostgreSQL refuses",
+  "parameterized",
+  "parameter type changed",
   "reopened",
 ] as const;
 
@@ -14564,4 +14566,25 @@ export const ROLLBACK_AT_AWAIT_REACH = [
   "update statement rolled back at its row read",
   "delete statement rolled back at its row read",
   "the transaction committed after a statement rollback",
+] as const;
+
+/**
+ * CREATE TABLE AS with a comment (or leading whitespace) in every gap, against PostgreSQL
+ * (next/testing/ctas-forms-pglite.test.ts): each comment kind, a comment reading like the clause,
+ * each position, each clause.
+ */
+export const CTAS_COMMENT_REACH = [
+  "line comment",
+  "block comment",
+  "nested block comment",
+  "leading whitespace",
+  "fake clause in a comment",
+  "before the statement",
+  "inside the header",
+  "inside the query",
+  "inside the clause",
+  "after the statement",
+  "no clause",
+  "WITH DATA",
+  "WITH NO DATA",
 ] as const;

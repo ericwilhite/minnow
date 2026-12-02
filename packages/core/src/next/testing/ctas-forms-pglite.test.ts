@@ -9,9 +9,19 @@
  * parameters are the statement's; TEMP, TEMPORARY and UNLOGGED are accepted (Minnow keeps one
  * database with one durability: docs, SQL feature matrix). Tags: `SELECT n` when the query ran,
  * `CREATE TABLE AS` when it did not (CreateCommandTag, ExecCreateTableAs).
+ *
+ * Comments (#87 r2 review): PostgreSQL's lexer drops a comment wherever whitespace may stand
+ * (sql-syntax-lexical.html "Comments"), so a comment reading `WITH NO DATA` changes nothing and a
+ * comment inside the real clause does not break it. Generated: each statement form (with WITH
+ * DATA, WITH NO DATA, or neither; a TEMP header or not; IF NOT EXISTS or not), a line, block or
+ * nested block comment (its text plain or a fake `WITH NO DATA`) or bare leading whitespace, in
+ * every gap between tokens and before and after the statement.
  */
 import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
 import { expect, it, vi } from "vitest";
+import { CTAS_COMMENT_REACH, createReach } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
 import { setup } from "./live-runtime.test-support.js";
 
 vi.setConfig({ testTimeout: 600_000 });
@@ -89,6 +99,57 @@ type Outcome =
   | { readonly ok: true; readonly tag: string; readonly rows: number | null }
   | { readonly ok: false; readonly code: string };
 
+type Db = Awaited<ReturnType<typeof setup>>;
+
+/** Runs `c` on PostgreSQL and through the owner; the outcome, full tag and target match. */
+async function compare(pg: PGlite, db: Db, c: Case): Promise<void> {
+  let expected: Outcome;
+  try {
+    const r = await pg.query(c.sql, [...(c.params ?? [])]);
+    const word = (r as { command?: string }).command ?? "";
+    expected = {
+      ok: true,
+      tag: word,
+      rows: word === "SELECT" ? ((r as { rowCount?: number }).rowCount ?? null) : null,
+    };
+  } catch (error) {
+    expected = { ok: false, code: (error as { code?: string }).code ?? String(error) };
+  }
+  let actual: Outcome;
+  let fullTag: string | null = null;
+  try {
+    const r = await db.client.query(c.sql, [...(c.params ?? [])] as never);
+    fullTag = r.summary.command;
+    actual = {
+      ok: true,
+      tag: r.summary.command.split(" ")[0] ?? "",
+      rows:
+        r.summary.command === "SELECT"
+          ? ((r.summary as { rowCount?: number | null }).rowCount ?? null)
+          : null,
+    };
+  } catch (error) {
+    actual = { ok: false, code: (error as { sqlState?: string }).sqlState ?? String(error) };
+  }
+  expect(actual, c.sql).toEqual(expected);
+  if (actual.ok && c.tag !== undefined) expect(fullTag, `${c.sql}: the full tag`).toBe(c.tag);
+  // What the target holds afterwards: an index or view stays what it was; a table its rows.
+  const read = async (run: (sql: string) => Promise<unknown[][]>) => {
+    try {
+      return JSON.stringify(
+        (await run(`SELECT * FROM ${c.target}`)).map((row) => row.map(String)).sort(),
+      );
+    } catch {
+      return `error`;
+    }
+  };
+  const pgRows = await read(async (sql) =>
+    (await pg.query<Record<string, unknown>>(sql)).rows.map((row) => Object.values(row)),
+  );
+  const minnowRows = await read(async (sql) => (await db.client.query(sql)).rows());
+  expect(minnowRows, `${c.sql}: what ${c.target} holds`).toBe(pgRows);
+}
+
 it("CREATE TABLE AS forms match PostgreSQL", async () => {
   const pg = new PGlite();
   const db = await setup();
@@ -97,55 +158,111 @@ it("CREATE TABLE AS forms match PostgreSQL", async () => {
       await pg.exec(sql);
       await db.client.query(sql);
     }
-    for (const c of CASES) {
-      let expected: Outcome;
-      try {
-        const r = await pg.query(c.sql, [...(c.params ?? [])]);
-        const word = (r as { command?: string }).command ?? "";
-        expected = {
-          ok: true,
-          tag: word,
-          rows: word === "SELECT" ? ((r as { rowCount?: number }).rowCount ?? null) : null,
-        };
-      } catch (error) {
-        expected = { ok: false, code: (error as { code?: string }).code ?? String(error) };
-      }
-      let actual: Outcome;
-      let fullTag: string | null = null;
-      try {
-        const r = await db.client.query(c.sql, [...(c.params ?? [])] as never);
-        fullTag = r.summary.command;
-        actual = {
-          ok: true,
-          tag: r.summary.command.split(" ")[0] ?? "",
-          rows:
-            r.summary.command === "SELECT"
-              ? ((r.summary as { rowCount?: number | null }).rowCount ?? null)
-              : null,
-        };
-      } catch (error) {
-        actual = { ok: false, code: (error as { sqlState?: string }).sqlState ?? String(error) };
-      }
-      expect(actual, c.sql).toEqual(expected);
-      if (actual.ok) expect(fullTag, `${c.sql}: the full tag`).toBe(c.tag);
-      // What the target holds afterwards: an index or view stays what it was; a table its rows.
-      const read = async (run: (sql: string) => Promise<unknown[][]>) => {
-        try {
-          return JSON.stringify(
-            (await run(`SELECT * FROM ${c.target}`)).map((row) => row.map(String)).sort(),
-          );
-        } catch {
-          return `error`;
-        }
-      };
-      const pgRows = await read(async (sql) =>
-        (await pg.query<Record<string, unknown>>(sql)).rows.map((row) => Object.values(row)),
-      );
-      const minnowRows = await read(async (sql) => (await db.client.query(sql)).rows());
-      expect(minnowRows, `${c.sql}: what ${c.target} holds`).toBe(pgRows);
-    }
+    for (const c of CASES) await compare(pg, db, c);
   } finally {
     await db.close();
     await pg.close();
   }
 });
+
+const COMMENTS = [
+  { kind: "line comment", fake: false, text: "-- a note\n" },
+  { kind: "line comment", fake: true, text: "-- WITH NO DATA\n" },
+  { kind: "block comment", fake: false, text: "/* a note */" },
+  { kind: "block comment", fake: true, text: "/* WITH NO DATA */" },
+  { kind: "nested block comment", fake: true, text: "/* /* WITH NO DATA */ WITH DATA */" },
+  { kind: "leading whitespace", fake: false, text: "\n    " },
+] as const;
+
+const formArb = fc.record({
+  clause: fc.constantFrom("none" as const, "data" as const, "no data" as const),
+  temp: fc.boolean(),
+  ifNotExists: fc.boolean(),
+  /** Where the comment goes: before token `at` (taken modulo the gaps; after the last is last). */
+  at: fc.nat({ max: 16 }),
+  comment: fc.integer({ min: 0, max: COMMENTS.length - 1 }),
+});
+
+for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
+  it(`a comment anywhere in CREATE TABLE AS changes nothing, as in PostgreSQL (seed ${String(seed)})`, async () => {
+    const pg = new PGlite();
+    const db = await setup();
+    const reach = createReach("CTAS comments", CTAS_COMMENT_REACH);
+    let n = 0;
+    try {
+      for (const sql of SETUP) {
+        await pg.exec(sql);
+        await db.client.query(sql);
+      }
+      await fc.assert(
+        fc.asyncProperty(formArb, async (form) => {
+          reach.beginHistory();
+          const target = `c_comment_${String(++n)}`;
+          const tokens = [
+            "CREATE",
+            ...(form.temp ? ["TEMP"] : []),
+            "TABLE",
+            ...(form.ifNotExists ? ["IF", "NOT", "EXISTS"] : []),
+            target,
+            "AS",
+            "SELECT",
+            "i",
+            "FROM",
+            "src",
+            ...(form.clause === "data" ? ["WITH", "DATA"] : []),
+            ...(form.clause === "no data" ? ["WITH", "NO", "DATA"] : []),
+          ];
+          const comment = COMMENTS[form.comment] ?? COMMENTS[0];
+          const gap = form.at % (tokens.length + 1);
+          // Leading whitespace only makes sense before the statement.
+          const at = comment.kind === "leading whitespace" ? 0 : gap;
+          let sql = "";
+          for (let k = 0; k <= tokens.length; k++) {
+            if (k === at) sql += (k === 0 ? "" : " ") + comment.text;
+            const token = tokens[k];
+            if (token !== undefined) sql += (k === 0 || sql.endsWith("\n") ? "" : " ") + token;
+          }
+          await compare(pg, db, { sql, target });
+          reach.reach(comment.kind);
+          if (comment.fake) reach.reach("fake clause in a comment");
+          const clauseStart = tokens.indexOf("WITH");
+          const queryStart = tokens.indexOf("SELECT");
+          reach.reach(
+            at === 0
+              ? "before the statement"
+              : at === tokens.length
+                ? "after the statement"
+                : clauseStart >= 0 && at > clauseStart
+                  ? "inside the clause"
+                  : at > queryStart
+                    ? "inside the query"
+                    : "inside the header",
+          );
+          reach.reach(
+            form.clause === "none"
+              ? "no clause"
+              : form.clause === "data"
+                ? "WITH DATA"
+                : "WITH NO DATA",
+          );
+        }),
+        {
+          seed,
+          numRuns: 48,
+          examples: [
+            // #87 r2 review: a trailing comment that reads like the clause, and comments inside a
+            // real clause and the header, and leading whitespace.
+            [{ clause: "none", temp: false, ifNotExists: false, at: 8, comment: 1 }],
+            [{ clause: "no data", temp: false, ifNotExists: false, at: 10, comment: 2 }],
+            [{ clause: "no data", temp: true, ifNotExists: false, at: 1, comment: 3 }],
+            [{ clause: "data", temp: false, ifNotExists: true, at: 0, comment: 5 }],
+            [{ clause: "none", temp: false, ifNotExists: false, at: 6, comment: 4 }],
+          ],
+        },
+      );
+      reach.assertReached();
+    } finally {
+      await db.close();
+      await pg.close();
+    }
+  });

@@ -4674,7 +4674,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const temporaries = this.#commitTemporaries;
       try {
         const effects = tx.effects(this.#columns, staged, this.#commitAllocator);
-        if (effects.length === 0) {
+        if (effects.length === 0 && !(request !== null && tx.recordsRequest)) {
           this.release(tx);
           this.#afterAppend();
           return Promise.resolve({ wrote: false, lsn: tx.baseLsn, durable: Promise.resolve() });
@@ -4848,7 +4848,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       const counter = new ByteWindow(scratch.subarray(0, 0), 0, scratch);
       const effectCount = await streamBody(tx, request, staged, counter, () => this.#check());
-      if (effectCount === 0) {
+      if (effectCount === 0 && !(request !== null && tx.recordsRequest)) {
         this.release(tx);
         this.#afterAppend();
         return { wrote: false, lsn: tx.baseLsn, durable: Promise.resolve() };
