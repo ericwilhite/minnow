@@ -2856,11 +2856,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // Closed meanwhile: nothing to keep. Its growth refused (53200): it stays deferred, and
           // a release wake tries it again (`#retryDrops`). Else the path fails, typed.
           if ((failure as { sqlState?: string }).sqlState === "53200") return;
-          if (!this.#closed && this.#failure === null)
-            this.#failure =
-              failure instanceof Error
-                ? failure
-                : new Error("Dropping a table's state failed", { cause: failure });
+          if (!this.#closed && this.#failure === null) this.#failure = typedFailure(failure);
         },
       );
     }
@@ -2877,11 +2873,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     try {
       this.#publishDrops();
     } catch (error) {
-      if (!this.#closed && this.#failure === null)
-        this.#failure =
-          error instanceof Error
-            ? error
-            : new Error("Dropping a table's state failed", { cause: error });
+      if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
     }
   }
 
@@ -2937,11 +2929,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         try {
           drop();
         } catch (error) {
-          if (!this.#closed && this.#failure === null)
-            this.#failure =
-              error instanceof Error
-                ? error
-                : new Error("Dropping a table's state failed", { cause: error });
+          if (!this.#closed && this.#failure === null) this.#failure = typedFailure(error);
         }
       },
       // The drop's durability failed: the path has failed already (the appender's failure).

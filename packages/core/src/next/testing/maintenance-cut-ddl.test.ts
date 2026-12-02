@@ -22,12 +22,11 @@
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { createReach, MAINTENANCE_CUT_DDL_REACH } from "../../testing/reach.js";
+import { createReach, MAINTENANCE_CUT_DDL_REACH, type Reach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { WriteTransaction } from "../access/write-path.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
-import { SimDisk } from "../storage/sim-disk.js";
 import type { WritePathImpl } from "../write/engine.js";
 import {
   autocommit,
@@ -37,6 +36,7 @@ import {
   INT,
   ints,
   locators,
+  powerLossImage,
   rowsOf,
   rules,
   tableInput,
@@ -59,7 +59,7 @@ const ACTIONS = [
 ] as const;
 type Action = (typeof ACTIONS)[number];
 
-const caseArb = fc.record({
+const anyCase = fc.record({
   kind: fc.constantFrom(...KINDS),
   phase: fc.constantFrom("before" as const, "after" as const),
   indexed: fc.boolean(),
@@ -73,7 +73,50 @@ const caseArb = fc.record({
   emptied: fc.boolean(),
   actions: fc.array(fc.constantFrom(...ACTIONS), { minLength: 1, maxLength: 4 }),
 });
-type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
+type Case = typeof anyCase extends fc.Arbitrary<infer T> ? T : never;
+
+/**
+ * Most histories are drawn from everything; the rest stay random in every field but the one that
+ * makes a rare interleaving likely, so each committed seed's random runs reach every state on
+ * their own (#86 r4 review: the pinned examples met the reach, and a generator that never drew a
+ * keyless owner still passed).
+ */
+const caseArb: fc.Arbitrary<Case> = fc.oneof(
+  { weight: 4, arbitrary: anyCase },
+  // A stage whose transaction rolls back among the changes, at a drawn position.
+  {
+    weight: 2,
+    arbitrary: fc.tuple(anyCase, fc.nat()).map(([c, at]) => {
+      const actions: Action[] = c.actions.slice(0, 3);
+      actions.splice(at % (actions.length + 1), 0, "roll back the stager");
+      return { ...c, kind: "stage" as const, actions };
+    }),
+  },
+  // A merge whose owner's index is dropped first: the merge's own index when the owner is keyless.
+  {
+    weight: 1,
+    arbitrary: anyCase.map((c) => ({
+      ...c,
+      kind: "merge" as const,
+      indexed: true,
+      actions: ["drop index owner" as const, ...c.actions.slice(0, 3)],
+    })),
+  },
+  // A flush while the owner gains an index and is dropped, so the cut moves under it.
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        anyCase,
+        fc.array(fc.constantFrom("index sibling", "insert sibling"), { maxLength: 2 }),
+      )
+      .map(([c, between]) => ({
+        ...c,
+        kind: "flush" as const,
+        actions: ["index owner" as const, ...between, "drop owner" as const],
+      })),
+  },
+);
 
 interface Model {
   readonly rows: Map<string, number[]>;
@@ -129,28 +172,6 @@ async function createIndex(path: WritePathImpl, table: string, name: string): Pr
 interface Stager {
   tx: WriteTransaction | null;
   rolledBack: boolean;
-}
-
-/**
- * The disk as a power loss now would leave it, forked so the live write path stays as it is (a
- * crashed engine keeps its governor): every file's durable bytes, with nothing pending.
- */
-function powerLossImage(disk: SimDisk): SimDisk {
-  const copy = new SimDisk({ seed: 0x86 });
-  copy.epoch = disk.epoch;
-  for (const [name, file] of disk.files)
-    copy.files.set(name, {
-      ...file,
-      handles: new Set(),
-      current: file.current.slice(),
-      durable: file.durable.slice(),
-      pending: [...file.pending],
-      queued: [...file.queued],
-      append: null,
-      appendEnd: 0,
-    });
-  copy.powerLoss();
-  return copy;
 }
 
 /** Deletes every live row of `table` through its locators (a keyless table has no key). */
@@ -324,187 +345,192 @@ async function check(path: WritePathImpl, model: Model, h: Harness, label: strin
   }
 }
 
+/** One generated or pinned history; `reach` counts the states it enters. */
+async function history(c: Case, reach: Reach<(typeof MAINTENANCE_CUT_DDL_REACH)[number]>) {
+  reach.beginHistory();
+  let armed = false;
+  let entered!: () => void;
+  let resume!: () => void;
+  const atCut = new Promise<"cut">((resolve) => {
+    entered = () => resolve("cut");
+  });
+  const gate = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const h = new Harness("strict", "sim", 4, undefined, {
+    logRecycleBytes: 1 << 30,
+    merges: { mode: "manual", fanIn: 2 },
+    rootSelectionBoundary: async (at, kind) => {
+      if (armed && at === c.phase && kind === c.kind) {
+        armed = false;
+        entered();
+        await gate;
+      }
+    },
+  });
+  let path = await h.open();
+  const model: Model = {
+    rows: new Map([
+      ["own", []],
+      ["sib", [21, 22]],
+    ]),
+    indexes: new Map([
+      ["own", []],
+      ["sib", []],
+    ]),
+    ownerColumn: "v",
+  };
+  try {
+    const own = await create(path, "own", c.keyless);
+    const sib = await create(path, "sib");
+    if (c.indexed) {
+      await createIndex(path, "own", "own_v");
+      model.indexes.get("own")?.push("own_v");
+    }
+    await insert(path, sib, [21, 22]);
+    for (const keys of [[1, 2, 3, 4], [5, 6, 7, 8], [9]]) {
+      await insert(path, own, keys);
+      model.rows.get("own")?.push(...keys);
+    }
+    if (c.emptied) {
+      // Puts in one run, their tombstones in the next: a merge of the two writes nothing.
+      await path.recycleLog();
+      await deleteAll(path, own);
+      model.rows.set("own", []);
+      await path.recycleLog();
+    }
+    await path.quiesce();
+    const merges = path.maintenance.merges;
+    const mergedOut = path.maintenance.mergeEntriesOut;
+    const stager: Stager = { tx: null, rolledBack: false };
+    armed = true;
+    let work: Promise<unknown>;
+    switch (c.kind) {
+      case "merge":
+        work = path.runMaintenance();
+        break;
+      case "recycle":
+        work = path.recycleLog();
+        break;
+      case "flush": {
+        const extra = [10, 11, 12, 13, 14];
+        model.rows.get("own")?.push(...extra);
+        work = insert(path, own, extra).then(() => path.quiesce());
+        break;
+      }
+      case "stage":
+        work = (async () => {
+          const tx = await path.begin();
+          stager.tx = tx;
+          try {
+            for (let n = 20; n < 60; n += 4) {
+              const st = tx.statement({ rules });
+              const ids = Array.from({ length: 4 }, (_, k) => 1000 + n + k);
+              await st.table(own).insert(batch(ints(ids), ints(ids)), null);
+              await st.end();
+            }
+          } finally {
+            tx.rollback();
+          }
+        })();
+        break;
+    }
+    work.catch(() => undefined);
+    const reached = await Promise.race([atCut, work.then(() => "done" as const)]);
+    armed = false;
+    // The changes run while the maintenance waits. Those that need the writer slot (held
+    // by a recycle or the staging transaction) queue until it ends.
+    let applied = 0;
+    const changes = (async () => {
+      for (const [step, action] of c.actions.entries())
+        if (await apply(path, model, action, step, stager)) {
+          applied += 1;
+          reach.reach(`${c.kind} ${action.endsWith("owner") ? "owner" : "sibling"} change`);
+          if (action === "drop owner") reach.reach(`${c.kind} owner dropped`);
+          if (action === "roll back the stager") reach.reach(`stage rolled back at ${c.phase}`);
+        }
+    })();
+    let settled = false as boolean; // set by the callbacks below
+    void changes.then(
+      () => (settled = true),
+      () => (settled = true),
+    );
+    for (let k = 0; k < 2_000 && !settled; k++)
+      await new Promise((resolve) => setImmediate(resolve));
+    resume();
+    await changes;
+    // A rolled-back stager's own statements end with the rollback's refusal.
+    await work.catch((error: unknown) => {
+      if (!stager.rolledBack) throw error;
+    });
+    if (reached === "cut" && applied > 0) reach.reach(`${c.kind} at ${c.phase}`);
+    if (path.maintenance.flushesCutMoved > 0) reach.reach("flush cut declined");
+    if (path.maintenance.mergesAbandoned > 0) reach.reach("merge abandoned");
+    if (path.maintenance.merges > merges && path.maintenance.mergeEntriesOut === mergedOut) {
+      reach.reach("merge with no output");
+      if (c.actions.includes("drop index owner") && applied > 0)
+        reach.reach("merge with no output, its index dropped");
+    }
+    // A keyless owner's only index is the secondary one: the merge is of the index dropped.
+    if (
+      c.kind === "merge" &&
+      c.keyless &&
+      c.indexed &&
+      reached === "cut" &&
+      c.actions[0] === "drop index owner"
+    )
+      reach.reach("merge of the dropped index");
+    await check(path, model, h, "after the changes");
+    if (stager.rolledBack) {
+      // The aborted staging leaves the root: a recycle's root names none (#86 r3 review: it
+      // stayed named, its extents and memory held).
+      await path.recycleLog();
+      for (const table of path.state().root.tables)
+        expect(table.staged, "no root names the rolled-back staging").toEqual([]);
+      // A power loss keeps only what committed (the staging transaction did not).
+      const cold = new Harness("strict", "sim", 4, powerLossImage(h.disk));
+      try {
+        await check(await cold.open(), model, cold, "after a power loss");
+      } finally {
+        await cold.close();
+      }
+      expect(cold.governor.usedBytes, "the power-loss image returned everything").toBe(0);
+      reach.reach("power loss after a rolled-back stage");
+    }
+    path = await h.reopen();
+    await check(path, model, h, "after a reopen");
+    for (const name of ["own", "sib"]) {
+      const id = tableId(path, name);
+      if (id === undefined) continue;
+      await insert(path, id, [500]);
+      model.rows.get(name)?.push(500);
+    }
+    path = await h.reopen();
+    await check(path, model, h, "after a write and a reopen");
+    reach.reach("reopened");
+  } finally {
+    resume();
+    await h.close();
+  }
+  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+}
+
 for (const seed of seedsFor("next-maintenance-cut-ddl", [0x86a, 0x86b]))
   it(`maintenance at its cut keeps every table root its catalog requires (seed ${String(seed)})`, async () => {
+    // Random histories alone meet the reach: the pinned ones run in their own test (#86 r4 review:
+    // the pinned examples met it, and a generator that never drew a keyless owner still passed).
     const reach = createReach("maintenance cut DDL", MAINTENANCE_CUT_DDL_REACH);
     await fc.assert(
-      fc.asyncProperty(caseArb, async (c) => {
-        reach.beginHistory();
-        let armed = false;
-        let entered!: () => void;
-        let resume!: () => void;
-        const atCut = new Promise<"cut">((resolve) => {
-          entered = () => resolve("cut");
-        });
-        const gate = new Promise<void>((resolve) => {
-          resume = resolve;
-        });
-        const h = new Harness("strict", "sim", 4, undefined, {
-          logRecycleBytes: 1 << 30,
-          merges: { mode: "manual", fanIn: 2 },
-          rootSelectionBoundary: async (at, kind) => {
-            if (armed && at === c.phase && kind === c.kind) {
-              armed = false;
-              entered();
-              await gate;
-            }
-          },
-        });
-        let path = await h.open();
-        const model: Model = {
-          rows: new Map([
-            ["own", []],
-            ["sib", [21, 22]],
-          ]),
-          indexes: new Map([
-            ["own", []],
-            ["sib", []],
-          ]),
-          ownerColumn: "v",
-        };
-        try {
-          const own = await create(path, "own", c.keyless);
-          const sib = await create(path, "sib");
-          if (c.indexed) {
-            await createIndex(path, "own", "own_v");
-            model.indexes.get("own")?.push("own_v");
-          }
-          await insert(path, sib, [21, 22]);
-          for (const keys of [[1, 2, 3, 4], [5, 6, 7, 8], [9]]) {
-            await insert(path, own, keys);
-            model.rows.get("own")?.push(...keys);
-          }
-          if (c.emptied) {
-            // Puts in one run, their tombstones in the next: a merge of the two writes nothing.
-            await path.recycleLog();
-            await deleteAll(path, own);
-            model.rows.set("own", []);
-            await path.recycleLog();
-          }
-          await path.quiesce();
-          const merges = path.maintenance.merges;
-          const mergedOut = path.maintenance.mergeEntriesOut;
-          const stager: Stager = { tx: null, rolledBack: false };
-          armed = true;
-          let work: Promise<unknown>;
-          switch (c.kind) {
-            case "merge":
-              work = path.runMaintenance();
-              break;
-            case "recycle":
-              work = path.recycleLog();
-              break;
-            case "flush": {
-              const extra = [10, 11, 12, 13, 14];
-              model.rows.get("own")?.push(...extra);
-              work = insert(path, own, extra).then(() => path.quiesce());
-              break;
-            }
-            case "stage":
-              work = (async () => {
-                const tx = await path.begin();
-                stager.tx = tx;
-                try {
-                  for (let n = 20; n < 60; n += 4) {
-                    const st = tx.statement({ rules });
-                    const ids = Array.from({ length: 4 }, (_, k) => 1000 + n + k);
-                    await st.table(own).insert(batch(ints(ids), ints(ids)), null);
-                    await st.end();
-                  }
-                } finally {
-                  tx.rollback();
-                }
-              })();
-              break;
-          }
-          work.catch(() => undefined);
-          const reached = await Promise.race([atCut, work.then(() => "done" as const)]);
-          armed = false;
-          // The changes run while the maintenance waits. Those that need the writer slot (held
-          // by a recycle or the staging transaction) queue until it ends.
-          let applied = 0;
-          const changes = (async () => {
-            for (const [step, action] of c.actions.entries())
-              if (await apply(path, model, action, step, stager)) {
-                applied += 1;
-                reach.reach(`${c.kind} ${action.endsWith("owner") ? "owner" : "sibling"} change`);
-                if (action === "drop owner") reach.reach(`${c.kind} owner dropped`);
-                if (action === "roll back the stager")
-                  reach.reach(`stage rolled back at ${c.phase}`);
-              }
-          })();
-          let settled = false as boolean; // set by the callbacks below
-          void changes.then(
-            () => (settled = true),
-            () => (settled = true),
-          );
-          for (let k = 0; k < 2_000 && !settled; k++)
-            await new Promise((resolve) => setImmediate(resolve));
-          resume();
-          await changes;
-          // A rolled-back stager's own statements end with the rollback's refusal.
-          await work.catch((error: unknown) => {
-            if (!stager.rolledBack) throw error;
-          });
-          if (reached === "cut" && applied > 0) reach.reach(`${c.kind} at ${c.phase}`);
-          if (path.maintenance.flushesCutMoved > 0) reach.reach("flush cut declined");
-          if (path.maintenance.mergesAbandoned > 0) reach.reach("merge abandoned");
-          if (path.maintenance.merges > merges && path.maintenance.mergeEntriesOut === mergedOut) {
-            reach.reach("merge with no output");
-            if (c.actions.includes("drop index owner") && applied > 0)
-              reach.reach("merge with no output, its index dropped");
-          }
-          // A keyless owner's only index is the secondary one: the merge is of the index dropped.
-          if (
-            c.kind === "merge" &&
-            c.keyless &&
-            c.indexed &&
-            reached === "cut" &&
-            c.actions[0] === "drop index owner"
-          )
-            reach.reach("merge of the dropped index");
-          await check(path, model, h, "after the changes");
-          if (stager.rolledBack) {
-            // The aborted staging leaves the root: a recycle's root names none (#86 r3 review: it
-            // stayed named, its extents and memory held).
-            await path.recycleLog();
-            for (const table of path.state().root.tables)
-              expect(table.staged, "no root names the rolled-back staging").toEqual([]);
-            // A power loss keeps only what committed (the staging transaction did not).
-            const cold = new Harness("strict", "sim", 4, powerLossImage(h.disk));
-            try {
-              await check(await cold.open(), model, cold, "after a power loss");
-            } finally {
-              await cold.close();
-            }
-            expect(cold.governor.usedBytes, "the power-loss image returned everything").toBe(0);
-            reach.reach("power loss after a rolled-back stage");
-          }
-          path = await h.reopen();
-          await check(path, model, h, "after a reopen");
-          for (const name of ["own", "sib"]) {
-            const id = tableId(path, name);
-            if (id === undefined) continue;
-            await insert(path, id, [500]);
-            model.rows.get(name)?.push(500);
-          }
-          path = await h.reopen();
-          await check(path, model, h, "after a write and a reopen");
-          reach.reach("reopened");
-        } finally {
-          resume();
-          await h.close();
-        }
-        expect(h.governor.usedBytes, "everything returned at close").toBe(0);
-      }),
-      {
-        seed,
-        numRuns: 48,
-        examples: PINNED.map((c) => [c]),
-      },
+      fc.asyncProperty(caseArb, (c) => history(c, reach)),
+      { seed, numRuns: 96 },
     );
     reach.assertReached();
   });
+
+it("maintenance at its cut keeps the reviews' pinned histories", async () => {
+  const reach = createReach("maintenance cut DDL, pinned", MAINTENANCE_CUT_DDL_REACH);
+  for (const c of PINNED) await history(c, reach);
+});
 
 /** The review's two findings, and each kind with its owner dropped. */
 const PINNED: Case[] = [

@@ -41,7 +41,13 @@ export class SimulatedCrash extends Error {
   }
 }
 
+/**
+ * The platform's error for `name`, as the browser's storage throws it: a DOMException (#86 r4
+ * review: a plain Error named alike was classified differently from the production error, which
+ * `typedFailure` keeps). A plain named Error only where the runtime has no DOMException.
+ */
 function namedError(name: string, message: string): Error {
+  if (typeof DOMException !== "undefined") return new DOMException(message, name);
   const error = new Error(message);
   error.name = name;
   return error;

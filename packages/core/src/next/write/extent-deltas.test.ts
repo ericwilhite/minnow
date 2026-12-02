@@ -675,7 +675,10 @@ describe("extent deltas (ruling R25)", () => {
     await autocommit(path, (s) => s.table(t).insert(batch(ints([1, 2])), null));
     await autocommit(path, (s) => s.table(t).insert(batch(ints([3])), null));
     await path.quiesce().catch(() => undefined);
-    expect(path.failure).toBe(failure);
+    // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
+    // invariant failure (XX000), with the injected error as its cause.
+    expect(path.failure).toBeInstanceOf(WritePathInvariantError);
+    expect(path.failure?.cause).toBe(failure);
     // The initial root, then a prepared flush that failed: nothing after it was published.
     expect(calls).toEqual(["prepare 1", "commit 1 as 1", "prepare 2", "abort 2"]);
     await harness.close();

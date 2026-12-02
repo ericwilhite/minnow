@@ -20,6 +20,7 @@ import { createReach, WRITE_CATALOG_DROP_STATES } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
 import { Catalog } from "./catalog.js";
+import { WritePathInvariantError } from "./engine.js";
 import { RunReader } from "./runs.js";
 import {
   Harness,
@@ -353,8 +354,11 @@ async function scenario(backend: Backend, plan: Plan) {
     fail = plan.recover;
     release();
     if (plan.recover) {
-      await expect(p.quiesce()).rejects.toBe(injected);
-      expect(p.failure).toBe(injected);
+      // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write
+      // path's invariant failure (XX000), with the injected error as its cause.
+      await expect(p.quiesce()).rejects.toBeInstanceOf(WritePathInvariantError);
+      expect(p.failure).toBeInstanceOf(WritePathInvariantError);
+      expect(p.failure?.cause).toBe(injected);
       await validateRoots();
       p = await h.reopen();
       reach.reach("replay uncheckpointed drop");

@@ -50,8 +50,9 @@ describe("OPFS backend over simulated handles", () => {
           try {
             return disk.open(name, true);
           } catch (error) {
+            // A DOMException's name is read-only: WebKit throws its own.
             if (error instanceof Error && error.name === "NoModificationAllowedError")
-              error.name = "InvalidStateError";
+              throw new DOMException(error.message, "InvalidStateError");
             throw error;
           }
         },

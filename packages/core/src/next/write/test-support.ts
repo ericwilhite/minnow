@@ -264,6 +264,28 @@ export class Harness {
   }
 }
 
+/**
+ * The disk as a power loss now would leave it, forked so the live write path stays as it is (a
+ * crashed engine keeps its governor): every file's durable bytes, with nothing pending.
+ */
+export function powerLossImage(disk: SimDisk): SimDisk {
+  const copy = new SimDisk({ seed: 0x86 });
+  copy.epoch = disk.epoch;
+  for (const [name, file] of disk.files)
+    copy.files.set(name, {
+      ...file,
+      handles: new Set(),
+      current: file.current.slice(),
+      durable: file.durable.slice(),
+      pending: [...file.pending],
+      queued: [...file.queued],
+      append: null,
+      appendEnd: 0,
+    });
+  copy.powerLoss();
+  return copy;
+}
+
 export function ints(values: ReadonlyArray<number | null>, type: PhysicalType = INT): FlatVector {
   const nulls = values.some((value) => value === null);
   const validity = nulls ? new Uint32Array(Math.ceil(values.length / 32)) : null;

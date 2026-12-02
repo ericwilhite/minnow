@@ -14196,3 +14196,18 @@ export const RSTAR_SESSIONS_REACH = [
   // #77 r3 review P1: a log recycle between the writers' turns ends its turn as a writer's does.
   "a log recycle between writer turns beside B",
 ] as const;
+
+/** testing/rollback-at-await.test.ts: a rollback lands at an await of each write step. */
+export const ROLLBACK_AT_AWAIT_REACH = [
+  "insert rolled back at an await",
+  "update key rolled back at an await",
+  "update value rolled back at an await",
+  "delete rolled back at an await",
+  "cascade rolled back at an await",
+  "create index rolled back at an await",
+  "transaction rolled back at an await",
+  "statement rolled back at an await",
+  "a write refused after its rollback",
+  "insert rolled back at a one-key take's probe read",
+  "the transaction committed after a statement rollback",
+] as const;

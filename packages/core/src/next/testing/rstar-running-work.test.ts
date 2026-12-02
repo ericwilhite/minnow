@@ -155,9 +155,26 @@ it("waits beside the writer's running merge while its flush's growth is queued, 
       // The merge is the writer's own work, running: what the writer holds is finite.
       expect(await within(request, 500), "beside running work it waits").toBe(PENDING);
       resume.resolve();
+      const resumed = performance.now();
+      const decided = await within(request, 3_000);
+      // #86 r4 review: this stalled in CI only (coverage 7/7, Node 22 3/4); the state after the
+      // merge resumes tells whether the merge ended, abandoned, or waited, and when.
+      console.error(
+        "DBG after resume",
+        Math.round(performance.now() - resumed),
+        decided === PENDING ? "pending" : (decided as { name?: string }).name,
+        JSON.stringify(governor.queueLengths),
+        JSON.stringify(path.maintenanceState),
+        JSON.stringify({
+          merges: path.maintenance.merges,
+          mergesAbandoned: path.maintenance.mergesAbandoned,
+          rootCutsDeclined: path.maintenance.rootCutsDeclined,
+        }),
+        governor.usedBytes,
+      ); // DBG
       // The merge ends; its end decides the request again, exactly: the flush, served first,
       // can never be served beside the statement's memory, and nor can anything it asks.
-      expect(await within(request, 3_000)).toMatchObject({
+      expect(decided).toMatchObject({
         name: "MemoryAdmissionError",
         sqlState: "53200",
       });
