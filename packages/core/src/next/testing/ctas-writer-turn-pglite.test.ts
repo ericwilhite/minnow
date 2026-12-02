@@ -190,8 +190,10 @@ async function serially(
 }
 
 /**
- * next/'s serial outcome against PostgreSQL's: equal, or a registered divergence explains the one
- * difference (divergences.ts), each matched narrowly.
+ * next/'s serial outcome against PostgreSQL's: equal, or one registered entry explains the one
+ * difference (divergences.ts), each matched narrowly. Two are known bugs awaiting their own fix
+ * (TEXT_VALUE_FOR_NUMERIC_PARAMETER, REAL_INTEGER_ARITHMETIC_IS_REAL), not accepted divergences;
+ * COPY_PLANNED_BEFORE_THE_TURN waits for #69.
  */
 function agreesWithPostgres(c: Case, minnow: Image, pg: Image): string | null {
   if (JSON.stringify(minnow) === JSON.stringify(pg)) return null;
@@ -229,7 +231,7 @@ function agreesWithPostgres(c: Case, minnow: Image, pg: Image): string | null {
 for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
   it(`a queued CREATE TABLE AS equals the serial outcome after the holder (seed ${String(seed)})`, async () => {
     const reach = createReach("CTAS behind a writer", CTAS_WRITER_TURN_REACH);
-    /** The registered divergences that explained a case (reported, not required). */
+    /** The registered entries (two known bugs, one awaiting #69) that explained a case. */
     const explanations = new Set<string>();
     const pg = new PGlite();
     try {
@@ -243,7 +245,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
             explained,
             `next/'s serial outcome ${JSON.stringify(serial.image)} is PostgreSQL's ${JSON.stringify(expected)}`,
           ).not.toBe("unexplained");
-          // A registered divergence explains next/'s serial outcome (not a state to reach).
+          // A registered entry explains next/'s serial outcome (not a state to reach).
           if (explained !== null) explanations.add(explained);
           const db = await setup();
           const other = new ProtocolClient();
@@ -383,7 +385,9 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
       );
       reach.assertReached();
       if (explanations.size > 0)
-        console.info(`registered divergences seen: ${[...explanations].sort().join(", ")}`);
+        console.info(
+          `known bugs and registered divergences seen: ${[...explanations].sort().join(", ")}`,
+        );
     } finally {
       await pg.close();
     }

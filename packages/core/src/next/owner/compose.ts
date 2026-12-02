@@ -1,4 +1,5 @@
 import type { PhysicalType } from "../types.js";
+import { prepareParameters, type ParameterShape } from "../exec/parameters.js";
 import { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
@@ -1485,6 +1486,11 @@ class ComposedSession implements EngineSession {
         if (again.kind !== "ddl") throw new TypeError("CREATE TABLE AS planned as another kind");
         lowered = again;
       }
+      // WITH NO DATA, or IF NOT EXISTS over an existing relation: no query runs, but its
+      // parameters are bound as PostgreSQL's Bind binds them, before anything is created (#87 r2
+      // review: a wrong count or an unparsable value created the table).
+      if (ctas && lowered.followUp === null)
+        await this.#bindOnly(lowered.parameters, params, context.signal);
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1552,9 +1558,12 @@ class ComposedSession implements EngineSession {
     if (this.#state === "open" && this.#tx !== null) {
       const done = this.#abortOnFailure(
         apply(this.#tx).then((result) => {
-          for (const [table, rows] of Object.entries(countsOfCopy(result) ?? {}))
+          const counts = countsOfCopy(result);
+          for (const [table, rows] of Object.entries(counts ?? {}))
             this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-          return { command: result.command, rowCount: result.rowCount, counts: null, lsn: null };
+          // The statement's own count, recorded with its outcome: a resend inside the
+          // transaction replays `SELECT n`, not a skip (#87 r2 review).
+          return { command: result.command, rowCount: result.rowCount, counts, lsn: null };
         }),
       );
       return { results: emptyStream(), done, reachedCommit: false, commits: false };
@@ -1580,6 +1589,36 @@ class ComposedSession implements EngineSession {
       }),
       context,
     );
+  }
+
+  /**
+   * Binds `params` to a statement's parameter types and discards them: the count (08P01) and
+   * each value (22P02, 22003, ...) are checked exactly as an executed plan binds them, under a
+   * charged grant.
+   */
+  async #bindOnly(
+    types: readonly PhysicalType[],
+    params: readonly WireValue[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const shape: ParameterShape = {
+      parameters: types,
+      placeholderCount: types.length,
+      clockSlot: null,
+    };
+    const governor = this.#engine.options.governor;
+    const binding = await prepareParameters(shape, params, signal, governor.capBytes);
+    const grant = await governor.admit({
+      label: "CREATE TABLE AS parameters",
+      minimumBytes: binding.bytes,
+      spillable: false,
+      signal,
+    });
+    try {
+      await binding.bind(grant);
+    } finally {
+      grant.close();
+    }
   }
 
   #control(

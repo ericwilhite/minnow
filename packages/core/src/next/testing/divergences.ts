@@ -662,30 +662,31 @@ export const PLANNING_ERROR_IN_ABORTED_TRANSACTION = {
 } as const;
 
 /**
- * Found by the CREATE TABLE AS writer-turn generator (#87 r3, 2026-12-01), not changed by it: a
- * text wire value bound to a numeric parameter (`WHERE intcol = $1` with `["v5"]`) is refused with
- * 22023 (exec/parameters.ts: a wire value that does not fit its parameter's type); PostgreSQL
- * receives every parameter as text and reports the parse failure as 22P02 ("invalid input syntax
- * for type integer"). Both refuse the statement before it runs; only the code differs.
+ * KNOWN BUG, not an accepted divergence (lead, 2026-12-02: a main bug, filed for a separate fix;
+ * the matcher stays until then). Found by the CREATE TABLE AS writer-turn generator (#87 r3): a
+ * wire value that does not fit its numeric parameter (text such as `["v5"]` for `intcol = $1`, or a
+ * number out of the type's range) is refused with 22023 (exec/parameters.ts); PostgreSQL receives
+ * every parameter as text and reports the input function's failure: 22P02 ("invalid input syntax
+ * for type integer") or 22003 (out of range). Both refuse the statement before it runs; only the
+ * code differs.
  */
 export const TEXT_VALUE_FOR_NUMERIC_PARAMETER = {
   id: "text-value-for-numeric-parameter",
-  ruling:
-    "found by the CTAS writer-turn generator 2026-12-01; reported to the lead, not changed here",
+  ruling: "known bug (lead 2026-12-02): filed for a separate fix; not an accepted divergence",
   authority:
     "PostgreSQL: parameters arrive as text and a numeric input function refuses an invalid one with 22P02; observed in PGlite",
 } as const;
 
 /**
- * Found by the CREATE TABLE AS writer-turn generator (#87 r3, 2026-12-01), not changed by it:
+ * KNOWN BUG, not an accepted divergence (lead, 2026-12-02: already filed for a separate fix; the
+ * matcher stays until then). Found by the CREATE TABLE AS writer-turn generator (#87 r3):
  * `real + integer` is typed real here; PostgreSQL resolves it to `float4 + float8` (the integer
  * takes its preferred float type) and types it double precision. The values agree on the tested
  * inputs; a copied column's declared type differs.
  */
 export const REAL_INTEGER_ARITHMETIC_IS_REAL = {
   id: "real-integer-arithmetic-is-real",
-  ruling:
-    "found by the CTAS writer-turn generator 2026-12-01; reported to the lead, not changed here",
+  ruling: "known bug (lead 2026-12-02): filed for a separate fix; not an accepted divergence",
   authority:
     "PostgreSQL operator resolution: real + integer is float4pl after casting the integer to float8, result double precision; observed in PGlite",
 } as const;
@@ -696,12 +697,14 @@ export const REAL_INTEGER_ARITHMETIC_IS_REAL = {
  * before it waits for the writer turn. A copy whose plan fails there (a column the holder is
  * renaming into existence, or an operator over the column's old type) is refused at once with that
  * plan's code. PostgreSQL analyses it after taking its locks, behind the holder, and runs it on the
- * holder's catalog. The writer-turn rule (#69 r9) covers a write once it waits.
+ * holder's catalog. The writer-turn rule (#69 r9) covers a write once it waits. Under #69 r10's
+ * rule a waiting statement decides its answers on its turn, so such a copy should wait and plan
+ * again (lead, 2026-12-02): registered until #69 merges, then CTAS aligns with it.
  */
 export const COPY_PLANNED_BEFORE_THE_TURN = {
   id: "copy-planned-before-the-turn",
   ruling:
-    "found by the CTAS writer-turn generator 2026-12-01; reported to the lead, not changed here",
+    "registered until #69 merges (r10: a waiting statement decides on its turn); then CTAS waits and re-plans (lead 2026-12-02)",
   authority:
     "PostgreSQL: parse analysis takes AccessShareLock on the source, which waits for the holder's AccessExclusiveLock; observed in PGlite serial order",
 } as const;

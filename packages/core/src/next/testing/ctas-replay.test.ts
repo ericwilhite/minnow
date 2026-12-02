@@ -130,3 +130,92 @@ for (const restart of [false, true])
       await db.close();
     }
   });
+
+/** The `done` or `error` replies to `seq`, in order. */
+function answers(c: ReturnType<typeof raw>, seq: number) {
+  return c.replies.filter(
+    (message) =>
+      (message.t === "done" || message.t === "error") && "seq" in message && message.seq === seq,
+  );
+}
+
+it("a resend of a request refused during analysis is refused again, after the schema changed", async () => {
+  // #87 r2 review: refused with 42703, then `i` was added: the resend ran and committed the copy.
+  const db = await setup();
+  try {
+    await db.client.query("CREATE TABLE src (v INT)");
+    await db.client.query("INSERT INTO src VALUES (0)");
+    const c = raw(db.server);
+    const request = c.statement(1, "CREATE TABLE x AS SELECT i FROM src");
+    c.deliver(request);
+    const first = await c.reply(1);
+    expect(first.t).toBe("error");
+    expect(JSON.stringify(first), "refused with 42703").toContain("42703");
+    await db.client.query("ALTER TABLE src ADD COLUMN i INT DEFAULT 7");
+    c.deliver({ ...request, retry: true });
+    await until(() => answers(c, 1).length === 2);
+    expect(answers(c, 1)[1], "the original refusal").toMatchObject({ t: "error" });
+    await expect(db.client.query("SELECT * FROM x"), "no copy").rejects.toMatchObject({
+      sqlState: "42P01",
+    });
+  } finally {
+    await db.close();
+  }
+});
+
+it("a resent copy run from a prepared handle replays its original tag", async () => {
+  const db = await setup();
+  try {
+    const c = raw(db.server);
+    const prepare = {
+      ...c.statement(1, ""),
+      t: "prepare",
+      id: 1,
+      text: "CREATE TABLE x AS SELECT 7 AS i",
+    };
+    c.deliver(prepare);
+    expect(await c.reply(1)).toMatchObject({ t: "prepared" });
+    const run = c.statement(2, null as unknown as string, [], { prepared: 1, text: null });
+    c.deliver(run);
+    const first = await c.reply(2);
+    expect(first).toMatchObject({ t: "done", summary: { command: "SELECT", rowCount: 1 } });
+    c.deliver({ ...run, retry: true });
+    await until(() => answers(c, 2).length === 2);
+    expect(answers(c, 2)[1], "the original answer").toMatchObject({
+      summary: {
+        command: "SELECT",
+        rowCount: 1,
+        replayed: true,
+        lsn: (first as { summary: { lsn: number | null } }).summary.lsn,
+      },
+    });
+    expect((await db.client.query("SELECT * FROM x")).rows(), "one copy").toEqual([[7]]);
+  } finally {
+    await db.close();
+  }
+});
+
+it("a copy resent inside its transaction replays its own count", async () => {
+  const db = await setup();
+  try {
+    const c = raw(db.server);
+    c.deliver(c.statement(1, "BEGIN", [], { session: 1 }));
+    expect(await c.reply(1)).toMatchObject({ t: "done" });
+    const copy = c.statement(2, "CREATE TABLE x AS SELECT 7 AS i", [], { session: 1 });
+    c.deliver(copy);
+    expect(await c.reply(2)).toMatchObject({
+      t: "done",
+      summary: { command: "SELECT", rowCount: 1 },
+    });
+    c.deliver({ ...copy, retry: true });
+    await until(() => answers(c, 2).length === 2);
+    expect(answers(c, 2)[1], "the original answer").toMatchObject({
+      summary: { command: "SELECT", rowCount: 1, replayed: true },
+    });
+    c.deliver(c.statement(3, "COMMIT", [], { session: 1 }));
+    expect(await c.reply(3)).toMatchObject({ t: "done" });
+    expect((await db.client.query("SELECT * FROM x")).rows(), "one copy").toEqual([[7]]);
+  } finally {
+    await db.close();
+  }
+});
