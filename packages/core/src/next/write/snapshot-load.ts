@@ -237,6 +237,7 @@ class NativeTable {
       schemaVersion: this.def.schemaVersion,
       nextRowId: this.rows + 1,
       flushedThroughLsn: lsn,
+      truncatedThroughLsn: 0,
       liveRowCount: this.rows,
       groups,
       groupCount: this.groups,

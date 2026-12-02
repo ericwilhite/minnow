@@ -12658,6 +12658,9 @@ export const MAINTENANCE_CUT_DDL_REACH = [
   "stage owner truncated",
   "stage sibling truncated",
   "stage owner truncate rolled back",
+  "merge cut at a truncate's durability",
+  "power loss at a truncate's durability",
+  "stage rolled back, then installed under an open truncate",
   "reopened",
 ] as const;
 
@@ -12694,6 +12697,10 @@ export const TRUNCATE_STORAGE_REACH = [
   "staged rows in a truncating transaction",
   "flushed",
   "reopened after a truncate",
+  "power loss after a truncate",
+  "index build pending elsewhere",
+  "reopened with staging past the global LSN",
+  "power loss with staging past the global LSN",
 ] as const;
 
 /** Quiet index eligibility belongs to the same synchronous observation as its root cut. */

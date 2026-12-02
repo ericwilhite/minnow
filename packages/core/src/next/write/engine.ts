@@ -370,7 +370,10 @@ interface TableState {
    * flushed, merged or staged, so no root carries an uncommitted or undurable truncate.
    */
   pendingTruncate: TableState | null;
-  /** The LSN of the committed TRUNCATE that made this state (null for any other state). */
+  /**
+   * The LSN of the committed TRUNCATE that made this state (null for any other state), loaded from
+   * and carried by its root entry (`TableRoot.truncatedThroughLsn`).
+   */
   truncatedLsn: number | null;
   /**
    * The table's storage generation: unique to this state within the write path (a TRUNCATE's
@@ -1355,7 +1358,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           pages,
           metadataBytes,
           pendingTruncate: null,
-          truncatedLsn: null,
+          truncatedLsn: table.truncatedThroughLsn === 0 ? null : table.truncatedThroughLsn,
           generation,
           successor: null,
         };
@@ -1710,12 +1713,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /**
    * Replay of TRUNCATE at `lsn`: the table's rows so far are replaced by an empty state, unless
-   * its root already reflects the truncate (its checkpoint covers `lsn`). The replaced root's
-   * extents are retired by the next root, which carries the empty table.
+   * its root entry is that storage or a later one (`TableRoot.truncatedThroughLsn` ≥ `lsn`). The
+   * checkpoint cannot decide it: the new storage's is `lsn` − 1 until it flushes (#88 r2 review
+   * P1: replay truncated a root's staged rows again, and their commit found no staging). The
+   * replaced root's extents are retired by the next root, which carries the empty table.
    */
   #replayTruncate(tableId: number, lsn: number): void {
     const replaced = this.#tables.get(tableId);
-    if (replaced === undefined || replaced.flushedThroughLsn >= lsn) return;
+    if (replaced === undefined || (replaced.truncatedLsn ?? 0) >= lsn) return;
     this.truncateTableState(tableId, PENDING_BASE);
     const state = need(this.#tables.get(tableId));
     state.pendingTruncate = null;
@@ -2448,11 +2453,22 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#scheduleFlush();
   }
 
-  /** Every committed TRUNCATE whose LSN is durable, finalized now (a recycle's cut covers it). */
+  /**
+   * Every committed TRUNCATE whose LSN is durable, finalized now (a root's cut covers it). One may
+   * lie under a younger transaction's open truncate of the same table: the chain is walked, and
+   * finalizing the youngest durable one finalizes those before it.
+   */
   #finalizeDurableTruncates(): void {
-    for (const state of this.#tables.values())
-      if (state.truncatedLsn !== null && state.truncatedLsn <= this.durableLsn)
-        this.#finalizeTruncate(state);
+    for (const head of this.#tables.values())
+      for (let state: TableState | null = head; state !== null; state = state.pendingTruncate)
+        if (
+          state.pendingTruncate !== null &&
+          state.truncatedLsn !== null &&
+          state.truncatedLsn <= this.durableLsn
+        ) {
+          this.#finalizeTruncate(state);
+          break;
+        }
   }
 
   /**
@@ -5502,6 +5518,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         schemaVersion: def.schemaVersion,
         nextRowId,
         flushedThroughLsn: through,
+        truncatedThroughLsn: state.truncatedLsn ?? 0,
         liveRowCount,
         groups: directory,
         groupCount: groups.count,
@@ -6010,7 +6027,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
             })),
           };
         }
-        const base = state.root ?? emptyTableRoot(def, state.nextRowId, state.flushedThroughLsn);
+        const base =
+          state.root ??
+          emptyTableRoot(def, state.nextRowId, state.flushedThroughLsn, state.truncatedLsn ?? 0);
         let end = 0;
         for (const memtable of memtables) end = Math.max(end, memtable.rowIdEnd);
         const others = base.staged.filter((staged) => staged.transaction !== id);
@@ -6397,10 +6416,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
   }
 
-  /** Drops `id`'s staging after its transaction rolled back (or failed before its frame). */
+  /**
+   * Drops `id`'s staging after its transaction rolled back (or failed before its frame). A state a
+   * pending TRUNCATE replaced is searched too: a stage installs into its cut's committed state, and
+   * a rollback of that truncate would bring the staging back (#88 r3: found by the generator).
+   */
   #dropStaging(id: number): void {
     const drops: Array<{ state: TableState; staging: Staging }> = [];
-    for (const state of this.#tables.values()) {
+    for (const state of this.#ownedStates()) {
       const staging = state.stagings.get(id);
       if (staging === undefined) continue;
       state.stagings.delete(id);
@@ -6727,7 +6750,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               state.tableId,
               this.#madeFrom(state, {
                 ...(state.root === null
-                  ? emptyTableRoot(atCut, state.nextRowId, cut)
+                  ? emptyTableRoot(atCut, state.nextRowId, cut, state.truncatedLsn ?? 0)
                   : withCatalogIndexes(state.root, atCut, true)),
                 flushedThroughLsn: cut,
               }),
@@ -7596,6 +7619,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     await this.#stagePendingRetirements(publication);
     if (this.#rootSelectionBoundary !== null)
       await this.#rootSelectionBoundary("before", publication.kind);
+    // A TRUNCATE the cut's durable LSN covers is the table's committed state at this cut, though
+    // its durability waiter may not have run yet (the appender publishes the LSN, then settles
+    // waiters): else a root claiming its LSN carries the storage it replaced, and a power loss
+    // brings the rows back (#88 r2 review P1). Before admission, so a product of that storage
+    // declines.
+    this.#finalizeDurableTruncates();
     const globalLsn = this.#rootLsn(changed);
     if (!this.#cutAdmits(changed, globalLsn) || (admits !== null && !admits(globalLsn))) {
       this.maintenance.rootCutsDeclined += 1;
@@ -7779,7 +7808,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         const kept = this.#root.tables.find((previous) => previous.tableId === def.id);
         entryGenerations.set(def.id, this.#rootGenerations.get(def.id) ?? 0);
         if (kept !== undefined) tables.push(withCatalogIndexes(kept, def, true));
-        else tables.push(emptyTableRoot(def, 1, globalLsn));
+        else tables.push(emptyTableRoot(def, 1, globalLsn, 0));
         continue;
       }
       // First root to include the table: an empty group directory (nothing written).
@@ -7788,6 +7817,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         def,
         state.nextRowId,
         Math.max(state.flushedThroughLsn, settles ?? 0),
+        state.truncatedLsn ?? 0,
       );
       tables.push(root);
     }
@@ -8122,13 +8152,22 @@ function retireOnce(retired: ExtentRef[], extents: readonly ExtentRef[]): void {
     }
 }
 
-/** A table's root with nothing written: an empty group directory and no runs. */
-function emptyTableRoot(def: TableDef, nextRowId: number, flushedThroughLsn: number): TableRoot {
+/**
+ * A table's root with nothing written: an empty group directory and no runs, in the storage the
+ * TRUNCATE at `truncatedThroughLsn` made (0: none).
+ */
+function emptyTableRoot(
+  def: TableDef,
+  nextRowId: number,
+  flushedThroughLsn: number,
+  truncatedThroughLsn: number,
+): TableRoot {
   return {
     tableId: def.id,
     schemaVersion: def.schemaVersion,
     nextRowId,
     flushedThroughLsn,
+    truncatedThroughLsn,
     liveRowCount: 0,
     groups: EMPTY_DIRECTORY,
     groupCount: 0,

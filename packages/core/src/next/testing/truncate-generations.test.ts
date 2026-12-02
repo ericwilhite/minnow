@@ -12,7 +12,8 @@
  * after a mutation); PostgreSQL 18 TRUNCATE (transactional, a referenced table needs its
  * referencing table in the same command, 0A000); access/write-path.ts (the planning summary is of
  * the committed table; an acknowledged commit survives, and no root carries a truncate before it
- * is durable).
+ * is durable; foreign-key checks run after every row of the statement is written, against its
+ * final rows).
  */
 import { expect, it, vi } from "vitest";
 import type { Snapshot } from "../access/snapshot.js";
@@ -252,6 +253,74 @@ it("after a refused end, a truncating statement can only roll back", async () =>
     await h.close();
   }
 });
+
+/**
+ * #88 r2 review P3: a statement's foreign-key checks run against its final rows (access/modify.ts
+ * "after every row of the statement is written"; PostgreSQL's RI check skips a row no longer
+ * live). A child row the statement truncated away is not checked; one written after is.
+ */
+for (const [variant, pid, truncated, refused] of [
+  ["an orphan child, then the child truncated", 99, ["child"], false],
+  ["a valid child, then parent and child truncated", 5, ["parent", "child"], false],
+  ["the child truncated, then an orphan child", 99, ["child"], true],
+] as const)
+  it(`a truncate's foreign-key checks follow the statement's final rows: ${variant}`, async () => {
+    const h = new Harness();
+    try {
+      const path = await h.open();
+      const parent = await create(path, "parent");
+      let child = 0;
+      await autocommit(path, async (st) => {
+        child =
+          (
+            await st.changeCatalog({
+              kind: "createTable",
+              table: tableInput("child", [column("id", INT, false), column("pid", INT)], {
+                foreignKeys: [
+                  {
+                    name: "child_parent",
+                    columns: [1],
+                    parentTableId: parent,
+                    parentIndexId: path.catalog.table(parent)?.primaryKey ?? 0,
+                    onDelete: "noAction",
+                    enforced: true,
+                  },
+                ],
+              } as never),
+            })
+          ).id ?? 0;
+      });
+      await autocommit(path, (st) => insert(st, parent, [5]));
+      const ids = { parent, child };
+      const tx = await path.begin();
+      try {
+        const st = tx.statement({ rules });
+        const orphan = () => st.table(child).insert(batch(ints([1]), ints([pid])), null);
+        if (!refused) await orphan();
+        for (const name of truncated) await truncate(st, ids[name]);
+        if (refused) await orphan();
+        if (refused) {
+          await expect(st.end()).rejects.toMatchObject({ sqlState: "23503" });
+          st.rollback();
+          return;
+        }
+        await st.end();
+        await (
+          await tx.commit(null)
+        ).durable;
+      } finally {
+        tx.rollback();
+      }
+      const view = path.pin();
+      try {
+        expect(await rowsOf(view, child), "the child is empty").toEqual([]);
+      } finally {
+        view.release();
+      }
+    } finally {
+      await h.close();
+    }
+  });
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;

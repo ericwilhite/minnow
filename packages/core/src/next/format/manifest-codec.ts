@@ -1101,6 +1101,7 @@ function writeTable(out: RefWriter, table: TableRoot): void {
   body.uint(table.schemaVersion);
   body.uint(table.nextRowId);
   body.uint(table.flushedThroughLsn);
+  body.uint(table.truncatedThroughLsn);
   body.uint(table.liveRowCount);
   out.blob(table.groups);
   body.uint(table.groupCount);
@@ -1129,6 +1130,9 @@ function readTable(refs: RefReader): TableRoot {
   const schemaVersion = reader.uint();
   const nextRowId = reader.uint();
   const flushedThroughLsn = reader.uint();
+  const truncatedThroughLsn = reader.uint();
+  // A TRUNCATE at L checkpoints its new storage at L − 1 or later.
+  valid(truncatedThroughLsn <= flushedThroughLsn + 1, "A table root truncated past its checkpoint");
   const liveRowCount = reader.uint();
   const groups = refs.blob();
   const groupCount = reader.uint();
@@ -1155,6 +1159,7 @@ function readTable(refs: RefReader): TableRoot {
     schemaVersion,
     nextRowId,
     flushedThroughLsn,
+    truncatedThroughLsn,
     liveRowCount,
     groups,
     groupCount,

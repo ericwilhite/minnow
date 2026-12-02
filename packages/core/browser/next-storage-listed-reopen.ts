@@ -122,6 +122,7 @@ export async function buildListedReopenSpace(
             schemaVersion: 1,
             nextRowId: end + 1,
             flushedThroughLsn: 0,
+            truncatedThroughLsn: 0,
             liveRowCount: end,
             groups: directory.ref,
             groupCount: end,

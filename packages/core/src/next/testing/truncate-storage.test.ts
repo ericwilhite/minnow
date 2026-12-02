@@ -12,13 +12,17 @@
  *
  * Generated: units (autocommit, or a transaction that commits, rolls back, or rolls back to a
  * savepoint taken mid-way) of statements (inserts, truncates of any subset of a parent, a child
- * whose enforced foreign key references the parent, and a lone table), with flushes and reopens
- * between, and a reader pinned before each unit. Rows match the model after every unit, for the
- * pinned reader, and after a reopen; storage audits clean and memory returns at close.
+ * whose enforced foreign key references the parent, and a lone table), with flushes, reopens and
+ * power losses between, and a reader pinned before each unit. Before a unit, an index may be built
+ * on another table whose rows have not flushed: until they do, every root's global LSN stays below
+ * the build, so roots carry tables truncated after it (#88 r2 review P1: replay truncated such a
+ * root's staged rows again, and their commit found no staging). Rows match the model after every
+ * unit, for the pinned reader, after a reopen and after a power loss; storage audits clean and
+ * memory returns at close.
  */
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { createReach, TRUNCATE_STORAGE_REACH } from "../../testing/reach.js";
+import { createReach, type Reach, TRUNCATE_STORAGE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import type { WritePathImpl } from "../write/engine.js";
@@ -29,6 +33,7 @@ import {
   Harness,
   INT,
   ints,
+  powerLossImage,
   rowsOf,
   rules,
   tableInput,
@@ -68,14 +73,98 @@ const statementArb = fc.oneof(
   }),
 );
 const unitArb = fc.record({
+  /** Before the unit: a row into `aside`, then an index on it, built while that row is unflushed. */
+  build: fc.boolean(),
   statements: fc.array(statementArb, { minLength: 1, maxLength: 4 }),
   mode: fc.constantFrom("autocommit", "commit", "rollback", "savepoint"),
-  after: fc.constantFrom("none", "flush", "reopen"),
+  /**
+   * Weighted to "none": a truncate a later transaction's staged commit follows, before anything
+   * flushes the pending build, is the shape the staging-past-the-global-LSN states need.
+   */
+  after: fc.oneof(
+    { arbitrary: fc.constant("none" as const), weight: 3 },
+    { arbitrary: fc.constant("flush" as const), weight: 1 },
+    { arbitrary: fc.constant("reopen" as const), weight: 2 },
+    { arbitrary: fc.constant("power loss" as const), weight: 2 },
+  ),
 });
-const caseArb = fc.record({
+const anyCase = fc.record({
   memtableRows: fc.constantFrom(4, 64),
   units: fc.array(unitArb, { minLength: 2, maxLength: 7 }),
 });
+type Case = typeof anyCase extends fc.Arbitrary<infer T> ? T : never;
+type Unit = Case["units"][number];
+
+/**
+ * Most histories are drawn from everything; the rest start with a rare shape and stay random in
+ * what follows, so each committed seed's random runs reach every state on their own (#86 r4
+ * review: a reach met only by pinned examples leaves the generator dimension unguarded).
+ */
+const caseArb: fc.Arbitrary<Case> = fc.oneof(
+  { weight: 3, arbitrary: anyCase },
+  // A truncate while another table's index build is pending, then a transaction that stages rows
+  // of the truncated table and commits, then a reopen or a power loss (#88 r2 review P1).
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        anyCase,
+        fc.constantFrom("lone" as const, "parent" as const),
+        fc.constantFrom("autocommit" as const, "commit" as const),
+        fc.integer({ min: 9, max: 12 }),
+        fc.integer({ min: 1, max: 4 }),
+        fc.constantFrom("reopen" as const, "power loss" as const),
+      )
+      .map(([c, table, mode, rows, more, after]): Case => {
+        // The table has flushed rows, so its truncate replaces stored storage.
+        const flushed: Unit = {
+          build: false,
+          statements: [{ kind: "insert", table, rows: 1 }],
+          mode: "autocommit",
+          after: "flush",
+        };
+        const truncate: Unit = {
+          build: true,
+          statements: [{ kind: "truncate", tables: [table] }],
+          mode,
+          after: "none",
+        };
+        const stage: Unit = {
+          build: false,
+          statements: [
+            { kind: "insert", table, rows },
+            { kind: "insert", table, rows: more },
+          ],
+          mode: "commit",
+          after,
+        };
+        return { memtableRows: 4, units: [flushed, truncate, stage, ...c.units.slice(0, 3)] };
+      }),
+  },
+  // A transaction that stages rows, then truncates their table.
+  {
+    weight: 1,
+    arbitrary: fc
+      .tuple(
+        anyCase,
+        fc.constantFrom("lone" as const, "parent" as const),
+        fc.integer({ min: 5, max: 12 }),
+        fc.constantFrom("commit" as const, "rollback" as const, "savepoint" as const),
+      )
+      .map(([c, table, rows, mode]): Case => {
+        const unit: Unit = {
+          build: false,
+          statements: [
+            { kind: "insert", table, rows },
+            { kind: "truncate", tables: [table] },
+          ],
+          mode,
+          after: c.units[0]?.after ?? "none",
+        };
+        return { memtableRows: 4, units: [unit, ...c.units.slice(0, 4)] };
+      }),
+  },
+);
 
 async function keys(path: WritePathImpl, ids: Record<Name, number>): Promise<Model> {
   const view = path.pin();
@@ -93,199 +182,294 @@ async function read(view: ReturnType<WritePathImpl["pin"]>, ids: Record<Name, nu
   return out;
 }
 
+/** The rows of `aside`, the table whose index builds hold the global LSN back. */
+async function asideRows(path: WritePathImpl, aside: number): Promise<number[]> {
+  const view = path.pin();
+  try {
+    return (await rowsOf(view, aside)).map((row) => Number(row[0])).sort((a, b) => a - b);
+  } finally {
+    view.release();
+  }
+}
+
+/**
+ * Whether the installed root stages rows in the storage a TRUNCATE made (its entry is that
+ * truncate's, `truncatedAt`: each table's last committed one) while its global LSN does not cover
+ * the truncate: replay starts before it and must leave that storage, staging included.
+ */
+function stagedPastGlobal(
+  path: WritePathImpl,
+  ids: Record<Name, number>,
+  truncatedAt: ReadonlyMap<Name, number>,
+): boolean {
+  const root = path.state().root;
+  return NAMES.some((name) => {
+    const lsn = truncatedAt.get(name);
+    const entry = root.tables.find((table) => table.tableId === ids[name]);
+    return (
+      lsn !== undefined &&
+      root.globalLsn < lsn &&
+      entry !== undefined &&
+      entry.truncatedThroughLsn >= lsn &&
+      entry.staged.length > 0
+    );
+  });
+}
+
 const sorted = (model: Model): Model =>
   Object.fromEntries(NAMES.map((name) => [name, [...model[name]].sort((a, b) => a - b)])) as Model;
 const clone = (model: Model): Model =>
   Object.fromEntries(NAMES.map((name) => [name, [...model[name]]])) as Model;
 
-for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
-  it(`TRUNCATE replaces a table's storage transactionally (seed ${String(seed)})`, async () => {
-    const reach = createReach("truncate storage", TRUNCATE_STORAGE_REACH);
-    await fc.assert(
-      fc.asyncProperty(caseArb, async (c) => {
-        reach.beginHistory();
-        const h = new Harness("strict", "sim", c.memtableRows);
-        let path = await h.open();
-        let next = 1;
+/** One generated or pinned history; `reach` counts the states it enters. */
+async function history(c: Case, reach: Reach<(typeof TRUNCATE_STORAGE_REACH)[number]>) {
+  reach.beginHistory();
+  const h = new Harness("strict", "sim", c.memtableRows);
+  let path = await h.open();
+  let next = 1;
+  try {
+    const ids = {} as Record<Name, number>;
+    for (const name of NAMES)
+      await autocommit(path, async (st) => {
+        const parentId = ids.parent;
+        const table =
+          name === "child"
+            ? tableInput("child", [column("id", INT, false), column("pid", INT)], {
+                foreignKeys: [
+                  {
+                    name: "child_parent",
+                    columns: [1],
+                    parentTableId: parentId,
+                    parentIndexId: path.catalog.table(parentId)?.primaryKey ?? 0,
+                    onDelete: "noAction",
+                    enforced: true,
+                  },
+                ],
+              } as never)
+            : tableInput(name, [column("id", INT, false), column("v", INT)]);
+        ids[name] = (await st.changeCatalog({ kind: "createTable", table })).id ?? 0;
+      });
+    let aside = 0;
+    await autocommit(path, async (st) => {
+      const table = tableInput("aside", [column("id", INT, false), column("v", INT)]);
+      aside = (await st.changeCatalog({ kind: "createTable", table })).id ?? 0;
+    });
+    const asideModel: number[] = [];
+    let model: Model = { parent: [], child: [], lone: [] };
+    /** Each table's last committed TRUNCATE (its LSN). */
+    const truncatedAt = new Map<Name, number>();
+    for (const [u, unit] of c.units.entries()) {
+      if (unit.build) {
+        const key = next++;
+        await autocommit(path, (st) =>
+          st.table(aside).insert(batch(ints([key]), ints([key])), null),
+        );
+        asideModel.push(key);
+        await autocommit(path, async (st) => {
+          await st.changeCatalog({
+            kind: "createIndex",
+            index: {
+              name: `aside_v${String(u)}`,
+              tableId: aside,
+              columnIds: [path.catalog.table(aside)?.columns[1]?.id ?? 0],
+              unique: false,
+              role: "secondary",
+            },
+          });
+        });
+      }
+      const pinned = path.pin();
+      const seen = sorted(model);
+      const working = clone(model);
+      const tx = unit.mode === "autocommit" ? null : await path.begin();
+      let savepointModel: Model | null = null;
+      let savepoint: ReturnType<NonNullable<typeof tx>["savepoint"]> | null = null;
+      let truncated = false;
+      /** Tables this unit truncated, and those as of its savepoint. */
+      let truncating = new Set<Name>();
+      let savepointTruncating: Set<Name> | null = null;
+      const exact = {
+        /** A truncate succeeded after the savepoint was taken (ROLLBACK TO undoes it). */
+        afterSavepoint: false,
+        /** A truncate discarded this transaction's staged rows of a table it truncated. */
+        discardedStaging: false,
+      };
+      for (const [k, statement] of unit.statements.entries()) {
+        if (
+          tx !== null &&
+          unit.mode === "savepoint" &&
+          k === Math.floor(unit.statements.length / 2)
+        ) {
+          savepoint = tx.savepoint();
+          savepointModel = clone(working);
+          savepointTruncating = new Set(truncating);
+        }
+        const run = async (st: Statement) => {
+          if (statement.kind === "insert") {
+            const parents = working.parent;
+            if (statement.table === "child" && parents.length === 0) return "skipped";
+            const rows = Array.from({ length: statement.rows }, () => next++);
+            const second =
+              statement.table === "child"
+                ? rows.map((_, r) => parents[r % parents.length] ?? 0)
+                : rows;
+            await st.table(ids[statement.table]).insert(batch(ints(rows), ints(second)), null);
+            return () => working[statement.table].push(...rows);
+          }
+          const staged =
+            tx !== null && statement.tables.some((name) => stagedPending(path, ids[name]));
+          for (const name of statement.tables)
+            await st.changeCatalog({ kind: "truncateTable", tableId: ids[name] });
+          return () => {
+            for (const name of statement.tables) {
+              working[name] = [];
+              truncating.add(name);
+            }
+            if (staged) exact.discardedStaging = true;
+            if (savepoint !== null) exact.afterSavepoint = true;
+          };
+        };
+        const apply = async (st: Statement) => {
+          const result = await run(st);
+          await st.end();
+          return result;
+        };
+        // A truncate of the parent without the child is refused, and the statement undone.
+        const refuses =
+          statement.kind === "truncate" &&
+          statement.tables.includes("parent") &&
+          !statement.tables.includes("child");
+        let outcome: unknown;
         try {
-          const ids = {} as Record<Name, number>;
-          for (const name of NAMES)
-            await autocommit(path, async (st) => {
-              const parentId = ids.parent;
-              const table =
-                name === "child"
-                  ? tableInput("child", [column("id", INT, false), column("pid", INT)], {
-                      foreignKeys: [
-                        {
-                          name: "child_parent",
-                          columns: [1],
-                          parentTableId: parentId,
-                          parentIndexId: path.catalog.table(parentId)?.primaryKey ?? 0,
-                          onDelete: "noAction",
-                          enforced: true,
-                        },
-                      ],
-                    } as never)
-                  : tableInput(name, [column("id", INT, false), column("v", INT)]);
-              ids[name] = (await st.changeCatalog({ kind: "createTable", table })).id ?? 0;
+          if (tx === null) {
+            let result: unknown;
+            const lsn = await autocommit(path, async (st) => {
+              result = await run(st);
             });
-          let model: Model = { parent: [], child: [], lone: [] };
-          for (const unit of c.units) {
-            const pinned = path.pin();
-            const seen = sorted(model);
-            const working = clone(model);
-            const tx = unit.mode === "autocommit" ? null : await path.begin();
-            let savepointModel: Model | null = null;
-            let savepoint: ReturnType<NonNullable<typeof tx>["savepoint"]> | null = null;
-            let truncated = false;
-            const exact = {
-              /** A truncate succeeded after the savepoint was taken (ROLLBACK TO undoes it). */
-              afterSavepoint: false,
-              /** A truncate discarded this transaction's staged rows of a table it truncated. */
-              discardedStaging: false,
-            };
-            for (const [k, statement] of unit.statements.entries()) {
-              if (
-                tx !== null &&
-                unit.mode === "savepoint" &&
-                k === Math.floor(unit.statements.length / 2)
-              ) {
-                savepoint = tx.savepoint();
-                savepointModel = clone(working);
-              }
-              const run = async (st: Statement) => {
-                if (statement.kind === "insert") {
-                  const parents = working.parent;
-                  if (statement.table === "child" && parents.length === 0) return "skipped";
-                  const rows = Array.from({ length: statement.rows }, () => next++);
-                  const second =
-                    statement.table === "child"
-                      ? rows.map((_, r) => parents[r % parents.length] ?? 0)
-                      : rows;
-                  await st
-                    .table(ids[statement.table])
-                    .insert(batch(ints(rows), ints(second)), null);
-                  return () => working[statement.table].push(...rows);
-                }
-                const staged =
-                  tx !== null && statement.tables.some((name) => stagedPending(path, ids[name]));
-                for (const name of statement.tables)
-                  await st.changeCatalog({ kind: "truncateTable", tableId: ids[name] });
-                return () => {
-                  for (const name of statement.tables) working[name] = [];
-                  if (staged) exact.discardedStaging = true;
-                  if (savepoint !== null) exact.afterSavepoint = true;
-                };
-              };
-              const apply = async (st: Statement) => {
-                const result = await run(st);
-                await st.end();
-                return result;
-              };
-              // A truncate of the parent without the child is refused, and the statement undone.
-              const refuses =
-                statement.kind === "truncate" &&
-                statement.tables.includes("parent") &&
-                !statement.tables.includes("child");
-              let outcome: unknown;
-              try {
-                if (tx === null) {
-                  let result: unknown;
-                  await autocommit(path, async (st) => {
-                    result = await run(st);
-                  });
-                  outcome = result;
-                } else {
-                  const st = tx.statement({ rules });
-                  try {
-                    outcome = await apply(st);
-                  } catch (error) {
-                    st.rollback();
-                    throw error;
-                  }
-                }
-              } catch (error) {
-                expect(refuses, `unexpected refusal ${String(error)}`).toBe(true);
-                expect(error).toMatchObject({ sqlState: "0A000" });
-                reach.reach("foreign key refusal");
-                continue;
-              }
-              expect(refuses, "a parent truncated without its child is refused").toBe(false);
-              if (typeof outcome === "function") (outcome as () => void)();
-              if (statement.kind === "truncate") {
-                truncated = true;
-                if (statement.tables.includes("child") && statement.tables.includes("parent"))
-                  reach.reach("parent with child");
-                if (tx !== null) {
-                  // A reader pinned now holds the swapped state: it reads through the pending
-                  // truncate's link to the committed rows.
-                  const during = path.pin();
-                  expect(await read(during, ids), "a reader during the open truncate").toEqual(
-                    seen,
-                  );
-                  during.release();
-                  if (statement.tables.some((name) => seen[name].length > 0))
-                    reach.reach("reader during an open truncate");
-                }
-              }
-            }
-            if (tx !== null) {
-              // Inside its transaction, the transaction reads its own state.
-              const own = tx.statement({ rules });
-              expect(await read(own.current(), ids), "the transaction's own view").toEqual(
-                sorted(working),
-              );
-              await own.end();
-              if (unit.mode === "rollback") {
-                tx.rollback();
-                if (truncated) reach.reach("rolled back");
-              } else {
-                if (unit.mode === "savepoint" && savepoint !== null && savepointModel !== null) {
-                  tx.rollbackTo(savepoint);
-                  if (exact.afterSavepoint) reach.reach("savepoint undone");
-                  model = savepointModel;
-                } else model = working;
-                await (
-                  await tx.commit(null)
-                ).durable;
-                if (truncated) reach.reach("committed in a transaction");
-              }
-            } else {
-              model = working;
-              if (truncated) reach.reach("autocommit");
-            }
-            if (exact.discardedStaging) reach.reach("staged rows in a truncating transaction");
-            // A reader pinned before the unit still sees what it saw (the divergence by ruling).
-            expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
-            if (truncated && seen.parent.length + seen.child.length + seen.lone.length > 0)
-              reach.reach("older snapshot keeps rows");
-            pinned.release();
-            expect(await keys(path, ids), "rows after the unit").toEqual(sorted(model));
-            if (unit.after === "flush") {
-              await path.quiesce();
-              reach.reach("flushed");
-            } else if (unit.after === "reopen") {
-              path = await h.reopen();
-              expect(await keys(path, ids), "rows after a reopen").toEqual(sorted(model));
-              if (truncated) reach.reach("reopened after a truncate");
+            outcome = result;
+            if (statement.kind === "truncate")
+              for (const name of statement.tables) truncatedAt.set(name, lsn);
+          } else {
+            const st = tx.statement({ rules });
+            try {
+              outcome = await apply(st);
+            } catch (error) {
+              st.rollback();
+              throw error;
             }
           }
-          await path.quiesce();
-          await h.space.audit();
-          path = await h.reopen();
-          expect(await keys(path, ids), "rows at the end, reopened").toEqual(sorted(model));
-          await h.space.audit();
-        } finally {
-          await h.close();
+        } catch (error) {
+          expect(refuses, `unexpected refusal ${String(error)}`).toBe(true);
+          expect(error).toMatchObject({ sqlState: "0A000" });
+          reach.reach("foreign key refusal");
+          continue;
         }
-        expect(h.governor.usedBytes, "everything returned at close").toBe(0);
-      }),
-      { seed, numRuns: 24, examples: PINNED.map((c) => [c]) },
+        expect(refuses, "a parent truncated without its child is refused").toBe(false);
+        if (typeof outcome === "function") (outcome as () => void)();
+        if (statement.kind === "truncate") {
+          truncated = true;
+          if (statement.tables.includes("child") && statement.tables.includes("parent"))
+            reach.reach("parent with child");
+          if (tx !== null) {
+            // A reader pinned now holds the swapped state: it reads through the pending
+            // truncate's link to the committed rows.
+            const during = path.pin();
+            expect(await read(during, ids), "a reader during the open truncate").toEqual(seen);
+            during.release();
+            if (statement.tables.some((name) => seen[name].length > 0))
+              reach.reach("reader during an open truncate");
+          }
+        }
+      }
+      if (tx !== null) {
+        // Inside its transaction, the transaction reads its own state.
+        const own = tx.statement({ rules });
+        expect(await read(own.current(), ids), "the transaction's own view").toEqual(
+          sorted(working),
+        );
+        await own.end();
+        if (unit.mode === "rollback") {
+          tx.rollback();
+          if (truncated) reach.reach("rolled back");
+        } else {
+          if (unit.mode === "savepoint" && savepoint !== null && savepointModel !== null) {
+            tx.rollbackTo(savepoint);
+            if (exact.afterSavepoint) reach.reach("savepoint undone");
+            model = savepointModel;
+            truncating = savepointTruncating ?? new Set();
+          } else model = working;
+          const receipt = await tx.commit(null);
+          await receipt.durable;
+          for (const name of truncating) truncatedAt.set(name, receipt.lsn);
+          if (truncated) reach.reach("committed in a transaction");
+        }
+      } else {
+        model = working;
+        if (truncated) reach.reach("autocommit");
+      }
+      if (exact.discardedStaging) reach.reach("staged rows in a truncating transaction");
+      // A reader pinned before the unit still sees what it saw (the divergence by ruling).
+      expect(await read(pinned, ids), "the pinned reader").toEqual(seen);
+      if (truncated && seen.parent.length + seen.child.length + seen.lone.length > 0)
+        reach.reach("older snapshot keeps rows");
+      pinned.release();
+      expect(await keys(path, ids), "rows after the unit").toEqual(sorted(model));
+      if (unit.build && path.pendingIndexBuilds > 0) reach.reach("index build pending elsewhere");
+      const pastGlobal = stagedPastGlobal(path, ids, truncatedAt);
+      if (unit.after === "flush") {
+        await path.quiesce();
+        reach.reach("flushed");
+      } else if (unit.after === "reopen") {
+        path = await h.reopen();
+        expect(await keys(path, ids), "rows after a reopen").toEqual(sorted(model));
+        expect(await asideRows(path, aside), "aside after a reopen").toEqual(asideModel);
+        if (truncated) reach.reach("reopened after a truncate");
+        if (pastGlobal) reach.reach("reopened with staging past the global LSN");
+      } else if (unit.after === "power loss") {
+        // Every acknowledged commit is durable (strict): a power loss keeps the model.
+        const lost = new Harness("strict", "sim", c.memtableRows, powerLossImage(h.disk));
+        try {
+          const reopened = await lost.open();
+          expect(await keys(reopened, ids), "rows after a power loss").toEqual(sorted(model));
+          expect(await asideRows(reopened, aside), "aside after a power loss").toEqual(asideModel);
+          await reopened.quiesce();
+          await lost.space.audit();
+        } finally {
+          await lost.close();
+        }
+        expect(lost.governor.usedBytes, "the power-loss image returned everything").toBe(0);
+        if (truncated) reach.reach("power loss after a truncate");
+        if (pastGlobal) reach.reach("power loss with staging past the global LSN");
+      }
+    }
+    await path.quiesce();
+    await h.space.audit();
+    path = await h.reopen();
+    expect(await keys(path, ids), "rows at the end, reopened").toEqual(sorted(model));
+    expect(await asideRows(path, aside), "aside at the end, reopened").toEqual(asideModel);
+    await h.space.audit();
+  } finally {
+    await h.close();
+  }
+  expect(h.governor.usedBytes, "everything returned at close").toBe(0);
+}
+
+for (const seed of seedsFor("next-truncate-storage", [0x7c01, 0x7c02]))
+  it(`TRUNCATE replaces a table's storage transactionally (seed ${String(seed)})`, async () => {
+    // Random histories alone meet the reach; the pinned ones run in their own test (#86 r4
+    // review: a reach met only by pinned examples leaves the generator dimension unguarded).
+    const reach = createReach("truncate storage", TRUNCATE_STORAGE_REACH);
+    await fc.assert(
+      fc.asyncProperty(caseArb, (c) => history(c, reach)),
+      { seed, numRuns: 48 },
     );
     reach.assertReached();
   });
 
-type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
+it("TRUNCATE replaces a table's storage transactionally (the reviews' pinned histories)", async () => {
+  const reach = createReach("truncate storage, pinned", TRUNCATE_STORAGE_REACH);
+  for (const c of PINNED) await history(c, reach);
+});
 
 /**
  * The interactions whose credit is exact (#88 review: the savepoint and staging counters credited
@@ -297,6 +481,7 @@ const PINNED: Case[] = [
     memtableRows: 4,
     units: [
       {
+        build: false,
         statements: [
           { kind: "insert", table: "lone", rows: 12 },
           { kind: "truncate", tables: ["lone"] },
@@ -306,6 +491,7 @@ const PINNED: Case[] = [
         after: "reopen",
       },
       {
+        build: false,
         statements: [{ kind: "insert", table: "lone", rows: 2 }],
         mode: "autocommit",
         after: "flush",
@@ -316,11 +502,13 @@ const PINNED: Case[] = [
     memtableRows: 4,
     units: [
       {
+        build: false,
         statements: [{ kind: "insert", table: "lone", rows: 5 }],
         mode: "autocommit",
         after: "flush",
       },
       {
+        build: false,
         statements: [
           { kind: "insert", table: "lone", rows: 12 },
           { kind: "insert", table: "lone", rows: 1 },
@@ -332,6 +520,36 @@ const PINNED: Case[] = [
       },
     ],
   },
+  // #88 r2 review P1: an index build on another unflushed table holds the global LSN below a
+  // TRUNCATE; a later transaction's staged rows of the truncated table are in a durable root and
+  // commit. Recovery truncated them again ("Transaction 1 is not staged"), on a clean reopen and
+  // after a power loss alike.
+  ...(["reopen", "power loss"] as const).map((after): Case => ({
+    memtableRows: 4,
+    units: [
+      {
+        build: false,
+        statements: [{ kind: "insert", table: "lone", rows: 1 }],
+        mode: "autocommit",
+        after: "flush",
+      },
+      {
+        build: true,
+        statements: [{ kind: "truncate", tables: ["lone"] }],
+        mode: "autocommit",
+        after: "none",
+      },
+      {
+        build: false,
+        statements: [
+          { kind: "insert", table: "lone", rows: 12 },
+          { kind: "insert", table: "lone", rows: 4 },
+        ],
+        mode: "commit",
+        after,
+      },
+    ],
+  })),
 ];
 
 /**

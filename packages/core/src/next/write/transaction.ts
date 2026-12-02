@@ -1370,6 +1370,13 @@ export class StatementImpl implements Statement {
                   replaced,
                 });
                 (this.#truncated ??= new Set()).add(entry.tableId);
+                // The table's rows so far are gone, so their foreign-key checks go too: checks run
+                // against the statement's final rows (access/modify.ts; #88 r2 review P3). Rows
+                // written after the truncate add their own.
+                let kept = 0;
+                for (const check of this.childChecks)
+                  if (check.childTableId !== entry.tableId) this.childChecks[kept++] = check;
+                this.childChecks.length = kept;
               }
               if (entry.op === "createIndex") work.push(this.#backfill(entry.index));
             }

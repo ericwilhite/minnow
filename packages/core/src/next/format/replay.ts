@@ -58,6 +58,11 @@
  *   - createTable(id): id ≥ nextTableId; the table starts with flushedThroughLsn = L − 1, version 1.
  *   - alterTable(id, v): the table exists and v = version + 1.
  *   - dropTable(id): the table exists; rows replayed for it are discarded.
+ *   - truncateTable(id): replaces the table's rows replayed so far with empty storage, unless its
+ *     root entry is that storage or a later one (L ≤ T.truncatedThroughLsn). Not decided by the
+ *     checkpoint: the new storage is checkpointed at L − 1 until it flushes, as the storage it
+ *     replaced may be. Rows of the same transaction at L (written after the truncate) still
+ *     replay into the new storage (L > T.flushedThroughLsn).
  * - A row change of table T under version v applies iff T exists at that point of replay,
  *   L > T.flushedThroughLsn, and 1 ≤ v ≤ T's version at that point. An older v requires stable
  *   operand IDs (staged groups already have them); positional effects require equality. If T is absent

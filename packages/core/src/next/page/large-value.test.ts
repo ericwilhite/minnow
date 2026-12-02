@@ -599,6 +599,7 @@ describe("out-of-line values", () => {
           schemaVersion: 1,
           nextRowId: 3,
           flushedThroughLsn: 0,
+          truncatedThroughLsn: 0,
           liveRowCount: 2,
           groups: directory.ref,
           groupCount: 1,
