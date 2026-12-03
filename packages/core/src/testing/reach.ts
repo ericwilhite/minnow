@@ -1053,6 +1053,7 @@ export const STATEMENT_KIND_STATES = [
   "compiled rollback",
   "compiled savepoint",
   "compiled other",
+  "compiled behind a nested comment",
   "multi-statement",
   "refused by the front end",
   "compiled past a line comment ended by a carriage return",
@@ -14841,6 +14842,20 @@ export const REQUEST_OUTCOME_REACH = [
   "first answer refused",
   "by prepared handle",
   "by prepared handle, refused",
+  "update returning, matching no row",
+  "query refused while planned",
+  "resent after a power cut",
+] as const;
+
+/** next/write/request-records.test.ts (#91 r4 review P1). */
+export const REQUEST_RECORDS_REACH = [
+  "strict",
+  "relaxed",
+  "clean reopen",
+  "power cut",
+  "waited: queue pressure",
+  "waited: behind a streamed append",
+  "records of different bytes started together",
 ] as const;
 
 /**
@@ -14868,4 +14883,14 @@ export const TRANSACTION_END_IDENTITY_REACH = [
   "answered from the remembered end",
   "stale duplicate not answered",
   "later transaction kept open",
+  "comments: none",
+  "comments: block",
+  "comments: nested block",
+  "comments: line",
+  "comments: trailing",
+  "refused: none",
+  "refused: after a failed statement",
+  "refused: a second BEGIN",
+  "refused: an unplannable BEGIN",
+  "refused: a scoped BEGIN",
 ] as const;

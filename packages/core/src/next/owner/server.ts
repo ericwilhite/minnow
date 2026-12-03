@@ -70,6 +70,7 @@ import {
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
+import { classifyStatementText } from "./sequence.js";
 import { ledgerAction, ledgerIdentity, ledgerScope, type AnsweredRequest } from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
@@ -1246,7 +1247,13 @@ class Connection {
     planned: PlannedStatement | null,
     slot: SessionSlot,
   ): boolean {
-    const control = request.t === "statement" ? planned?.control : request.t;
+    const control =
+      request.t === "statement"
+        ? (planned?.control ??
+          (request.text !== null && classifyStatementText(request.text) === "begin"
+            ? "begin"
+            : null))
+        : request.t;
     if (control === "begin") {
       this.#naming.set(request.seq, {
         slot,
@@ -1258,7 +1265,9 @@ class Connection {
     if (control !== "commit" && control !== "rollback") return false;
     const named = request.transaction;
     if (named !== undefined && !slot.transaction.has(named)) {
-      const ended = this.#ended.get(`${String(slot.id)}:${String(named)}`);
+      const remembered = this.#ended.get(`${String(slot.id)}:${String(named)}`);
+      // Only a duplicate of that end (the same request) gets its answer.
+      const ended = remembered?.seq === request.seq ? remembered : undefined;
       const state = slot.engine?.transaction ?? "idle";
       if (ended !== undefined || state !== "idle") {
         this.#server.engine.ledger.settle(this.clientId, request.seq);
@@ -1295,8 +1304,8 @@ class Connection {
     const { slot } = naming;
     const open = (slot.engine?.transaction ?? "idle") !== "idle";
     if (naming.begins) {
-      if (message.t !== "done" || !open) return;
-      if (naming.opens) slot.transaction.clear();
+      if (!open) return;
+      if (naming.opens && message.t === "done") slot.transaction.clear();
       slot.transaction.add(message.seq);
       return;
     }
@@ -1413,7 +1422,18 @@ class Connection {
     const wantedRows =
       (request.t === "statement" && request.result.wantRows && returnsRows) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
-    if (wantedRows) {
+    let rows = 0;
+    for (const value of Object.values(counts)) rows += value;
+    // A modify's RETURNING returns the rows it changed, so one that changed none returned none:
+    // its answer is known, not lost (#91 r4 review: a resent no-op `UPDATE … RETURNING` answered
+    // CommittedWithoutResultError where its first answer was `UPDATE 0` with no rows).
+    const noneReturned =
+      wantedRows &&
+      rows === 0 &&
+      planned?.kind === "modify" &&
+      planned.columns.length > 0 &&
+      !(summary?.createTableAs ?? false);
+    if (wantedRows && !noneReturned) {
       this.post({
         t: "error",
         seq: request.seq,
@@ -1421,8 +1441,6 @@ class Connection {
       });
       return;
     }
-    let rows = 0;
-    for (const value of Object.values(counts)) rows += value;
     const command =
       (summary?.createTableAs === true ? summary.command : null) ??
       planned?.lowered.command ??
@@ -1431,7 +1449,9 @@ class Connection {
     this.post({
       t: "done",
       seq: request.seq,
-      columns: null,
+      columns: noneReturned
+        ? this.#columnsFor(request, planned.columns, planned.catalogVersion)
+        : null,
       frames: [],
       summary: {
         command,
@@ -2068,6 +2088,10 @@ class Connection {
     if (before !== "idle" || (run != null && "reachedCommit" in run && run.reachedCommit))
       return null;
     if (planned !== null && (planned.kind === "query" || planned.control !== null)) return null;
+    // A query that failed to plan is still a query: no durable record, and so no strict flush
+    // wait before its answer (#91 r4 review: a mistyped SELECT paid both).
+    if (planned === null && request.t === "statement" && request.text !== null)
+      if (replaySummary(request.text, {})?.query === true) return null;
     if (this.#state === "closed") return null;
     return this.#server.engine
       .recordFailure(

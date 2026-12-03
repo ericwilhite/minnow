@@ -658,6 +658,8 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
  *   lost\"; #87 r8 review: a SHOW that no longer planned replayed `SHOW 0` with no rows).
  * - A CREATE TABLE AS answers `SELECT n` when it copied n rows into its target, `CREATE TABLE AS`
  *   when it copied none (WITH NO DATA, or IF NOT EXISTS over an existing relation).
+ * - `query`: the statement is a query, which the ledger keeps no refusal of (format/ledger.ts
+ *   "Outcomes by kind": a standalone query is at-least-once), also when it failed to plan.
  */
 export function replaySummary(
   text: string,
@@ -668,6 +670,7 @@ export function replaySummary(
   readonly rowCount: number | null;
   readonly returnsRows: boolean;
   readonly createTableAs: boolean;
+  readonly query: boolean;
 } | null {
   let parsed: ReturnType<typeof parseAny>;
   try {
@@ -676,13 +679,31 @@ export function replaySummary(
     return null;
   }
   if ("query" in parsed)
-    return { command: "SELECT", rowCount: null, returnsRows: true, createTableAs: false };
+    return {
+      command: "SELECT",
+      rowCount: null,
+      returnsRows: true,
+      createTableAs: false,
+      query: true,
+    };
   const statement = parsed.statement;
   if (statement.kind === "create-table-as") {
     const copied = counts[statement.table];
     return statement.noData !== true && copied !== undefined
-      ? { command: "SELECT", rowCount: copied, returnsRows: false, createTableAs: true }
-      : { command: "CREATE TABLE AS", rowCount: null, returnsRows: false, createTableAs: true };
+      ? {
+          command: "SELECT",
+          rowCount: copied,
+          returnsRows: false,
+          createTableAs: true,
+          query: false,
+        }
+      : {
+          command: "CREATE TABLE AS",
+          rowCount: null,
+          returnsRows: false,
+          createTableAs: true,
+          query: false,
+        };
   }
   const statementClass = classifyStatement(statement);
   // An INSERT, UPDATE or DELETE carries `returning` or `returningItems` (engine/query.ts) when
@@ -700,6 +721,7 @@ export function replaySummary(
       statementClass.command === "SHOW" ||
       (statementClass.kind === "modify" && returning),
     createTableAs: false,
+    query: statementClass.kind === "query",
   };
 }
 

@@ -29,11 +29,16 @@ import {
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
+import { FileStoreSession } from "../storage/file-store.js";
+import { SimDisk } from "../storage/sim-disk.js";
+import { powerLossImage } from "../write/test-support.js";
 import { raw } from "./owner-harness.js";
 import { ProtocolClient } from "../owner/client.js";
 import { TransactionEndedError } from "../owner/errors.js";
 
 vi.setConfig({ testTimeout: 600_000 });
+// eslint-disable-next-line @typescript-eslint/unbound-method -- called with its session below
+const flushLog = FileStoreSession.prototype.flushLog;
 
 /** One request, and the change that would make running it again do something else. */
 const KINDS = {
@@ -74,6 +79,19 @@ const KINDS = {
     sql: "INSERT INTO t VALUES (7, 7)",
     change: "DELETE FROM t WHERE id = 7",
   },
+  // #91 r4 review: its resend answered CommittedWithoutResultError; it changed no row, so it
+  // returned none, and the true answer is known.
+  "update returning, matching no row": {
+    sql: "UPDATE t SET v = v + 1 WHERE id = 9 RETURNING id",
+    change: "INSERT INTO t VALUES (9, 0)",
+  },
+  // A query is at-least-once (format/ledger.ts "Outcomes by kind"): no durable record of its
+  // refusal, so after an owner change its resend runs again (#91 r4 review: it was recorded, and
+  // a strict refusal waited for a flush).
+  "query refused while planned": {
+    sql: "SELECT w FROM t",
+    change: "ALTER TABLE t ADD COLUMN w INT",
+  },
 } as const;
 type Kind = keyof typeof KINDS;
 
@@ -84,6 +102,7 @@ const caseArb = fc.record({
     "same owner" as const,
     "after an owner change" as const,
     "after a log recycle and an owner change" as const,
+    "after a power cut" as const,
   ),
   durability: fc.constantFrom("strict" as const, "relaxed" as const),
   /**
@@ -94,7 +113,20 @@ const caseArb = fc.record({
    */
   via: fc.constantFrom("text" as const, "prepared" as const),
 });
+/**
+ * A strict answer waits for its record to be durable (format/ledger.ts): a power cut right after
+ * it keeps the record (#91 r4 review: three mutants that answered first survived, because every
+ * resend came after a clean close). A relaxed record may be lost to a power cut, as the newest
+ * relaxed commits may.
+ */
+const powerCutStrict = (c: Case): Case =>
+  c.resend === "after a power cut" ? { ...c, durability: "strict" } : c;
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
+/** Refused while planned: it has no handle (its Prepare fails), so it is sent as text. */
+const UNPREPARABLE: ReadonlySet<Kind> = new Set([
+  "refused while planned",
+  "query refused while planned",
+]);
 
 type Db = Awaited<ReturnType<typeof setup>>;
 
@@ -138,16 +170,23 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
   it(`a resend gets the first answer and changes nothing (seed ${String(seed)})`, async () => {
     const reach = createReach("request outcomes", REQUEST_OUTCOME_REACH);
     await fc.assert(
-      fc.asyncProperty(caseArb, async (c: Case) => {
+      fc.asyncProperty(caseArb.map(powerCutStrict), async (c: Case) => {
         reach.beginHistory();
-        const db = await setup(undefined, undefined, c.durability);
+        const powerCut = c.resend === "after a power cut";
+        let db = await setup(
+          undefined,
+          undefined,
+          c.durability,
+          powerCut ? new SimDisk() : undefined,
+        );
         try {
           await db.client.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
           await db.client.query("INSERT INTO t VALUES (1, 0)");
           await db.client.query("CREATE INDEX tv ON t (v)");
           const { sql, change } = KINDS[c.kind];
           let client = raw(db.server);
-          const prepared = c.via === "prepared" && c.kind !== "refused while planned";
+          const prepared = c.via === "prepared" && !UNPREPARABLE.has(c.kind);
+          const query = c.kind === "query refused while planned";
           const seq = prepared ? 2 : 1;
           if (prepared) {
             client.deliver({ ...client.statement(1, ""), t: "prepare", id: 1, text: sql });
@@ -156,8 +195,26 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           const request = prepared
             ? client.statement(seq, null as unknown as string, [], { prepared: 1, text: null })
             : client.statement(seq, sql);
+          const kept = () =>
+            db.h.path.ledger.checkpoint().flatMap((entry) => entry.outcomes).length;
+          const keptBefore = kept();
+          // A slow log flush (honest: a write is durable only once its flush ran), so an answer
+          // sent before its record is durable reaches the client before the record does.
+          const slow = powerCut
+            ? vi.spyOn(FileStoreSession.prototype, "flushLog").mockImplementation(async function (
+                this: FileStoreSession,
+              ) {
+                await new Promise((resolve) => setTimeout(resolve, 20));
+                return flushLog.call(this);
+              })
+            : null;
           client.deliver(request);
           const first = await client.reply(seq);
+          // The disk as a power cut now would leave it, taken as the answer arrives.
+          const image = powerCut ? powerLossImage(db.h.disk) : null;
+          slow?.mockRestore();
+          if (query)
+            expect(kept(), `${sql}: a query's refusal leaves no durable record`).toBe(keptBefore);
           expect(first.t, `${sql}: answered`).toMatch(/^(done|error)$/);
           if (first.t === "error")
             expect(
@@ -169,11 +226,16 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
               (first as { summary: { lsn: number | null } }).summary.lsn,
               `${sql}: recorded`,
             ).not.toBeNull();
+          if (image !== null) {
+            await db.close();
+            db = await setup(undefined, undefined, c.durability, image);
+            client = raw(db.server);
+          }
           if (c.change) {
             await db.client.query(change);
             reach.reach("changed in between");
           } else reach.reach("unchanged in between");
-          if (c.resend !== "same owner") {
+          if (c.resend !== "same owner" && c.resend !== "after a power cut") {
             // A recycle checkpoints the ledger into the root: the outcome then comes from the
             // root, not from replaying the frame that recorded it.
             if (c.resend === "after a log recycle and an owner change")
@@ -197,8 +259,17 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           const expected = c.resend === "same owner" ? 2 : 1;
           await until(() => replies().length === expected);
           const resent = replies()[expected - 1];
-          expect(answer(resent), `${sql}: the resend's answer`).toBe(answer(first));
-          if (resent?.t === "done")
+          // On a new owner a query runs again: as it would now.
+          const rerun = query && c.resend !== "same owner";
+          expect(answer(resent), `${sql}: the resend's answer`).toBe(
+            rerun ? (c.change ? "done SELECT 1 @null" : "error 42703") : answer(first),
+          );
+          if (c.kind === "update returning, matching no row")
+            expect(
+              (resent as { frames?: unknown[] }).frames?.length,
+              `${sql}: no rows, as first answered`,
+            ).toBe(0);
+          if (resent?.t === "done" && !rerun)
             expect(
               (resent as { summary: { replayed: boolean } }).summary.replayed,
               `${sql}: replayed`,
@@ -219,19 +290,21 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
         numRuns: 80,
         // Every kind with its change, each resend mode in turn.
         examples: (Object.keys(KINDS) as Kind[]).map((kind, k) => [
-          {
+          powerCutStrict({
             kind,
             change: true,
-            resend: (
-              [
-                "same owner",
-                "after an owner change",
-                "after a log recycle and an owner change",
-              ] as const
-            )[k % 3],
+            resend:
+              (
+                [
+                  "same owner",
+                  "after an owner change",
+                  "after a log recycle and an owner change",
+                  "after a power cut",
+                ] as const
+              )[k % 4] ?? "same owner",
             durability: k % 2 === 0 ? ("strict" as const) : ("relaxed" as const),
             via: k % 2 === 0 ? ("text" as const) : ("prepared" as const),
-          },
+          }),
         ]),
       },
     );
@@ -352,20 +425,60 @@ function tappedLink(server: Db["server"]) {
   };
 }
 
-const endArb = fc.record({
-  end: fc.constantFrom("COMMIT" as const, "ROLLBACK" as const, "END" as const, "ABORT" as const),
-  /** SQL on session 0, or `begin`/`commit`/`rollback` requests on session 1. */
-  via: fc.constantFrom("SQL" as const, "session requests" as const),
-  wrote: fc.boolean(),
-  /** A statement fails in the ended transaction first: its COMMIT then rolls back. */
-  failed: fc.boolean(),
-  next: fc.constantFrom(
-    "next BEGIN pipelined" as const,
-    "next BEGIN after the answer" as const,
-    "no next transaction" as const,
-  ),
-  duplicate: fc.constantFrom("plain" as const, "retry" as const),
-});
+const endArb = fc
+  .record({
+    end: fc.constantFrom("COMMIT" as const, "ROLLBACK" as const, "END" as const, "ABORT" as const),
+    /** SQL on session 0, or `begin`/`commit`/`rollback` requests on session 1. */
+    via: fc.constantFrom("SQL" as const, "session requests" as const),
+    wrote: fc.boolean(),
+    /** A statement fails in the ended transaction first: its COMMIT then rolls back. */
+    failed: fc.boolean(),
+    next: fc.constantFrom(
+      "next BEGIN pipelined" as const,
+      "next BEGIN after the answer" as const,
+      "no next transaction" as const,
+    ),
+    duplicate: fc.constantFrom("plain" as const, "retry" as const),
+    /**
+     * Comments around the SQL BEGIN and end (#91 r4 review: the client's lexer ended a block comment
+     * at its first closing mark, so it read a COMMIT behind a nested comment as another statement
+     * and kept naming the transaction that COMMIT ended; PostgreSQL's block comments nest).
+     */
+    comments: fc.constantFrom(
+      "none" as const,
+      "block" as const,
+      "nested block" as const,
+      "line" as const,
+      "trailing" as const,
+    ),
+    /**
+     * A BEGIN refused inside the ended transaction before its end (#91 r4 review: the client named
+     * the refused BEGIN and the owner did not, so the end was refused with TransactionEndedError and
+     * the transaction stayed open, holding the writer turn). A scoped BEGIN is a statement of a
+     * `db.transaction()` scope; an unplannable one is SQL.
+     */
+    refused: fc.constantFrom(
+      "none" as const,
+      "after a failed statement" as const,
+      "a second BEGIN" as const,
+      "an unplannable BEGIN" as const,
+      "a scoped BEGIN" as const,
+    ),
+  })
+  .map((c) =>
+    c.refused === "a scoped BEGIN"
+      ? { ...c, via: "session requests" as const }
+      : c.refused === "an unplannable BEGIN"
+        ? { ...c, via: "SQL" as const }
+        : c,
+  );
+const COMMENTED = {
+  none: (sql: string) => sql,
+  block: (sql: string) => `/* c */ ${sql}`,
+  "nested block": (sql: string) => `/* a /* nested */ b */ ${sql}`,
+  line: (sql: string) => `-- c\n${sql}`,
+  trailing: (sql: string) => `${sql} /* c */`,
+} as const;
 
 const answered = (message: Record<string, unknown> | undefined): string => {
   const m = message as
@@ -403,20 +516,21 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
           await other.connect(link.port);
           const sql = c.via === "SQL";
           const session = sql ? 0 : 1;
+          const commented = COMMENTED[c.comments];
           const run = (text: string) =>
             other.query(text, [], { session }).then(
               () => true,
               () => false,
             );
           const begin = () =>
-            (sql ? other.query("BEGIN") : other.begin(session)).then(
+            (sql ? other.query(commented("BEGIN")) : other.begin(session)).then(
               () => true,
               () => false,
             );
           const commits = c.end === "COMMIT" || c.end === "END";
           const end = () =>
             (sql
-              ? other.query(c.end)
+              ? other.query(commented(c.end))
               : commits
                 ? other.commit(session)
                 : other.rollback(session)
@@ -426,7 +540,37 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
             );
           await begin();
           if (c.wrote) await run("INSERT INTO t VALUES (1)");
-          if (c.failed) await run("INSERT INTO missing VALUES (1)");
+          if (c.failed || c.refused === "after a failed statement")
+            await run("INSERT INTO missing VALUES (1)");
+          if (c.refused === "after a failed statement" || c.refused === "a second BEGIN")
+            await begin();
+          if (c.refused === "an unplannable BEGIN")
+            await run(commented("BEGIN ISOLATION LEVEL bogus"));
+          if (c.refused === "a scoped BEGIN")
+            await other
+              .send({
+                t: "statement",
+                session,
+                text: "BEGIN",
+                prepared: null,
+                knownColumnsVersion: -1,
+                params: [],
+                queryOnly: false,
+                scopedTransaction: true,
+                result: { windowBytes: 1 << 20, frameRows: null, wantRows: true },
+              })
+              .promise.then(
+                () => true,
+                () => false,
+              );
+          // These leave the transaction failed: its COMMIT rolls back (PostgreSQL: a statement
+          // that fails, a syntax error included, aborts the transaction; next/'s scope refuses
+          // its BEGIN as a failed statement). A second BEGIN is a warning, or a refused request.
+          const aborted =
+            c.failed ||
+            c.refused === "after a failed statement" ||
+            c.refused === "an unplannable BEGIN" ||
+            c.refused === "a scoped BEGIN";
           const ended = end();
           let later: Array<Promise<boolean>> = [];
           if (c.next === "next BEGIN pipelined") later = [begin(), run("INSERT INTO t VALUES (2)")];
@@ -436,14 +580,22 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
           expect(await Promise.all(later), "the later transaction began and wrote").not.toContain(
             false,
           );
-          const ending = link.sent.find((m) =>
+          const at = link.sent.findIndex((m) =>
             sql
-              ? m.t === "statement" && m.text === c.end
+              ? m.t === "statement" && m.text === commented(c.end)
               : m.t === (commits ? "commit" : "rollback"),
           );
-          const opening = link.sent.find((m) =>
-            sql ? m.t === "statement" && m.text === "BEGIN" : m.t === "begin",
-          );
+          const ending = link.sent[at];
+          // The last BEGIN this test sent before it, refused or not: the transaction is still
+          // the one it named, and the owner names it so too.
+          const begins = new Set([
+            commented("BEGIN"),
+            commented("BEGIN ISOLATION LEVEL bogus"),
+            "BEGIN",
+          ]);
+          const opening = [...link.sent.slice(0, at)]
+            .reverse()
+            .find((m) => m.t === "begin" || (m.t === "statement" && begins.has(String(m.text))));
           if (ending === undefined || opening === undefined) throw new Error("no end was sent");
           expect(ending.transaction, "the end names its BEGIN").toBe(opening.seq);
           const replies = () =>
@@ -469,14 +621,14 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
           } else reach.reach("stale duplicate not answered");
           if (c.next !== "no next transaction") {
             // Still open: its own end commits its row.
-            const own = await (sql ? other.query("COMMIT") : other.commit(session));
+            const own = await (sql ? other.query(commented("COMMIT")) : other.commit(session));
             expect(own.summary.command, "the later transaction's own COMMIT").toBe("COMMIT");
             expect(own.summary.lsn, "it committed its row").not.toBeNull();
             reach.reach("later transaction kept open");
           }
           const rows = (await db.client.query("SELECT id FROM t ORDER BY id")).rows();
           const expected = [
-            ...(c.wrote && !c.failed && commits ? [[1]] : []),
+            ...(c.wrote && !aborted && commits ? [[1]] : []),
             ...(c.next === "no next transaction" ? [] : [[2]]),
           ];
           expect(rows, "the rows the two transactions committed").toEqual(expected);
@@ -486,6 +638,8 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
           if (c.failed) reach.reach("ended transaction failed");
           reach.reach(c.next);
           reach.reach(`duplicate ${c.duplicate}`);
+          reach.reach(`comments: ${c.comments}`);
+          reach.reach(`refused: ${c.refused}`);
         } finally {
           other.close();
           link.close();
@@ -505,6 +659,8 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               failed: false,
               next: "next BEGIN pipelined",
               duplicate: "retry",
+              comments: "none",
+              refused: "none",
             },
           ],
           [
@@ -515,6 +671,8 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               failed: false,
               next: "next BEGIN pipelined",
               duplicate: "plain",
+              comments: "none",
+              refused: "none",
             },
           ],
           [
@@ -525,6 +683,34 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               failed: true,
               next: "next BEGIN after the answer",
               duplicate: "plain",
+              comments: "none",
+              refused: "none",
+            },
+          ],
+          // #91 r4 review P-F: a nested comment hid the COMMIT and the next BEGIN from the client.
+          [
+            {
+              end: "COMMIT",
+              via: "SQL",
+              wrote: true,
+              failed: false,
+              next: "next BEGIN after the answer",
+              duplicate: "plain",
+              comments: "nested block",
+              refused: "none",
+            },
+          ],
+          // #91 r4 review P-A: BEGIN refused with 25P02, then ROLLBACK.
+          [
+            {
+              end: "ROLLBACK",
+              via: "SQL",
+              wrote: true,
+              failed: false,
+              next: "no next transaction",
+              duplicate: "plain",
+              comments: "none",
+              refused: "after a failed statement",
             },
           ],
         ],
@@ -532,6 +718,35 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
     );
     reach.assertReached();
   });
+
+it("a new end naming an ended transaction is refused, never answered with that end's answer", async () => {
+  // #91 r4 review (P1, P-F): when the client and the owner classified a statement differently,
+  // a new COMMIT named the transaction an earlier COMMIT had ended, and the owner answered it
+  // with that COMMIT's answer (`replayed: true`) while its own transaction stayed open. Law:
+  // protocol.ts "Exactly-once": only a duplicate gets the original answer; PostgreSQL commits
+  // the transaction a COMMIT is sent in.
+  const db = await setup();
+  try {
+    await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+    const c = raw(db.server);
+    c.deliver(c.statement(1, "BEGIN", [], { resendable: false }));
+    c.deliver(c.statement(2, "INSERT INTO t VALUES (1)"));
+    c.deliver(c.statement(3, "COMMIT", [], { resendable: false, transaction: 1 }));
+    expect(await c.reply(3)).toMatchObject({ t: "done", summary: { command: "COMMIT" } });
+    c.deliver(c.statement(4, "BEGIN", [], { resendable: false }));
+    c.deliver(c.statement(5, "INSERT INTO t VALUES (2)"));
+    c.deliver(c.statement(6, "COMMIT", [], { resendable: false, transaction: 1 }));
+    expect(await c.reply(6), "a new end, not the old one's answer").toMatchObject({
+      t: "error",
+      error: { name: TransactionEndedError.name },
+    });
+    c.deliver(c.statement(7, "COMMIT", [], { resendable: false, transaction: 4 }));
+    expect(await c.reply(7)).toMatchObject({ t: "done", summary: { command: "COMMIT" } });
+    expect((await db.client.query("SELECT id FROM t ORDER BY id")).rows()).toEqual([[1], [2]]);
+  } finally {
+    await db.close();
+  }
+});
 
 it("an end naming a transaction the owner does not know leaves the open one alone", async () => {
   // The owner keeps a bounded memory of ended transactions' answers: past it (here, a name it

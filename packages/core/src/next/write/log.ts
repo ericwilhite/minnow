@@ -203,7 +203,7 @@ export class LogAppender {
   append(body: Uint8Array, seal?: AppendSeal, lazy = false): MaybePromise<number> {
     this.#check();
     this.checkAppend?.();
-    if (this.#streaming !== null) return this.#streaming.then(() => this.append(body, seal, lazy));
+    if (this.#streaming !== null) return this.#later(this.#streaming, body, seal, lazy);
     const frameParts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
     const framed = body.length + frameParts * (40 + COMMIT_BUFFER_OVERHEAD);
     if (this.buffers !== undefined && framed > LOG_QUEUE_BYTES)
@@ -219,7 +219,7 @@ export class LogAppender {
       this.#queuedCost + this.#inFlightBytes + this.#deferredBytes + framed > LOG_QUEUE_BYTES
     ) {
       const drain = this.#deferred !== null ? this.#recycled : this.flushEncoded();
-      return need(drain).then(() => this.append(body, seal, lazy));
+      return this.#later(need(drain), body, seal, lazy);
     }
     const parts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
     if (parts > MAX_FRAME_PARTS) throw new RangeError("A transaction is too large for the log");
@@ -244,6 +244,24 @@ export class LogAppender {
     this.#encode(body, first, parts, seal);
     if (!lazy || this.#strict) this.#schedule();
     return this.#lastLsn;
+  }
+
+  /**
+   * Appends `body` once `wait` settles, from a copy charged to the commit buffers: the caller may
+   * reuse its buffer meanwhile (#91 r4 review: two connections' request records, encoded into
+   * the write path's one shared body writer, overwrote each other while one waited here).
+   */
+  #later(
+    wait: Promise<unknown>,
+    body: Uint8Array,
+    seal: AppendSeal | undefined,
+    lazy: boolean,
+  ): Promise<number> {
+    const kept = this.buffers?.create(body.length) ?? new Uint8Array(body.length);
+    kept.set(body);
+    return wait
+      .then(() => this.append(kept, seal, lazy))
+      .finally(() => this.buffers?.release(kept));
   }
 
   /** Encodes one transaction's frames at `first …` and queues them (all or nothing). */

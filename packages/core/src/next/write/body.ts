@@ -2,7 +2,8 @@
  * The commit-body codec (format/log-frame.ts `CommitFrameBody`, "codec: write-path track").
  *
  *   u8 registered commitBody version; catalog effects contain MCHG1
- *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson]
+ *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson,
+ *                   u8 hasFailure; [string failureJson]]   (body10: a refusal's code and SQLSTATE)
  *   varuint effectCount; effects, each `u8 kind` then:
  *     1 createTable   varuint tableId, blob definition
  *     2 alterTable    varuint tableId, varuint schemaVersion, blob definition
@@ -33,7 +34,8 @@ const KIND = DURABLE_CODECS.effect;
 
 /**
  * Encodes a commit body. Into a given `into` writer the result is a view of its bytes, valid until
- * the writer is used again (the log appender copies it into frames at once); else a fresh copy.
+ * the writer is used again (the log appender copies it, at once or before it waits: log.ts
+ * `#later`); else a fresh copy.
  */
 export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array {
   const writer = into ?? new ByteWriter();
