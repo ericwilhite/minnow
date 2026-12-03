@@ -75,6 +75,10 @@ jobs:
           CELLS: ${{ inputs.cells || '' }}
         run: |
           args=(--scale="$SCALE" --out=browser-perf-results)
+          if [[ -n "$CELLS" && "$RECALIBRATE" != cells ]]; then
+            echo "cells is read only with recalibrate=cells" >&2
+            exit 1
+          fi
           case "$RECALIBRATE" in
             none) ;;
             S_q7) args+=(--update --suite=analytics --only=S_q7) ;;

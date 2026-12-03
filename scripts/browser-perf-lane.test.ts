@@ -19,6 +19,7 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
+import { laneOptions } from "./lib/browser-perf-options.mts";
 import { classifyFailure, compareResults, summarize } from "./lib/browser-perf-results.mts";
 
 const timing = (
@@ -326,5 +327,39 @@ describe("browser lane baseline", () => {
     expect(
       targetProgress({ gate: "A", completes: true }, { ok: false }, reference, undefined),
     ).toBe("not met: fails");
+  });
+});
+
+describe("lane options", () => {
+  it("refuses an --only that names no cell, which would otherwise select every cell", () => {
+    // A `cells=","` dispatch reaches the driver as `--update --only=,`.
+    for (const only of [",", ",,,", ""])
+      expect(() => laneOptions(["--update", `--only=${only}`])).toThrow("--only names no cell");
+    expect(laneOptions(["--update"]).only).toEqual([]);
+  });
+
+  it("refuses an --only name that selects nothing at the chosen scale", () => {
+    expect(() => laneOptions(["--only=lookup_point_pk,lookup_pont_pk"])).toThrow(
+      "--only names no selected cell: lookup_pont_pk",
+    );
+    // W5M is only in the large scale; the point suite has no analytics query ids.
+    expect(() => laneOptions(["--only=W5M/lookup_point_pk"])).toThrow("W5M/lookup_point_pk");
+    expect(() => laneOptions(["--suite=point", "--only=lookup_point_pk"])).toThrow(
+      "lookup_point_pk",
+    );
+  });
+
+  it("selects a query on every dataset of the scale, and nothing else", () => {
+    const names = "--only=lookup_point_pk,lookup_range_pk";
+    expect(laneOptions(["--update", names]).selected).toEqual([
+      "W1M/lookup_point_pk",
+      "W1M/lookup_range_pk",
+      "W500/lookup_point_pk",
+      "W500/lookup_range_pk",
+    ]);
+    expect(laneOptions(["--scale=large", names]).selected).toEqual([
+      "W5M/lookup_point_pk",
+      "W5M/lookup_range_pk",
+    ]);
   });
 });
