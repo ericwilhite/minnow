@@ -15,6 +15,7 @@ import {
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import { integerInput, numericInput, samePhysicalType, type PhysicalType } from "../types.js";
+import { list, listed, modified } from "./allow-list.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
 import {
@@ -129,14 +130,19 @@ export function pgTypes(
           type.fixed !== true &&
           typed.length > 0 &&
           varcharOf(typed[0]) &&
-          typed.every((input) => input.expr.type.kind === "text" && input.expr.type.fixed !== true)
+          typed.every((input) => input.expr.type.kind === "text")
         ? "varchar"
         : undefined;
   const analysis: Planned = analysed ?? type;
   const plans = kept.map((index) => {
     const input = inputs[index];
     const value = coerced[index];
-    return input === undefined || value === undefined || untyped(input)
+    // A kept string value of another type than the common one is relabelled to it (no modifier).
+    return input === undefined ||
+      value === undefined ||
+      untyped(input) ||
+      (analysed === "varchar" && !varcharOf(input)) ||
+      (analysed === "bpchar" && !isChar(input.expr.type))
       ? analysis
       : plannedOf(value);
   });
@@ -175,6 +181,14 @@ function varcharOf(input: Typed | undefined): boolean {
  */
 function untyped(input: Typed): boolean {
   return input.pending !== undefined || input.expr.op === "param";
+}
+
+/**
+ * Whether a common type over these values is on CREATE TABLE AS's allow-list (lower/allow-list.ts):
+ * every typed value is listed; an untyped one takes the common type, as `pgTypes` resolves it.
+ */
+export function listedAll(values: readonly Typed[]): boolean {
+  return values.every((value) => untyped(value) || listed(value.expr));
 }
 
 /**
@@ -475,7 +489,7 @@ export function coerce(
       );
     const fixed = parameters.fix(pending.index, type);
     const param: Typed = {
-      expr: { op: "param", slot: pending.index, type: fixed },
+      expr: list({ op: "param", slot: pending.index, type: fixed }, !modified(fixed)),
       nullable: true,
       big: fixed.kind === "int64",
     };
@@ -805,6 +819,11 @@ function matchTypes(
       continue;
     }
     if (samePhysicalType(candidate, type)) continue;
+    // char(n) before another string type is bpchar (select_common_type keeps the first of two
+    // types that each cast implicitly to the other): the others are cast to it, refused 0A000
+    // until next/ has bpchar (CHAR_BESIDE_A_VALUE_IS_REFUSED), never compared as text.
+    if (what !== "comparison" && isChar(candidate) && !isChar(type) && sameBase(candidate, type))
+      continue;
     if (sameBase(candidate, type)) {
       // Without the modifier, under the first one's name (character varying beside character).
       // A re-plan's bpchar `$1` beside char(n) is cast to char(n), as the first plan's pending

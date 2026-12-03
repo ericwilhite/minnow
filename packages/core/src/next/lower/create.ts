@@ -17,6 +17,7 @@ import {
 import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import { samePhysicalType, type PhysicalType } from "../types.js";
+import { mayCarry } from "./allow-list.js";
 import { ParameterTypes } from "./coerce.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
@@ -460,6 +461,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
             if (dep.kind === "view") pending.push(dep.objectId);
         }
       }
+      for (const column of block.columns) unlisted(column, "CREATE VIEW");
       const outputs = block.columns.map((column) => ({
         name: column.name,
         type: column.type,
@@ -797,6 +799,7 @@ export function createLowerer(): Lowerer {
  * follow the planner's folding, the column is refused 0A000, never created with another type.
  */
 function ctasType(column: RelColumn, noData: boolean): PhysicalType {
+  unlisted(column, "CREATE TABLE AS");
   const type = noData
     ? (column.analysed ?? column.type)
     : (column.planned ?? column.analysed ?? column.type);
@@ -820,4 +823,17 @@ function ctasType(column: RelColumn, noData: boolean): PhysicalType {
       `CREATE TABLE AS of text values into a ${sqlTypeName(type)} column`,
     );
   return type;
+}
+
+/**
+ * Refuses a column whose PostgreSQL type could carry a modifier or a char or varchar name unless
+ * its form is on the allow-list (lower/allow-list.ts; lead's #87 r14 ruling 1): CREATE TABLE AS,
+ * WITH NO DATA and a view take that type, and next/ claims it only for a listed form.
+ */
+function unlisted(column: RelColumn, statement: string): void {
+  if (column.listed !== true && mayCarry(column.type))
+    throw unsupported(
+      "columnType",
+      `${statement} of a column whose type next/ cannot show is PostgreSQL's ("${column.label ?? column.name}")`,
+    );
 }

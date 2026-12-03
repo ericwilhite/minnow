@@ -36,6 +36,7 @@ import {
   listCommonType,
   nameOf,
   operandName,
+  listedAll,
   pgTypes,
   pgTypesOf,
   plannedOf,
@@ -48,6 +49,7 @@ import {
   arrayElementType,
   typedAs,
 } from "./coerce.js";
+import { list, listed, modified, varying } from "./allow-list.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   boolLiteral,
@@ -436,9 +438,12 @@ export function callFunction(
     args: coerced.map((arg) => arg.expr),
     type: resolved.result,
   };
+  // A call with one result type is listed by its function (lower/allow-list.ts); COALESCE,
+  // GREATEST and LEAST by their values, as `pgTypes` types them.
+  const common = fn === "coalesce" || fn === "greatest" || fn === "least";
   return {
     ...typesOf(fn, resolved.result, args, coerced),
-    expr: foldConstant(expr) ?? expr,
+    expr: foldConstant(expr) ?? list(expr, common && listedAll(args)),
     nullable: nullable ?? anyNullable,
     big: resolved.result.kind === "int64" && coerced.some((arg) => arg.big),
   };
@@ -539,7 +544,8 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
   const result =
     sameFamily || modified ? coerce(call, a.expr.type, "explicit", state.parameters) : call;
   // The plan types it as its first argument, folded (`NULLIF(COALESCE(n42, NULL), 1)` is
-  // numeric(4,2) in CREATE TABLE AS; #87 r10 review).
+  // numeric(4,2) in CREATE TABLE AS; #87 r10 review). Listed when both arguments are.
+  list(result.expr, listedAll([first, second]));
   return samePhysicalType(result.expr.type, a.expr.type) ? { ...result, ...pgTypesOf(a) } : result;
 }
 
@@ -656,10 +662,12 @@ const COLUMN: ReadonlySet<string> = new Set(["column"]);
 
 /**
  * A lowered value as PostgreSQL's planner folds it (eval_const_expressions), for its planned
- * type (`Typed.planned`): a NULL constant, a true or false one, another constant, a value that
- * reads a column, one of parameters, which CREATE TABLE AS plans with their bound values as
- * constants (observed in PGlite: `COALESCE(n42, $1)` is numeric(4,2) for NULL and numeric for
- * 1.005), or a constant expression next/ does not evaluate (`1 = 1`, `random() > 0.5`).
+ * type (`Typed.planned`): a NULL constant, a true or false one, another constant, a parameter,
+ * which CREATE TABLE AS plans with its bound value as a constant (observed in PGlite:
+ * `COALESCE(n42, $1)` is numeric(4,2) for NULL and numeric for 1.005), a value the planner never
+ * folds (lower/allow-list.ts `varying`), or anything else: a fold next/ does not follow (`1 = 1`,
+ * `id = 1 OR 1 = 1`, `NULLIF(1, 1)`, a constant pulled up from a subquery; lead's #87 r14
+ * ruling 1: an allow-list, not a list of the folds found so far).
  */
 function folded(
   expr: ScalarExpr,
@@ -671,46 +679,8 @@ function folded(
   }
   let bare: ScalarExpr = expr;
   while (bare.op === "cast") bare = bare.input;
-  if (bare.op === "param") return "param";
-  // The planner also folds a strict call or comparison over a NULL constant (`id = NULL`,
-  // `n42 + NULL`), AND / OR / NOT over a boolean constant (`id = 1 OR true`), and anything over
-  // a parameter's bound value (`id = $1`): not followed (#87 r10 review).
-  const { column, foldable } = scan(expr);
-  return column && !foldable ? "input" : "unknown";
-}
-
-/** What a lowered value holds, once per node: a nested COALESCE asks of every level's input. */
-interface Scan {
-  readonly column: boolean;
-  /** A NULL or boolean constant, or a parameter, which the planner may fold. */
-  readonly foldable: boolean;
-}
-const SCANS = new WeakMap<ScalarExpr, Scan>();
-function scan(expr: ScalarExpr): Scan {
-  const known = SCANS.get(expr);
-  if (known !== undefined) return known;
-  let column = expr.op === "column";
-  let foldable =
-    expr.op === "param" ||
-    (expr.op === "literal" && (isNullConstant(expr) || expr.type.kind === "bool"));
-  const visit = (child: ScalarExpr) => {
-    const inner = scan(child);
-    column ||= inner.column;
-    foldable ||= inner.foldable;
-  };
-  for (const value of Object.values(expr) as unknown[])
-    for (const element of Array.isArray(value) ? (value as unknown[]) : [value])
-      if (typeof element === "object" && element !== null) {
-        if ("op" in element && "type" in element) visit(element as ScalarExpr);
-        else if ("when" in element) {
-          const branch = element as { when: ScalarExpr; then: ScalarExpr };
-          visit(branch.when);
-          visit(branch.then);
-        }
-      }
-  const result = { column, foldable };
-  SCANS.set(expr, result);
-  return result;
+  if (bare.op === "param" && !varying(bare)) return "param";
+  return varying(expr) ? "input" : "unknown";
 }
 
 /** The parameter slots `expr` reads, added to `into`; kept per expression, as `readsColumn`. */
@@ -1329,6 +1299,9 @@ function lowerCall(
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;
       const cast = coerce(input, type, "explicit", state.parameters);
+      // Listed with its target's type, or as its input when it changes nothing (PostgreSQL's
+      // coerce_type_typmod skips a cast to the type the value already has).
+      list(cast.expr, !samePhysicalType(input.expr.type, type) || listed(input.expr));
       if (rewriteOf(target) !== VARCHAR) return cast;
       // Character varying without a length, which next/ stores as text (#87 r10 review).
       const { planned: _planned, ...varchar } = cast;
@@ -1462,6 +1435,8 @@ export function lowerExpression(
     ? lowered
     : { ...coerce(lowered, type, "explicit", state.parameters), big: false };
   void [_planned, _nonNull];
+  // numeric_uplus has one result type, numeric (lower/allow-list.ts).
+  list(plus.expr, true);
   return plus;
 }
 
@@ -1481,7 +1456,7 @@ function lowerNode(expression: Expression, scope: Scope, state: ExpressionState)
           pending: { kind: "param", index: expression.index },
         };
       return {
-        expr: { op: "param", slot: expression.index, type: fixed },
+        expr: list({ op: "param", slot: expression.index, type: fixed }, !modified(fixed)),
         nullable: true,
         big: fixed.kind === "int64",
       };
@@ -1665,15 +1640,19 @@ function lowerNode(expression: Expression, scope: Scope, state: ExpressionState)
           : pgTypesOf(subquery);
       return {
         ...pg,
-        expr: {
-          op: "case",
-          branches: whens.map((when, index) => ({
-            when: when.expr,
-            then: values[index]?.expr ?? when.expr,
-          })),
-          otherwise: last?.expr ?? null,
-          type,
-        },
+        // Listed when its values are (the decorrelated subquery's, when it is one).
+        expr: list(
+          {
+            op: "case",
+            branches: whens.map((when, index) => ({
+              when: when.expr,
+              then: values[index]?.expr ?? when.expr,
+            })),
+            otherwise: last?.expr ?? null,
+            type,
+          },
+          listedAll(subquery === null ? [otherwise, ...thens] : [subquery]),
+        ),
         nullable: last === null || results.some((result) => result.nullable),
         big: type.kind === "int64" && results.some((result) => result.big),
       };

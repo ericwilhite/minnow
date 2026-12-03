@@ -60,6 +60,19 @@ const RANKING: Readonly<Record<string, string>> = {
   MAX: "max",
 };
 
+/** Window functions with one result type (`signature`): the others take their argument's. */
+const FIXED_RESULT: ReadonlySet<string> = new Set([
+  "row_number",
+  "rank",
+  "dense_rank",
+  "percent_rank",
+  "cume_dist",
+  "ntile",
+  "count",
+  "sum",
+  "avg",
+]);
+
 function int(value: number | bigint, type: PhysicalType): ScalarExpr {
   const literal = integerLiteral(
     typeof value === "bigint" ? value : BigInt(Math.trunc(value)),
@@ -362,12 +375,17 @@ export function lowerWindowed(
         type: result.type,
       });
       results.set(spec, columns.length + added.length);
+      // Never folded to a constant; listed (lower/allow-list.ts) when its function has one result
+      // type, or when its argument is listed (lag, first_value, min, … typed by `unmodified`).
+      const fixed = FIXED_RESULT.has(RANKING[spec.name] ?? "");
       added.push({
         name: spec.alias,
         type: result.type,
         nullable: result.nullable,
         big: result.big,
         ...(result.analysed === undefined ? {} : { analysed: result.analysed }),
+        ...(fixed || argument?.listed === true ? { listed: true as const } : {}),
+        varying: true as const,
       });
     }
     columns = [...columns, ...added];

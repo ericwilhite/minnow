@@ -76,6 +76,7 @@ const BESIDE = [
   "CASE WHEN true",
   "CASE WHEN false",
   "COALESCE",
+  "COALESCE, value first",
   "UNION",
   "EXCEPT",
   "subquery",
@@ -98,9 +99,36 @@ const NO_DATA = "CREATE TABLE AS WITH NO DATA";
 const caseArb = fc
   .record({
     column: fc.constantFrom(...COLUMNS),
-    beside: fc.constantFrom("$1" as const, "literal" as const, "NULL" as const),
-    form: fc.constantFrom(...BESIDE, ...ALONE),
-    wrapper: fc.constantFrom("query" as const, "view" as const, CTAS, NO_DATA),
+    /**
+     * Untyped (`$1`, a literal, NULL) or typed: a column of the same family (text, numeric) or a
+     * typed NULL (`CAST(NULL AS varchar)`, `NULL::numeric`; #87 r12 review P1-2, P2-1).
+     */
+    beside: fc.oneof(
+      {
+        arbitrary: fc.constantFrom(
+          "$1" as const,
+          "literal" as const,
+          "NULL" as const,
+          "typed" as const,
+          "typed NULL" as const,
+        ),
+        weight: 2,
+      },
+      fc.constantFrom("$1" as const, "typed NULL" as const),
+    ),
+    // COALESCE and CREATE TABLE AS drawn more often: the planned type (a dropped NULL `$1`, a
+    // relabelled typed NULL) is reached only there.
+    form: fc.oneof(
+      { arbitrary: fc.constantFrom(...BESIDE, ...ALONE), weight: 3 },
+      {
+        arbitrary: fc.constantFrom("COALESCE" as const, "COALESCE, value first" as const),
+        weight: 2,
+      },
+    ),
+    wrapper: fc.oneof(
+      { arbitrary: fc.constantFrom("query" as const, "view" as const, CTAS, NO_DATA), weight: 3 },
+      fc.constant(CTAS),
+    ),
     /** The value beside the column, or which function reads it alone (max / min, lag / first_value). */
     value: fc.constantFrom(0 as const, 1 as const),
     /** Row 1's column holds a value (next/ writes no non-NULL bounded text: numeric only). */
@@ -123,17 +151,32 @@ const caseArb = fc
   .filter((c) => !NUMERIC_ONLY.includes(c.form) || c.column === "NUMERIC(4,2)");
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
 
+const numeric = (c: Case) => c.column === "NUMERIC(4,2)";
 const valueSql = (c: Case) =>
-  c.beside === "$1" ? "$1" : c.beside === "NULL" ? "NULL" : `'${VALUES[c.column][c.value]}'`;
+  c.beside === "$1"
+    ? "$1"
+    : c.beside === "NULL"
+      ? "NULL"
+      : c.beside === "typed"
+        ? numeric(c)
+          ? "n"
+          : "tx"
+        : c.beside === "typed NULL"
+          ? numeric(c)
+            ? "NULL::numeric"
+            : "CAST(NULL AS varchar)"
+          : `'${VALUES[c.column][c.value]}'`;
 const params = (c: Case) =>
   c.beside !== "$1" ? [] : [c.nullParameter ? null : VALUES[c.column][c.value]];
 function query(c: Case): string {
   const v = valueSql(c);
   switch (c.form) {
     case "UNION":
-      return `SELECT c AS x FROM t UNION ALL SELECT ${v}`;
+      return `SELECT c AS x FROM t UNION ALL SELECT ${v}${c.beside === "typed" ? " FROM t" : ""}`;
     case "EXCEPT":
-      return `SELECT c AS x FROM t EXCEPT SELECT ${v}`;
+      return `SELECT c AS x FROM t EXCEPT SELECT ${v}${c.beside === "typed" ? " FROM t" : ""}`;
+    case "COALESCE, value first":
+      return `SELECT COALESCE(${v}, c) AS x FROM t`;
     case "subquery":
       return `SELECT x FROM (SELECT COALESCE(c, ${v}) AS x FROM t) s`;
     case "aggregate":
@@ -171,9 +214,10 @@ const statement = (c: Case) =>
     : c.wrapper === "view"
       ? `CREATE VIEW w AS ${query(c)}`
       : `CREATE TABLE w AS ${query(c)}${c.wrapper === NO_DATA ? " WITH NO DATA" : ""}`;
+// `tx` holds trailing blanks, which a bpchar comparison ignores and a text one keeps.
 const source = (c: Case) => [
-  `CREATE TABLE t (id INT, c ${c.column})`,
-  `INSERT INTO t VALUES (1, ${c.stored && c.column === "NUMERIC(4,2)" ? "1.25" : "NULL"}), (2, NULL)`,
+  `CREATE TABLE t (id INT, c ${c.column}, tx TEXT, n NUMERIC)`,
+  `INSERT INTO t VALUES (1, ${c.stored && numeric(c) ? "1.25" : "NULL"}, 'ab  ', 2.5), (2, NULL, NULL, NULL)`,
 ];
 /** The INSERTs into a created table, after it: they show its column's modifier in its data. */
 const later = (c: Case) =>
@@ -314,7 +358,11 @@ async function minnow(c: Case, timing: (typeof TIMINGS)[number]): Promise<Outcom
 
 /** PostgreSQL's outcome as next/ declares it (divergences.ts), each mapped narrowly. */
 function expected(c: Case, pg: Outcome, analysed: string | null): Outcome {
-  if (c.column === "CHAR(3)" && c.beside !== "NULL") return { ok: false, code: "0A000" }; // CHAR_BESIDE_A_VALUE_IS_REFUSED
+  // CHAR_BESIDE_A_VALUE_IS_REFUSED: an untyped value beside char(n), or a typed one after it
+  // (select_common_type keeps the first of two string types: bpchar).
+  const untypedValue = c.beside === "$1" || c.beside === "literal";
+  if (c.column === "CHAR(3)" && (untypedValue || (c.beside !== "NULL" && analysed === "bpchar")))
+    return { ok: false, code: "0A000" };
   if (!pg.ok) return pg;
   if (c.wrapper === CTAS || c.wrapper === NO_DATA) {
     const refused = { ok: false, code: "0A000" } as const; // CTAS_TYPE_NEXT_CANNOT_CREATE
@@ -326,7 +374,11 @@ function expected(c: Case, pg: Outcome, analysed: string | null): Outcome {
     if (c.wrapper === CTAS && c.form === "subquery" && pg.type !== analysed) return refused;
     // A COALESCE of a `$1` bound to NULL, which PostgreSQL's plan drops (numeric(4,2)); next/
     // types the column for a non-NULL value (numeric, PostgreSQL's type for it) and refuses NULL.
-    if (c.wrapper === CTAS && c.nullParameter && (c.form === "COALESCE" || c.form === "subquery"))
+    if (
+      c.wrapper === CTAS &&
+      c.nullParameter &&
+      (c.form === "COALESCE" || c.form === "COALESCE, value first" || c.form === "subquery")
+    )
       return refused;
     // next/ writes no non-NULL value into a bounded text column yet (exec/kernels/cast.ts: the
     // bounded text casts come with the text kernels): not a folded varchar(n) CTAS's text rows,
@@ -345,7 +397,7 @@ function expected(c: Case, pg: Outcome, analysed: string | null): Outcome {
     return pg;
   }
   if (c.column === "CHAR(3)" && pg.type === "bpchar") return { ...pg, type: "character(3)" }; // CHAR_BESIDE_A_VALUE_IS_REFUSED, beside NULL
-  if (c.column === "VARCHAR(3)" && pg.type === "character varying") return { ...pg, type: "text" }; // BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT
+  if (pg.type === "character varying") return { ...pg, type: "text" }; // BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT
   return pg;
 }
 void [
@@ -377,11 +429,30 @@ for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
         reach.reach(c.wrapper);
         if (c.value === 1 && c.beside !== "NULL") reach.reach("a value wider than the column");
         if (c.nullParameter) reach.reach("$1 bound to NULL");
-        if (c.nullParameter && c.wrapper === CTAS && !want.ok && c.form === "COALESCE")
+        if (
+          c.nullParameter &&
+          c.wrapper === CTAS &&
+          !want.ok &&
+          (c.form === "COALESCE" || c.form === "COALESCE, value first")
+        )
           reach.reach("CTAS of COALESCE with $1 bound to NULL, refused");
+        const typed = c.beside === "typed" || c.beside === "typed NULL";
         if (c.column === "NUMERIC(4,2)") reach.reach(`numeric beside ${c.beside}`);
-        else if (c.column === "VARCHAR(3)") reach.reach("varchar beside a value or NULL");
+        else if (c.column === "VARCHAR(3)")
+          reach.reach(typed ? "varchar beside a typed value" : "varchar beside a value or NULL");
+        else if (typed)
+          reach.reach(
+            want.ok
+              ? "char beside a typed value, typed first"
+              : "char beside a typed value, refused",
+          );
         else reach.reach(c.beside === "NULL" ? "char beside NULL" : "char beside a value, refused");
+        // `COALESCE(CAST(NULL AS varchar), c)`: PostgreSQL relabels the kept value to character
+        // varying (#87 r12 review P2-1).
+        if (c.wrapper === CTAS && c.form === "COALESCE, value first" && c.beside === "typed NULL") {
+          reach.reach("typed NULL first, CTAS");
+          if (!numeric(c)) reach.reach("relabelled varchar, CTAS");
+        }
         const created =
           pg.outcome.ok && (c.wrapper === CTAS || c.wrapper === NO_DATA) ? pg.outcome : null;
         if (created !== null && want.ok && created.type !== pg.analysed)
@@ -392,7 +463,7 @@ for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
           reach.reach("a later write refused by the column");
         if (!pg.outcome.ok && pg.outcome.code === "42P16") reach.reach("a record column, 42P16");
       }),
-      { seed, numRuns: 160 },
+      { seed, numRuns: 240 },
     );
     reach.assertReached();
   });
@@ -412,10 +483,26 @@ for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
 // refused, not emulated):
 // - "fold": CREATE TABLE AS of a column whose type PostgreSQL's planner may fold
 //   (CTAS_TYPE_NEXT_CANNOT_CREATE), for CREATE TABLE AS with data only, since WITH NO DATA,
-//   a query and a view are typed by the analysis;
+//   a query and a view are typed by the analysis; next/ follows only the folds on its
+//   allow-list (lower/allow-list.ts; lead's #87 r14 ruling 1), so a constant comparison
+//   (`id = 1 OR 1 = 1`), NULLIF of constants or a pulled-up boolean or constant of constants
+//   is refused here where PostgreSQL's fold keeps a modifier;
+// - "unlisted": CREATE TABLE AS, WITH NO DATA or a view of a column whose form is on no
+//   allow-list and whose type could carry a modifier (CTAS_TYPE_NEXT_CANNOT_CREATE);
 // - "executor": a plan next/'s executor does not run yet (an init plan in a view), any wrapper.
 
-type TreeLeaf = "n42" | "n" | "1.005" | "123.45" | "NULL" | "NULL::numeric" | "$1" | "src.k";
+type TreeLeaf =
+  | "n42"
+  | "n"
+  | "1.005"
+  | "123.45"
+  | "NULL"
+  | "NULL::numeric"
+  | "$1"
+  | "src.k"
+  /** Constants only, which the planner folds: to NULL, and to 1.005 (#87 r12 review P1-1). */
+  | "NULLIF(1.005, 1.005)"
+  | "NULLIF(1.005, 2)";
 type Pred =
   | { readonly k: "atom"; readonly sql: string }
   | { readonly k: "and" | "or"; readonly l: Pred; readonly r: Pred }
@@ -426,8 +513,8 @@ type Tree =
   | { readonly k: "unary"; readonly op: "+" | "-"; readonly a: Tree; readonly wrapped?: true }
   | { readonly k: "cast"; readonly to: string; readonly a: Tree }
   | { readonly k: "round"; readonly a: Tree; readonly digits: "2" | "NULL" }
-  | { readonly k: "nullif"; readonly a: Tree; readonly b: Tree }
-  | { readonly k: "coalesce"; readonly args: readonly Tree[] }
+  | { readonly k: "nullif"; readonly a: Tree; readonly b: Tree; readonly wrapped?: true }
+  | { readonly k: "coalesce"; readonly args: readonly Tree[]; readonly wrapped?: true }
   | {
       readonly k: "case";
       /** A simple CASE's test value (`CASE id WHEN v`), or null for a searched CASE. */
@@ -449,11 +536,23 @@ interface TreeContext {
 
 const PRED_ATOMS = ["id = 1", "id = 2", "id = NULL", "id > NULL", "id IN (NULL)", "id IS NULL"];
 const BOOL_CONSTANTS = ["true", "false", "NULL"];
+/**
+ * Comparisons of constants, with no NULL or boolean literal, which the planner folds to true or
+ * false (#87 r12 review P1-1: `id = 1 OR 1 = 1` kept n42 where r13 typed it as not folding).
+ */
+const CONSTANT_COMPARISONS = ["1 = 1", "1 = 2", "2 > 1", "1 IS NOT NULL", "'a' = 'a'"];
+/** The pulled-up source's boolean (`src.b`): true, false, or a constant that folds to one. */
+const PULLED_BOOL = "src.b";
 /** The atoms that compare with NULL: strict, so the planner folds them to NULL. */
 const NULL_COMPARISONS = ["id = NULL", "id > NULL", "id IN (NULL)"];
-const predArb = (columns: boolean): fc.Arbitrary<Pred> => {
+const predArb = (ctx: TreeContext): fc.Arbitrary<Pred> => {
   const atom = fc
-    .constantFrom(...(columns ? [...PRED_ATOMS, ...BOOL_CONSTANTS] : BOOL_CONSTANTS))
+    .constantFrom(
+      ...(ctx.columns ? PRED_ATOMS : []),
+      ...BOOL_CONSTANTS,
+      ...CONSTANT_COMPARISONS,
+      ...(ctx.pulled ? [PULLED_BOOL, PULLED_BOOL] : []),
+    )
     .map((sql): Pred => ({ k: "atom", sql }));
   return fc.oneof(
     { arbitrary: atom, weight: 3 },
@@ -472,6 +571,8 @@ function leafArb(ctx: TreeContext, typed: boolean): fc.Arbitrary<Tree> {
         "1.005",
         "123.45",
         "NULL::numeric",
+        "NULLIF(1.005, 1.005)",
+        "NULLIF(1.005, 2)",
         ...(ctx.pulled ? (["src.k", "src.k"] as const) : []),
       ]
     : ["NULL", ...(ctx.param ? (["$1"] as const) : [])];
@@ -534,7 +635,7 @@ function typedArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
     fc
       .tuple(
         ctx.columns ? fc.constantFrom(null, "1" as const, "NULL" as const) : fc.constant(null),
-        predArb(ctx.columns),
+        predArb(ctx),
         pairArb(d, ctx),
         fc.boolean(),
       )
@@ -558,13 +659,21 @@ function typedArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
 
 const atom = (sql: string): Pred => ({ k: "atom", sql });
 /** A condition PostgreSQL's planner folds to true, or to false or NULL. */
-const TRUE_PREDS = [atom("true"), { k: "or", l: atom("id IS NULL"), r: atom("true") } as Pred];
+const TRUE_PREDS = [
+  atom("true"),
+  { k: "or", l: atom("id IS NULL"), r: atom("true") } as Pred,
+  atom("2 > 1"),
+  { k: "or", l: atom("id = 1"), r: atom("1 = 1") } as Pred,
+  { k: "or", l: atom("id = 1"), r: atom("1 IS NOT NULL") } as Pred,
+];
 const FALSE_PREDS = [
   atom("false"),
   atom("NULL"),
   atom("id = NULL"),
   atom("id IN (NULL)"),
   { k: "and", l: atom("id = 1"), r: atom("false") } as Pred,
+  atom("1 = 2"),
+  { k: "and", l: atom("id = 1"), r: atom("1 = 2") } as Pred,
 ];
 /**
  * A value PostgreSQL's planner folds to a NULL constant: NULL, a strict call over one, a CASE
@@ -576,6 +685,7 @@ function nullishArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
     "NULL::numeric",
     "NULL",
     "NULL::numeric",
+    "NULLIF(1.005, 1.005)",
     ...(ctx.param ? (["$1"] as const) : []),
     ...(ctx.pulled ? (["src.k"] as const) : []),
   );
@@ -685,6 +795,11 @@ function wrappedKeeperArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
     { k: "or", l: atom("id IS NULL"), r: atom("true") } as Pred,
     atom("id = NULL"),
     atom("id = 1"),
+    { k: "or", l: atom("id = 1"), r: atom("1 = 1") } as Pred,
+    { k: "and", l: atom("id = 1"), r: atom("1 = 2") } as Pred,
+    ...(ctx.pulled
+      ? [atom(PULLED_BOOL), { k: "or", l: atom("id = 1"), r: atom(PULLED_BOOL) } as Pred]
+      : []),
   );
   const beside = leafArb(ctx, false);
   const kept = fc.oneof(keeperArb(depth, ctx), followedKeeperArb(depth));
@@ -695,10 +810,32 @@ function wrappedKeeperArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
         weight: 2,
       })
     : kept;
+  const column: Tree = { k: "leaf", v: "n42" };
   return fc.oneof(
     fc
       .tuple(fc.constantFrom("+" as const, "-" as const), kept)
       .map(([op, a]): Tree => ({ k: "unary", op, a, wrapped: true })),
+    // NULLIF over a fold that keeps the column: typed as its first argument's plan (#87 r12
+    // review P2-4, nullif-drops-pgtypes).
+    fc
+      .tuple(kept, fc.constantFrom<TreeLeaf>("1.005", "123.45"))
+      .map(([a, v]): Tree => ({ k: "nullif", a, b: { k: "leaf", v }, wrapped: true })),
+    // A strict call over `$1` beside the column: NULL when `$1` is, so the plan keeps the column
+    // (#87 r12 review P2-4, scan-ignores-params).
+    ...(ctx.param
+      ? [
+          fc
+            .tuple(fc.constantFrom("+" as const, "*" as const), fc.boolean())
+            .map(([op, first]): Tree => {
+              const call: Tree = { k: "op", op, l: column, r: { k: "leaf", v: "$1" } };
+              return {
+                k: "coalesce",
+                args: first ? [call, column] : [column, call],
+                wrapped: true,
+              };
+            }),
+        ]
+      : []),
     {
       arbitrary: fc
         .tuple(unfollowed, beside, keeperSide, fc.boolean())
@@ -831,8 +968,19 @@ const treeCaseArb = fc
       fc.constantFrom("plain" as const, "grouping sets" as const),
     ),
     source: fc.constantFrom(...SOURCES),
-    /** The pulled-up constant: NULL (dropped by a fold) or a value. */
-    k: fc.constantFrom("NULL::numeric", "1.005"),
+    /**
+     * The pulled-up constant: NULL (dropped by a fold) or a value, a literal or constants only
+     * (#87 r12 review P1-1: the planner pulls them up and folds them too).
+     */
+    k: fc.constantFrom(
+      "NULL::numeric",
+      "1.005",
+      "NULL::numeric + 0",
+      "CASE WHEN false THEN 1.0 END",
+      "COALESCE(NULL, NULL::numeric)",
+    ),
+    /** The pulled-up boolean (`src.b`) a WHEN reads: a literal or constants only. */
+    b: fc.constantFrom("true", "false", "1 = 1", "NOT false"),
     fn: fc.nat({ max: 2 }),
     nullParameter: fc.boolean(),
     stored: fc.boolean(),
@@ -857,7 +1005,10 @@ type TreeCase = typeof treeCaseArb extends fc.Arbitrary<infer T> ? T : never;
 const treesOf = (c: TreeCase) => (c.shape === "VALUES" ? [c.tree, c.second] : [c.tree]);
 const allNodes = (c: TreeCase) => treesOf(c).flatMap(nodes);
 const usesParam = (c: TreeCase) => allNodes(c).some((n) => isLeaf(n, "$1"));
-const usesSource = (c: TreeCase) => allNodes(c).some((n) => isLeaf(n, "src.k"));
+const whenAtoms = (c: TreeCase) =>
+  allNodes(c).flatMap((n) => (n.k === "case" && n.simple === null ? predAtoms(n.when) : []));
+const usesSource = (c: TreeCase) =>
+  allNodes(c).some((n) => isLeaf(n, "src.k")) || whenAtoms(c).includes(PULLED_BOOL);
 const treeParams = (c: TreeCase) => (usesParam(c) ? [c.nullParameter ? null : "1.005"] : []);
 
 function treeQuery(c: TreeCase): string {
@@ -865,10 +1016,10 @@ function treeQuery(c: TreeCase): string {
   const withs: string[] = [];
   let from = "t";
   if (usesSource(c)) {
-    if (c.source === "subquery") from = `t, (SELECT ${c.k} AS k) src`;
-    else if (c.source === "VALUES") from = `t, (VALUES (${c.k})) src(k)`;
+    if (c.source === "subquery") from = `t, (SELECT ${c.k} AS k, ${c.b} AS b) src`;
+    else if (c.source === "VALUES") from = `t, (VALUES (${c.k}, ${c.b})) src(k, b)`;
     else {
-      if (c.source === "CTE") withs.push(`src AS (SELECT ${c.k} AS k)`);
+      if (c.source === "CTE") withs.push(`src AS (SELECT ${c.k} AS k, ${c.b} AS b)`);
       from = "t, src";
     }
   }
@@ -914,7 +1065,9 @@ const treeStatement = (c: TreeCase) =>
 const treeSource = (c: TreeCase) => [
   "CREATE TABLE t (id INT, n42 NUMERIC(4,2), n NUMERIC)",
   `INSERT INTO t VALUES (1, ${c.stored ? "1.25" : "NULL"}, 2.5), (2, NULL, NULL)`,
-  ...(usesSource(c) && c.source === "view" ? [`CREATE VIEW src AS SELECT ${c.k} AS k`] : []),
+  ...(usesSource(c) && c.source === "view"
+    ? [`CREATE VIEW src AS SELECT ${c.k} AS k, ${c.b} AS b`]
+    : []),
 ];
 const treeLater = (c: TreeCase) =>
   c.wrapper === CTAS || c.wrapper === NO_DATA
@@ -1008,8 +1161,46 @@ async function minnowTree(c: TreeCase): Promise<Outcome & { readonly message?: s
   }
 }
 
+/**
+ * The r12 review's three P1-1 forms, each a table of another type on r13: a pulled-up NULL under a
+ * unary minus inside COALESCE, a constant comparison in a WHEN, NULLIF of equal constants.
+ */
+const n42: Tree = { k: "leaf", v: "n42" };
+const pin = (tree: Tree): TreeCase => ({
+  wrapper: CTAS,
+  shape: "plain",
+  source: "subquery",
+  k: "NULL::numeric",
+  b: "true",
+  fn: 0,
+  nullParameter: false,
+  stored: true,
+  tree,
+  second: { k: "leaf", v: "1.005" },
+});
+const P1_1_PINS: readonly TreeCase[] = [
+  pin({ k: "coalesce", args: [n42, { k: "unary", op: "-", a: { k: "leaf", v: "src.k" } }] }),
+  pin({
+    k: "case",
+    simple: null,
+    when: { k: "or", l: atom("id = 1"), r: atom("1 = 1") },
+    then: n42,
+    otherwise: { k: "leaf", v: "1.005" },
+  }),
+  pin({
+    k: "coalesce",
+    args: [{ k: "op", op: "*", l: n42, r: { k: "leaf", v: "NULLIF(1.005, 1.005)" } }, n42],
+  }),
+];
+
 /** The declared class of a next/ 0A000 (see the law above), or null for an undeclared one. */
-function refusalClass(message: string): "fold" | "executor" | null {
+function refusalClass(message: string): "fold" | "unlisted" | "executor" | null {
+  if (
+    /^Not supported yet \(columnType\): (?:CREATE TABLE AS|CREATE VIEW) of a column whose type next\/ cannot show/u.test(
+      message,
+    )
+  )
+    return "unlisted";
   if (message.startsWith("Not supported yet (columnType): CREATE TABLE AS of a column whose type"))
     return "fold";
   if (message.startsWith("The executor does not support ")) return "executor";
@@ -1032,7 +1223,9 @@ for (const seed of seedsFor("next-common-type-modifier-tree", [0xc0de3, 0xc0de4]
         const declared = (refusal: { code: string; message?: string }) => {
           const cls = refusalClass(refusal.message ?? "");
           return refusal.code === "0A000" &&
-            (cls === "executor" || (cls === "fold" && c.wrapper === CTAS))
+            (cls === "executor" ||
+              (cls === "fold" && c.wrapper === CTAS) ||
+              (cls === "unlisted" && c.wrapper !== "query"))
             ? cls
             : null;
         };
@@ -1044,7 +1237,7 @@ for (const seed of seedsFor("next-common-type-modifier-tree", [0xc0de3, 0xc0de4]
               `${label}: next/ refuses only as a declared class (${next.code} ${next.message ?? ""})`,
             ).not.toBeNull();
           if (cls !== null)
-            reach.reach(cls === "fold" ? "CTAS refused as the fold class" : "executor refusal");
+            reach.reach(cls === "executor" ? "executor refusal" : "CTAS refused as the fold class");
           if (cls === "fold" && pg.ok && pg.type !== analysed)
             reach.reach("CTAS refused where PostgreSQL's fold keeps a modifier");
         } else {
@@ -1111,8 +1304,47 @@ for (const seed of seedsFor("next-common-type-modifier-tree", [0xc0de3, 0xc0de4]
           reach.reach("CASE over a NULL parameter's fold, CTAS");
         if (c.nullParameter && usesParam(c)) reach.reach("$1 bound to NULL");
         if (depthOf(c.tree) >= 4) reach.reach("a tree four levels deep");
+        // The constant folds the r12 review found (P1-1) and the two compositions its surviving
+        // mutants broke (P2-4).
+        const atoms = whenAtoms(c);
+        const constantFold =
+          atoms.some((a) => CONSTANT_COMPARISONS.includes(a)) ||
+          all.some((n) => isLeaf(n, "NULLIF(1.005, 1.005)", "NULLIF(1.005, 2)"));
+        if (atoms.some((a) => CONSTANT_COMPARISONS.includes(a)))
+          reach.reach("comparison of constants in WHEN");
+        if (all.some((n) => isLeaf(n, "NULLIF(1.005, 1.005)", "NULLIF(1.005, 2)")))
+          reach.reach("NULLIF of constants");
+        if (atoms.includes(PULLED_BOOL)) reach.reach("pulled-up boolean in WHEN");
+        const pulledValue = all.some((n) => isLeaf(n, "src.k"));
+        if (pulledValue && !["NULL::numeric", "1.005"].includes(c.k))
+          reach.reach("pulled-up constant of constants");
+        const strictOverPulled = all.some(
+          (n) =>
+            (n.k === "op" && (isLeaf(n.l, "src.k") || isLeaf(n.r, "src.k"))) ||
+            ((n.k === "unary" || n.k === "round") && isLeaf(n.a, "src.k")),
+        );
+        if (c.wrapper === CTAS && (strictOverPulled || atoms.includes(PULLED_BOOL)))
+          reach.reach("a pulled-up constant under a strict call or in a WHEN, CTAS");
+        if (
+          c.wrapper === CTAS &&
+          !next.ok &&
+          pg.ok &&
+          pg.type !== analysed &&
+          (constantFold || atoms.includes(PULLED_BOOL) || pulledValue)
+        )
+          reach.reach("CTAS refused where a constant fold keeps a modifier");
+        if (
+          c.wrapper === CTAS &&
+          top.k === "nullif" &&
+          top.wrapped === true &&
+          top.a.k !== "leaf" &&
+          next.ok
+        )
+          reach.reach("NULLIF over a fold that keeps the column, CTAS");
+        if (c.wrapper === CTAS && c.nullParameter && top.k === "coalesce" && top.wrapped === true)
+          reach.reach("a NULL $1 under an operator beside the column, CTAS");
       }),
-      { seed, numRuns: 150 },
+      { seed, numRuns: 200, examples: P1_1_PINS.map((c) => [c] as [TreeCase]) },
     );
     reach.assertReached();
   });

@@ -8,7 +8,7 @@
 import { strongestRowLock } from "../../engine/row-locking.js";
 import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
-import { aggregateArgument, aggregateResult } from "../ir/functions.js";
+import { AGGREGATES, aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import { isAggregateCall } from "../../engine/query.js";
 import { rewriteSource } from "../../engine/json-call-sources.js";
@@ -23,8 +23,9 @@ import {
   unmodified,
   type Typed,
 } from "./coerce.js";
+import { list, listed, vary, varying } from "./allow-list.js";
 import { PlanningError, unsupported } from "./errors.js";
-import { isNullLiteral, nullLiteral } from "./literals.js";
+import { nullLiteral } from "./literals.js";
 import {
   asBool,
   lowerPredicate,
@@ -76,6 +77,28 @@ interface AggregateDraft {
 }
 
 const INT8: PhysicalType = { kind: "int64" };
+
+/**
+ * Whether an aggregate's value is on CREATE TABLE AS's allow-list (lower/allow-list.ts): one with
+ * a single result type is; min, max, mode, percentile_disc and a decorrelated subquery's
+ * single_value over a listed value are, typed by `unmodified` and the grouping-sets rewrite as
+ * PostgreSQL types them (#87 r9 to r12); any other polymorphic one (array_agg) is not.
+ */
+function aggregateListed(draft: AggregateDraft): boolean {
+  switch (draft.fn) {
+    case "min":
+    case "max":
+    case "single_value":
+      return draft.args.every((arg) => listed(arg.expr));
+    case "mode":
+    case "percentile_disc":
+      return draft.orderBy.every((key) => listed(key.typed.expr));
+    default:
+      return AGGREGATES[draft.fn].every(
+        (overload) => overload.result !== "T" && overload.result !== "T[]",
+      );
+  }
+}
 
 /** Exact structural identity after coercion (including privately normalized
  * temporal casts). No evaluation or reassociation: ORDER BY may reuse its
@@ -472,8 +495,12 @@ class Grouping {
   #aggregateColumn(position: number): Typed {
     const draft = this.aggregates[position];
     if (draft === undefined) throw new PlanningError("aggregate vanished", "XX000");
+    // An aggregate is never folded to a constant; listed as `aggregateListed` says.
     return {
-      expr: column(this.keys.length + position, draft.type),
+      expr: list(
+        vary(column(this.keys.length + position, draft.type), true),
+        aggregateListed(draft),
+      ),
       nullable: draft.nullable,
       big: draft.big,
       ...(draft.analysed === undefined ? {} : { analysed: draft.analysed }),
@@ -485,7 +512,7 @@ class Grouping {
     const key = this.keys[position];
     if (key === undefined) throw new PlanningError("group key vanished", "XX000");
     return {
-      expr: column(position, key.expr.type),
+      expr: list(vary(column(position, key.expr.type), varying(key.expr)), listed(key.expr)),
       nullable: key.nullable,
       big: key.big,
       ...pgTypesOf(key),
@@ -849,9 +876,8 @@ export function lowerBlock(
     ...(item.record ? { record: true as const } : {}),
     ...(item.composite ? { composite: true as const } : {}),
     ...pgTypesOf(item),
-    ...(item.expr.op === "literal" && (isNullLiteral(item.expr) || item.expr.type.kind === "bool")
-      ? { constant: true as const }
-      : {}),
+    ...(listed(item.expr) ? { listed: true as const } : {}),
+    ...(varying(item.expr) ? { varying: true as const } : {}),
     ...(item.collation === undefined ? {} : { collation: item.collation }),
   }));
   current = {
