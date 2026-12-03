@@ -1910,7 +1910,11 @@ current profile's cells it ran and keeps every other profile and the targets. A 
 `provisional` was calibrated on a noisy or unrepresentative host; recalibrate it on the machine
 that runs the lane, and treat that update as a code change. A new CI profile starts empty, so its
 nightly run fails as uncalibrated until the hosted workflow is run with `recalibrate=all` and the
-uploaded baseline file is committed. Use `recalibrate=S_q7` for the approved NUMERIC ROUND
+uploaded baseline file is committed. A new cell on an existing profile fails the same way until
+the hosted workflow is run with `recalibrate=cells` and `cells` naming it (cell or query ids,
+comma-separated, as `--only` takes them); that run records only those cells. An `--only` name
+that matches no selected cell is an error, so a misspelt calibration cannot pass while recording
+nothing. Use `recalibrate=S_q7` for the approved NUMERIC ROUND
 correction from `4e7b6a0c`; its new measurements must come from the hosted runner. That cell's
 calibration records the authority and workflow run URL.
 

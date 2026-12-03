@@ -137,11 +137,11 @@ function scaleDatasets(): AnalyticsDataset[] {
 }
 const datasets = suite === "point" ? [] : scaleDatasets();
 
-const matchesOnly = (cellId: string): boolean => {
-  if (only.length === 0) return true;
+const matchesOnly = (cellId: string, names: readonly string[] = only): boolean => {
+  if (names.length === 0) return true;
   const bare = cellId.split("/")[1] ?? cellId;
   const query = bare.split("@")[0] ?? bare;
-  return only.some((o) => o === cellId || o === bare || o === query);
+  return names.some((o) => o === cellId || o === bare || o === query);
 };
 const includeAnalytics = (cell: AnalyticsCell): boolean => matchesOnly(cell.id);
 const includePoint = (cell: PointCellName): boolean => matchesOnly(`point/${cell}`);
@@ -500,6 +500,10 @@ async function main(): Promise<number> {
         .map((c) => c.id),
     ),
   ];
+  // A misspelt --only would select nothing and, with --update, record nothing yet exit green.
+  const unmatched = only.filter((o) => !selected.some((cell) => matchesOnly(cell, [o])));
+  if (unmatched.length > 0)
+    throw new Error(`--only names no selected cell: ${unmatched.join(", ")}`);
   if (update) for (const cell of selected) calibrationProvenance(cell, process.env);
   const started = Date.now();
   const first = await withBrowser(async (browser) => {
