@@ -14926,6 +14926,22 @@ export const LOST_RUN_RESEND_REACH = [
 ] as const;
 
 /**
+ * request-outcomes.test.ts "a request an import's drain loses keeps that answer when the import
+ * fails": the lead's #91 r8 rulings 2 to 4 (#91 r7 review P-D1, P-D2).
+ */
+export const IMPORT_DRAIN_LOST_REACH = [
+  "write with an effect",
+  "update with an effect",
+  "update matching no row",
+  "refused while running",
+  "create table",
+  "running",
+  "queued behind a lost run",
+  "resent on the same owner",
+  "resent after an owner restart",
+] as const;
+
+/**
  * request-outcomes.test.ts "pipelined, cancelled and resent ends end only their own transaction":
  * the #91 r6 review's shapes (a second end pipelined behind the first, a stray end, two cancelled
  * ends with an end that ran between, a BEGIN by prepared handle cancelled) and their duplicates.
@@ -14951,4 +14967,7 @@ export const TRANSACTION_END_SEQUENCE_REACH = [
   "an end cancelled",
   "a BEGIN cancelled",
   "a BEGIN by prepared handle cancelled",
+  "duplicate of a cancelled BEGIN, answered",
+  "duplicate of a cancelled end, answered",
+  "duplicate of a cancelled INSERT, answered",
 ] as const;

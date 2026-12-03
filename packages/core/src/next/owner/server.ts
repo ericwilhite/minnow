@@ -454,10 +454,16 @@ class Connection {
   >();
   /** Ends' answers, by `slot:end seq`, oldest first (`#namesEndedTransaction`). */
   readonly #ended = new Map<string, Extract<OwnerMessage, { t: "done" | "error" }>>();
+  /**
+   * Requests answered cancelled before they started, by seq (true: closed early), oldest first:
+   * one delivered again gets that answer again and never runs (owner/errors.ts CancelledError:
+   * no effect).
+   */
+  readonly #cancelledBeforeStart = new Map<number, boolean>();
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
-  readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
+  readonly #queued = new Map<number, { cancelled: boolean; close: boolean; lost?: boolean }>();
   readonly #streams = new Map<number, Stream>();
   readonly #live = new Map<number, LiveHandle>();
   readonly #inspectionReplies = new Map<
@@ -493,7 +499,8 @@ class Connection {
     this.#drainingForRestore = true;
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
-    for (const queued of this.#queued.values()) queued.cancelled = true;
+    // Lost with the database, not cancelled: nobody asked (57014 answers only a cancel).
+    for (const queued of this.#queued.values()) queued.lost = true;
     for (const [seq, running] of this.#running) {
       if (seq === except) continue;
       running.lost = new SessionLostError(
@@ -967,7 +974,8 @@ class Connection {
     const unblock = (): void => {
       if (blocks) slot.blocking--;
     };
-    const queued = { cancelled: false, close: false };
+    // A duplicate of a request still waiting shares its cancellation.
+    const queued = this.#queued.get(request.seq) ?? { cancelled: false, close: false };
     this.#queued.set(request.seq, queued);
     // A read that bypassed the queue was issued before this request: whatever this is (BEGIN,
     // DDL, another write), it waits for those reads to settle, as strict order would have made it.
@@ -975,10 +983,32 @@ class Connection {
     const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
-      // Cancelled while it waited behind its session: never admitted, never run.
-      if (queued.cancelled) {
+      // Lost to an import's drain while it waited behind its session: never run.
+      if (queued.lost === true && !queued.cancelled) {
         unblock();
-        this.#answerCancelledBeforeStart(request, slot, queued.close);
+        const lost = new SessionLostError("transaction", request.seq, "none");
+        const answer = (): void => {
+          this.post({ t: "error", seq: request.seq, error: toWireError(lost) });
+        };
+        // Answered on an open connection, so recorded as a run the drain loses is: a resend
+        // gets this answer and never runs (lead's #91 r8 ruling 4).
+        let planned: PlannedStatement | null = null;
+        if (request.t === "statement")
+          try {
+            planned = this.#planStatement(this.#engineSession(slot), request);
+          } catch {
+            planned = null;
+          }
+        const before = slot.engine?.transaction ?? "idle";
+        const recording = this.#recordRefusal(request, planned, before, lost);
+        if (recording === null) return answer();
+        return recording.then(answer);
+      }
+      // Cancelled while it waited behind its session: never admitted, never run.
+      const answeredCancelled = this.#cancelledBeforeStart.get(request.seq);
+      if (queued.cancelled || answeredCancelled !== undefined) {
+        unblock();
+        this.#answerCancelledBeforeStart(request, slot, queued.close || answeredCancelled === true);
         return;
       }
       let result: void | Promise<void>;
@@ -1079,11 +1109,18 @@ class Connection {
             ? null
             : (this.#prepared.get(String(request.prepared))?.text ?? null)))
         : null;
+    // A duplicate of one already answered names nothing again.
     if (
+      !this.#cancelledBeforeStart.has(request.seq) &&
       (slot.engine?.transaction ?? "idle") !== "idle" &&
       (request.t === "begin" || (text !== null && classifyStatementText(text) === "begin"))
     )
       slot.transaction.add(request.seq);
+    this.#cancelledBeforeStart.set(request.seq, close);
+    if (this.#cancelledBeforeStart.size > ENDED_TRANSACTIONS_KEPT) {
+      const oldest = this.#cancelledBeforeStart.keys().next().value;
+      if (oldest !== undefined) this.#cancelledBeforeStart.delete(oldest);
+    }
     if (!close) {
       this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
       return;
@@ -1708,13 +1745,13 @@ class Connection {
         }
       }
     } catch (error) {
-      const lost = this.#settleLost(request, running, run);
-      if (!lost) this.#finishLedger(request, planned, before, session, null, true, error);
+      // Synchronous: nothing has lost this run yet (`running` is this call's own).
+      this.#finishLedger(request, planned, before, session, null, true, error);
       const mapped = this.#mapError(error, running);
       const refused = () => {
         this.post({ t: "error", seq: request.seq, error: toWireError(mapped) });
       };
-      const recording = lost ? null : this.#recordRefusal(request, planned, before, mapped, run);
+      const recording = this.#recordRefusal(request, planned, before, mapped, run);
       if (recording === null) {
         refused();
         finish();
@@ -2050,7 +2087,9 @@ class Connection {
       });
       const mapped = this.#mapError(failure, running);
       if (!this.#settleLost(request, running, run)) {
-        this.#finishLedger(request, planned, before, session, null, true, failure, run);
+        // A loss answered on an open connection is recorded as answered (`#settleLost`).
+        const answer = running.lost ?? failure;
+        this.#finishLedger(request, planned, before, session, null, true, answer, run);
         await this.#recordRefusal(request, planned, before, mapped, run);
       }
       this.post({
@@ -2102,15 +2141,18 @@ class Connection {
   }
 
   /**
-   * A run its connection lost before the commit point (the connection ended, the owner is being
-   * replaced, or its unread result was swept) has no outcome: its error is the loss, not an answer
-   * (lead's ruling, RESEND_AFTER_LOST_RUN_ANSWERS_57014: it was recorded with the run's own
-   * cancellation, so a resend answered a 57014 nobody asked for). Its admission is settled and
-   * nothing is recorded, so a resend runs it and it commits once. True when that applies.
+   * A run lost with its connection before the commit point (the connection ended, or the owner
+   * stepped down) has no outcome: nobody saw its loss, and its error is not an answer (lead's
+   * ruling, RESEND_AFTER_LOST_RUN_ANSWERS_57014: it was recorded with the run's own cancellation,
+   * so a resend answered a 57014 nobody asked for). Its admission is settled and nothing is
+   * recorded, so a resend runs it and it commits once. True when that applies. A loss answered on
+   * an open connection (an import's drain, the idle-result sweep) is an answer like any other:
+   * the caller records it, so a redelivery gets it again (#91 r7 review P-S1, lead's ruling).
    */
   #settleLost(request: Request, running: Running, run: Run | SyncRun | null | undefined): boolean {
     if (running.lost === null || (run != null && "reachedCommit" in run && run.reachedCommit))
       return false;
+    if (this.#state !== "closed") return false;
     this.#server.engine.ledger.settle(this.clientId, request.seq);
     return true;
   }

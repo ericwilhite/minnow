@@ -28,6 +28,7 @@ import {
   TRANSACTION_END_IDENTITY_REACH,
   TRANSACTION_END_SEQUENCE_REACH,
   LOST_RUN_RESEND_REACH,
+  IMPORT_DRAIN_LOST_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
@@ -42,6 +43,7 @@ import { ChunkReader } from "../page/reader.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Harness, autocommit, batch, ints, powerLossImage, texts } from "../write/test-support.js";
 import { raw } from "./owner-harness.js";
+import { snapshotOwner } from "./snapshot-owner-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import { TransactionEndedError } from "../owner/errors.js";
 
@@ -1102,7 +1104,8 @@ for (const seed of seedsFor("next-lost-run-resend", [0xd1d1, 0xd1d2]))
       }),
       {
         seed,
-        numRuns: 24,
+        // Without the examples both committed seeds meet the reach (#91 r7 review P3-5).
+        numRuns: 48,
         // Every kind at each hold.
         examples: (Object.keys(LOST_KINDS) as LostKind[]).flatMap((kind, k) =>
           (["waiting for the writer turn", "its commit flushing"] as const).map((at) => [
@@ -1124,6 +1127,212 @@ for (const seed of seedsFor("next-lost-run-resend", [0xd1d1, 0xd1d2]))
     );
     reach.assertReached();
   });
+
+const importLostArb = fc.record({
+  kind: fc.constantFrom(...(Object.keys(LOST_KINDS) as LostKind[])),
+  /**
+   * Where the request is when the import drains its connection: waiting for the writer turn
+   * another session holds, or queued behind another request of its session that is.
+   */
+  at: fc.constantFrom("running" as const, "queued behind a lost run" as const),
+  resend: fc.constantFrom("on the same owner" as const, "after an owner restart" as const),
+});
+
+/** An answer for the oracle: its error's name, code and effect, or its command and count. */
+function lossAnswer(message: unknown): string {
+  const m = message as {
+    t: string;
+    error?: { name?: string; props?: { code?: string; sqlState?: string; effect?: string } };
+  };
+  if (m.t !== "error") return plainAnswer(message);
+  const p = m.error?.props ?? {};
+  return `error ${String(m.error?.name)} ${String(p.code ?? p.sqlState)}${
+    p.effect === undefined ? "" : ` effect ${p.effect}`
+  }`;
+}
+
+/**
+ * Law: the lead's #91 r8 rulings 2 to 4 (#91 r7 review P-D1, P-D2): a request an import's drain
+ * loses on an open connection is answered SessionLostError with no effect, never 57014 (nobody
+ * cancelled it), and that answer is its outcome: a resend gets it again and never runs, on the
+ * same owner and after an owner restart, when the import's source fails and the database is
+ * kept. A loss nobody saw (its connection closed first) has no outcome instead (the property
+ * above). Oracle: the first answer, and the database as it stood before the drain (the holder's
+ * transaction is lost with it).
+ */
+for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
+  it(`a request an import's drain loses keeps that answer when the import fails (seed ${String(seed)})`, async () => {
+    const reach = createReach("import drain lost", IMPORT_DRAIN_LOST_REACH);
+    await fc.assert(
+      fc.asyncProperty(importLostArb, async (c) => {
+        reach.beginHistory();
+        const owner = await snapshotOwner("OPFS", "import-drain-lost");
+        try {
+          const cur = owner.current;
+          const holder = await cur.connect();
+          await holder.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+          await holder.query("INSERT INTO t VALUES (1, 0)");
+          await holder.query("CREATE TABLE h (id INT)");
+          // Another session holds the writer turn: the requests wait before their commit point.
+          await holder.query("BEGIN");
+          await holder.query("INSERT INTO h VALUES (1)");
+          const id = "e".repeat(32);
+          const first = raw(cur.server, id, 1);
+          const seq = c.at === "running" ? 1 : 2;
+          if (c.at === "queued behind a lost run")
+            first.deliver(first.statement(1, "INSERT INTO h VALUES (2)"));
+          const request = first.statement(seq, LOST_KINDS[c.kind].sql);
+          first.deliver(request);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          const final = (m: { t: string }, n = seq): boolean =>
+            (m.t === "done" || m.t === "error") && "seq" in m && m.seq === n;
+          expect(
+            first.replies.filter((m) => final(m, 1) || final(m, 2)),
+            "waiting when the import starts",
+          ).toEqual([]);
+          const importer = await cur.connect();
+          let fail = (): void => undefined;
+          const failing = new Promise<void>((resolve) => {
+            fail = resolve;
+          });
+          const importing = importer
+            .importSnapshotStream(
+              // eslint-disable-next-line require-yield -- the source fails before its first chunk
+              (async function* () {
+                await failing;
+                throw new Error("the import's source failed");
+              })(),
+            )
+            .then(
+              () => "imported",
+              () => "the import failed",
+            );
+          const lost = lossAnswer(await first.reply(seq));
+          expect(lost, "lost, never cancelled: nobody asked").toBe(
+            "error SessionLostError MINNOW_SESSION_LOST effect none",
+          );
+          fail();
+          expect(await importing, "the database is kept").toBe("the import failed");
+          await until(() => first.replies.some((m) => m.t === "connectionReset"));
+          const server =
+            c.resend === "on the same owner" ? cur.server : (await owner.restart()).server;
+          const resender = raw(server, id, 2);
+          resender.deliver({ ...request, retry: true, generation: 2 });
+          expect(lossAnswer(await resender.reply(seq)), "the first answer, recorded").toBe(
+            "error RecordedFailureError MINNOW_SESSION_LOST",
+          );
+          resender.deliver({ ...request, retry: true, generation: 2 });
+          await until(() => resender.replies.filter((m) => final(m)).length === 2);
+          expect(
+            lossAnswer(resender.replies.filter((m) => final(m))[1]),
+            "its duplicate's answer",
+          ).toBe("error RecordedFailureError MINNOW_SESSION_LOST");
+          const reader = await owner.current.connect();
+          const rows = (await reader.query("SELECT id, v FROM t ORDER BY id")).rows();
+          expect(
+            rows.map((row) => row.map(String)),
+            "t as it stood before the drain",
+          ).toEqual([["1", "0"]]);
+          expect((await reader.query("SELECT count(*) FROM h")).rows(), "h").toEqual([[0]]);
+          const u = await reader.query("SELECT count(*) FROM u").then(
+            () => "created",
+            () => "absent",
+          );
+          expect(u, "never run, so u was never created").toBe("absent");
+          reach.reach(c.kind);
+          reach.reach(c.at);
+          reach.reach(`resent ${c.resend}`);
+        } finally {
+          await owner.close();
+        }
+      }),
+      {
+        seed,
+        numRuns: 40,
+        // The #91 r7 review's P-D1 (both resends) and P-D2.
+        examples: [
+          [{ kind: "write with an effect", at: "running", resend: "on the same owner" }],
+          [{ kind: "write with an effect", at: "running", resend: "after an owner restart" }],
+          [
+            {
+              kind: "write with an effect",
+              at: "queued behind a lost run",
+              resend: "on the same owner",
+            },
+          ],
+        ],
+      },
+    );
+    reach.assertReached();
+  });
+
+/**
+ * The #91 r7 review's P-S1: the idle-result sweep loses a query streaming inside a transaction
+ * on an open connection, and answers SessionLostError. That answer is recorded: the query
+ * delivered again gets it, in the failed transaction and in a later one (lead's #91 r8 ruling 4;
+ * before, the redelivery ran and answered 25P02, then recorded that).
+ */
+it("a query the idle-result sweep loses inside a transaction keeps that answer", async () => {
+  const h = new Harness("strict", "memory");
+  Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const server = new OwnerServer(engine, {
+    ownerId: "swept",
+    epoch: 1,
+    build: "test",
+    abandonedStreamMs: 100,
+  });
+  const client = new ProtocolClient();
+  const { port1, port2 } = new MessageChannel();
+  server.accept(port1);
+  await client.connect(port2);
+  try {
+    await client.query("CREATE TABLE long (id INT)");
+    await client.query("INSERT INTO long SELECT g FROM generate_series(1, 20000) AS s(g)");
+    const r = raw(server, "f".repeat(32), 1);
+    r.deliver(r.statement(1, "BEGIN"));
+    await r.reply(1);
+    const select = r.statement(2, "SELECT id FROM long", [], {
+      result: { windowBytes: 16 * 1024, frameRows: null, wantRows: true },
+    });
+    r.deliver(select);
+    expect(lossAnswer(await r.reply(2)), "swept").toBe(
+      "error SessionLostError MINNOW_SESSION_LOST effect none",
+    );
+    const answers = () =>
+      r.replies.filter((m) => "seq" in m && m.seq === 2 && (m.t === "done" || m.t === "error"));
+    r.deliver(select);
+    await until(() => answers().length === 2);
+    expect(lossAnswer(answers()[1]), "delivered again in the failed transaction").toBe(
+      "error RecordedFailureError MINNOW_SESSION_LOST",
+    );
+    r.deliver(r.statement(3, "ROLLBACK"));
+    await r.reply(3);
+    r.deliver(r.statement(4, "BEGIN"));
+    await r.reply(4);
+    r.deliver({ ...select, result: { windowBytes: 1 << 24, frameRows: null, wantRows: true } });
+    await until(() => answers().length === 3);
+    expect(lossAnswer(answers()[2]), "delivered again in a later transaction").toBe(
+      "error RecordedFailureError MINNOW_SESSION_LOST",
+    );
+  } finally {
+    client.close();
+    const stop = server.quiesce("closing");
+    await stop.drained;
+    stop.finish();
+    port1.close();
+    port2.close();
+    await engine.close();
+    await h.close();
+  }
+});
 
 /**
  * One request of a session's sequence, and whether the client cancels it while it waits or the
@@ -1213,6 +1422,7 @@ function sequenceShapes(c: Sequence): Array<(typeof TRANSACTION_END_SEQUENCE_REA
     if (endSinceBegin) shapes.push("a second end pipelined behind the first");
     endSinceBegin = true;
   }
+  // Ends that ran and were delivered again (a cancelled request's duplicate is its own state).
   const resent = c.held.flatMap((step, i) =>
     isEnd(step) && !step.cancelled && step.again ? [i] : [],
   );
@@ -1307,9 +1517,10 @@ for (const seed of seedsFor("next-transaction-end-sequences", [0xd1c1, 0xd1c2]))
           const model = shadow(c);
           const answers = await Promise.all(issued.map((x) => x.answered));
           expect(answers, "each held request's answer").toEqual(model.answers);
-          // Each end marked `again` is delivered again on the same connection, after every
-          // request issued behind it.
-          const resent = issued.filter((x) => isEnd(x.step) && !x.step.cancelled && x.step.again);
+          // Each end that ran and each request answered cancelled before it started (any kind:
+          // BEGIN, an end, an INSERT) marked `again` is delivered again on the same connection,
+          // after every request issued behind it (#91 r7 review P1: a cancelled one then ran).
+          const resent = issued.filter((x) => x.step.again && (x.step.cancelled || isEnd(x.step)));
           for (const { message } of resent) {
             if (message === undefined) throw new Error("the end was not posted when issued");
             link.again({ ...message, retry: c.duplicate === "retry" });
@@ -1324,11 +1535,25 @@ for (const seed of seedsFor("next-transaction-end-sequences", [0xd1c1, 0xd1c2]))
             expect(replies.length, "answered at most once more").toBeLessThanOrEqual(2);
             if (replies[1] !== undefined)
               expect(answered(replies[1]), "the duplicate's answer").toBe(answered(replies[0]));
-            reach.reach(
-              message?.transaction === undefined
-                ? "duplicate of an unnamed end"
-                : "duplicate of a named end",
+          }
+          for (const { step, message } of resent) {
+            const replies = link.received.filter(
+              (m) => (m.t === "done" || m.t === "error") && m.seq === message?.seq,
             );
+            if (!step.cancelled)
+              reach.reach(
+                message?.transaction === undefined
+                  ? "duplicate of an unnamed end"
+                  : "duplicate of a named end",
+              );
+            else if (replies[1] !== undefined)
+              reach.reach(
+                step.op === "BEGIN"
+                  ? "duplicate of a cancelled BEGIN, answered"
+                  : step.op === "INSERT"
+                    ? "duplicate of a cancelled INSERT, answered"
+                    : "duplicate of a cancelled end, answered",
+              );
           }
           expect(await issue(plain(c.last), -1), "the client's own end").toBe(model.last);
           const rows = (await db.client.query("SELECT id FROM t ORDER BY id")).rows();
@@ -1347,7 +1572,7 @@ for (const seed of seedsFor("next-transaction-end-sequences", [0xd1c1, 0xd1c2]))
       }),
       {
         seed,
-        numRuns: 40,
+        numRuns: 120,
         examples: [
           // #91 r6 review P-U1: a second COMMIT pipelined behind the first, delivered again after
           // a later BEGIN, then that transaction's own ROLLBACK.
