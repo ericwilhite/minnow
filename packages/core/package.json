@@ -152,6 +152,7 @@
     "!dist/**/*.map",
     "!dist/storage/fixture-shape.*",
     "!dist/engine/storage-test-helpers.*",
+    "!dist/engine/line-comments-0x.fixture.*",
     "!dist/testing/seeds.*",
     "!dist/testing/oracle.*",
     "!dist/testing/reach.*",
