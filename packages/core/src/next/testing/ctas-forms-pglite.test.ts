@@ -42,12 +42,6 @@ interface Case {
   readonly target: string;
   /** The full tag by PostgreSQL's rule, when it succeeds. */
   readonly tag?: string;
-  /**
-   * A value that does not fit its numeric parameter: both refuse and nothing is created, but
-   * next/ says 22023 where PostgreSQL says 22003 or 22P02 (divergences.ts
-   * TEXT_VALUE_FOR_NUMERIC_PARAMETER, a known bug filed for its own fix).
-   */
-  readonly knownBindingBug?: true;
 }
 
 const CASES: Case[] = [
@@ -105,7 +99,6 @@ const CASES: Case[] = [
     sql: "CREATE TABLE c_nodata_range AS SELECT $1::int AS x WITH NO DATA",
     params: [2 ** 40],
     target: "c_nodata_range",
-    knownBindingBug: true,
   },
   {
     sql: "CREATE TABLE c_nodata_bound AS SELECT $1::int AS x WITH NO DATA",
@@ -117,7 +110,6 @@ const CASES: Case[] = [
     sql: "CREATE TABLE IF NOT EXISTS src AS SELECT $1::int AS x",
     params: [2 ** 40],
     target: "src",
-    knownBindingBug: true,
   },
   {
     sql: "CREATE TEMP TABLE c_temp_data AS SELECT i FROM src WITH DATA",
@@ -172,15 +164,7 @@ async function compare(pg: PGlite, db: Db, c: Case): Promise<void> {
   } catch (error) {
     actual = { ok: false, code: (error as { sqlState?: string }).sqlState ?? String(error) };
   }
-  if (
-    c.knownBindingBug === true &&
-    !actual.ok &&
-    !expected.ok &&
-    actual.code === "22023" &&
-    (expected.code === "22003" || expected.code === "22P02")
-  ) {
-    // The known binding bug: the code alone differs (the target is still compared below).
-  } else expect(actual, c.sql).toEqual(expected);
+  expect(actual, c.sql).toEqual(expected);
   if (actual.ok && c.tag !== undefined) expect(fullTag, `${c.sql}: the full tag`).toBe(c.tag);
   // What the target holds afterwards: an index or view stays what it was; a table its rows.
   const read = async (run: (sql: string) => Promise<unknown[][]>) => {

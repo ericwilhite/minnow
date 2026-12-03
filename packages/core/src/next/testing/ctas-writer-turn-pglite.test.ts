@@ -44,11 +44,8 @@ import { seedsFor } from "../../testing/seeds.js";
 import {
   COPY_PLANNED_BEFORE_THE_TURN,
   DML_PLANNED_BEFORE_THE_TURN,
-  NUMBER_VALUE_FOR_TEXT_PARAMETER,
   REAL_AS_FLOAT32,
-  REAL_INTEGER_ARITHMETIC_IS_REAL,
   REAL_INTEGER_COMPARISON_IS_REAL,
-  TEXT_VALUE_FOR_NUMERIC_PARAMETER,
   WHERE_BEFORE_SELECT_LIST,
 } from "./divergences.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -496,10 +493,10 @@ async function serially(c: Case): Promise<{
 /**
  * next/'s serial outcome against PostgreSQL's: equal, or one registered entry explains the one
  * difference (divergences.ts), or the registered parity gap row-site-variable-expression
- * (next-parity-gaps.ts), each matched narrowly. Five are known bugs awaiting their own fix
- * (TEXT_VALUE_FOR_NUMERIC_PARAMETER, its mirror NUMBER_VALUE_FOR_TEXT_PARAMETER,
- * REAL_INTEGER_ARITHMETIC_IS_REAL, REAL_INTEGER_COMPARISON_IS_REAL, WHERE_BEFORE_SELECT_LIST),
- * not accepted divergences; COPY_PLANNED_BEFORE_THE_TURN and DML_PLANNED_BEFORE_THE_TURN (a known
+ * (next-parity-gaps.ts), each matched narrowly. Two are known bugs awaiting their own fix
+ * (REAL_INTEGER_COMPARISON_IS_REAL, WHERE_BEFORE_SELECT_LIST), not accepted divergences;
+ * #94 removed three others (a parameter is read through its type's input function, and real +
+ * integer is double precision); COPY_PLANNED_BEFORE_THE_TURN and DML_PLANNED_BEFORE_THE_TURN (a known
  * bug on main) wait for #69.
  */
 function agreesWithPostgres(
@@ -558,62 +555,16 @@ function agreesWithPostgres(
     listedGap({ sqlState: minnow.code, message })?.id === "row-site-variable-expression"
   )
     return "row-site-variable-expression";
-  const asReal = (rows: string) =>
-    JSON.stringify(
-      (JSON.parse(rows) as string[])
-        .map((row) => (JSON.parse(row) as string[]).map((value) => Math.fround(Number(value))))
-        .map((row) => JSON.stringify(row))
-        .sort(),
-    );
-  /** REAL_INTEGER_ARITHMETIC_IS_REAL's column: `a + 1` over a real, typed real, not double. */
-  const realArithmetic =
-    c.statement === "copy" &&
-    c.select === "a + 1 AS x" &&
-    JSON.stringify(minnow.ok ? minnow.columns : null) === JSON.stringify(["x:real"]) &&
-    JSON.stringify(pg.ok ? pg.columns : null) === JSON.stringify(["x:double precision"]);
   // REAL_INTEGER_COMPARISON_IS_REAL: the same columns, and exactly the rows PostgreSQL copies
-  // when the predicate compares in real. With REAL_INTEGER_ARITHMETIC_IS_REAL too (seed 424242
-  // after #87 r8's draws: `a + 1` over the real column swapped in, `b = $1` an int against a
-  // prepared real): that column typed real, its values the real-compared rows' as float4.
-  if (comparedInReal !== null && minnow.ok && pg.ok) {
-    if (
-      JSON.stringify(minnow.columns) === JSON.stringify(pg.columns) &&
-      minnow.rows === comparedInReal
-    )
-      return REAL_INTEGER_COMPARISON_IS_REAL.id;
-    if (realArithmetic && asReal(minnow.rows) === asReal(comparedInReal))
-      return `${REAL_INTEGER_COMPARISON_IS_REAL.id}+${REAL_INTEGER_ARITHMETIC_IS_REAL.id}`;
-  }
-  // TEXT_VALUE_FOR_NUMERIC_PARAMETER: a value that does not fit its numeric parameter (text, or a
-  // fraction for an integer), which PostgreSQL's input function refuses with 22P02. (#87 r7: a
-  // number past a numeric(p,s) target is no longer one: `$1` is plain numeric, and the column's
-  // assignment cast refuses it with PostgreSQL's 22003.)
+  // when the predicate compares in real.
   if (
-    params(c).length > 0 &&
-    !minnow.ok &&
-    !pg.ok &&
-    minnow.code === "22023" &&
-    pg.code === "22P02"
+    comparedInReal !== null &&
+    minnow.ok &&
+    pg.ok &&
+    JSON.stringify(minnow.columns) === JSON.stringify(pg.columns) &&
+    minnow.rows === comparedInReal
   )
-    return TEXT_VALUE_FOR_NUMERIC_PARAMETER.id;
-  // NUMBER_VALUE_FOR_TEXT_PARAMETER: a statement sent as text, whose number (bound for its
-  // column's original, numeric type) meets a parameter now inferred text: the holder swapped in a
-  // text column under that name (an odd number of times: two swaps restore the numeric column).
-  if (
-    c.via === "text" &&
-    typeof params(c)[0] === "number" &&
-    c.types.includes("TEXT") &&
-    swapped(c) &&
-    !minnow.ok &&
-    minnow.code === "22023" &&
-    pg.ok
-  )
-    return NUMBER_VALUE_FOR_TEXT_PARAMETER.id;
-  // REAL_INTEGER_ARITHMETIC_IS_REAL: the one expression column over a real is typed real where
-  // PostgreSQL resolves real + integer to double precision; its values are PostgreSQL's rounded
-  // to a real (float4).
-  if (realArithmetic && minnow.ok && pg.ok && asReal(minnow.rows) === asReal(pg.rows))
-    return REAL_INTEGER_ARITHMETIC_IS_REAL.id;
+    return REAL_INTEGER_COMPARISON_IS_REAL.id;
   return "unexplained";
 }
 
