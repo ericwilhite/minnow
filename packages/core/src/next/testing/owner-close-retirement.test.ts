@@ -877,6 +877,13 @@ it("a connection accepted before an import that ends serves once greeted", async
     const inserted = late.query("INSERT INTO t VALUES (7) RETURNING k");
     expect(await answer(inserted), "the late client's INSERT … RETURNING").toBe("ok");
     expect((await inserted).rows(), "its RETURNING rows").toEqual([[7]]);
+    // Its prepared statements too: a drain closes a connection's prepared cache, so one drained
+    // and then let go answers "Prepared statement 1 does not exist" (#93 round 7 review, UDF).
+    const prepared = late.prepare("SELECT k FROM t WHERE k = $1");
+    expect(await answer(prepared), "the late client's prepare").toBe("ok");
+    const executed = late.execute((await prepared).id, [7]);
+    expect(await answer(executed), "the late client's execute").toBe("ok");
+    expect((await executed).rows(), "its prepared rows").toEqual([[7]]);
   } finally {
     await within(
       (async () => {
@@ -1040,3 +1047,129 @@ it("a connection the owner's close ended before its hello was read refuses its h
     );
   }
 });
+
+// A client's autocommit INSERT is past its commit point (its log append held) when its connection
+// is dropped; it reconnects and resends the INSERT while an import is reserving or admitted (#93
+// round 7 review, P1). The INSERT commits on its old connection. Main answered the resend
+// "Database replacement is in progress" (`SnapshotHandleError`, nothing took effect): a caller
+// that retried it inserted the row twice. Law: an answer to a write that committed never says
+// nothing took effect; it says it committed (ok, `CommittedWithoutResultError`) or that its effect
+// is unknown. other: another client imports while the write is held, then the writer reconnects;
+// self: the writer reconnects, then imports; late: the import is admitted before the reconnect;
+// control: no import.
+for (const shape of ["other", "self", "late", "control"] as const)
+  for (const returning of [false, true])
+    it(`a committed write resent during an import is not answered as refused (${shape}${returning ? ", RETURNING" : ""})`, async () => {
+      const h = new Harness("strict", "memory");
+      await h.open();
+      const engine = composeEngine({
+        planner: createLowerer(),
+        writePath: h.path,
+        governor: h.governor,
+        spill: new MemorySpillService(),
+        reads: chunkReads,
+      });
+      let admitted = 0;
+      const snapshots: OwnerSnapshotOperations = {
+        governor: h.governor,
+        exportMinimumBytes: 0,
+        export: () => Promise.reject(new Error("no export here")),
+        importGrants: [],
+        async import(source) {
+          admitted++;
+          for await (const chunk of source) void chunk;
+        },
+      };
+      const server = new OwnerServer(engine, {
+        ownerId: "test",
+        epoch: 1,
+        build: "test",
+        snapshots,
+      });
+      const ports: MessagePort[] = [];
+      const port = (): MessagePort => {
+        const { port1, port2 } = new MessageChannel();
+        ports.push(port1, port2);
+        server.accept(port1);
+        return port2;
+      };
+      const writer = new ProtocolClient(),
+        other = new ProtocolClient(),
+        reader = new ProtocolClient();
+      let hold: Hold | null = null;
+      try {
+        await writer.connect(port());
+        await other.connect(port());
+        await writer.query("CREATE TABLE m (k int)");
+        hold = holdAppend();
+        const write = writer.query(`INSERT INTO m VALUES (10)${returning ? " RETURNING k" : ""}`);
+        write.catch(() => undefined);
+        expect(await reachedBefore(hold, write), "the INSERT reached its log append").toBe(true);
+        let importer: ProtocolClient | null = null;
+        let open: Promise<{ value?: unknown }> | null = null;
+        if (shape === "other" || shape === "late") {
+          importer = other;
+          open = other.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+          await turns(16);
+        }
+        if (shape === "late") {
+          hold.release();
+          for (let i = 0; i < 200 && admitted === 0; i++) await turns(1);
+          expect(admitted, "the import was admitted before the reconnect").toBe(1);
+        }
+        expect(await answer(writer.reconnect(port())), "the writer reconnected").toBe("ok");
+        if (shape === "self") {
+          importer = writer;
+          open = writer.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+        }
+        await turns(16);
+        hold.release();
+        const said = await answer(write);
+        expect(said, "the resent INSERT answered").not.toBe(null);
+        if (open !== null && importer !== null) {
+          expect(await within(open, CLOSE_DEADLINE_MS), "the import open answered").toBe(true);
+          const id = await open.then(
+            (result) => result.value,
+            () => null,
+          );
+          if (typeof id === "string")
+            expect(
+              await within(
+                importer.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise,
+                CLOSE_DEADLINE_MS,
+              ),
+              "the import aborted",
+            ).toBe(true);
+        }
+        await turns(16);
+        await reader.connect(port());
+        const rows = (await reader.query("SELECT k FROM m")).rows();
+        expect(rows, "the INSERT committed once").toEqual([[10]]);
+        const error = await write.then(
+          () => null,
+          (thrown: unknown) => thrown as Error & { effect?: unknown },
+        );
+        if (error !== null)
+          expect(
+            error.name === "CommittedWithoutResultError" || error.effect === "unknown",
+            `the committed INSERT's answer says it committed or that its effect is unknown: ${String(said)}`,
+          ).toBe(true);
+      } finally {
+        hold?.release();
+        vi.restoreAllMocks();
+        await within(
+          (async () => {
+            writer.close();
+            other.close();
+            reader.close();
+            const stop = server.quiesce("closing");
+            await stop.drained;
+            stop.finish();
+            for (const p of ports) p.close();
+            await engine.close();
+            await h.close();
+          })(),
+          CLOSE_DEADLINE_MS,
+        );
+      }
+    });

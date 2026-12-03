@@ -208,6 +208,15 @@ export class RequestLedger {
   }
 
   /**
+   * The outcome recorded for a client's request, if the ledger still holds it. Reads only: no
+   * admission, acknowledgement or in-flight entry. A resend refused during a replacement asks it
+   * (owner/server.ts `#refuseForReplacement`).
+   */
+  recorded(clientId: string, sequence: number): Outcome | undefined {
+    return this.#clients.get(clientId)?.outcomes.get(sequence)?.outcome;
+  }
+
+  /**
    * Ends an admitted request that records nothing (a standalone query: at-least-once, R16.2), so
    * a retry runs it again. Never for a statement inside an open transaction or a commit.
    */

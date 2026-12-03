@@ -870,14 +870,59 @@ class Connection {
     return true;
   }
 
-  #request(request: Request): void {
-    if (this.#refuseReplaced(request)) return;
-    if (!this.#server.replacementAllows(this, request)) {
+  /**
+   * A replacement in progress refuses the request. A request sent for the first time has run
+   * nowhere: "replacement in progress", nothing took effect. A resent one may already have run on
+   * its old connection (an autocommit write past its commit point commits there, #93 round 7
+   * review, P1): it is answered from the ledger when the ledger holds its outcome, and otherwise
+   * with an unknown effect, never "nothing took effect".
+   */
+  #refuseForReplacement(request: Request, slot: SessionSlot | null): void {
+    if (!request.retry) {
       this.post({
         t: "error",
         seq: request.seq,
         error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
       });
+      return;
+    }
+    const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
+    if (outcome === undefined) {
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new SessionLostError("result", request.seq, "unknown")),
+      });
+      return;
+    }
+    // Its plan says whether it returned rows (`#replay`), from a session the connection already
+    // has: a refusal opens none. Without one, a statement that asked for rows and committed is
+    // answered as committed with its rows lost, never as one that returned none.
+    let planned: PlannedStatement | null = null;
+    if (request.t === "statement" && slot?.engine != null)
+      try {
+        planned = this.#planStatement(slot.engine, request.text, request.prepared);
+      } catch {
+        planned = null;
+      }
+    const succeeded =
+      outcome.kind === "committed" || (outcome.kind === "statement" && outcome.status === "ok");
+    if (planned === null && succeeded && request.t === "statement" && request.result.wantRows) {
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new CommittedWithoutResultError(outcome.counts)),
+      });
+      return;
+    }
+    this.#replay(request, outcome, planned, slot);
+  }
+
+  #request(request: Request): void {
+    if (this.#refuseReplaced(request)) return;
+    if (!this.#server.replacementAllows(this, request)) {
+      const session = "session" in request ? (request.session ?? 0) : 0;
+      this.#refuseForReplacement(request, this.#sessions.get(session) ?? null);
       return;
     }
     if (request.t === "admin" && isSnapshotOp(request.op)) {
@@ -1072,11 +1117,7 @@ class Connection {
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request)) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
-      });
+      this.#refuseForReplacement(request, slot);
       return;
     }
     const server = this.#server;

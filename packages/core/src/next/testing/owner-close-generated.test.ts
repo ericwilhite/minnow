@@ -18,6 +18,8 @@
  *   of the stored value (held in its source's value load or not): autocommit, into a table with a
  *   trigger (a native command's input), or inside a read-write transaction (session 3);
  * - the write path may fail after them, while they are held;
+ * - a resend may follow: a new client's write (held past its commit point or not), an import
+ *   behind it, then the writer reconnects and resends it;
  * - a wave of imports, client ends, an owner close, aborted imports, connections accepted before
  *   their hello is read and greeted later, reconnects (the old connection dropped while what it
  *   ran still runs, an import on the new one), two-import cycles (an import whose client ends, then
@@ -25,6 +27,8 @@
  *   accepted, then an import opened and its client ended or the import aborted, and only then
  *   the hello read), cancellations, commits and probes of a transaction's state, in drawn order,
  *   with every hold released at a drawn point of it (or after it).
+ *
+ * Every write inserts keys no other write inserts, so the effect law can tell each write apart.
  *
  * The snapshot operations are stubs that record when the native import would replace the store,
  * so nothing is ever replaced.
@@ -36,12 +40,18 @@
  * - an import is admitted only once no read a statement started is running and no commit is in
  *   flight (no statement grant holds bytes and no hold is reached and unreleased);
  * - nothing was replaced, so no client is told the database was replaced;
+ * - every answer's stated effect matches the database (`checkEffects`): once the owner has closed,
+ *   the store is reopened and read; a write answered as committed is there once, a write whose
+ *   answer says it took no effect is not, and no write is there twice (a resend never commits
+ *   twice);
  * - with no owner close and the device intact, the database serves its clients again once the
- *   history settles: every client the history did not end answers `SELECT 1` (after one
- *   reconnect, when a replacement's end reset it), and a new client is served and a new import
- *   admitted (the lead's ruling on #93 round 7: a typed answer alone does not satisfy this);
- * - no statement answers 57014 (the query was cancelled) unless someone cancelled it, with one
- *   exemption (see the check);
+ *   history settles: every client the history did not end answers `SELECT 1`, an
+ *   `INSERT … RETURNING` with its rows, a read-write transaction and a prepared statement, after
+ *   one reconnect only when it was greeted before an import ended (that import's end resets it);
+ *   and a new client is served and a new import admitted (the lead's ruling on #93 round 7: a
+ *   typed answer alone does not satisfy this);
+ * - no request answers SQLSTATE 57014 (the query was cancelled) unless its caller cancelled it,
+ *   with two filed exemptions (see the check);
  * - an error inside a transaction aborts it, as in PostgreSQL ("When an error occurs within a
  *   transaction block the transaction is not ended, but instead goes into an aborted state",
  *   https://www.postgresql.org/docs/current/tutorial-transactions.html): every later statement
@@ -54,7 +64,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { chunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
 import { Governor, type Grant } from "../memory/governor.js";
-import { ProtocolClient } from "../owner/client.js";
+import { ProtocolClient, type ClientResult } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerServer } from "../owner/server.js";
 import type { OwnerSnapshotOperations } from "../owner/snapshot-connection.js";
@@ -180,6 +190,13 @@ interface History {
   readonly exports: readonly Client[];
   readonly fail: "none" | "before" | "after";
   readonly blockers: readonly Blocker[];
+  /** Before the steps, a new client sends an autocommit write and an import opens on another
+   * client behind it; then the writer reconnects, so it resends the write while the import waits
+   * for it or runs (#93 round 7 review, F1: a write that may have committed must not be answered
+   * as taking no effect). `held`: the write is held past its commit point (in its log append)
+   * and the import waits for it, until the write is released before the steps; `racing`: the
+   * writer reconnects at once, so its answer may be lost after it committed. */
+  readonly resend: "none" | "held" | "racing";
   readonly steps: readonly Step[];
 }
 
@@ -262,6 +279,14 @@ const history: fc.Arbitrary<History> = fc.record({
     ),
     { minLength: 1, maxLength: 10 },
   ),
+  resend: fc.constantFrom(
+    "none" as const,
+    "none" as const,
+    "none" as const,
+    "none" as const,
+    "held" as const,
+    "racing" as const,
+  ),
 });
 
 /** A request a client made, and its answer once it has one. */
@@ -274,6 +299,14 @@ interface Request {
   answer?: { readonly ok: true } | { readonly ok: false; readonly error: unknown };
   /** Still pending when its client reconnected: the client resent it on the new connection. */
   resent?: boolean;
+  /** Resent while an import the history had not ended or aborted was open. */
+  resentInImport?: boolean;
+  /** A `cancel` step aborted its signal before it was answered. */
+  cancelledByCaller?: boolean;
+  /** How many imports had opened when it was answered. */
+  importsAtAnswer?: number;
+  /** The rows a write inserts: keys no other write inserts, for the effect law. */
+  rows?: { readonly table: string; readonly keys: readonly number[] };
 }
 
 /** The reason a `cancel` step gives: a caller's own reason, which its request answers with. */
@@ -304,6 +337,117 @@ const SESSION_GONE = new Set([
   "TEST_CANCELLED",
 ]);
 
+/** Codes whose answer says the write took no effect. */
+const NO_EFFECT = new Set([
+  "MINNOW_CANCELLED",
+  "MINNOW_QUERY_CANCELLED",
+  "MINNOW_SNAPSHOT_HANDLE",
+  "MINNOW_DATABASE_REPLACED",
+  "MINNOW_CONNECTION_REFUSED",
+  "MINNOW_IN_FAILED_TRANSACTION",
+]);
+
+/**
+ * The effect law (#93 round 7 review, F2): every answer's stated effect matches the database.
+ * Reopens the closed store and reads the tables writes insert into. A write answered as committed
+ * (ok, or `CommittedWithoutResultError`) is there exactly once; a write whose answer says it took
+ * no effect (effect `none`, a recorded failure, a cancellation, a refusal) is not there; no write is
+ * there twice (a resend never commits twice) or in part; the rolled-back copy never is; the
+ * trigger logged exactly the rows `ut` holds; and no row is there that no write inserted. A write
+ * whose effect is unknown (effect `unknown`, a caller's own cancellation, the write path's failure)
+ * may be there once or not at all.
+ */
+async function checkEffects(
+  h: Harness,
+  requests: readonly Request[],
+  reach: ReturnType<typeof createReach<(typeof OWNER_CLOSE_REACH)[number]>>,
+): Promise<void> {
+  vi.restoreAllMocks();
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const server = new OwnerServer(engine, { ownerId: "check", epoch: 2, build: "test" });
+  const reader = new ProtocolClient();
+  const { port1, port2 } = new MessageChannel();
+  server.accept(port1);
+  /** Per table, how many rows hold each key. */
+  const counts = new Map<string, Map<number, number>>();
+  try {
+    await reader.connect(port2);
+    for (const table of ["m", "u", "ut", "log"]) {
+      const at = new Map<number, number>();
+      for (const [k] of (await reader.query(`SELECT k FROM ${table}`)).rows())
+        at.set(Number(k), (at.get(Number(k)) ?? 0) + 1);
+      counts.set(table, at);
+    }
+  } finally {
+    reader.close();
+    const stop = server.quiesce("closing");
+    await stop.drained;
+    stop.finish();
+    port1.close();
+    port2.close();
+    await engine.close();
+    await h.close();
+  }
+  const wrong: string[] = [];
+  /** The keys some write inserts (m's 1 and 2 are the history's setup). */
+  const inserted = new Map<string, Set<number>>([
+    ["m", new Set([1, 2])],
+    ["u", new Set()],
+    ["ut", new Set()],
+  ]);
+  for (const r of requests) {
+    if (r.rows === undefined) continue;
+    for (const k of r.rows.keys) inserted.get(r.rows.table)?.add(k);
+    const table = counts.get(r.rows.table);
+    const n = r.rows.keys.map((k) => table?.get(k) ?? 0);
+    const error =
+      r.answer?.ok === false
+        ? (r.answer.error as { name?: unknown; effect?: unknown; message?: unknown })
+        : null;
+    const said =
+      r.answer === undefined
+        ? "no answer"
+        : error === null
+          ? "ok"
+          : `${String(error.name)} ${codeOf(error)} effect ${String(error.effect)}`;
+    const at = `${String(r.client)}:${r.label} (${said}) ${r.rows.table} ${JSON.stringify(r.rows.keys)} × ${JSON.stringify(n)}`;
+    const committed = r.answer?.ok === true || error?.name === "CommittedWithoutResultError";
+    const none =
+      error !== null &&
+      error.effect !== "unknown" &&
+      (error.effect === "none" ||
+        error.name === "RecordedFailureError" ||
+        NO_EFFECT.has(codeOf(error)));
+    const before = wrong.length;
+    if (n.some((x) => x > 1)) wrong.push(`${at}: there more than once`);
+    else if (new Set(n).size > 1) wrong.push(`${at}: there in part`);
+    else if (r.label === "txCopy") {
+      if (n[0] !== 0) wrong.push(`${at}: its transaction rolled back`);
+    } else if (committed && n[0] !== 1) wrong.push(`${at}: answered as committed`);
+    else if (none && n[0] !== 0) wrong.push(`${at}: answered as taking no effect`);
+    if (wrong.length > before) continue;
+    if (r.resentInImport === true)
+      reach.reach("a write resent during an import found as its answer states");
+    if (none) reach.reach("a write answered as taking no effect found absent");
+  }
+  for (const table of ["m", "u", "ut"])
+    for (const k of counts.get(table)?.keys() ?? [])
+      if (inserted.get(table)?.has(k) !== true)
+        wrong.push(`${table} holds ${String(k)}, inserted by no write`);
+  const sorted = (table: string) =>
+    JSON.stringify([...(counts.get(table) ?? [])].sort(([a], [b]) => a - b));
+  if (sorted("ut") !== sorted("log"))
+    wrong.push(`the trigger logged ${sorted("log")}, but ut holds ${sorted("ut")}`);
+  expect(wrong, "an answer misstates a write's effect").toEqual([]);
+}
+
 /** Runs one history and checks the law. */
 async function run(
   h0: History,
@@ -327,8 +471,10 @@ async function run(
   });
   const stream = new Hold(),
     load = new Hold(),
-    append = new Hold();
-  const holds = [stream, load, append];
+    append = new Hold(),
+    /** The resent write's log append (`History.resend`), released before the steps. */
+    resend = new Hold();
+  const holds = [stream, load, append, resend];
   const holding = () => holds.some((hold) => hold.holding);
   /** Clients that ran a held blocker, and clients that ran a commit blocker. */
   const heldClients = new Set<number>();
@@ -380,6 +526,7 @@ async function run(
     ...args: unknown[]
   ) {
     if (device === "lost") throw new Error("the device is gone");
+    await resend.pass();
     await append.pass();
     return appendLog.apply(this, args);
   } as never);
@@ -391,31 +538,53 @@ async function run(
   const late: MessagePort[] = [];
   const clients: ProtocolClient[] = [];
   const ended = new Set<number>();
+  /** When each client's connection was greeted: how many imports had opened, and whether one the
+   * history had not ended or aborted was open (absent: the history's first clients, greeted
+   * before any import). Only the end of an import open then or opened later may reset it. */
+  const connectedAt = new Map<number, { readonly imports: number; readonly inImport: boolean }>();
   const requests: Request[] = [];
-  const record = (label: string, client: number, session: number, promise: Promise<unknown>) => {
-    const request: Request = { label, client, session, promise };
+  let importsOpened = 0;
+  const record = (
+    label: string,
+    client: number,
+    session: number,
+    promise: Promise<unknown>,
+    rows?: Request["rows"],
+  ) => {
+    const request: Request = { label, client, session, promise, ...(rows && { rows }) };
     promise.then(
       () => {
         request.answer = { ok: true };
+        request.importsAtAnswer = importsOpened;
       },
       (error: unknown) => {
         request.answer = { ok: false, error };
+        request.importsAtAnswer = importsOpened;
       },
     );
     requests.push(request);
     return promise;
+  };
+  /** The rows an autocommit write inserts, from its text. */
+  const rowsOf = (sql: string): Request["rows"] => {
+    const one = /^INSERT INTO m VALUES \((\d+)\)/u.exec(sql);
+    if (one !== null) return { table: "m", keys: [Number(one[1])] };
+    const copy = /^INSERT INTO (u|ut) SELECT k \+ (\d+), v FROM t$/u.exec(sql);
+    if (copy !== null)
+      return { table: String(copy[1]), keys: [1, 2].map((k) => k + Number(copy[2])) };
+    return undefined;
   };
   const clientAt = (c: number): ProtocolClient => {
     const at = clients[c];
     if (at === undefined) throw new Error(`no client ${String(c)}`);
     return at;
   };
-  const controllers = new Map<number, AbortController>();
+  /** Each client's last statement: a `cancel` step aborts it. */
+  const controllers = new Map<number, { controller: AbortController; request: Request }>();
   /** A statement on `c`, cancellable by a `cancel` step. */
   const statement = (c: number, sql: string, session: number, label: string) => {
     const controller = new AbortController();
-    controllers.set(c, controller);
-    return record(
+    const promise = record(
       label,
       c,
       session,
@@ -423,7 +592,11 @@ async function run(
         ...(session === 0 ? {} : { session }),
         signal: controller.signal,
       }),
+      rowsOf(sql),
     );
+    const request = requests.at(-1);
+    if (request !== undefined) controllers.set(c, { controller, request });
+    return promise;
   };
   const admin = (c: number, op: string, args: string[] = []) =>
     record(
@@ -513,7 +686,9 @@ async function run(
         args: [id],
       }).promise;
     }
-    let commits = 10;
+    // Every write inserts keys no other write inserts: commits from 10, copies `k + 1000 × n`.
+    let commits = 10,
+      copies = 0;
     const fail = async () => {
       device = "lost";
       // The next commit fails the write path; every later durability wait rejects. Behind a held
@@ -546,9 +721,9 @@ async function run(
               : kind === "stored"
                 ? "SELECT v FROM t WHERE k = 1"
                 : kind === "copy" || kind === "txCopy"
-                  ? "INSERT INTO u SELECT k, v FROM t"
+                  ? `INSERT INTO u SELECT k + ${String(1000 * ++copies)}, v FROM t`
                   : kind === "triggerCopy"
-                    ? "INSERT INTO ut SELECT k, v FROM t"
+                    ? `INSERT INTO ut SELECT k + ${String(1000 * ++copies)}, v FROM t`
                     : "SELECT v FROM t";
       const inSession =
         kind === "stored" || kind === "commit" || kind === "copy" || kind === "triggerCopy"
@@ -577,13 +752,25 @@ async function run(
       [];
     /** Positions in `importers` of the imports an `abortImport` or `lateHello` aborted. */
     const aborted = new Set<number>();
+    /** Positions in `importers` of the imports whose client ended while a read or commit was
+     * held: the replacement still waits for it to finish (`reserveReplacement`), and ends only
+     * once it is released. */
+    const waiting = new Set<number>();
+    /** Whether the import at `i` has ended: aborted, or its client ended and nothing holds it. */
+    const importEnded = (i: number) =>
+      aborted.has(i) || (ended.has(importers[i] ?? -1) && !waiting.has(i));
+    /** How many imports have opened, and whether one that has not ended is open. */
+    const importsNow = () => ({
+      imports: importsOpened,
+      inImport: importers.some((_, i) => !importEnded(i)),
+    });
     /** Clients whose connection was accepted before an import began and greeted only once that
      * import's client had ended or it was aborted: its hello was read after the import's
      * reservation and end (#93 round 6 review, P1). */
     const lateGreeted = new Set<number>();
     const greeted = (next: { importsBefore: number }, index: number) => {
       if (importers.length > 0) reach.reach("a connection greeted after an import began");
-      if (importers.some((k, i) => i >= next.importsBefore && (ended.has(k) || aborted.has(i))))
+      if (importers.some((_, i) => i >= next.importsBefore && importEnded(i)))
         lateGreeted.add(index);
     };
     /** Clients whose dropped connection (a reconnect) still ran a held statement. */
@@ -597,6 +784,7 @@ async function run(
         reach.reach("an import on a client whose dropped connection still ran a held statement");
       importer = c;
       importers.push(c);
+      importsOpened = importers.length;
       void admin(c, "snapshotImportOpen").then(
         (result) => {
           const id = (result as { value?: unknown }).value;
@@ -613,15 +801,52 @@ async function run(
       server.accept(port1);
       const index = clients.length;
       clients.push(protocol);
+      connectedAt.set(index, importsNow());
       const connected = record("connect", index, 0, protocol.connect(port2));
       return (await within(connected, DEADLINE_MS)) ? index : null;
     };
+    /** Drops `c`'s connection and connects it again: it resends what had no answer. */
+    const reconnect = (c: number): Promise<unknown> => {
+      const { inImport } = importsNow();
+      for (const r of requests)
+        if (r.client === c && r.answer === undefined) {
+          r.resent = true;
+          if (inImport) r.resentInImport = true;
+        }
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1, port2);
+      server.accept(port1);
+      connectedAt.set(c, importsNow());
+      return record("reconnect", c, 0, clientAt(c).reconnect(port2));
+    };
     const endClient = (c: number) => {
-      if (importers.includes(c) && holding())
+      if (importers.includes(c) && holding()) {
         reach.reach("an importer's client ended while it waited");
+        importers.forEach((k, i) => {
+          if (k === c) waiting.add(i);
+        });
+      }
       ended.add(c);
       clients[c]?.close();
     };
+    if (h0.resend !== "none") {
+      const w = await connectNew();
+      if (w !== null) {
+        resend.armed = h0.resend === "held" && deviceState() === "ok";
+        void statement(w, `INSERT INTO m VALUES (${String(commits++)})`, 0, "commit");
+        for (let i = 0; i < 64 && resend.armed && !resend.reached; i++) await turns(1);
+        const i =
+          CLIENTS.find((k) => !importers.includes(k) && !ended.has(k)) ?? (await connectNew());
+        if (i !== null) {
+          openImport(i);
+          if (h0.resend === "held") await turns(32);
+          void reconnect(w);
+          await turns(32);
+        }
+        resend.release();
+        await turns(32);
+      }
+    }
     for (const step of h0.steps) {
       switch (step.t) {
         case "import":
@@ -695,6 +920,7 @@ async function run(
           const index = clients.length;
           greeted({ importsBefore: before }, index);
           clients.push(hello);
+          connectedAt.set(index, importsNow());
           void record(
             "connect, then SELECT 1",
             index,
@@ -708,11 +934,7 @@ async function run(
             step.client === "held" ? [...heldClients].find((k) => !ended.has(k)) : step.client;
           if (c === undefined || ended.has(c) || close !== null) break;
           if (holding() && heldClients.has(c)) droppedHolding.add(c);
-          for (const r of requests) if (r.client === c && r.answer === undefined) r.resent = true;
-          const { port1, port2 } = new MessageChannel();
-          ports.push(port1, port2);
-          server.accept(port1);
-          const reconnected = record("reconnect", c, 0, clientAt(c).reconnect(port2));
+          const reconnected = reconnect(c);
           if (step.thenImport && (await within(reconnected, DEADLINE_MS))) openImport(c);
           break;
         }
@@ -744,6 +966,7 @@ async function run(
           const index = clients.length;
           greeted(next, index);
           clients.push(next.client);
+          connectedAt.set(index, importsNow());
           void record(
             "connect, then SELECT 1",
             index,
@@ -752,9 +975,13 @@ async function run(
           );
           break;
         }
-        case "cancel":
-          controllers.get(step.client)?.abort(CANCELLED);
+        case "cancel": {
+          const last = controllers.get(step.client);
+          if (last === undefined) break;
+          if (last.request.answer === undefined) last.request.cancelledByCaller = true;
+          last.controller.abort(CANCELLED);
           break;
+        }
         case "probe":
           if (step.client !== 2) void statement(step.client, "SELECT 1", step.session, "probe");
           break;
@@ -763,6 +990,7 @@ async function run(
           break;
         case "release":
           releaseAll();
+          waiting.clear();
           break;
       }
       await turns(32);
@@ -771,6 +999,7 @@ async function run(
     // Connections accepted and not greeted yet are greeted now.
     for (const next of accepted) {
       greeted(next, clients.length);
+      connectedAt.set(clients.length, importsNow());
       clients.push(next.client);
       void record(
         "connect, then SELECT 1",
@@ -804,26 +1033,38 @@ async function run(
       )
       .map((r) => `${String(r.client)}:${r.label}`);
     expect(replaced, "told the database was replaced (nothing was)").toEqual([]);
-    // No statement answers 57014 (the query was cancelled): a caller's cancellation answers with
-    // the caller's reason or `CancelledError`, the owner's close or a replacement with
-    // `SessionLostError`, and a statement whose result failed with the error that failed it (the
-    // rest of its result is cancelled by the owner as a consequence, not by anyone's request).
-    // One exemption, RESEND_AFTER_LOST_RUN_ANSWERS_57014 (filed; fixed in #91, not merged): an
-    // autocommit write its client resent after a reconnect, whose old connection's end aborted it
-    // before its commit point, answers the ledger's recorded failure (`RecordedFailureError`
-    // with the run's own 57014). Nothing else is exempt.
+    // No request nobody cancelled answers SQLSTATE 57014 (the query was cancelled; PostgreSQL
+    // answers it only to a cancel request or a statement timeout): a caller's cancellation answers
+    // with the caller's reason, the owner's close or a replacement with `SessionLostError`, and a
+    // statement whose result failed with the error that failed it (the rest of its result is
+    // cancelled by the owner as a consequence, not by anyone's request). The law tests the
+    // SQLSTATE, so `CancelledError` (MINNOW_CANCELLED) is held to it as well as
+    // MINNOW_QUERY_CANCELLED (#93 round 7 review, F3). Two filed exemptions, each its exact shape:
+    // - RESEND_AFTER_LOST_RUN_ANSWERS_57014 (fixed in #91, not merged): an autocommit write its
+    //   client resent after a reconnect, whose old connection's end aborted it before its commit
+    //   point, answers the ledger's recorded failure (`RecordedFailureError` with the run's own
+    //   57014);
+    // - DRAIN_ANSWERS_QUEUED_57014 (fixed in #91 round 8, `fix-drain-queued-lost`, not merged): a
+    //   request queued when a replacement drained its connection (`drainForReplacement` marks it
+    //   cancelled) answers `CancelledError` once an import has opened. #93 drops this exemption
+    //   when #91's fix is on main.
+    // Nothing else is exempt.
     const cancelled = requests
-      .filter(
-        (r) =>
-          !(
-            r.resent === true &&
-            ["commit", "failed commit", "copy", "triggerCopy"].includes(r.label) &&
-            r.answer?.ok === false &&
-            (r.answer.error as Error).name === "RecordedFailureError"
-          ) &&
-          r.answer?.ok === false &&
-          codeOf(r.answer.error) === "MINNOW_QUERY_CANCELLED",
-      )
+      .filter((r) => {
+        if (r.answer?.ok !== false || r.cancelledByCaller === true) return false;
+        const error = r.answer.error as { name?: unknown; sqlState?: unknown };
+        const resentRecorded =
+          r.resent === true &&
+          ["commit", "failed commit", "copy", "triggerCopy"].includes(r.label) &&
+          error.name === "RecordedFailureError" &&
+          codeOf(error) === "MINNOW_QUERY_CANCELLED";
+        const drainedQueued = error.name === "CancelledError" && (r.importsAtAnswer ?? 0) > 0;
+        return (
+          (error.sqlState === "57014" || codeOf(error) === "MINNOW_QUERY_CANCELLED") &&
+          !resentRecorded &&
+          !drainedQueued
+        );
+      })
       .map((r) => `${String(r.client)}:${r.label}`);
     expect(cancelled, "answered 57014 although nobody cancelled it").toEqual([]);
     if (
@@ -877,25 +1118,71 @@ async function run(
         if (!ended.has(o.client))
           await within(admin(o.client, "snapshotImportAbort", [o.id]), DEADLINE_MS);
       await turns(32);
-      /** SELECT 1's answer within the deadline: "ok", the error's code, or "no answer". */
-      const serve = (c: ProtocolClient): Promise<string> =>
-        Promise.race([
-          c.query("SELECT 1").then(
-            () => "ok",
-            (error: unknown) => codeOf(error),
-          ),
+      let servedKey = 100_000;
+      /** Whether client `c` is served, within the deadline: `SELECT 1` (its failure answers the
+       * error's code), then an `INSERT … RETURNING` with its rows, a read-write transaction and a
+       * prepared statement (#93 round 7 review, F2: a late client served `SELECT 1` and none of
+       * its prepared statements passed a `SELECT 1` law). "ok", the failure, or "no answer". */
+      const serve = (c: number): Promise<string> => {
+        const at = clientAt(c);
+        const k = servedKey++;
+        const served = (async () => {
+          try {
+            await at.query("SELECT 1");
+          } catch (error) {
+            return codeOf(error);
+          }
+          const step = async (name: string, run: () => Promise<unknown>, want: unknown) => {
+            const got = await run().then(
+              (result) => (want === undefined ? want : (result as ClientResult).rows()),
+              (error: unknown) => codeOf(error),
+            );
+            return JSON.stringify(got) === JSON.stringify(want)
+              ? null
+              : `${name}: ${JSON.stringify(got)}`;
+          };
+          const sql = `INSERT INTO m VALUES (${String(k)}) RETURNING k`;
+          const failed =
+            (await step(
+              "INSERT … RETURNING",
+              () => record("served insert", c, 0, at.query(sql), { table: "m", keys: [k] }),
+              [[k]],
+            )) ??
+            (await step("BEGIN", () => at.begin(7, false), undefined)) ??
+            (await step(
+              "a read in it",
+              () => at.query(`SELECT k FROM m WHERE k = ${String(k)}`, [], { session: 7 }),
+              [[k]],
+            )) ??
+            (await step("COMMIT", () => at.commit(7), undefined)) ??
+            (await step(
+              "prepare, then execute",
+              async () => at.execute((await at.prepare("SELECT k FROM m WHERE k = $1")).id, [k]),
+              [[k]],
+            ));
+          return failed ?? "ok";
+        })();
+        return Promise.race([
+          served,
           new Promise<string>((resolve) => setTimeout(() => resolve("no answer"), DEADLINE_MS)),
         ]);
+      };
       const dead: string[] = [];
       for (let c = 0; c < clients.length; c++) {
         if (ended.has(c)) continue;
-        let answer = await serve(clientAt(c));
-        if (answer === "MINNOW_OWNER_UNREACHABLE" || answer === "MINNOW_CONNECTION_REFUSED") {
+        let answer = await serve(c);
+        // Only a connection greeted before an import ended may have been reset by its end (#93
+        // round 7 review, F2: a connection the replacement skipped must be served as it is).
+        const at = connectedAt.get(c) ?? { imports: 0, inImport: false };
+        if (
+          (answer === "MINNOW_OWNER_UNREACHABLE" || answer === "MINNOW_CONNECTION_REFUSED") &&
+          (at.inImport || importsOpened > at.imports)
+        ) {
           const { port1, port2 } = new MessageChannel();
           ports.push(port1, port2);
           server.accept(port1);
           await within(clientAt(c).reconnect(port2), DEADLINE_MS);
-          answer = await serve(clientAt(c));
+          answer = await serve(c);
         }
         if (answer !== "ok") dead.push(`${String(c)}: ${answer}`);
         else if (lateGreeted.has(c))
@@ -904,7 +1191,7 @@ async function run(
           );
       }
       const fresh = await connectNew();
-      const freshAnswer = fresh === null ? "no connect" : await serve(clientAt(fresh));
+      const freshAnswer = fresh === null ? "no connect" : await serve(fresh);
       let freshImport = "no connect";
       if (fresh !== null) {
         const opening = admin(fresh, "snapshotImportOpen");
@@ -930,6 +1217,7 @@ async function run(
     expect(await within(close, DEADLINE_MS), "the owner's close resolved").toBe(true);
     expect(usedAtClose, "held once the owner closed").toBe(0);
     reach.reach("the owner closed at 0 B");
+    await checkEffects(h, requests, reach);
   } finally {
     releaseAll();
     vi.restoreAllMocks();

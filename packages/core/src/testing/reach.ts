@@ -11460,6 +11460,8 @@ export const OWNER_CLOSE_REACH = [
   "a read that had finished failed with the write path",
   "a statement after an error in its transaction answered 25P02",
   "the owner closed at 0 B",
+  "a write answered as taking no effect found absent",
+  "a write resent during an import found as its answer states",
 ] as const;
 
 export const NATIVE_WRITE_GROWTH_REACH = [
