@@ -133,21 +133,33 @@ const FRESH_DELTA: DeltaShape = {
  * those halves is added.
  */
 function deltaAppendBytes(shape: DeltaShape, keys: number, entries: number, keyBytes: number) {
-  let growth = 0,
-    overlap = 0;
-  const grow = (capacity: number, needed: number, unit: number) => {
-    if (needed <= capacity) return;
-    // A released delta's arrays are empty: it grows from one slot, never from zero.
-    let size = Math.max(1, capacity) * 2;
-    while (size < needed) size *= 2;
-    growth += (size - capacity) * unit;
-    overlap = Math.max(overlap, (size / 2) * unit);
-  };
-  grow(shape.keyCapacity, shape.keys + keys, 5 * 4);
-  grow(shape.slots, 2 * (shape.keys + keys), 4);
-  grow(shape.entryCapacity, shape.entries + entries, ENTRY_BYTES);
-  grow(shape.arena, shape.arenaUsed + keyBytes, 1);
+  // No closure per call (#70 round 13: every replayed step's charge asks this per index).
+  const k = grownTo(shape.keyCapacity, shape.keys + keys),
+    s = grownTo(shape.slots, 2 * (shape.keys + keys)),
+    e = grownTo(shape.entryCapacity, shape.entries + entries),
+    a = grownTo(shape.arena, shape.arenaUsed + keyBytes);
+  const growth =
+    (k - shape.keyCapacity) * 5 * 4 +
+    (s - shape.slots) * 4 +
+    (e - shape.entryCapacity) * ENTRY_BYTES +
+    (a - shape.arena);
+  // The replaced arrays of one resize, at most half its final size: the largest of those.
+  const overlap = Math.max(
+    k > shape.keyCapacity ? (k / 2) * 5 * 4 : 0,
+    s > shape.slots ? (s / 2) * 4 : 0,
+    e > shape.entryCapacity ? (e / 2) * ENTRY_BYTES : 0,
+    a > shape.arena ? a / 2 : 0,
+  );
   return growth + overlap;
+}
+
+/** An array of `capacity` grown by doubling until it holds `needed` (from one slot when empty). */
+function grownTo(capacity: number, needed: number): number {
+  if (needed <= capacity) return capacity;
+  // A released delta's arrays are empty: it grows from one slot, never from zero.
+  let size = Math.max(1, capacity) * 2;
+  while (size < needed) size *= 2;
+  return size;
 }
 
 /** `KeyDelta.appendBytes` for a delta a new memtable creates (from its first key). */
