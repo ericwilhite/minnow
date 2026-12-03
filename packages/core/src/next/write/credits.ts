@@ -730,39 +730,15 @@ export class WriteCredits {
     nativeMinimum = false,
     holdings?: () => WaitingHoldings,
   ): Promise<void> {
-    // One composite per statement (or open) and owner (next/signals.ts `sharedSignal`): an
-    // `AbortSignal.any` per growth on a long-lived signal costs Node a cleanup pass over every
-    // earlier one.
-    await this.#grow(
-      grant,
-      wanted,
-      signal === undefined ? this.#stop.signal : sharedSignal([signal, this.#stop.signal]),
-      metadata,
-      includesProgress,
-      funding,
-      nativeMinimum,
-      holdings,
-    );
-  }
-
-  async #grow(
-    grant: Grant,
-    wanted: number,
-    stop: AbortSignal,
-    metadata: number,
-    includesProgress: boolean,
-    funding: "commit" | "merge" | undefined,
-    nativeMinimum: boolean,
-    holdings: (() => WaitingHoldings) | undefined,
-  ): Promise<void> {
     const accounts = [this.rows, this.metadata, this.commits, this.merge];
     const target = accounts.indexOf(grant);
     if (target < 0) throw new Error("Growth must belong to the native write owner");
     let relieved = false;
     const guard = retryGuard(`complete grow ${grant.label}`);
     for (;;) {
+      // The owner's cancellation (`#check`), then the statement's: each read from its own signal.
       this.#check();
-      stop.throwIfAborted();
+      signal?.throwIfAborted();
       if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
         this.#rememberFundedMetadata(grant, wanted, metadata, funding);
         return;
@@ -899,7 +875,12 @@ export class WriteCredits {
           holdsCredit: this.holderChain,
           grants: parts,
           ...(holdings === undefined ? {} : { holdings }),
-          signal: stop,
+          // Joined only for the wait: most growth is served at once, and a statement's signal is
+          // new each statement, so a composite made up front was one per statement
+          // (next/signals.ts `sharedSignal`; an `AbortSignal.any` per growth on a long-lived
+          // signal costs Node a cleanup pass over every earlier one).
+          signal:
+            signal === undefined ? this.#stop.signal : sharedSignal([signal, this.#stop.signal]),
           // The owner's own work holds its accounts while it waits and, once served and finished,
           // returns what they hold above the floors the owner keeps (`servableNow` credits each
           // account once across the owner's queued work). A statement's step keeps what it grows:
@@ -924,7 +905,7 @@ export class WriteCredits {
       }
       try {
         this.#check();
-        stop.throwIfAborted();
+        signal?.throwIfAborted();
         for (let i = 0; i < accounts.length; i++) {
           const account = accounts[i],
             credit = credits[i];
