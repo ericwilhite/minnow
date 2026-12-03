@@ -12,6 +12,18 @@ import { yieldTask } from "../task.js";
 import { WriteCredits } from "./credits.js";
 
 const MiB = 1 << 20;
+/** Far above a growth's answer once it is cancelled or served (a few ms), far below the test's
+ * timeout: a growth that ignores a cancellation fails by assertion. */
+const ANSWER_DEADLINE_MS = 5000;
+/** Whether `work` settles within `ms`. */
+const settlesWithin = (work: Promise<unknown>, ms: number): Promise<boolean> =>
+  Promise.race([
+    work.then(
+      () => true,
+      () => true,
+    ),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
+  ]);
 for (const seed of seedsFor("next-native-write-growth", [0xb7a5, 0xb7a6]))
   it(
     "waits once for net new native credit and remains cancellable (seed " + String(seed) + ")",
@@ -20,7 +32,9 @@ for (const seed of seedsFor("next-native-write-growth", [0xb7a5, 0xb7a6]))
       await fc.assert(
         fc.asyncProperty(
           fc.constantFrom("rows" as const, "metadata" as const),
-          fc.boolean(),
+          // Who cancels the waiting growth: nobody (the competitor releases), its statement (the
+          // signal it was given), or its owner (`WriteCredits.cancel`).
+          fc.constantFrom("none" as const, "statement" as const, "owner" as const),
           fc.integer({ min: 1, max: 3 }),
           async (kind, cancel, idleMiB) => {
             reach.beginHistory();
@@ -122,24 +136,35 @@ for (const seed of seedsFor("next-native-write-growth", [0xb7a5, 0xb7a6]))
               expect(settled).toBe(false);
               expect(live.at(-1)).toBe(3);
               reach.reach("task runs while growth waits");
-              if (cancel) stop.abort(reason);
+              if (cancel === "statement") stop.abort(reason);
+              else if (cancel === "owner") credits.cancel(reason);
               else {
                 expect(head.at(-1)).toBe(7);
                 head = undefined;
                 holder.free(delta);
                 holder.release(delta);
               }
-              expect(await pending).toBe(cancel ? reason : null);
-              if (!cancel) expect(target.held).toBeGreaterThanOrEqual(wanted);
+              expect(
+                await settlesWithin(pending, ANSWER_DEADLINE_MS),
+                "the growth answered once cancelled or served",
+              ).toBe(true);
+              expect(await pending).toBe(cancel === "none" ? null : reason);
+              if (cancel === "none") expect(target.held).toBeGreaterThanOrEqual(wanted);
               expect(requests).toHaveLength(1);
               expect(target.loaned).toBe(0);
               expect(governor.peakBytes).toBeLessThanOrEqual(governor.capBytes);
               reach.reach(kind);
               reach.reach(
-                cancel ? "cancellation without competitor release" : "net new credit completes",
+                cancel === "none"
+                  ? "net new credit completes"
+                  : cancel === "statement"
+                    ? "cancellation without competitor release"
+                    : "owner cancellation without competitor release",
               );
             } finally {
+              // Both cancellations: a growth that ignores one still ends.
               stop.abort(reason);
+              credits.cancel(reason);
               await pending;
               restore();
               if (tail !== undefined) expect(tail.at(-1)).toBe(7);
@@ -166,10 +191,12 @@ for (const seed of seedsFor("next-native-write-growth", [0xb7a5, 0xb7a6]))
           seed,
           numRuns: 8,
           examples: [
-            ["rows", false, 1],
-            ["rows", true, 3],
-            ["metadata", false, 2],
-            ["metadata", true, 3],
+            ["rows", "none", 1],
+            ["rows", "statement", 3],
+            ["metadata", "none", 2],
+            ["metadata", "statement", 3],
+            ["rows", "owner", 2],
+            ["metadata", "owner", 1],
           ],
           endOnFailure: true,
         },
@@ -177,6 +204,155 @@ for (const seed of seedsFor("next-native-write-growth", [0xb7a5, 0xb7a6]))
       reach.assertReached();
     },
   );
+
+// A growth checks both its cancellations before it grows, also when the governor could serve it at
+// once: its owner's (`WriteCredits.cancel`) first, then its statement's (the signal it is given).
+// The two are joined into one signal only when a growth waits (write/credits.ts `#growTo`).
+it.each(["statement", "owner", "both"] as const)(
+  "a growth whose %s cancelled is refused at once (the owner's reason first), though it fits",
+  async (cancelled) => {
+    const governor = new Governor(32 * MiB);
+    const credits = await WriteCredits.open(governor, {
+      rows: 4 * MiB,
+      metadata: MiB,
+      commits: MiB / 4,
+      merge: MiB / 4,
+    });
+    const statement = new AbortController(),
+      statementReason = new Error("the statement was cancelled"),
+      ownerReason = new Error("the owner was cancelled");
+    try {
+      const held = credits.metadata.held;
+      if (cancelled !== "owner") statement.abort(statementReason);
+      if (cancelled !== "statement") credits.cancel(ownerReason);
+      const answer = await credits.growTo(credits.metadata, held + MiB, statement.signal).then(
+        () => "grown",
+        (error: unknown) => error,
+      );
+      expect(answer).toBe(cancelled === "statement" ? statementReason : ownerReason);
+      expect(credits.metadata.held, "nothing grown").toBe(held);
+    } finally {
+      credits.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  },
+);
+
+/** An owner whose metadata growth by 8 MiB waits while `occupy` holds the governor's spare memory. */
+async function waitingOwner() {
+  const governor = new Governor(32 * MiB);
+  const credits = await WriteCredits.open(governor, {
+    rows: 4 * MiB,
+    metadata: MiB,
+    commits: MiB / 4,
+    merge: MiB / 4,
+  });
+  credits.rows.onReclaimRequest(() => credits.reclaimRows());
+  credits.metadata.onReclaimRequest(() => credits.reclaimMetadata());
+  let competitor: Grant | null = null;
+  return {
+    governor,
+    credits,
+    async occupy(): Promise<void> {
+      const spare = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+      competitor = await governor.admit({
+        label: "competitor",
+        minimumBytes: spare,
+        spillable: false,
+      });
+      expect(competitor.allocate(spare)).toBe(true);
+    },
+    leave(): void {
+      competitor?.free(competitor.allocated);
+      competitor?.close();
+      competitor = null;
+    },
+    queued(): number {
+      const q = governor.queueLengths;
+      return q.loans + q.reads + q.holders + q.session + q.admissions;
+    },
+  };
+}
+
+// Both cancelled after those checks and before the wait (`onQueuedGrowth` runs in between): the
+// joined signal is already aborted and answers with the first aborted in argument order, the
+// owner's, as the checks do, whichever was cancelled first (#95 review, P3-1).
+it.each(["owner then statement", "statement then owner"] as const)(
+  "a growth whose owner and statement are cancelled (%s) after its checks, before it waits, gives the owner's reason",
+  async (order) => {
+    const o = await waitingOwner();
+    await o.occupy();
+    const statement = new AbortController(),
+      statementReason = new Error("the statement was cancelled"),
+      ownerReason = new Error("the owner was cancelled");
+    const off = o.credits.onQueuedGrowth(() => {
+      if (order === "owner then statement") {
+        o.credits.cancel(ownerReason);
+        statement.abort(statementReason);
+      } else {
+        statement.abort(statementReason);
+        o.credits.cancel(ownerReason);
+      }
+    });
+    try {
+      const held = o.credits.metadata.held;
+      const growth = o.credits.growTo(o.credits.metadata, held + 8 * MiB, statement.signal).then(
+        () => "grown",
+        (error: unknown) => error,
+      );
+      expect(await settlesWithin(growth, ANSWER_DEADLINE_MS), "answered").toBe(true);
+      expect(await growth).toBe(ownerReason);
+      expect(o.credits.metadata.held, "nothing grown").toBeLessThanOrEqual(held);
+      expect(o.queued(), "nothing left queued").toBe(0);
+    } finally {
+      off();
+      o.leave();
+      o.credits.close();
+    }
+    expect(o.governor.usedBytes).toBe(0);
+  },
+);
+
+// Relief awaits and then tries again, and the next round may fit at once: each round checks both
+// cancellations again, so one cancelled during relief is never granted (#95 review, P3-2: checks
+// made once, before the loop, granted it).
+it.each(["statement", "owner"] as const)(
+  "a growth whose %s is cancelled during relief is refused, though it then fits at once",
+  async (who) => {
+    const o = await waitingOwner();
+    await o.occupy();
+    // Something retained, so relief runs.
+    expect(o.credits.metadata.allocate(64 << 10)).toBe(true);
+    const statement = new AbortController(),
+      reason = new Error(`the ${who} was cancelled`);
+    let relieved = 0;
+    o.credits.bindLiveRelief(async () => {
+      relieved++;
+      await yieldTask();
+      // The competitor leaves, so the growth would be served at once, and the work is cancelled.
+      o.leave();
+      if (who === "statement") statement.abort(reason);
+      else o.credits.cancel(reason);
+    });
+    try {
+      const wanted = o.credits.metadata.held + 8 * MiB;
+      const growth = o.credits.growTo(o.credits.metadata, wanted, statement.signal).then(
+        () => "grown",
+        (error: unknown) => error,
+      );
+      expect(await settlesWithin(growth, ANSWER_DEADLINE_MS), "answered").toBe(true);
+      expect(relieved, "relief ran").toBe(1);
+      expect(await growth).toBe(reason);
+      expect(o.credits.metadata.held < wanted, "nothing grown").toBe(true);
+      expect(o.queued(), "nothing left queued").toBe(0);
+    } finally {
+      o.credits.metadata.free(64 << 10);
+      o.leave();
+      o.credits.close();
+    }
+    expect(o.governor.usedBytes).toBe(0);
+  },
+);
 
 // Warm forecasts may survive a non-waiting admission, but never a queued one.
 for (const seed of seedsFor("next-write-warm-credit", [47253, 47254]))

@@ -25,11 +25,12 @@ const ROWS = 30_000;
  * below; its cleanup's longest task is then about 0.1 s. */
 const LONGEST_TASK_MS = 1000;
 /** Signals composed per statement at most, never per read or step: its write credits' growth
- * signal and its read step's, each one shared composite for the statement's whole life
- * (next/signals.ts `sharedSignal`; #84 r2 moved these off per-call listener links), and the
- * engine-owned signal that follows the caller's (`ownedSignal`, #84 r3: no engine listener on a
- * caller's signal). Per-site recurrence is checked separately (testing/signal-links.test.ts
- * "repeated growth"). */
+ * signal (only once a growth waits) and its read step's, each one shared composite for the
+ * statement's whole life (next/signals.ts `sharedSignal`; #84 r2 moved these off per-call
+ * listener links), and the engine-owned signal that follows the caller's (`ownedSignal`, #84 r3:
+ * no engine listener on a caller's signal). Per-site recurrence is checked separately
+ * (testing/stopped-caller-signals.test.ts, "one caller's 128 credit growths … compose at most
+ * once"). */
 const PER_STATEMENT = 3;
 /** A native statement with a trigger body composes a few per statement (its command root, its
  * registries, its session: 9 here), never per row. */
@@ -140,6 +141,28 @@ it("inserts, updates and deletes over an index compose no signal per step or rea
     await core.close();
   }
 }, 300_000);
+
+/**
+ * Single-row INSERTs, each its own statement, whose write credits grow at once. Each composed its
+ * growth signal up front (write/credits.ts `#growTo`): one composite per statement, made before
+ * anything waited (200 for 200 INSERTs), which made single-row INSERTs 5-9% slower than before
+ * #84. A growth composes it only when it waits.
+ */
+it("single-row INSERTs whose memory is served at once compose no signal per statement", async () => {
+  const core = new StorageCore();
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE t (id int PRIMARY KEY, a int)");
+    const composites = countComposites();
+    for (let id = 1; id <= 200; id++) await core.execute(`INSERT INTO t VALUES (${String(id)}, 1)`);
+    composites.stop();
+    expect(composites.count(), "AbortSignal.any calls while the INSERTs ran").toBeLessThanOrEqual(
+      PER_STATEMENT,
+    );
+  } finally {
+    await core.close();
+  }
+});
 
 /**
  * Through the native owner: an UPDATE whose AFTER trigger inserts a row per updated row, under a

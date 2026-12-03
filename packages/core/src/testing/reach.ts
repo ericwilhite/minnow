@@ -11248,6 +11248,7 @@ export const NATIVE_WRITE_GROWTH_REACH = [
   "rows",
   "metadata",
   "cancellation without competitor release",
+  "owner cancellation without competitor release",
   "net new credit completes",
   "zero final charge",
 ] as const;
