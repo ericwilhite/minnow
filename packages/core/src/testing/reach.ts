@@ -11453,6 +11453,8 @@ export const OWNER_CLOSE_REACH = [
   "the owner closed during an import",
   "an import admitted",
   "a connection greeted after an import began",
+  "a connection accepted before an import began, greeted after it ended, then served",
+  "every remaining client served again after an import",
   "a read in a transaction failed with the write path",
   "a result beyond its window failed with the write path",
   "a read that had finished failed with the write path",

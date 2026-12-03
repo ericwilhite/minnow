@@ -832,6 +832,68 @@ it("an import that ends leaves a connection still waiting for its hello to be gr
   }
 });
 
+// The same, with the connection accepted before the import opened: the import's reservation
+// drained every connection it found, this one too, though it had run nothing. Left open and
+// greeted, it answered every result with SessionLostError ("nothing took effect"), an
+// INSERT … RETURNING that committed included.
+it("a connection accepted before an import that ends serves once greeted", async () => {
+  const h = new Harness("strict", "memory");
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const snapshots: OwnerSnapshotOperations = {
+    governor: h.governor,
+    exportMinimumBytes: 0,
+    export: () => Promise.reject(new Error("no export here")),
+    importGrants: [],
+    async import(source) {
+      for await (const chunk of source) void chunk;
+    },
+  };
+  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test", snapshots });
+  const importer = new ProtocolClient(),
+    late = new ProtocolClient();
+  const a = new MessageChannel(),
+    b = new MessageChannel();
+  server.accept(a.port1);
+  await importer.connect(a.port2);
+  try {
+    await importer.query("CREATE TABLE t (k int)");
+    // Accepted; its hello not read yet when the import opens and ends.
+    server.accept(b.port1);
+    const open = importer.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+    expect(await within(open, CLOSE_DEADLINE_MS), "the import opened").toBe(true);
+    const { value: id } = await open;
+    if (typeof id !== "string") throw new TypeError("An import handle is a string");
+    const abort = importer.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise;
+    expect(await within(abort, CLOSE_DEADLINE_MS), "the import aborted").toBe(true);
+    expect(await answer(late.connect(b.port2)), "the late client connected").toBe("ok");
+    expect(await answer(late.query("SELECT 1")), "the late client's query").toBe("ok");
+    const inserted = late.query("INSERT INTO t VALUES (7) RETURNING k");
+    expect(await answer(inserted), "the late client's INSERT … RETURNING").toBe("ok");
+    expect((await inserted).rows(), "its RETURNING rows").toEqual([[7]]);
+  } finally {
+    await within(
+      (async () => {
+        importer.close();
+        late.close();
+        const stop = server.quiesce("closing");
+        await stop.drained;
+        stop.finish();
+        for (const port of [a.port1, a.port2, b.port1, b.port2]) port.close();
+        await engine.close();
+        await h.close();
+      })(),
+      CLOSE_DEADLINE_MS,
+    );
+  }
+});
+
 // The same cycle from the import's next step: A waits for a commit of a client that has left
 // (its dropped connection is not drained by the replacement drain), A's connection ends, import B
 // starts and waits for A, B's connection ends too, then the commit lands. A must not go on to wait

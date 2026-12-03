@@ -100,7 +100,8 @@ connection's drain, which ends only after the import request has, so an import w
 ends while it waits fails and lets the owner close. It checks for that after each of its waits, so
 an import that ended never waits for a later import in turn. Replacement ends every greeted
 connection and leaves one whose hello is not read yet open: that hello is answered with the
-replacement database's identity. A failed stream inside a transaction aborts it (25P02 for the
+database's identity then, the replacement's when the import was installed and the unchanged
+database's when it ended without replacing anything, and the connection is served. A failed stream inside a transaction aborts it (25P02 for the
 next statement; COMMIT rolls back), whether or not its run had already finished. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired

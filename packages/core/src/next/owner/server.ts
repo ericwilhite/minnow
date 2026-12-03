@@ -463,6 +463,9 @@ class Connection {
   /** Drain old work without closing the import command's port. Pending commit I/O settles;
    * result production is discarded as on disconnect, so credits cannot hold up replacement. */
   async drainForReplacement(except: number | null): Promise<void> {
+    // Not greeted yet: it has run nothing, and replacement leaves it open for its hello
+    // (`finishReplacement`), so it must not be left drained (every later result refused).
+    if (this.#state === "handshake") return;
     this.#drainingForRestore = true;
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
