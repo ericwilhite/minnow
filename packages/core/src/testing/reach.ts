@@ -14221,6 +14221,50 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
 ] as const;
 
 /**
+ * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
+ * waits for its rows, with a request queued behind it.
+ */
+export const STEP_HOLD_REACH = [
+  "an INSERT step",
+  "an UPDATE step",
+  "a step that waited for its rows",
+  "a request queued behind it",
+  "the request served after it",
+  "a step crossing memtables",
+  "a step whose metadata minimum was tight",
+  "a step whose rows were idle credit when it began",
+  "a request that kept its grant",
+  // #89 r2 review P1, P2-1, P2-2.
+  "a step whose relief flushed committed rows",
+  "a flush whose metadata outgrew the writer's idle credit beside a step",
+  "a step's rollback pin funded from its hold",
+  // #89 r3 review P2-1, P2-2.
+  "a request queued before the step",
+  "a step's pin funded with no idle metadata",
+  "a step's pins beside a snapshot of the old state",
+  "a pin moved after the step appended rows",
+  // #89 r4 review: a flush still running when the step began (H7's shape), and an R that held
+  // for good while the step waited.
+  "a step beside a flush still running when it began",
+  "a request that held for good while the step waited",
+] as const;
+
+/**
+ * A write step rolled back while it waits for its rows, then the next step
+ * (next/write/step-hold.test.ts, #89 r6 review P2-2): the rolled-back step's admission resumes
+ * after the next one began, and must take nothing from it.
+ */
+export const STEP_CANCEL_REACH = [
+  "a step rolled back while it waited (statement)",
+  "a step rolled back while it waited (transaction)",
+  "its admission resumed after the next step began",
+  "its admission resumed while the next step was in flight",
+  "the next step waited for its rows",
+  "its admission completed after the next step was admitted",
+  "the next step written beside the rolled-back one",
+] as const;
+
+/**
  * The holder-grants property (next/memory/holder-grants-generated.test.ts, #71 r7 review): three
  * owners, three to five statement holders sharing or not their outer statement's grant, identity
  * pins and a withdrawal, checked against an exact FIFO oracle.
@@ -14357,16 +14401,15 @@ export const RSTAR_SESSIONS_REACH = [
   "B waits for A's credit",
   "A served past queued B",
   "B served after A ends",
-  // The one exception to "completes alone ⇒ completes beside B", until R* PR 3 funds the step.
-  "early memtable refusal (PR 3)",
   // #77 review: a third waiter, a cancellation, running writer work, writers beside a holding
-  // request (they meet the turnstile there only once R* PR 3 funds their memtable step; the
-  // turnstile with a holding request is held in memory/rstar-ordering.test.ts).
+  // request (served there since R* PR 3a: a step keeps the rows it was admitted; the turnstile
+  // with a holding request is held in memory/rstar-ordering.test.ts).
   "C waits beside B",
   "C served",
   "B cancelled",
   "flush running during A's step",
   "writers beside a waiting B",
+  "writers served beside a waiting B",
   // #77 r3 review P1: a log recycle between the writers' turns ends its turn as a writer's does.
   "a log recycle between writer turns beside B",
 ] as const;

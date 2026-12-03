@@ -136,7 +136,9 @@ function releasePage(reader: ChunkReader, page: number): void {
 }
 
 /** A refusal of memory the read needs (as opposed to a corruption, abort or release). */
-const isBudgetRefusal = (error: unknown): boolean =>
+export const isBudgetRefusal = (
+  error: unknown,
+): error is PageBudgetError | ReadDeniedError | ParseBudgetError =>
   error instanceof PageBudgetError ||
   error instanceof ReadDeniedError ||
   error instanceof ParseBudgetError;

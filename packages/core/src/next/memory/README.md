@@ -236,7 +236,19 @@ sum)`, so each counts once. An owner's figure is never more than its grants hold
   check at once, which refuses a member the order can no longer serve and serves nothing; only a
   refusal serves those behind it (#71 r11 review P2: a waiter keeping that grant waited until an
   unrelated wake; a full drain there gave a writer's moved credit to queued holder growth and its
-  step spun; `memory/governor-r11.test.ts`, `memory/serving-parent-generated.test.ts`). A move of
+  step spun; `memory/governor-r11.test.ts`, `memory/serving-parent-generated.test.ts`). So do
+  bytes an owner frees in a grant it keeps (`Grant.free`): they are idle credit its figure counts
+  (`retainedWhileOpen` counts each account's idle bytes), and a waiter lending it may now be above
+  its bound (#89 r3: nothing judged it, and a write step waited until the stall detector). A free
+  judges, and serves nothing: a waiter the freed credit could serve once reclaimed is served when
+  the owner's reclaimer is asked again, which the owner's own free path does (the write path's
+  `MetadataBudget.free` → `WriteCredits.notifyReclaimable`, a `release(0)`); a holder that frees
+  a grant directly wakes nobody (#89 r4 review P2-2: a test's direct free left a step servable by
+  reclaim waiting). A free in a grant no bound reads judges nobody. What a free costs (one waiter,
+  1M pairs, #89 r4 review): about 2 ns with nothing queued, about 7 ns beside a waiter whose bound
+  does not read the grant, and about 2 µs when a waiter's bound counts the account's idle bytes
+  (growing with the knot's members and owners); only frees in the writer's accounts while its
+  turn's statement waits pay that (0 to 56 of about 37,000 frees per SQL probe run). A move of
   idle credit drains as before. While an owner's own work waits as holder growth, its accounts
   gain no ordinary memory (growth is refused while anything is queued, new admissions queue
   behind it, a loan comes from the reserve), so a queued job never comes to need more than it
@@ -446,7 +458,54 @@ waits for the rest as an ordinary admission carrying its statement's holdings
 connection's finite holdings release, never refused part way. While it waits, the row credit it
 already holds stays (`WriteCredits.holdRowsWhileWaiting`, a floor like a prepared step's): the
 governor's reclaim for that very admission would otherwise return it, and the step would ask
-again forever. A transaction reserves one state
+again forever. That floor is the step's hold, from `admit` to its last allocation
+(`EngineHooks.stepStored`, called once the step has stored its rows or failed), not only while it
+waits: the drain that serves the wait may serve a request queued behind it in the same pass, and
+that request's reclaim took back the rows just granted, so the step was refused part way (53200,
+"0 available") although it completes alone (R* PR 3a). While relief runs, the hold covers only
+the idle row credit already held: the full need would count beside the memtable relief flushes in
+the writer's minimum, and that flush's metadata growth would be refused as above the cap, failing
+the write path. The full need is held in the same turn as the check that finds the step's rows
+fit, before any queued admission can be served. `admit` holds it again after relief or a wait only
+when a state was published since (the need reads the live memtable), so a step funded at once
+evaluates it once (#89 r5: every 1-row step evaluated it twice). The hold, the need's record and
+the pins belong to one step, from its `admit` to its `stepStored`, both named by the caller's
+token: a statement rolled back while its step waited (at any await, without an abort) leaves that
+step's admission running, and once served it transfers nothing, holds nothing and ends nothing of
+the next step's; it fails with its ended statement's error. Keyed by the published state alone,
+it used and ended the next step's hold, and that step was refused 53200 where it is written alone
+(#89 r6 review P2-2). It includes the state pins the step's memtable
+freezes may still reserve (its rollback reserve, the new state's pin), two per memtable it may
+open, `2 × ceil(rows ÷ memtableRows)`: an upper bound, met in 479 of 604 instrumented steps, and
+held from `admit` whether or not a freeze comes. So the smallest cap a step is written at alone
+rises by about that many pins of 346 bytes over charging them as freezes happen (#89 r4 review
+P3-3: 791 bytes for one 8 MiB row, 3,165 bytes for 8 × 1 MiB rows over 2-row memtables; R* PR 3b's
+exact charge removes it). When the metadata account cannot grow for one past a queued admission, that pin's credit
+moves from the hold to the metadata account, and the hold keeps its floor less the pin (the rows
+the step already appended are in that floor). Only a freeze's own charges spend these pins. A
+freeze's pin neither the metadata account nor the hold can fund is refused 53200, before the
+step's effect, as is one charged before any hold (an `UPDATE`'s delete half opening a memtable for
+its tombstones; #89 r4 review P2-3, an untyped `ParseBudgetError` before). So is relief's freeze
+of the largest live memtables to make room for a step's rows (#89 r4 review P2-2): refused, the
+memtable stays live and the old state published, and the refusal is relief's "not enough freed",
+so the step waits for its rows in the governor, and is written or refused 53200 there. A refused
+pin stops the freezing, not the relief: a memtable frozen before it is staged and flushed as usual,
+and the refusal counts only when that did not make room (#89 r6 review P2-1: thrown at once, the
+frozen memtable had no flush, and the step waited for memory its own flush would free). Relief
+freezes the two largest live memtables per attempt and goes on, past its first 8 attempts, while
+an attempt froze something; each such attempt freezes a non-empty live memtable, so it ends
+(#89 r8 review P2-1: stopped after 8, a step whose room was spread over 40 memtables of 128 KiB
+waited in the governor for memory relief would free). The
+freezes outside a statement's write keep their untyped refusal: `begin`'s freeze of blocking
+tails, a staged commit's tail freeze after its log append (a refusal there is not the
+statement's), recycling, and discarding staged rows (R* PR 3b). A wait refreshes the
+hold each round, and holds the full need in the turn that finds it fits. The step's hold, and the
+hold it keeps after moving a pin, never set the row floor above what the row account holds (#89
+r3 review P2-2); a wait's round holds the whole need while it waits, as before, and a command's
+row reservation (`reserveCommandRows`) keeps its own floor: the rule covers the step's hold and its
+pin moves only. One
+floor stands at a time, the newest hold's: a release clears it only while it is still that hold,
+by identity. A transaction reserves one state
 pin for each undo it records that republishes the writer's state (a memtable freeze, a table it
 created, a table it staged), funded before the step that records it, so a rollback never needs
 memory, whatever snapshots keep the states it replaces. A step that would wait for a running
@@ -491,7 +550,20 @@ A loop that waits on real tasks (`ByteBudget`'s grow fallback) is left to the st
 is the space's background reclaim, whose rounds each do reclaim work that others' writes request.
 
 Memory refusals carry `code: "MINNOW_MEMORY_ADMISSION"`, SQLSTATE `53200`, and a
-`cause` with `requestedBytes` and `admittedBytes`. A private progress step larger
+`cause` with `requestedBytes` and `admittedBytes`. The message names the cause: a minimum above
+what the cap admits "needs a minimum above the cap: plan smaller batches"; one within it refused
+beside the registered lifetime holdings (on entry, queued, or a knot of one, which cannot be served
+even once every other waiting statement has finished, when it would fit without them) "needs memory
+held for good beside it", the engine's own holdings included; a knot of one that would not fit
+without them either "needs memory its own statement keeps beside it: plan smaller batches" (#89 r7
+review P3-3: a 2 MiB shortfall beside 4 KiB held for good was told "held for good"); a knot of
+several waiting statements "needs memory other waiting statements keep" (#89 r4 review P3-1: a 1.7 MB write step at a 32 MiB cap was told to plan smaller
+batches beside a reader holding for good; #89 r6 review P3-1: every refusal then said "other
+sessions hold for good", the write path's own lifetime holding counted as another session's). A
+statement's unique or foreign-key check at its end, the parent side's included, refused a read
+"was refused memory for its read", with what the governor had free above its reserve then (#89 r8
+review P3-2: a constant "0 available") (#89 r4 review P2-2; it named other sessions whatever held the
+memory, #89 r7 review P3-2); only the check's reads: a cascade's or SET NULL's child write keeps its own refusal (#89 r6 review P3-3). A private progress step larger
 than its admitted lane raises the same error before allocating or waiting; it
 does not consume the lane or hide a still-active-loan ownership violation.
 This structured refusal does not repair an underestimated minimum. Sorts retain
@@ -616,7 +688,7 @@ grants a live member holds (a statement's own grant an owner lists, the #77 r3 r
 Only a member of the knot is refused, never a bystander that waits behind it: a request of a
 lower tier, a chain of requests hanging off the knot, or one that needs only the credit of a
 member whose transaction ends once that member is refused. The governor finds a minimal knot
-(`#knotMember`): starting from every blocked request, youngest first, it drops each one whose
+(`#knotCore`): starting from every blocked request, youngest first, it drops each one whose
 going still leaves a knot among the rest (with every request that is not blocked); what remains
 is a core no smaller set forms, and its youngest member is refused
 (`memory/knot-bystander.test.ts`, `memory/knot-chain.test.ts`; generated over three and four

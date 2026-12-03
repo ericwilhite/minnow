@@ -105,6 +105,8 @@ import type {
   WaitingHoldings,
 } from "../memory/governor.js";
 import { NativePrimaryAdapter, type NativePrimaryScope } from "./primary-command.js";
+import { isBudgetRefusal } from "./memory-read.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { HolderChain } from "../memory/governor.js";
 import type {
   NativeWriteStepBoundary,
@@ -138,6 +140,8 @@ export interface EngineHooks {
   statementEnded?(): void;
   /** The write owner's holdings, kept for whichever statement holds the writer turn. */
   writerHoldings?(): LentHoldings;
+  /** What the governor has free above its reserve now (a constraint check's refusal reports it). */
+  governorFree?(): number;
   closeNativeStep?(statement: StatementImpl): Promise<void>;
   readonly shared: Shared;
   /** The one key batch writers encode into (one writer at a time; consumed before reuse). */
@@ -177,7 +181,19 @@ export interface EngineHooks {
   /** Adds an index's delta to the table's live memtable (createIndex). */
   addIndexDelta(tableId: number, indexId: number): Memtable;
   /** Ensures memtable memory for about `bytes` more before an insert (backpressure). */
-  admit(bytes: number, growth?: () => number, wait?: RowsWait): MaybePromise<void>;
+  /** `rows`: the step's row count, for the rollback pins its freezes may reserve. `step`: the
+   * caller's identity for this step, which `stepStored` names. */
+  admit(
+    bytes: number,
+    growth?: () => number,
+    wait?: RowsWait,
+    rows?: number,
+    step?: object,
+  ): MaybePromise<void>;
+  /** The step `admit` funded has made its last allocation, or failed: its rows' hold ends. Named
+   * (`step`), it ends nothing once a later step was admitted: a statement rolled back while its step
+   * was admitted reaches here after the next statement's step began (#89 r6 review P2-2). */
+  stepStored?(step?: object): void;
   /** Reserves a state pin for a rollback's republication before an undo that needs one may be
    * recorded (a memtable freeze, a table created): its rollback never needs memory. */
   reserveRollback?(): void;
@@ -864,7 +880,33 @@ interface ParentCheck {
   readonly next: { readonly vectors: readonly Vector[]; readonly row: number } | null;
 }
 
+/**
+ * A statement constraint check's own read refused memory (`#verify`'s lookups; `#deleted`'s and
+ * `#follow`'s reads of a parent's key and its children's index): the typed refusal (53200), before
+ * the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step beside a
+ * queued request completed (#89 r3 review P3-3), and from a parent-side check (#89 r4 review
+ * P2-2). Only the check's reads: a cascade's or SET NULL's child write keeps its own answer (#89
+ * r6 review P3-3). The read's funding is R* PR 4's.
+ */
+function checkRefusal(error: unknown, available: number): never {
+  if (isBudgetRefusal(error))
+    throw new MemoryAdmissionError(
+      "statement constraint check",
+      error.bytes,
+      // What the governor had free at the refusal (`EngineHooks.governorFree`); a constant 0, it
+      // claimed a figure it never measured (#89 r8 review P3-2: 13,255,492 B were free).
+      available,
+      // Not a batch too large (#89 r4 review P3-5), and not a claim about who holds the memory:
+      // the check cannot know, and alone nothing else may (#89 r7 review P3-2: "other sessions
+      // hold" with no other session).
+      "was refused memory for its read: retry once memory is free",
+    );
+  throw error;
+}
+
 export class StatementImpl implements Statement {
+  readonly #checkRefusal = (error: unknown): never =>
+    checkRefusal(error, this.tx.hooks.governorFree?.() ?? 0);
   /** Tables this statement truncated: checked against foreign keys when it ends. */
   #truncated: Set<number> | null = null;
   readonly ordinal: number;
@@ -1516,7 +1558,7 @@ export class StatementImpl implements Statement {
       this.guard(async () => {
         this.beginMutation();
         await this.#actions();
-        await this.#verify();
+        await this.#verify().catch(this.#checkRefusal);
       }),
     ).then(finish);
   }
@@ -1556,30 +1598,27 @@ export class StatementImpl implements Statement {
   async #verify(): Promise<void> {
     if (this.suspects.length === 0 && this.childChecks.length === 0) return;
     const current = this.current();
-    try {
-      const lookup = async (tableId: number, indexId: number, key: Uint8Array): Promise<number> => {
-        const table = current.internalTable(tableId);
-        const def = table.def.indexes.find((index) => index.id === indexId);
-        if (def === undefined) return 0;
-        return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
-      };
-      for (const suspect of this.suspects)
-        if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
-          throw new UniqueViolationError(suspect.tableId, suspect.indexId, suspect.key);
-      for (const check of this.childChecks)
-        if (
-          this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
-          (await lookup(check.parentTableId, check.parentIndexId, check.key)) === 0
-        )
-          throw new ForeignKeyViolationError(
-            check.childTableId,
-            check.fkId,
-            "missingParent",
-            check.key,
-          );
-    } finally {
-      // `current` belongs to the statement (released with it).
-    }
+    const lookup = async (tableId: number, indexId: number, key: Uint8Array): Promise<number> => {
+      const table = current.internalTable(tableId);
+      const def = table.def.indexes.find((index) => index.id === indexId);
+      if (def === undefined) return 0;
+      return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
+    };
+    for (const suspect of this.suspects)
+      if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
+        throw new UniqueViolationError(suspect.tableId, suspect.indexId, suspect.key);
+    for (const check of this.childChecks)
+      if (
+        this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
+        (await lookup(check.parentTableId, check.parentIndexId, check.key)) === 0
+      )
+        throw new ForeignKeyViolationError(
+          check.childTableId,
+          check.fkId,
+          "missingParent",
+          check.key,
+        );
+    // `current` belongs to the statement (released with it).
   }
 
   /**
@@ -1633,12 +1672,16 @@ export class StatementImpl implements Statement {
         for (const check of mine) {
           const scanned =
             support.invalid === true
-              ? await scanIndexHolders(view.internalTable(child.id), fk.columnIds, check.key)
+              ? await scanIndexHolders(view.internalTable(child.id), fk.columnIds, check.key).catch(
+                  this.#checkRefusal,
+                )
               : null;
           try {
             const children =
               scanned?.value ??
-              (await index.holders(check.key, support.columnIds.length > fk.columnIds.length));
+              (await index
+                .holders(check.key, support.columnIds.length > fk.columnIds.length)
+                .catch(this.#checkRefusal));
             if (children.length === 0) continue;
             const parent = need(this.tx.catalog.table(check.parentTableId));
             const key = need(parent.indexes.find((candidate) => candidate.id === check.indexId));
@@ -1682,14 +1725,16 @@ export class StatementImpl implements Statement {
     const parentDef = this.current().internalTable(check.parentTableId).def;
     const key = parentDef.indexes.find((index) => index.id === check.indexId);
     // The key is live in the parent again (another row took it): nothing to do.
-    if (
-      key !== undefined &&
-      (await new ViewIndex(
-        nonUnique(key),
-        this.current().internalTable(check.parentTableId),
-      ).countRange(check.key, 0, check.key.length)) > 0
-    )
-      return;
+    if (key !== undefined)
+      try {
+        const live = await new ViewIndex(
+          nonUnique(key),
+          this.current().internalTable(check.parentTableId),
+        ).countRange(check.key, 0, check.key.length);
+        if (live > 0) return;
+      } catch (error) {
+        this.#checkRefusal(error);
+      }
     for (const child of this.tx.catalog.tables)
       for (const fk of child.foreignKeys) {
         if (!fk.enforced || fk.parentIndexId !== check.indexId || fk.supportIndexId === null)
@@ -1700,15 +1745,14 @@ export class StatementImpl implements Statement {
         const table = this.current().internalTable(child.id);
         const scanned =
           this.tx.catalog.index(support.id)?.invalid === true
-            ? await scanIndexHolders(table, fk.columnIds, check.key)
+            ? await scanIndexHolders(table, fk.columnIds, check.key).catch(this.#checkRefusal)
             : null;
         try {
           const children =
             scanned?.value ??
-            (await new ViewIndex(nonUnique(support), table).holders(
-              check.key,
-              support.columnIds.length > fk.columnIds.length,
-            ));
+            (await new ViewIndex(nonUnique(support), table)
+              .holders(check.key, support.columnIds.length > fk.columnIds.length)
+              .catch(this.#checkRefusal));
           if (children.length === 0) continue;
           const writer = new TableWriterImpl(this, child, { onRepeat: "first" });
           if (fk.onDelete === "cascade") await writer.applyDelete(children);
@@ -2174,22 +2218,28 @@ export class TableWriterImpl implements TableWriter {
     if (count <= MEMORY_CHUNK_ROWS) {
       const plan: RowPlan = { rows, from: 0, count },
         bytes = this.#estimate(columns, plan);
-      if (bytes <= BATCH_TARGET_BYTES || count <= 1 || !this.#wideKeys(columns, plan))
+      if (bytes <= BATCH_TARGET_BYTES || count <= 1 || !this.#wideKeys(columns, plan)) {
+        const step = {};
         return settle(
           this.statement.tx.hooks.admit(
             this.#rowMetadata(columns, plan),
             () => this.#stepCharge(columns, plan),
             this.statement.memoryWait(),
+            plan.count,
+            step,
           ),
           // Through the guard, as the wide path: admission may wait (memory relief stages), and a
           // rollback meanwhile ended the statement. Rows inserted after it would stay pending in
           // the live memtable, and the next commit there restamps them as its own (#86 r3
           // review: rolled-back rows became durable with an unrelated commit).
           () =>
-            this.statement.guard(() =>
-              this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+            this.#stored(step, () =>
+              this.statement.guard(() =>
+                this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+              ),
             ),
         );
+      }
     }
     // Keep ordinary batches unchanged. Wide borrowed input is admitted and staged in byte
     // slices, never as one oversized native column/key arena or incomplete key batch.
@@ -2208,21 +2258,52 @@ export class TableWriterImpl implements TableWriter {
             bytes = this.#estimate(columns, plan);
           }
           offset += plan.count;
+          const step = {};
           const pending = settle(
             this.statement.tx.hooks.admit(
               this.#rowMetadata(columns, plan),
               () => this.#stepCharge(columns, plan),
               this.statement.memoryWait(),
+              plan.count,
+              step,
             ),
             () =>
-              this.statement.guard(() =>
-                this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+              this.#stored(step, () =>
+                this.statement.guard(() =>
+                  this.#insertRows(columns, plan, false, inserted, 0, sameKeys),
+                ),
               ),
           );
           if (pending instanceof Promise) return pending.then(next);
         }
       });
     return next();
+  }
+
+  /** Runs an admitted step and ends its hold once it has stored its rows or failed
+   * (`EngineHooks.stepStored`). */
+  #stored(step: object, work: () => MaybePromise<void>): MaybePromise<void> {
+    const hooks = this.statement.tx.hooks;
+    let result: MaybePromise<void>;
+    try {
+      result = work();
+    } catch (error) {
+      hooks.stepStored?.(step);
+      throw error;
+    }
+    if (!(result instanceof Promise)) {
+      hooks.stepStored?.(step);
+      return result;
+    }
+    return result.then(
+      () => {
+        hooks.stepStored?.(step);
+      },
+      (error: unknown) => {
+        hooks.stepStored?.(step);
+        throw error;
+      },
+    );
   }
 
   #inputBytes(vector: Vector, plan: RowPlan): number {

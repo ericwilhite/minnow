@@ -167,3 +167,132 @@ it("counts a grant a queued job names once a statement keeping it is served in t
   writer.close();
   expect(g.usedBytes).toBe(0);
 });
+
+/** The refusal's whole text, `sqlState message`, or "served". */
+function answer(p: Promise<unknown>): Promise<string> {
+  return p.then(
+    () => "served",
+    (e: unknown) => `${(e as { sqlState?: string }).sqlState ?? "?"} ${(e as Error).message}`,
+  );
+}
+
+it("a knot's refusal names the waiting statements, also beside the write path's own lifetime holding", async () => {
+  // #89 r6 review P3-1: the reason was chosen by `permanentBytes > 0`, and every open write path
+  // registers its own lifetime holding, so a knot of two statements (no reader, nothing held for
+  // good by anyone else) said "other sessions hold for good: retry once they end". The cause is
+  // the call site: a knot's youngest is refused for what the other waiting statements keep.
+  for (const lifetime of [0, MiB]) {
+    const g = new Governor(CAP);
+    const unregister =
+      lifetime > 0 ? g.registerPermanent(() => lifetime, "write path lifetime") : null;
+    const k1 = await take(g, "S1 keeps", 6 * MiB);
+    const k2 = await take(g, "S2 keeps", 4 * MiB);
+    const finite = await take(g, "F", 3 * MiB);
+    let pinned2 = 0;
+    const grant = (label: string, keep: typeof k1, pinned: () => number) =>
+      answer(
+        g
+          .admitGroup({
+            label,
+            grants: [{ label, minimumBytes: 8 * MiB, spillable: false }],
+            holdings: () => ({ grants: [keep], pinned }),
+            includesProgress: true,
+          })
+          .then((grants) => {
+            for (const each of grants) each.close();
+          }),
+      );
+    const s1 = grant("S1 asks", k1, () => 0);
+    const s2 = grant("S2 asks", k2, () => pinned2);
+    expect(await settled(s1)).toBe("pending");
+    expect(await settled(s2)).toBe("pending");
+    pinned2 = 3 * MiB;
+    finite.release(0);
+    expect(await settled(s1), `lifetime ${String(lifetime)}`).toBe("pending");
+    expect(await settled(s2), `lifetime ${String(lifetime)}`).toMatch(
+      /^53200 S2 asks needs memory other waiting statements keep: retry once they finish \(8388608 bytes, \d+ available\)$/,
+    );
+    finite.close();
+    k1.close();
+    k2.close();
+    expect(await s1).toBe("served");
+    unregister?.();
+    expect(g.usedBytes).toBe(0);
+  }
+});
+
+it("a refusal beside lifetime holdings never says another session holds, also once that holder closed", async () => {
+  // #89 r6 review P3-1: once the reader holding for good (R) had closed, a refusal beside the
+  // write path's own lifetime holding still said "other sessions hold for good: retry once they
+  // end": no other session held anything, and the engine's own holding never ends.
+  const g = new Governor(CAP);
+  const own = g.registerPermanent(() => 4 * MiB, "write path lifetime");
+  const closeR = g.registerPermanent(() => 10 * MiB, "R");
+  const ask = (bytes: number) =>
+    answer(
+      g.admitGroup({
+        label: "step",
+        grants: [{ label: "step", minimumBytes: bytes, spillable: false }],
+        holdings: () => ({ grants: [] }),
+        includesProgress: true,
+      }),
+    );
+  expect(await ask(8 * MiB), "beside R's holding").toBe(
+    `53200 step needs memory held for good beside it (${String(8 * MiB)} bytes, ${String(6 * MiB)} available)`,
+  );
+  closeR();
+  expect(await ask(18 * MiB), "R has closed: only the write path's own holding is left").toBe(
+    `53200 step needs memory held for good beside it (${String(18 * MiB)} bytes, ${String(16 * MiB)} available)`,
+  );
+  expect(await ask(21 * MiB), "above the cap: a batch too large").toBe(
+    `53200 step needs a minimum above the cap: plan smaller batches (${String(21 * MiB)} bytes, ${String(16 * MiB)} available)`,
+  );
+  own();
+  expect(g.usedBytes).toBe(0);
+});
+
+it("a knot of one names the lifetime holdings only when it would fit without them", async () => {
+  // #89 r7 review P3-3: a statement keeping 20 MiB of its own and asking 14 MiB more at a 32 MiB
+  // cap was told "needs memory held for good beside it" beside a 4 KiB lifetime holding (its
+  // shortfall is 2 MiB: it is refused without that holding too), and "needs memory other waiting
+  // statements keep" with none registered and nothing else waiting. Its own keeps are the cause.
+  // Beside 6 MiB held for good it is served up to 12 MiB, and 13 MiB is refused with or without
+  // that holding: its own keeps again. (A knot of one the lifetime holdings cause is step-hold's
+  // declared tight family: "needs memory held for good beside it".)
+  const told: Record<string, string> = {};
+  for (const [lifetime, ask] of [
+    [0, 14 * MiB],
+    [4 * 1024, 14 * MiB],
+    [6 * MiB, 13 * MiB],
+    [6 * MiB, 12 * MiB],
+  ] as const) {
+    const g = new Governor(32 * MiB);
+    const unregister =
+      lifetime > 0 ? g.registerPermanent(() => lifetime, "write path lifetime") : null;
+    const keep = await g.admit({ label: "S keeps", minimumBytes: 20 * MiB, spillable: false });
+    keep.allocate(20 * MiB);
+    told[`${String(lifetime)} held for good, ${String(ask / MiB)} MiB more`] = await answer(
+      g
+        .admitGroup({
+          label: "step",
+          grants: [{ label: "step", minimumBytes: ask, spillable: false }],
+          holdings: () => ({ grants: [keep] }),
+          includesProgress: true,
+        })
+        .then((grants) => {
+          for (const grant of grants) grant.close();
+        }),
+    );
+    keep.close();
+    unregister?.();
+    expect(g.usedBytes).toBe(0);
+  }
+  const own = (lifetime: number, ask: number) =>
+    `53200 step needs memory its own statement keeps beside it: plan smaller batches (${String(ask)} bytes, ${String(12 * MiB - lifetime)} available)`;
+  expect(told).toEqual({
+    "0 held for good, 14 MiB more": own(0, 14 * MiB),
+    "4096 held for good, 14 MiB more": own(4096, 14 * MiB),
+    "6291456 held for good, 13 MiB more": own(6 * MiB, 13 * MiB),
+    "6291456 held for good, 12 MiB more": "served",
+  });
+});

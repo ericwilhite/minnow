@@ -1284,6 +1284,10 @@ class GrantImpl implements Grant {
     if (bytes > this.allocated) throw new RangeError(`${this.label} freed more than it allocated`);
     this.allocated -= bytes;
     this.governor.activity++;
+    // Freed bytes are idle credit an owner keeps (`LentHoldings.retained`): a waiter's bound may
+    // have dropped below what it asks, judged again now (it was left waiting until an unrelated
+    // wake, or the stall detector).
+    if (bytes > 0) this.governor.creditMoved(this);
   }
 
   tryGrow(bytes: number): boolean {
@@ -2660,18 +2664,30 @@ export class Governor implements MemoryGovernor {
         return refused;
       }
       this.#noKnotAt = null;
-      const member = this.#knotMember(members, blocked);
-      const request = member?.request;
+      const core = this.#knotCore(members, blocked);
+      const request = core[0]?.request;
       if (request === null || request === undefined) return refused;
       const queue = this.#queueOf(request);
       if (queue === null) return refused;
+      const available = Math.max(0, roomMost(this, state, request.includesProgress));
       this.#reject(
         queue,
         request,
-        new MemoryAdmissionError(
+        this.#refusal(
           request.label,
           request.bytes,
-          Math.max(0, roomMost(this, state, request.includesProgress)),
+          request.includesProgress,
+          available,
+          // Alone, it cannot be served even once every other waiting statement has finished and
+          // every finite holder has released: what remains is what it keeps and the lifetime
+          // holdings. Those are named only when it would fit without them; else what it keeps is
+          // the cause (#89 r7 review P3-3: a 2 MiB shortfall beside 4 KiB held for good was told
+          // "held for good", and with none registered "other waiting statements keep", none waiting).
+          core.length > 1
+            ? "knot"
+            : this.permanentBytes > 0 && request.bytes <= available + this.permanentBytes
+              ? "lifetime"
+              : "own",
         ),
       );
       refused = true;
@@ -2679,7 +2695,7 @@ export class Governor implements MemoryGovernor {
   }
 
   /**
-   * The youngest member of a minimal knot (`#breakKnots`, #77 r2 review P1): starting from every
+   * A minimal knot, youngest first (`#breakKnots`, #77 r2 review P1): starting from every
    * blocked member, youngest first, a member is dropped when the members that are not blocked
    * and the rest of the blocked still leave a knot without it; what remains is a core no smaller
    * set of the blocked forms, and its youngest is refused. A request that only waits behind the
@@ -2687,7 +2703,7 @@ export class Governor implements MemoryGovernor {
    * dropped, never refused. One run of the safety order per blocked member, and only when a knot
    * remains, never on a drain that makes progress.
    */
-  #knotMember(members: readonly Member[], blocked: readonly Member[]): Member | undefined {
+  #knotCore(members: readonly Member[], blocked: readonly Member[]): readonly Member[] {
     const blockedSet = new Set(blocked);
     const others = members.filter((other) => !blockedSet.has(other));
     let core = [...blocked].sort((a, b) => b.seq - a.seq);
@@ -2696,7 +2712,7 @@ export class Governor implements MemoryGovernor {
       if (without.length > 0 && this.#bank([...others, ...without]).blocked.length > 0)
         core = without;
     }
-    return core[0];
+    return core;
   }
 
   #queueOf(request: Request): Request[] | null {
@@ -2724,9 +2740,40 @@ export class Governor implements MemoryGovernor {
           this.#reject(
             queue,
             request,
-            new MemoryAdmissionError(request.label, request.bytes, usable),
+            this.#refusal(request.label, request.bytes, request.includesProgress, usable),
           );
       }
+  }
+
+  /**
+   * A refusal (53200), with its cause: a minimum above what the cap admits is a batch too large;
+   * one within it was refused beside the registered lifetime holdings (on entry, queued by
+   * `#refuseUnservable`, or a knot of one: memory held for good, the engine's own included) or in
+   * a knot of waiting statements (`#breakKnots`), or, a knot of one that the lifetime holdings
+   * are not the cause of, beside what it keeps itself. It said "plan smaller batches" for a 1.7 MB write step at a 32 MiB
+   * cap beside a reader holding for good (#89 r4 review P3-1), then "other sessions hold for good"
+   * for every refusal, the write path's own lifetime holding counted as another session's (#89 r6
+   * review P3-1).
+   */
+  #refusal(
+    label: string,
+    bytes: number,
+    includesProgress: boolean,
+    capacity: number,
+    cause: "knot" | "lifetime" | "own" = "lifetime",
+  ): MemoryAdmissionError {
+    const bound = includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
+    if (bytes > bound) return new MemoryAdmissionError(label, bytes, capacity);
+    return new MemoryAdmissionError(
+      label,
+      bytes,
+      capacity,
+      cause === "lifetime"
+        ? "needs memory held for good beside it"
+        : cause === "own"
+          ? "needs memory its own statement keeps beside it: plan smaller batches"
+          : "needs memory other waiting statements keep: retry once they finish",
+    );
   }
   readonly #caches: EvictableCache[] = [];
   readonly #grants = new Set<GrantImpl>();
@@ -3672,11 +3719,7 @@ export class Governor implements MemoryGovernor {
     this.assertMutable();
     if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
     if (options.minimumBytes > this.usableCapacity(false))
-      throw new MemoryAdmissionError(
-        options.label,
-        options.minimumBytes,
-        this.usableCapacity(false),
-      );
+      throw this.#refusal(options.label, options.minimumBytes, false, this.usableCapacity(false));
     return this.#enqueue(
       options.holdsCredit !== undefined ? this.#holders : this.#admissions,
       {
@@ -3720,7 +3763,7 @@ export class Governor implements MemoryGovernor {
     if (!waitOnlyAbort) signal?.throwIfAborted();
     // The cap less every registered permanent holding: above it, this can never be served.
     const capacity = this.usableCapacity(includesProgress === true);
-    if (total > capacity) throw new MemoryAdmissionError(label, total, capacity);
+    if (total > capacity) throw this.#refusal(label, total, includesProgress === true, capacity);
     const pool = options.idleCredit;
     if (pool !== undefined) {
       if (
@@ -3910,9 +3953,10 @@ export class Governor implements MemoryGovernor {
   }
 
   /**
-   * Credit moved into an open grant (a carved or adopted grant gave back to its parent): every
-   * waiter's bound is judged again, so one that can no longer be served is refused now
-   * (`NativeGrantGroupOptions.holdings`: never left waiting). Nothing queued: nothing to do.
+   * Credit moved into an open grant (a carved or adopted grant gave back to its parent), or freed
+   * in one (`Grant.free`: idle now, kept by its owner): every waiter's bound is judged again, so
+   * one that can no longer be served is refused now (`NativeGrantGroupOptions.holdings`: never
+   * left waiting). Nothing queued, or no waiter's bound reads the grant: nothing to do.
    */
   creditMoved(target: Grant): void {
     this.#refuseDropped(target);
