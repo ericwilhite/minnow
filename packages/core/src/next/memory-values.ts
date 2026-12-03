@@ -11,8 +11,8 @@ export function stringBytes(value: string): number {
   return 24 + 2 * value.length;
 }
 
-/** A non-spillable input or a fixed minimum cannot fit the owner's normal capacity, or (`reason`) a
- * read was refused beside other sessions' memory. */
+/** A non-spillable input or a fixed minimum cannot fit the owner's normal capacity, or (`reason`)
+ * another cause: a read refused memory, or memory held beside it. */
 export class MemoryAdmissionError extends RangeError {
   readonly code = "MINNOW_MEMORY_ADMISSION";
   /** PostgreSQL's out_of_memory resource error (Appendix A). */
@@ -21,7 +21,7 @@ export class MemoryAdmissionError extends RangeError {
     readonly label: string,
     readonly bytes: number,
     readonly capacity: number,
-    /** Why, when it is not a minimum above the cap (a read refused beside other sessions). */
+    /** Why, when it is not a minimum above the cap (a read refused memory, memory held beside). */
     reason = "needs a minimum above the cap: plan smaller batches",
   ) {
     super(`${label} ${reason} (${String(bytes)} bytes, ${String(capacity)} available)`, {

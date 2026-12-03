@@ -549,14 +549,16 @@ Memory refusals carry `code: "MINNOW_MEMORY_ADMISSION"`, SQLSTATE `53200`, and a
 `cause` with `requestedBytes` and `admittedBytes`. The message names the cause: a minimum above
 what the cap admits "needs a minimum above the cap: plan smaller batches"; one within it refused
 beside the registered lifetime holdings (on entry, queued, or a knot of one, which cannot be served
-even once every other waiting statement has finished) "needs memory held for good beside it", the
-engine's own holdings included; a knot of several waiting statements "needs memory other waiting
-statements keep" (#89 r4 review P3-1: a 1.7 MB write step at a 32 MiB cap was told to plan smaller
+even once every other waiting statement has finished, when it would fit without them) "needs memory
+held for good beside it", the engine's own holdings included; a knot of one that would not fit
+without them either "needs memory its own statement keeps beside it: plan smaller batches" (#89 r7
+review P3-3: a 2 MiB shortfall beside 4 KiB held for good was told "held for good"); a knot of
+several waiting statements "needs memory other waiting statements keep" (#89 r4 review P3-1: a 1.7 MB write step at a 32 MiB cap was told to plan smaller
 batches beside a reader holding for good; #89 r6 review P3-1: every refusal then said "other
 sessions hold for good", the write path's own lifetime holding counted as another session's). A
 statement's unique or foreign-key check at its end, the parent side's included, refused a read
-beside other sessions "was refused memory other sessions hold" (#89 r4 review P2-2); only the
-check's reads: a cascade's or SET NULL's child write keeps its own refusal (#89 r6 review P3-3). A private progress step larger
+"was refused memory for its read" (#89 r4 review P2-2; it named other sessions whatever held the
+memory, #89 r7 review P3-2); only the check's reads: a cascade's or SET NULL's child write keeps its own refusal (#89 r6 review P3-3). A private progress step larger
 than its admitted lane raises the same error before allocating or waiting; it
 does not consume the lane or hide a still-active-loan ownership violation.
 This structured refusal does not repair an underestimated minimum. Sorts retain

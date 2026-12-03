@@ -1447,17 +1447,23 @@ it("lets a step rolled back while it waits take nothing from the next step, gene
 // unforced. A refusal now stops the freezing, not the relief. Forced at each of relief's pins in
 // turn (the first, the second, every one), with the other holder keeping its memory or letting go.
 // Shape: u holds 6 × 1 MiB committed live rows, t one small row; the other holder takes all free
-// memory but 64 KiB; the step inserts 2 × 1 MiB into t.
+// memory but 64 KiB; the step inserts 2 × 1 MiB into t. Or the first freeze is short (#89 r7 review
+// P2-1): v holds 3 × 1 MiB and u 2 × 1 MiB, so flushing v, relief's first freeze, does not fund the
+// step on its own; relief that threw the refusal after that attempt left the step waiting in the
+// governor for u's memory (stalled while the holder kept its memory), and it now tries again,
+// freezing u, the memtable whose pin was refused, and t.
 // With the first pin refused, nothing is frozen and u's rows stay: the step waits, so only a holder
 // that lets go is drawn there (one that keeps its memory would stall it by construction).
 const RELIEF_REFUSED = [
-  ["first", "lets go"],
-  ["second", "keeps"],
-  ["second", "lets go"],
-  ["every", "lets go"],
+  ["first", "lets go", "first freeze funds"],
+  ["second", "keeps", "first freeze funds"],
+  ["second", "lets go", "first freeze funds"],
+  ["every", "lets go", "first freeze funds"],
+  ["second", "keeps", "first freeze short"],
+  ["second", "lets go", "first freeze short"],
 ] as const;
-for (const [refused, holder] of RELIEF_REFUSED)
-  it(`relief whose ${refused} pin is refused still flushes what it froze (holder ${holder})`, async () => {
+for (const [refused, holder, shape] of RELIEF_REFUSED)
+  it(`relief whose ${refused} pin is refused still flushes what it froze (holder ${holder}, ${shape})`, async () => {
     Governor.stallAfterMs = 5_000;
     const harness = new Harness("strict", "memory");
     const governor = new Governor(32 * MiB);
@@ -1500,9 +1506,16 @@ for (const [refused, holder] of RELIEF_REFUSED)
     const undo: Array<() => void> = [];
     let other: Grant | null = null;
     try {
-      let t = 0,
-        u = 0;
-      for (const name of ["t", "u"])
+      const committed: ReadonlyArray<readonly [string, number]> =
+        shape === "first freeze funds"
+          ? [["u", 6]]
+          : [
+              ["v", 3],
+              ["u", 2],
+            ];
+      let t = 0;
+      const filled: number[] = [];
+      for (const name of ["t", ...committed.map(([table]) => table)])
         await autocommit(path, async (s) => {
           const id =
             (
@@ -1512,12 +1525,16 @@ for (const [refused, holder] of RELIEF_REFUSED)
               })
             ).id ?? 0;
           if (name === "t") t = id;
-          else u = id;
+          else filled.push(id);
         });
-      const uIds = [1, 2, 3, 4, 5, 6];
-      await autocommit(path, async (s) => {
-        await s.table(u).insert(batch(ints(uIds), texts(uIds.map(() => "u".repeat(MiB)))), null);
-      });
+      for (const [k, [, count]] of committed.entries()) {
+        const ids = Array.from({ length: count }, (_, i) => i + 1);
+        await autocommit(path, async (s) => {
+          await s
+            .table(filled[k] ?? 0)
+            .insert(batch(ints(ids), texts(ids.map(() => "u".repeat(MiB)))), null);
+        });
+      }
       await autocommit(path, async (s) => {
         await s.table(t).insert(batch(ints([1000]), texts(["p"])), null);
       });
@@ -1558,9 +1575,9 @@ for (const [refused, holder] of RELIEF_REFUSED)
       const settled = await within(write, 8_000);
       armed = false;
       const step = settled === PENDING ? "pending" : settled;
-      const frozen = [...(path.state().tables.get(u)?.memtables ?? [])].filter(
-        (memtable) => memtable.state === "frozen",
-      ).length;
+      const frozen = [t, ...filled]
+        .flatMap((id) => path.state().tables.get(id)?.memtables ?? [])
+        .filter((memtable) => memtable.state === "frozen").length;
       expect(refusedPins, "the pin this case refuses was refused").toBeGreaterThan(0);
       const answer = step === "written" ? step : typed(step) ? "written or typed" : step;
       expect({
@@ -1569,7 +1586,8 @@ for (const [refused, holder] of RELIEF_REFUSED)
         frozen,
         failure: path.failure === null ? "null" : answerOf(path.failure),
       }).toEqual({
-        // What the first freeze made room for funds the step at once: written with no wait.
+        // What the first freeze made room for funds the step at once: written with no wait. When it
+        // is short, relief's next attempt freezes the rest: written with no wait too.
         // With nothing frozen, the step waits, then is written or refused typed.
         answer: refused === "second" ? "written" : answer === "written" ? step : "written or typed",
         waited: refused !== "second",
@@ -1626,6 +1644,9 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
     for (const withR of [false, true]) {
       const outcome = await history(h, withR);
       ends.push({ step: outcome.step, ended: typed(outcome.ended) ? "typed" : outcome.ended });
+      // Its reason names what happened, a refused read, not who holds the memory: alone, R has
+      // closed and nothing else holds any (#89 r7 review P3-2: "other sessions hold", alone too).
+      expect(outcome.ended).toContain("statement constraint check was refused memory for its read");
       expect(outcome.failure).toBe("null");
     }
     expect(refused, "the children's index read was refused").toBeGreaterThan(0);

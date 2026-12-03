@@ -250,3 +250,49 @@ it("a refusal beside lifetime holdings never says another session holds, also on
   own();
   expect(g.usedBytes).toBe(0);
 });
+
+it("a knot of one names the lifetime holdings only when it would fit without them", async () => {
+  // #89 r7 review P3-3: a statement keeping 20 MiB of its own and asking 14 MiB more at a 32 MiB
+  // cap was told "needs memory held for good beside it" beside a 4 KiB lifetime holding (its
+  // shortfall is 2 MiB: it is refused without that holding too), and "needs memory other waiting
+  // statements keep" with none registered and nothing else waiting. Its own keeps are the cause.
+  // Beside 6 MiB held for good it is served up to 12 MiB, and 13 MiB is refused with or without
+  // that holding: its own keeps again. (A knot of one the lifetime holdings cause is step-hold's
+  // declared tight family: "needs memory held for good beside it".)
+  const told: Record<string, string> = {};
+  for (const [lifetime, ask] of [
+    [0, 14 * MiB],
+    [4 * 1024, 14 * MiB],
+    [6 * MiB, 13 * MiB],
+    [6 * MiB, 12 * MiB],
+  ] as const) {
+    const g = new Governor(32 * MiB);
+    const unregister =
+      lifetime > 0 ? g.registerPermanent(() => lifetime, "write path lifetime") : null;
+    const keep = await g.admit({ label: "S keeps", minimumBytes: 20 * MiB, spillable: false });
+    keep.allocate(20 * MiB);
+    told[`${String(lifetime)} held for good, ${String(ask / MiB)} MiB more`] = await answer(
+      g
+        .admitGroup({
+          label: "step",
+          grants: [{ label: "step", minimumBytes: ask, spillable: false }],
+          holdings: () => ({ grants: [keep] }),
+          includesProgress: true,
+        })
+        .then((grants) => {
+          for (const grant of grants) grant.close();
+        }),
+    );
+    keep.close();
+    unregister?.();
+    expect(g.usedBytes).toBe(0);
+  }
+  const own = (lifetime: number, ask: number) =>
+    `53200 step needs memory its own statement keeps beside it: plan smaller batches (${String(ask)} bytes, ${String(12 * MiB - lifetime)} available)`;
+  expect(told).toEqual({
+    "0 held for good, 14 MiB more": own(0, 14 * MiB),
+    "4096 held for good, 14 MiB more": own(4096, 14 * MiB),
+    "6291456 held for good, 13 MiB more": own(6 * MiB, 13 * MiB),
+    "6291456 held for good, 12 MiB more": "served",
+  });
+});

@@ -892,8 +892,10 @@ function checkRefusal(error: unknown): never {
       "statement constraint check",
       error.bytes,
       0,
-      // Not a batch too large: a read beside other sessions' memory (#89 r4 review P3-5).
-      "was refused memory other sessions hold: retry once they finish",
+      // Not a batch too large (#89 r4 review P3-5), and not a claim about who holds the memory:
+      // the check cannot know, and alone nothing else may (#89 r7 review P3-2: "other sessions
+      // hold" with no other session).
+      "was refused memory for its read: retry once memory is free",
     );
   throw error;
 }

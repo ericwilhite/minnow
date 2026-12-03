@@ -2669,6 +2669,7 @@ export class Governor implements MemoryGovernor {
       if (request === null || request === undefined) return refused;
       const queue = this.#queueOf(request);
       if (queue === null) return refused;
+      const available = Math.max(0, roomMost(this, state, request.includesProgress));
       this.#reject(
         queue,
         request,
@@ -2676,10 +2677,17 @@ export class Governor implements MemoryGovernor {
           request.label,
           request.bytes,
           request.includesProgress,
-          Math.max(0, roomMost(this, state, request.includesProgress)),
+          available,
           // Alone, it cannot be served even once every other waiting statement has finished and
-          // every finite holder has released: beside what it keeps, the rest is held for good.
-          core.length === 1 && this.permanentBytes > 0 ? "lifetime" : "knot",
+          // every finite holder has released: what remains is what it keeps and the lifetime
+          // holdings. Those are named only when it would fit without them; else what it keeps is
+          // the cause (#89 r7 review P3-3: a 2 MiB shortfall beside 4 KiB held for good was told
+          // "held for good", and with none registered "other waiting statements keep", none waiting).
+          core.length > 1
+            ? "knot"
+            : this.permanentBytes > 0 && request.bytes <= available + this.permanentBytes
+              ? "lifetime"
+              : "own",
         ),
       );
       refused = true;
@@ -2741,7 +2749,8 @@ export class Governor implements MemoryGovernor {
    * A refusal (53200), with its cause: a minimum above what the cap admits is a batch too large;
    * one within it was refused beside the registered lifetime holdings (on entry, queued by
    * `#refuseUnservable`, or a knot of one: memory held for good, the engine's own included) or in
-   * a knot of waiting statements (`#breakKnots`). It said "plan smaller batches" for a 1.7 MB write step at a 32 MiB
+   * a knot of waiting statements (`#breakKnots`), or, a knot of one that the lifetime holdings
+   * are not the cause of, beside what it keeps itself. It said "plan smaller batches" for a 1.7 MB write step at a 32 MiB
    * cap beside a reader holding for good (#89 r4 review P3-1), then "other sessions hold for good"
    * for every refusal, the write path's own lifetime holding counted as another session's (#89 r6
    * review P3-1).
@@ -2751,7 +2760,7 @@ export class Governor implements MemoryGovernor {
     bytes: number,
     includesProgress: boolean,
     capacity: number,
-    cause: "knot" | "lifetime" = "lifetime",
+    cause: "knot" | "lifetime" | "own" = "lifetime",
   ): MemoryAdmissionError {
     const bound = includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
     if (bytes > bound) return new MemoryAdmissionError(label, bytes, capacity);
@@ -2761,7 +2770,9 @@ export class Governor implements MemoryGovernor {
       capacity,
       cause === "lifetime"
         ? "needs memory held for good beside it"
-        : "needs memory other waiting statements keep: retry once they finish",
+        : cause === "own"
+          ? "needs memory its own statement keeps beside it: plan smaller batches"
+          : "needs memory other waiting statements keep: retry once they finish",
     );
   }
   readonly #caches: EvictableCache[] = [];
