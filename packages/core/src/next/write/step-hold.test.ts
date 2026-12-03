@@ -1451,7 +1451,11 @@ it("lets a step rolled back while it waits take nothing from the next step, gene
 // P2-1): v holds 3 × 1 MiB and u 2 × 1 MiB, so flushing v, relief's first freeze, does not fund the
 // step on its own; relief that threw the refusal after that attempt left the step waiting in the
 // governor for u's memory (stalled while the holder kept its memory), and it now tries again,
-// freezing u, the memtable whose pin was refused, and t.
+// freezing u, the memtable whose pin was refused, and t. Or, with no pin refused, the memory relief
+// could free is spread over 40 live memtables of 128 KiB (#89 r8 review P2-1): relief that stopped
+// after 8 attempts (16 freezes) left the step waiting in the governor for the 24 it had not frozen,
+// stalled while the holder kept its memory (main the same); it now goes on while an attempt froze
+// something.
 // With the first pin refused, nothing is frozen and u's rows stay: the step waits, so only a holder
 // that lets go is drawn there (one that keeps its memory would stall it by construction).
 const RELIEF_REFUSED = [
@@ -1461,6 +1465,8 @@ const RELIEF_REFUSED = [
   ["every", "lets go", "first freeze funds"],
   ["second", "keeps", "first freeze short"],
   ["second", "lets go", "first freeze short"],
+  ["no", "keeps", "forty small"],
+  ["no", "lets go", "forty small"],
 ] as const;
 for (const [refused, holder, shape] of RELIEF_REFUSED)
   it(`relief whose ${refused} pin is refused still flushes what it froze (holder ${holder}, ${shape})`, async () => {
@@ -1492,7 +1498,9 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
     budget.allocate = function (this: MetadataBudget, bytes: number) {
       if (reliefPin()) {
         pins++;
-        refusing = refused === "every" || (refused === "first" ? pins === 1 : pins === 2);
+        refusing =
+          refused === "every" ||
+          (refused === "first" ? pins === 1 : refused === "second" && pins === 2);
         if (refusing) {
           refusedPins++;
           return false;
@@ -1506,13 +1514,16 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
     const undo: Array<() => void> = [];
     let other: Grant | null = null;
     try {
-      const committed: ReadonlyArray<readonly [string, number]> =
+      // [table, rows, KiB each]
+      const committed: ReadonlyArray<readonly [string, number, number]> =
         shape === "first freeze funds"
-          ? [["u", 6]]
-          : [
-              ["v", 3],
-              ["u", 2],
-            ];
+          ? [["u", 6, 1024]]
+          : shape === "first freeze short"
+            ? [
+                ["v", 3, 1024],
+                ["u", 2, 1024],
+              ]
+            : Array.from({ length: 40 }, (_, k) => [`f${String(k)}`, 1, 128] as const);
       let t = 0;
       const filled: number[] = [];
       for (const name of ["t", ...committed.map(([table]) => table)])
@@ -1527,12 +1538,12 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
           if (name === "t") t = id;
           else filled.push(id);
         });
-      for (const [k, [, count]] of committed.entries()) {
+      for (const [k, [, count, width]] of committed.entries()) {
         const ids = Array.from({ length: count }, (_, i) => i + 1);
         await autocommit(path, async (s) => {
           await s
             .table(filled[k] ?? 0)
-            .insert(batch(ints(ids), texts(ids.map(() => "u".repeat(MiB)))), null);
+            .insert(batch(ints(ids), texts(ids.map(() => "u".repeat(width * 1024)))), null);
         });
       }
       await autocommit(path, async (s) => {
@@ -1578,7 +1589,8 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
       const frozen = [t, ...filled]
         .flatMap((id) => path.state().tables.get(id)?.memtables ?? [])
         .filter((memtable) => memtable.state === "frozen").length;
-      expect(refusedPins, "the pin this case refuses was refused").toBeGreaterThan(0);
+      if (refused === "no") expect(refusedPins).toBe(0);
+      else expect(refusedPins, "the pin this case refuses was refused").toBeGreaterThan(0);
       const answer = step === "written" ? step : typed(step) ? "written or typed" : step;
       expect({
         answer,
@@ -1587,10 +1599,16 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
         failure: path.failure === null ? "null" : answerOf(path.failure),
       }).toEqual({
         // What the first freeze made room for funds the step at once: written with no wait. When it
-        // is short, relief's next attempt freezes the rest: written with no wait too.
-        // With nothing frozen, the step waits, then is written or refused typed.
-        answer: refused === "second" ? "written" : answer === "written" ? step : "written or typed",
-        waited: refused !== "second",
+        // is short, relief's next attempt freezes the rest: written with no wait too, as when relief
+        // needs more than 8 attempts. With nothing frozen, the step waits, then is written or
+        // refused typed.
+        answer:
+          refused === "second" || refused === "no"
+            ? "written"
+            : answer === "written"
+              ? step
+              : "written or typed",
+        waited: refused !== "second" && refused !== "no",
         frozen: 0,
         failure: "null",
       });
@@ -1631,6 +1649,31 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
     }
     return holders.apply(this, args);
   };
+  // The figure the refusal prints: what the governor had free above its reserve when the check was
+  // refused, read from the governor the step's write path runs under (#89 r8 review P3-2: a
+  // constant "0 available" with 13,255,492 B free).
+  const governors = Governor.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply)
+  const { admit } = governors;
+  // The governors that admitted anything, newest last: the current history's.
+  const admitted: Governor[] = [];
+  governors.admit = function (this: Governor, ...args: Parameters<Governor["admit"]>) {
+    admitted.push(this);
+    return admit.apply(this, args);
+  };
+  const engine = WritePathImpl.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
+  const { governorFree } = engine;
+  const free: number[] = [];
+  engine.governorFree = function (this: WritePathImpl) {
+    const governor = admitted.at(-1);
+    const measured =
+      governor === undefined ? -1 : governor.capBytes - governor.reserveBytes - governor.usedBytes;
+    const reported = governorFree.call(this);
+    expect(reported, "the governor's free bytes above its reserve").toBe(measured);
+    free.push(reported);
+    return reported;
+  };
   try {
     const h: History = {
       kind: "update",
@@ -1647,6 +1690,9 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
       // Its reason names what happened, a refused read, not who holds the memory: alone, R has
       // closed and nothing else holds any (#89 r7 review P3-2: "other sessions hold", alone too).
       expect(outcome.ended).toContain("statement constraint check was refused memory for its read");
+      const printed = Number(/\(32 bytes, (\d+) available\)/.exec(outcome.ended)?.[1] ?? NaN);
+      expect(printed, "the free memory the refusal prints").toBeGreaterThan(0);
+      expect(printed, "the governor's free memory at the refusal").toBe(free.at(-1));
       expect(outcome.failure).toBe("null");
     }
     expect(refused, "the children's index read was refused").toBeGreaterThan(0);
@@ -1656,6 +1702,8 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
     ]);
   } finally {
     index.holders = holders;
+    governors.admit = admit;
+    engine.governorFree = governorFree;
   }
 }, 60_000);
 

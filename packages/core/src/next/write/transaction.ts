@@ -140,6 +140,8 @@ export interface EngineHooks {
   statementEnded?(): void;
   /** The write owner's holdings, kept for whichever statement holds the writer turn. */
   writerHoldings?(): LentHoldings;
+  /** What the governor has free above its reserve now (a constraint check's refusal reports it). */
+  governorFree?(): number;
   closeNativeStep?(statement: StatementImpl): Promise<void>;
   readonly shared: Shared;
   /** The one key batch writers encode into (one writer at a time; consumed before reuse). */
@@ -886,12 +888,14 @@ interface ParentCheck {
  * P2-2). Only the check's reads: a cascade's or SET NULL's child write keeps its own answer (#89
  * r6 review P3-3). The read's funding is R* PR 4's.
  */
-function checkRefusal(error: unknown): never {
+function checkRefusal(error: unknown, available: number): never {
   if (isBudgetRefusal(error))
     throw new MemoryAdmissionError(
       "statement constraint check",
       error.bytes,
-      0,
+      // What the governor had free at the refusal (`EngineHooks.governorFree`); a constant 0, it
+      // claimed a figure it never measured (#89 r8 review P3-2: 13,255,492 B were free).
+      available,
       // Not a batch too large (#89 r4 review P3-5), and not a claim about who holds the memory:
       // the check cannot know, and alone nothing else may (#89 r7 review P3-2: "other sessions
       // hold" with no other session).
@@ -901,6 +905,8 @@ function checkRefusal(error: unknown): never {
 }
 
 export class StatementImpl implements Statement {
+  readonly #checkRefusal = (error: unknown): never =>
+    checkRefusal(error, this.tx.hooks.governorFree?.() ?? 0);
   /** Tables this statement truncated: checked against foreign keys when it ends. */
   #truncated: Set<number> | null = null;
   readonly ordinal: number;
@@ -1552,7 +1558,7 @@ export class StatementImpl implements Statement {
       this.guard(async () => {
         this.beginMutation();
         await this.#actions();
-        await this.#verify().catch(checkRefusal);
+        await this.#verify().catch(this.#checkRefusal);
       }),
     ).then(finish);
   }
@@ -1667,7 +1673,7 @@ export class StatementImpl implements Statement {
           const scanned =
             support.invalid === true
               ? await scanIndexHolders(view.internalTable(child.id), fk.columnIds, check.key).catch(
-                  checkRefusal,
+                  this.#checkRefusal,
                 )
               : null;
           try {
@@ -1675,7 +1681,7 @@ export class StatementImpl implements Statement {
               scanned?.value ??
               (await index
                 .holders(check.key, support.columnIds.length > fk.columnIds.length)
-                .catch(checkRefusal));
+                .catch(this.#checkRefusal));
             if (children.length === 0) continue;
             const parent = need(this.tx.catalog.table(check.parentTableId));
             const key = need(parent.indexes.find((candidate) => candidate.id === check.indexId));
@@ -1727,7 +1733,7 @@ export class StatementImpl implements Statement {
         ).countRange(check.key, 0, check.key.length);
         if (live > 0) return;
       } catch (error) {
-        checkRefusal(error);
+        this.#checkRefusal(error);
       }
     for (const child of this.tx.catalog.tables)
       for (const fk of child.foreignKeys) {
@@ -1739,14 +1745,14 @@ export class StatementImpl implements Statement {
         const table = this.current().internalTable(child.id);
         const scanned =
           this.tx.catalog.index(support.id)?.invalid === true
-            ? await scanIndexHolders(table, fk.columnIds, check.key).catch(checkRefusal)
+            ? await scanIndexHolders(table, fk.columnIds, check.key).catch(this.#checkRefusal)
             : null;
         try {
           const children =
             scanned?.value ??
             (await new ViewIndex(nonUnique(support), table)
               .holders(check.key, support.columnIds.length > fk.columnIds.length)
-              .catch(checkRefusal));
+              .catch(this.#checkRefusal));
           if (children.length === 0) continue;
           const writer = new TableWriterImpl(this, child, { onRepeat: "first" });
           if (fk.onDelete === "cascade") await writer.applyDelete(children);

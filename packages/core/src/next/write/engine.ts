@@ -191,6 +191,7 @@ import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import {
   OBJECT_OVERHEAD_BYTES,
   MemoryAdmissionError,
+  type Governor,
   type Grant,
   type LentHoldings,
   type Loan,
@@ -681,6 +682,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Memtables whose release a held release has claimed (`#claimRelease`). */
   readonly #releaseClaimed = new WeakSet<Memtable>();
   readonly #governorCap: number;
+  readonly #governor: Pick<Governor, "capBytes" | "reserveBytes" | "usedBytes">;
   readonly #memtableRows: number;
   /** `EngineInput.tuning.flushMetadataBytes`. */
   readonly #flushMetadataBytes: (() => number) | null;
@@ -924,6 +926,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     ];
     this.#metadata = new MetadataReader(input.space, caches);
     this.#governorCap = input.governor.capBytes;
+    this.#governor = input.governor;
     const merges = input.tuning?.merges;
     this.#mergePolicy = { ...DEFAULT_MERGE_POLICY, ...merges };
     this.#mergeMode = merges?.mode ?? "auto";
@@ -2054,9 +2057,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     this.#state = next;
     // A step's need was evaluated on the state this one replaces (`growth` reads the live
-    // memtable): its record goes with it, so it is never reused stale. The one place a state is
-    // published, so by construction (#89 r7 review: the record's state checks were reached by no
-    // history, and their mutants M4 and M6 survived).
+    // memtable): its record goes with it, so a step whose statement is open never reuses it stale.
+    // The one place a state is published, so by construction (#89 r7 review: the record's state
+    // checks M4 and M6 survived). Reached when staging publishes between `admit`'s record and
+    // `#funded`, where a live step's need was never seen to change; it guards that need against a
+    // background `#freezeBuilds` of the step's table, which no test reaches. A statement rolled back
+    // while its step waited undoes its rows in place, publishing nothing, so that step may reuse a
+    // stale record; it stores nothing (`#current`, then its guard), so the outcome is the same
+    // (#89 r8 review P3-1).
     this.#stepNeedAt = null;
     this.#stateBytesVersion++;
     const previous = this.#currentPin;
@@ -3816,7 +3824,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
     signal?: AbortSignal,
     step?: object,
   ): Promise<void> {
-    for (let attempt = 0; attempt < 8; attempt++) {
+    // Past 8 attempts, relief goes on while an attempt froze something; it ends, because each
+    // attempt that goes on froze a non-empty live memtable and none gains rows while relief runs
+    // (the one writer waits here). Stopped at 8, a step whose relief was spread over more than 16
+    // live memtables waited in the governor for memory relief would free (#89 r8 review P2-1:
+    // 40 of 128 KiB, stalled while the other holder kept its memory; main the same).
+    let froze = 1;
+    for (let attempt = 0; attempt < 8 || froze > 0; attempt++) {
       signal?.throwIfAborted();
       const live = [...this.#tables.values()]
         .map((state) => state.view.memtables[state.view.memtables.length - 1])
@@ -3833,7 +3847,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // first; thrown after one attempt, the step waited in the governor for memory relief would
       // free (#89 r7 review P2-1: stalled while the other holder kept its memory).
       let refused: unknown = null;
-      let froze = 0;
+      froze = 0;
       for (const memtable of live.slice(0, 2)) {
         const state = need(this.#tables.get(memtable.tableId));
         memtable.state = "frozen";
@@ -4230,6 +4244,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
    */
   writerHoldings(): LentHoldings {
     return (this.#writerHoldings ??= this.#makeWriterHoldings());
+  }
+
+  governorFree(): number {
+    const governor = this.#governor;
+    return Math.max(0, governor.capBytes - governor.reserveBytes - governor.usedBytes);
   }
   #writerHoldings: LentHoldings | null = null;
 

@@ -491,7 +491,11 @@ memtable stays live and the old state published, and the refusal is relief's "no
 so the step waits for its rows in the governor, and is written or refused 53200 there. A refused
 pin stops the freezing, not the relief: a memtable frozen before it is staged and flushed as usual,
 and the refusal counts only when that did not make room (#89 r6 review P2-1: thrown at once, the
-frozen memtable had no flush, and the step waited for memory its own flush would free). The
+frozen memtable had no flush, and the step waited for memory its own flush would free). Relief
+freezes the two largest live memtables per attempt and goes on, past its first 8 attempts, while
+an attempt froze something; each such attempt freezes a non-empty live memtable, so it ends
+(#89 r8 review P2-1: stopped after 8, a step whose room was spread over 40 memtables of 128 KiB
+waited in the governor for memory relief would free). The
 freezes outside a statement's write keep their untyped refusal: `begin`'s freeze of blocking
 tails, a staged commit's tail freeze after its log append (a refusal there is not the
 statement's), recycling, and discarding staged rows (R* PR 3b). A wait refreshes the
@@ -557,7 +561,8 @@ several waiting statements "needs memory other waiting statements keep" (#89 r4 
 batches beside a reader holding for good; #89 r6 review P3-1: every refusal then said "other
 sessions hold for good", the write path's own lifetime holding counted as another session's). A
 statement's unique or foreign-key check at its end, the parent side's included, refused a read
-"was refused memory for its read" (#89 r4 review P2-2; it named other sessions whatever held the
+"was refused memory for its read", with what the governor had free above its reserve then (#89 r8
+review P3-2: a constant "0 available") (#89 r4 review P2-2; it named other sessions whatever held the
 memory, #89 r7 review P3-2); only the check's reads: a cascade's or SET NULL's child write keeps its own refusal (#89 r6 review P3-3). A private progress step larger
 than its admitted lane raises the same error before allocating or waiting; it
 does not consume the lane or hide a still-active-loan ownership violation.
