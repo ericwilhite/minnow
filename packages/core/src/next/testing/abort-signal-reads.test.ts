@@ -29,7 +29,8 @@ const LONGEST_TASK_MS = 1000;
  * statement's whole life (next/signals.ts `sharedSignal`; #84 r2 moved these off per-call
  * listener links), and the engine-owned signal that follows the caller's (`ownedSignal`, #84 r3:
  * no engine listener on a caller's signal). Per-site recurrence is checked separately
- * (testing/signal-links.test.ts "repeated growth"). */
+ * (testing/stopped-caller-signals.test.ts, "one caller's 128 credit growths … compose at most
+ * once"). */
 const PER_STATEMENT = 3;
 /** A native statement with a trigger body composes a few per statement (its command root, its
  * registries, its session: 9 here), never per row. */

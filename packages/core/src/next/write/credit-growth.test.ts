@@ -238,6 +238,122 @@ it.each(["statement", "owner", "both"] as const)(
   },
 );
 
+/** An owner whose metadata growth by 8 MiB waits while `occupy` holds the governor's spare memory. */
+async function waitingOwner() {
+  const governor = new Governor(32 * MiB);
+  const credits = await WriteCredits.open(governor, {
+    rows: 4 * MiB,
+    metadata: MiB,
+    commits: MiB / 4,
+    merge: MiB / 4,
+  });
+  credits.rows.onReclaimRequest(() => credits.reclaimRows());
+  credits.metadata.onReclaimRequest(() => credits.reclaimMetadata());
+  let competitor: Grant | null = null;
+  return {
+    governor,
+    credits,
+    async occupy(): Promise<void> {
+      const spare = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+      competitor = await governor.admit({
+        label: "competitor",
+        minimumBytes: spare,
+        spillable: false,
+      });
+      expect(competitor.allocate(spare)).toBe(true);
+    },
+    leave(): void {
+      competitor?.free(competitor.allocated);
+      competitor?.close();
+      competitor = null;
+    },
+    queued(): number {
+      const q = governor.queueLengths;
+      return q.loans + q.reads + q.holders + q.session + q.admissions;
+    },
+  };
+}
+
+// Both cancelled after those checks and before the wait (`onQueuedGrowth` runs in between): the
+// joined signal is already aborted and answers with the first aborted in argument order, the
+// owner's, as the checks do, whichever was cancelled first (#95 review, P3-1).
+it.each(["owner then statement", "statement then owner"] as const)(
+  "a growth whose owner and statement are cancelled (%s) after its checks, before it waits, gives the owner's reason",
+  async (order) => {
+    const o = await waitingOwner();
+    await o.occupy();
+    const statement = new AbortController(),
+      statementReason = new Error("the statement was cancelled"),
+      ownerReason = new Error("the owner was cancelled");
+    const off = o.credits.onQueuedGrowth(() => {
+      if (order === "owner then statement") {
+        o.credits.cancel(ownerReason);
+        statement.abort(statementReason);
+      } else {
+        statement.abort(statementReason);
+        o.credits.cancel(ownerReason);
+      }
+    });
+    try {
+      const held = o.credits.metadata.held;
+      const growth = o.credits.growTo(o.credits.metadata, held + 8 * MiB, statement.signal).then(
+        () => "grown",
+        (error: unknown) => error,
+      );
+      expect(await settlesWithin(growth, ANSWER_DEADLINE_MS), "answered").toBe(true);
+      expect(await growth).toBe(ownerReason);
+      expect(o.credits.metadata.held, "nothing grown").toBeLessThanOrEqual(held);
+      expect(o.queued(), "nothing left queued").toBe(0);
+    } finally {
+      off();
+      o.leave();
+      o.credits.close();
+    }
+    expect(o.governor.usedBytes).toBe(0);
+  },
+);
+
+// Relief awaits and then tries again, and the next round may fit at once: each round checks both
+// cancellations again, so one cancelled during relief is never granted (#95 review, P3-2: checks
+// made once, before the loop, granted it).
+it.each(["statement", "owner"] as const)(
+  "a growth whose %s is cancelled during relief is refused, though it then fits at once",
+  async (who) => {
+    const o = await waitingOwner();
+    await o.occupy();
+    // Something retained, so relief runs.
+    expect(o.credits.metadata.allocate(64 << 10)).toBe(true);
+    const statement = new AbortController(),
+      reason = new Error(`the ${who} was cancelled`);
+    let relieved = 0;
+    o.credits.bindLiveRelief(async () => {
+      relieved++;
+      await yieldTask();
+      // The competitor leaves, so the growth would be served at once, and the work is cancelled.
+      o.leave();
+      if (who === "statement") statement.abort(reason);
+      else o.credits.cancel(reason);
+    });
+    try {
+      const wanted = o.credits.metadata.held + 8 * MiB;
+      const growth = o.credits.growTo(o.credits.metadata, wanted, statement.signal).then(
+        () => "grown",
+        (error: unknown) => error,
+      );
+      expect(await settlesWithin(growth, ANSWER_DEADLINE_MS), "answered").toBe(true);
+      expect(relieved, "relief ran").toBe(1);
+      expect(await growth).toBe(reason);
+      expect(o.credits.metadata.held < wanted, "nothing grown").toBe(true);
+      expect(o.queued(), "nothing left queued").toBe(0);
+    } finally {
+      o.credits.metadata.free(64 << 10);
+      o.leave();
+      o.credits.close();
+    }
+    expect(o.governor.usedBytes).toBe(0);
+  },
+);
+
 // Warm forecasts may survive a non-waiting admission, but never a queued one.
 for (const seed of seedsFor("next-write-warm-credit", [47253, 47254]))
   it(`preserves warm windows only while immediate credit fits (seed ${String(seed)})`, async () => {

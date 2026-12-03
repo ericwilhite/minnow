@@ -878,9 +878,11 @@ export class WriteCredits {
           // Joined only for the wait: most growth is served at once, and a statement's signal is
           // new each statement, so a composite made up front was one per statement
           // (next/signals.ts `sharedSignal`; an `AbortSignal.any` per growth on a long-lived
-          // signal costs Node a cleanup pass over every earlier one).
+          // signal costs Node a cleanup pass over every earlier one). The owner first: both
+          // cancelled since the checks above, the join answers with the first aborted in argument
+          // order, and the owner's reason is the one those checks give.
           signal:
-            signal === undefined ? this.#stop.signal : sharedSignal([signal, this.#stop.signal]),
+            signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
           // The owner's own work holds its accounts while it waits and, once served and finished,
           // returns what they hold above the floors the owner keeps (`servableNow` credits each
           // account once across the owner's queued work). A statement's step keeps what it grows:
