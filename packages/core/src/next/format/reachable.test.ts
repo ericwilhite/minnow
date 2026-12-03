@@ -171,6 +171,7 @@ function fixture(): Fixture {
       // Totals agree with the directories (the walk cross-checks them).
       nextRowId: tableId === 1 ? 7001 : 501,
       flushedThroughLsn: 5,
+      truncatedThroughLsn: 0,
       liveRowCount: (tableId === 1 ? 70 : 3) * 90,
       groups: makeGroups(tableId === 1 ? 70 : 3, "group-directory"),
       groupCount: tableId === 1 ? 70 : 3,

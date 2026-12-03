@@ -324,33 +324,50 @@ function indexRoot(pool: readonly ExtentRef[]): fc.Arbitrary<IndexRoot> {
 const lsn = fc.nat({ max: Number.MAX_SAFE_INTEGER });
 
 function tableRoot(pool: readonly ExtentRef[], tableId: number): fc.Arbitrary<TableRoot> {
-  return fc.record({
-    tableId: fc.constant(tableId),
-    schemaVersion: fc.nat({ max: 1000 }),
-    nextRowId: lsn,
-    flushedThroughLsn: lsn,
-    liveRowCount: lsn,
-    groups: blobIn(pool),
-    groupCount: fc.nat({ max: 2 ** 32 }),
-    staged: fc.array(
-      fc.record({
-        transaction: lsn,
-        firstRowId: lsn,
-        rowCount: fc.nat(),
-        groups: blobIn(pool),
-        indexRuns: fc.array(
-          fc.record({ indexId: fc.nat({ max: 99 }), runs: fc.array(run(pool), { maxLength: 3 }) }),
-          {
-            maxLength: 3,
-          },
-        ),
-      }),
-      { maxLength: 3 },
-    ),
-    keyIndex: fc.option(indexRoot(pool), { nil: null }),
-    secondaryIndexes: fc.array(indexRoot(pool), { maxLength: 3 }),
-    statistics: fc.option(blobIn(pool), { nil: null }),
-  });
+  return fc
+    .record({
+      tableId: fc.constant(tableId),
+      schemaVersion: fc.nat({ max: 1000 }),
+      nextRowId: lsn,
+      flushedThroughLsn: lsn,
+      /** How far below `flushedThroughLsn + 1` its TRUNCATE is (null: never truncated). */
+      truncatedBelow: fc.option(fc.nat({ max: 3 })),
+      liveRowCount: lsn,
+      groups: blobIn(pool),
+      groupCount: fc.nat({ max: 2 ** 32 }),
+      staged: fc.array(
+        fc.record({
+          transaction: lsn,
+          firstRowId: lsn,
+          rowCount: fc.nat(),
+          groups: blobIn(pool),
+          indexRuns: fc.array(
+            fc.record({
+              indexId: fc.nat({ max: 99 }),
+              runs: fc.array(run(pool), { maxLength: 3 }),
+            }),
+            {
+              maxLength: 3,
+            },
+          ),
+        }),
+        { maxLength: 3 },
+      ),
+      keyIndex: fc.option(indexRoot(pool), { nil: null }),
+      secondaryIndexes: fc.array(indexRoot(pool), { maxLength: 3 }),
+      statistics: fc.option(blobIn(pool), { nil: null }),
+    })
+    .map(({ truncatedBelow, ...table }) => ({
+      ...table,
+      // A TRUNCATE at L checkpoints its new storage at L − 1 or later (the codec refuses more).
+      truncatedThroughLsn:
+        truncatedBelow === null
+          ? 0
+          : Math.max(
+              0,
+              Math.min(table.flushedThroughLsn + 1, Number.MAX_SAFE_INTEGER) - truncatedBelow,
+            ),
+    }));
 }
 
 /**

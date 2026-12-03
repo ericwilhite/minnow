@@ -70,6 +70,13 @@ export class GroupDeletes {
 
 export interface TableView {
   readonly tableId: number;
+  /**
+   * The storage generation of the state this view belongs to (engine.ts `TableState.generation`):
+   * a TRUNCATE's empty state is a new generation. Locators and row ids are only meaningful within
+   * one generation: a writer compares its input view's against its table's (transaction.ts
+   * `#targets`).
+   */
+  readonly generation: number;
   /** Durable groups in row-id order (shared immutable chunks, refcounted by write states). */
   readonly groups: GroupDirectory;
   /** Durable runs per index id, newest first. */
@@ -84,6 +91,21 @@ export interface TableView {
   readonly groupSources: ReadonlyMap<number, Memtable>;
   /** Memtables, oldest first; the last is the live one. */
   readonly memtables: readonly Memtable[];
+  /**
+   * TRUNCATE (engine.ts `truncateTableState`): the storage this view replaced, which a snapshot
+   * bounded below `lsn` still reads (`resolveTableView`). Pending in its transaction, `lsn` is
+   * PENDING_BASE: only the transaction's own views (bound ALL) see the empty table; at commit it
+   * is the commit's LSN. Dropped once no reader can be bounded below it.
+   */
+  readonly replaced?: { readonly view: TableView; readonly lsn: number };
+}
+
+/** The view a snapshot bounded at `bound` reads: past every TRUNCATE committed after it. */
+export function resolveTableView(view: TableView, bound: number): TableView {
+  let current = view;
+  while (current.replaced !== undefined && bound < current.replaced.lsn)
+    current = current.replaced.view;
+  return current;
 }
 
 /** Positions of a group deleted with `after < seq ≤ bound`, from both delta sources. */

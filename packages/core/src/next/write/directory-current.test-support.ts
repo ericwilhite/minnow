@@ -61,6 +61,7 @@ export const DIRECTORY_RECIPES = {
         schemaVersion: 1,
         nextRowId: 1,
         flushedThroughLsn: 1,
+        truncatedThroughLsn: 0,
         liveRowCount: 0,
         groups: {
           extent: {
@@ -125,6 +126,7 @@ export const DIRECTORY_RECIPES = {
         schemaVersion: 1,
         nextRowId: 4096,
         flushedThroughLsn: 2,
+        truncatedThroughLsn: 0,
         liveRowCount: 4095,
         groups: {
           extent: {
@@ -223,6 +225,7 @@ export const DIRECTORY_RECIPES = {
         schemaVersion: 1,
         nextRowId: 4100,
         flushedThroughLsn: 2,
+        truncatedThroughLsn: 0,
         liveRowCount: 4099,
         groups: {
           extent: {

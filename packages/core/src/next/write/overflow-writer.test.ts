@@ -234,6 +234,7 @@ function encode(
             schemaVersion: 1,
             nextRowId: id,
             flushedThroughLsn: 0,
+            truncatedThroughLsn: 0,
             liveRowCount: expected.length,
             groups: blob,
             groupCount: 0,

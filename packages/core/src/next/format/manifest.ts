@@ -148,6 +148,13 @@ export interface TableRoot {
   readonly nextRowId: number;
   /** Every frame of this table with LSN ≤ this is in `groups`. */
   readonly flushedThroughLsn: number;
+  /**
+   * The LSN of the TRUNCATE whose storage this entry holds (0: none since the table was created).
+   * Every TRUNCATE of the table with LSN ≤ this is reflected; replay applies one only past it. The
+   * checkpoint cannot tell this apart: a TRUNCATE at L leaves an entry with `flushedThroughLsn` at
+   * L − 1, as the storage it replaced may have, and L itself may hold rows written after it.
+   */
+  readonly truncatedThroughLsn: number;
   /** Σ `GroupRef.liveRowCount` over `groups` (staged rows are not counted). */
   readonly liveRowCount: number;
   /** → GroupRef[] in row-id order. */

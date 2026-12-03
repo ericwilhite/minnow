@@ -38,6 +38,7 @@ function root(ref: RunRef, catalog: ManifestRoot["catalog"]): ManifestRoot {
         schemaVersion: 1,
         nextRowId: 7,
         flushedThroughLsn: 0,
+        truncatedThroughLsn: 0,
         liveRowCount: 6,
         groups: catalog,
         groupCount: 0,

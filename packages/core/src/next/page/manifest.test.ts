@@ -119,6 +119,7 @@ function table(tableId: number, groups: BlobRef, groupCount: number, rows = 0): 
     schemaVersion: 1,
     nextRowId: groupCount * rows + 1,
     flushedThroughLsn: 0,
+    truncatedThroughLsn: 0,
     liveRowCount: groupCount * rows,
     groups,
     groupCount,

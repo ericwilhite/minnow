@@ -78,6 +78,7 @@ import type { KeyDelta } from "./key-hash.js";
 import type { RunEntry, RunReader } from "./runs.js";
 import {
   groupDeletions,
+  resolveTableView,
   type Shared,
   type TableView,
   type ViewPins,
@@ -1231,9 +1232,9 @@ export class SnapshotImpl implements Snapshot {
   #def(tableId: number): { def: TableDef; view: TableView } {
     this.check();
     const def = this.catalog.table(tableId);
-    const view = this.state.tables.get(tableId);
-    if (def === undefined || view === undefined) throw new UnknownTableError(tableId);
-    return { def, view };
+    const latest = this.state.tables.get(tableId);
+    if (def === undefined || latest === undefined) throw new UnknownTableError(tableId);
+    return { def, view: resolveTableView(latest, this.bound) };
   }
 
   table(tableId: number, options: TableReadOptions): TableSnapshotImpl {

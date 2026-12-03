@@ -119,6 +119,7 @@ function manifestRoot(tables: number): ManifestRoot {
     schemaVersion: 3,
     nextRowId: 5_000_001,
     flushedThroughLsn: 123_456,
+    truncatedThroughLsn: 0,
     liveRowCount: 5_000_000,
     groups: blob(0, 300),
     groupCount: 77,
