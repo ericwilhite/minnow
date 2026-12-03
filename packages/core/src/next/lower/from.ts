@@ -40,7 +40,7 @@ import { constantRows } from "./constant-rows.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import { DUAL_TABLE } from "../../engine/query.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
@@ -1512,10 +1512,18 @@ export function lowerSetOperation(
       const casts = input.columns.map((_, position) =>
         coerce(side(input, position), at(types, position), "implicit", builder.parameters),
       );
-      if (casts.every((cast) => cast.expr.op === "column")) return input;
+      // Each column takes the common type: dropping a modifier is no cast, so a cast's own type
+      // can keep a numeric(4,2) that the other side's values do not have.
+      if (
+        casts.every(
+          (cast, position) =>
+            cast.expr.op === "column" && samePhysicalType(cast.expr.type, at(types, position)),
+        )
+      )
+        return input;
       const columns = input.columns.map((col, position) => ({
         ...col,
-        type: casts[position]?.expr.type ?? col.type,
+        type: at(types, position),
       }));
       return {
         rel: {

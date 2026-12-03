@@ -1273,14 +1273,15 @@ class Connection {
         : null;
     const summary = text === null ? null : replaySummary(text, counts);
     // Rows the caller asked for are not kept by the ledger: say so, never answer with none. Whether
-    // the statement returned rows comes from the statement (a query, or RETURNING), whatever the
-    // caller asked for; a statement whose text is unknown cannot say, and unknown is not none
-    // (#87 r5 and r6 reviews: a replayed INSERT ... RETURNING answered zero rows, and a prepared
-    // CREATE TABLE answered that its rows were lost).
+    // the statement returned rows comes from the statement (a query, SHOW, or RETURNING: a plan
+    // with columns), whatever the caller asked for; a statement whose text is unknown cannot say,
+    // and unknown is not none (#87 r5 and r6 reviews: a replayed INSERT ... RETURNING answered zero
+    // rows, and a prepared CREATE TABLE answered that its rows were lost; r7 review: a SHOW
+    // replayed inside its transaction answered `SHOW 0`).
     const returnsRows =
       request.t === "statement" &&
       (planned !== null && !(summary?.createTableAs ?? false)
-        ? planned.kind === "query" || (planned.kind === "modify" && planned.columns.length > 0)
+        ? planned.kind === "query" || planned.columns.length > 0
         : (summary?.returnsRows ?? true));
     const wantedRows =
       (request.t === "statement" && request.result.wantRows && returnsRows) ||

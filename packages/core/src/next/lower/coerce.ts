@@ -74,8 +74,10 @@ function parameterType(type: PhysicalType): PhysicalType {
 }
 
 /**
- * Placeholder types by `$n` index, fixed by the first position that types each one, or given (a
- * prepared statement's, at re-analysis); either way without modifiers (`parameterType`).
+ * Placeholder types by `$n` index, fixed by the first position that types each one (without
+ * modifiers, `parameterType`), or given and kept as given: a prepared statement's at re-analysis,
+ * already modifier-free from its first plan, or a trigger body's NEW/OLD column types, which keep
+ * theirs because the body runner binds the column's exact type.
  */
 export class ParameterTypes {
   readonly #types: Array<PhysicalType | null>;
@@ -86,10 +88,7 @@ export class ParameterTypes {
     fixed: ReadonlyArray<PhysicalType | null> = [],
     named: ReadonlySet<number> | null = null,
   ) {
-    this.#types = Array.from({ length: count }, (_, index) => {
-      const type = fixed[index] ?? null;
-      return type === null ? null : parameterType(type);
-    });
+    this.#types = Array.from({ length: count }, (_, index) => fixed[index] ?? null);
     this.#named = named;
   }
   get count(): number {
@@ -580,7 +579,16 @@ export function commonType(
   const common = matchTypes(values, what, name);
   const [first] = [...common.unconvertible.entries()].sort(([a], [b]) => a - b);
   if (first !== undefined) throw new PlanningError(first[1], "42846");
-  return common.type;
+  // PostgreSQL keeps a common type's modifier only when every input already has that type and
+  // modifier (select_common_typmod): numeric(4,2) beside an integer, a numeric, an untyped literal
+  // or a `$n` (which has none, parse_param.c) is numeric. So a handle's first plan, where `$1` is
+  // pending, and its re-plan, where `$1` is given, find the same type (#87 r7 review).
+  const type = common.type;
+  return values.every(
+    (value) => value.pending === undefined && samePhysicalType(value.expr.type, type),
+  )
+    ? type
+    : parameterType(type);
 }
 
 /**

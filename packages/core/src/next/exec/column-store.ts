@@ -35,6 +35,7 @@ import { layoutOf, type Layout, type PhysicalType } from "../types.js";
 import { int128At, setInt128 } from "../vector/int128.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, Validity, Vector, VectorData } from "../vector/vector.js";
+import { ExecutionError } from "./errors.js";
 import { frameTransferList } from "./frame-buffers.js";
 
 /** A destructive, terminal drain. Capacities survive irreversible detachment. */
@@ -1060,9 +1061,14 @@ function writeDecimal(target: Decimal, at: number, source: Decimal, slot: number
   else coefficients.values[at] = coefficientAt(source, slot);
   const scale = source.scale ?? source.scales?.[slot] ?? 0;
   if (target.scales !== null) target.scales[at] = scale;
+  // A column's declared scale is its values' scale (the lowering types every expression by what it
+  // yields); another scale here is a plan defect, refused typed. Rescaling it would round, and
+  // relabelling it would store 1.005 in a numeric(4,2) column (#87 r7 review).
   else if (target.scale !== scale)
-    throw new TypeError(
+    throw new ExecutionError(
       `A decimal of scale ${String(scale)} cannot join a column of scale ${String(target.scale)}`,
+      "MINNOW_DECIMAL_SCALE_STATE",
+      "XX000",
     );
   if (target.specials !== null) target.specials[at] = source.specials?.[slot] ?? 0;
 }

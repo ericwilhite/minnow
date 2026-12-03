@@ -45,6 +45,7 @@ import {
   COPY_PLANNED_BEFORE_THE_TURN,
   DML_PLANNED_BEFORE_THE_TURN,
   NUMBER_VALUE_FOR_TEXT_PARAMETER,
+  REAL_AS_FLOAT32,
   REAL_INTEGER_ARITHMETIC_IS_REAL,
   REAL_INTEGER_COMPARISON_IS_REAL,
   TEXT_VALUE_FOR_NUMERIC_PARAMETER,
@@ -114,38 +115,72 @@ const actionsArb: fc.Arbitrary<Action[]> = fc.oneof(
     .map((rest): Action[] => ["swap", ...rest]),
 );
 
-const caseArb = fc.record({
-  types: typesArb,
-  rows: fc.array(fc.tuple(fc.constantFrom(...VALUES), fc.constantFrom(...VALUES)), {
-    minLength: 1,
-    maxLength: 3,
-  }),
-  /** `WHERE <column> = $1`, bound to the first row's value of that column; or no predicate. */
-  predicate: fc.constantFrom("none" as const, "a" as const, "b" as const),
-  actions: actionsArb,
-  /** Committed three times in four: a rolled-back holder changes no parameter's type. */
-  end: fc.oneof(
-    { arbitrary: fc.constant("COMMIT" as const), weight: 3 },
-    { arbitrary: fc.constant("ROLLBACK" as const), weight: 1 },
-  ),
-  select: fc.constantFrom("*", "a, b", "a + 1 AS x"),
-  /**
-   * Sent as text, or run from a handle prepared before the holder began; that request may be lost
-   * before the owner sees it, then resent when the client reconnects.
-   */
-  via: fc.constantFrom("text" as const, "prepared" as const, "prepared, request lost" as const),
-  /**
-   * A handle's client: the protocol client's `execute(id)`, or the facade's
-   * `PreparedStatement.execute`, which sends the statement's text with its handle (#87 r6 review:
-   * a resend from the facade dropped the prepared types).
-   */
-  client: fc.constantFrom("protocol" as const, "facade" as const),
-  /** The copy, or `$1` assigned to `a`. */
-  statement: fc.constantFrom("copy" as const, "insert" as const, "update" as const),
-  /** The assigned value (bound for `a`'s original type). */
-  assigned: fc.constantFrom(1, 12.5, 12345.67),
-});
+/**
+ * Copies of `a` beside `$1`, which PostgreSQL types with their common type: it keeps a modifier
+ * only when every input has it (select_common_typmod), and `$1` has none. COALESCE copies `a`;
+ * its column's type shows the modifier.
+ */
+const BESIDE = ["case", "union", "coalesce"] as const;
+const BESIDE_SQL = {
+  case: "SELECT CASE WHEN a IS NULL THEN a ELSE $1 END AS x FROM src",
+  union: "SELECT a AS x FROM src UNION ALL SELECT $1",
+  coalesce: "SELECT COALESCE(a, $1) AS x FROM src",
+} as const;
+
+const caseArb = fc
+  .record({
+    types: typesArb,
+    rows: fc.array(fc.tuple(fc.constantFrom(...VALUES), fc.constantFrom(...VALUES)), {
+      minLength: 1,
+      maxLength: 3,
+    }),
+    /** `WHERE <column> = $1`, bound to the first row's value of that column; or no predicate. */
+    predicate: fc.constantFrom("none" as const, "a" as const, "b" as const),
+    actions: actionsArb,
+    /** Committed three times in four: a rolled-back holder changes no parameter's type. */
+    end: fc.oneof(
+      { arbitrary: fc.constant("COMMIT" as const), weight: 3 },
+      { arbitrary: fc.constant("ROLLBACK" as const), weight: 1 },
+    ),
+    select: fc.constantFrom("*", "a, b", "a + 1 AS x"),
+    /**
+     * Sent as text, or run from a handle prepared before the holder began; that request may be lost
+     * before the owner sees it, then resent when the client reconnects.
+     */
+    via: fc.constantFrom(
+      "text" as const,
+      "prepared" as const,
+      "prepared, request lost" as const,
+      "prepared in a transaction" as const,
+    ),
+    /**
+     * A handle's client: the protocol client's `execute(id)`, or the facade's
+     * `PreparedStatement.execute`, which sends the statement's text with its handle (#87 r6 review:
+     * a resend from the facade dropped the prepared types).
+     */
+    client: fc.constantFrom("protocol" as const, "facade" as const),
+    /**
+     * The copy; `$1` assigned to `a`; or a copy of `a` beside `$1` in CASE, UNION ALL or COALESCE
+     * (#87 r7 review: a handle's first plan kept `a`'s numeric(4,2) for the common type, its re-plan
+     * did not).
+     */
+    statement: fc.oneof(
+      { arbitrary: fc.constant("copy" as const), weight: 4 },
+      { arbitrary: fc.constantFrom("insert" as const, "update" as const), weight: 4 },
+      { arbitrary: fc.constantFrom(...BESIDE), weight: 3 },
+    ),
+    /** The assigned value (bound for `a`'s original type). */
+    assigned: fc.constantFrom(1, 12.5, 12345.67),
+  })
+  // #87 r8 (r7 review: mutant MP, the types sent only with a resend, passed the generator): a
+  // handle prepared inside the copy's client's own transaction, which the owner does not keep
+  // (server.ts `#prepare`), as in the pinned in-transaction test. Only the facade, which sends
+  // its text with the handle, can run it after that transaction; its first send must carry the
+  // prepared types, or the owner infers them again.
+  .map((c) => (c.via === "prepared in a transaction" ? { ...c, client: "facade" as const } : c));
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
+/** `$1` assigned to `a` (the other statements are copies). */
+const assignment = (c: Case) => c.statement === "insert" || c.statement === "update";
 
 /** The holder's statements, in order: an action that no longer applies (b dropped) is skipped. */
 function holderScript(c: Case): string[] {
@@ -194,13 +229,15 @@ const STATEMENT = (c: Case) =>
     ? "INSERT INTO src (a) VALUES ($1)"
     : c.statement === "update"
       ? "UPDATE src SET a = $1"
-      : `CREATE TABLE copied AS SELECT ${c.select} FROM src${c.predicate === "none" ? "" : ` WHERE ${c.predicate} = $1`}`;
+      : c.statement === "copy"
+        ? `CREATE TABLE copied AS SELECT ${c.select} FROM src${c.predicate === "none" ? "" : ` WHERE ${c.predicate} = $1`}`
+        : `CREATE TABLE copied AS ${BESIDE_SQL[c.statement]}`;
 /** The table the statement writes: read back afterwards. */
-const TARGET = (c: Case) => (c.statement === "copy" ? "copied" : "src");
+const TARGET = (c: Case) => (assignment(c) ? "src" : "copied");
 /**
  * The bound value: for the copy, the first row's value of the predicate column, typed as that
- * column was; for an assignment, the assigned value, typed as `a` was (an integer for an integer
- * or float column, so every type stores it exactly).
+ * column was; for an assignment or a copy beside `$1`, the assigned value, typed as `a` was (an
+ * integer for an integer or float column, so every type stores it exactly).
  */
 function params(c: Case): Array<number | string> {
   if (c.statement !== "copy") {
@@ -412,6 +449,16 @@ const prepare = (client: ProtocolClient, c: Case): Promise<Handle> =>
       code: (error as { sqlState?: string }).sqlState ?? String(error),
     }),
   );
+/** A handle prepared now, inside a transaction of its own client for that `via`. */
+async function prepareFor(client: ProtocolClient, c: Case): Promise<Handle> {
+  if (c.via !== "prepared in a transaction") return prepare(client, c);
+  await client.query("BEGIN");
+  try {
+    return await prepare(client, c);
+  } finally {
+    await client.query("COMMIT");
+  }
+}
 /** The statement, as text or from its handle. */
 const run = (client: ProtocolClient, c: Case, handle: Handle | null) =>
   handle?.ok === true ? handle.run(params(c)) : client.query(STATEMENT(c), params(c));
@@ -471,7 +518,7 @@ async function serially(c: Case): Promise<{
     } catch (error) {
       before = (error as { sqlState?: string }).sqlState ?? String(error);
     }
-    const handle = c.via === "text" ? null : await prepare(db.client, c);
+    const handle = c.via === "text" ? null : await prepareFor(db.client, c);
     if (handle !== null && !handle.ok) return { image: handle, before, message: null };
     await db.client.query("BEGIN");
     for (const sql of holderScript(c)) await db.client.query(sql);
@@ -505,6 +552,25 @@ function agreesWithPostgres(
   parts: { select: string | null; where: string | null } | null,
 ): string | null {
   if (JSON.stringify(minnow) === JSON.stringify(pg)) return null;
+  // REAL_AS_FLOAT32 (R21): the same columns and rows, but for cells of a real column that hold
+  // the same float4 (12345.669921875 here, 12345.67 in PostgreSQL's output).
+  if (minnow.ok && pg.ok && JSON.stringify(minnow.columns) === JSON.stringify(pg.columns)) {
+    const real = pg.columns.map((column) => column.endsWith(":real"));
+    const asFloat4 = (rows: string) =>
+      JSON.stringify(
+        (JSON.parse(rows) as string[])
+          .map((row) =>
+            JSON.stringify(
+              (JSON.parse(row) as string[]).map((value, at) =>
+                real[at] === true && value !== "null" ? String(Math.fround(Number(value))) : value,
+              ),
+            ),
+          )
+          .sort(),
+      );
+    if (real.includes(true) && asFloat4(minnow.rows) === asFloat4(pg.rows))
+      return REAL_AS_FLOAT32.id;
+  }
   // WHERE_BEFORE_SELECT_LIST: a copy whose select list and WHERE both fail on the holder's
   // catalog; PostgreSQL reports the select list's code, next/ the WHERE's (each part checked in
   // PostgreSQL on its own).
@@ -533,16 +599,32 @@ function agreesWithPostgres(
     listedGap({ sqlState: minnow.code, message })?.id === "row-site-variable-expression"
   )
     return "row-site-variable-expression";
+  const asReal = (rows: string) =>
+    JSON.stringify(
+      (JSON.parse(rows) as string[])
+        .map((row) => (JSON.parse(row) as string[]).map((value) => Math.fround(Number(value))))
+        .map((row) => JSON.stringify(row))
+        .sort(),
+    );
+  /** REAL_INTEGER_ARITHMETIC_IS_REAL's column: `a + 1` over a real, typed real, not double. */
+  const realArithmetic =
+    c.statement === "copy" &&
+    c.select === "a + 1 AS x" &&
+    JSON.stringify(minnow.ok ? minnow.columns : null) === JSON.stringify(["x:real"]) &&
+    JSON.stringify(pg.ok ? pg.columns : null) === JSON.stringify(["x:double precision"]);
   // REAL_INTEGER_COMPARISON_IS_REAL: the same columns, and exactly the rows PostgreSQL copies
-  // when the predicate compares in real.
-  if (
-    comparedInReal !== null &&
-    minnow.ok &&
-    pg.ok &&
-    JSON.stringify(minnow.columns) === JSON.stringify(pg.columns) &&
-    minnow.rows === comparedInReal
-  )
-    return REAL_INTEGER_COMPARISON_IS_REAL.id;
+  // when the predicate compares in real. With REAL_INTEGER_ARITHMETIC_IS_REAL too (seed 424242
+  // after #87 r8's draws: `a + 1` over the real column swapped in, `b = $1` an int against a
+  // prepared real): that column typed real, its values the real-compared rows' as float4.
+  if (comparedInReal !== null && minnow.ok && pg.ok) {
+    if (
+      JSON.stringify(minnow.columns) === JSON.stringify(pg.columns) &&
+      minnow.rows === comparedInReal
+    )
+      return REAL_INTEGER_COMPARISON_IS_REAL.id;
+    if (realArithmetic && asReal(minnow.rows) === asReal(comparedInReal))
+      return `${REAL_INTEGER_COMPARISON_IS_REAL.id}+${REAL_INTEGER_ARITHMETIC_IS_REAL.id}`;
+  }
   // TEXT_VALUE_FOR_NUMERIC_PARAMETER: a value that does not fit its numeric parameter (text, or a
   // fraction for an integer), which PostgreSQL's input function refuses with 22P02. (#87 r7: a
   // number past a numeric(p,s) target is no longer one: `$1` is plain numeric, and the column's
@@ -571,21 +653,7 @@ function agreesWithPostgres(
   // REAL_INTEGER_ARITHMETIC_IS_REAL: the one expression column over a real is typed real where
   // PostgreSQL resolves real + integer to double precision; its values are PostgreSQL's rounded
   // to a real (float4).
-  const asReal = (rows: string) =>
-    JSON.stringify(
-      (JSON.parse(rows) as string[])
-        .map((row) => (JSON.parse(row) as string[]).map((value) => Math.fround(Number(value))))
-        .map((row) => JSON.stringify(row))
-        .sort(),
-    );
-  if (
-    c.select === "a + 1 AS x" &&
-    minnow.ok &&
-    pg.ok &&
-    asReal(minnow.rows) === asReal(pg.rows) &&
-    JSON.stringify(minnow.columns) === JSON.stringify(["x:real"]) &&
-    JSON.stringify(pg.columns) === JSON.stringify(["x:double precision"])
-  )
+  if (realArithmetic && minnow.ok && pg.ok && asReal(minnow.rows) === asReal(pg.rows))
     return REAL_INTEGER_ARITHMETIC_IS_REAL.id;
   return "unexplained";
 }
@@ -621,7 +689,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
           if (
             explained === null &&
             serial.image.ok &&
-            c.statement !== "copy" &&
+            assignment(c) &&
             c.via !== "text" &&
             swapped(c) &&
             c.types.every((type) => type.startsWith("NUMERIC")) &&
@@ -642,7 +710,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
           });
           try {
             for (const sql of INITIAL(c)) await holder(sql);
-            const handle = c.via === "text" ? null : await prepare(other, c);
+            const handle = c.via === "text" ? null : await prepareFor(other, c);
             if (handle !== null && !handle.ok) {
               // Its Parse failed before the holder began: nothing is left to queue.
               expect(handle, "refused at Parse as serially").toEqual(serial.image);
@@ -689,7 +757,7 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
             if (
               lost === undefined &&
               !answered.ok &&
-              c.statement !== "copy" &&
+              assignment(c) &&
               answered.code === "0A000" &&
               answered.message.startsWith("The plan was lowered at catalog version") &&
               c.end === "COMMIT" &&
@@ -711,9 +779,26 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
             );
             if (c.end === "COMMIT" && c.actions.includes("swap")) reach.reach("names swapped");
             if (c.via !== "text") reach.reach("prepared");
+            if (c.via === "prepared in a transaction") reach.reach("prepared in a transaction");
             if (lost !== undefined) reach.reach("prepared request lost, resent");
-            if (c.statement !== "copy") {
-              reach.reach("assignment");
+            if (assignment(c)) reach.reach("assignment");
+            if (c.statement !== "copy" && !assignment(c)) {
+              reach.reach(
+                c.statement === "case"
+                  ? "beside $1 in CASE"
+                  : c.statement === "union"
+                    ? "beside $1 in UNION"
+                    : "beside $1 in COALESCE",
+              );
+              // #87 r7 review: the handle's first plan saw a numeric(p,s) `a`, its re-plan or
+              // resend the other typmod, and both are PostgreSQL's.
+              if (
+                c.via !== "text" &&
+                swapped(c) &&
+                c.types.every((type) => type.startsWith("NUMERIC")) &&
+                c.types[0] !== c.types[1]
+              )
+                reach.reach("prepared, beside $1, typmod changed");
             }
             if (c.statement === "copy" && c.predicate !== "none") {
               reach.reach("parameterized");
@@ -911,6 +996,23 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
                 assigned: 12345.67,
               },
             ],
+            // #87 r7 review, seed 1001 without examples: a REAL `a` written 12345.67 reads back
+            // as the float4 12345.669921875, PostgreSQL's float4 output 12345.67
+            // (REAL_AS_FLOAT32, R21).
+            [
+              {
+                types: ["NUMERIC(4,2)", "REAL"],
+                rows: [[-2, -2]],
+                predicate: "none",
+                actions: ["swap", "add"],
+                end: "COMMIT",
+                select: "*",
+                via: "text",
+                client: "protocol",
+                statement: "update",
+                assigned: 12345.67,
+              },
+            ],
             // #87 r6 review, the generator's counterexamples at 256 runs. Seed 51122: one handle
             // answered 22023 on a stable connection and 22003 when resent (its first plan kept
             // numeric(4,2) for `$1`); PostgreSQL answers 22003 both ways. Seed 51121: a handle
@@ -956,6 +1058,104 @@ for (const seed of seedsFor("next-ctas-writer-turn", [0xc7b1, 0xc7b2]))
       await pg.close();
     }
   });
+
+it("CASE, UNION and COALESCE over numeric(4,2) and a wider value write PostgreSQL's values", async () => {
+  // #87 r7 review: a CASE or UNION of a numeric(4,2) column and a value of another scale (a `$1`
+  // or a literal such as 1.005) was typed numeric(4,2) while its rows kept their own scale, so
+  // writing them failed with an internal TypeError (\"A decimal of scale 3 cannot join a column of
+  // scale 2\"; the literal forms on main too). PostgreSQL types it numeric (select_common_typmod)
+  // and rounds only on assignment to a numeric(4,2) column.
+  const source = [
+    "CREATE TABLE t (id INT, n NUMERIC(4,2))",
+    "INSERT INTO t VALUES (1, 1)",
+    "CREATE TABLE c1 (x NUMERIC(4,2))",
+    "CREATE TABLE c2 (x NUMERIC(4,2))",
+    "CREATE TABLE c3 (x NUMERIC(4,2))",
+    "CREATE TABLE c4 (x NUMERIC)",
+  ];
+  const cases: ReadonlyArray<readonly [string, string, string[]]> = [
+    ["c1", "INSERT INTO c1 SELECT CASE WHEN id = 2 THEN n ELSE 1.005 END FROM t", []],
+    ["c2", "INSERT INTO c2 SELECT n FROM t UNION ALL SELECT 1.005", []],
+    ["c3", "INSERT INTO c3 SELECT CASE WHEN id = 2 THEN n ELSE $1 END FROM t", ["1.005"]],
+    ["c4", "INSERT INTO c4 SELECT CASE WHEN id = 2 THEN n ELSE $1 END FROM t", ["1.005"]],
+    ["x5", "CREATE TABLE x5 AS SELECT CASE WHEN id = 2 THEN n ELSE 1.005 END AS x FROM t", []],
+    ["x6", "CREATE TABLE x6 AS SELECT n AS x FROM t UNION ALL SELECT $1", ["1.005"]],
+    ["x7", "CREATE TABLE x7 AS SELECT COALESCE(n, $1) AS x FROM t", ["1.005"]],
+  ];
+  const read = (table: string) => `SELECT CAST(x AS TEXT) AS x FROM ${table} ORDER BY 1`;
+  const pg = new PGlite();
+  const expected: string[] = [];
+  try {
+    for (const statement of source) await pg.exec(statement);
+    for (const [table, sql, values] of cases) {
+      await pg.query(sql, values);
+      const type = await pg.query<{ type: string }>(
+        `SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = '${table}'::regclass AND attname = 'x'`,
+      );
+      const rows = await pg.query<{ x: string }>(read(table));
+      expected.push(JSON.stringify([type.rows[0]?.type, rows.rows.map((row) => row.x)]));
+    }
+  } finally {
+    await pg.close();
+  }
+  const db = await setup();
+  try {
+    for (const statement of source) await db.client.query(statement);
+    for (const [at, [table, sql, values]] of cases.entries()) {
+      await db.client.query(sql, values);
+      const type = (await db.client.query(`SELECT x FROM ${table}`)).columns[0]?.sqlType;
+      const rows = (await db.client.query(read(table))).rows().map((row) => row[0]);
+      expect(JSON.stringify([type, rows]), sql).toBe(expected[at]);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+it("a placeholder beside a varchar(n) column carries no length, as in PostgreSQL", async () => {
+  // #87 r7 review (mutant MT): a `$n` takes no modifier from what it is compared or unified with
+  // (parse_param.c; select_common_typmod), so a value longer than the column's length passes
+  // through CASE, UNION, COALESCE, NULLIF and || unchanged. A `$1` that kept varchar(3) was a
+  // bounded-text parameter, refused 0A000. PostgreSQL (PGlite) gives each answer.
+  const queries = [
+    "SELECT CASE WHEN v IS NULL THEN v ELSE $1 END AS x FROM t",
+    "SELECT v AS x FROM t UNION ALL SELECT $1",
+    "SELECT COALESCE(v, $1) AS x FROM t",
+    "SELECT NULLIF(v, $1) AS x FROM t",
+    "SELECT $1 || v AS x FROM t",
+  ];
+  const source = ["CREATE TABLE t (id INT, v VARCHAR(3))", "INSERT INTO t VALUES (1, NULL)"];
+  const value = "abcdefgh";
+  const pg = new PGlite();
+  const expected: string[] = [];
+  try {
+    for (const statement of source) await pg.exec(statement);
+    for (const sql of queries)
+      expected.push(
+        JSON.stringify(
+          (await pg.query<Record<string, unknown>>(sql, [value])).rows.map((row) =>
+            Object.values(row),
+          ),
+        ),
+      );
+  } finally {
+    await pg.close();
+  }
+  const db = await setup();
+  const facade = new MinnowDatabaseClient(db.client, { ready: Promise.resolve() });
+  try {
+    for (const statement of source) await db.client.query(statement);
+    for (const [at, sql] of queries.entries()) {
+      expect(JSON.stringify((await facade.query(sql, [value])).tuples()), sql).toBe(expected[at]);
+      const prepared = await facade.prepare(sql);
+      expect(JSON.stringify((await prepared.query([value])).tuples()), `${sql}, prepared`).toBe(
+        expected[at],
+      );
+    }
+  } finally {
+    await db.close();
+  }
+});
 
 it("a statement prepared inside a transaction keeps the parameter types Parse fixed, as in PostgreSQL", async () => {
   // #87 r6 review: the owner kept no handle for a statement prepared inside a transaction, so each

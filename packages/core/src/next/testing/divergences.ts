@@ -678,6 +678,20 @@ export const TEXT_VALUE_FOR_NUMERIC_PARAMETER = {
 } as const;
 
 /**
+ * R21's "REAL as float32", an intended divergence (found by the CREATE TABLE AS writer-turn
+ * generator at seed 1001, #87 r7 review): a REAL value reaches the client as the float32 it
+ * stores, as a JavaScript number, so 12345.67 reads back as 12345.669921875. PostgreSQL's float4
+ * output prints the shortest text that reads back as the same float4 ("12345.67"). Both hold the
+ * same float4; main is the same.
+ */
+export const REAL_AS_FLOAT32 = {
+  id: "real-as-float32",
+  ruling: "R21: REAL values are float32 on the wire (intended divergence)",
+  authority:
+    "PostgreSQL float4out prints the shortest text that reads back as the same float4 (docs: datatype-numeric, extra_float_digits); observed in PGlite",
+} as const;
+
+/**
  * KNOWN BUG, the mirror of TEXT_VALUE_FOR_NUMERIC_PARAMETER (found by the CREATE TABLE AS
  * writer-turn generator at 64 runs, #87 r5; reported to the lead, ruling pending): a number bound
  * to a parameter typed text (`textcol = $1` with `[-2]`) is refused with 22023 ("text value

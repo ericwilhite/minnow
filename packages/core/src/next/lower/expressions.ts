@@ -521,7 +521,7 @@ function unify(
   state: ExpressionState,
   what: string,
   compared = false,
-): Typed[] {
+): { readonly values: Typed[]; readonly type: PhysicalType } {
   // Comparison operands name PostgreSQL's operator in their refusal (42883); `what` is it.
   const common = compared
     ? comparisonType(values, state.parameters, what)
@@ -531,9 +531,12 @@ function unify(
   // 42P08 for `$1 IN (ch, s)` needs its item-by-item IN rule, which next/ doesn't have yet
   // (divergence `in-list-over-columns`).
   const param = compared && isChar(common) ? CHAR : type;
-  return values.map((value) =>
-    coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
-  );
+  return {
+    values: values.map((value) =>
+      coerce(value, value.pending?.kind === "param" ? param : type, "implicit", state.parameters),
+    ),
+    type,
+  };
 }
 
 /** Whether the values have a common type (no 42804 from `commonType`). */
@@ -721,7 +724,7 @@ export function lowerCondition(
   if (cmp !== undefined) {
     const l = lowerExpression(left, scope, state);
     const r = lowerExpression(right, scope, state);
-    const [a, b] = unify([l, r], state, cmp, true) as [Typed, Typed];
+    const [a, b] = unify([l, r], state, cmp, true).values as [Typed, Typed];
     return {
       expr: {
         op: "compare",
@@ -776,7 +779,7 @@ export function lowerCondition(
           "42804",
         );
       }
-      const [a, b] = unify([l, lowerExpression(right, scope, state)], state, "=", true) as [
+      const [a, b] = unify([l, lowerExpression(right, scope, state)], state, "=", true).values as [
         Typed,
         Typed,
       ];
@@ -866,7 +869,7 @@ export function lowerCondition(
       }
       if (!array && !hasCommonType([arg, ...items])) {
         const each = items.map((item) => {
-          const [a, b] = unify([arg, item], state, cmp, true) as [Typed, Typed];
+          const [a, b] = unify([arg, item], state, cmp, true).values as [Typed, Typed];
           return {
             expr: {
               op: "compare",
@@ -885,7 +888,7 @@ export function lowerCondition(
           big: false,
         };
       }
-      const [first, ...rest] = unify([arg, ...list], state, cmp, true);
+      const [first, ...rest] = unify([arg, ...list], state, cmp, true).values;
       if (first === undefined) throw new PlanningError("IN needs a value", "42601");
       return {
         expr: {
@@ -1386,7 +1389,8 @@ export function lowerExpression(
           ? null
           : lowerExpression(expression.otherwise, scope, state);
       // PostgreSQL resolves the ELSE result first (transformCaseExpr), then the THEN results.
-      const ordered = unify(otherwise === null ? thens : [otherwise, ...thens], state, "CASE");
+      const unified = unify(otherwise === null ? thens : [otherwise, ...thens], state, "CASE");
+      const ordered = unified.values;
       const [resolvedElse] = ordered;
       const results =
         otherwise === null || resolvedElse === undefined
@@ -1394,7 +1398,9 @@ export function lowerExpression(
           : [...ordered.slice(1), resolvedElse];
       const values = otherwise === null ? results : results.slice(0, -1);
       const last = otherwise === null ? null : (results.at(-1) ?? null);
-      const type = results[0]?.expr.type ?? { kind: "text" };
+      // The common type, not a result's: a numeric(4,2) result beside a numeric one is no cast,
+      // so its own type keeps the modifier that the CASE's values do not all have.
+      const type = unified.type;
       return {
         expr: {
           op: "case",
