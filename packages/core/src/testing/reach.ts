@@ -12332,6 +12332,7 @@ export const NATIVE_PREPARATION_SCALING_REACH = [
   "row IN list",
   "row NOT IN list",
   "function nesting",
+  "parameter nesting",
   "subquery nesting",
   "join chain",
   "USING join chain",
