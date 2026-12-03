@@ -322,6 +322,11 @@ export async function streamBody(
       writer.u8(1);
       await jsonBlob(writer, request.failure, check, false);
     }
+    if (request.catalogVersion === undefined) writer.u8(0);
+    else {
+      writer.u8(1);
+      writer.varuint(request.catalogVersion);
+    }
   }
   let count = 0;
   for await (const effect of effects(tx, staged, check)) {

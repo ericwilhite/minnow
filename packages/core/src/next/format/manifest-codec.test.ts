@@ -379,6 +379,7 @@ const ledgerReach = createReach("next-manifest-codecs ledger strings", [
   "client id with a leading BOM",
   "count key __proto__",
   "count key with a leading BOM",
+  "outcome with a catalog version",
 ]);
 const clientId = fc.oneof(
   fc.string({ unit: "grapheme", maxLength: 40 }),
@@ -394,12 +395,18 @@ const client: fc.Arbitrary<ClientLedgerEntry> = fc.record({
   resolvedThrough: lsn,
   outcomes: fc.array(
     fc.oneof(
-      fc.record({
-        sequence: lsn,
-        lsn,
-        counts: fc.dictionary(countKey, fc.double(), { maxKeys: 4 }),
-        recordedAtMs: fc.double(),
-      }),
+      // A committed outcome, with the catalog version its statement was planned at when it was
+      // planned (format/ledger.ts "Outcomes by kind").
+      fc.record(
+        {
+          sequence: lsn,
+          lsn,
+          counts: fc.dictionary(countKey, fc.double(), { maxKeys: 4 }),
+          recordedAtMs: fc.double(),
+          catalogVersion: lsn,
+        },
+        { requiredKeys: ["sequence", "lsn", "counts", "recordedAtMs"] },
+      ),
       // A recorded refusal (format/ledger.ts "Outcomes by kind"): no counts, a code, a SQLSTATE
       // or none.
       fc.record({
@@ -422,11 +429,13 @@ function reachLedger(root: ManifestRoot): void {
   ledgerReach.beginHistory();
   for (const entry of root.clients) {
     if (entry.clientId.startsWith(BOM)) ledgerReach.reach("client id with a leading BOM");
-    for (const outcome of entry.outcomes)
+    for (const outcome of entry.outcomes) {
+      if (outcome.catalogVersion !== undefined) ledgerReach.reach("outcome with a catalog version");
       for (const key of Object.keys(outcome.counts)) {
         if (key === "__proto__") ledgerReach.reach("count key __proto__");
         if (key.startsWith(BOM)) ledgerReach.reach("count key with a leading BOM");
       }
+    }
   }
 }
 

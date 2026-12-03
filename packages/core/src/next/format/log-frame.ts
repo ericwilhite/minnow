@@ -484,6 +484,13 @@ export interface CommitFrameBody {
      * refused the same way, also after an owner change (format/ledger.ts "Outcomes").
      */
     readonly failure?: RequestFailure;
+    /**
+     * The catalog version the statement was planned at, when it was planned: its first answer's
+     * columns came from that plan, so a replay answers columns only from a plan at the same
+     * version (owner/server.ts `#replay`; lead's #91 ruling: a resend gets its first answer or
+     * CommittedWithoutResultError).
+     */
+    readonly catalogVersion?: number;
   } | null;
   readonly effects: readonly BodyEffect[];
 }

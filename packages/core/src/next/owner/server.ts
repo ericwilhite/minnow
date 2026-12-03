@@ -1069,6 +1069,16 @@ class Connection {
   }
 
   #answerCancelledBeforeStart(request: Request, slot: SessionSlot, close: boolean): void {
+    // The client names every BEGIN it sends (client.ts `#openedBy`): one cancelled before it
+    // ran, inside an open transaction, names that transaction too, as a refused one does.
+    if (
+      (slot.engine?.transaction ?? "idle") !== "idle" &&
+      (request.t === "begin" ||
+        (request.t === "statement" &&
+          request.text !== null &&
+          classifyStatementText(request.text) === "begin"))
+    )
+      slot.transaction.add(request.seq);
     if (!close) {
       this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
       return;
@@ -1247,13 +1257,16 @@ class Connection {
     planned: PlannedStatement | null,
     slot: SessionSlot,
   ): boolean {
+    // Only a statement that failed to plan is classified from its text: lexing every planned
+    // statement's text cost the owner time in proportion to its length.
     const control =
-      request.t === "statement"
-        ? (planned?.control ??
-          (request.text !== null && classifyStatementText(request.text) === "begin"
+      request.t !== "statement"
+        ? request.t
+        : planned !== null
+          ? planned.control
+          : request.text !== null && classifyStatementText(request.text) === "begin"
             ? "begin"
-            : null))
-        : request.t;
+            : null;
     if (control === "begin") {
       this.#naming.set(request.seq, {
         slot,
@@ -1426,12 +1439,15 @@ class Connection {
     for (const value of Object.values(counts)) rows += value;
     // A modify's RETURNING returns the rows it changed, so one that changed none returned none:
     // its answer is known, not lost (#91 r4 review: a resent no-op `UPDATE … RETURNING` answered
-    // CommittedWithoutResultError where its first answer was `UPDATE 0` with no rows).
+    // CommittedWithoutResultError where its first answer was `UPDATE 0` with no rows). Its
+    // columns are known only from a plan at the catalog version its first answer was planned at
+    // (#91 r5 review: after ADD COLUMN a resend reported a column the first answer never had).
     const noneReturned =
       wantedRows &&
       rows === 0 &&
       planned?.kind === "modify" &&
       planned.columns.length > 0 &&
+      outcome.catalogVersion === planned.catalogVersion &&
       !(summary?.createTableAs ?? false);
     if (wantedRows && !noneReturned) {
       this.post({
@@ -1473,12 +1489,24 @@ class Connection {
     });
   }
 
-  #context(request: Request, signal: AbortSignal, commits: boolean): RunContext {
+  #context(
+    request: Request,
+    planned: PlannedStatement | null,
+    signal: AbortSignal,
+    commits: boolean,
+  ): RunContext {
     const result = "result" in request ? request.result : null;
     return {
       signal,
       request: commits
-        ? { clientId: this.#clientBytes, sequence: request.seq, sentAtMs: request.sentAtMs }
+        ? {
+            clientId: this.#clientBytes,
+            sequence: request.seq,
+            sentAtMs: request.sentAtMs,
+            // Its answer's columns came from this plan: a replay answers them only at this
+            // catalog version (`#replay`).
+            ...(planned === null ? {} : { catalogVersion: planned.catalogVersion }),
+          }
         : null,
       windowBytes: result?.windowBytes ?? 2 * BATCH_TARGET_BYTES,
       frameRows: result?.frameRows ?? null,
@@ -1555,7 +1583,7 @@ class Connection {
     };
 
     // The commit identity goes to every run that may commit; the composition decides.
-    const context = this.#context(request, abort.signal, true);
+    const context = this.#context(request, planned, abort.signal, true);
     let run: Run | SyncRun | null = null;
     const inSession = (): EngineSession => {
       if (session === null) throw new ProtocolError(`${request.t} needs a session`);
@@ -2149,6 +2177,7 @@ class Connection {
           counts: outcome?.counts ?? {},
           ...(failed ? { code: errorCode(error), sqlState: sqlStateOf(error) } : {}),
           recordedAtMs: now,
+          ...(planned === null ? {} : { catalogVersion: planned.catalogVersion }),
         });
         return;
       case "settle":

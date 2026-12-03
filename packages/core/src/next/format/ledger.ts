@@ -37,7 +37,9 @@
  *   (below), recorded once the commit is durable, also when it changed nothing (an IF [NOT] EXISTS
  *   that skipped, a write that matched no row): its commit writes a frame carrying only the
  *   request, because running it again could have an effect the original did not (a resent
- *   `DROP ... IF EXISTS` after the table was created again would drop the new one).
+ *   `DROP ... IF EXISTS` after the table was created again would drop the new one). It keeps the
+ *   catalog version its statement was planned at (`CommitFrameBody.request.catalogVersion`): a
+ *   replay answers columns only from a plan at that version, else that its rows were lost.
  * - **A refused standalone request** (refused while it was planned, or while it ran before its
  *   commit), except a query: its refusal is a durable `failed` outcome, recorded by a frame
  *   carrying only the request and its failure (`CommitFrameBody.request.failure`), so a resend is
@@ -115,6 +117,8 @@ export type Outcome =
       readonly lsn: number;
       readonly counts: Readonly<Record<string, number>>;
       readonly recordedAtMs: number;
+      /** The catalog version its statement was planned at (`CommitFrameBody.request`). */
+      readonly catalogVersion?: number;
     }
   | {
       readonly kind: "failed";
@@ -137,6 +141,8 @@ export type Outcome =
       /** A failed statement's SQLSTATE, replayed to a resend; null when it had none. */
       readonly sqlState?: string | null;
       readonly recordedAtMs: number;
+      /** The catalog version it was planned at, as a committed outcome's. */
+      readonly catalogVersion?: number;
     };
 
 export type Admission =
@@ -154,6 +160,8 @@ export interface ClientLedgerEntry {
     readonly lsn: number;
     readonly counts: Readonly<Record<string, number>>;
     readonly recordedAtMs: number;
+    /** A committed outcome's catalog version, when its statement was planned. */
+    readonly catalogVersion?: number;
     /** A recorded refusal (its counts are empty). */
     readonly failure?: { readonly code: string; readonly sqlState: string | null };
   }>;
@@ -345,6 +353,9 @@ export class RequestLedger {
                 lsn: outcome.lsn,
                 counts: outcome.counts,
                 recordedAtMs: outcome.recordedAtMs,
+                ...(outcome.catalogVersion === undefined
+                  ? {}
+                  : { catalogVersion: outcome.catalogVersion }),
               },
             ]
           : outcome.kind === "failed" && outcome.lsn !== undefined
@@ -377,6 +388,9 @@ export class RequestLedger {
                   lsn: outcome.lsn,
                   counts: outcome.counts,
                   recordedAtMs: outcome.recordedAtMs,
+                  ...(outcome.catalogVersion === undefined
+                    ? {}
+                    : { catalogVersion: outcome.catalogVersion }),
                 }
               : {
                   kind: "failed",

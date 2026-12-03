@@ -523,7 +523,15 @@ export class StandinWritePath implements WritePath {
       clientId,
       request.sequence,
       request.failure === undefined
-        ? { kind: "committed", lsn, counts: request.counts, recordedAtMs: this.#now() }
+        ? {
+            kind: "committed",
+            lsn,
+            counts: request.counts,
+            recordedAtMs: this.#now(),
+            ...(request.catalogVersion === undefined
+              ? {}
+              : { catalogVersion: request.catalogVersion }),
+          }
         : {
             kind: "failed",
             code: request.failure.code,

@@ -130,6 +130,24 @@ for (const seed of seedsFor("next-request-records", [0x91a1, 0x91a2]))
               });
               return id;
             })();
+            // The table's own commit is not a record that waited.
+            appends.mockClear();
+            let started: () => void = () => undefined;
+            const streaming = new Promise<void>((resolve) => {
+              started = resolve;
+            });
+            // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its appender
+            const appendStream = LogAppender.prototype.appendStream;
+            const entered = vi
+              .spyOn(LogAppender.prototype, "appendStream")
+              .mockImplementation(function (
+                this: LogAppender,
+                ...args: Parameters<LogAppender["appendStream"]>
+              ) {
+                const run = appendStream.apply(this, args);
+                started();
+                return run;
+              });
             // About 2 MiB of rows in one commit: more than the queue, so it streams.
             const n = 2048;
             const value = "x".repeat(1024);
@@ -144,6 +162,9 @@ for (const seed of seedsFor("next-request-records", [0x91a1, 0x91a2]))
                   null,
                 ),
             );
+            // The records start once the insert holds the log's streamed append.
+            await Promise.race([streaming, stream]);
+            entered.mockRestore();
           }
           if (c.wait === "queue pressure" && c.durability === "relaxed")
             while (recorded < PRESSURE_RECORDS)

@@ -85,6 +85,21 @@ const KINDS = {
     sql: "UPDATE t SET v = v + 1 WHERE id = 9 RETURNING id",
     change: "INSERT INTO t VALUES (9, 0)",
   },
+  // #91 r5 review: a resend answered with columns from a plan made at resend time, so after a
+  // catalog change it reported columns its first answer never had. Lead's ruling: a resend gets
+  // its first answer or CommittedWithoutResultError, never a different one.
+  "update returning, a column added": {
+    sql: "UPDATE t SET v = v + 1 WHERE id = 9 RETURNING *",
+    change: "ALTER TABLE t ADD COLUMN w TEXT",
+  },
+  "delete returning, a column renamed": {
+    sql: "DELETE FROM t WHERE id = 9 RETURNING *",
+    change: "ALTER TABLE t RENAME COLUMN v TO renamed",
+  },
+  "delete returning, its column dropped": {
+    sql: "DELETE FROM t WHERE id = 9 RETURNING v",
+    change: "DROP INDEX tv; ALTER TABLE t DROP COLUMN v",
+  },
   // A query is at-least-once (format/ledger.ts "Outcomes by kind"): no durable record of its
   // refusal, so after an owner change its resend runs again (#91 r4 review: it was recorded, and
   // a strict refusal waited for a flush).
@@ -122,6 +137,12 @@ const caseArb = fc.record({
 const powerCutStrict = (c: Case): Case =>
   c.resend === "after a power cut" ? { ...c, durability: "strict" } : c;
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
+/** Their change alters the catalog the statement's RETURNING columns were planned from. */
+const CATALOG_CHANGES: ReadonlySet<Kind> = new Set([
+  "update returning, a column added",
+  "delete returning, a column renamed",
+  "delete returning, its column dropped",
+]);
 /** Refused while planned: it has no handle (its Prepare fails), so it is sent as text. */
 const UNPREPARABLE: ReadonlySet<Kind> = new Set([
   "refused while planned",
@@ -152,6 +173,11 @@ async function dump(db: Db): Promise<string> {
     t: await rows("t"),
     u: await rows("u"),
   });
+}
+
+/** The columns a `done` answered: names and types (none sent and none at all read the same). */
+function columnsOf(message: unknown): string {
+  return JSON.stringify((message as { columns?: unknown }).columns ?? []);
 }
 
 /** The answer a client sees: the command, rows and LSN of a `done`, or an error's SQLSTATE. */
@@ -232,7 +258,7 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
             client = raw(db.server);
           }
           if (c.change) {
-            await db.client.query(change);
+            for (const statement of change.split("; ")) await db.client.query(statement);
             reach.reach("changed in between");
           } else reach.reach("unchanged in between");
           if (c.resend !== "same owner" && c.resend !== "after a power cut") {
@@ -261,10 +287,27 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           const resent = replies()[expected - 1];
           // On a new owner a query runs again: as it would now.
           const rerun = query && c.resend !== "same owner";
-          expect(answer(resent), `${sql}: the resend's answer`).toBe(
-            rerun ? (c.change ? "done SELECT 1 @null" : "error 42703") : answer(first),
-          );
-          if (c.kind === "update returning, matching no row")
+          if (CATALOG_CHANGES.has(c.kind) && c.change) {
+            // Planned again at another catalog version: its first columns are not known, so
+            // its rows are answered as lost, never as other columns.
+            expect(
+              (resent as { error?: { name?: string } }).error?.name,
+              `${sql}: after ${change}, its rows are lost`,
+            ).toBe("CommittedWithoutResultError");
+            reach.reach("catalog changed: rows answered as lost");
+          } else {
+            expect(answer(resent), `${sql}: the resend's answer`).toBe(
+              rerun ? (c.change ? "done SELECT 1 @null" : "error 42703") : answer(first),
+            );
+            if (resent?.t === "done" && !rerun)
+              expect(columnsOf(resent), `${sql}: the first answer's columns`).toBe(
+                columnsOf(first),
+              );
+          }
+          if (
+            c.kind === "update returning, matching no row" ||
+            (CATALOG_CHANGES.has(c.kind) && !c.change)
+          )
             expect(
               (resent as { frames?: unknown[] }).frames?.length,
               `${sql}: no rows, as first answered`,
@@ -464,6 +507,20 @@ const endArb = fc
       "an unplannable BEGIN" as const,
       "a scoped BEGIN" as const,
     ),
+    /**
+     * A request on the session, inside the ended transaction, cancelled while it waits behind a
+     * long statement (#91 r5 review P2: a BEGIN cancelled while queued was never named by the owner,
+     * so the transaction's own COMMIT was refused with TransactionEndedError and the transaction
+     * stayed open, holding the writer turn). Never admitted, never run: the end ends the
+     * transaction as it would have without it.
+     */
+    cancelled: fc.constantFrom(
+      "none" as const,
+      "BEGIN" as const,
+      "COMMIT" as const,
+      "ROLLBACK" as const,
+      "plain statement" as const,
+    ),
   })
   .map((c) =>
     c.refused === "a scoped BEGIN"
@@ -472,6 +529,18 @@ const endArb = fc
         ? { ...c, via: "SQL" as const }
         : c,
   );
+/** Whether a promise has settled, after the owner has had its turn to answer. */
+async function settled(promise: Promise<unknown>): Promise<boolean> {
+  let done = false;
+  promise.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  return done;
+}
+/** Rows enough that a result read one frame at a time holds its session for several frames. */
+const LONG = "INSERT INTO long SELECT g FROM generate_series(1, 20000) AS s(g)";
 const COMMENTED = {
   none: (sql: string) => sql,
   block: (sql: string) => `/* c */ ${sql}`,
@@ -513,6 +582,8 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
         const other = new ProtocolClient();
         try {
           await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+          await db.client.query("CREATE TABLE long (id INT)");
+          if (c.cancelled !== "none") await db.client.query(LONG);
           await other.connect(link.port);
           const sql = c.via === "SQL";
           const session = sql ? 0 : 1;
@@ -540,6 +611,41 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
             );
           await begin();
           if (c.wrote) await run("INSERT INTO t VALUES (1)");
+          if (c.cancelled !== "none") {
+            // A result the client has not read holds the session, so the next request waits
+            // behind it however fast the owner is, and is cancelled before it starts (the owner
+            // answers that cancel once the request reaches the front: owner/server.ts).
+            const held = other.exportStream("SELECT * FROM long", [], {
+              windowBytes: 16 * 1024,
+              session,
+            });
+            const abort = new AbortController();
+            const options = { signal: abort.signal };
+            const queued =
+              c.cancelled === "plain statement"
+                ? other.query("INSERT INTO t VALUES (3)", [], { session, ...options })
+                : c.cancelled === "BEGIN"
+                  ? sql
+                    ? other.query(commented("BEGIN"), [], options)
+                    : other.begin(session, false, options)
+                  : sql
+                    ? other.query(commented(c.cancelled), [], options)
+                    : c.cancelled === "COMMIT"
+                      ? other.commit(session, options)
+                      : other.rollback(session, options);
+            expect(await settled(held.done), "the held statement still holds the session").toBe(
+              false,
+            );
+            abort.abort();
+            for await (const frame of held.frames) frame.release();
+            expect((await held.done).command, "the held statement ran").toBe("SELECT");
+            const cancelled = await queued.then(
+              () => "ran",
+              (error: unknown) => (error as { name?: string }).name ?? String(error),
+            );
+            // The caller gets its signal's reason, as `fetch` does (owner/client.ts).
+            expect(cancelled, "cancelled while it waited").toBe("AbortError");
+          }
           if (c.failed || c.refused === "after a failed statement")
             await run("INSERT INTO missing VALUES (1)");
           if (c.refused === "after a failed statement" || c.refused === "a second BEGIN")
@@ -640,6 +746,7 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
           reach.reach(`duplicate ${c.duplicate}`);
           reach.reach(`comments: ${c.comments}`);
           reach.reach(`refused: ${c.refused}`);
+          reach.reach(`cancelled while queued: ${c.cancelled}`);
         } finally {
           other.close();
           link.close();
@@ -661,6 +768,7 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               duplicate: "retry",
               comments: "none",
               refused: "none",
+              cancelled: "none",
             },
           ],
           [
@@ -673,6 +781,7 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               duplicate: "plain",
               comments: "none",
               refused: "none",
+              cancelled: "none",
             },
           ],
           [
@@ -685,6 +794,7 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               duplicate: "plain",
               comments: "none",
               refused: "none",
+              cancelled: "none",
             },
           ],
           // #91 r4 review P-F: a nested comment hid the COMMIT and the next BEGIN from the client.
@@ -698,6 +808,7 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               duplicate: "plain",
               comments: "nested block",
               refused: "none",
+              cancelled: "none",
             },
           ],
           // #91 r4 review P-A: BEGIN refused with 25P02, then ROLLBACK.
@@ -711,12 +822,58 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
               duplicate: "plain",
               comments: "none",
               refused: "after a failed statement",
+              cancelled: "none",
             },
           ],
         ],
       },
     );
     reach.assertReached();
+  });
+
+for (const via of ["SQL", "session requests"] as const)
+  it(`a BEGIN cancelled while it waits inside a transaction leaves its COMMIT committing it (${via})`, async () => {
+    // #91 r5 review P-G: the transaction's COMMIT answered TransactionEndedError, its 60,000 rows
+    // stayed uncommitted, and it kept the writer turn (another connection's INSERT waited).
+    const db = await setup();
+    const channel = new MessageChannel();
+    db.server.accept(channel.port1);
+    const client = new ProtocolClient();
+    try {
+      await client.connect(channel.port2);
+      await client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+      const session = via === "SQL" ? 0 : 1;
+      await (via === "SQL" ? client.query("BEGIN") : client.begin(session));
+      await client.query("INSERT INTO t SELECT g FROM generate_series(1, 60000) AS s(g)", [], {
+        session,
+      });
+      // A result the client has not read holds the session: the BEGIN waits behind it.
+      const held = client.exportStream("SELECT * FROM t", [], { windowBytes: 16 * 1024, session });
+      const abort = new AbortController();
+      const nested = (
+        via === "SQL"
+          ? client.query("BEGIN", [], { session, signal: abort.signal })
+          : client.begin(session, false, { signal: abort.signal })
+      ).then(
+        () => "ran",
+        (error: unknown) => (error as { name?: string }).name,
+      );
+      expect(await settled(held.done), "the held statement still holds the session").toBe(false);
+      abort.abort();
+      for await (const frame of held.frames) frame.release();
+      await held.done;
+      expect(await nested, "cancelled while it waited").toBe("AbortError");
+      const committed = await (via === "SQL" ? client.query("COMMIT") : client.commit(session));
+      expect(committed.summary.command).toBe("COMMIT");
+      expect((await db.client.query("SELECT count(*) FROM t")).rows()).toEqual([[60000]]);
+      // The writer turn is free: another connection writes at once.
+      await db.client.query("INSERT INTO t VALUES (-1)");
+    } finally {
+      client.close();
+      channel.port1.close();
+      channel.port2.close();
+      await db.close();
+    }
   });
 
 it("a new end naming an ended transaction is refused, never answered with that end's answer", async () => {

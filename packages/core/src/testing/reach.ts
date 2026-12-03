@@ -3017,6 +3017,7 @@ export const WRITE_REQUEST_BUFFER_STATES = [
   "sequence UTF-8",
   "no unowned string buffer",
   "recorded refusal",
+  "recorded catalog version",
 ] as const;
 
 /** B3/B5: async sequence callers stop at cancellation before continuing batched inputs. */
@@ -14845,6 +14846,10 @@ export const REQUEST_OUTCOME_REACH = [
   "update returning, matching no row",
   "query refused while planned",
   "resent after a power cut",
+  "update returning, a column added",
+  "delete returning, a column renamed",
+  "delete returning, its column dropped",
+  "catalog changed: rows answered as lost",
 ] as const;
 
 /** next/write/request-records.test.ts (#91 r4 review P1). */
@@ -14893,4 +14898,9 @@ export const TRANSACTION_END_IDENTITY_REACH = [
   "refused: a second BEGIN",
   "refused: an unplannable BEGIN",
   "refused: a scoped BEGIN",
+  "cancelled while queued: none",
+  "cancelled while queued: BEGIN",
+  "cancelled while queued: COMMIT",
+  "cancelled while queued: ROLLBACK",
+  "cancelled while queued: plain statement",
 ] as const;

@@ -8494,7 +8494,13 @@ function* linkedViews(view: TableView): Generator<TableView> {
  */
 function requestOutcome(request: CommitRequest, lsn: number, recordedAtMs: number): Outcome {
   return request.failure === undefined
-    ? { kind: "committed", lsn, counts: request.counts, recordedAtMs }
+    ? {
+        kind: "committed",
+        lsn,
+        counts: request.counts,
+        recordedAtMs,
+        ...(request.catalogVersion === undefined ? {} : { catalogVersion: request.catalogVersion }),
+      }
     : {
         kind: "failed",
         code: request.failure.code,

@@ -59,6 +59,11 @@ export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array
       writer.u8(1);
       writer.string(JSON.stringify(request.failure));
     }
+    if (request.catalogVersion === undefined) writer.u8(0);
+    else {
+      writer.u8(1);
+      writer.varuint(request.catalogVersion);
+    }
   }
   writer.varuint(body.effects.length);
   for (const effect of body.effects) {
@@ -145,9 +150,16 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
       const sequence = reader.varuint();
       const sentAtMs = reader.f64();
       const counts = JSON.parse(reader.string()) as Record<string, number>;
-      request = readFlag(reader)
-        ? { clientId, sequence, sentAtMs, counts, failure: readFailure(reader.string()) }
-        : { clientId, sequence, sentAtMs, counts };
+      const failure = readFlag(reader) ? readFailure(reader.string()) : undefined;
+      const catalogVersion = readFlag(reader) ? reader.varuint() : undefined;
+      request = {
+        clientId,
+        sequence,
+        sentAtMs,
+        counts,
+        ...(failure === undefined ? {} : { failure }),
+        ...(catalogVersion === undefined ? {} : { catalogVersion }),
+      };
     }
     const effects: BodyEffect[] = [];
     const count = reader.varuint();

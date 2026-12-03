@@ -1763,6 +1763,15 @@ export class ProtocolClient {
         ? pending.signal.reason
         : error;
     this.#settle(pending.seq);
+    // An end cancelled with no effect left its transaction open: the next end names it again,
+    // unless a BEGIN issued since named the session's transaction itself.
+    if (
+      error instanceof CancelledError &&
+      pending.transaction !== undefined &&
+      pending.session !== null &&
+      !this.#openedBy.has(pending.session)
+    )
+      this.#openedBy.set(pending.session, pending.transaction);
     if (pending.abandoned) return; // The caller's original unknown outcome stays terminal.
     if (pending.cursor !== null) {
       if (pending.cursor instanceof ExportQueue) {
