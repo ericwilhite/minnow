@@ -334,7 +334,10 @@ export function lowerWindowed(
             : coerce(
                 lowerExpression(
                   inputs.fallbackExpression.kind === "case"
-                    ? (inputs.fallbackExpression.otherwise ?? { kind: "literal", value: null })
+                    ? (inputs.fallbackExpression.branches[0]?.then ?? {
+                        kind: "literal",
+                        value: null,
+                      })
                     : inputs.fallbackExpression,
                   {
                     column: (reference) => {

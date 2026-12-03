@@ -63,6 +63,7 @@ import {
   type Planned,
   type Typed,
 } from "./coerce.js";
+import { VARCHAR } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -288,7 +289,7 @@ function tableEntry(
         type: def.type,
         nullable: def.nullable,
         big: def.type.kind === "int64",
-        listed: true,
+        ...(def.declared.declaredTypeName === VARCHAR ? {} : { listed: true as const }),
         varying: true,
       };
     },
@@ -302,7 +303,7 @@ function tableEntry(
             type: def.type,
             nullable: def.nullable,
             big: def.type.kind === "int64",
-            listed: true,
+            ...(def.declared.declaredTypeName === VARCHAR ? {} : { listed: true as const }),
             varying: true,
           };
     },

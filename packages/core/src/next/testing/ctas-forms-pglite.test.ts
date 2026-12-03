@@ -24,6 +24,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { CTAS_COMMENT_REACH, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { CTAS_COLUMN_NAME_LIST } from "./divergences.js";
 import { setup } from "./live-runtime.test-support.js";
 
 vi.setConfig({ testTimeout: 600_000 });
@@ -349,3 +350,70 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
       await pg.close();
     }
   });
+
+// #87 r14 review P3-5 (lead's r15 ruling 8): PostgreSQL renames the query's columns by a column
+// name list (`CREATE TABLE t (a, b) AS …`); next/ does not yet, and refuses it 0A000, never a
+// syntax error (CTAS_COLUMN_NAME_LIST). A column list without AS stays a syntax error.
+it("CREATE TABLE AS with a column name list is refused 0A000", async () => {
+  const db = await setup();
+  try {
+    for (const sql of SETUP) await db.client.query(sql);
+    const codeOf = async (sql: string) =>
+      db.client.query(sql).then(
+        () => "ok",
+        (error: unknown) => (error as { sqlState?: string }).sqlState ?? String(error),
+      );
+    expect(await codeOf("CREATE TABLE c_names (a) AS SELECT i FROM src")).toBe("0A000");
+    expect(await codeOf("CREATE TABLE c_names (a, b) AS SELECT i, i FROM src")).toBe("0A000");
+    expect(await codeOf("CREATE TABLE c_names (a)")).toBe("42601");
+  } finally {
+    await db.close();
+  }
+  void CTAS_COLUMN_NAME_LIST;
+});
+
+// #87 r14 review P2-3 (lead's r15 ruling 6): a `varchar` column without a length is character
+// varying to PostgreSQL, which next/ stores as text: CREATE TABLE AS and a view of it are refused
+// 0A000 (CTAS_TYPE_NEXT_CANNOT_CREATE), never created as text; a cast to text is text in both.
+it("CREATE TABLE AS of a bare varchar column is refused; a cast of it to text is created", async () => {
+  const pg = new PGlite();
+  const db = await setup();
+  try {
+    const source = [
+      "CREATE TABLE vt (id INT, vv VARCHAR, tx TEXT)",
+      "INSERT INTO vt VALUES (1, 'a', 'b')",
+    ];
+    for (const sql of source) {
+      await pg.exec(sql);
+      await db.client.query(sql);
+    }
+    const codeOf = async (sql: string) =>
+      db.client.query(sql).then(
+        () => "ok",
+        (error: unknown) => (error as { sqlState?: string }).sqlState ?? String(error),
+      );
+    for (const sql of [
+      "CREATE TABLE b1 AS SELECT vv AS x FROM vt",
+      "CREATE TABLE b2 AS SELECT vv AS x FROM vt WITH NO DATA",
+      "CREATE VIEW b3 AS SELECT vv AS x FROM vt",
+      "CREATE TABLE b4 AS SELECT COALESCE(vv, tx) AS x FROM vt",
+    ]) {
+      await pg.exec(sql);
+      expect(await codeOf(sql), sql).toBe("0A000");
+    }
+    const sql = "CREATE TABLE b5 AS SELECT CAST(vv AS text) AS x FROM vt";
+    await pg.exec(sql);
+    expect(await codeOf(sql), sql).toBe("ok");
+    const pgType = (
+      await pg.query<{ t: string }>(
+        "SELECT format_type(atttypid, atttypmod) AS t FROM pg_attribute WHERE attrelid = 'b5'::regclass AND attname = 'x'",
+      )
+    ).rows[0]?.t;
+    const read = await db.client.query("SELECT x FROM b5");
+    expect(read.columns[0]?.sqlType).toBe(pgType);
+    expect(read.rows()).toEqual([["a"]]);
+  } finally {
+    await db.close();
+    await pg.close();
+  }
+});

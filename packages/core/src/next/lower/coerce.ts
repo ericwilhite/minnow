@@ -137,12 +137,14 @@ export function pgTypes(
   const plans = kept.map((index) => {
     const input = inputs[index];
     const value = coerced[index];
-    // A kept string value of another type than the common one is relabelled to it (no modifier).
+    // A kept string value of another type than the common one is relabelled to it (no modifier;
+    // parse_coerce.c `coerce_to_common_type`): varchar(n) or char(n) kept under text is text.
     return input === undefined ||
       value === undefined ||
       untyped(input) ||
       (analysed === "varchar" && !varcharOf(input)) ||
-      (analysed === "bpchar" && !isChar(input.expr.type))
+      (analysed === "bpchar" && !isChar(input.expr.type)) ||
+      (analysed === undefined && plainText(type) && !plainText(input.analysed ?? input.expr.type))
       ? analysis
       : plannedOf(value);
   });
@@ -157,6 +159,16 @@ export function pgTypes(
     ...(samePlanned(planned, analysis) ? {} : { planned }),
     ...nonNullOf(kept.flatMap((index) => coerced[index] ?? [])),
   };
+}
+
+/** PostgreSQL's `text`: a next/ text type without a length, not char, not an unbounded varchar. */
+function plainText(type: PhysicalType | Analysed): boolean {
+  return (
+    typeof type !== "string" &&
+    type.kind === "text" &&
+    type.maxLength === undefined &&
+    type.fixed !== true
+  );
 }
 
 /**
@@ -827,12 +839,14 @@ function matchTypes(
     if (sameBase(candidate, type)) {
       // Without the modifier, under the first one's name (character varying beside character).
       // A re-plan's bpchar `$1` beside char(n) is cast to char(n), as the first plan's pending
-      // `$1` is (r8 review); two lengths of CHAR still meet as text.
+      // `$1` is (r8 review). Two lengths of CHAR are bpchar without a length to PostgreSQL
+      // (select_common_typmod; `pgTypes` says so): as for char(n) before another string type,
+      // the others are cast to the first, refused 0A000 (CHAR_BESIDE_A_VALUE_IS_REFUSED).
       const unbounded = (t: PhysicalType) =>
         isChar(t) && t.kind === "text" && t.maxLength === undefined;
-      if (isChar(candidate) && isChar(type) && unbounded(candidate) !== unbounded(type))
-        candidate = unbounded(candidate) ? type : candidate;
-      else candidate = baseType(type);
+      if (isChar(candidate) && isChar(type)) {
+        if (unbounded(candidate)) candidate = type;
+      } else candidate = baseType(type);
       continue;
     }
     // PostgreSQL (select_common_type: UNION, CASE, ARRAY, an IN list): types of different

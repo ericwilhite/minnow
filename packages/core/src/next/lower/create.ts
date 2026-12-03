@@ -461,7 +461,11 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
             if (dep.kind === "view") pending.push(dep.objectId);
         }
       }
-      for (const column of block.columns) unlisted(column, "CREATE VIEW");
+      for (const column of block.columns) {
+        unlisted(column, "CREATE VIEW");
+        // A view's column has the analysis's type (#87 r15 ruling 8: as ruling 1 for CTAS).
+        if (column.analysed !== undefined) throw unbounded("CREATE VIEW", column.analysed);
+      }
       const outputs = block.columns.map((column) => ({
         name: column.name,
         type: column.type,
@@ -803,13 +807,12 @@ function ctasType(column: RelColumn, noData: boolean): PhysicalType {
   const type = noData
     ? (column.analysed ?? column.type)
     : (column.planned ?? column.analysed ?? column.type);
-  if (typeof type === "string")
+  if (type === "unknown")
     throw unsupported(
       "columnType",
-      type === "unknown"
-        ? `CREATE TABLE AS of a column whose type PostgreSQL's planner folds ("${column.label ?? column.name}")`
-        : `CREATE TABLE AS with a ${type === "bpchar" ? "bpchar" : "character varying"} column without a length`,
+      `CREATE TABLE AS of a column whose type PostgreSQL's planner folds ("${column.label ?? column.name}")`,
     );
+  if (typeof type === "string") throw unbounded("CREATE TABLE AS", type);
   // A folded varchar(n) (`COALESCE(v3, NULL)`): its rows are text values, which next/ cannot
   // write into a bounded text column yet (exec/kernels/cast.ts, the bounded text casts).
   if (
@@ -823,6 +826,14 @@ function ctasType(column: RelColumn, noData: boolean): PhysicalType {
       `CREATE TABLE AS of text values into a ${sqlTypeName(type)} column`,
     );
   return type;
+}
+
+/** A column PostgreSQL types as bpchar or character varying without a length: next/ has neither. */
+function unbounded(statement: string, type: "bpchar" | "varchar"): Error {
+  return unsupported(
+    "columnType",
+    `${statement} with a ${type === "bpchar" ? "bpchar" : "character varying"} column without a length`,
+  );
 }
 
 /**
