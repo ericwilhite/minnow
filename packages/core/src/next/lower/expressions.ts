@@ -1,9 +1,11 @@
 import {
   jsonCallSource,
+  mergedSides,
   rewriteSource,
   unaryPlusSource,
   rowFieldSource,
   rowObjectSource,
+  type Merged,
   type RewriteForm,
 } from "../../engine/json-call-sources.js";
 import { isDatePart } from "../../engine/date-part-sources.js";
@@ -740,6 +742,36 @@ function foldedTypes(
     : { ...pg, planned: "unknown" };
 }
 
+/**
+ * A JOIN … USING / NATURAL merged column (engine/query.ts `mergeJoinColumns`), as PostgreSQL's
+ * `buildMergedJoinVar` (parse_clause.c) builds it: the side the join keeps, coerced to the common
+ * type of the two sides (select_common_type, left first) and their modifier when both have the
+ * same one (select_common_typmod). `int ⋈ numeric(4,2)` is numeric, so `k / 2` divides as numeric.
+ */
+function mergedRead(merged: Merged, scope: Scope, state: ExpressionState): Collated {
+  const sides = merged.sides.map((side) => lowerExpression(side as Expression, scope, state));
+  const { values, type } = unify(sides, state, "JOIN/USING");
+  const kept = values[merged.kept];
+  if (kept === undefined) throw new PlanningError("JOIN … USING column without its sides", "XX000");
+  const pg = pgTypes(type, sides, values);
+  // bpchar (char(n) beside another length or string type): its blank-insensitive semantics are
+  // next/'s to add, so the read is refused, as the cast of any other side is.
+  if (pg.analysed === "bpchar")
+    throw unsupported("function", "a JOIN … USING column of bpchar (two character types)");
+  const collation = sides[merged.kept]?.collation;
+  // A modifier the common type drops is relabelled away (coerce keeps it for a comparison).
+  const expr: ScalarExpr = samePhysicalType(kept.expr.type, type)
+    ? kept.expr
+    : { op: "cast", input: kept.expr, type };
+  return {
+    ...(collation === undefined ? {} : { collation }),
+    ...pg,
+    expr: list(expr, listedAll(sides)),
+    nullable: kept.nullable,
+    big: kept.big,
+  };
+}
+
 /** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
 const TRUTH: RewriteForm = 1,
   ARRAY_LIST: RewriteForm = 2,
@@ -1301,12 +1333,18 @@ function lowerCall(
       const cast = coerce(input, type, "explicit", state.parameters);
       // Listed with its target's type, or as its input when it changes nothing (PostgreSQL's
       // coerce_type_typmod skips a cast to the type the value already has).
-      list(cast.expr, !samePhysicalType(input.expr.type, type) || listed(input.expr));
-      if (rewriteOf(target) !== VARCHAR) return cast;
+      // A cast to text is text whatever its input (`CAST(vv AS text)` of a bare varchar column).
+      const toText = type.kind === "text" && type.maxLength === undefined && type.fixed !== true;
+      const varchar = rewriteOf(target) === VARCHAR;
+      list(
+        cast.expr,
+        !samePhysicalType(input.expr.type, type) || listed(input.expr) || (toText && !varchar),
+      );
+      if (!varchar) return cast;
       // Character varying without a length, which next/ stores as text (#87 r10 review).
-      const { planned: _planned, ...varchar } = cast;
+      const { planned: _planned, ...unbounded } = cast;
       void _planned;
-      return { ...varchar, analysed: "varchar" };
+      return { ...unbounded, analysed: "varchar" };
     }
     case "MINNOW_JSON_GET":
     case "MINNOW_JSON_GET_TEXT": {
@@ -1462,6 +1500,8 @@ function lowerNode(expression: Expression, scope: Scope, state: ExpressionState)
       };
     }
     case "column": {
+      const merged = mergedSides(expression);
+      if (merged !== undefined) return mergedRead(merged, scope, state);
       const field = rowFieldSource(expression);
       const source = identifierSource(expression);
       const resolved =

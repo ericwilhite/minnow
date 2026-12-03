@@ -7,13 +7,33 @@
  * only where a listed form builds its node, so a form nobody listed is refused by construction.
  *
  * - **Listed** (`listed`): next/'s `analysed`, `planned` and `expr.type` of the value are
- *   PostgreSQL's. The list: a table's column; a subquery's, CTE's, view's, VALUES list's, set
- *   operation's, window's or group's column that is listed; an explicit CAST; a constant or a
- *   placeholder `$n` (no modifier; an init plan's value is listed as its subquery's); a call whose function has one result type (its type, no modifier: FuncExpr
- *   and OpExpr have none, folded or not); COALESCE, GREATEST, LEAST, NULLIF, CASE, a set
- *   operation, a scalar subquery and min / max / mode / percentile_disc / lag and the other window
- *   functions over listed values, whose types lower/coerce.ts `pgTypes` and lower/expressions.ts
- *   compute (#87 r8 to r13, against PostgreSQL); an aggregate with one result type.
+ *   PostgreSQL's. Each entry, with the PostgreSQL REL_18_STABLE function that decides its type
+ *   (lead's #87 r15 ruling 7):
+ *   - a table's column, except a bare `varchar` one next/ stores as text: its attribute's
+ *     type and typmod (parse_relation.c `scanNSItemForColumn`, `expandNSItemVars`);
+ *   - a JOIN … USING / NATURAL merged column over listed sides: parse_clause.c
+ *     `buildMergedJoinVar` (select_common_type, select_common_typmod; FULL as COALESCE);
+ *   - a subquery's, CTE's, view's, VALUES list's or group's column that is listed: its target
+ *     entry's nodeFuncs.c `exprType` / `exprTypmod` (parse_relation.c `scanNSItemForColumn`,
+ *     parse_cte.c `analyzeCTETargetList`, analyze.c `transformValuesClause`);
+ *   - a set operation's column over listed inputs: analyze.c `transformSetOperationTree`
+ *     (select_common_type, select_common_typmod);
+ *   - an explicit CAST: parse_coerce.c `coerce_type` and `coerce_type_typmod`;
+ *   - a constant or a placeholder `$n` without a modifier: parse_node.c `make_const`,
+ *     parse_param.c `variable_paramref_hook` (typmod -1); an init plan's value as its subquery's
+ *     (subselect.c `build_subplan`);
+ *   - a call whose function has one result type: parse_func.c `ParseFuncOrColumn` (FuncExpr and
+ *     OpExpr have typmod -1, nodeFuncs.c `exprTypmod`), and unary `+`, numeric_uplus;
+ *   - COALESCE, GREATEST, LEAST, NULLIF and CASE over listed values: parse_expr.c
+ *     `transformCoalesceExpr`, `transformMinMaxExpr`, `transformCaseExpr`, `transformAExprNullIf`,
+ *     typed by parse_coerce.c `select_common_type` and nodeFuncs.c `exprTypmod`, then folded by
+ *     clauses.c `eval_const_expressions` (lower/coerce.ts `pgTypes`, lower/expressions.ts);
+ *   - a scalar subquery over a listed value: nodeFuncs.c `exprType`/`exprTypmod` of its SubLink;
+ *   - min / max / mode / percentile_disc / lag, lead and the other window functions over listed
+ *     values: parse_func.c `ParseFuncOrColumn` with parse_coerce.c
+ *     `enforce_generic_type_consistency` (anyelement / anycompatible; no modifier);
+ *   - an aggregate with one result type: parse_agg.c `transformAggregateCall`, typmod -1;
+ *   - a boolean node (comparison, AND / OR / NOT, IS NULL, IN, LIKE): boolean, no modifier.
  * - **Varying** (`varying`): PostgreSQL's planner never folds the value to a constant
  *   (eval_const_expressions, after subquery pull-up), so a WHEN or COALESCE argument of it is
  *   kept as it is. Only a grammar over varying column reads and non-NULL constants qualifies;
@@ -110,8 +130,10 @@ export function varying(expr: ScalarExpr): boolean {
   return result;
 }
 function varies(expr: ScalarExpr): boolean {
-  const operands = (args: readonly ScalarExpr[]) =>
-    args.some(varying) && args.every((arg) => varying(arg) || plainConstant(arg));
+  // Each argument is asked once: twice (`some`, then `every`) is 2ⁿ over a nested call without
+  // the memo (#87 r14 review P3-2).
+  const operands = (args: readonly ScalarExpr[], asked = args.map(varying)) =>
+    asked.includes(true) && args.every((arg, index) => asked[index] === true || plainConstant(arg));
   switch (expr.op) {
     case "column":
     case "param":
@@ -122,11 +144,10 @@ function varies(expr: ScalarExpr): boolean {
     case "not":
     case "isNull":
       return varying(expr.op === "cast" ? expr.input : expr.arg);
-    case "call":
-      return (
-        operands(expr.args) &&
-        (expr.fn !== "coalesce" || (expr.args[0] !== undefined && varying(expr.args[0])))
-      );
+    case "call": {
+      const asked = expr.args.map(varying);
+      return operands(expr.args, asked) && (expr.fn !== "coalesce" || asked[0] === true);
+    }
     case "compare":
     case "distinctFrom":
       return operands([expr.left, expr.right]);

@@ -31,7 +31,10 @@ import {
   rowFieldSource,
   rememberRowObject,
   rememberRewrite,
+  rememberMerged,
+  rewriteSource,
   rememberUnaryPlus,
+  unaryPlusSource,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -8926,6 +8929,17 @@ class Parser {
         ...(ifNotExists ? { ifNotExists: true } : {}),
       };
     }
+    // `CREATE TABLE t (a, b) AS …` renames the query's columns in PostgreSQL; not here yet.
+    let at = this.#index + 1;
+    while (this.tokens[at]?.kind === "identifier" && this.tokens[at + 1]?.text === ",") at += 2;
+    if (
+      recordDeclaredTypes &&
+      this.#peek().text === "(" &&
+      this.tokens[at]?.kind === "identifier" &&
+      this.tokens[at + 1]?.text === ")" &&
+      this.tokens[at + 2]?.text.toUpperCase() === "AS"
+    )
+      throw new TypeError("CREATE TABLE AS with a column name list is not supported");
     this.#expectPunctuation("(");
     const columns: Array<{
       name: string;
@@ -9005,7 +9019,8 @@ class Parser {
         continue;
       }
       const name = this.#identifier();
-      const { serial, ...columnType } = this.#columnType();
+      const typed = this.#columnType();
+      const { serial, ...columnType } = typed;
       let nullable = serial !== true;
       let defaultValue: ColumnDefault | undefined =
         serial === true ? { kind: "autoincrement" } : undefined;
@@ -9124,13 +9139,15 @@ class Parser {
         }
         break;
       }
-      columns.push({
+      const column = {
         name,
         ...columnType,
         ...(nullable ? { nullable: true } : {}),
         ...(defaultValue === undefined ? {} : { defaultValue }),
         ...(generatedValue === undefined ? {} : { generatedValue }),
-      });
+      };
+      copyJsonCall(typed, column);
+      columns.push(column);
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -9577,16 +9594,18 @@ class Parser {
     // also what lets the column be NOT NULL. An expression default (NOW(), nextval) is evaluated
     // per write, so it fills only the rows written afterwards.
     const backfill = defaultValue?.kind === "literal" ? defaultValue.value : undefined;
+    const column = {
+      name,
+      ...columnType,
+      ...(nullable ? { nullable: true } : {}),
+      ...(defaultValue === undefined ? {} : { defaultValue }),
+      ...(backfill === undefined ? {} : { backfill }),
+    };
+    copyJsonCall(columnType, column);
     return {
       kind: "add-column",
       table,
-      column: {
-        name,
-        ...columnType,
-        ...(nullable ? { nullable: true } : {}),
-        ...(defaultValue === undefined ? {} : { defaultValue }),
-        ...(backfill === undefined ? {} : { backfill }),
-      },
+      column,
       ...(backfill === undefined ? {} : { allowNonNullableWithBackfill: true }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
@@ -9823,11 +9842,16 @@ class Parser {
       const zoned = word === "TIMESTAMPTZ" || zone === "with";
       return zoned ? { type: mapped } : { type: mapped, withoutTimeZone: true };
     }
-    return {
+    const column = {
       type: mapped,
-      ...(integerTypeNames.has(word) ? { integer: true } : {}),
+      ...(integerTypeNames.has(word) ? { integer: true as const } : {}),
       ...declaredType(word, width, multiWord),
     };
+    // A `varchar` column without a length is character varying to PostgreSQL, not text.
+    if (recordDeclaredTypes && mapped === "string" && width === undefined)
+      if (word === "VARCHAR" || (word === "CHARACTER" && multiWord))
+        rememberRewrite(6 /* varchar */, column);
+    return column;
   }
 
   parseMutation(keyword: "INSERT" | "UPDATE" | "DELETE"): CompiledStatement {
@@ -11123,6 +11147,7 @@ class Parser {
             ...(only.on === undefined ? {} : { on: only.on }),
             ...(using === undefined ? {} : { using }),
           };
+          if (recordDeclaredTypes) rememberRewrite(7 /* right */, joins[0]);
         }
       }
     }
@@ -15959,7 +15984,11 @@ function rewriteMergedReferences(
       const replacement = expression.reference.includes(".")
         ? undefined
         : replacements.get(expression.reference);
-      return replacement === undefined ? expression : copyLowered(replacement);
+      if (replacement === undefined) return expression;
+      const copy = copyLowered(replacement);
+      // `+k`: the parser marked the reference it replaces (numeric_uplus drops a modifier).
+      if (recordDeclaredTypes && unaryPlusSource(expression)) rememberUnaryPlus(copy);
+      return copy;
     }
     if (expression.kind === "subquery" || expression.kind === "exists") return expression;
     return mapChildExpressions(expression, rewrite);
@@ -16075,9 +16104,8 @@ function mergedWildcardColumns(
       return column === undefined
         ? []
         : [
-            recordDeclaredTypes && block.joins.some((item) => item.full === true)
-              ? { name, reference: name }
-              : column,
+            // next/ types the merged column (mergeJoinColumns), so `*` reads it by its name.
+            recordDeclaredTypes ? { name, reference: name } : column,
           ];
     });
     columns = [
@@ -16137,11 +16165,23 @@ export function mergeJoinColumns(
           left = { kind: "column", reference: `${owner.alias}.${name}` };
           replacements.set(name, left);
         }
+        const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
         if (conditions !== null) {
-          const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
           if (join.full === true)
             replacements.set(name, { kind: "call", name: "COALESCE", arguments: [left, right] });
           conditions.push({ kind: "condition", operator: "=", left, right });
+        }
+        if (recordDeclaredTypes && join.full !== true) {
+          // PostgreSQL's merged column (buildMergedJoinVar): the kept side, coerced to the
+          // common type and modifier of the two sides, which next/'s lowering reads off this
+          // mark. A RIGHT join reaches here mirrored, its PostgreSQL right side the owner.
+          const read = { ...left };
+          const mirrored = rewriteSource(join) === 7;
+          rememberMerged(read, {
+            sides: mirrored ? [right, left] : [left, right],
+            kept: +mirrored,
+          });
+          replacements.set(name, read);
         }
         return owner;
       });

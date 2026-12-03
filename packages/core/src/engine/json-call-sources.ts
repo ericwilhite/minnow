@@ -11,6 +11,15 @@ interface Provenance {
   readonly rewrite?: RewriteForm;
   readonly view?: true;
   readonly plus?: true;
+  readonly merged?: Merged;
+}
+/**
+ * A JOIN … USING / NATURAL merged column's read (mergeJoinColumns): its join's two sides in
+ * PostgreSQL's order, left then right, and the one the join keeps (`buildMergedJoinVar`).
+ */
+export interface Merged {
+  readonly sides: readonly object[];
+  readonly kept: number;
 }
 /**
  * The PostgreSQL form the front end rewrote a node from, for next/'s lowering (numbers, not
@@ -24,11 +33,12 @@ interface Provenance {
  *   the subquery's column, never a CASE;
  * - 5, grouping: the MIN a GROUPING SETS member wraps a grouping column it aggregated away in
  *   (its NULL), which keeps the column's type;
- * - 6, varchar: a CAST target written as `varchar` or `character varying` without a length.
+ * - 6, varchar: a CAST target written as `varchar` or `character varying` without a length;
+ * - 7, right: a RIGHT JOIN's join, which the parser mirrors as a LEFT one (its sides swapped).
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6;
+export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);
@@ -66,6 +76,12 @@ export function rewriteSource(value: object): RewriteForm | undefined {
 }
 export function rememberRewrite(form: RewriteForm, ...values: object[]): void {
   for (const value of values) remember(value, { rewrite: form });
+}
+export function mergedSides(value: object): Merged | undefined {
+  return get(value)?.merged;
+}
+export function rememberMerged(value: object, merged: Merged): void {
+  remember(value, { merged });
 }
 /** A view's body as next/ expands it: its whole row has the view's named composite type. */
 export function rememberViewBody(value: object): void {

@@ -42,12 +42,13 @@ function typedWindowShift(name: "LAG" | "LEAD", args: readonly Expression[]): Wi
   if (argument === undefined || argument.kind === "wildcard")
     throw new TypeError(`${name} requires a value argument`);
   const fallback = args[2];
-  // CASE supplies R19's common-type context without evaluating its unselected arm.
-  // Both forms list value before default, matching anycompatible's candidate order.
-  const contextual = (selected: boolean): Expression => ({
+  // CASE supplies R19's common-type context without evaluating its unselected arm. CASE unifies
+  // its ELSE first (lower/expressions.ts), and anycompatible takes the value before the default,
+  // so the value is the ELSE.
+  const contextual = (selected: boolean, other: Expression): Expression => ({
     kind: "case",
-    branches: [{ when: { kind: "literal", value: selected }, then: argument }],
-    ...(fallback === undefined ? {} : { otherwise: fallback }),
+    branches: [{ when: { kind: "literal", value: !selected }, then: other }],
+    otherwise: argument,
   });
   const offset = args[1];
   const literalOffset =
@@ -65,7 +66,7 @@ function typedWindowShift(name: "LAG" | "LEAD", args: readonly Expression[]): Wi
       name: name,
       partitionBy: [],
       orderBy: [],
-      argument: fallback === undefined ? argument : contextual(true),
+      argument: fallback === undefined ? argument : contextual(true, fallback),
       ...(literalOffset === undefined ? {} : { offset: literalOffset }),
     },
     {
@@ -83,7 +84,7 @@ function typedWindowShift(name: "LAG" | "LEAD", args: readonly Expression[]): Wi
                   }
                 : offset,
           }),
-      ...(fallback === undefined ? {} : { fallbackExpression: contextual(false) }),
+      ...(fallback === undefined ? {} : { fallbackExpression: contextual(false, fallback) }),
     },
   );
 }

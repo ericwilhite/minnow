@@ -815,12 +815,25 @@ export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
 } as const;
 
 /**
+ * #87 r15 (lead's ruling 8 on the r14 review, P3-5): `CREATE TABLE t (a, b) AS …` names the
+ * created columns in PostgreSQL (the list may be shorter than the query's columns). next/'s front
+ * end does not parse the list yet and refuses it 0A000 (engine/query.ts `parseCreateTable`),
+ * never a syntax error. Filed.
+ */
+export const CTAS_COLUMN_NAME_LIST = {
+  id: "ctas-column-name-list",
+  ruling: "lead 2026-12-03 (#87 r15 ruling 8): declared 0A000, never 42601; filed",
+  authority: "PostgreSQL sql-createtableas: column_name list",
+} as const;
+
+/**
  * KNOWN BUG, on main too (#87 r8 review P3; filed unowned by the lead's #87 r9 ruling 6): the
  * common type of varchar(n) beside a value, or of two bounded text types, is named `text`
- * (lower/coerce.ts `matchTypes` takes the base type) where PostgreSQL says `character varying`
- * (and bpchar for two CHAR lengths); so is lag or first_value of a varchar(n) column (#87 r10).
- * The values are the same. CREATE TABLE AS of such a column is refused
- * (CTAS_TYPE_NEXT_CANNOT_CREATE).
+ * (lower/coerce.ts `matchTypes` takes the base type) where PostgreSQL says `character varying`;
+ * so is lag or first_value of a varchar(n) column (#87 r10). The values are the same.
+ * CREATE TABLE AS and a view of such a column are refused (CTAS_TYPE_NEXT_CANNOT_CREATE; #87 r15
+ * ruling 8). Two CHAR lengths are bpchar to PostgreSQL and refused, not named text
+ * (CHAR_BESIDE_A_VALUE_IS_REFUSED; #87 r14 review P1-C).
  */
 export const BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT = {
   id: "bounded-text-common-type-renders-text",

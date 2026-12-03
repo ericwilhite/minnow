@@ -6,6 +6,7 @@ import type { CatalogView } from "../access/catalog.js";
  * DECISIONS.md C5: a numeric column without its declared width is a lowering bug, never int64 or
  * float64 by accident.
  */
+import { rewriteSource } from "../../engine/json-call-sources.js";
 import type { CompiledStatement } from "../../engine/query.js";
 import {
   physicalTypeOf,
@@ -14,6 +15,13 @@ import {
   type SqlTypeDescriptor,
 } from "../types.js";
 import { PlanningError, unsupported } from "./errors.js";
+
+/**
+ * The declared name of a `varchar` column without a length: PostgreSQL's character varying,
+ * stored as text, which CREATE TABLE AS and a view cannot create (lower/from.ts leaves it off the
+ * allow-list; #87 r15 ruling 6).
+ */
+export const VARCHAR = "character varying";
 
 /** A column definition as CREATE TABLE and ALTER TABLE ADD COLUMN compile it. */
 export type FrontEndColumn = Extract<
@@ -43,7 +51,11 @@ export function declaredColumnType(
     ...(column.sqlDomain === undefined ? {} : { sqlDomain: column.sqlDomain }),
     ...(column.withoutTimeZone === true ? { withoutTimeZone: true as const } : {}),
     ...(column.enumValues === undefined ? {} : { enumValues: column.enumValues }),
-    ...(column.declaredTypeName === undefined ? {} : { declaredTypeName: column.declaredTypeName }),
+    ...(column.declaredTypeName !== undefined
+      ? { declaredTypeName: column.declaredTypeName }
+      : rewriteSource(column) === 6 /* varchar */
+        ? { declaredTypeName: VARCHAR }
+        : {}),
     ...(column.declaredLength === undefined ? {} : { declaredLength: column.declaredLength }),
   };
   requireDeclaredWidths(declared, context);
