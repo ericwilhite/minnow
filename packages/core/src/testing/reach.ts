@@ -12940,6 +12940,69 @@ export const COMMON_TYPE_MODIFIER_REACH = [
 ] as const;
 
 /**
+ * The common-type generator's expression trees (next/testing/common-type-modifier-pglite.test.ts,
+ * #87 r12 ruling 3): every shape, wrapper and node kind; each fold dimension the r10 review found
+ * (a strict call over NULL, a boolean constant in WHEN, a parameter under an operator, a constant
+ * pulled up from each source); and each outcome: matched (including a CTAS that keeps a modifier
+ * its analysis drops), refused as the fold class, refused by the executor. A statement PostgreSQL
+ * refuses is drawn rarely (a cast that overflows) and is not a declared state.
+ */
+export const COMMON_TYPE_MODIFIER_TREE_REACH = [
+  "plain",
+  "aggregate",
+  "ordered-set aggregate",
+  "window",
+  "grouping sets",
+  "derived table",
+  "CTE",
+  "VALUES",
+  "query",
+  "view",
+  "CREATE TABLE AS",
+  "CREATE TABLE AS WITH NO DATA",
+  "op",
+  "unary",
+  "cast",
+  "round",
+  "nullif",
+  "coalesce",
+  "case",
+  "simple case",
+  "correlated subquery",
+  "uncorrelated subquery",
+  "strict call over NULL",
+  "parameter under an operator",
+  "boolean constant in WHEN",
+  "comparison with NULL in WHEN",
+  "constant pulled up from a subquery",
+  "constant pulled up from a CTE",
+  "constant pulled up from a VALUES",
+  "constant pulled up from a view",
+  "$1 bound to NULL",
+  "a tree four levels deep",
+  "query, matched",
+  "view, matched",
+  "CREATE TABLE AS, matched",
+  "CREATE TABLE AS WITH NO DATA, matched",
+  "plain, matched",
+  "aggregate, matched",
+  "ordered-set aggregate, matched",
+  "window, matched",
+  "grouping sets, matched",
+  "derived table, matched",
+  "CTE, matched",
+  "VALUES, matched",
+  "CTAS keeps a modifier its analysis drops, matched",
+  "CTAS creates numeric(4,2), matched",
+  "a later write refused by the column",
+  "CTAS refused as the fold class",
+  "CTAS refused where PostgreSQL's fold keeps a modifier",
+  "unary over a kept fold, CTAS",
+  "CASE over a NULL parameter's fold, CTAS",
+  "executor refusal",
+] as const;
+
+/**
  * CREATE TABLE AS through the owner against PostgreSQL (next/testing/ctas-pglite.test.ts): each
  * transaction mode, data clause, existing target and fault reached with an outcome compared.
  */

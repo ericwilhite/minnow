@@ -130,6 +130,47 @@ describe("DDL", () => {
     });
   });
 
+  it("refuses a foreign key whose column type differs from its key's as PostgreSQL, never XX000", () => {
+    const { run } = database(
+      "CREATE TABLE p (id INT PRIMARY KEY, n42 NUMERIC(4,2) UNIQUE, v3 VARCHAR(3) UNIQUE, tx TEXT UNIQUE, b BIGINT UNIQUE)",
+    );
+    const code = (sql: string) => {
+      try {
+        run(sql);
+        return "ok";
+      } catch (error) {
+        return error instanceof PlanningError ? error.sqlState : String(error);
+      }
+    };
+    // PostgreSQL 18 (ATAddForeignKeyConstraint): no equality between the types is 42804.
+    for (const [child, key] of [
+      ["TEXT", "id"],
+      ["NUMERIC", "id"],
+      ["INT", "tx"],
+    ] as const)
+      expect(code(`CREATE TABLE ch (x ${child} REFERENCES p (${key}))`), `${child} → ${key}`).toBe(
+        "42804",
+      );
+    // PostgreSQL creates these; next/ compares one physical type per key column: 0A000
+    // (divergences.ts FOREIGN_KEY_TYPE_NEXT_CANNOT_COMPARE).
+    for (const [child, key] of [
+      ["BIGINT", "id"],
+      ["SMALLINT", "id"],
+      ["INT", "b"],
+      ["NUMERIC", "n42"],
+      ["NUMERIC(6,2)", "n42"],
+      ["TEXT", "v3"],
+      ["VARCHAR(5)", "v3"],
+      ["VARCHAR(3)", "tx"],
+    ] as const)
+      expect(code(`CREATE TABLE ch (x ${child} REFERENCES p (${key}))`), `${child} → ${key}`).toBe(
+        "0A000",
+      );
+    expect(code("CREATE TABLE ch (x INT REFERENCES p (id))")).toBe("ok");
+    expect(code("CREATE TABLE s (id INT PRIMARY KEY, up TEXT REFERENCES s (id))")).toBe("42804");
+    expect(code("CREATE TABLE s (id INT PRIMARY KEY, up BIGINT REFERENCES s (id))")).toBe("0A000");
+  });
+
   it("lowers owned identity and named enum declarations (R17.7)", () => {
     const { catalog } = database(
       "CREATE TYPE mood AS ENUM ('sad', 'ok')",

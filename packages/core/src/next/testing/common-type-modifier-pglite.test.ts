@@ -37,7 +37,11 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
-import { COMMON_TYPE_MODIFIER_REACH, createReach } from "../../testing/reach.js";
+import {
+  COMMON_TYPE_MODIFIER_REACH,
+  COMMON_TYPE_MODIFIER_TREE_REACH,
+  createReach,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { ProtocolClient } from "../owner/client.js";
 import {
@@ -389,6 +393,726 @@ for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
         if (!pg.outcome.ok && pg.outcome.code === "42P16") reach.reach("a record column, 42P16");
       }),
       { seed, numRuns: 160 },
+    );
+    reach.assertReached();
+  });
+
+// ---- Expression trees (#87 r12 ruling 3) ----
+//
+// A numeric(4,2) column composed recursively: operators, unary `+`/`-`, casts, round, NULLIF,
+// COALESCE, searched and simple CASE (predicates with AND/OR/NOT and boolean or NULL constants),
+// correlated and uncorrelated scalar subqueries, with `$1`, NULL, NULL::numeric and a constant
+// pulled up from a subquery, CTE, VALUES list or view as leaves; under a plain select, a plain or
+// ordered-set aggregate, a window function, grouping sets, a derived table, a CTE or a VALUES
+// list; through a query, a view, CREATE TABLE AS and WITH NO DATA.
+//
+// Law: next/ answers as PostgreSQL does (the type, `format_type` of the created column or of the
+// analysis, the rows and each later INSERT), or refuses with 0A000 as a declared class, never
+// with a table of another type (lead's #87 r12 ruling 3: a composed class next/ cannot match is
+// refused, not emulated):
+// - "fold": CREATE TABLE AS of a column whose type PostgreSQL's planner may fold
+//   (CTAS_TYPE_NEXT_CANNOT_CREATE), for CREATE TABLE AS with data only, since WITH NO DATA,
+//   a query and a view are typed by the analysis;
+// - "executor": a plan next/'s executor does not run yet (an init plan in a view), any wrapper.
+
+type TreeLeaf = "n42" | "n" | "1.005" | "123.45" | "NULL" | "NULL::numeric" | "$1" | "src.k";
+type Pred =
+  | { readonly k: "atom"; readonly sql: string }
+  | { readonly k: "and" | "or"; readonly l: Pred; readonly r: Pred }
+  | { readonly k: "not"; readonly a: Pred };
+type Tree =
+  | { readonly k: "leaf"; readonly v: TreeLeaf }
+  | { readonly k: "op"; readonly op: "+" | "-" | "*"; readonly l: Tree; readonly r: Tree }
+  | { readonly k: "unary"; readonly op: "+" | "-"; readonly a: Tree; readonly wrapped?: true }
+  | { readonly k: "cast"; readonly to: string; readonly a: Tree }
+  | { readonly k: "round"; readonly a: Tree; readonly digits: "2" | "NULL" }
+  | { readonly k: "nullif"; readonly a: Tree; readonly b: Tree }
+  | { readonly k: "coalesce"; readonly args: readonly Tree[] }
+  | {
+      readonly k: "case";
+      /** A simple CASE's test value (`CASE id WHEN v`), or null for a searched CASE. */
+      readonly simple: "1" | "NULL" | null;
+      readonly when: Pred;
+      readonly then: Tree;
+      readonly otherwise: Tree | null;
+      /** Drawn by `wrappedKeeperArb`: a keeper beside NULL or `$1` under an unfollowed WHEN. */
+      readonly wrapped?: true;
+    }
+  | { readonly k: "sub"; readonly correlated: boolean; readonly a: Tree };
+
+interface TreeContext {
+  readonly columns: boolean;
+  readonly pulled: boolean;
+  readonly param: boolean;
+  readonly subqueries: boolean;
+}
+
+const PRED_ATOMS = ["id = 1", "id = 2", "id = NULL", "id > NULL", "id IN (NULL)", "id IS NULL"];
+const BOOL_CONSTANTS = ["true", "false", "NULL"];
+const predArb = (columns: boolean): fc.Arbitrary<Pred> => {
+  const atom = fc
+    .constantFrom(...(columns ? [...PRED_ATOMS, ...BOOL_CONSTANTS] : BOOL_CONSTANTS))
+    .map((sql): Pred => ({ k: "atom", sql }));
+  return fc.oneof(
+    { arbitrary: atom, weight: 3 },
+    fc
+      .tuple(fc.constantFrom("and" as const, "or" as const), atom, atom)
+      .map(([k, l, r]): Pred => ({ k, l, r })),
+    atom.map((a): Pred => ({ k: "not", a })),
+  );
+};
+
+const treeCache = new Map<string, fc.Arbitrary<Tree>>();
+function leafArb(ctx: TreeContext, typed: boolean): fc.Arbitrary<Tree> {
+  const leaves: TreeLeaf[] = typed
+    ? [
+        ...(ctx.columns ? (["n42", "n42", "n"] as const) : []),
+        "1.005",
+        "123.45",
+        "NULL::numeric",
+        ...(ctx.pulled ? (["src.k", "src.k"] as const) : []),
+      ]
+    : ["NULL", ...(ctx.param ? (["$1"] as const) : [])];
+  return fc.constantFrom(...leaves).map((v): Tree => ({ k: "leaf", v }));
+}
+/** Any value: a typed one, or an untyped NULL or `$1` (only beside a typed value). */
+const anyArb = (depth: number, ctx: TreeContext): fc.Arbitrary<Tree> =>
+  fc.oneof({ arbitrary: typedArb(depth, ctx), weight: 3 }, leafArb(ctx, false));
+/** A typed value and any value, in either order (PostgreSQL resolves unknown beside a type). */
+const pairArb = (depth: number, ctx: TreeContext) =>
+  fc
+    .tuple(typedArb(depth, ctx), anyArb(depth, ctx), fc.boolean())
+    .map(([t, a, swap]) => (swap ? ([a, t] as const) : ([t, a] as const)));
+/** A numeric value whose type PostgreSQL resolves without context. */
+function typedArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
+  const key = `${String(depth)} ${JSON.stringify(ctx)}`;
+  const cached = treeCache.get(key);
+  if (cached !== undefined) return cached;
+  if (depth === 0) {
+    const leaf = leafArb(ctx, true);
+    treeCache.set(key, leaf);
+    return leaf;
+  }
+  const d = depth - 1;
+  const inner: TreeContext = { columns: true, pulled: false, param: ctx.param, subqueries: false };
+  const arb: fc.Arbitrary<Tree> = fc.oneof(
+    { arbitrary: leafArb(ctx, true), weight: 3 },
+    {
+      arbitrary: fc
+        .tuple(fc.constantFrom("+" as const, "-" as const, "*" as const), pairArb(d, ctx))
+        .map(([op, [l, r]]): Tree => ({ k: "op", op, l, r })),
+      weight: 2,
+    },
+    fc
+      .tuple(
+        fc.constantFrom("+" as const, "-" as const),
+        ctx.columns ? fc.oneof(typedArb(d, ctx), keeperArb(d, ctx)) : typedArb(d, ctx),
+      )
+      .map(([op, a]): Tree => ({ k: "unary", op, a })),
+    // A fold that keeps the column, anywhere a typed value goes: under an operator, a unary
+    // `+`, a cast or a CASE whose own fold next/ may not follow.
+    ...(ctx.columns ? [{ arbitrary: keeperArb(d, ctx), weight: 2 }] : []),
+    {
+      arbitrary: fc
+        .tuple(fc.constantFrom("numeric", "numeric(4,2)", "numeric(6,2)"), anyArb(d, ctx))
+        .map(([to, a]): Tree => ({ k: "cast", to, a })),
+      weight: 2,
+    },
+    fc
+      .tuple(typedArb(d, ctx), fc.constantFrom("2" as const, "NULL" as const))
+      .map(([a, digits]): Tree => ({ k: "round", a, digits })),
+    pairArb(d, ctx).map(([a, b]): Tree => ({ k: "nullif", a, b })),
+    fc
+      .tuple(typedArb(d, ctx), fc.array(anyArb(d, ctx), { minLength: 1, maxLength: 2 }), fc.nat())
+      .map(([t, rest, at]): Tree => {
+        const args = [...rest];
+        args.splice(at % (rest.length + 1), 0, t);
+        return { k: "coalesce", args };
+      }),
+    fc
+      .tuple(
+        ctx.columns ? fc.constantFrom(null, "1" as const, "NULL" as const) : fc.constant(null),
+        predArb(ctx.columns),
+        pairArb(d, ctx),
+        fc.boolean(),
+      )
+      .map(([simple, when, [a, b], noElse]): Tree =>
+        // Without ELSE the THEN must carry the type (a lone untyped THEN is text).
+        noElse && a.k === "leaf" && (a.v === "NULL" || a.v === "$1")
+          ? { k: "case", simple, when, then: b, otherwise: null }
+          : { k: "case", simple, when, then: a, otherwise: noElse ? null : b },
+      ),
+    ...(ctx.subqueries && ctx.columns
+      ? [
+          fc
+            .tuple(fc.boolean(), typedArb(d, inner))
+            .map(([correlated, a]): Tree => ({ k: "sub", correlated, a })),
+        ]
+      : []),
+  );
+  treeCache.set(key, arb);
+  return arb;
+}
+
+const atom = (sql: string): Pred => ({ k: "atom", sql });
+/** A condition PostgreSQL's planner folds to true, or to false or NULL. */
+const TRUE_PREDS = [atom("true"), { k: "or", l: atom("id IS NULL"), r: atom("true") } as Pred];
+const FALSE_PREDS = [
+  atom("false"),
+  atom("NULL"),
+  atom("id = NULL"),
+  atom("id IN (NULL)"),
+  { k: "and", l: atom("id = 1"), r: atom("false") } as Pred,
+];
+/**
+ * A value PostgreSQL's planner folds to a NULL constant: NULL, a strict call over one, a CASE
+ * whose WHEN folds false, a pulled-up NULL, a `$1` (NULL when bound so).
+ */
+function nullishArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
+  const leaves = fc.constantFrom<TreeLeaf>(
+    "NULL",
+    "NULL::numeric",
+    "NULL",
+    "NULL::numeric",
+    ...(ctx.param ? (["$1"] as const) : []),
+    ...(ctx.pulled ? (["src.k"] as const) : []),
+  );
+  const leaf = leaves.map((v): Tree => ({ k: "leaf", v }));
+  if (depth === 0) return leaf;
+  const d = depth - 1;
+  const typedNull: Tree = { k: "leaf", v: "NULL::numeric" };
+  return fc.oneof(
+    { arbitrary: leaf, weight: 2 },
+    fc
+      .tuple(fc.constantFrom("+" as const, "*" as const), typedArb(d, ctx), nullishArb(d, ctx))
+      .map(([op, l, r]): Tree => ({ k: "op", op, l, r })),
+    typedArb(d, ctx).map((a): Tree => ({ k: "round", a, digits: "NULL" })),
+    fc
+      .tuple(fc.constantFrom(...FALSE_PREDS), typedArb(d, ctx))
+      .map(([when, then]): Tree => ({ k: "case", simple: null, when, then, otherwise: null })),
+    nullishArb(d, ctx).map((a): Tree => ({ k: "cast", to: "numeric", a })),
+    nullishArb(d, ctx).map((a): Tree => ({ k: "coalesce", args: [a, typedNull] })),
+  );
+}
+/** A value PostgreSQL's planner folds to the numeric(4,2) column itself. */
+const keeperCache = new Map<string, fc.Arbitrary<Tree>>();
+function keeperArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
+  const key = `${String(depth)} ${JSON.stringify(ctx)}`;
+  const cached = keeperCache.get(key);
+  if (cached !== undefined) return cached;
+  const arb = keeperArbOf(depth, ctx);
+  keeperCache.set(key, arb);
+  return arb;
+}
+function keeperArbOf(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
+  const column: Tree = { k: "leaf", v: "n42" };
+  if (depth === 0) return fc.constant(column);
+  const d = depth - 1;
+  // Mostly the folds next/ follows (a bare NULL, a bare true or false), so that CTAS matches a
+  // kept modifier as well as refusing the others as a class.
+  const dropped = fc.oneof(
+    {
+      arbitrary: fc
+        .constantFrom<TreeLeaf>("NULL", "NULL::numeric", ...(ctx.param ? (["$1"] as const) : []))
+        .map((v): Tree => ({ k: "leaf", v })),
+      weight: 2,
+    },
+    nullishArb(d, ctx),
+  );
+
+  const truePred = fc.oneof(
+    { arbitrary: fc.constant(atom("true")), weight: 2 },
+    fc.constantFrom(...TRUE_PREDS),
+  );
+  const falsePred = fc.oneof(
+    { arbitrary: fc.constant(atom("false")), weight: 2 },
+    fc.constantFrom(...FALSE_PREDS),
+  );
+  const inner: TreeContext = { columns: true, pulled: false, param: ctx.param, subqueries: false };
+  return fc.oneof(
+    fc.constant(column),
+    {
+      arbitrary: fc
+        .tuple(keeperArb(d, ctx), dropped, fc.boolean())
+        .map(([k, n, first]): Tree => ({ k: "coalesce", args: first ? [k, n] : [n, k] })),
+      weight: 3,
+    },
+    {
+      arbitrary: fc
+        .tuple(truePred, keeperArb(d, ctx), anyArb(d, ctx))
+        .map(([when, then, otherwise]): Tree => ({
+          k: "case",
+          simple: null,
+          when,
+          then,
+          otherwise,
+        })),
+      weight: 2,
+    },
+    {
+      arbitrary: fc
+        .tuple(falsePred, anyArb(d, ctx), keeperArb(d, ctx))
+        .map(([when, then, otherwise]): Tree => ({
+          k: "case",
+          simple: null,
+          when,
+          then,
+          otherwise,
+        })),
+      weight: 2,
+    },
+    keeperArb(d, ctx).map((a): Tree => ({ k: "cast", to: "numeric(4,2)", a })),
+    ...(ctx.subqueries
+      ? [
+          fc
+            .tuple(fc.boolean(), keeperArb(d, inner))
+            .map(([correlated, a]): Tree => ({ k: "sub", correlated, a })),
+        ]
+      : []),
+  );
+}
+
+/**
+ * A keeper under one node: a unary `+` or `-` (a call: its type has no modifier), or a CASE
+ * whose WHEN folds in a way next/ does not follow, beside NULL or `$1` (any value may be kept,
+ * so its type depends on every value's).
+ */
+function wrappedKeeperArb(depth: number, ctx: TreeContext): fc.Arbitrary<Tree> {
+  const unfollowed = fc.constantFrom(
+    { k: "and", l: atom("id = 1"), r: atom("false") } as Pred,
+    { k: "or", l: atom("id IS NULL"), r: atom("true") } as Pred,
+    atom("id = NULL"),
+    atom("id = 1"),
+  );
+  const beside = leafArb(ctx, false);
+  const kept = fc.oneof(keeperArb(depth, ctx), followedKeeperArb(depth));
+  // `COALESCE($1, …)`: its type depends on whether $1 is NULL, so the CASE's does too.
+  const keeperSide = ctx.param
+    ? fc.oneof(kept, {
+        arbitrary: kept.map((k): Tree => ({ k: "coalesce", args: [{ k: "leaf", v: "$1" }, k] })),
+        weight: 2,
+      })
+    : kept;
+  return fc.oneof(
+    fc
+      .tuple(fc.constantFrom("+" as const, "-" as const), kept)
+      .map(([op, a]): Tree => ({ k: "unary", op, a, wrapped: true })),
+    {
+      arbitrary: fc
+        .tuple(unfollowed, beside, keeperSide, fc.boolean())
+        .map(([when, other, keeper, first]): Tree =>
+          first
+            ? { k: "case", simple: null, when, then: keeper, otherwise: other, wrapped: true }
+            : { k: "case", simple: null, when, then: other, otherwise: keeper, wrapped: true },
+        ),
+      weight: 2,
+    },
+  );
+}
+
+/**
+ * A fold next/ follows to the column: COALESCE beside a bare NULL, a CASE whose WHEN is a bare
+ * true or false. PostgreSQL's plan keeps numeric(4,2) where its analysis says numeric.
+ */
+function followedKeeperArb(depth: number): fc.Arbitrary<Tree> {
+  const column: Tree = { k: "leaf", v: "n42" };
+  const nulls = fc.constantFrom<Tree>({ k: "leaf", v: "NULL" }, { k: "leaf", v: "NULL::numeric" });
+  const inner = depth === 0 ? fc.constant(column) : followedKeeperArb(depth - 1);
+  return fc.oneof(
+    fc
+      .tuple(inner, nulls, fc.boolean())
+      .map(([k, n, first]): Tree => ({ k: "coalesce", args: first ? [k, n] : [n, k] })),
+    fc.tuple(inner, nulls).map(([then, otherwise]): Tree => ({
+      k: "case",
+      simple: null,
+      when: atom("true"),
+      then,
+      otherwise,
+    })),
+    fc.tuple(nulls, inner).map(([then, otherwise]): Tree => ({
+      k: "case",
+      simple: null,
+      when: atom("false"),
+      then,
+      otherwise,
+    })),
+  );
+}
+
+function predSql(p: Pred, alias: string): string {
+  if (p.k === "atom") return p.sql.replace(/^id\b/u, `${alias}.id`);
+  if (p.k === "not") return `NOT (${predSql(p.a, alias)})`;
+  return `(${predSql(p.l, alias)} ${p.k.toUpperCase()} ${predSql(p.r, alias)})`;
+}
+function treeSql(t: Tree, alias: string): string {
+  switch (t.k) {
+    case "leaf":
+      return t.v === "n42" || t.v === "n" ? `${alias}.${t.v}` : t.v;
+    case "op":
+      return `(${treeSql(t.l, alias)} ${t.op} ${treeSql(t.r, alias)})`;
+    case "unary":
+      return `(${t.op}${treeSql(t.a, alias)})`;
+    case "cast":
+      return `CAST(${treeSql(t.a, alias)} AS ${t.to})`;
+    case "round":
+      return `round(${treeSql(t.a, alias)}, ${t.digits})`;
+    case "nullif":
+      return `NULLIF(${treeSql(t.a, alias)}, ${treeSql(t.b, alias)})`;
+    case "coalesce":
+      return `COALESCE(${t.args.map((a) => treeSql(a, alias)).join(", ")})`;
+    case "case": {
+      const head =
+        t.simple === null
+          ? `CASE WHEN ${predSql(t.when, alias)}`
+          : `CASE ${alias}.id WHEN ${t.simple}`;
+      const otherwise = t.otherwise === null ? "" : ` ELSE ${treeSql(t.otherwise, alias)}`;
+      return `${head} THEN ${treeSql(t.then, alias)}${otherwise} END`;
+    }
+    case "sub":
+      return t.correlated
+        ? `(SELECT ${treeSql(t.a, "s")} FROM t s WHERE s.id = ${alias}.id)`
+        : `(SELECT ${treeSql(t.a, "s")} FROM t s ORDER BY s.id LIMIT 1)`;
+  }
+}
+function nodes(t: Tree): Tree[] {
+  const children =
+    t.k === "leaf"
+      ? []
+      : t.k === "op"
+        ? [t.l, t.r]
+        : t.k === "nullif"
+          ? [t.a, t.b]
+          : t.k === "coalesce"
+            ? t.args
+            : t.k === "case"
+              ? [t.then, ...(t.otherwise === null ? [] : [t.otherwise])]
+              : [t.a];
+  return [t, ...children.flatMap(nodes)];
+}
+const depthOf = (t: Tree): number => 1 + Math.max(0, ...nodes(t).slice(1).map(depthOf));
+const predAtoms = (p: Pred): string[] =>
+  p.k === "atom"
+    ? [p.sql]
+    : p.k === "not"
+      ? predAtoms(p.a)
+      : [...predAtoms(p.l), ...predAtoms(p.r)];
+const isLeaf = (t: Tree, ...v: TreeLeaf[]) => t.k === "leaf" && v.includes(t.v);
+
+const SHAPES = [
+  "plain",
+  "aggregate",
+  "ordered-set aggregate",
+  "window",
+  "grouping sets",
+  "derived table",
+  "CTE",
+  "VALUES",
+] as const;
+type Shape = (typeof SHAPES)[number];
+const SOURCES = ["subquery", "CTE", "VALUES", "view"] as const;
+const WRAPPERS = ["query", "view", CTAS, NO_DATA] as const;
+
+const contextOf = (shape: Shape, wrapper: string): TreeContext => ({
+  columns: shape !== "VALUES",
+  pulled: shape !== "grouping sets" && shape !== "VALUES",
+  // A view cannot have parameters (PostgreSQL 08P01).
+  param: wrapper !== "view",
+  subqueries: ["plain", "window", "derived table", "CTE"].includes(shape),
+});
+const treeCaseArb = fc
+  .record({
+    // CREATE TABLE AS with data and the plain and grouped shapes are where a fold keeps the
+    // modifier: drawn more often.
+    wrapper: fc.oneof(fc.constantFrom(...WRAPPERS), fc.constant(CTAS)),
+    shape: fc.oneof(
+      { arbitrary: fc.constantFrom(...SHAPES), weight: 4 },
+      fc.constantFrom("plain" as const, "grouping sets" as const),
+    ),
+    source: fc.constantFrom(...SOURCES),
+    /** The pulled-up constant: NULL (dropped by a fold) or a value. */
+    k: fc.constantFrom("NULL::numeric", "1.005"),
+    fn: fc.nat({ max: 2 }),
+    nullParameter: fc.boolean(),
+    stored: fc.boolean(),
+  })
+  .chain((c) => {
+    const ctx = contextOf(c.shape, c.wrapper);
+    // Most trees are drawn to fold to the column, alone or under one node whose type depends on
+    // it, so a CTAS that keeps its modifier is reached (a random tree almost always passes
+    // through an operator, which drops it).
+    const top = ctx.columns
+      ? fc.oneof(
+          { arbitrary: typedArb(3, ctx), weight: 2 },
+          { arbitrary: keeperArb(3, ctx), weight: 2 },
+          { arbitrary: wrappedKeeperArb(1, ctx), weight: 3 },
+          { arbitrary: followedKeeperArb(1), weight: 2 },
+        )
+      : typedArb(3, ctx);
+    return fc.tuple(top, typedArb(2, ctx)).map(([tree, second]) => ({ ...c, tree, second }));
+  });
+type TreeCase = typeof treeCaseArb extends fc.Arbitrary<infer T> ? T : never;
+
+const treesOf = (c: TreeCase) => (c.shape === "VALUES" ? [c.tree, c.second] : [c.tree]);
+const allNodes = (c: TreeCase) => treesOf(c).flatMap(nodes);
+const usesParam = (c: TreeCase) => allNodes(c).some((n) => isLeaf(n, "$1"));
+const usesSource = (c: TreeCase) => allNodes(c).some((n) => isLeaf(n, "src.k"));
+const treeParams = (c: TreeCase) => (usesParam(c) ? [c.nullParameter ? null : "1.005"] : []);
+
+function treeQuery(c: TreeCase): string {
+  const e = treeSql(c.tree, "t");
+  const withs: string[] = [];
+  let from = "t";
+  if (usesSource(c)) {
+    if (c.source === "subquery") from = `t, (SELECT ${c.k} AS k) src`;
+    else if (c.source === "VALUES") from = `t, (VALUES (${c.k})) src(k)`;
+    else {
+      if (c.source === "CTE") withs.push(`src AS (SELECT ${c.k} AS k)`);
+      from = "t, src";
+    }
+  }
+  const fn = (names: readonly string[]) => names[c.fn % names.length] ?? "";
+  let body: string;
+  switch (c.shape) {
+    case "plain":
+      body = `SELECT ${e} AS x FROM ${from}`;
+      break;
+    case "aggregate":
+      body = `SELECT ${fn(["max", "min", "sum"])}(${e}) AS x FROM ${from}`;
+      break;
+    case "ordered-set aggregate":
+      body = `SELECT ${fn(["mode()", "percentile_disc(0.5)"])} WITHIN GROUP (ORDER BY ${e}) AS x FROM ${from}`;
+      break;
+    case "window":
+      body = `SELECT ${fn(["lag", "first_value"])}(${e}) OVER (ORDER BY t.id) AS x FROM ${from}`;
+      break;
+    case "grouping sets":
+      // `t.id` beside it: a select list that names no grouping column gets an extra row on main
+      // too (GROUPING_SETS_UNKEYED_SELECT_EXTRA_ROW, reported to the lead), not a type question.
+      body = `SELECT ${e} AS x, t.id AS g FROM t GROUP BY GROUPING SETS ((t.id, t.n42, t.n), ())`;
+      break;
+    case "derived table":
+      body = `SELECT x FROM (SELECT ${e} AS x FROM ${from}) q`;
+      break;
+    case "CTE":
+      withs.push(`q AS (SELECT ${e} AS x FROM ${from})`);
+      body = "SELECT x FROM q";
+      break;
+    case "VALUES":
+      body = `SELECT x FROM (VALUES (${e}), (${treeSql(c.second, "t")})) v(x)`;
+      break;
+  }
+  return withs.length === 0 ? body : `WITH ${withs.join(", ")} ${body}`;
+}
+const treeStatement = (c: TreeCase) =>
+  c.wrapper === "query"
+    ? READ(`(${treeQuery(c)}) r`)
+    : c.wrapper === "view"
+      ? `CREATE VIEW w AS ${treeQuery(c)}`
+      : `CREATE TABLE w AS ${treeQuery(c)}${c.wrapper === NO_DATA ? " WITH NO DATA" : ""}`;
+const treeSource = (c: TreeCase) => [
+  "CREATE TABLE t (id INT, n42 NUMERIC(4,2), n NUMERIC)",
+  `INSERT INTO t VALUES (1, ${c.stored ? "1.25" : "NULL"}, 2.5), (2, NULL, NULL)`,
+  ...(usesSource(c) && c.source === "view" ? [`CREATE VIEW src AS SELECT ${c.k} AS k`] : []),
+];
+const treeLater = (c: TreeCase) =>
+  c.wrapper === CTAS || c.wrapper === NO_DATA
+    ? LATER["NUMERIC(4,2)"].map((value) => `INSERT INTO w (x) VALUES (${value})`)
+    : [];
+
+/** PostgreSQL's outcome for a tree, as `postgres` gives it for a form. */
+async function postgresTree(c: TreeCase): Promise<{ outcome: Outcome; analysed: string | null }> {
+  const pg = new PGlite();
+  const formatOf = async (relation: string) =>
+    (
+      await pg.query<{ type: string }>(
+        `SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = '${relation}'::regclass AND attname = 'x'`,
+      )
+    ).rows[0]?.type ?? "?";
+  try {
+    for (const sql of treeSource(c)) await pg.exec(sql);
+    let analysed: string | null = null;
+    try {
+      // `$1` and an untyped literal are both UNKNOWN to the analysis.
+      await pg.exec(`CREATE VIEW analysed AS ${treeQuery(c).replaceAll("$1", "'1.005'")}`);
+      analysed = await formatOf("analysed");
+    } catch {
+      analysed = null;
+    }
+    try {
+      const ran = await pg.query<{ v: string | null }>(treeStatement(c), treeParams(c));
+      const created = c.wrapper === CTAS || c.wrapper === NO_DATA;
+      const type = created ? await formatOf("w") : (analysed ?? "?");
+      const writes: string[] = [];
+      for (const sql of treeLater(c))
+        try {
+          await pg.exec(sql);
+          writes.push("ok");
+        } catch (error) {
+          writes.push((error as { code?: string }).code ?? String(error));
+        }
+      const rows = c.wrapper === "query" ? ran : await pg.query<{ v: string | null }>(READ("w"));
+      return {
+        outcome: { ok: true, type, rows: JSON.stringify(rows.rows.map((row) => row.v)), writes },
+        analysed,
+      };
+    } catch (error) {
+      return {
+        outcome: { ok: false, code: (error as { code?: string }).code ?? String(error) },
+        analysed,
+      };
+    }
+  } finally {
+    await pg.close();
+  }
+}
+
+/** next/'s outcome for a tree, sent as text; a refusal keeps its message for its class. */
+async function minnowTree(c: TreeCase): Promise<Outcome & { readonly message?: string }> {
+  const db = await setup();
+  try {
+    for (const sql of treeSource(c)) await db.client.query(sql);
+    const refused = (error: unknown) => ({
+      ok: false as const,
+      code: codeOf(error),
+      message: String((error as { message?: unknown }).message),
+    });
+    let result: Awaited<ReturnType<ProtocolClient["query"]>>;
+    try {
+      result = await db.client.query(treeStatement(c), treeParams(c));
+    } catch (error) {
+      return refused(error);
+    }
+    const writes: string[] = [];
+    for (const sql of treeLater(c))
+      try {
+        await db.client.query(sql);
+        writes.push("ok");
+      } catch (error) {
+        writes.push(codeOf(error));
+      }
+    try {
+      if (c.wrapper !== "query") result = await db.client.query(READ("w"));
+    } catch (error) {
+      return refused(error);
+    }
+    return {
+      ok: true,
+      type: result.columns[1]?.sqlType ?? "?",
+      rows: JSON.stringify(result.rows().map((row) => row[0])),
+      writes,
+    };
+  } finally {
+    await db.close();
+  }
+}
+
+/** The declared class of a next/ 0A000 (see the law above), or null for an undeclared one. */
+function refusalClass(message: string): "fold" | "executor" | null {
+  if (message.startsWith("Not supported yet (columnType): CREATE TABLE AS of a column whose type"))
+    return "fold";
+  if (message.startsWith("The executor does not support ")) return "executor";
+  return null;
+}
+
+for (const seed of seedsFor("next-common-type-modifier-tree", [0xc0de3, 0xc0de4]))
+  it(`a tree over a column with a modifier is typed as PostgreSQL types it, or refused as a class (seed ${String(seed)})`, async () => {
+    const reach = createReach(
+      "common type with a modifier, trees",
+      COMMON_TYPE_MODIFIER_TREE_REACH,
+    );
+    await fc.assert(
+      fc.asyncProperty(treeCaseArb, async (c) => {
+        reach.beginHistory();
+        const label = `${treeStatement(c)} ${JSON.stringify(treeParams(c))}`;
+        const next = await minnowTree(c);
+        const { outcome: pg, analysed } = await postgresTree(c);
+        // A next/ refusal: PostgreSQL's own, or a declared class (fold for CTAS only).
+        const declared = (refusal: { code: string; message?: string }) => {
+          const cls = refusalClass(refusal.message ?? "");
+          return refusal.code === "0A000" &&
+            (cls === "executor" || (cls === "fold" && c.wrapper === CTAS))
+            ? cls
+            : null;
+        };
+        if (!next.ok) {
+          const cls = declared(next);
+          if (pg.ok || next.code !== pg.code)
+            expect(
+              cls,
+              `${label}: next/ refuses only as a declared class (${next.code} ${next.message ?? ""})`,
+            ).not.toBeNull();
+          if (cls !== null)
+            reach.reach(cls === "fold" ? "CTAS refused as the fold class" : "executor refusal");
+          if (cls === "fold" && pg.ok && pg.type !== analysed)
+            reach.reach("CTAS refused where PostgreSQL's fold keeps a modifier");
+        } else {
+          expect(pg.ok ? "ok" : pg.code, `${label}: PostgreSQL refuses, next/ does not`).toBe("ok");
+          expect(next, `${label}: as PostgreSQL`).toEqual(pg);
+          if (pg.ok) {
+            if ((c.wrapper === CTAS || c.wrapper === NO_DATA) && pg.type !== analysed)
+              reach.reach("CTAS keeps a modifier its analysis drops, matched");
+            if (c.wrapper === CTAS && pg.type === "numeric(4,2)")
+              reach.reach("CTAS creates numeric(4,2), matched");
+            if (pg.writes.includes("22003")) reach.reach("a later write refused by the column");
+          }
+          reach.reach(`${c.wrapper}, matched`);
+          reach.reach(`${c.shape}, matched`);
+        }
+        reach.reach(c.shape);
+        reach.reach(c.wrapper);
+        const all = allNodes(c);
+        for (const n of all) {
+          if (n.k === "sub")
+            reach.reach(n.correlated ? "correlated subquery" : "uncorrelated subquery");
+          else if (n.k !== "leaf")
+            reach.reach(n.k === "case" && n.simple !== null ? "simple case" : n.k);
+          if (
+            n.k === "op" &&
+            (isLeaf(n.l, "NULL", "NULL::numeric") || isLeaf(n.r, "NULL", "NULL::numeric"))
+          )
+            reach.reach("strict call over NULL");
+          if (n.k === "round" && n.digits === "NULL") reach.reach("strict call over NULL");
+          if (n.k === "op" && (isLeaf(n.l, "$1") || isLeaf(n.r, "$1")))
+            reach.reach("parameter under an operator");
+          if (
+            n.k === "case" &&
+            n.simple === null &&
+            predAtoms(n.when).some((a) => BOOL_CONSTANTS.includes(a))
+          )
+            reach.reach("boolean constant in WHEN");
+          if (
+            n.k === "case" &&
+            n.simple === null &&
+            predAtoms(n.when).some(
+              (a) => /NULL\)?$/u.test(a) && a.startsWith("id ") && a !== "id IS NULL",
+            )
+          )
+            reach.reach("comparison with NULL in WHEN");
+        }
+        if (usesSource(c)) reach.reach(`constant pulled up from a ${c.source}`);
+        // The two compositions whose type depends on a kept fold's own types (#87 r12 mutants:
+        // a unary `+` that kept the fold's planned type, a CASE that dropped `nonNull`).
+        const top = c.tree;
+        if (
+          c.wrapper === CTAS &&
+          top.k === "unary" &&
+          top.wrapped === true &&
+          top.a.k !== "leaf" &&
+          next.ok
+        )
+          reach.reach("unary over a kept fold, CTAS");
+        if (
+          c.wrapper === CTAS &&
+          top.k === "case" &&
+          top.wrapped === true &&
+          c.nullParameter &&
+          nodes(top).some((n) => n.k === "coalesce" && n.args.some((a) => isLeaf(a, "$1")))
+        )
+          reach.reach("CASE over a NULL parameter's fold, CTAS");
+        if (c.nullParameter && usesParam(c)) reach.reach("$1 bound to NULL");
+        if (depthOf(c.tree) >= 4) reach.reach("a tree four levels deep");
+      }),
+      { seed, numRuns: 150 },
     );
     reach.assertReached();
   });

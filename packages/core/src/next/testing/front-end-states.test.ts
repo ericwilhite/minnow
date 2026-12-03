@@ -80,6 +80,8 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "CREATE TABLE dup_fk(n INT REFERENCES a(id) ON DELETE CASCADE ON DELETE SET NULL)",
     "Multiple ON DELETE clauses are not allowed",
   ],
+  // #87 r12: an implicit row constructor in CREATE TABLE AS's select list, as ROW(…).
+  ["CREATE TABLE r AS SELECT (id, v) AS r FROM a", 'column "r" has pseudo-type record'],
   ["SELECT '[]'::json -> 1.5", "-> array positions are integers"],
   ["SELECT '{}'::json ->> true", "->> keys are member names or array positions"],
   ["SELECT * FROM missing", "SELECT * requires known columns for: "],

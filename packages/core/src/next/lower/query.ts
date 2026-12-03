@@ -11,11 +11,20 @@ import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import { isAggregateCall } from "../../engine/query.js";
+import { groupingNullSource } from "../../engine/json-call-sources.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
-import { canImplicitlyCast, coerce, pgTypesOf, settle, unmodified, type Typed } from "./coerce.js";
+import {
+  canImplicitlyCast,
+  coerce,
+  pgTypesOf,
+  settle,
+  type Planned,
+  unmodified,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
-import { nullLiteral } from "./literals.js";
+import { isNullLiteral, nullLiteral } from "./literals.js";
 import {
   asBool,
   lowerPredicate,
@@ -58,6 +67,8 @@ interface AggregateDraft {
   readonly type: PhysicalType;
   /** PostgreSQL's name for `type` where next/ has none (coerce.ts `Typed.analysed`). */
   readonly analysed?: "bpchar" | "varchar";
+  /** PostgreSQL's planned type where it is not `type` (coerce.ts `Typed.planned`). */
+  readonly planned?: Planned;
   readonly nullable: boolean;
   readonly big: boolean;
   readonly filter?: Typed;
@@ -250,7 +261,8 @@ function aggregateDraft(
           nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
         },
       ],
-      type: result,
+      // anyelement: the input's type without its modifier (#87 r9 ruling 4; #87 r10 review).
+      ...unmodified({ ...value, type: result }, true),
       nullable: true,
       big: fn !== "percentile_cont" && value.big,
     };
@@ -312,7 +324,9 @@ function aggregateDraft(
         args: [arg],
         distinct,
         orderBy: [],
-        ...unmodified({ ...arg, type }, false),
+        // A GROUPING SETS member's NULL for a grouping column keeps the column's type, as
+        // PostgreSQL's grouping column does (#87 r10 review).
+        ...(groupingNullSource(expression) ? { type } : unmodified({ ...arg, type }, false)),
         nullable: true,
         big: arg.big,
       };
@@ -350,12 +364,16 @@ function aggregateDraft(
       };
     }
     case "MINNOW_SINGLE_VALUE":
+      // A decorrelated scalar subquery's value: its PostgreSQL types are the subquery's planned
+      // ones, as a SubPlan's are (subselect.c build_subplan: get_first_col_type of the planned
+      // subquery's target list); a scalar sublink is never pulled up (#87 r12).
       return {
         fn: "single_value",
         args: [arg],
         distinct: false,
         orderBy: [],
         type,
+        ...pgTypesOf(arg),
         nullable: true,
         big: arg.big,
       };
@@ -457,6 +475,7 @@ class Grouping {
       nullable: draft.nullable,
       big: draft.big,
       ...(draft.analysed === undefined ? {} : { analysed: draft.analysed }),
+      ...(draft.planned === undefined ? {} : { planned: draft.planned }),
     };
   }
 
@@ -828,6 +847,9 @@ export function lowerBlock(
     ...(item.record ? { record: true as const } : {}),
     ...(item.composite ? { composite: true as const } : {}),
     ...pgTypesOf(item),
+    ...(item.expr.op === "literal" && (isNullLiteral(item.expr) || item.expr.type.kind === "bool")
+      ? { constant: true as const }
+      : {}),
     ...(item.collation === undefined ? {} : { collation: item.collation }),
   }));
   current = {

@@ -29,6 +29,8 @@ export interface RelColumn {
   readonly analysed?: Analysed;
   readonly planned?: Planned;
   readonly nonNull?: readonly number[];
+  /** A NULL or boolean constant the planner may pull up into a reader and fold (#87 r10 review). */
+  readonly constant?: true;
   readonly name: string;
   /** SQL display label; name remains the unique internal binding identity. */
   readonly label?: string;
@@ -148,7 +150,14 @@ export class PlanBuilder {
         output: [{ name: only.name, type: only.type, nullable: true }],
       },
     });
-    return { expr: { op: "param", slot, type: only.type }, nullable: true, big: only.big };
+    // PostgreSQL's types are the planned subquery's, as an InitPlan's are (subselect.c
+    // build_subplan: get_first_col_type; #87 r12).
+    return {
+      expr: { op: "param", slot, type: only.type },
+      nullable: true,
+      big: only.big,
+      ...pgTypesOf(only),
+    };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
   existsInitPlan(inner: LoweredRel): Typed {

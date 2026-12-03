@@ -121,6 +121,7 @@ export const FRONT_END_STATES: ReadonlyArray<readonly [RegExp, string]> = [
   [/^Window frame (bounds are reversed|end cannot precede frame start)$/u, "42P20"],
   [/^GROUPS frames require ORDER BY inside/u, "42P20"],
   [/^Ambiguous or missing column: /u, "42702"],
+  [/^column ".*" has pseudo-type record$/u, "42P16"],
   [
     /not supported|is only supported|are supported only|supports? only|cannot (use|contain|select)|^Unsupported /u,
     "0A000",

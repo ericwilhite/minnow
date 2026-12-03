@@ -2441,15 +2441,18 @@ function decorrelateGeneralScalar(
       reference: `${resultAlias}.${correlationValueAlias}`,
     },
   };
+  if (declaredTypesActive()) rememberRewrite(4 /* subplan */, result);
   // A LIMIT 0 or a positive OFFSET leaves the aggregate's one row out: the subquery is empty,
   // so its value is NULL (even for COUNT, whose value over no input rows is 0).
   if (kept === true) return result;
   if (kept === false) return { kind: "literal", value: null };
-  return {
+  const limited: Expression = {
     kind: "case",
     branches: [{ when: kept, then: result }],
     otherwise: { kind: "literal", value: null },
   };
+  if (declaredTypesActive()) rememberRewrite(4 /* subplan */, limited);
+  return limited;
 }
 
 /**

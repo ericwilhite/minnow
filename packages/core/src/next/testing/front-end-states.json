@@ -271,6 +271,11 @@
   },
   {
     "file": "query.ts",
+    "message": "column \"X\" has pseudo-type record",
+    "state": "42P16"
+  },
+  {
+    "file": "query.ts",
     "message": "X array positions are integers",
     "state": "42883"
   },

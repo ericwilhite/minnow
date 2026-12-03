@@ -128,13 +128,8 @@ export function pgTypes(
           type.maxLength === undefined &&
           type.fixed !== true &&
           typed.length > 0 &&
-          typed.every(
-            (input) =>
-              input.analysed === "varchar" ||
-              (input.expr.type.kind === "text" &&
-                input.expr.type.maxLength !== undefined &&
-                input.expr.type.fixed !== true),
-          )
+          varcharOf(typed[0]) &&
+          typed.every((input) => input.expr.type.kind === "text" && input.expr.type.fixed !== true)
         ? "varchar"
         : undefined;
   const analysis: Planned = analysed ?? type;
@@ -156,6 +151,21 @@ export function pgTypes(
     ...(samePlanned(planned, analysis) ? {} : { planned }),
     ...nonNullOf(kept.flatMap((index) => coerced[index] ?? [])),
   };
+}
+
+/**
+ * Whether a typed input is character varying to select_common_type, bounded or not. Text and
+ * varchar each cast implicitly to the other, so the common type is the first of them
+ * (`COALESCE(v3, tx)` is character varying, `COALESCE(tx, v3)` text; #87 r10 review).
+ */
+function varcharOf(input: Typed | undefined): boolean {
+  return (
+    input !== undefined &&
+    (input.analysed === "varchar" ||
+      (input.expr.type.kind === "text" &&
+        input.expr.type.maxLength !== undefined &&
+        input.expr.type.fixed !== true))
+  );
 }
 
 /**
