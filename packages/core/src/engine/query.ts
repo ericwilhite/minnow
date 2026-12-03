@@ -32,6 +32,8 @@ import {
   rememberRowObject,
   rememberRewrite,
   rememberUnaryPlus,
+  rememberGroupingNull,
+  rememberUnboundedVarchar,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -4629,7 +4631,7 @@ export function mapChildExpressions(
     return mapped;
   }
   if (expression.kind === "case") {
-    return {
+    const mapped: Expression = {
       ...expression,
       branches: expression.branches.map((branch) => ({
         when: map(branch.when),
@@ -4637,6 +4639,10 @@ export function mapChildExpressions(
       })),
       ...(expression.otherwise === undefined ? {} : { otherwise: map(expression.otherwise) }),
     };
+    // A decorrelated subquery's CASE keeps its mark (json-call-sources.ts `subplan`) through a
+    // view's expansion (#87 r10 review).
+    copyJsonCall(expression, mapped);
+    return mapped;
   }
   return expression;
 }
@@ -8565,6 +8571,11 @@ class Parser {
    * member that swallowed it would resolve the ordering against its own select list instead.
    */
   #compoundMember = false;
+  /**
+   * Set from CREATE TABLE … AS until its query's own select list parses (a CTE's list does not
+   * take it): a row constructor there is a column of pseudo-type record, PostgreSQL's 42P16.
+   */
+  #ctasOutputs = false;
 
   /** Set when the statement names CURRENT_DATE, CURRENT_TIMESTAMP, or LOCALTIME. */
   usesStatementDatetime = false;
@@ -8611,6 +8622,8 @@ class Parser {
     if (!this.#isKeyword("WITH")) return [];
     const declarations: CompiledQuery[] = [];
     this.#keyword("WITH");
+    const ctasOutputs = this.#ctasOutputs;
+    this.#ctasOutputs = false;
     let recursive = false;
     if (this.#isKeyword("RECURSIVE")) {
       this.#keyword("RECURSIVE");
@@ -8665,6 +8678,7 @@ class Parser {
       this.rowLockingCtes = outerCtes;
       if (!this.#punctuation(",")) break;
     }
+    this.#ctasOutputs = ctasOutputs;
     return declarations;
   }
 
@@ -8904,6 +8918,7 @@ class Parser {
     if (this.#isKeyword("AS")) {
       // T172: CREATE TABLE name AS SELECT ... takes its columns from the query's own schema.
       this.#keyword("AS");
+      this.#ctasOutputs = true;
       const query = this.#queryExpression("(create table as)");
       this.#take("eof");
       return {
@@ -9602,6 +9617,17 @@ class Parser {
     const { value, ...declared } = this.#castTarget();
     if (declared.declaredTypeName !== undefined || declared.declaredLength !== undefined)
       return { kind: "literal", value, ...declared };
+    if (recordDeclaredTypes && value === "string") {
+      // `varchar` without a length is character varying to PostgreSQL, not text (#87 r10 review).
+      const first = this.tokens[start]?.text.toUpperCase();
+      const literal: Extract<Expression, { kind: "literal" }> = { kind: "literal", value };
+      if (
+        first === "VARCHAR" ||
+        (first === "CHARACTER" && this.tokens[start + 1]?.text.toUpperCase() === "VARYING")
+      )
+        rememberUnboundedVarchar(literal);
+      return literal;
+    }
     if (value !== "datetime") return { kind: "literal", value };
     const words = this.tokens
       .slice(start, this.#index)
@@ -11167,6 +11193,8 @@ class Parser {
   }
 
   #selectList(): SelectItem[] {
+    const ctasOutputs = this.#ctasOutputs;
+    this.#ctasOutputs = false;
     const items: SelectItem[] = [];
     for (;;) {
       const start = this.#index;
@@ -11196,6 +11224,8 @@ class Parser {
     }
     for (const item of items) {
       if (item.expression.kind === "list") {
+        if (ctasOutputs && recordDeclaredTypes)
+          throw new TypeError(`column "${item.alias}" has pseudo-type record`);
         throw new TypeError("A row constructor is only allowed in a comparison or IN list");
       }
     }
@@ -13693,10 +13723,9 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
         };
         const nullified = nullify(copyLowered(item.expression));
         if (away.count === 0) return item;
-        return {
-          alias: item.alias,
-          expression: { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression,
-        };
+        const grouped = { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression;
+        if (recordDeclaredTypes) rememberGroupingNull(grouped);
+        return { alias: item.alias, expression: grouped };
       });
     return assembleSelectBlock(
       {

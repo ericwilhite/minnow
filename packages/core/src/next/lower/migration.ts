@@ -7,6 +7,7 @@ import type { CatalogChange, CatalogView, TableInput } from "../access/catalog.j
 import type { Lowerer, LoweringContext } from "./lowerer.js";
 import {
   backfillMetadata,
+  checkForeignKeyTypes,
   currentInput,
   defaultSqlOf,
   missingValue,
@@ -149,6 +150,11 @@ export function lowerMigrationStep(
       );
       if (!parent || !index)
         throw new PlanningError(`foreign key ${key.name} names no unique parent key`, "42830");
+      checkForeignKeyTypes(
+        key.name,
+        key.columns.map((name) => columns.find((column) => column.name === name)?.type),
+        index.columnIds.map((id) => parent.columns.find((column) => column.id === id)?.type),
+      );
       foreignKeys.push({
         ...(previous ? { id: previous.id } : {}),
         name: key.name,

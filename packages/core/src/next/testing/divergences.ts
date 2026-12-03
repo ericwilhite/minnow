@@ -909,3 +909,49 @@ export const UNIQUE_CONSTRAINT_INDEX_IS_DROPPED = {
   authority:
     "PostgreSQL index_drop / dependency.c: a constraint's index is an internal dependency (2BP01); observed in PGlite",
 } as const;
+
+/**
+ * #87 r12 (ruling 4): PostgreSQL creates a foreign key between columns of different types when
+ * the key's equality operator takes the referencing type (bigint → int, numeric → numeric(4,2),
+ * varchar(5) → varchar(3), varchar → text). next/'s catalog compares one physical type per key
+ * column, so it refuses those pairs with 0A000 (lower/ddl.ts `checkForeignKeyTypes`); pairs
+ * PostgreSQL refuses answer its 42804. Neither reaches the catalog's own check (XX000).
+ */
+export const FOREIGN_KEY_TYPE_NEXT_CANNOT_COMPARE = {
+  id: "foreign-key-type-next-cannot-compare",
+  ruling:
+    "lead 2026-12-03 (#87 r12 ruling 4): 42804 where PostgreSQL refuses; else create it if next/ compares the pair, else a declared 0A000",
+  authority:
+    'PostgreSQL tablecmds.c ATAddForeignKeyConstraint (42804 "cannot be implemented" without a usable equality operator); observed in PostgreSQL 18.7',
+} as const;
+
+/**
+ * #87 r12 (ruling 6): a DDL statement that waits for another connection's transaction is planned
+ * again under its turn only when its first plan succeeded. One whose first plan fails (the holder
+ * is adding the column it names: `ALTER TABLE t DROP COLUMN y`, `CREATE INDEX i ON t (y)`) answers
+ * 42703 at once. PostgreSQL waits on the lock and then
+ * succeeds. next/'s answer is still a serial order, the waiter before the holder, and loses
+ * nothing; it is the same on main.
+ */
+export const FAILED_FIRST_PLAN_DDL_IS_SERIAL = {
+  id: "failed-first-plan-ddl-is-serial",
+  ruling:
+    "lead 2026-12-03 (#87 r12 ruling 6): declared; the waiter's refusal is the serial order waiter-before-holder",
+  authority:
+    "PostgreSQL: ALTER TABLE and CREATE INDEX take their lock before resolving column names, so they wait for the holder (tablecmds.c, indexcmds.c); observed in PostgreSQL 18.7",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (filed as TRIGGER_BODY_DEPENDENCY_BLOCKS_DROP; owner L-D, later):
+ * `DROP TABLE audit`, where a trigger body on another table writes `audit`, answers 2BP01 here in
+ * every mode. next/ records the tables a trigger body writes as dependencies. PostgreSQL does not
+ * track what a PL/pgSQL body reads or writes: it drops `audit`, and the next write that fires the
+ * trigger fails inside it with 42P01.
+ */
+export const TRIGGER_BODY_DEPENDENCY_BLOCKS_DROP = {
+  id: "trigger-body-dependency-blocks-drop",
+  ruling:
+    "lead 2026-12-03 (#87 r12 ruling 6): declared; filed main bug TRIGGER_BODY_DEPENDENCY_BLOCKS_DROP, L-D later",
+  authority:
+    "PostgreSQL: a PL/pgSQL function body records no pg_depend entries for the relations it uses (only the trigger's own table); observed in PostgreSQL 18.7",
+} as const;

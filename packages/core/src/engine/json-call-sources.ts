@@ -11,6 +11,8 @@ interface Provenance {
   readonly rewrite?: RewriteForm;
   readonly view?: true;
   readonly plus?: true;
+  readonly grouping?: true;
+  readonly varchar?: true;
 }
 /**
  * The PostgreSQL form the front end rewrote a node from, for next/'s lowering (numbers, not
@@ -18,11 +20,14 @@ interface Provenance {
  * - 1, truth: the boolean of IS [NOT] TRUE|FALSE (written as IS [NOT] DISTINCT FROM it);
  * - 2, array: the list of `= ANY` / `<> ALL` over an ARRAY constructor (written as IN / NOT IN);
  * - 3, negated: a condition the negation pass replaced by its complement (`NOT (x = y)` as
- *   `x <> y`; engine/optimizer.ts `negated`), and its left operand.
+ *   `x <> y`; engine/optimizer.ts `negated`), and its left operand;
+ * - 4, subplan: a CASE the decorrelation wraps a correlated scalar subquery's value in
+ *   (engine/optimizer.ts, "correlated scalar result"). PostgreSQL plans a SubPlan there, typed as
+ *   the subquery's column, never a CASE.
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3;
+export type RewriteForm = 1 | 2 | 3 | 4;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);
@@ -74,6 +79,20 @@ export function rememberUnaryPlus(value: object): void {
 }
 export function unaryPlusSource(value: object): boolean {
   return get(value)?.plus === true;
+}
+/** The MIN a GROUPING SETS member wraps a grouping column it aggregated away in (its NULL). */
+export function rememberGroupingNull(value: object): void {
+  remember(value, { grouping: true });
+}
+export function groupingNullSource(value: object): boolean {
+  return get(value)?.grouping === true;
+}
+/** A CAST target written as `varchar` or `character varying` without a length (not `text`). */
+export function rememberUnboundedVarchar(value: object): void {
+  remember(value, { varchar: true });
+}
+export function unboundedVarcharSource(value: object): boolean {
+  return get(value)?.varchar === true;
 }
 /** Clone hooks preserve call identity, record labels and exact field bindings together. */
 export function copyJsonCall(source: object, target: object): void {

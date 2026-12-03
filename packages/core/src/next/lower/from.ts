@@ -388,7 +388,11 @@ export function lowerFrom(
             columns: lowered.columns.map((col) => {
               const { analysed: _analysed, planned: _planned, ...rest } = col;
               void [_analysed, _planned];
-              return { ...rest, ...opaque(col) };
+              return {
+                ...rest,
+                ...opaque(col),
+                ...(col.constant ? { planned: "unknown" as const } : {}),
+              };
             }),
           };
       const aliases = source.columnAliases;
@@ -608,7 +612,8 @@ export function lowerFrom(
             type: innerColumn?.type ?? { kind: "text" },
             nullable: true,
             big: innerColumn?.big ?? false,
-            ...(innerColumn === undefined ? {} : opaque(innerColumn)),
+            // The planned subquery's types, as a SubPlan's (subselect.c build_subplan).
+            ...(innerColumn === undefined ? {} : pgTypesOf(innerColumn)),
           }
         : {
             name: "(subquery)",
