@@ -200,6 +200,8 @@ join the right value, and a full join the first non-null value. In the 1.0 rebui
 column has the two sides' common type, as in PostgreSQL: an `integer` column merged with a
 `numeric(4,2)` one is `numeric`, so `k / 2` divides as `numeric`. An inner join uses the left value
 unless only the right side already has that common type and modifier. In 0.x, it uses the left value.
+The 1.0 rebuild does not yet support window `max` over `numeric`, including a merged column of
+that type. It refuses such a query with SQLSTATE `0A000`; ordinary `max` is supported.
 
 A parenthesized join group — `FROM (orders o CROSS JOIN stores s)` — is accepted as the first
 source or as the operand of a comma, `CROSS JOIN`, or `INNER JOIN`, whose `ON` condition then

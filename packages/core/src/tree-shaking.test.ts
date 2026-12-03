@@ -140,7 +140,8 @@ const ENGINE_WITH_OPFS_GZIP_BUDGET = 451.375 * 1024;
 // #87 r12 CTAS parity (shared front end): 1,591,337 raw, 297 over. Raise raw once by 512;
 // the standalone client is unchanged.
 // #87 r15 on main e84e25aa: 1,592,023 raw, 471 over. Raise raw once by 512.
-const INDEXEDDB_WORKER_RAW_BUDGET = 1554.75 * 1024;
+// #87 r17 on main bc7b3b7c: 1,592,106 raw, 42 over. Raise raw once by 512; gzip stays.
+const INDEXEDDB_WORKER_RAW_BUDGET = 1555.25 * 1024;
 // Native trigger-name folding: 1,587,617 raw / 457,994 gzip bytes (+100 / +28).
 // The old gzip cap is exceeded by 10 bytes. Raise once by 128; raw and isolation caps stay.
 // Bounded boolean regex (3dc95943): 1,588,261 raw / 458,253 gzip bytes with the

@@ -6,7 +6,7 @@
  * The FROM clause (sources, joins and their order, subqueries) is lower/from.ts.
  */
 import { strongestRowLock } from "../../engine/row-locking.js";
-import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
+import { rowOutputName, jsonCallSource, mergedSides } from "../../engine/json-call-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { AGGREGATES, aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
@@ -481,7 +481,8 @@ class Grouping {
     readonly builder: PlanBuilder,
   ) {
     for (const expression of groupBy) {
-      const identity = encodeQueryIdentity(expression);
+      // The parsed node can look like its qualified input while denoting a coerced input.
+      const identity = encodeQueryIdentity(expression, mergedSides);
       if (this.#keyIdentities.has(identity)) continue;
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
       const position = this.keys.length;
@@ -561,9 +562,20 @@ class Grouping {
             },
           }),
       match: (expression) => {
-        const identity = encodeQueryIdentity(expression);
+        const identity = encodeQueryIdentity(expression, mergedSides);
         const key = this.#keyIdentities.get(identity);
         if (key !== undefined) return this.#keyColumn(key);
+        if (mergedSides(expression) !== undefined) {
+          // Resolve the merge against its inputs, then require only the Vars it actually reads.
+          const read = lowerExpression(expression, this.source, this.builder.state);
+          const mapped = mapColumns(read.expr, (index) => {
+            const position = this.#keyColumns.get(index);
+            if (position === undefined)
+              throw new PlanningError("merged column must appear in GROUP BY", "42803");
+            return position;
+          });
+          return { ...read, expr: list(vary(mapped, varying(read.expr)), listed(read.expr)) };
+        }
         const array = arrayAggregate(expression);
         if (!isAggregateCall(expression) && array === null) return undefined;
         let position = this.#aggregateIdentities.get(identity);

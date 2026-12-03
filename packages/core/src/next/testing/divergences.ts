@@ -878,6 +878,14 @@ export const CTAS_TYPE_NEXT_CANNOT_CREATE = {
     "PostgreSQL createas.c builds the table from the planned target list (exprTypmod after eval_const_expressions); observed in PGlite",
 } as const;
 
+export const NUMERIC_WINDOW_MAX_IS_REFUSED = {
+  id: "numeric-window-max-is-refused",
+  ruling:
+    "lead 2026-12-03 (#87 r17 ruling 2): numeric window max is a declared 0A000, including a mixed-type merged column",
+  authority:
+    "PostgreSQL 18 window functions: an ordinary aggregate can be used as a window function; observed in PGlite",
+} as const;
+
 /**
  * Main's, kept by #87 r10: PostgreSQL refuses DROP INDEX of a UNIQUE constraint's index (2BP01,
  * "cannot drop index t_v_key because constraint t_v_key on table t requires it") and drops a
