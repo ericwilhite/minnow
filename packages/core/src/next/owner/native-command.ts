@@ -449,6 +449,7 @@ export async function executeNativeCommand(
           root: plan,
           triggers,
           tableIds: prepared.tables,
+          checkTableIds: prepared.checkTables,
           defaults,
           clock,
         };

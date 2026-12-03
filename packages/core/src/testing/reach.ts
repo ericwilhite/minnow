@@ -12583,6 +12583,35 @@ export const NATIVE_TRIGGER_SQL_DEPTH_REACH = [
   "zero ownership",
 ] as const;
 
+/**
+ * native-trigger-ri-scope-pglite.test.ts: TRIGGER_DELETE_PARENT_CONSTRAINT_SCOPE. Every statement
+ * shape, trigger placement and ON DELETE action, the read-only shapes a written table may not have,
+ * and both answers.
+ */
+export const NATIVE_TRIGGER_RI_SCOPE_REACH = [
+  "delete a referenced parent",
+  "delete an unreferenced parent",
+  "insert a child with its parent",
+  "insert a child without its parent",
+  "move a child to another parent",
+  "move a child to a missing parent",
+  "update a child's other column",
+  "AFTER on the written table",
+  "BEFORE on the written table",
+  "a body on another table",
+  "ON DELETE NO ACTION",
+  "ON DELETE RESTRICT",
+  "ON DELETE CASCADE",
+  "ON DELETE SET NULL",
+  "published",
+  "resident",
+  "serial parent read",
+  "text-indexed child read",
+  "PostgreSQL ran it",
+  "PostgreSQL refused it 23503",
+  "PostgreSQL refused it 23001",
+] as const;
+
 export const NATIVE_TRIGGER_SQL_RI_ORDER_REACH = [
   "one FK",
   "several FKs",

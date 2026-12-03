@@ -73,6 +73,9 @@ export interface NativeRootPreparation {
   readonly triggers: readonly PreparedRowTrigger[];
   /** Sorted stable IDs; caller funds this immutable reach array. */
   readonly tableIds: readonly number[];
+  /** `tableIds` and the tables only its constraint checks read (command-reach.ts
+   * `checkTables`), sorted. The checks' scope; rules and writes stay with `tableIds`. */
+  readonly checkTableIds: readonly number[];
   readonly defaults: readonly NativeDefaultSource[];
   readonly clock: FlatVector;
 }
@@ -110,8 +113,7 @@ function plans(scope: NativeRootPreparation): NativeBodyPlan[] {
  * immutable preparation retention, complete source/image/binding/writer progress and spill
  * IO according to the root admission contract. This is NOT a complete execution minimum. */
 export function nativeCommandRootSetupBytes(scope: NativeRootPreparation): number {
-  const catalog = scope.catalog,
-    ids = scope.tableIds;
+  const catalog = scope.catalog;
   let columns = 0;
   for (const table of catalog.tables) columns = Math.max(columns, table.columns.length);
   const programBytes = nativeBodyProgramMinimumBytes(plans(scope));
@@ -126,7 +128,7 @@ export function nativeCommandRootSetupBytes(scope: NativeRootPreparation): numbe
     nativePrefixImageBytes(columns) +
     NATIVE_CHILD_INPUT_BYTES +
     nativeDefaultMinimumBytes(scope.defaults, scope.clock) +
-    commandCheckMinimumBytes(catalog, ids) +
+    commandCheckMinimumBytes(catalog, scope.checkTableIds) +
     NATIVE_REFERENTIAL_CHECK_BYTES +
     NATIVE_PRIMARY_BYTES +
     nativeRowMinimumBytes(columns, scope.frames, scope.rowEvents) +
@@ -285,7 +287,7 @@ export class NativeCommandRoot {
       checks = this.#own(
         new NativeCommandChecks({
           statement: scope.statement,
-          tables: ids,
+          tables: scope.checkTableIds,
           images,
           charge,
           signal,

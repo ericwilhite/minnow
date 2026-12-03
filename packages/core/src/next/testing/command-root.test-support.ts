@@ -102,6 +102,7 @@ export async function commandRootFixture(
       root: lowered.plan,
       triggers,
       tableIds: definitions.map((d) => d.table.id),
+      checkTableIds: nativeReach?.checkTables ?? definitions.map((d) => d.table.id),
       defaults: definitions.flatMap(({ table, expr }) =>
         table.columns
           .filter((c) => c.generatedSql === null)

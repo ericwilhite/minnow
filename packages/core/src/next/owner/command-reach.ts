@@ -40,6 +40,7 @@ export class NativeCommandReach {
   #offsets: Float64Array | null;
   #prepared: Uint8Array | null;
   #tables: number[] = [];
+  #checked: number[] = [];
   #triggers: TriggerDef[] = [];
   #frames = 1;
   #rowEvents = 0;
@@ -84,6 +85,15 @@ export class NativeCommandReach {
   get tables(): readonly number[] {
     if (!this.#charge) invalid();
     return this.#tables;
+  }
+  /**
+   * `tables` and the tables its constraint checks only read: each enforced reference's parent
+   * of a table it inserts into or updates, and each enforced reference's child of a table it
+   * deletes from (NO ACTION and RESTRICT look for the child rows). Sorted stable IDs.
+   */
+  get checkTables(): readonly number[] {
+    if (!this.#charge) invalid();
+    return this.#checked;
   }
   get triggers(): readonly TriggerDef[] {
     if (!this.#charge) invalid();
@@ -194,12 +204,29 @@ export class NativeCommandReach {
           this.#rowEvents = Math.max(this.#rowEvents, events);
         }
     }
-    for (const [i, table] of this.catalog.tables.entries())
-      if (states.subarray(i * 9, (i + 1) * 9).some((value) => value !== 0))
-        this.#tables.push(table.id);
+    const checked = new Set<number>();
+    for (const [i, table] of this.catalog.tables.entries()) {
+      const reached = (event: WriteEvent) =>
+        [0, 1, 2].some((budget) => states[i * 9 + budget * 3 + EVENTS.indexOf(event)] !== 0);
+      if (!states.subarray(i * 9, (i + 1) * 9).some((value) => value !== 0)) continue;
+      this.#tables.push(table.id);
+      checked.add(table.id);
+      if (reached("insert") || reached("update"))
+        for (const fk of table.foreignKeys) if (fk.enforced) checked.add(fk.parentTableId);
+      if (reached("delete"))
+        for (const child of this.catalog.tables) {
+          work.signal.throwIfAborted();
+          const pause = pauseIfDue(work);
+          if (pause) await pause;
+          if (child.foreignKeys.some((fk) => fk.enforced && fk.parentTableId === table.id))
+            checked.add(child.id);
+        }
+    }
+    this.#checked = [...checked];
     for (const [i, trigger] of this.catalog.triggers.entries())
       if (prepared[i]) this.#triggers.push(trigger);
     await sortInSlices(this.#tables, (a, b) => a - b, work);
+    await sortInSlices(this.#checked, (a, b) => a - b, work);
     await sortInSlices(this.#triggers, (a, b) => compareNames(a.name, b.name) || a.id - b.id, work);
     work.signal.throwIfAborted();
   }
@@ -208,7 +235,7 @@ export class NativeCommandReach {
     const charge = this.#charge;
     this.#charge = this.#catalog = null;
     this.#states = this.#columns = this.#offsets = this.#prepared = null;
-    this.#tables.length = this.#triggers.length = 0;
+    this.#tables.length = this.#checked.length = this.#triggers.length = 0;
     charge.free(this.#bytes);
   }
 }
