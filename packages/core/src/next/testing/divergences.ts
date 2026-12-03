@@ -836,3 +836,46 @@ export const IN_LIST_OVER_COLUMNS = {
   authority:
     "PostgreSQL transformAExprIn: contain_vars_of_level(item, 0) items compared on their own (PGlite)",
 } as const;
+
+/**
+ * #87 r9 (lead's ruling 1 on the r8 review): next/ has no blank-padded (bpchar) semantics, so a
+ * char(n) column beside a `$n` or an untyped literal in CASE, COALESCE or UNION keeps char(n) as
+ * the common type, and the value's cast to it is refused 0A000 on every plan of the statement
+ * (lower/coerce.ts `commonType`). PostgreSQL types the result bpchar and compares it without
+ * trailing blanks; r8 typed it as text and answered `COALESCE(c3, 'ab ') = 'ab'` false. Beside
+ * NULL alone the result is character(n) where PostgreSQL says bpchar, with the same rows. A view
+ * over such a CASE is created, and reading its column is the same refusal.
+ */
+export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
+  id: "char-beside-a-value-is-refused",
+  ruling:
+    "lead 2026-12-03 (#87 r9 ruling 1): refuse 0A000 until next/ has bpchar; never answer with text semantics",
+  authority:
+    "PostgreSQL datatype-character: trailing blanks of character(n) are insignificant and removed on conversion to text; observed in PGlite",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (#87 r8 review P3; filed unowned by the lead's #87 r9 ruling 6): the
+ * common type of varchar(n) beside a value, or of two bounded text types, is named `text`
+ * (lower/coerce.ts `matchTypes` takes the base type) where PostgreSQL says `character varying`
+ * (and bpchar for two CHAR lengths). The values are the same.
+ */
+export const BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT = {
+  id: "bounded-text-common-type-renders-text",
+  ruling: "known bug, on main too: filed unowned (lead 2026-12-03, #87 r9 ruling 6)",
+  authority:
+    "PostgreSQL select_common_type: varchar beside an unknown is varchar (character varying); observed in PGlite",
+} as const;
+
+/**
+ * PostgreSQL's CREATE TABLE AS takes its columns' modifiers from the planned target list, where
+ * the planner has simplified `COALESCE(n42, NULL)` to `n42` (numeric(4,2)); its parse analysis
+ * (a view, WITH NO DATA) says numeric. next/ follows the analysis in both (#87 r8 review note 1:
+ * a PostgreSQL inconsistency, not a defect). The rows are the same.
+ */
+export const CTAS_MODIFIER_FROM_ANALYSIS = {
+  id: "ctas-modifier-from-analysis",
+  ruling: "#87 r8 review note 1 (2026-12-03): follow the parse analysis; not counted",
+  authority:
+    "PostgreSQL createas.c builds the table from the planned target list (exprTypmod after planning); analysis gives -1; observed in PGlite",
+} as const;

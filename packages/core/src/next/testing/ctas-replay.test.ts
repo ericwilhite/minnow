@@ -386,6 +386,39 @@ for (const [label, sql, after, answer] of [
       }
     });
 
+it("a duplicate SHOW that can no longer be planned answers that its rows were lost", async () => {
+  // #87 r8 review P3: a duplicate that does not plan is answered from its text (lower/create.ts
+  // `replaySummary`), which did not count SHOW as returning rows: it answered `SHOW 0` with no
+  // columns. Reached by a client that reuses a prepared id: id 7 is a SHOW, run by handle with its
+  // text inside a transaction; then id 7 is prepared again as another statement, so the resent
+  // SHOW no longer matches its handle and is not planned. Law: the changelog, "one that returns
+  // rows ... gets an error that says its rows were lost ... never an empty result".
+  const db = await setup();
+  try {
+    const c = raw(db.server);
+    c.deliver({ ...c.statement(1, ""), t: "prepare", id: 7, text: "SHOW max_identifier_length" });
+    expect(await c.reply(1)).toMatchObject({ t: "prepared" });
+    c.deliver(c.statement(2, "BEGIN", [], { session: 1 }));
+    expect(await c.reply(2)).toMatchObject({ t: "done" });
+    const show = c.statement(3, "SHOW max_identifier_length", [], { session: 1, prepared: 7 });
+    c.deliver(show);
+    expect(await c.reply(3), "the original").toMatchObject({ t: "done" });
+    c.deliver({ t: "unprepare", id: 7 });
+    c.deliver({ ...c.statement(4, ""), t: "prepare", id: 7, text: "SELECT 1" });
+    expect(await c.reply(4)).toMatchObject({ t: "prepared" });
+    c.deliver({ ...show, retry: true });
+    await until(() => answers(c, 3).length === 2);
+    expect(answers(c, 3)[1], "unknown rows are not none").toMatchObject({
+      t: "error",
+      error: { name: "CommittedWithoutResultError" },
+    });
+    c.deliver(c.statement(5, "ROLLBACK", [], { session: 1 }));
+    expect(await c.reply(5)).toMatchObject({ t: "done" });
+  } finally {
+    await db.close();
+  }
+});
+
 it("a resend by a handle the owner no longer has, without its SQL, never answers with no rows", async () => {
   // #87 r5 review: with no text and no handle there is no plan; a recorded request that asked
   // for rows is answered CommittedWithoutResult, never a fabricated empty result.

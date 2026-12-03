@@ -54,7 +54,7 @@ import {
 import { ProtocolClient } from "../owner/client.js";
 import { listedGap } from "./next-parity-gaps.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
-import { setup, until } from "./live-runtime.test-support.js";
+import { droppingLink, setup, until } from "./live-runtime.test-support.js";
 
 vi.setConfig({ testTimeout: 600_000 });
 
@@ -385,47 +385,6 @@ async function postgresImage(pg: PGlite, c: Case): Promise<Image> {
 
 type Db = Awaited<ReturnType<typeof setup>>;
 
-/**
- * A client port to `server` that loses the first statement request once `dropStatement` is set:
- * it leaves the client and no owner sees it.
- */
-function droppingLink(server: Db["server"]): {
-  readonly port: MessagePort;
-  dropStatement: boolean;
-  dropped: boolean;
-  close(): void;
-} {
-  const channel = new MessageChannel();
-  server.accept(channel.port1);
-  const inner = channel.port2;
-  const link = {
-    dropStatement: false,
-    dropped: false,
-    port: {
-      postMessage(message: { t?: unknown }, transfer: Transferable[] = []) {
-        if (link.dropStatement && !link.dropped && message.t === "statement") {
-          link.dropped = true;
-          return;
-        }
-        inner.postMessage(message, transfer);
-      },
-      get onmessage() {
-        return inner.onmessage;
-      },
-      set onmessage(handler) {
-        inner.onmessage = handler;
-      },
-      close() {
-        inner.close();
-      },
-    } as unknown as MessagePort,
-    close() {
-      channel.port1.close();
-      inner.close();
-    },
-  };
-  return link;
-}
 type Handle =
   | { readonly ok: true; readonly run: (params: Array<number | string>) => Promise<unknown> }
   | { readonly ok: false; code: string };

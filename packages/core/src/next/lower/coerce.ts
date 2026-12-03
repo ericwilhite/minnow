@@ -584,9 +584,10 @@ export function commonType(
   // or a `$n` (which has none, parse_param.c) is numeric. So a handle's first plan, where `$1` is
   // pending, and its re-plan, where `$1` is given, find the same type (#87 r7 review).
   const type = common.type;
-  return values.every(
-    (value) => value.pending === undefined && samePhysicalType(value.expr.type, type),
-  )
+  // CHAR keeps its length: next/ has no blank-padded semantics for a bpchar value yet, so a
+  // literal or `$n` beside char(n) is cast to it (0A000) rather than compared as text (r8 review).
+  return isChar(type) ||
+    values.every((value) => value.pending === undefined && samePhysicalType(value.expr.type, type))
     ? type
     : parameterType(type);
 }
@@ -636,7 +637,13 @@ function matchTypes(
     if (samePhysicalType(candidate, type)) continue;
     if (sameBase(candidate, type)) {
       // Without the modifier, under the first one's name (character varying beside character).
-      candidate = baseType(type);
+      // A re-plan's bpchar `$1` beside char(n) is cast to char(n), as the first plan's pending
+      // `$1` is (r8 review); two lengths of CHAR still meet as text.
+      const unbounded = (t: PhysicalType) =>
+        isChar(t) && t.kind === "text" && t.maxLength === undefined;
+      if (isChar(candidate) && isChar(type) && unbounded(candidate) !== unbounded(type))
+        candidate = unbounded(candidate) ? type : candidate;
+      else candidate = baseType(type);
       continue;
     }
     // PostgreSQL (select_common_type: UNION, CASE, ARRAY, an IN list): types of different
