@@ -215,7 +215,9 @@ calibrated profile is refused before any timing, never compared with another mac
 Each Intel profile takes the highest value from the gate's own `--update` runs on that model:
 Xeon 6975P-C and Platinum 8370C from five runs each, and Platinum 8573C from four.
 `.github/workflows/browser-performance.yml` runs the [browser performance lane](#browser-performance-lane)
-nightly, also off the merge path, and uploads its JSON lines and summary as an artifact.
+nightly for each Minnow variant (0.x, and the rebuild on OPFS and on IndexedDB) on its own runner,
+also off the merge path, and uploads each one's JSON lines and summary as an artifact. A weekly run
+adds the rebuild on IndexedDB at the large scales.
 `.github/workflows/head-to-head.yml` is the 1.0 rebuild's progress lane, nightly and on demand and
 also off the merge path. It is an internal diagnostic, not a published benchmark. For the W1M and S1
 Gate B cells it runs the checked-out ref's rebuild engine (`next/`) and the published
@@ -1534,20 +1536,22 @@ npm run benchmark:browser                                   # point suite, then 
 npm run benchmark:browser -- --suite=point
 npm run benchmark:browser -- --suite=analytics --scale=W1M --only=scan_proj3_agg,agg_numeric_sum
 npm run benchmark:browser -- --suite=analytics --scale=large         # W5M and S5, hours
+npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 rebuild on OPFS
 ```
 
-| Option                          | Effect                                                                                                                                                                                                                             |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--suite=point\|analytics\|all` | Which suite to run; default `all`                                                                                                                                                                                                  |
-| `--scale=default\|large\|<ids>` | Analytics datasets: `default` is W1M, W500 and S1; `large` is W5M and S5                                                                                                                                                           |
-| `--only=<cells>`                | Comma-separated cell ids (`W1M/scan_proj3_agg`), query ids (`scan_proj3_agg`), or point cells; a query id selects that query on every dataset of the scale. A list that names nothing, or a name that selects no cell, is an error |
-| `--with-sqlite`                 | Adds SQLite-Wasm to the analytics suite, on W1M and S1 only                                                                                                                                                                        |
-| `--warm=<n>`                    | Warm runs per cell; at least 5 for a baseline update                                                                                                                                                                               |
-| `--timeout-ms=<ms>`             | Per-run deadline in the page; the engine's worker is terminated when it passes                                                                                                                                                     |
-| `--reload`                      | Loads every dataset again instead of reusing the cached copy                                                                                                                                                                       |
-| `--update`                      | Recalibrates this runtime profile in `packages/core/browser-perf-baseline.json`                                                                                                                                                    |
-| `--out=<dir>`                   | Where `cells.jsonl`, `summary.txt` and `lane.log` go                                                                                                                                                                               |
-| `--no-confirm`                  | Skips the confirmation re-run of flagged cells                                                                                                                                                                                     |
+| Option                                 | Effect                                                                                                                                                                                                                             |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--suite=point\|analytics\|all`        | Which suite to run; default `all`, or `analytics` for a rebuild variant                                                                                                                                                            |
+| `--minnow=legacy\|next-opfs\|next-idb` | Which Minnow: the published 0.x (default), or the 1.0 rebuild on OPFS or IndexedDB                                                                                                                                                 |
+| `--scale=default\|large\|<ids>`        | Analytics datasets: `default` is W1M, W500 and S1; `large` is W5M and S5                                                                                                                                                           |
+| `--only=<cells>`                       | Comma-separated cell ids (`W1M/scan_proj3_agg`), query ids (`scan_proj3_agg`), or point cells; a query id selects that query on every dataset of the scale. A list that names nothing, or a name that selects no cell, is an error |
+| `--with-sqlite`                        | Adds SQLite-Wasm to the analytics suite, on W1M and S1 only                                                                                                                                                                        |
+| `--warm=<n>`                           | Warm runs per cell; at least 5 for a baseline update                                                                                                                                                                               |
+| `--timeout-ms=<ms>`                    | Per-run deadline in the page; the engine's worker is terminated when it passes                                                                                                                                                     |
+| `--reload`                             | Loads every dataset again instead of reusing the cached copy                                                                                                                                                                       |
+| `--update`                             | Recalibrates this runtime profile in `packages/core/browser-perf-baseline.json`                                                                                                                                                    |
+| `--out=<dir>`                          | Where `cells.jsonl`, `summary.txt` and `lane.log` go                                                                                                                                                                               |
+| `--no-confirm`                         | Skips the confirmation re-run of flagged cells                                                                                                                                                                                     |
 
 **The suites.**
 
@@ -1563,6 +1567,54 @@ npm run benchmark:browser -- --suite=analytics --scale=large         # W5M and S
   at 250k rows) and the commerce star schema from `apps/site/bench`, at the query families of
   scans, wide aggregation, joins, windows and sorts, plus three spill shapes under a 64 MiB and a
   256 MiB cap. W5M and S5 (5M rows) are opt-in.
+
+Analytics latency, renderer CPU and peak RSS exclude result verification. After the samples,
+one additional run on the warmed store is checked; the timed results are not individually
+compared. Peak renderer RSS is unavailable if the process cannot be identified, reset or read.
+
+Checks preserve exact integers, NUMERIC values, timestamps and text, and compare the column names
+in order. Only designated floating-point output columns allow a tolerance for reduction or
+interpolation rounding. Ordered results must agree in order except within groups whose declared
+sort key is exactly equal in both results. `lookup_point_pk` checks the returned row against the
+reference, including its key. `scan_first_page` has no ORDER BY: it must contain 100 distinct
+valid rows (or the whole table if smaller), each checked against its generated values. The export
+check validates each streamed column and row against the generator and requires every key exactly
+once, without retaining all rows. Missing required setup, reference, or verification evidence
+fails the run and cannot become a baseline.
+
+DuckDB returns DOUBLE for `AVG` of NUMERIC and for the star query's return rate. For these cells
+the untimed check also uses PostgreSQL to compute the exact NUMERIC quotient from the reference's
+exact inputs; the rebuild's NUMERIC result must equal that quotient. `AVG(integer)` in
+`scan_proj3_agg` and `agg_3dims_20aggs` returns DOUBLE on Minnow and DuckDB, unlike PostgreSQL's
+NUMERIC result. Those cells compare the two engines' floating-point results, not PostgreSQL types.
+For `S_q8`, the rebuild must return TIMESTAMP without time zone, as PostgreSQL does when
+`joined_at` is declared TIMESTAMP. DuckDB returns DATE. The two results must represent exactly
+the same month start in UTC.
+For `S_q10` only, the lane labels the declared 0.x divergence `LEGACY_S_Q10_DOUBLE`: legacy's
+count columns must match exactly, and its rate must equal the nearest double to PostgreSQL's
+NUMERIC quotient, with no tolerance. The rebuild still checks the exact NUMERIC result.
+
+**Minnow variants.** `--minnow` picks the Minnow the lane measures. The variants run the same SQL
+and use the same reference engines. `legacy` (the default) is the published 0.x
+client and OPFS worker. `next-opfs` and `next-idb` are the 1.0 rebuild (`packages/core/src/next`,
+not yet exported), bundled from source: the page connects through the rebuild's client entry, and
+the owner worker is its `auto` worker entry, the shipped backend choice and worker installation.
+`next-idb` hides OPFS from that choice, so it takes the IndexedDB branch a platform without OPFS
+takes; a variant whose backend choice disagrees fails at open. Each variant is calibrated in its
+own baseline profile (`linux-x64-chromium151-ci-next-opfs`, …), and its version is its owner-worker
+bundle's hash. The star tables use DuckDB's column types (INTEGER where every value is integral,
+else DOUBLE PRECISION) rather than 0.x's all-DOUBLE model. Three limits apply to the rebuild for
+now:
+
+- Its owner needs an explicit governor limit and has no reviewed default yet. Cells without a cap
+  use **256 MiB (provisional)**. This is not a limit on whole-owner memory or renderer RSS; for
+  example, IndexedDB log copies of up to 4 MiB can bypass the governor. Spill cells set their own
+  cap. The effective cap is part of the workload identity, so changing it requires recalibration.
+- Its client's batch insert is not wired yet, so a load is parameterized multi-row `INSERT`
+  statements (at most 4,096 parameters each), one transaction per 50,000 rows. Its load times
+  measure that path, not the columnar batch load 0.x uses.
+- The point suite does not run on it yet: a rebuild variant runs the analytics suite by default,
+  and `--suite=point` or `--suite=all` with it is an error.
 
 **Storage microbench.** The nightly run also records `npm run benchmark:storage`: the rebuild
 core's storage layer (`packages/core/src/next/storage`, not yet shipped) on OPFS and on IndexedDB in
@@ -1873,12 +1925,10 @@ elsewhere.
 - DuckDB-Wasm is pinned to exactly 1.32.0, the EH single-thread bundle, on an `opfs://`
   database. The 1.33 development builds keep `opfs://` databases in memory without an error, and
   the threaded build cannot open OPFS at all, so neither is used.
-- Every result is canonicalized and hashed, order-sensitively when the ORDER BY is total, and
-  Minnow's hash is compared with the reference engine's. Results of up to 2,000 rows are kept, so a
-  hash difference is rechecked with a 1e-9 relative tolerance and reported as `tolerance` or
-  `ties` (only near-equal float keys changed places) rather than as a wrong answer.
-- A failure is recorded, never fatal to the run. After any failed Minnow cell the lane reopens the
-  store in a fresh page and counts the table; a store that will not reopen fails the run at once.
+- Analytics results are checked as described above. Up to 2,000 result rows are retained for
+  comparison if hashes differ; a difference that cannot be verified fails the check.
+- A cell failure is recorded. After any failed Minnow cell the lane reopens the store in a fresh
+  page and counts the table; a store that will not reopen fails the run at once.
 
 A whole default run takes about an hour on an 8-thread laptop, most of it the first loads.
 

@@ -15,10 +15,18 @@ name: Browser performance
 
 on:
   schedule:
-    # 08:00 UTC daily, after the Node performance gate.
+    # 08:00 UTC daily, after the Node performance gate: every Minnow variant at the default scale.
     - cron: "0 8 * * *"
+    # 09:00 UTC Sundays: next/ on IndexedDB at the default and large scales. IndexedDB is a
+    # supported adapter, and the gates are judged per adapter at every scale the lane runs.
+    - cron: "0 9 * * 0"
   workflow_dispatch:
     inputs:
+      minnow:
+        description: "Which Minnow: legacy (published 0.x), next-opfs or next-idb (the 1.0 rebuild), or all"
+        default: legacy
+        type: choice
+        options: [all, legacy, next-opfs, next-idb]
       scale:
         description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), or all"
         default: default
@@ -39,13 +47,20 @@ permissions:
 
 jobs:
   lane:
-    name: Browser performance lane
+    name: Browser performance lane (${{ matrix.minnow }}, ${{ matrix.scale }})
     runs-on: ubuntu-latest
+    # Each variant on its own runner, with its own DuckDB and SQLite references measured there.
+    strategy:
+      fail-fast: false
+      matrix:
+        minnow: ${{ fromJSON(github.event.schedule == '0 9 * * 0' && '["next-idb"]' || (inputs.minnow || 'all') == 'all' && '["legacy","next-opfs","next-idb"]' || format('["{0}"]', inputs.minnow)) }}
+        scale: ${{ fromJSON(github.event.schedule == '0 9 * * 0' && '["default","large"]' || format('["{0}"]', inputs.scale || 'default')) }}
     # Measured locally (8 threads, busy): a whole default run -- the point suite, then W1M, W500 and
     # S1 including their first loads and one W1M reload after a corrupted store -- took 62 minutes;
     # with the datasets cached, about 45. A 4-vCPU runner is slower and loads every night, so the
-    # default run gets 240 minutes. The large scales take hours and are opt-in.
-    timeout-minutes: ${{ (inputs.scale || 'default') == 'default' && 240 || 355 }}
+    # default run gets 240 minutes. The large scales take hours and are opt-in, except next-idb's
+    # weekly run.
+    timeout-minutes: ${{ matrix.scale == 'default' && 240 || 355 }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -70,11 +85,12 @@ jobs:
           # context is only available at step level.
           MINNOW_BROWSER_PERF_DIR: ${{ runner.temp }}/minnow-browser-perf
           # Inputs reach the shell as variables, never as interpolated script text.
-          SCALE: ${{ inputs.scale || 'default' }}
+          SCALE: ${{ matrix.scale }}
+          MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
         run: |
-          args=(--scale="$SCALE" --out=browser-perf-results)
+          args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
           if [[ -n "$CELLS" && "$RECALIBRATE" != cells ]]; then
             echo "cells is read only with recalibrate=cells" >&2
             exit 1
@@ -97,7 +113,8 @@ jobs:
         # The rebuild core's storage in real Chromium on the runner's disk, OPFS and IndexedDB:
         # cache hits, a cold coalesced slab read, publish latency, commit latency with and without
         # a log flush. Recorded nightly next to the lane's results; nothing judges it yet.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -110,7 +127,8 @@ jobs:
         # real Chromium: prebuilt batches, operator cost only, wall time min and median of five.
         # Recorded nightly so layout changes (row layout, partitioning) use the same scheduled
         # runner; nothing judges it or qualifies host quietness.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -125,7 +143,8 @@ jobs:
         # renderer RSS peak, worker heap and pool residency. This bypasses the real scan and
         # result transport; the next step measures those. Both are recorded, not judged.
         # A runner whose disk cannot take the table can lower MINNOW_EXPORT_ROWS.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         env:
           MINNOW_EXPORT_ROWS: "1048576"
@@ -140,7 +159,8 @@ jobs:
         # Five cold exports share one owner; record rows/s, setup-excluded worker CPU and RSS
         # from a fixed post-setup baseline. The generated group is copied to distinct addresses.
         # No throughput or memory threshold is enforced by this recorded-only step.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         env:
           MINNOW_EXPORT_ROWS: "1048576"
@@ -156,7 +176,8 @@ jobs:
         # of a worker running builders, publish, reclaim, log flush and truncate, and spill; after
         # each, a new worker reopens, checks the acknowledged root and log bytes, audits exactly and
         # carries on. Any corruption fails the step; the kill and phase table is recorded.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -169,7 +190,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: browser-perf
+          name: browser-perf-${{ matrix.minnow }}-${{ matrix.scale }}
           path: |
             browser-perf.txt
             storage-microbench.txt
@@ -183,6 +204,7 @@ jobs:
 
   owner:
     name: Owner latency observation (R6; not acceptance)
+    if: github.event.schedule != '0 9 * * 0'
     runs-on: ubuntu-latest
     # The latency spec takes about two minutes per engine on a quiet runner; installs dominate.
     timeout-minutes: 45
@@ -223,7 +245,7 @@ jobs:
 
   owner-acceptance:
     name: R6 acceptance (qualified quiet runner)
-    if: vars.R6_QUIET_RUNNER != ''
+    if: vars.R6_QUIET_RUNNER != '' && github.event.schedule != '0 9 * * 0'
     runs-on: ${{ vars.R6_QUIET_RUNNER }}
     timeout-minutes: 120
     steps:

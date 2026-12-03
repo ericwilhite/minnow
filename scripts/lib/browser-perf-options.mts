@@ -4,12 +4,14 @@
  */
 import {
   ANALYTICS_DATASETS,
+  MINNOW_VARIANTS,
   POINT_CELLS,
   SMOKE_DATASETS,
   analyticsCells,
   analyticsDataset,
   type AnalyticsCell,
   type AnalyticsDataset,
+  type MinnowVariant,
   type PointCellName,
 } from "../browser-perf/catalogue.ts";
 
@@ -17,6 +19,7 @@ export const MIN_WARM = 5;
 
 const KNOWN = new Set([
   "suite",
+  "minnow",
   "scale",
   "only",
   "with-sqlite",
@@ -34,6 +37,8 @@ export interface LaneOptions {
   flag(name: string): boolean;
   option(name: string): string | undefined;
   readonly suite: "point" | "analytics" | "all";
+  /** Which Minnow the `minnow` engine is; each variant has its own baseline profile. */
+  readonly minnowVariant: MinnowVariant;
   readonly update: boolean;
   readonly warm: number;
   readonly timeoutMs: number;
@@ -65,9 +70,15 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
       throw new Error(`Unknown argument ${argument}`);
   }
 
-  const suite = option("suite") ?? "all";
+  const minnowVariant = (option("minnow") ?? "legacy") as MinnowVariant;
+  if (!MINNOW_VARIANTS.includes(minnowVariant))
+    throw new Error(`--minnow must be one of ${MINNOW_VARIANTS.join(", ")}`);
+  // The point suite is not wired for the rebuild yet: it defaults to analytics, and only that.
+  const suite = option("suite") ?? (minnowVariant === "legacy" ? "all" : "analytics");
   if (suite !== "point" && suite !== "analytics" && suite !== "all")
     throw new Error(`--suite must be point, analytics or all`);
+  if (minnowVariant !== "legacy" && suite !== "analytics")
+    throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   const update = flag("update");
   const warm = Number(option("warm") ?? MIN_WARM);
   if (!Number.isInteger(warm) || warm < 1) throw new Error("--warm must be a positive integer");
@@ -110,6 +121,7 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
     flag,
     option,
     suite,
+    minnowVariant,
     update,
     warm,
     timeoutMs,
