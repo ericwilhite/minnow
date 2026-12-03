@@ -73,8 +73,13 @@ const shape = fc.record({
   ),
   operand: fc.integer({ min: 0, max: 60 }),
   arms: fc.integer({ min: 1, max: 30 }),
+  // What stands before the long chains of a body and a CHECK: the charge must count every token
+  // the front end reads after it (a `--` ends at a carriage return; bracketed comments nest).
+  gap: fc.constantFrom("none" as const, "cr" as const, "lf" as const, "nested" as const),
 });
 type Shape = typeof shape extends fc.Arbitrary<infer T> ? T : never;
+
+const GAPS = { none: " ", cr: " -- c\r", lf: " -- c\n", nested: " /* /* */ ' */" } as const;
 
 function setup(h: Shape): string[] {
   const def = (i: number) => `DEFAULT ${String(i)}${" + 1".repeat(h.defaultTerms)}`;
@@ -85,7 +90,8 @@ function setup(h: Shape): string[] {
   ).join("");
   const checks = Array.from(
     { length: h.checks },
-    (_, i) => `,CONSTRAINT k${String(i)} CHECK (c0${" + 1".repeat(i * 5)} > -1000000)`,
+    (_, i) =>
+      `,CONSTRAINT k${String(i)} CHECK (c0${GAPS[h.gap]}${" + 1".repeat(i * 5)} > -1000000)`,
   ).join("");
   return [
     "CREATE TABLE p(id INT PRIMARY KEY, label TEXT)",
@@ -178,7 +184,7 @@ function copied(h: Shape): { readonly value: string | null; readonly predicate: 
 }
 
 function body(h: Shape, n: number): string {
-  let value = `OLD.id${" + 1".repeat(h.chain)}`;
+  let value = `OLD.id${GAPS[h.gap]}${" + 1".repeat(h.chain)}`;
   for (let d = 0; d < h.caseDepth; d++)
     value = `CASE WHEN NEW.id > ${String(d)} THEN ${value} ELSE OLD.id - ${String(d)} END`;
   const text = `'${h.wideChar.repeat(h.literal)}'`;
@@ -301,6 +307,9 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
           if (h.kind === "insert" && h.defaultCells > 0 && h.defaultText >= 10000)
             reach.reach("large repeated default");
           if (h.kind === "insert" && h.defaultValues) reach.reach("DEFAULT VALUES");
+          if (h.gap === "cr" && h.chain >= 150) reach.reach("long chain after a CR-ended comment");
+          if (h.gap === "nested" && h.chain >= 150)
+            reach.reach("long chain after a nested comment");
           if (h.copies !== "none" && (h.kind !== "insert" || copied(h).value !== null))
             reach.reach(`copies ${h.copies}`);
         } finally {
@@ -332,6 +341,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies: "none",
               operand: 0,
               arms: 1,
+              gap: "cr",
             },
           ],
           [
@@ -355,6 +365,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies: "none",
               operand: 0,
               arms: 1,
+              gap: "none",
             },
           ],
           [
@@ -378,6 +389,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies: "none",
               operand: 0,
               arms: 1,
+              gap: "nested",
             },
           ],
           [
@@ -401,6 +413,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies: "none",
               operand: 0,
               arms: 1,
+              gap: "none",
             },
           ],
           // Every parser copy site, at a large operand and many arms.
@@ -425,6 +438,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies,
               operand: 60,
               arms: copies === "nestedCase" ? 12 : 30,
+              gap: "none" as const,
             },
           ]) as Array<[Shape]>),
           // Review scenario: (note, 100,000 x) NOT IN 100 two-column rows, in a DELETE body.
@@ -449,6 +463,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies: "rowNotInLiteral",
               operand: 0,
               arms: 100,
+              gap: "none",
             },
           ],
           // Review scenario: ten DEFAULT rows of a 100,000-character text default.
@@ -473,6 +488,7 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
               copies: "none",
               operand: 0,
               arms: 1,
+              gap: "none",
             },
           ],
         ],
@@ -482,6 +498,57 @@ for (const seed of seedsFor("next-native-preparation-bound", [49721, 49722]))
     // Directional: how much of each bound the largest preparation used.
     expect(worst).toBeGreaterThan(0);
   }, 300000);
+
+// The review of #96 (P2-A): a 300-term chain after each gap, in a trigger body and in a CHECK. Before
+// scanSql ended `--` at a carriage return and nested bracketed comments, it skipped the chain after
+// `-- c` + CR (the front end reads it) and after the nested comment (a quote left in it hid the
+// chain): the charge was 4 to 5 times short of what lowering retained.
+it.each(Object.entries(GAPS))("charges the tokens after a %s gap", async (_, gap) => {
+  const terms = " + 1".repeat(300);
+  const core = new StorageCore(256);
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE p(id INT PRIMARY KEY)");
+    await core.execute(
+      `CREATE TABLE t(id INT PRIMARY KEY, v INT, note TEXT, CONSTRAINT k CHECK (v${gap}${terms} > -1000000 OR note = 'x'))`,
+    );
+    await core.execute(
+      `CREATE TRIGGER tr AFTER UPDATE ON p BEGIN UPDATE t SET v = OLD.id${gap}${terms}, note = 'x' WHERE id = OLD.id; END`,
+    );
+    const catalog = core.harness.path.catalog;
+    const stored = catalog.triggers[0]?.statements[0];
+    if (stored === undefined) throw new Error("no trigger body");
+    const meter = counting();
+    const lowered = lowerBodyMetered(
+      { planner: core.lowerer, context: core.context() },
+      catalog,
+      stored,
+      meter,
+    );
+    if (lowered.kind !== "modify") throw new Error("modify body required");
+    expect
+      .soft(bodyRetainedBytes(lowered.plan, stored.bindings.length), "trigger body")
+      .toBeLessThanOrEqual(meter.charged);
+    const table = catalog.tables.find((candidate) => candidate.name === "t");
+    if (table === undefined) throw new Error("no t");
+    const rules = counting();
+    rules.charge(rulePreparationBound(table));
+    const expr = withCopyMeter(rules, () => core.lowerer.lowerTableRules(table, catalog));
+    const program = compileTableRules(table, catalog.version, expr);
+    const defaults = table.columns
+      .filter((column) => column.generatedSql === null)
+      .map((column) => ({
+        tableId: table.id,
+        columnId: column.id,
+        expr: expr.defaults?.find((d) => d.columnId === column.id)?.expr ?? null,
+      }));
+    expect
+      .soft(ruleRetainedBytes({ expr, program, defaults }), "CHECK")
+      .toBeLessThanOrEqual(rules.charged);
+  } finally {
+    await core.close();
+  }
+});
 
 it("counts tokens without building them", () => {
   const names: string[] = [];
@@ -507,6 +574,8 @@ it("counts tokens without building them", () => {
   ]);
   // || and >= count as two tokens each, which only raises a bound.
   expect(scan.tokens).toBe(23);
+  // A `--` comment ends at a carriage return; a bracketed comment ends at its own `*/`.
+  expect(scanSql("a -- c\r b /* x /* y */ ' */ c").tokens).toBe(3);
 });
 
 it("runs single-set grouping, multi-set ROLLUP and quoted keyword bodies like PostgreSQL", async () => {

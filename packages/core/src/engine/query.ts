@@ -1159,7 +1159,8 @@ let recordDeclaredTypes = false;
 
 /**
  * Runs `compile` with `declaredTypeName` / `declaredLength` on numeric and character column
- * definitions and CAST targets (C5, R17.4).
+ * definitions and CAST targets (C5, R17.4), and with PostgreSQL's end of a `--` comment: a line
+ * feed or a carriage return (`tokenize`).
  * For lowering only: outside it, compiled plans are exactly as before.
  */
 export function compileWithDeclaredTypes<T>(compile: () => T): T {
@@ -16457,10 +16458,13 @@ function tokenize(sql: string): Token[] {
     }
     const pair = sql.slice(index, index + 2);
     if (pair === "--") {
-      // E161: a simple comment runs to the end of the line, which PostgreSQL's scanner ends at a
-      // line feed or a carriage return (scan.l `newline [\n\r]`).
+      // E161: a simple comment runs to the end of the line. PostgreSQL's scanner ends it at a
+      // line feed or a carriage return (scan.l `newline [\n\r]`); next/ reads it so (it compiles
+      // under `compileWithDeclaredTypes`). 0.x ends it at a line feed only, so the view, CHECK,
+      // generated-column and trigger texts a 0.x database stored read as they did (user ruling).
       let end = index + 2;
-      while (end < sql.length && sql[end] !== "\n" && sql[end] !== "\r") end += 1;
+      while (end < sql.length && sql[end] !== "\n" && (sql[end] !== "\r" || !recordDeclaredTypes))
+        end += 1;
       index = Math.min(end + 1, sql.length);
       continue;
     }
