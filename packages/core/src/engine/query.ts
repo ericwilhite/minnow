@@ -31,6 +31,7 @@ import {
   rowFieldSource,
   rememberRowObject,
   rememberRewrite,
+  rememberUnaryPlus,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -12334,7 +12335,9 @@ class Parser {
     if (token.kind === "operator" && token.text === "+") {
       // Unary plus is the identity the standard allows in front of any numeric operand.
       this.#index += 1;
-      return this.#primary();
+      const operand = this.#primary();
+      if (recordDeclaredTypes) rememberUnaryPlus(operand);
+      return operand;
     }
     if (token.kind === "operator" && token.text === "*") {
       this.#index += 1;

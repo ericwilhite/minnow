@@ -375,12 +375,19 @@ export class Catalog implements CatalogView {
         );
         if (table === undefined)
           throw new CatalogChangeError(`Index ${String(change.indexId)} does not exist`);
+        // PostgreSQL: an index a constraint requires is not dropped on its own (2BP01, "cannot
+        // drop index … because constraint … requires it"). A UNIQUE constraint's index is stored
+        // as a CREATE UNIQUE INDEX's is (role "unique"), so it is dropped as one, with its rule
+        // (divergences.ts UNIQUE_CONSTRAINT_INDEX_IS_DROPPED).
         if (table.primaryKey === change.indexId)
-          throw new CatalogChangeError("A primary key's index cannot be dropped");
+          throw new CatalogChangeError("A primary key's index cannot be dropped", "2BP01");
         for (const other of this.tables)
           for (const fk of other.foreignKeys)
             if (fk.parentIndexId === change.indexId || fk.supportIndexId === change.indexId)
-              throw new CatalogChangeError(`Index ${String(change.indexId)} serves a foreign key`);
+              throw new CatalogChangeError(
+                `Index ${String(change.indexId)} serves a foreign key`,
+                "2BP01",
+              );
         return [{ op: "dropIndex", tableId: table.id, indexId: change.indexId }];
       }
       case "createSequence": {
@@ -533,8 +540,11 @@ export class Catalog implements CatalogView {
               ),
             ))
         )
+          // PostgreSQL renames it and its dependents follow; next/ stores their SQL text, which
+          // it cannot rewrite yet: a feature refusal (RENAME_COLUMN_UNDER_DEPENDENTS, filed).
           throw new CatalogChangeError(
             "Cannot rename a column used by a stored expression or view",
+            "0A000",
           );
         if (!samePhysicalType(prior.type, column.type))
           throw new CatalogChangeError("ALTER column type requires a rewrite");

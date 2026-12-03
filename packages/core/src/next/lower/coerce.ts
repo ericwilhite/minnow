@@ -36,6 +36,35 @@ import {
 export interface Typed {
   /** Internal composite rendered as JSON bytes only for a later JSON consumer. */
   readonly record?: true;
+  /**
+   * With `record`: a table's or view's whole row, whose PostgreSQL type is that relation's named
+   * composite type. Without it, a record is PostgreSQL's anonymous `record` (`ROW(…)`, the whole
+   * row of a subquery, CTE or VALUES list).
+   */
+  readonly composite?: true;
+  /**
+   * PostgreSQL's analysis type where next/ has no such type and `expr.type` stands for it: an
+   * unbounded `bpchar` (next/ keeps char(n), CHAR_BESIDE_A_VALUE_IS_REFUSED) or an unbounded
+   * `character varying` (next/ says text, BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT). CREATE TABLE AS
+   * refuses a column of either (lower/create.ts): it never creates a different type.
+   */
+  readonly analysed?: Analysed;
+  /**
+   * The type PostgreSQL's planner gives the value where it differs from the analysis's. Constant
+   * folding drops COALESCE's NULL arguments and CASE's constant WHENs, so `COALESCE(n42, NULL)`
+   * plans as `n42`, numeric(4,2), where the analysis (a view, WITH NO DATA) says numeric. CREATE
+   * TABLE AS takes its columns' types from the plan (createas.c). `"unknown"`: a fold next/ does
+   * not follow (one inside a subquery, CTE or set operation, or under a constant WHEN that is
+   * not a literal), which CREATE TABLE AS refuses.
+   */
+  readonly planned?: Planned;
+  /**
+   * Parameter slots a NULL value of which changes `planned`: PostgreSQL plans CREATE TABLE AS
+   * with the bound values and drops a NULL COALESCE argument, so `COALESCE(n42, $1)` is numeric
+   * for 1.005 and numeric(4,2) for NULL. `planned` is the type for non-NULL values; CREATE TABLE
+   * AS refuses a NULL in these slots (owner/compose.ts).
+   */
+  readonly nonNull?: readonly number[];
   readonly expr: ScalarExpr;
   readonly nullable: boolean;
   /** Renders as a JS bigint (ruling R17.1; lower/result.ts). */
@@ -44,6 +73,137 @@ export interface Typed {
     | { readonly kind: "text"; readonly text: string }
     | { readonly kind: "null" }
     | { readonly kind: "param"; readonly index: number };
+}
+
+/** PostgreSQL's analysis type of a value where next/ has none (`Typed.analysed`). */
+export type Analysed = "bpchar" | "varchar";
+/** PostgreSQL's planned type of a value (`Typed.planned`). */
+export type Planned = PhysicalType | Analysed | "unknown";
+/** A value's PostgreSQL types where they are not its next/ type. */
+export type PgTypes = Pick<Typed, "analysed" | "planned" | "nonNull">;
+
+/** The union of the values' `nonNull` slots. */
+function nonNullOf(values: ReadonlyArray<Pick<Typed, "nonNull">>): PgTypes {
+  const slots = [...new Set(values.flatMap((value) => value.nonNull ?? []))];
+  return slots.length === 0 ? {} : { nonNull: slots.sort((a, b) => a - b) };
+}
+
+/** The value's type as PostgreSQL's planner gives it. */
+export function plannedOf(value: Typed): Planned {
+  return value.planned ?? value.analysed ?? value.expr.type;
+}
+
+export function samePlanned(left: Planned, right: Planned): boolean {
+  return typeof left === "string" || typeof right === "string"
+    ? left === right
+    : samePhysicalType(left, right);
+}
+
+/**
+ * The PostgreSQL types of a value whose next/ type is `type`, which takes it from `inputs` (CASE,
+ * COALESCE, GREATEST, LEAST, a set operation), each coerced to it as `coerced`; the planner's
+ * constant folding keeps those at `kept` (all of them when nothing folds).
+ *
+ * Analysis (select_common_type, select_common_typmod): char(n) beside anything but its own type
+ * is bpchar; varchar(n) beside unknowns or other varchars is character varying. Plan (exprTypmod
+ * after eval_const_expressions): one input left has its own type, several keep a type only when
+ * they all have it; an untyped input (NULL, a literal, `$n`) is the analysis's type, without a
+ * modifier, as coerce_type makes it (next/'s own NULL keeps char(n)).
+ */
+export function pgTypes(
+  type: PhysicalType,
+  inputs: readonly Typed[],
+  coerced: readonly Typed[] = inputs,
+  kept: readonly number[] = inputs.map((_, index) => index),
+): PgTypes {
+  const typed = inputs.filter((input) => !untyped(input));
+  const analysed: Typed["analysed"] =
+    isChar(type) &&
+    inputs.some(
+      (input) =>
+        untyped(input) || input.analysed !== undefined || !samePhysicalType(input.expr.type, type),
+    )
+      ? "bpchar"
+      : type.kind === "text" &&
+          type.maxLength === undefined &&
+          type.fixed !== true &&
+          typed.length > 0 &&
+          typed.every(
+            (input) =>
+              input.analysed === "varchar" ||
+              (input.expr.type.kind === "text" &&
+                input.expr.type.maxLength !== undefined &&
+                input.expr.type.fixed !== true),
+          )
+        ? "varchar"
+        : undefined;
+  const analysis: Planned = analysed ?? type;
+  const plans = kept.map((index) => {
+    const input = inputs[index];
+    const value = coerced[index];
+    return input === undefined || value === undefined || untyped(input)
+      ? analysis
+      : plannedOf(value);
+  });
+  const [first] = plans;
+  const planned: Planned = plans.includes("unknown")
+    ? "unknown"
+    : first !== undefined && plans.every((each) => samePlanned(each, first))
+      ? first
+      : analysis;
+  return {
+    ...(analysed === undefined ? {} : { analysed }),
+    ...(samePlanned(planned, analysis) ? {} : { planned }),
+    ...nonNullOf(kept.flatMap((index) => coerced[index] ?? [])),
+  };
+}
+
+/**
+ * An input with no type of its own to select_common_type: an untyped literal or NULL, or a `$n`.
+ * A `$n` stays one when a re-plan has fixed its type (text for one beside varchar(n), where
+ * PostgreSQL deduces character varying), so every plan of a statement types it alike.
+ */
+function untyped(input: Typed): boolean {
+  return input.pending !== undefined || input.expr.op === "param";
+}
+
+/**
+ * A value read through a relation the planner may or may not flatten into its reader (a
+ * subquery, CTE, view, or scalar subquery): its analysis type is kept, and a planned type that
+ * differs from it is one next/ does not follow (`"unknown"`).
+ */
+export function opaque(value: PgTypes): PgTypes {
+  return {
+    ...(value.analysed === undefined ? {} : { analysed: value.analysed }),
+    ...(value.planned === undefined ? {} : { planned: "unknown" as const }),
+    ...nonNullOf([value]),
+  };
+}
+
+/** A value's PostgreSQL types (`analysed`, `planned`), for a value that reads it as it is. */
+export function pgTypesOf(value: PgTypes): PgTypes {
+  return {
+    ...(value.analysed === undefined ? {} : { analysed: value.analysed }),
+    ...(value.planned === undefined ? {} : { planned: value.planned }),
+    ...nonNullOf([value]),
+  };
+}
+
+/**
+ * The result of a function that returns its argument's type without its modifier (min, max, lag,
+ * lead, first_value, last_value, nth_value), as PostgreSQL types it: numeric(p, s) is numeric,
+ * char(n) is bpchar (next/ keeps char(n): `analysed`), and varchar(n) is character varying for a
+ * window function (`varchar`) but text for min and max, which only text has.
+ */
+export function unmodified(
+  argument: Pick<Typed, "analysed"> & { readonly type: PhysicalType },
+  varchar: boolean,
+): { readonly type: PhysicalType; readonly analysed?: "bpchar" | "varchar" } {
+  const { type } = argument;
+  if (isChar(type)) return { type, analysed: "bpchar" };
+  if (type.kind === "text" && (type.maxLength !== undefined || argument.analysed === "varchar"))
+    return varchar ? { type: { kind: "text" }, analysed: "varchar" } : { type: { kind: "text" } };
+  return { type: baseType(type) };
 }
 
 const NO_TYPES: ReadonlyArray<PhysicalType | null> = [];

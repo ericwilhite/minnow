@@ -84,6 +84,7 @@ import {
   failedStatementTakesSnapshot,
 } from "../lower/snapshot-rule.js";
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
+import { unsupported } from "../lower/errors.js";
 import type { LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
@@ -1464,11 +1465,14 @@ class ComposedSession implements EngineSession {
     context: RunContext,
   ): Run {
     /**
-     * CREATE TABLE AS resolves whole under the writer turn (#69 r9: a waiting write runs by name
-     * after the holder): its columns, its rows and its tag come from one plan of its query, made
-     * against the catalog it creates the table in. Planned before the turn (autocommit), against a
-     * catalog the holder has since changed, it is planned again (#87 review: a queued copy kept
-     * the old column names and copied the renamed columns' values).
+     * DDL resolves whole under the writer turn (#69 r9: a waiting write runs by name after the
+     * holder). Planned before the turn (autocommit), against a catalog the holder has since
+     * changed, it is planned again against the turn's catalog, as PostgreSQL checks again after
+     * its lock wait: an ALTER TABLE computed from the old definition overwrote the holder's
+     * committed columns and their values, and a duplicate CREATE or a second DROP reached the
+     * catalog's internal refusal (#87 r9 review). CREATE TABLE AS's columns, rows and tag come
+     * from one plan of its query, made against the catalog it creates the table in (#87 review: a
+     * queued copy kept the old column names and copied the renamed columns' values).
      */
     const ctas = planned.command === "SELECT" || planned.command === "CREATE TABLE AS";
     const apply = async (
@@ -1480,7 +1484,7 @@ class ComposedSession implements EngineSession {
       skipped: boolean;
     }> => {
       let lowered = planned;
-      if (ctas && tx.catalog.version !== planned.catalogVersion) {
+      if (tx.catalog.version !== planned.catalogVersion) {
         // Its parameters are typed against this catalog too, as PostgreSQL types them when it
         // analyses the statement (after the holder, in the serial order): a type inferred from
         // the old catalog bound a value the new column no longer compares equal to (#87 r2
@@ -1492,7 +1496,7 @@ class ComposedSession implements EngineSession {
           tx.catalog,
           context.preparedParameters === true ? planned.parameters : undefined,
         ).lowered;
-        if (again.kind !== "ddl") throw new TypeError("CREATE TABLE AS planned as another kind");
+        if (again.kind !== "ddl") throw new TypeError("DDL planned again as another kind");
         lowered = again;
       }
       // WITH NO DATA, or IF NOT EXISTS over an existing relation: no query runs, but its
@@ -1500,6 +1504,14 @@ class ComposedSession implements EngineSession {
       // review: a wrong count or an unparsable value created the table).
       if (ctas && lowered.followUp === null)
         await this.#bindOnly(lowered.parameters, params, context.signal);
+      // A column whose PostgreSQL type depends on whether a parameter is NULL (CREATE TABLE AS
+      // plans with the bound values): next/ types it for a non-NULL value and refuses a NULL,
+      // never creating another type (testing/divergences.ts CTAS_TYPE_NEXT_CANNOT_CREATE).
+      if (lowered.nonNullParameters?.some((slot) => params[slot] === null) === true)
+        throw unsupported(
+          "columnType",
+          "CREATE TABLE AS of a column whose type PostgreSQL's planner takes from a NULL parameter",
+        );
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,

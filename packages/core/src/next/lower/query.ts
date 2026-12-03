@@ -13,7 +13,7 @@ import type { PhysicalType } from "../types.js";
 import { isAggregateCall } from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
-import { canImplicitlyCast, coerce, settle, type Typed } from "./coerce.js";
+import { canImplicitlyCast, coerce, pgTypesOf, settle, unmodified, type Typed } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { nullLiteral } from "./literals.js";
 import {
@@ -56,6 +56,8 @@ interface AggregateDraft {
     readonly argument?: number;
   }>;
   readonly type: PhysicalType;
+  /** PostgreSQL's name for `type` where next/ has none (coerce.ts `Typed.analysed`). */
+  readonly analysed?: "bpchar" | "varchar";
   readonly nullable: boolean;
   readonly big: boolean;
   readonly filter?: Typed;
@@ -301,8 +303,8 @@ function aggregateDraft(
     case "MIN":
     case "MAX": {
       const fn = name === "MIN" ? "min" : "max";
-      // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). The result keeps
-      // the argument's modifiers (a VARCHAR(n) column's min renders as the column does).
+      // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). The result has no
+      // modifier: max over numeric(4,2) is numeric, over varchar(3) text (#87 r9 ruling 4).
       if (aggregateResult(fn, [type]) === null)
         throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
       return {
@@ -310,7 +312,7 @@ function aggregateDraft(
         args: [arg],
         distinct,
         orderBy: [],
-        type,
+        ...unmodified({ ...arg, type }, false),
         nullable: true,
         big: arg.big,
       };
@@ -454,18 +456,27 @@ class Grouping {
       expr: column(this.keys.length + position, draft.type),
       nullable: draft.nullable,
       big: draft.big,
+      ...(draft.analysed === undefined ? {} : { analysed: draft.analysed }),
     };
   }
 
   #keyColumn(position: number): Typed {
     const key = this.keys[position];
     if (key === undefined) throw new PlanningError("group key vanished", "XX000");
-    return { expr: column(position, key.expr.type), nullable: key.nullable, big: key.big };
+    return {
+      expr: column(position, key.expr.type),
+      nullable: key.nullable,
+      big: key.big,
+      ...pgTypesOf(key),
+    };
   }
 
   /** The scope of expressions over the grouped rows (HAVING, the select list, ORDER BY). */
   scope(): Scope {
     return {
+      ...(this.source.namedRow === undefined
+        ? {}
+        : { namedRow: (qualifier: string) => this.source.namedRow?.(qualifier) ?? false }),
       ...(this.source.rowPresence === undefined
         ? {}
         : {
@@ -815,6 +826,8 @@ export function lowerBlock(
     nullable: item.nullable,
     big: item.big,
     ...(item.record ? { record: true as const } : {}),
+    ...(item.composite ? { composite: true as const } : {}),
+    ...pgTypesOf(item),
     ...(item.collation === undefined ? {} : { collation: item.collation }),
   }));
   current = {

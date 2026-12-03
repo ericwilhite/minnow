@@ -16,7 +16,7 @@ import {
 } from "../../engine/query.js";
 import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
-import { samePhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import { ParameterTypes } from "./coerce.js";
 import { descriptorOf, lowerDdl, relationExists, tableInput } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
@@ -63,7 +63,7 @@ import {
   type ParameterizedPlan,
   type ParameterizedText,
 } from "./parameterize.js";
-import { resultColumn } from "./result.js";
+import { resultColumn, sqlTypeName } from "./result.js";
 import { lowerTableRules } from "./rules.js";
 import { classifyStatement } from "./statement.js";
 import { integerLiteralValue } from "./literals.js";
@@ -552,6 +552,18 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         text,
       );
       const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
+      // A record column is PostgreSQL's 42P16 when its type is the anonymous `record` (`ROW(…)`,
+      // a subquery's whole row); a table's or view's whole row has that relation's named
+      // composite type, which next/ has no column for: refused, never stored as JSON (#87 r9
+      // review P1; next/'s SELECT of either refuses too, `planned`).
+      for (const column of block.columns)
+        if (column.record) {
+          if (column.composite) throw unsupported("function", "a composite-typed column");
+          throw new PlanningError(
+            `column "${column.label ?? column.name}" has pseudo-type record`,
+            "42P16",
+          );
+        }
       const parameters = plan.state.parameters.settled();
       // Any relation of that name (a table, view, index or sequence) is the target PostgreSQL
       // finds: IF NOT EXISTS skips, otherwise 42P07.
@@ -562,16 +574,22 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       }
       // The query's output names, as a SELECT reports them: repeated names keep their spelling
       // (the parser numbers them `a_2` internally), so a repeat is refused below, as in PostgreSQL.
-      const columns = block.columns.map((column) => ({
-        name: column.label ?? column.name,
-        type: column.type,
-        declared: descriptorOf(column.type),
-        nullable: true,
-        defaultSql: null,
-        generatedSql: null,
-        identitySequence: null,
-        missing: null,
-      }));
+      // WITH NO DATA, from the statement's tokens only (#87 r2 review: a comment that read like
+      // the clause emptied the copy).
+      const noData = statement.noData === true;
+      const columns = block.columns.map((column) => {
+        const type = ctasType(column, noData);
+        return {
+          name: column.label ?? column.name,
+          type,
+          declared: descriptorOf(type),
+          nullable: true,
+          defaultSql: null,
+          generatedSql: null,
+          identitySequence: null,
+          missing: null,
+        };
+      });
       const repeated = columns.find(
         (column, index) => columns.findIndex((other) => other.name === column.name) !== index,
       );
@@ -588,14 +606,17 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           checks: [],
         },
       };
-      // WITH NO DATA, from the statement's tokens only (#87 r2 review: a comment that read like
-      // the clause emptied the copy).
-      const noData = statement.noData === true;
+      const nonNull = noData
+        ? []
+        : [...new Set(block.columns.flatMap((column) => column.nonNull ?? []))].sort(
+            (a, b) => a - b,
+          );
       return {
         ...(noData ? skipped : base),
         kind: "ddl",
         parameters,
         change,
+        ...(nonNull.length === 0 ? {} : { nonNullParameters: nonNull }),
         rowLocking: noData ? "none" : rowLockIntent(plan.builder.rowLocking),
         followUp: noData
           ? null
@@ -766,4 +787,37 @@ export function createLowerer(): Lowerer {
       };
     },
   };
+}
+
+/**
+ * A CREATE TABLE AS column's type, which is PostgreSQL's (#87 r9 ruling 3): the type of the
+ * query's plan (createas.c), whose constant folding can keep a modifier the analysis drops
+ * (`COALESCE(n42, NULL)` is numeric(4,2)); WITH NO DATA plans nothing and has the analysis's
+ * (numeric). Where next/ has no such type (an unbounded bpchar or character varying) or does not
+ * follow the planner's folding, the column is refused 0A000, never created with another type.
+ */
+function ctasType(column: RelColumn, noData: boolean): PhysicalType {
+  const type = noData
+    ? (column.analysed ?? column.type)
+    : (column.planned ?? column.analysed ?? column.type);
+  if (typeof type === "string")
+    throw unsupported(
+      "columnType",
+      type === "unknown"
+        ? `CREATE TABLE AS of a column whose type PostgreSQL's planner folds ("${column.label ?? column.name}")`
+        : `CREATE TABLE AS with a ${type === "bpchar" ? "bpchar" : "character varying"} column without a length`,
+    );
+  // A folded varchar(n) (`COALESCE(v3, NULL)`): its rows are text values, which next/ cannot
+  // write into a bounded text column yet (exec/kernels/cast.ts, the bounded text casts).
+  if (
+    !noData &&
+    type.kind === "text" &&
+    type.maxLength !== undefined &&
+    !samePhysicalType(type, column.type)
+  )
+    throw unsupported(
+      "columnType",
+      `CREATE TABLE AS of text values into a ${sqlTypeName(type)} column`,
+    );
+  return type;
 }

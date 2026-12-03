@@ -1,7 +1,7 @@
 import { installWindowInputs } from "./window-inputs.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
-import { rememberRowField } from "../../engine/json-call-sources.js";
+import { rememberRowField, rememberViewBody } from "../../engine/json-call-sources.js";
 import { PlanningError } from "./errors.js";
 import { catalogDrop } from "../../engine/catalog-ddl-sources.js";
 import type { NativeStatement } from "./statements.js";
@@ -268,6 +268,7 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
         });
         body = wrapper;
       }
+      rememberViewBody(body);
       bodies.set(name, body);
     }
     return body;

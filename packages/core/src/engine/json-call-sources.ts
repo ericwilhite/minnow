@@ -9,6 +9,8 @@ interface Provenance {
   readonly field?: RowField;
   readonly row?: string;
   readonly rewrite?: RewriteForm;
+  readonly view?: true;
+  readonly plus?: true;
 }
 /**
  * The PostgreSQL form the front end rewrote a node from, for next/'s lowering (numbers, not
@@ -58,6 +60,20 @@ export function rewriteSource(value: object): RewriteForm | undefined {
 }
 export function rememberRewrite(form: RewriteForm, ...values: object[]): void {
   for (const value of values) remember(value, { rewrite: form });
+}
+/** A view's body as next/ expands it: its whole row has the view's named composite type. */
+export function rememberViewBody(value: object): void {
+  remember(value, { view: true });
+}
+export function isViewBody(value: object): boolean {
+  return get(value)?.view === true;
+}
+/** An operand written after a unary `+`, which the parser drops (PostgreSQL's numeric_uplus). */
+export function rememberUnaryPlus(value: object): void {
+  remember(value, { plus: true });
+}
+export function unaryPlusSource(value: object): boolean {
+  return get(value)?.plus === true;
 }
 /** Clone hooks preserve call identity, record labels and exact field bindings together. */
 export function copyJsonCall(source: object, target: object): void {

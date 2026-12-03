@@ -8,7 +8,13 @@ import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import type { ParameterTypes, Typed } from "./coerce.js";
+import {
+  pgTypesOf,
+  type Analysed,
+  type ParameterTypes,
+  type Planned,
+  type Typed,
+} from "./coerce.js";
 import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
@@ -17,6 +23,12 @@ import type { OuterResolver } from "./from.js";
 /** An output column of a lowered relation, with what result descriptors need. */
 export interface RelColumn {
   readonly record?: true;
+  /** With `record`: a named composite (coerce.ts `Typed.composite`). */
+  readonly composite?: true;
+  /** PostgreSQL's analysis and planned types where they are not `type` (coerce.ts `Typed`). */
+  readonly analysed?: Analysed;
+  readonly planned?: Planned;
+  readonly nonNull?: readonly number[];
   readonly name: string;
   /** SQL display label; name remains the unique internal binding identity. */
   readonly label?: string;
@@ -313,6 +325,8 @@ export function relationScope(columns: readonly RelColumn[], qualifiers: readonl
         nullable: found.nullable,
         big: found.big,
         ...(found.record ? { record: true as const } : {}),
+        ...(found.composite ? { composite: true as const } : {}),
+        ...pgTypesOf(found),
         ...(found.collation === undefined ? {} : { collation: found.collation }),
       };
     },

@@ -313,10 +313,12 @@ export class CatalogChangeError extends Error {
   readonly code = "MINNOW_CATALOG_CHANGE";
   /**
    * PostgreSQL's SQLSTATE: the change's own where it has one (2BP01: dependent objects still
-   * exist), else XX000. The lowerer refuses a statement with its SQLSTATE before the catalog sees
-   * it, so a change the catalog itself refuses is an internal error, and a client that reaches
-   * one still gets a code (#87 r8 review: "Fixed text requires its width" reached a client with
-   * none).
+   * exist; 0A000: a change next/ cannot make yet), else XX000. The lowerer refuses a statement
+   * with its SQLSTATE before the catalog sees it, planning it again under the writer turn when
+   * another transaction changed the catalog meanwhile (owner/compose.ts); a change the catalog
+   * itself refuses otherwise is an internal error, and a client that reaches one still gets a
+   * code (#87 r8 review: "Fixed text requires its width" reached a client with none; #87 r9
+   * review: a waiting duplicate CREATE reached XX000).
    */
   readonly sqlState: string;
   constructor(message: string, sqlState = "XX000") {
