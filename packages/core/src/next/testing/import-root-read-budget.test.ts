@@ -25,6 +25,7 @@ import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
 import { SimLocks } from "../storage/sim-disk.js";
+import { backendFor, freshRows, openOwner, outcome, seedOld } from "./import-outcome-support.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 
 const M = 2 ** 20;
@@ -148,11 +149,14 @@ for (const store of ["OPFS", "IndexedDB"] as const)
           governor: g,
           planner: createLowerer(),
         });
+        // Advance no owner time: this tests cancellation at publication, not abandonment.
+        const now = Date.now();
         const server = new OwnerServer(engine, {
           ownerId: "root-read-budget",
           epoch: lease.epoch,
           build: "test",
           abandonedStreamMs: 150_000,
+          now: () => now,
         });
         const pair = new MessageChannel();
         const client = new ProtocolClient();
@@ -228,3 +232,31 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       for (const read of reads)
         expect(read.bytes, JSON.stringify(read)).toBeLessThanOrEqual(read.free + read.besideFiller);
     }, 180_000);
+
+// SNAPSHOT_BUSY_FINISH_SWEPT_AS_ABANDONED: at the fixture's 150 s cutoff the sweep currently
+// answers AbortError ("Snapshot transport closed") and keeps row -1. It should reclaim only an
+// idle transport: Finish is still running, so import should succeed and replace -1 with 1.
+it.fails("does not abandon an active IndexedDB Finish at 150 seconds", async () => {
+  const backend = backendFor("IndexedDB");
+  const bytes = await snapshot(false);
+  await seedOld(backend);
+  let now = Date.now();
+  const target = await openOwner(backend, 64, () => now);
+  const admit = target.g.admit.bind(target.g);
+  let checks = 0;
+  vi.spyOn(target.g, "admit").mockImplementation((options) => {
+    // The second reservation is in beforePublish, while Finish is still in flight.
+    if (options.label === "snapshot publication check" && ++checks === 2) {
+      now += 150_000;
+      vi.advanceTimersByTime(75_000); // the sweep runs at half the cutoff
+    }
+    return admit(options);
+  });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const result = await outcome(target.client.importSnapshot(bytes))
+    .finally(() => target.close())
+    .finally(() => vi.useRealTimers());
+  const rows = await freshRows(backend, 64);
+  expect(checks, "the sweep ran in beforePublish").toBe(2);
+  expect({ result, rows }).toEqual({ result: "ok", rows: [[1]] });
+});
