@@ -95,6 +95,11 @@ const SUITES: Suite[] = [
   },
   { name: "next-live-close", file: "packages/core/src/next/testing/live-runtime-close.test.ts" },
   { name: "next-live-row-values", file: "packages/core/src/next/live/rows.test.ts" },
+  { name: "next-refused-batch", file: "packages/core/src/next/testing/refused-batch.test.ts" },
+  {
+    name: "next-refused-batch-memtable",
+    file: "packages/core/src/next/testing/refused-batch.test.ts",
+  },
   { name: "differential-harness", file: "packages/core/src/testing/differential-harness.test.ts" },
   { name: "block-format-properties", file: "packages/core/src/block-format/properties.test.ts" },
   { name: "sql-conformance", file: "packages/core/src/engine/sql-conformance.test.ts" },

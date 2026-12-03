@@ -1,0 +1,225 @@
+{
+  "version": "PostgreSQL 18.3 on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 7.5.0-3ubuntu1~18.04) 7.5.0, 64-bit",
+  "results": {
+    "arith/param-nines-plus-1": {
+      "case": "be2293f4f34a56f8605e027eb161e1cc78883422761bdcda564ef838eaff0167",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/quoted-nines-plus-1": {
+      "case": "c63a59876feba027ebd0f38dbf4331cc79ffe38c74adc7aa5bcceca9b57739f6",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/param-nines-plus-0": {
+      "case": "ad8d08d76a89dcb451dac04872edcd247dd1d2202ba008e32684179e57aa6bf0",
+      "types": ["numeric"],
+      "rows": [["sha256:a866980a9c28b64fb487fa7d1fc952782d33234827465ab9291338551e37f85b:131072"]]
+    },
+    "arith/param-neg-nines-minus-1": {
+      "case": "67e16e585a8fd831f81e5171c28b8051ffff9a7f5f390096e0755a8427fd12a0",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/param-nines-minus-neg1": {
+      "case": "5bbfe03b0cfdde3961ff5edc1e8f08b36b649a96a192b9c83ad347e805b6be2c",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/param-1e131071-times-10": {
+      "case": "387cbb63c4757f37cfd7281becc3f0f709dc490c9f27a91722b9b80d16028655",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/param-1e131071-times-9": {
+      "case": "4a5d1875496d04c094bd6426e713acab08320c6da9cfa164046bcd76d9378fa4",
+      "types": ["numeric"],
+      "rows": [["sha256:34c6a95ba44c0af31e195775a90753fe82e1fdc95c3e78c9fc053f57e59c9fa8:131072"]]
+    },
+    "arith/param-1e65536-squared": {
+      "case": "4a5158c37bfc9a0513eef2a5365f7a4fbaa6d8887b2b83ae0ddc8e466593a5a2",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/param-1e65535-times-1e65536": {
+      "case": "218bfafc8c0a4adb22b80dbe4bf69a404e3d6347a3518c953f7f9285f4412ea0",
+      "types": ["numeric"],
+      "rows": [["sha256:e5fda7c6f2eb81e8c668639f55ca5d97948b2c75e986f6726a7dbeb05e74022b:131072"]]
+    },
+    "arith/param-1e131071-div-0.1": {
+      "case": "747b48d53201d4e1d6341f5f5ebe17666b8e2ce044bf76f9403d0da2ea0b538d",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/param-1e131071-div-0.5": {
+      "case": "6dd0bbaf2719acea792fce4eb38becb1ab7f203f0b0c43ccb9e7bc9a2e19b38b",
+      "types": ["numeric"],
+      "rows": [["sha256:c6c70f5acf7ead49a3d2b350f125d71dedc674b3ce3376016b7bc64bdf60a50f:131074"]]
+    },
+    "arith/param-1e-16383-div-3": {
+      "case": "c3a636b5e953ba205a50123d0d0b05308b166f5b3f03fca57d0edbbb6fba72ab",
+      "types": ["numeric"],
+      "rows": [["sha256:8a99a10bc543e434a89f1b2f633a517db3f2cc28e90ac185bda6baf490de66b3:1002"]]
+    },
+    "arith/param-small-times-small": {
+      "case": "d7a799ae9be638ab5449c6d7be3a16e85da43fb45c1d475cec534401e1d92a70",
+      "types": ["numeric"],
+      "rows": [["sha256:dfaf90a0ae847ff689ff7cdebc7bd533455965052d8bc146039db4d0b4a9b252:16385"]]
+    },
+    "arith/param-dscale-16383-times-0.1": {
+      "case": "33447adc68f467e505443cd23f7354f91e73b3990b41207688202c7cfeb85862",
+      "types": ["numeric"],
+      "rows": [["sha256:dfaf90a0ae847ff689ff7cdebc7bd533455965052d8bc146039db4d0b4a9b252:16385"]]
+    },
+    "arith/param-nines-mod": {
+      "case": "4c32d8d23ea17287d7f6bc496c7faa0957efa072f10f959a45eb0d15a6fb9148",
+      "types": ["numeric"],
+      "rows": [["1"]]
+    },
+    "arith/sum-two-nines": {
+      "case": "528294d721fae84d514dae1d556b1b6d44bfc1dbaaf22f7f3d69f9ab9d6aaa9a",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/sum-nines-and-1": {
+      "case": "f3e940e85a6261c476669627f1db670eb764498dcc986646b249d6d8019417c3",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/avg-two-nines": {
+      "case": "9b9ca14eef69114787cdc66e8a409ac922c8e50df778f4d03fce661d58c28886",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/round-nines": {
+      "case": "e3a5dbd83db46a7408a04bfe743bd1add80d7a2943a548d88d8d0f86330947d7",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/nines-plus-1-minus-1": {
+      "case": "5be7259d9de3651c9ca5f306f57cf1b199aae6ff6ed7b95de8c6ee44cf75ae75",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/nines-times-1.0": {
+      "case": "d784aa05d025ae6eb5db79d44ab74e5eb87f1c5b92bae073bc3f7d546beef243",
+      "types": ["numeric"],
+      "rows": [["sha256:7e2d990dfe8af2cf878497c671f0013e43f6716d43f4c262483bb670945d5a9e:131074"]]
+    },
+    "arith/nines-div-1": {
+      "case": "adcbc22ba1a9f9d83ba5ae157b37ead9a90d35f8fe48ef960cb7eb2b80bc6b52",
+      "types": ["numeric"],
+      "rows": [["sha256:a866980a9c28b64fb487fa7d1fc952782d33234827465ab9291338551e37f85b:131072"]]
+    },
+    "arith/column-plus": {
+      "case": "7d0f724766146212383c828e6b2913fa1a65955682b83c29a36e7c2d93402c77",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "arith/where-nines-plus-1": {
+      "case": "8deed5d599adb27116c236ee920a9387b5a7895c25852c027875df78413f64d6",
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    "store/param 1e38": {
+      "case": "6dd49f44a8871aecda07f9c91bac28592690a47e8e0c7bb9c2ba04da8b71bf4b",
+      "types": ["numeric"],
+      "rows": [["100000000000000000000000000000000000000"]]
+    },
+    "store/param 1e39": {
+      "case": "f7648a82a722ffc0742e020514c9be8bc5d76b6928c6597cc237f2b36e9280c7",
+      "types": ["numeric"],
+      "rows": [["1000000000000000000000000000000000000000"]]
+    },
+    "store/param 170141183460469231731687303715884105727": {
+      "case": "39d0d0ea47feec708f87be1fd4f35225dc4180e19910f717c302b149f1eee8f6",
+      "types": ["numeric"],
+      "rows": [["170141183460469231731687303715884105727"]]
+    },
+    "store/param 170141183460469231731687303715884105728": {
+      "case": "a0986670221249dfe8b6248f5450e73bb0601d29a1af609720b5fca0d73c5fb8",
+      "types": ["numeric"],
+      "rows": [["170141183460469231731687303715884105728"]]
+    },
+    "store/param -170141183460469231731687303715884105728": {
+      "case": "ba373f60ed9af5073db7cdce22ae48878a2f3ddb93b1fe4355b09c8ed8d93eb6",
+      "types": ["numeric"],
+      "rows": [["-170141183460469231731687303715884105728"]]
+    },
+    "store/param -170141183460469231731687303715884105729": {
+      "case": "bcb3565f2b2e9e129de8ec29ba0d9e00708a343218cef6d0781ab111935d268f",
+      "types": ["numeric"],
+      "rows": [["-170141183460469231731687303715884105729"]]
+    },
+    "store/param 340282366920938463463374607431768211456": {
+      "case": "b74558e3fd0a9acfd07165e0a68e402c6ab94f5e6ba24dcea3fee98488a47e0f",
+      "types": ["numeric"],
+      "rows": [["340282366920938463463374607431768211456"]]
+    },
+    "store/param 0.1e-60": {
+      "case": "60803a88a7d8b3f2a8b7b4cf8a58443640fec43960199cca06b106683f2a9e1d",
+      "types": ["numeric"],
+      "rows": [["0.0000000000000000000000000000000000000000000000000000000000001"]]
+    },
+    "store/param 1.000000000000000000000000000000000000001": {
+      "case": "aeb2cef37be9cf2c83840d95b88cb4962a4b8d4061de81324b98f34cb686d2a6",
+      "types": ["numeric"],
+      "rows": [["1.000000000000000000000000000000000000001"]]
+    },
+    "store/constant 1e39": {
+      "case": "2fd0e6a956b84d711b294f7057f1e9aeb56655b45d78165b691a98da76a7a1fd",
+      "types": ["numeric"],
+      "rows": [["1000000000000000000000000000000000000000"]]
+    },
+    "store/insert-select": {
+      "case": "117ee7060380330b4d50192d09636a8ef283fdfe870ef040049197103c6585a2",
+      "types": ["numeric"],
+      "rows": [["1000000000000000000000000000000000000000"]]
+    },
+    "store/update": {
+      "case": "8af4d89491e20de46b1f1a386049f840db2d4a760dd9f015b7dd83e90efc646a",
+      "types": ["numeric"],
+      "rows": [["10000000000000000000000000000000000000000"]]
+    },
+    "store/typed 50": {
+      "case": "eeacfb5414d9bbc76f5408bd040a9bb4654c7876b56c2c2f1cbf67548c92df49",
+      "types": ["numeric"],
+      "rows": [["1000000000000000000000000000000000000000000000"]]
+    },
+    "store/typed 60,30": {
+      "case": "5cd03a27e8ededf157f94e2d4c702e29a633ee3bd00676bc69d4807c441204bf",
+      "types": ["numeric"],
+      "rows": [["123456789012345678901234567890.123456789012345678901234567890"]]
+    },
+    "arith/nines-plus-0.5": {
+      "case": "be0ec79cbd3b7b8b64651fde841f7945768682305da2d8019d30b2b2f06f0f85",
+      "types": ["numeric"],
+      "rows": [["sha256:5e23b73f35e8521965f437f1e25a8cb4fa8ae058493458546abee84c29fc84c2:131074"]]
+    },
+    "arith/nines-minus-0.25": {
+      "case": "612a82e62d182f68d56c8f3ef4410d43da57fe7758416e97924929eac9bf6e9f",
+      "types": ["numeric"],
+      "rows": [["sha256:fd8393d985e90fa8cd8132665be6bdcdaf55bf5f548015d1d35d551225561932:131075"]]
+    },
+    "arith/nines-times-1.00": {
+      "case": "b95312fefcc2a77b36842457e2a5c8edc853aa05adab4afdabbbf026d422ebcc",
+      "types": ["numeric"],
+      "rows": [["sha256:8a06447b908412ae8036235bec0f897415855053d722e93ea5b8749e6bb8494f:131075"]]
+    },
+    "arith/nines-div-1.0": {
+      "case": "001fff68c9c7415fcca1baf706e974717c9542468a628e5f858256ada0b91ad2",
+      "types": ["numeric"],
+      "rows": [["sha256:7e2d990dfe8af2cf878497c671f0013e43f6716d43f4c262483bb670945d5a9e:131074"]]
+    },
+    "arith/sixes-times-1.5": {
+      "case": "a0f60b9cd7b3504a0b87206539c59a8b1ffb4babd0fc37f08ef9f65dcdda908e",
+      "types": ["numeric"],
+      "rows": [["sha256:7e2d990dfe8af2cf878497c671f0013e43f6716d43f4c262483bb670945d5a9e:131074"]]
+    },
+    "arith/sum-nines-and-0.5": {
+      "case": "e4551bb6e01d5fc9631d97b5de26a306098d07f3694164790113fb3e613fe192",
+      "types": ["numeric"],
+      "rows": [["sha256:5e23b73f35e8521965f437f1e25a8cb4fa8ae058493458546abee84c29fc84c2:131074"]]
+    }
+  }
+}

@@ -452,24 +452,45 @@ export class Memtable {
         sum: new Float64Array(this.#summarySlots),
       };
     }
+    const start = this.rowCount;
     let done = 0;
     while (done < count) {
       const chunkIndex = Math.floor(this.rowCount / MEMORY_CHUNK_ROWS);
       const room = MEMORY_CHUNK_ROWS - (this.rowCount % MEMORY_CHUNK_ROWS);
       const take = Math.min(room, count - done);
-      this.columns.forEach((column, c) => {
-        const list = need(this.chunks[c]);
-        let chunk = list[chunkIndex];
-        if (chunk === undefined) {
-          chunk = new ColumnChunk(column.type, this.#counter);
-          list.push(chunk);
+      try {
+        this.columns.forEach((column, c) => {
+          const list = need(this.chunks[c]);
+          let chunk = list[chunkIndex];
+          if (chunk === undefined) {
+            chunk = new ColumnChunk(column.type, this.#counter);
+            list.push(chunk);
+          }
+          const vector = columns[c];
+          if (vector === undefined) throw new RangeError("A batch lacks a column");
+          const before = chunk.length;
+          chunk.append(vector, rows, from + done, from + done + take);
+          this.#summarize(c, chunkIndex, chunk, before, chunk.length);
+        });
+      } catch (error) {
+        // A value one column could not take (a NUMERIC past 128 bits, a refused memory charge)
+        // left the columns before it longer than the rest: every column goes back to `rowCount`,
+        // or row `rowCount` would read one row's leading columns beside the next one's.
+        const kept = this.rowCount - chunkIndex * MEMORY_CHUNK_ROWS;
+        for (const list of this.chunks) {
+          const chunk = list[chunkIndex];
+          if (chunk === undefined) continue;
+          if (kept > 0) chunk.truncate(kept);
+          else {
+            list.length = chunkIndex;
+            this.#releaseChunk(chunk);
+          }
         }
-        const vector = columns[c];
-        if (vector === undefined) throw new RangeError("A batch lacks a column");
-        const before = chunk.length;
-        chunk.append(vector, rows, from + done, from + done + take);
-        this.#summarize(c, chunkIndex, chunk, before, chunk.length);
-      });
+        // A batch that crossed a chunk boundary already counted its earlier chunks' rows, and no
+        // undo entry names them yet: they go too, or the next statement's mark would show them.
+        if (this.rowCount > start) this.truncate(start, Number.POSITIVE_INFINITY);
+        throw error;
+      }
       this.rowCount += take;
       this.#appendedRows = this.rowCount;
       done += take;

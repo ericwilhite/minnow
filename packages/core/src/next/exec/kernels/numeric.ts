@@ -3,6 +3,7 @@
  * their stride form, int64-family values as bigint, decimal slots as (coefficient, scale, special).
  */
 import { int128At } from "../../vector/int128.js";
+import { NumericOutOfRangeError } from "../errors.js";
 import type { FlatVector, Int64Values, Validity, Vector, VectorData } from "../../vector/vector.js";
 
 export type DecimalData = Extract<VectorData, { layout: "decimal" }>;
@@ -61,4 +62,32 @@ export function specialAt(data: DecimalData, index: number): number {
 
 export function pow10(exponent: number): bigint {
   return 10n ** BigInt(exponent);
+}
+
+/**
+ * PostgreSQL's NUMERIC limits (numeric.c NUMERIC_WEIGHT_MAX / NUMERIC_DSCALE_MAX): at most 131,072
+ * digits before the decimal point and 16,383 after. A result beyond them is 22003 "value overflows
+ * numeric format" when it is produced (emitted): exact intermediates may pass it and come back.
+ */
+export const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
+
+/**
+ * 10^131072 and its negation, made at the first check: a coefficient strictly between them has at
+ * most 131,072 digits, so it is in range at any scale ≥ 0 (scales here are never negative), and a
+ * BigInt compare decides it. Only a longer one has its digits counted (#98 review P2-1: counted
+ * past 10^38, for every past-128-bit product and quotient, it cost those paths 25–60%).
+ */
+let rangeCeiling: bigint | undefined;
+let rangeFloor: bigint | undefined;
+
+/** Throws 22003 when `coefficient × 10^−scale` has more integer digits than NUMERIC allows. */
+export function checkNumericRange(coefficient: bigint, scale: number): bigint {
+  rangeCeiling ??= 10n ** BigInt(NUMERIC_MAX_INTEGER_DIGITS);
+  rangeFloor ??= -rangeCeiling;
+  if (coefficient >= rangeCeiling || coefficient <= rangeFloor) {
+    const digits = (coefficient < 0n ? -coefficient : coefficient).toString().length;
+    if (digits - scale > NUMERIC_MAX_INTEGER_DIGITS)
+      throw new NumericOutOfRangeError("value overflows numeric format");
+  }
+  return coefficient;
 }

@@ -57,6 +57,7 @@ import { ADD, DIV, MUL, SUB, floatLoop, int32Loop, zeroSeen } from "./loops.js";
 import {
   POW10,
   bigAt,
+  checkNumericRange,
   coefficientAt,
   constantIsNull,
   scaleAt,
@@ -1018,16 +1019,19 @@ class DecimalNode extends BinaryNode {
       const y = coefficientAt(rd, ri);
       if (op === MUL) {
         // PostgreSQL rounds a product past the largest display scale to it (mul_var's rscale).
+        // A result past NUMERIC's 131,072 integer digits is 22003, as numeric.c's make_result.
         const scale = sa + sb;
-        values[i] =
-          scale > NUMERIC_MAX_SCALE ? roundHalfAway(x * y, scale - NUMERIC_MAX_SCALE) : x * y;
+        values[i] = checkNumericRange(
+          scale > NUMERIC_MAX_SCALE ? roundHalfAway(x * y, scale - NUMERIC_MAX_SCALE) : x * y,
+          Math.min(scale, NUMERIC_MAX_SCALE),
+        );
         scales[i] = Math.min(scale, NUMERIC_MAX_SCALE);
         continue;
       }
       const scale = sa > sb ? sa : sb;
       const ax = sa === scale ? x : x * 10n ** BigInt(scale - sa);
       const ay = sb === scale ? y : y * 10n ** BigInt(scale - sb);
-      values[i] = op === SUB ? ax - ay : ax + ay;
+      values[i] = checkNumericRange(op === SUB ? ax - ay : ax + ay, scale);
       scales[i] = scale;
     }
     return this.#tiers[anySpecial ? 5 : 4] ?? this.#perSlot;
@@ -1293,7 +1297,10 @@ class DecimalDivNode extends BinaryNode {
       const outcome = divide(xs, x, scaleAt(ld, li), ys, y, scaleAt(rd, ri));
       specials[i] = outcome.special;
       if (outcome.special !== 0) anySpecial = true;
-      wide[i] = outcome.coefficient;
+      wide[i] =
+        outcome.special === 0
+          ? checkNumericRange(outcome.coefficient, outcome.scale)
+          : outcome.coefficient;
       scales[i] = outcome.scale;
     }
     return (

@@ -21,7 +21,8 @@ import { decodeColumnBytes } from "../vector/column-codec.js";
 import { DURABLE_CODECS } from "../durable-format.js";
 import { StoreCorruptionError } from "../storage/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
-import { int128At, setInt128 } from "../vector/int128.js";
+import { UnsupportedPlanError } from "../errors.js";
+import { INT128_MAX, INT128_MIN, int128At, setInt128 } from "../vector/int128.js";
 import { MAX_SAFE } from "../vector/int64.js";
 import type { FlatVector, Int64Values, Validity, Vector, VectorData } from "../vector/vector.js";
 import { DecimalSpecial } from "../vector/vector.js";
@@ -236,8 +237,9 @@ export class ColumnChunk {
 
   /**
    * Appends rows of `vector`: `rows[from … to)` when `rows` is given, else physical rows
-   * `from … to`. The caller has checked the type. Returns nothing; throws `RangeError` for a value
-   * the memtable cannot store (a decimal coefficient past 128 bits).
+   * `from … to`. The caller has checked the type. Returns nothing; throws `UnsupportedPlanError`
+   * (0A000) for a value the memtable cannot store (a decimal coefficient past 128 bits), leaving
+   * the slots before it appended (`Memtable.append` takes them back).
    */
   append(vector: Vector, rows: Uint16Array | null, from: number, to: number): void {
     const slot = this.#slot;
@@ -382,6 +384,7 @@ export class ColumnChunk {
     } else if (coefficients.repr === "int64") value = coefficients.values[index] ?? 0n;
     else if (coefficients.repr === "int128") value = int128At(coefficients.limbs, index);
     else value = coefficients.values[index] ?? 0n;
+    if (value < INT128_MIN || value > INT128_MAX) throw pastInt128();
     if (this.limbs === null) {
       if (value >= -BigInt(MAX_SAFE) && value <= BigInt(MAX_SAFE) && this.big === null) {
         need(this.safe)[at] = Number(value);
@@ -668,4 +671,13 @@ function writeBits(writer: ByteSink, validity: Uint32Array, from: number, count:
 /** Decodes native storage with its existing corruption-error identity. */
 export function decodeColumn(bytes: Uint8Array, type: PhysicalType): FlatVector {
   return decodeColumnBytes(bytes, type, ByteReader, StoreCorruptionError);
+}
+
+/** A NUMERIC whose digits, read as one integer, pass 128 bits (2^127 − 1: 39 digits) has no stored
+ * form yet; PostgreSQL stores it. */
+function pastInt128(): UnsupportedPlanError {
+  return new UnsupportedPlanError(
+    "storing a NUMERIC value whose digits, without the decimal point, pass 2^127 − 1 (39 digits)",
+    { construct: "numeric-past-128-bits" },
+  );
 }

@@ -909,6 +909,23 @@ export const JOIN_SHORT_SQL_REACH = [
   "minimum-grant spill",
 ] as const;
 
+/**
+ * A statement refused part way through its rows (next/testing/refused-batch.test.ts, #98 review
+ * P1-1): by a NUMERIC past 128 bits or a refused memory charge, in the batch's first memory chunk
+ * or a later one, in each transaction mode, and reopened with and without a flush.
+ */
+export const REFUSED_BATCH_REACH = [
+  "encode refusal in the batch's first chunk",
+  "encode refusal in the batch's later chunk",
+  "memory refusal in the batch's first chunk",
+  "memory refusal in the batch's later chunk",
+  "refused in autocommit",
+  "refused in transaction",
+  "refused in savepoint",
+  "reopened after a flush",
+  "reopened without a flush",
+] as const;
+
 export function createReach<State extends string>(
   campaign: string,
   states: readonly State[],

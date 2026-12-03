@@ -961,7 +961,10 @@ flat/dictionary source and all-valid/sparse-null campaigns live in
 - NUMERIC: a declared scale makes a fixed-scale chunk; an unconstrained NUMERIC keeps each
   value's scale (a per-row section, or one scale per page), and its min/max are normalized sort
   keys (value order, scale ignored, R15.10), chosen by comparing the exact key bytes. Coefficients are stored by the int64 rules when they
-  fit, else as 128-bit limbs. Past 128 bits is `UnsupportedPageLayoutError`.
+  fit, else as 128-bit limbs. A value whose digits, without the point, pass 2^127 − 1 (39 digits)
+  is not stored yet: the memtable refuses the statement with 0A000 before the row is in, and takes
+  back every row of the statement it already appended, in earlier memory chunks too; `ADD COLUMN`
+  refuses such a default the same way (PostgreSQL stores such values; a known gap).
 - Large values (`large-value.ts`, R15.4): a text, bytes, json or array value over 64 KiB is stored
   out of line, as consecutive parts of at most 1 MiB (each with its own xxHash32) in the chunk's
   own extent, written straight from the caller's vector through the builder (the writer holds no
@@ -2547,8 +2550,9 @@ shipped-engine or stored-format change.
   sums' offsets past 128 bits are charged the same way, and output estimates use those sizes.
   Int64-family MIN/MAX also charges an 8-byte numeric winner cache per allocated group slot;
   comparisons use it only while both values are safe integers, otherwise comparing exact words.
-- NUMERIC results past PostgreSQL's limits (131,072 digits before the decimal point) are 22003 at
-  emission, SUM's and AVG's alike; exact intermediates may pass them and come back.
+- NUMERIC results past PostgreSQL's limits (131,072 digits before the decimal point) are 22003
+  ("value overflows numeric format") at emission, for `+`, `-`, `*`, `/` and `%` as for SUM and
+  AVG; exact intermediates may pass them and come back.
 - Adjacent grouped COUNT(*)/SUM(float8) and SUM(float8)/SUM(float8) over direct
   columns use one update loop when both inputs are flat and all-valid. Each SUM keeps its own
   state and input order. The loop stops before a non-finite result; ordinary transitions finish

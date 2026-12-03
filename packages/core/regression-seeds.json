@@ -93,6 +93,8 @@
     "next-live-store-metadata": [8906, 8907],
     "next-live-store-data": [8908, 8909],
     "next-live-store-canonical": [8910, 8911],
+    "next-refused-batch": [],
+    "next-refused-batch-memtable": [],
     "interaction-simulator-next-base": [5, 6, 7, 8, 9, 10, 11, 12],
     "interaction-simulator-next-constraints": [5, 6, 7, 8, 9, 10, 11, 12],
     "interaction-simulator-next-schema": [5, 6, 7, 8, 9, 10, 11, 12],
