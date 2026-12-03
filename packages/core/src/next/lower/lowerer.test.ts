@@ -503,6 +503,28 @@ describe("other statements", () => {
     expect(lowered.followUp).toMatch(/^INSERT INTO "big" \("id", "amount"\) SELECT/u);
   });
 
+  // CTAS_NESTED_ROW_CONSTRUCTOR_IS_42601 (declared): a row constructor below the statement's own
+  // select list is the parser's 42601, where PostgreSQL answers 42P16 if it reaches a column.
+  it("refuses a CREATE TABLE AS row constructor with 42P16 at the top, 42601 below it", () => {
+    const { run } = database("CREATE TABLE t (id INT, x INT)");
+    const code = (sql: string) => {
+      try {
+        run(sql);
+        return "ok";
+      } catch (error) {
+        return error instanceof PlanningError ? error.sqlState : String(error);
+      }
+    };
+    expect(code("CREATE TABLE a AS SELECT (id, x) AS r FROM t")).toBe("42P16");
+    for (const sql of [
+      "CREATE TABLE b AS WITH c AS (SELECT (id, x) AS r FROM t) SELECT r FROM c",
+      "CREATE TABLE b AS SELECT r FROM (SELECT (id, x) AS r FROM t) s",
+      "CREATE TABLE b AS SELECT ROW(id, x) AS r FROM t UNION ALL SELECT (id, x) FROM t",
+      "CREATE TABLE b AS SELECT (SELECT (id, x) FROM t LIMIT 1) AS r",
+    ])
+      expect(code(sql), sql).toBe("42601");
+  });
+
   // PostgreSQL (PGlite 18): a CTAS placeholder its text never names is 42P18; one it names that
   // nothing types is text.
   it("refuses a CREATE TABLE AS placeholder its text skips, and types a named one text", () => {

@@ -45,11 +45,13 @@ import { DUAL_TABLE } from "../../engine/query.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
+import { list, listed, vary, varying } from "./allow-list.js";
 import {
   baseType,
   coerce,
   commonType,
   comparisonType,
+  listedAll,
   opaque,
   pgTypes,
   pgTypesOf,
@@ -133,6 +135,9 @@ type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 
 interface Resolved {
   readonly label?: string;
+  /** lower/allow-list.ts: a read of the column is listed, and never folded to a constant. */
+  readonly listed?: true;
+  readonly varying?: true;
   readonly record?: true;
   readonly composite?: true;
   readonly analysed?: Analysed;
@@ -215,6 +220,8 @@ function relationEntry(
           big: found.big,
           ...(found.record ? { record: true as const } : {}),
           ...(found.composite ? { composite: true as const } : {}),
+          ...(found.listed ? { listed: true as const } : {}),
+          ...(found.varying ? { varying: true as const } : {}),
           ...pgTypesOf(found),
           ...(found.collation === undefined ? {} : { collation: found.collation }),
         };
@@ -281,6 +288,8 @@ function tableEntry(
         type: def.type,
         nullable: def.nullable,
         big: def.type.kind === "int64",
+        listed: true,
+        varying: true,
       };
     },
     field: (ordinal) => {
@@ -293,6 +302,8 @@ function tableEntry(
             type: def.type,
             nullable: def.nullable,
             big: def.type.kind === "int64",
+            listed: true,
+            varying: true,
           };
     },
     names: () => table.columns.map((def) => def.name),
@@ -388,11 +399,7 @@ export function lowerFrom(
             columns: lowered.columns.map((col) => {
               const { analysed: _analysed, planned: _planned, ...rest } = col;
               void [_analysed, _planned];
-              return {
-                ...rest,
-                ...opaque(col),
-                ...(col.constant ? { planned: "unknown" as const } : {}),
-              };
+              return { ...rest, ...opaque(col) };
             }),
           };
       const aliases = source.columnAliases;
@@ -458,7 +465,10 @@ export function lowerFrom(
   const byQualifier = (qualifier: string) =>
     entries.filter((entry) => entry.qualifiers.includes(qualifier));
   const typedOf = (entry: Entry, found: Resolved): Typed => ({
-    expr: column(virtual(entry.source, found.local), found.type),
+    expr: list(
+      vary(column(virtual(entry.source, found.local), found.type), found.varying),
+      found.listed,
+    ),
     nullable: found.nullable || entry.nullSupplied,
     big: found.big,
     ...(found.record ? { record: true as const } : {}),
@@ -550,8 +560,12 @@ export function lowerFrom(
         if (outer === undefined) return undefined;
         const slot = builder.slot(outer.expr.type);
         bindings.push({ slot, typed: outer });
+        // The outer row's value, as PostgreSQL's PARAM_EXEC: listed and varying as it is.
         return {
-          expr: { op: "param", slot, type: outer.expr.type },
+          expr: list(
+            vary({ op: "param", slot, type: outer.expr.type }, varying(outer.expr)),
+            listed(outer.expr),
+          ),
           nullable: outer.nullable,
           big: outer.big,
         };
@@ -614,6 +628,7 @@ export function lowerFrom(
             big: innerColumn?.big ?? false,
             // The planned subquery's types, as a SubPlan's (subselect.c build_subplan).
             ...(innerColumn === undefined ? {} : pgTypesOf(innerColumn)),
+            ...(innerColumn?.listed ? { listed: true as const } : {}),
           }
         : {
             name: "(subquery)",
@@ -700,9 +715,10 @@ export function lowerFrom(
       expr:
         directIn && request.quantifier === "all"
           ? { op: "not", arg: column(virtual(id, 0), result.type), type: { kind: "bool" } }
-          : column(virtual(id, 0), result.type),
+          : list(column(virtual(id, 0), result.type), result.listed),
       nullable: result.nullable,
       big: result.big,
+      ...pgTypesOf(result),
     };
   }
 
@@ -1550,7 +1566,7 @@ export function lowerSetOperation(
       const col = at(rel.columns, position);
       return (
         rel.pending?.[position] ?? {
-          expr: column(position, col.type),
+          expr: list(column(position, col.type), col.listed),
           nullable: col.nullable,
           big: col.big,
           ...pgTypesOf(col),
@@ -1601,12 +1617,24 @@ export function lowerSetOperation(
     const right = conform(next);
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
     const columns = left.columns.map((col, position) => {
-      const { analysed: _analysed, planned: _planned, ...rest } = col;
-      void [_analysed, _planned];
+      const {
+        analysed: _analysed,
+        planned: _planned,
+        listed: _listed,
+        varying: _varying,
+        ...rest
+      } = col;
+      void [_analysed, _planned, _listed, _varying];
       return {
         ...rest,
         nullable: col.nullable || (right.columns[position]?.nullable ?? true),
         big: col.big || (right.columns[position]?.big ?? false),
+        // Listed when both sides are; never a constant: the planner pulls no member's constant up
+        // through a set operation (a multi-row VALUES list is one).
+        ...(listedAll([side(acc, position), side(next, position)])
+          ? { listed: true as const }
+          : {}),
+        varying: true as const,
         ...setOperationTypes(kind, at(types, position), [
           side(acc, position),
           side(next, position),

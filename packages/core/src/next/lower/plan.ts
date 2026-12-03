@@ -15,6 +15,7 @@ import {
   type Planned,
   type Typed,
 } from "./coerce.js";
+import { list } from "./allow-list.js";
 import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
@@ -29,8 +30,10 @@ export interface RelColumn {
   readonly analysed?: Analysed;
   readonly planned?: Planned;
   readonly nonNull?: readonly number[];
-  /** A NULL or boolean constant the planner may pull up into a reader and fold (#87 r10 review). */
-  readonly constant?: true;
+  /** On CREATE TABLE AS's allow-list (lower/allow-list.ts `listed`); a read of it is too. */
+  readonly listed?: true;
+  /** Never folded to a constant (lower/allow-list.ts `varying`); a read of it is not either. */
+  readonly varying?: true;
   readonly name: string;
   /** SQL display label; name remains the unique internal binding identity. */
   readonly label?: string;
@@ -153,7 +156,7 @@ export class PlanBuilder {
     // PostgreSQL's types are the planned subquery's, as an InitPlan's are (subselect.c
     // build_subplan: get_first_col_type; #87 r12).
     return {
-      expr: { op: "param", slot, type: only.type },
+      expr: list({ op: "param", slot, type: only.type }, only.listed),
       nullable: true,
       big: only.big,
       ...pgTypesOf(only),

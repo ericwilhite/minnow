@@ -12911,6 +12911,7 @@ export const COMMON_TYPE_MODIFIER_REACH = [
   "CASE WHEN false",
   "CASE of the column alone",
   "COALESCE",
+  "COALESCE, value first",
   "UNION",
   "EXCEPT",
   "subquery",
@@ -12934,9 +12935,17 @@ export const COMMON_TYPE_MODIFIER_REACH = [
   "numeric beside $1",
   "numeric beside literal",
   "numeric beside NULL",
+  "numeric beside typed",
+  "numeric beside typed NULL",
   "char beside a value, refused",
   "char beside NULL",
   "varchar beside a value or NULL",
+  // #87 r12 review P1-2, P2-1: a typed string value beside char(n) or varchar(n).
+  "char beside a typed value, refused",
+  "char beside a typed value, typed first",
+  "varchar beside a typed value",
+  "relabelled varchar, CTAS",
+  "typed NULL first, CTAS",
 ] as const;
 
 /**
@@ -13000,6 +13009,17 @@ export const COMMON_TYPE_MODIFIER_TREE_REACH = [
   "unary over a kept fold, CTAS",
   "CASE over a NULL parameter's fold, CTAS",
   "executor refusal",
+  // #87 r12 review P1-1 and P2-4 (lead's r14 ruling 2): constant folds with no NULL or boolean
+  // literal, pulled-up booleans and constants of constants, and the two compositions its
+  // surviving mutants broke.
+  "comparison of constants in WHEN",
+  "NULLIF of constants",
+  "pulled-up boolean in WHEN",
+  "pulled-up constant of constants",
+  "a pulled-up constant under a strict call or in a WHEN, CTAS",
+  "CTAS refused where a constant fold keeps a modifier",
+  "NULLIF over a fold that keeps the column, CTAS",
+  "a NULL $1 under an operator beside the column, CTAS",
 ] as const;
 
 /**
@@ -14686,6 +14706,7 @@ export const ROLLBACK_AT_AWAIT_REACH = [
  */
 export const CTAS_COMMENT_REACH = [
   "line comment",
+  "fake query head in a comment",
   "block comment",
   "nested block comment",
   "leading whitespace",

@@ -799,9 +799,12 @@ export const IN_LIST_OVER_COLUMNS = {
  * (lower/coerce.ts `commonType`). PostgreSQL types the result bpchar and compares it without
  * trailing blanks; r8 typed it as text and answered `COALESCE(c3, 'ab ') = 'ab'` false. Beside
  * NULL alone the result is character(n) where PostgreSQL says bpchar, with the same rows, and so is
- * min, max, lag or first_value of a char(n) column (#87 r10). A view over such a CASE is created,
- * and reading its column is the same refusal; CREATE TABLE AS of a bpchar column is refused
- * (CTAS_TYPE_NEXT_CANNOT_CREATE).
+ * min, max, lag or first_value of a char(n) column (#87 r10). A typed text or varchar value after a
+ * char(n) one (`COALESCE(c3, tx)`, `CASE … THEN tx ELSE c3 END`) is cast to char(n) and refused
+ * the same way, since select_common_type keeps the first of two string types (#87 r12 review
+ * P1-2: r13 typed it text); before it (`COALESCE(tx, c3)`) the common type is text in both. A
+ * view over such a CASE is created, and reading its column is the same refusal; CREATE TABLE AS
+ * of a bpchar column is refused (CTAS_TYPE_NEXT_CANNOT_CREATE).
  */
 export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
   id: "char-beside-a-value-is-refused",
@@ -842,6 +845,15 @@ export const BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT = {
  * column (`COALESCE(v3, NULL)`) is refused too: its rows are text, which next/ cannot write into
  * a bounded text column yet. A query, a view and WITH NO DATA are typed by the analysis, as in
  * PostgreSQL.
+ *
+ * #87 r14 (lead's r14 ruling 1): this is an allow-list, closed by construction
+ * (lower/allow-list.ts). A CREATE TABLE AS, WITH NO DATA or view column of a numeric or string
+ * type is created only for a listed form (a column, a CAST, a constant or `$n`, a function with one
+ * result type, and COALESCE, CASE, NULLIF, GREATEST, LEAST, a set operation, a scalar subquery and
+ * the aggregates and window functions that take their argument's type, over listed values); and
+ * next/ follows a fold only of a NULL, true or false literal, a `$n`, or a value it shows the
+ * planner never folds. Any other form, and any other fold (`id = 1 OR 1 = 1`, `NULLIF(1, 1)`, a
+ * boolean or constant pulled up from a subquery), is this refusal (#87 r12 review P1-1).
  */
 export const CTAS_TYPE_NEXT_CANNOT_CREATE = {
   id: "ctas-type-next-cannot-create",
@@ -894,6 +906,22 @@ export const FAILED_FIRST_PLAN_DDL_IS_SERIAL = {
     "lead 2026-12-03 (#87 r12 ruling 6): declared; the waiter's refusal is the serial order waiter-before-holder",
   authority:
     "PostgreSQL: ALTER TABLE and CREATE INDEX take their lock before resolving column names, so they wait for the holder (tablecmds.c, indexcmds.c); observed in PostgreSQL 18.7",
+} as const;
+
+/**
+ * #87 r14 (lead's r14 ruling 5; r12 review P3-3; on main too): a row constructor `(a, b)` in the
+ * select list of a CTE, a derived table, a later UNION member or a scalar subquery under CREATE
+ * TABLE AS answers 42601 ("A row constructor is only allowed in a comparison or IN list"), the
+ * shared parser's answer for a row constructor outside a comparison. PostgreSQL answers 42P16
+ * ("column … has pseudo-type record") when the record reaches a created column, and creates the
+ * table when it does not; the parser cannot tell the two apart. Both refuse with no table; the
+ * statement's own select list answers 42P16, as in PostgreSQL.
+ */
+export const CTAS_NESTED_ROW_CONSTRUCTOR_IS_42601 = {
+  id: "ctas-nested-row-constructor-is-42601",
+  ruling: "lead 2026-12-03 (#87 r14 ruling 5): 42P16 if small, else declared; declared",
+  authority:
+    "PostgreSQL createas.c / heap.c CheckAttributeType: a created column of type record is 42P16; observed in PostgreSQL 18.7 (r12 review cases-record2)",
 } as const;
 
 /**

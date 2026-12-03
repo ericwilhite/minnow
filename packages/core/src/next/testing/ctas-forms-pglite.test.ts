@@ -198,11 +198,17 @@ it("CREATE TABLE AS forms match PostgreSQL", async () => {
   }
 });
 
+/**
+ * CTAS_REGEX_IGNORES_COMMENTS (#96 review P1-X, on main's lower/ctas.ts regexes, which #87
+ * removed): a comment that holds a query head (` AS SELECT 2 AS i --`) cut the follow-up INSERT
+ * from inside it.
+ */
 const COMMENTS = [
   { kind: "line comment", fake: false, text: "-- a note\n" },
   { kind: "line comment", fake: true, text: "-- WITH NO DATA\n" },
   { kind: "block comment", fake: false, text: "/* a note */" },
   { kind: "block comment", fake: true, text: "/* WITH NO DATA */" },
+  { kind: "block comment", fake: true, head: true, text: "/* AS SELECT 2 AS i --*/" },
   { kind: "nested block comment", fake: true, text: "/* /* WITH NO DATA */ WITH DATA */" },
   { kind: "leading whitespace", fake: false, text: "\n    " },
 ] as const;
@@ -285,6 +291,7 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
           reach.reach(comment.kind);
           reach.reach(literal.kind);
           if (comment.fake) reach.reach("fake clause in a comment");
+          if ("head" in comment) reach.reach("fake query head in a comment");
           const clauseStart = tokens.indexOf("WITH");
           const queryStart = tokens.indexOf("SELECT");
           reach.reach(
