@@ -11,7 +11,7 @@ import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import { isAggregateCall } from "../../engine/query.js";
-import { groupingNullSource } from "../../engine/json-call-sources.js";
+import { rewriteSource } from "../../engine/json-call-sources.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import {
@@ -326,7 +326,9 @@ function aggregateDraft(
         orderBy: [],
         // A GROUPING SETS member's NULL for a grouping column keeps the column's type, as
         // PostgreSQL's grouping column does (#87 r10 review).
-        ...(groupingNullSource(expression) ? { type } : unmodified({ ...arg, type }, false)),
+        ...(rewriteSource(expression) === 5 /* grouping */
+          ? { type }
+          : unmodified({ ...arg, type }, false)),
         nullable: true,
         big: arg.big,
       };

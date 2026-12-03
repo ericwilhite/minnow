@@ -449,6 +449,8 @@ interface TreeContext {
 
 const PRED_ATOMS = ["id = 1", "id = 2", "id = NULL", "id > NULL", "id IN (NULL)", "id IS NULL"];
 const BOOL_CONSTANTS = ["true", "false", "NULL"];
+/** The atoms that compare with NULL: strict, so the planner folds them to NULL. */
+const NULL_COMPARISONS = ["id = NULL", "id > NULL", "id IN (NULL)"];
 const predArb = (columns: boolean): fc.Arbitrary<Pred> => {
   const atom = fc
     .constantFrom(...(columns ? [...PRED_ATOMS, ...BOOL_CONSTANTS] : BOOL_CONSTANTS))
@@ -1083,9 +1085,7 @@ for (const seed of seedsFor("next-common-type-modifier-tree", [0xc0de3, 0xc0de4]
           if (
             n.k === "case" &&
             n.simple === null &&
-            predAtoms(n.when).some(
-              (a) => /NULL\)?$/u.test(a) && a.startsWith("id ") && a !== "id IS NULL",
-            )
+            predAtoms(n.when).some((a) => NULL_COMPARISONS.includes(a))
           )
             reach.reach("comparison with NULL in WHEN");
         }
