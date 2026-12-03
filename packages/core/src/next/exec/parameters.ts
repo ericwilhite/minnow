@@ -507,7 +507,7 @@ export function integerParameter(
   const max = type.kind === "int64" ? INT64_MAX : BigInt(type.bits === 16 ? INT16_MAX : INT32_MAX);
   // The common case first: a bigint or a safe integer number in range.
   if (typeof value === "bigint" || Number.isSafeInteger(value)) {
-    const integer = BigInt(value as bigint | number);
+    const integer = typeof value === "bigint" ? value : BigInt(value as number);
     if (integer >= min && integer <= max) return integer;
   }
   const name = type.kind === "int64" ? "bigint" : type.bits === 16 ? "smallint" : "integer";
@@ -563,7 +563,11 @@ function compareDecimal(text: string, d: number): number {
     /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/iu.exec(text) ?? [];
   // text = digits × 10^power, without the trailing zeros, which only lengthen the BigInts.
   const written = `${whole}${fraction}`;
-  const digits = written.replace(/0+$/u, "");
+  // A loop, not /0+$/u, whose backtracking is quadratic in a run of zeros not at the end (#94 r2
+  // review P2-1: 100,000 zeros took 9 s).
+  let end = written.length;
+  while (end > 0 && written.charCodeAt(end - 1) === 48) end--;
+  const digits = written.slice(0, end);
   let left = BigInt(digits || "0") * (sign === "-" ? -1n : 1n);
   const power = Number(exponent) - fraction.length + written.length - digits.length;
   // d as n · 2^k.

@@ -17,11 +17,18 @@
  * PostgreSQL reads its text. A JS -0 bound to a float slot keeps its sign; PostgreSQL reads "0".
  * Neither is drawn for those slots.
  *
- * Oracle gap: PGlite's strtof (musl) rounds a negative text just past a midpoint between two
- * subnormal floats toward zero (`-2.1019477e-45` is -1e-45, and just past -2^-150 is refused
- * 22003), where PostgreSQL's (glibc) rounds it to the nearest float, as next/ does (-3e-45 and
- * -1e-45). Negative subnormal midpoints are not drawn; parameter-codes-postgres.json holds
- * PostgreSQL's answers for them.
+ * Oracle gaps, both PGlite's strtof (musl) where PostgreSQL's is glibc's:
+ * - It rounds a negative text just past a midpoint between two subnormal floats toward zero
+ *   (`-2.1019477e-45` is -1e-45, and just past -2^-150 is refused 22003), where PostgreSQL's
+ *   rounds it to the nearest float, as next/ does (-3e-45 and -1e-45). strtof is odd-symmetric
+ *   under round-to-nearest, and PGlite is right on every positive text, so a negative subnormal
+ *   midpoint is checked against PGlite's answer for its positive text, negated
+ *   (`subnormalMirror`); parameter-codes-postgres.json holds PostgreSQL's own answers for some.
+ * - A hexadecimal float that overflows or underflows (`-0x.de363bdc76627fp164`,
+ *   `0x7771ca0f.2638f49c76fp-259` for real) is ±Infinity or ±0 with no ERANGE, where PostgreSQL
+ *   refuses it 22003, as next/ does. No hex float with an exponent is drawn;
+ *   parameter-codes-postgres.json holds PostgreSQL's answers (`0x1.ffffffp127`, `0x1p-1075`,
+ *   `0x1p99999999999`).
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -97,6 +104,20 @@ async function minnow(sql: string, params: readonly unknown[]): Promise<Outcome>
   }
 }
 
+/**
+ * PostgreSQL's answer for a negative subnormal midpoint (header): PGlite's for its positive text,
+ * negated, its error message naming the text asked; null for any other value.
+ */
+async function subnormalMirror(v: string | number): Promise<Outcome | null> {
+  const n = Number(v);
+  if (!(n < 0 && n >= -(2 ** -126))) return null;
+  const positive = typeof v === "number" ? -v : v.replace(/^-/u, "");
+  const answer = await postgres("SELECT $1::real AS x", [positive]);
+  return "code" in answer
+    ? { ...answer, message: answer.message.replace(`"${String(positive)}"`, `"${String(v)}"`) }
+    : { ...answer, values: answer.values.map((x) => -(x as number)) };
+}
+
 const agree = (a: Outcome, b: Outcome) =>
   "code" in a
     ? "code" in b && a.code === b.code && a.message === b.message
@@ -137,23 +158,40 @@ const decimalText = (digits: bigint, places: number) => {
   return `${digits < 0n ? "-" : ""}${magnitude.slice(0, point)}${places > 0 ? `.${magnitude.slice(point)}` : ""}`;
 };
 
+/** The midpoint between float f and the next one up: its exact decimal text, that text one unit
+ * `depth` places further above or below it, or the midpoint as a JS number. */
+function midpointValue(
+  f: number,
+  side: "exact" | "above" | "below" | "number",
+  depth: number,
+): string | number {
+  const mid = (f + nextUp(f)) / 2;
+  if (side === "number") return mid;
+  const { digits, places } = exactDecimal(mid);
+  const scale = 10n ** BigInt(depth);
+  const step = side === "exact" ? 0n : side === "above" ? 1n : -1n;
+  return decimalText(digits * scale + step, places + depth);
+}
+
 /** strtof's one rounding where a double's is not enough: decimal text at the midpoint between two
  * floats (normal and subnormal), just above it, just below it, and the midpoint as a JS number. */
 const midpoint = fc
   .tuple(
-    fc.float({ noNaN: true, min: Math.fround(-3e38), max: Math.fround(3e38) }),
+    fc.oneof(
+      fc.float({ noNaN: true, min: Math.fround(-3e38), max: Math.fround(3e38) }),
+      // Subnormals of both signs, small multiples of 2^-149 most often (-2^-149's midpoint with
+      // -0 is -2^-150).
+      fc.integer({ min: -(2 ** 23), max: 2 ** 23 }).map((k) => k * 2 ** -149),
+    ),
     fc.constantFrom("exact", "above", "below", "number"),
     fc.integer({ min: 1, max: 30 }),
   )
-  .filter(([f]) => !(f < 0 && f >= -(2 ** -126)))
-  .map(([f, side, depth]): string | number => {
-    const mid = (f + nextUp(f)) / 2;
-    if (side === "number") return mid;
-    const { digits, places } = exactDecimal(mid);
-    const scale = 10n ** BigInt(depth);
-    const step = side === "exact" ? 0n : side === "above" ? 1n : -1n;
-    return decimalText(digits * scale + step, places + depth);
-  });
+  .map(([f, side, depth]) => midpointValue(f, side, depth));
+/** Always checked: the midpoints next to zero, ±2^-150, and just past each (#94 r2 review P3-2:
+ * a float next to zero of the wrong sign passed every suite). */
+const NEAR_ZERO = [-(2 ** -149), 0].flatMap((f) =>
+  (["exact", "above", "below", "number"] as const).map((side) => midpointValue(f, side, 20)),
+);
 
 /** Text an input function may meet: integers dressed in whitespace, signs and zeros, decimals,
  * exponents past every range, and text no numeric type takes. */
@@ -221,8 +259,8 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
   it(`binds every generated value to a numeric slot as PostgreSQL does (seed ${String(seed)})`, async () => {
     const reach = createReach("parameter codes", PARAMETER_CODES_REACH);
     const wrong: unknown[] = [];
-    const check = async (sql: string, params: readonly unknown[]) => {
-      const expected = await postgres(sql, params);
+    const check = async (sql: string, params: readonly unknown[], oracle?: Outcome | null) => {
+      const expected = oracle ?? (await postgres(sql, params));
       const actual = await minnow(sql, params);
       if (!agree(expected, actual))
         wrong.push({ sql, params: params.map(String), expected, actual });
@@ -259,11 +297,13 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
         reach.reach("an overflow before trailing junk");
     }
     // A real slot given text or a number at a midpoint between two floats: strtof rounds once.
-    for (const v of fc.sample(midpoint, { seed: seed + 4, numRuns: 80 })) {
+    for (const v of [...NEAR_ZERO, ...fc.sample(midpoint, { seed: seed + 4, numRuns: 80 })]) {
       reach.beginHistory();
-      const expected = await check("SELECT $1::real AS x", [v]);
+      const mirror = await subnormalMirror(v);
+      const expected = await check("SELECT $1::real AS x", [v], mirror);
       if ("values" in expected && !Object.is(Math.fround(Number(v)), expected.values[0]))
         reach.reach("a real two roundings get wrong");
+      if (mirror !== null && typeof v === "string") reach.reach("a negative subnormal midpoint");
     }
     // A number or boolean bound to a text slot, and a constant's text for an integer or numeric.
     for (const [v, type] of fc.sample(

@@ -210,6 +210,22 @@ it("normalizes timestamp offsets exactly, with PostgreSQL's zoned/unzoned distin
     }
 });
 
+// float.c float4in_internal reads its text once, in time linear in its length (#94 r2 review
+// P2-1: the midpoint check stripped trailing zeros with /0+$/u, quadratic in a run of zeros that
+// does not end the text; 100,000 zeros took 9 s). Each text is just above the midpoint between
+// 16777216 and 16777218, so it rounds up.
+it("reads a long real text at a midpoint in linear time", () => {
+  for (const text of [
+    `16777217.${"0".repeat(100_000)}1`,
+    `16777217${"0".repeat(100_000)}1e-100001`,
+  ]) {
+    const started = performance.now();
+    const bound = bindParameter({ kind: "float32" }, text, 0);
+    expect(performance.now() - started, text.slice(0, 12)).toBeLessThan(1000);
+    expect(bound.data).toMatchObject({ values: Float32Array.of(16777218) });
+  }
+});
+
 it("refuses huge numeric exponents before materializing a coefficient", () => {
   const mock = vi.spyOn(globalThis, "BigInt").mockImplementation(() => {
     throw new Error("coefficient was materialized");

@@ -280,8 +280,9 @@ export interface NumericValue {
  * with more than 131,072 digits before the point (make_result's int16 weight). A zero takes any
  * exponent. Constants (lower/coerce.ts) and parameters (exec/parameters.ts) alike.
  *
- * Limit: numeric_in reports an exponent past INT32_MAX / 2 while it scans, so `1e1073741824x` is
- * 22003 there and 22P02 here.
+ * Limit: numeric_in reports an exponent past INT32_MAX / 2, and a 0x, 0o or 0b integer past
+ * NUMERIC_WEIGHT_MAX (set_var_from_non_decimal_integer_str), while it scans, so `1e1073741824x`, and
+ * the hex of 10^131072 followed by `x`, are 22003 there and 22P02 here.
  */
 export function numericInput(
   text: string,

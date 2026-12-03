@@ -2179,6 +2179,8 @@ export const PARAMETER_CODES_REACH = [
   "a C space other than ' ' skipped",
   "a non-ASCII space refused",
   "a real two roundings get wrong",
+  // #94 r2 review P3-2: checked against PGlite's answer for the positive text, negated.
+  "a negative subnormal midpoint",
   "a 0x, 0o or 0b integer accepted",
   "underscores accepted",
   "an overflow before trailing junk",
