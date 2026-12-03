@@ -50,10 +50,18 @@ export interface QueryRequest {
   readonly sql: string;
   readonly ordered: boolean;
   readonly kind?: "export";
-  readonly check?: "count";
+  readonly check?: "generated";
+  /** The catalogue's floating outputs for adapters without result type metadata. */
+  readonly approximate?: readonly string[];
+  /** For a generated scan or export check: the wide table the rows came from. */
+  readonly wide?: { readonly columns: 200 | 500; readonly rows: number };
   readonly reps: number;
   /** Digest the first run's result (outside its timer). */
   readonly digest: boolean;
+  /** Capture DuckDB's exact SUM(n04) and COUNT(n04) to verify its floating AVG against NUMERIC. */
+  readonly numericAverageInputs?: boolean;
+  /** A frozen 0.x result without type metadata that is checked as an exact DOUBLE. */
+  readonly legacyDoubleColumn?: string;
   readonly timeoutMs: number;
 }
 
@@ -61,8 +69,11 @@ export interface QueryResult {
   readonly times: number[];
   readonly rows?: number;
   readonly columns?: number;
+  readonly names?: readonly string[];
+  readonly kinds?: import("./page/canonical.ts").ResultDigest["kinds"];
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
+  readonly numericAverageInputs?: readonly [sum: string, count: string];
 }
 
 export interface LoadResult {

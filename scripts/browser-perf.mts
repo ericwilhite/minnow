@@ -10,6 +10,9 @@
  *
  * Options:
  *   --suite=point|analytics|all     default all
+ *   --minnow=legacy|next-opfs|next-idb
+ *                                   which Minnow: the published 0.x (default), or the 1.0
+ *                                   rebuild on OPFS or IndexedDB; each has its own profile
  *   --scale=default|large|all|<ids> analytics datasets; default W1M,W500,S1; large W5M,S5
  *   --only=<cells>                  comma-separated cell ids, query ids, or point cell names
  *   --with-sqlite                   add SQLite-Wasm to the analytics suite (W1M and S1 only)
@@ -25,10 +28,19 @@
  * (EH single-thread bundle, `opfs://`), named durability with SQLite pragmas read back, result
  * hashes checked across engines, and a reopen check after every failed Minnow cell.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  statfsSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PGlite } from "@electric-sql/pglite";
 import {
+  NEXT_MEMORY_LIMIT_BYTES,
   SQLITE_ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
@@ -56,13 +68,15 @@ import {
   requireMeasuredCalibration,
 } from "./lib/browser-perf-workload.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
+import { compareNumericRatio } from "./lib/browser-perf-numeric.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import {
+  compareCohortMonth,
   compareResults,
   formatMs,
   formatRatio,
-  isMismatch,
   renderTable,
+  type ResultCheck,
 } from "./lib/browser-perf-results.mts";
 import {
   DEFAULT_PORT,
@@ -91,6 +105,7 @@ const {
   flag,
   option,
   suite,
+  minnowVariant,
   update,
   warm,
   timeoutMs,
@@ -132,7 +147,8 @@ const baseline: BrowserPerfBaseline | undefined = existsSync(BASELINE_PATH)
   : undefined;
 
 const versions: Record<EngineId, string> = {
-  minnow: packageVersion("@minnowdb/core"),
+  // A next/ variant's version is its owner-worker bundle's hash, set once the page is built.
+  minnow: minnowVariant === "legacy" ? packageVersion("@minnowdb/core") : minnowVariant,
   duckdb: packageVersion("@duckdb/duckdb-wasm"),
   sqlite: packageVersion("@sqlite.org/sqlite-wasm"),
 };
@@ -142,10 +158,20 @@ if (versions.duckdb !== "1.32.0") {
   );
 }
 
+const NEXT_PROFILE_NOTE = `next/ through its cutover worker entry. Cells without a cap use an owner governor limit of ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL until next/ has a reviewed default; recalibrate when it does. This is not a whole-owner or renderer memory limit.`;
+
+function minnowLabel(): string {
+  if (minnowVariant === "legacy")
+    return `Minnow ${versions.minnow} (default options unless a cell names a cap)`;
+  return `Minnow next/ ${versions.minnow} (owner governor limit ${String(NEXT_MEMORY_LIMIT_BYTES / 2 ** 20)} MiB, PROVISIONAL, unless a cell names a cap)`;
+}
+
 async function withBrowser<T>(body: (browser: LaneBrowser) => Promise<T>): Promise<T> {
-  const browser = new LaneBrowser({ laneDirectory: lane, port, log });
+  const browser = new LaneBrowser({ laneDirectory: lane, port, log, minnowVariant });
   try {
     await browser.start();
+    if (minnowVariant !== "legacy")
+      versions.minnow = `${minnowVariant} ${browser.bundleHash("next-worker.js").slice(0, 16)}`;
     return await body(browser);
   } finally {
     await browser.stop();
@@ -222,7 +248,9 @@ const outcome = (record: CellRecord | undefined): EngineOutcome | undefined =>
     ? undefined
     : {
         ok: record.ok,
-        ...(record.failure === undefined ? {} : { failure: record.failure.class }),
+        ...(record.failure === undefined
+          ? {}
+          : { failure: record.failure.class, failureStage: record.failure.stage }),
         ...(record.timing === undefined ? {} : { timing: record.timing }),
         ...(record.onceOnly === true ? { onceOnly: true } : {}),
       };
@@ -243,45 +271,74 @@ function referenceFor(cellId: string): { engine: EngineId; cell: string } {
   return { engine: "duckdb", cell: cellId };
 }
 
-function orderedFor(cellId: string): boolean {
-  if (cellId.startsWith("point/")) return false;
+function queryFor(cellId: string) {
+  if (cellId.startsWith("point/")) return undefined;
   const dataset = analyticsDataset(cellId.split("/")[0] ?? "");
-  return analyticsCells(dataset).find((c) => c.id === cellId)?.query.ordered === true;
+  return analyticsCells(dataset).find((c) => c.id === cellId)?.query;
 }
 
-function judge(records: readonly CellRecord[], profile: string): Judged[] {
+async function judge(records: readonly CellRecord[], profile: string): Promise<Judged[]> {
   const judged: Judged[] = [];
   const cells = [...new Set(records.map((r) => r.cell))];
-  for (const cell of cells) {
-    const minnow = findRecord(records, cell, "minnow");
-    if (minnow === undefined) continue;
-    const ref = referenceFor(cell);
-    const reference = findRecord(records, ref.cell, ref.engine);
-    const others = records.filter(
-      (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
-    );
-    const check =
-      minnow.ok &&
-      reference?.ok === true &&
-      minnow.hash !== undefined &&
-      reference.hash !== undefined
-        ? compareResults(reference, minnow, orderedFor(cell))
-        : undefined;
-    const minnowOutcome = outcome(minnow) ?? { ok: false };
-    const referenceOutcome = outcome(reference);
-    const observation: CellObservation = {
-      cell,
-      workload: browserWorkload(cell),
-      reference: ref.engine,
-      minnow: {
-        ...minnowOutcome,
-        ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
-        ...(check === undefined ? {} : { check }),
-      },
-      ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
-    };
-    const verdicts = update ? [] : evaluate(observation, baseline?.profiles[profile]?.cells[cell]);
-    judged.push({ observation, minnow, reference, others, verdicts });
+  let pg: PGlite | undefined;
+  try {
+    for (const cell of cells) {
+      const minnow = findRecord(records, cell, "minnow");
+      if (minnow === undefined) continue;
+      const ref = referenceFor(cell);
+      const reference = findRecord(records, ref.cell, ref.engine);
+      const others = records.filter(
+        (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
+      );
+      const query = queryFor(cell);
+      let check: ResultCheck | undefined;
+      if (reference?.failure?.class === "wrong-result") check = "mismatch";
+      else if (
+        minnow.ok &&
+        reference?.ok === true &&
+        minnow.hash !== undefined &&
+        reference.hash !== undefined
+      ) {
+        const id = query?.id;
+        if (id === "agg_numeric_sum" || id === "S_q10")
+          check = await compareNumericRatio(
+            (pg ??= new PGlite()),
+            id,
+            reference,
+            minnow,
+            minnowVariant === "legacy",
+          );
+        else if (id === "S_q8" && minnowVariant !== "legacy")
+          check = compareCohortMonth(reference, minnow);
+        else
+          check = compareResults(
+            reference,
+            minnow,
+            query?.ordered === true,
+            query?.approximate,
+            query?.tieKey,
+          );
+      }
+      const minnowOutcome = outcome(minnow) ?? { ok: false };
+      const referenceOutcome = outcome(reference);
+      const observation: CellObservation = {
+        cell,
+        workload: browserWorkload(cell, minnowVariant),
+        reference: ref.engine,
+        minnow: {
+          ...minnowOutcome,
+          ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
+          ...(check === undefined ? {} : { check }),
+        },
+        ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
+      };
+      const verdicts = update
+        ? []
+        : evaluate(observation, baseline?.profiles[profile]?.cells[cell]);
+      judged.push({ observation, minnow, reference, others, verdicts });
+    }
+  } finally {
+    await pg?.close();
   }
   return judged;
 }
@@ -385,6 +442,10 @@ function summaryTables(
       ];
     });
     lines.push(renderTable(header, rows));
+    for (const { minnow } of entries) {
+      if (minnow.suite === "analytics" && minnow.note !== undefined)
+        lines.push(`  ${minnow.cell}: ${minnow.note}`);
+    }
     const extra = entries.flatMap((j) => j.others);
     if (extra.length > 0) {
       lines.push(
@@ -450,7 +511,7 @@ async function main(): Promise<number> {
   if (update) for (const cell of selected) calibrationProvenance(cell, process.env);
   const started = Date.now();
   const first = await withBrowser(async (browser) => {
-    profile = browserPerfProfile(browser.browserVersion);
+    profile = `${browserPerfProfile(browser.browserVersion)}${minnowVariant === "legacy" ? "" : `-${minnowVariant}`}`;
     emit({
       type: "run",
       run,
@@ -483,7 +544,7 @@ async function main(): Promise<number> {
     if (!update) {
       for (const cell of selected) {
         const entry = baseline?.profiles[profile]?.cells[cell];
-        if (entry !== undefined && entry.workload !== browserWorkload(cell))
+        if (entry !== undefined && entry.workload !== browserWorkload(cell, minnowVariant))
           throw new Error(`${cell}: changed workload — recalibrate`);
       }
     }
@@ -491,7 +552,7 @@ async function main(): Promise<number> {
   });
   captured.push(...first);
   const firstMinutes = (Date.now() - started) / 60_000;
-  const judged = judge(captured, profile);
+  const judged = await judge(captured, profile);
   let verdicts = judged.flatMap((j) => j.verdicts);
 
   let confirmed: Verdict[] = verdicts.filter((v) => v.confirmable);
@@ -501,7 +562,7 @@ async function main(): Promise<number> {
       `\nConfirming ${String(flagged.size)} flagged cell(s) in a fresh browser: ${[...flagged].join(", ")}`,
     );
     const second = await withBrowser((browser) => runSuites(browser, "confirm", emit, flagged));
-    const secondJudged = judge(second, profile);
+    const secondJudged = await judge(second, profile);
     confirmed = confirmedFlags(
       verdicts,
       secondJudged.flatMap((j) => j.verdicts),
@@ -514,7 +575,7 @@ async function main(): Promise<number> {
 
   const summary = [
     `Browser performance lane — ${profile} — run ${run} — ${firstMinutes.toFixed(1)} min`,
-    `Minnow ${versions.minnow} (default options unless a cell names a cap), DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,
+    `${minnowLabel()}, DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,
     `Columns: warm median / p95 · cold · peak renderer RSS. Ratio = Minnow ÷ reference warm medians (lower is better).`,
     summaryTables(judged, loads, profile),
   ].join("\n");
@@ -523,18 +584,12 @@ async function main(): Promise<number> {
 
   if (update) {
     const calibrated: Record<string, CellBaseline> = {};
-    // Calibration records what a cell does; it must never record a broken store or a wrong
-    // answer as normal.
-    const reopenFailures = judged.filter((j) => j.minnow.reopen?.ok === false);
-    const wrong = judged.filter((j) => isMismatch(j.observation.minnow.check));
-    for (const j of reopenFailures)
-      log(`  ${j.minnow.cell}: reopen-failure — ${String(j.minnow.reopen?.error)}`);
-    for (const j of wrong)
-      log(`  ${j.minnow.cell}: wrong-result — ${String(j.observation.minnow.check)}`);
-    if (reopenFailures.length + wrong.length > 0) {
-      log(
-        `\n${String(reopenFailures.length + wrong.length)} finding(s) above must be fixed, not calibrated.`,
-      );
+    const invalid = judged.flatMap((j) =>
+      evaluate(j.observation, undefined).filter((verdict) => verdict.kind !== "uncalibrated"),
+    );
+    for (const verdict of invalid) log(`  ${verdict.cell}: ${verdict.kind} — ${verdict.message}`);
+    if (invalid.length > 0) {
+      log(`\n${String(invalid.length)} finding(s) above must be fixed, not calibrated.`);
       return 1;
     }
     for (const j of judged) {
@@ -552,9 +607,10 @@ async function main(): Promise<number> {
         ? true
         : (previous?.provisional ?? true);
     const host = `${String(os.cpus().length)} threads, ${String(Math.round(os.totalmem() / 2 ** 30))} GiB`;
+    const note = previous?.note ?? (minnowVariant === "legacy" ? undefined : NEXT_PROFILE_NOTE);
     writeFileSync(
       BASELINE_PATH,
-      `${JSON.stringify(updatedBaseline(baseline, profile, calibrated, { provisional, recorded: `${new Date().toISOString().slice(0, 10)} on ${host}`, ...(previous?.note === undefined ? {} : { note: previous.note }) }), null, 2)}\n`,
+      `${JSON.stringify(updatedBaseline(baseline, profile, calibrated, { provisional, recorded: `${new Date().toISOString().slice(0, 10)} on ${host}`, ...(note === undefined ? {} : { note }) }), null, 2)}\n`,
     );
     log(
       `\nBaseline profile ${profile} updated for ${String(Object.keys(calibrated).length)} cell(s)${provisional ? " (provisional)" : ""}.`,
@@ -578,4 +634,29 @@ async function main(): Promise<number> {
   return 0;
 }
 
-process.exitCode = await main();
+// Record the lowest available disk space during hosted loads, spills, and verification, not just
+// at exit (temp files may already be gone). This runs in the driver, outside the renderer.
+const hostedStart = performance.now();
+let lowestFreeBytes: number | undefined;
+const sampleDisk = (): void => {
+  if (!existsSync(lane)) return;
+  const { bsize, bavail } = statfsSync(lane);
+  const bytes = bsize * bavail;
+  lowestFreeBytes = Math.min(lowestFreeBytes ?? bytes, bytes);
+};
+const diskSampler =
+  process.env.GITHUB_ACTIONS === "true" ? setInterval(sampleDisk, 5_000) : undefined;
+try {
+  process.exitCode = await main();
+} finally {
+  if (diskSampler !== undefined) {
+    clearInterval(diskSampler);
+    sampleDisk();
+    const margin = {
+      elapsedMs: Math.round(performance.now() - hostedStart),
+      lowestFreeBytes: lowestFreeBytes ?? null,
+    };
+    log(`HOSTED_LANE_MARGIN ${JSON.stringify(margin)}`);
+    writeFileSync(path.join(outDirectory, "hosted-margin.json"), `${JSON.stringify(margin)}\n`);
+  }
+}

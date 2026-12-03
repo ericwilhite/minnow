@@ -1,57 +1,99 @@
 /**
  * One canonical form for a result value from any engine, so results can be hashed and compared.
  *
- * Numbers keep 10 significant digits (integers below 1e9 stay exact), DATE and TIMESTAMP become
- * epoch milliseconds, booleans become 1/0, and NUMERIC text becomes a number. That absorbs the
- * representation differences between Minnow (decimal text, ISO dates), DuckDB (Arrow numbers,
- * Dates) and SQLite (REAL, 0/1, ISO text) without hiding a real difference in value.
+ * Compare SQL values, not JavaScript encodings. In particular, never pass a NUMERIC coefficient
+ * or an integer through Number. A textual decimal or date is only interpreted in that domain.
  */
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}(:?\d{2})?)?$/;
-const DECIMAL = /^-?\d+\.\d+$/;
+export type ValueKind =
+  "integer" | "decimal" | "float" | "boolean" | "date" | "timestamp" | "timestamptz" | "text";
 
-function canonicalNumber(value: number): string {
-  if (Number.isInteger(value) && Math.abs(value) < 1e9) return String(value);
-  if (!Number.isFinite(value)) return String(value);
-  return String(parseFloat(value.toPrecision(10)));
+export class WrongResult extends Error {
+  override readonly name = "WrongResult";
 }
 
-export function canonicalValue(value: unknown): string {
-  if (value === null || value === undefined) return "N";
-  switch (typeof value) {
-    case "number":
-      return canonicalNumber(value);
-    case "bigint":
-      return canonicalNumber(Number(value));
-    case "boolean":
-      return value ? "1" : "0";
-    case "string": {
-      if (DECIMAL.test(value)) return canonicalNumber(Number(value));
-      if (ISO_DATE.test(value)) return canonicalNumber(Date.parse(`${value}T00:00:00Z`));
-      if (ISO_TIMESTAMP.test(value)) {
-        const iso =
-          value.includes("T") || value.includes("Z") ? value : `${value.replace(" ", "T")}Z`;
-        const time = Date.parse(iso);
-        if (!Number.isNaN(time)) return canonicalNumber(time);
-      }
-      return `s${value}`;
-    }
-    default:
-      if (value instanceof Date) return canonicalNumber(value.getTime());
-      return `?${String(value)}`;
-  }
+/**
+ * Epoch milliseconds of ISO timestamp text. A TIMESTAMP without a zone is UTC wall time, as
+ * DuckDB's Date and the generators mean it; `Date.parse` would read zone-less text in the host's
+ * local zone.
+ */
+function instant(value: unknown): string | undefined {
+  if (value instanceof Date) value = value.getTime();
+  if (typeof value === "number") return normalizedNumber(String(value));
+  if (typeof value !== "string") return undefined;
+  if (ISO_DATE.test(value)) return normalizedNumber(String(Date.parse(`${value}T00:00:00Z`)));
+  const match = ISO_TIMESTAMP.exec(value);
+  if (match === null) return undefined;
+  const zone = match[2] ?? "Z";
+  const ms = Date.parse(
+    `${value.slice(0, 19).replace(" ", "T")}${zone.length === 3 ? `${zone}:00` : zone}`,
+  );
+  if (!Number.isFinite(ms)) return undefined;
+  const fraction = (match[1]?.slice(1) ?? "").padEnd(3, "0");
+  const fractionalPlaces = fraction.length - 3;
+  const coefficient = BigInt(ms) * 10n ** BigInt(fractionalPlaces) + BigInt(fraction);
+  return normalizedNumber(`${String(coefficient)}e-${String(fractionalPlaces)}`);
 }
 
-/** The raw comparable value kept in a result dump: numbers stay numbers for tolerance checks. */
-export function comparableValue(value: unknown): number | string {
-  if (typeof value === "number") return value;
-  if (typeof value === "bigint") return Number(value);
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === "string") {
-    if (DECIMAL.test(value)) return Number(value);
-    if (ISO_DATE.test(value)) return Date.parse(`${value}T00:00:00Z`);
+/** Exact decimal text from an Arrow coefficient. */
+export function decimalText(coefficient: string, scale: number): string {
+  if (scale === 0) return coefficient;
+  const negative = coefficient.startsWith("-");
+  const digits = (negative ? coefficient.slice(1) : coefficient).padStart(scale + 1, "0");
+  return `${negative ? "-" : ""}${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+}
+
+function normalizedNumber(value: string): string | undefined {
+  const parts = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(value);
+  if (parts === null) return undefined;
+  const fraction = parts[3] ?? "";
+  const digits = `${parts[2] ?? ""}${fraction}`.replace(/^0+/, "");
+  if (digits === "") return "0";
+  const coefficient = digits.replace(/0+$/, "");
+  const exponent = Number(parts[4] ?? 0) - fraction.length + digits.length - coefficient.length;
+  return `${parts[1] === "-" ? "-" : ""}${coefficient}e${String(exponent)}`;
+}
+
+export function canonicalValue(value: unknown, kind?: ValueKind): string {
+  return String(comparableValue(value, kind));
+}
+
+/** Only typed floats leave a JS number in the dump, so no exact value can take the tolerance path. */
+export function comparableValue(value: unknown, kind?: ValueKind): number | string {
+  if (value === null) return "null";
+  if (
+    kind === "date" ||
+    kind === "timestamp" ||
+    kind === "timestamptz" ||
+    (kind === undefined && value instanceof Date)
+  ) {
+    const ms = instant(value);
+    if (ms !== undefined) return `t:${ms}`;
   }
-  return canonicalValue(value);
+  if (kind === "float" && typeof value === "number")
+    return Number.isFinite(value) ? value : `float:${String(value)}`;
+  if (kind === "boolean" || (kind === undefined && typeof value === "boolean")) {
+    if (value === true || value === 1) return "b:1";
+    if (value === false || value === 0) return "b:0";
+  }
+  if (
+    (kind === "integer" || kind === "decimal" || kind === undefined) &&
+    (typeof value === "number" ||
+      typeof value === "bigint" ||
+      (kind === "decimal" && typeof value === "string"))
+  ) {
+    const number = normalizedNumber(String(value));
+    if (
+      number !== undefined &&
+      (kind !== "integer" || typeof value === "bigint" || Number.isSafeInteger(value))
+    )
+      return `n:${number}`;
+    if (kind === "decimal" && (value === "NaN" || value === "Infinity" || value === "-Infinity"))
+      return `n:${value}`;
+  }
+  if ((kind === undefined || kind === "text") && typeof value === "string") return `s:${value}`;
+  throw new WrongResult(`Invalid ${kind ?? "SQL"} value: ${String(value)}`);
 }
 
 function fnv(text: string, seed = 0x811c9dc5): number {
@@ -64,8 +106,11 @@ function fnv(text: string, seed = 0x811c9dc5): number {
 }
 
 export interface ResultView {
+  /** Column names, in order. */
+  readonly names: readonly string[];
   readonly rows: number;
   readonly columns: number;
+  kind?(column: number): ValueKind | undefined;
   get(row: number, column: number): unknown;
 }
 
@@ -76,16 +121,29 @@ export interface ResultDigest {
   readonly hash: string;
   readonly rows: number;
   readonly columns: number;
+  readonly names: readonly string[];
+  readonly kinds: ReadonlyArray<ValueKind | null>;
   readonly dump?: Array<Array<number | string>>;
 }
 
 /** Two 32-bit FNV lanes: order-sensitive when the ORDER BY is total, a multiset hash otherwise. */
 export function digestResult(result: ResultView, ordered: boolean): ResultDigest {
-  let a = 0;
-  let b = 0;
+  const names = result.names;
+  if (names.length !== result.columns || new Set(names).size !== names.length)
+    throw new WrongResult("missing or repeated result column name");
+  let a = fnv(JSON.stringify(names));
+  let b = fnv(JSON.stringify(names), 0x12345678);
+  const dump: Array<Array<number | string>> | undefined =
+    result.rows > DUMP_ROW_LIMIT ? undefined : [];
+  const kinds = names.map((_, column) => result.kind?.(column) ?? null);
   for (let r = 0; r < result.rows; r++) {
-    let line = "";
-    for (let c = 0; c < result.columns; c++) line += `${canonicalValue(result.get(r, c))}\u001f`;
+    const row = kinds.map((kind, c) => comparableValue(result.get(r, c), kind ?? undefined));
+    dump?.push(row);
+    const line = JSON.stringify(
+      row.map((value) =>
+        typeof value === "number" ? `n:${normalizedNumber(String(value))}` : value,
+      ),
+    );
     const h1 = fnv(line);
     const h2 = fnv(line, 0x12345678);
     if (ordered) {
@@ -97,12 +155,12 @@ export function digestResult(result: ResultView, ordered: boolean): ResultDigest
     }
   }
   const hash = a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
-  if (result.rows > DUMP_ROW_LIMIT) return { hash, rows: result.rows, columns: result.columns };
-  const dump: Array<Array<number | string>> = [];
-  for (let r = 0; r < result.rows; r++) {
-    const row: Array<number | string> = [];
-    for (let c = 0; c < result.columns; c++) row.push(comparableValue(result.get(r, c)));
-    dump.push(row);
-  }
-  return { hash, rows: result.rows, columns: result.columns, dump };
+  return {
+    hash,
+    rows: result.rows,
+    columns: result.columns,
+    names,
+    kinds,
+    ...(dump === undefined ? {} : { dump }),
+  };
 }

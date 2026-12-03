@@ -27,6 +27,7 @@ import type {
   PageFailure,
   PageResult,
   PointSamples,
+  QueryResult,
 } from "../browser-perf/protocol.ts";
 import {
   PROC_AVAILABLE,
@@ -95,8 +96,11 @@ export interface CellRecord {
   readonly coldCpuMs?: number | null;
   readonly rows?: number;
   readonly columns?: number;
+  readonly names?: readonly string[];
+  readonly kinds?: NonNullable<QueryResult["kinds"]>;
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
+  readonly numericAverageInputs?: readonly [sum: string, count: string];
   readonly reopen?: ReopenCheck;
   readonly note?: string;
   readonly at: string;
@@ -152,13 +156,14 @@ interface Probe {
 function probe(page: LanePage): Probe {
   const pid = page.rendererPid;
   const usable = PROC_AVAILABLE && pid !== undefined;
+  let reset = false;
   return {
     pid,
     cpu: () => (usable ? (processCpuMs(pid) ?? null) : null),
     rss: () => (usable ? round(memoryStatus(pid)?.rssMB) : null),
-    peak: () => (usable ? round(memoryStatus(pid)?.peakMB) : null),
+    peak: () => (usable && reset ? round(memoryStatus(pid)?.peakMB) : null),
     resetPeak: () => {
-      if (usable) resetPeakMemory(pid);
+      reset = usable && resetPeakMemory(pid);
     },
   };
 }
@@ -236,6 +241,8 @@ async function settleAfterLoad(
     ctx.log(`  minnow maintenance did not settle: ${settled.failure.message}`);
     return -1;
   }
+  // next/ cannot be asked about maintenance; its owner worker runs in this renderer.
+  if (!settled.value.observable) return waitIdle(page, maxMs);
   return Math.round(settled.value.settledMs);
 }
 
@@ -261,6 +268,14 @@ function writeCacheEntry(file: string, key: string, entry: CacheEntry | undefine
 }
 
 export const datasetDatabase = (dataset: AnalyticsDataset): string => `perf-${dataset.id}`;
+
+/** Each Minnow variant keeps its own copy of a dataset in the shared profile. */
+function cacheKey(ctx: LaneContext, engine: EngineId, dataset: AnalyticsDataset): string {
+  const variant = ctx.browser.options.minnowVariant;
+  return engine === "minnow" && variant !== "legacy"
+    ? `minnow@${variant}:${dataset.id}`
+    : `${engine}:${dataset.id}`;
+}
 
 function countSql(dataset: AnalyticsDataset): string {
   return dataset.kind === "W"
@@ -318,7 +333,7 @@ async function ensureLoaded(
   engine: EngineId,
   dataset: AnalyticsDataset,
 ): Promise<number | undefined> {
-  const key = `${engine}:${dataset.id}`;
+  const key = cacheKey(ctx, engine, dataset);
   const db = datasetDatabase(dataset);
   const cached = readCache(ctx.cacheFile)[key];
   const open: OpenRequest = { engine, db };
@@ -373,7 +388,7 @@ async function ensureLoaded(
       });
       return undefined;
     }
-    const before = diskBytes(ctx.browser.opfsDirectory);
+    const before = diskBytes(ctx.browser.storeDirectory(engine));
     p.resetPeak();
     const cpu0 = p.cpu();
     const loadTimeout =
@@ -392,7 +407,7 @@ async function ensureLoaded(
       ? await settleAfterLoad(ctx, page, engine, dataset.large ? 600_000 : 180_000)
       : null;
     await page.call("close", undefined, 300_000).catch(() => undefined);
-    const stored = diskBytes(ctx.browser.opfsDirectory) - before;
+    const stored = diskBytes(ctx.browser.storeDirectory(engine)) - before;
     if (!loaded.ok) {
       record = {
         type: "load",
@@ -480,6 +495,10 @@ async function analyticsCell(
   engine: EngineId,
   cell: AnalyticsCell,
 ): Promise<CellRecord> {
+  const legacyRate =
+    engine === "minnow" &&
+    ctx.browser.options.minnowVariant === "legacy" &&
+    cell.query.id === "S_q10";
   const base = {
     type: "cell" as const,
     run: ctx.run,
@@ -488,6 +507,7 @@ async function analyticsCell(
     cell: cell.id,
     engine,
     unit: "ms" as const,
+    ...(legacyRate ? { note: "Declared 0.x divergence: LEGACY_S_Q10_DOUBLE" } : {}),
   };
   const page = await ctx.browser.openPage();
   const p = probe(page);
@@ -510,6 +530,10 @@ async function analyticsCell(
       ordered: cell.query.ordered === true,
       ...(cell.query.kind === undefined ? {} : { kind: cell.query.kind }),
       ...(cell.query.check === undefined ? {} : { check: cell.query.check }),
+      ...(cell.query.approximate === undefined ? {} : { approximate: cell.query.approximate }),
+      ...(cell.dataset.kind === "W"
+        ? { wide: { columns: cell.dataset.columns, rows: cell.dataset.rows } }
+        : {}),
     };
     p.resetPeak();
     const cpu0 = p.cpu();
@@ -517,7 +541,7 @@ async function analyticsCell(
       () =>
         page.call(
           "runQuery",
-          { ...query, reps: 1, digest: true, timeoutMs: ctx.timeoutMs },
+          { ...query, reps: 1, digest: false, timeoutMs: ctx.timeoutMs },
           ctx.timeoutMs + 60_000,
         ),
       "cold",
@@ -540,25 +564,46 @@ async function analyticsCell(
       "warm",
     );
     const cpu2 = p.cpu();
-    const digest = {
+    const peakRssMB = p.peak();
+    const coldMetrics = {
       coldMs: Number(cold.value.times[0]?.toFixed(2)),
-      ...(cold.value.rows === undefined ? {} : { rows: cold.value.rows }),
-      ...(cold.value.columns === undefined ? {} : { columns: cold.value.columns }),
-      ...(cold.value.hash === undefined ? {} : { hash: cold.value.hash }),
-      ...(cold.value.dump === undefined ? {} : { dump: cold.value.dump }),
       coldCpuMs: delta(cpu0, cpu1),
     };
-    if (!warm.ok) return fail(warm.failure, { ...shared, ...digest, peakRssMB: p.peak() });
+    if (!warm.ok) return fail(warm.failure, { ...shared, ...coldMetrics, peakRssMB });
+    // Check one additional execution on the warmed store. No digest or row validation is part
+    // of the latency, CPU, or RSS samples above; those particular executions are not compared.
+    const verified = await attempt(
+      () =>
+        page.call(
+          "runQuery",
+          {
+            ...query,
+            reps: 1,
+            digest: true,
+            timeoutMs: ctx.timeoutMs,
+            ...(legacyRate ? { legacyDoubleColumn: "return_rate" } : {}),
+            ...(engine === "duckdb" && cell.query.id === "agg_numeric_sum"
+              ? { numericAverageInputs: true }
+              : {}),
+          },
+          ctx.timeoutMs + 60_000,
+        ),
+      "verify",
+    );
+    if (!verified.ok) return fail(verified.failure, { ...shared, ...coldMetrics, peakRssMB });
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the untimed verification's latency
+    const { times: _, ...digest } = verified.value;
     await page.call("close", undefined, 60_000).catch(() => undefined);
     const samples = warm.value.times.map((t) => Number(t.toFixed(2)));
     return {
       ...base,
       ok: true,
       ...shared,
+      ...coldMetrics,
       ...digest,
       samples,
       timing: summarize(samples),
-      peakRssMB: p.peak(),
+      peakRssMB,
       cpuMs: delta(cpu1, cpu2, reps),
       at: now(),
     };
@@ -613,7 +658,7 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
             ctx.log(
               `!! ${cell.id}: the Minnow store did not reopen after the failure: ${String(reopen.error)}`,
             );
-            writeCacheEntry(ctx.cacheFile, `${engine}:${dataset.id}`, undefined);
+            writeCacheEntry(ctx.cacheFile, cacheKey(ctx, engine, dataset), undefined);
             // Later cells need an intact copy: reload now rather than measure a broken store.
             expected = await ensureLoaded(ctx, engine, dataset);
           }
@@ -1027,7 +1072,7 @@ async function pointEngine(run: PointRun): Promise<void> {
   if (include("pk_read_cold_1m")) {
     const samples: number[] = [];
     let first: { openMs: number; config: Record<string, unknown>; rss: number | null } | undefined;
-    let peak = 0;
+    let peak: number | null = 0;
     let cpuTotal: number | null = 0;
     let failure: FailureRecord | undefined;
     for (let sample = 0; sample < Math.max(ctx.warm, 5) && failure === undefined; sample++) {
@@ -1046,7 +1091,8 @@ async function pointEngine(run: PointRun): Promise<void> {
           "cold read",
         );
         const c1 = p.cpu();
-        peak = Math.max(peak, p.peak() ?? 0);
+        const samplePeak = p.peak();
+        peak = peak === null || samplePeak === null ? null : Math.max(peak, samplePeak);
         const used = delta(c0, c1);
         cpuTotal = cpuTotal === null || used === null ? null : cpuTotal + used;
         if (!read.ok) return read.failure;
@@ -1083,7 +1129,7 @@ async function pointEngine(run: PointRun): Promise<void> {
         samples,
         timing: summarize(samples),
         rssAfterOpenMB: first.rss,
-        peakRssMB: PROC_AVAILABLE ? peak : null,
+        peakRssMB: peak,
         cpuMs: cpuTotal === null ? null : Number((cpuTotal / samples.length).toFixed(3)),
         note: "each sample: a fresh page and worker, open, then the first read",
         at: now(),

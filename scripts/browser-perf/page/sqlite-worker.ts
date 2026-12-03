@@ -17,6 +17,7 @@ import type {
   SqlValue,
 } from "@sqlite.org/sqlite-wasm";
 import type { SqlitePragmaSet } from "../protocol.ts";
+import { wideVerification, type WideShape } from "./wide-check.ts";
 
 const SQLITE_ENTRY = "/vendor/sqlite/index.mjs";
 const POOL_NAME = "browser-perf-sah";
@@ -132,19 +133,26 @@ const operations: Record<string, (request: Request) => unknown> = {
   stream(request) {
     const prepared = db().prepare(request.sql as string);
     try {
-      const columns = prepared.getColumnNames();
-      const idColumn = columns.indexOf("id");
-      const xColumn = columns.indexOf("x00");
+      const wide = request.wide as WideShape | undefined;
+      const names = prepared.getColumnNames();
+      const validator = wide === undefined ? undefined : wideVerification(wide);
       let rows = 0;
-      let sumId = 0;
-      let nonNull = 0;
       while (prepared.step()) {
-        const row = prepared.get([]);
         rows++;
-        sumId += Number(row[idColumn]);
-        if (row[xColumn] !== null) nonNull++;
+        if (validator !== undefined) {
+          const values = prepared.get([]);
+          const wrong = validator.add({
+            names,
+            columns: names.length,
+            rows: 1,
+            get: (_, c) => values[c],
+          });
+          if (wrong !== undefined) return { rows, wrong };
+        }
       }
-      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+      return wide === undefined || rows === wide.rows
+        ? { rows }
+        : { rows, wrong: `expected ${String(wide.rows)} exported rows` };
     } finally {
       prepared.finalize();
     }

@@ -16,13 +16,13 @@ import {
 import * as duckdb from "@duckdb/duckdb-wasm";
 import { MinnowDatabaseClient } from "@minnowdb/core/client";
 import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
-import type * as arrow from "apache-arrow";
+import * as arrow from "apache-arrow";
 import {
   commerceEntities,
   generateEntityBatch,
   type EntityDefinition,
 } from "../../../apps/site/bench/benchmark.ts";
-import { STAR_TABLES, type EngineId } from "../catalogue.ts";
+import { STAR_TABLES, type EngineId, type MinnowVariant } from "../catalogue.ts";
 import type {
   LoadResult,
   OpenRequest,
@@ -35,7 +35,14 @@ import type {
   SqlitePragmaSet,
 } from "../protocol.ts";
 import { boolVector, float64Vector, int32Vector, table, utf8Vector } from "./arrow.ts";
-import { digestResult, type ResultView } from "./canonical.ts";
+import {
+  decimalText,
+  digestResult,
+  WrongResult,
+  type ResultView,
+  type ValueKind,
+} from "./canonical.ts";
+import { consumeWideExport, generatedRowMismatch, type WideShape } from "./wide-check.ts";
 import {
   DAY_MS,
   dimensionTables,
@@ -44,6 +51,7 @@ import {
   type WideColumn,
   type WideValue,
 } from "./wide-data.ts";
+import { openNext } from "./next-engine.ts";
 
 const DUCKDB_PACKAGE = "1.32.0";
 const DUCKDB_ASSETS = "/vendor/duckdb/";
@@ -51,23 +59,38 @@ const LOAD_BATCH_ROWS = 50_000;
 
 type Params = ReadonlyArray<string | number | boolean | null>;
 
-interface Engine {
+/** A column of a table Minnow creates: its 0.x logical type and its SQL type for next/. */
+export interface MinnowColumn {
+  readonly name: string;
+  readonly logical: string;
+  readonly sql: string;
+}
+
+export interface Engine {
   readonly kind: EngineId;
   readonly config: Record<string, unknown>;
   exec(sql: string): Promise<void>;
   query(sql: string): Promise<ResultView>;
-  exportAll(sql: string): Promise<{ rows: number; check: string }>;
+  exportAll(sql: string, verify?: WideShape): Promise<number>;
   /** One parameterized write statement through connection `connection`. */
   write(sql: string, params: Params, connection?: number): Promise<void>;
   /** One parameterized read; returns its row count. */
   read(sql: string, params: Params, connection?: number): Promise<number>;
   readonly connections: number;
+  /** Minnow only: load one columnar batch (0.x: `insertBatch`; next/: multi-row INSERTs). */
+  insertColumns?(table: string, columns: Record<string, unknown[]>): Promise<void>;
+  /** Minnow only: a table from logical (0.x) or SQL (next/) column types. */
+  createTable?(name: string, columns: readonly MinnowColumn[], primaryKey?: string): Promise<void>;
   close(): Promise<void>;
   /** Stops the engine's workers at once; used when a deadline fires. */
   kill(): void;
 }
 
 let current: Engine | undefined;
+
+/** Fixed for the page's lifetime: the driver opens every page as `/index.html?minnow=<variant>`. */
+const MINNOW_VARIANT = (new URLSearchParams(location.search).get("minnow") ??
+  "legacy") as MinnowVariant;
 
 function failureOf(error: unknown): PageFailure {
   if (error instanceof Error) {
@@ -121,6 +144,7 @@ function engine(): Engine {
 // Minnow
 
 async function openMinnow(request: OpenRequest): Promise<Engine> {
+  if (MINNOW_VARIANT !== "legacy") return openNext(MINNOW_VARIANT, request);
   if (request.fresh === true) await deleteOpfsDatabase({ name: request.db });
   const durability = request.durability ?? "strict";
   const workers: Worker[] = [];
@@ -150,6 +174,18 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
   minnowPrimary = primary;
   const pick = (connection = 0): MinnowDatabaseClient =>
     clients[connection % clients.length] ?? primary;
+  const view = (result: Awaited<ReturnType<MinnowDatabaseClient["query"]>>): ResultView => ({
+    names: result.columns,
+    rows: result.rows.length,
+    columns: result.columns.length,
+    kind(c) {
+      const kind = result.columnDomains[c]?.kind;
+      if (kind === "numeric") return "decimal";
+      if (kind === "date") return "date";
+      return undefined;
+    },
+    get: (row, column) => result.rows[row]?.[result.columns[column] ?? ""],
+  });
   return {
     kind: "minnow",
     connections,
@@ -165,26 +201,14 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
       await primary.execute(sql);
     },
     async query(sql) {
-      const result = await primary.query(sql, { memoize: false });
-      const names = result.columns;
-      return {
-        rows: result.rows.length,
-        columns: names.length,
-        get: (row, column) => result.rows[row]?.[names[column] ?? ""],
-      };
+      return view(await primary.query(sql, { memoize: false }));
     },
-    async exportAll(sql) {
-      let rows = 0;
-      let sumId = 0;
-      let nonNull = 0;
-      for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false })) {
-        for (const row of page.rows) {
-          rows++;
-          sumId += Number(row.id);
-          if (row.x00 !== null) nonNull++;
-        }
-      }
-      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+    exportAll(sql, wide) {
+      const batches = async function* () {
+        for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false }))
+          yield view(page);
+      };
+      return consumeWideExport(batches(), wide);
     },
     async write(sql, params, connection) {
       await pick(connection).execute(sql, params);
@@ -192,6 +216,16 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
     async read(sql, params, connection) {
       const options = params.length === 0 ? { memoize: false } : { params, memoize: false };
       return (await pick(connection).query(sql, options)).rows.length;
+    },
+    async insertColumns(table, columns) {
+      await primary.insertBatch(table, { columns } as never);
+    },
+    async createTable(name, columns, primaryKey) {
+      await primary.createTable({
+        name,
+        ...(primaryKey === undefined ? {} : { uniqueKey: primaryKey }),
+        columns: columns.map((column) => ({ name: column.name, type: column.logical })),
+      } as never);
     },
     async close() {
       for (const client of clients.slice().reverse()) {
@@ -245,7 +279,7 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
   await database.open({
     path: `opfs://${file}`,
     accessMode: duckdb.DuckDBAccessMode.READ_WRITE,
-    query: { castBigIntToDouble: true, castDecimalToDouble: true, castTimestampToDate: true },
+    query: { castBigIntToDouble: false, castDecimalToDouble: false, castTimestampToDate: false },
   });
   const connection = await database.connect();
   duckdbPrimary = connection;
@@ -256,15 +290,38 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
   }
   const settings = (
     await connection.query(
-      "SELECT current_setting('threads') AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
+      "SELECT CAST(current_setting('threads') AS INTEGER) AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
     )
   ).toArray()[0] as { toJSON(): Record<string, unknown> } | undefined;
-  const view = (result: arrow.Table): ResultView => {
-    const vectors = result.schema.fields.map((_, index) => result.getChildAt(index));
+  const view = (result: arrow.Table | arrow.RecordBatch): ResultView => {
+    const fields = result.schema.fields;
+    const vectors = fields.map((_, index) => result.getChildAt(index));
     return {
+      get names() {
+        return fields.map((field) => field.name);
+      },
       rows: result.numRows,
       columns: vectors.length,
-      get: (row, column) => vectors[column]?.get(row) as unknown,
+      kind(c): ValueKind | undefined {
+        const type = fields[c]?.type;
+        if (type === undefined) return undefined;
+        const { DataType } = arrow;
+        if (DataType.isDecimal(type)) return type.scale === 0 ? "integer" : "decimal";
+        if (DataType.isInt(type)) return "integer";
+        if (DataType.isFloat(type)) return "float";
+        if (DataType.isBool(type)) return "boolean";
+        if (DataType.isDate(type)) return "date";
+        if (DataType.isTimestamp(type)) return type.timezone ? "timestamptz" : "timestamp";
+        if (DataType.isUtf8(type)) return "text";
+        return undefined;
+      },
+      get(row, column) {
+        const value: unknown = vectors[column]?.get(row);
+        const type = fields[column]?.type;
+        if (value != null && type !== undefined && arrow.DataType.isDecimal(type))
+          return type.scale === 0 ? BigInt(String(value)) : decimalText(String(value), type.scale);
+        return value;
+      },
     };
   };
   return {
@@ -283,21 +340,11 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
     async query(sql) {
       return view(await connection.query(sql));
     },
-    async exportAll(sql) {
-      let rows = 0;
-      let sumId = 0;
-      let nonNull = 0;
-      const reader = await connection.send(sql);
-      for await (const batch of reader) {
-        const ids = batch.getChild("id");
-        const xs = batch.getChild("x00");
-        for (let i = 0; i < batch.numRows; i++) {
-          sumId += Number(ids?.get(i));
-          if (xs?.get(i) !== null) nonNull++;
-        }
-        rows += batch.numRows;
-      }
-      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+    exportAll(sql, wide) {
+      const batches = async function* () {
+        for await (const batch of await connection.send(sql)) yield view(batch);
+      };
+      return consumeWideExport(batches(), wide);
     },
     async write(sql, params) {
       const statement = await connection.prepare(sql);
@@ -388,13 +435,16 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
     async query(sql) {
       const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
       return {
+        names: result.columns,
         rows: result.rows.length,
         columns: result.columns.length,
         get: (row, column) => result.rows[row]?.[column],
       };
     },
-    async exportAll(sql) {
-      return (await call("stream", { sql })) as { rows: number; check: string };
+    async exportAll(sql, wide) {
+      const result = (await call("stream", { sql, wide })) as { rows: number; wrong?: string };
+      if (result.wrong !== undefined) throw new WrongResult(result.wrong);
+      return result.rows;
     },
     async write(sql, params) {
       await call("run", { sql, params });
@@ -494,7 +544,7 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
       };
       timings.convertMs += performance.now() - t0;
       t0 = performance.now();
-      await minnowClient().insertBatch("events_wide", { columns: batch } as never);
+      await minnowLoader(target).insertColumns("events_wide", batch);
       timings.engineMs += performance.now() - t0;
     } else if (target.kind === "duckdb") {
       t0 = performance.now();
@@ -556,13 +606,14 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
 function starTypes(
   entity: EntityDefinition,
   scale: number,
-): Array<{ duckdb: string; sqlite: string }> {
+): Array<{ duckdb: string; sqlite: string; next: string }> {
   return entity.columns.map((column) => {
-    if (column.type === "string") return { duckdb: "VARCHAR", sqlite: "TEXT" };
-    if (column.type === "boolean") return { duckdb: "BOOLEAN", sqlite: "INTEGER" };
-    if (column.type === "datetime") return { duckdb: "TIMESTAMP", sqlite: "TEXT" };
-    // Numbers are DOUBLE in Minnow's logical model; the others get INTEGER where every sampled
-    // value is integral, as measurements.md did.
+    if (column.type === "string") return { duckdb: "VARCHAR", sqlite: "TEXT", next: "TEXT" };
+    if (column.type === "boolean") return { duckdb: "BOOLEAN", sqlite: "INTEGER", next: "BOOLEAN" };
+    if (column.type === "datetime")
+      return { duckdb: "TIMESTAMP", sqlite: "TEXT", next: "TIMESTAMP" };
+    // Numbers are DOUBLE in 0.x's logical model; DuckDB, SQLite and next/ get INTEGER where
+    // every sampled value is integral, as measurements.md did, else DOUBLE.
     const rows = entity.rows(scale);
     let integral = true;
     for (let i = 0; i < Math.min(rows, 5000) && integral; i++) {
@@ -570,8 +621,8 @@ function starTypes(
       if (value !== null && !Number.isInteger(value)) integral = false;
     }
     return integral
-      ? { duckdb: "INTEGER", sqlite: "INTEGER" }
-      : { duckdb: "DOUBLE", sqlite: "REAL" };
+      ? { duckdb: "INTEGER", sqlite: "INTEGER", next: "INTEGER" }
+      : { duckdb: "DOUBLE", sqlite: "REAL", next: "DOUBLE PRECISION" };
   });
 }
 
@@ -586,11 +637,15 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
     rowsByTable[entity.name] = rows;
     const types = starTypes(entity, input.scale);
     if (target.kind === "minnow") {
-      await minnowClient().createTable({
-        name: entity.name,
-        ...(entity.primaryKey === undefined ? {} : { uniqueKey: entity.primaryKey }),
-        columns: entity.columns.map((column) => ({ name: column.name, type: column.type })),
-      } as never);
+      await minnowLoader(target).createTable(
+        entity.name,
+        entity.columns.map((column, j) => ({
+          name: column.name,
+          logical: column.type,
+          sql: types[j]?.next ?? "TEXT",
+        })),
+        entity.primaryKey,
+      );
     } else {
       const columns = entity.columns.map((column, j) => {
         const type = types[j]?.[target.kind === "duckdb" ? "duckdb" : "sqlite"] ?? "TEXT";
@@ -605,7 +660,7 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
       timings.genMs += performance.now() - t0;
       if (target.kind === "minnow") {
         t0 = performance.now();
-        await minnowClient().insertBatch(entity.name, { columns } as never);
+        await minnowLoader(target).insertColumns(entity.name, columns);
         timings.engineMs += performance.now() - t0;
       } else if (target.kind === "duckdb") {
         t0 = performance.now();
@@ -670,6 +725,12 @@ function duckdbConnection(): duckdb.AsyncDuckDBConnection {
   if (duckdbPrimary === undefined) throw new Error("DuckDB is not open");
   return duckdbPrimary;
 }
+function minnowLoader(target: Engine): Required<Pick<Engine, "insertColumns" | "createTable">> {
+  const { insertColumns, createTable } = target;
+  if (insertColumns === undefined || createTable === undefined)
+    throw new Error(`${target.kind} has no Minnow load path`);
+  return { insertColumns, createTable };
+}
 function sqliteCall(): SqliteCall {
   const target = engine() as Partial<SqliteCall>;
   if (target.call === undefined) throw new Error("SQLite is not open");
@@ -733,9 +794,12 @@ async function pointLoad(input: { table: PointTable; rows: number }): Promise<Lo
     timings.genMs += performance.now() - t0;
     t0 = performance.now();
     if (target.kind === "minnow") {
-      await minnowClient().insertBatch(input.table, {
-        columns: { id: columns[0], a: columns[1], b: columns[2], c: columns[3] },
-      } as never);
+      await minnowLoader(target).insertColumns(input.table, {
+        id: columns[0] ?? [],
+        a: columns[1] ?? [],
+        b: columns[2] ?? [],
+        c: columns[3] ?? [],
+      });
     } else {
       await sqliteCall().call("insertColumns", { table: input.table, columns });
     }
@@ -882,6 +946,8 @@ async function pointCompact(input: {
   table: PointTable;
 }): Promise<{ ms: number; result: unknown }> {
   const started = performance.now();
+  if (engine().kind === "minnow" && MINNOW_VARIANT !== "legacy")
+    throw new Error("Unsupported: next/ has no explicit table compaction");
   const result =
     engine().kind === "minnow" ? await minnowClient().compactTable(input.table) : "not applicable";
   return { ms: performance.now() - started, result: JSON.parse(JSON.stringify(result)) as unknown };
@@ -895,9 +961,11 @@ async function pointCompact(input: {
  */
 async function settle(input: {
   timeoutMs: number;
-}): Promise<{ settledMs: number; footprint: string }> {
+}): Promise<{ settledMs: number; footprint: string; observable: boolean }> {
   const started = performance.now();
-  if (engine().kind !== "minnow") return { settledMs: 0, footprint: "" };
+  if (engine().kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
+  // next/ exposes no maintenance status: the driver waits for a quiet renderer instead.
+  if (MINNOW_VARIANT !== "legacy") return { settledMs: 0, footprint: "", observable: false };
   const client = minnowClient();
   let previous = "";
   let quiet = 0;
@@ -928,7 +996,8 @@ async function settle(input: {
     ]);
     quiet = footprint === previous ? quiet + 1 : 0;
     previous = footprint;
-    if (quiet >= 10) return { settledMs: performance.now() - started - 2500, footprint };
+    if (quiet >= 10)
+      return { settledMs: performance.now() - started - 2500, footprint, observable: true };
   }
 }
 
@@ -967,29 +1036,60 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
     for (let rep = 0; rep < request.reps; rep++) {
       const started = performance.now();
       if (request.kind === "export") {
-        const exported = await deadline(target.exportAll(request.sql), request.timeoutMs, target);
+        const wide = request.digest ? request.wide : undefined;
+        if (request.digest && wide === undefined)
+          throw new Error("An export check needs its table");
+        const rows = await deadline(target.exportAll(request.sql, wide), request.timeoutMs, target);
         times.push(performance.now() - started);
-        if (rep === 0) summary = { rows: exported.rows, hash: exported.check };
+        if (rep === 0 && wide !== undefined)
+          summary = { rows, columns: wide.columns, hash: "verified full export" };
       } else {
         const result = await deadline(target.query(request.sql), request.timeoutMs, target);
         times.push(performance.now() - started);
-        if (rep === 0) {
-          if (request.check === "count") {
+        if (rep === 0 && request.digest) {
+          if (request.check === "generated") {
+            if (request.wide === undefined) throw new Error("A generated check needs its table");
+            const wrong = generatedRowMismatch(result, request.wide.columns, request.wide.rows);
+            if (wrong !== undefined) throw new WrongResult(wrong);
             summary = {
               rows: result.rows,
               columns: result.columns,
-              hash: `${String(result.rows)}x${String(result.columns)}`,
-            };
-          } else if (request.digest) {
-            const digest = digestResult(result, request.ordered);
-            summary = {
-              rows: digest.rows,
-              columns: digest.columns,
-              hash: digest.hash,
-              ...(digest.dump === undefined ? {} : { dump: digest.dump }),
+              hash: "verified generated rows",
             };
           } else {
-            summary = { rows: result.rows, columns: result.columns };
+            const names = result.names;
+            summary = digestResult(
+              {
+                ...result,
+                names,
+                kind: (c) =>
+                  result.kind?.(c) ??
+                  (target.kind === "minnow" &&
+                  MINNOW_VARIANT === "legacy" &&
+                  (request.legacyDoubleColumn === (names[c] ?? "") ||
+                    request.approximate?.includes(names[c] ?? ""))
+                    ? "float"
+                    : undefined),
+              },
+              request.ordered,
+            );
+            if (request.numericAverageInputs === true) {
+              const inputs = await deadline(
+                target.query("SELECT SUM(n04), COUNT(n04) FROM events_wide"),
+                request.timeoutMs,
+                target,
+              );
+              const sum = inputs.get(0, 0);
+              const count = inputs.get(0, 1);
+              if (
+                inputs.rows !== 1 ||
+                typeof sum !== "string" ||
+                typeof count !== "bigint" ||
+                count <= 0n
+              )
+                throw new WrongResult("missing exact DuckDB inputs for AVG(n04)");
+              summary = { ...summary, numericAverageInputs: [sum, String(count)] };
+            }
           }
         }
       }

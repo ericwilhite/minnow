@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import {
   GENERATOR_VERSION,
+  NEXT_MEMORY_LIMIT_BYTES,
   POINT_CELLS,
   POINT_ROWS,
   POINT_UUID_ROWS,
@@ -9,6 +10,7 @@ import {
   analyticsCells,
   principalRows,
   sqlFor,
+  type MinnowVariant,
 } from "../browser-perf/catalogue.ts";
 import {
   POINT_TABLES,
@@ -22,7 +24,7 @@ export function workloadHash(sql: unknown, dataset: unknown): string {
   return createHash("sha256").update(JSON.stringify({ sql, dataset })).digest("hex");
 }
 
-export function browserWorkload(cellId: string): string {
+export function browserWorkload(cellId: string, variant: MinnowVariant = "legacy"): string {
   const [id, name] = cellId.split("/");
   if (id === "point") {
     if (!POINT_CELLS.some((cell) => cell === name)) throw new Error(`Unknown workload ${cellId}`);
@@ -51,7 +53,11 @@ export function browserWorkload(cellId: string): string {
       duckdb: sqlFor(cell.query, "duckdb", principalRows(dataset)),
       sqlite: sqlFor(cell.query, "sqlite", principalRows(dataset)),
     },
-    { ...dataset, generator: GENERATOR_VERSION, budgetBytes: cell.budget?.bytes ?? null },
+    {
+      ...dataset,
+      generator: GENERATOR_VERSION,
+      budgetBytes: cell.budget?.bytes ?? (variant === "legacy" ? null : NEXT_MEMORY_LIMIT_BYTES),
+    },
   );
 }
 

@@ -32,7 +32,11 @@ for (const seed of seedsFor("browser-perf-workload", [47140, 47141]))
             cell: "S1/q",
             reference: "duckdb" as const,
             workload: hash(sql, "S1", scale),
-            minnow: { ok: true, timing: { median: 10, best: 9, worst: 11, p95: 11, count: 5 } },
+            minnow: {
+              ok: true,
+              check: "match" as const,
+              timing: { median: 10, best: 9, worst: 11, p95: 11, count: 5 },
+            },
             referenceOutcome: {
               ok: true,
               timing: { median: 1, best: 1, worst: 1, p95: 1, count: 5 },
@@ -142,4 +146,33 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     { ...valid, minnow: { ...valid.minnow, check: "mismatch" as const } },
   ])
     expect(() => requireMeasuredCalibration(broken)).toThrow("result-verified");
+});
+
+it("includes the default governor cap in the next workload but preserves explicit and legacy caps", () => {
+  const lookup = "W500/lookup_point_pk";
+  const spill = "W1M/spill_group_1m@64MiB";
+  expect(browserWorkload(lookup, "next-idb")).not.toBe(browserWorkload(lookup));
+  expect(browserWorkload(spill, "next-idb")).toBe(browserWorkload(spill));
+});
+
+it("does not judge or calibrate an unexecuted or unverified analytics cell", () => {
+  const cell = "W500/lookup_point_pk";
+  const timing = { median: 10, best: 9, worst: 11, p95: 11, count: 5 };
+  const valid = {
+    cell,
+    workload: browserWorkload(cell),
+    reference: "duckdb" as const,
+    minnow: { ok: true, timing, check: "match" as const },
+    referenceOutcome: { ok: true, timing },
+  };
+  for (const observation of [
+    { ...valid, minnow: { ok: false, failure: "error" as const, failureStage: "load" } },
+    { ...valid, referenceOutcome: { ok: false, failure: "timeout" as const } },
+    { ...valid, minnow: { ok: true, timing } },
+  ]) {
+    expect.soft(() => calibrate(observation)).toThrow("missing evidence");
+    expect
+      .soft(evaluate(observation, calibrate(valid)))
+      .toContainEqual(expect.objectContaining({ kind: "missing-evidence", fatal: true }));
+  }
 });
