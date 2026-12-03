@@ -647,42 +647,71 @@ describe("extent deltas (ruling R25)", () => {
       }
     }, 300_000);
 
-  it("a rejected publish aborts its attempt; nothing after it commits", async () => {
-    const harness = new Harness("strict", "memory", 2);
-    const calls: string[] = [];
-    harness.extentDeltas = {
-      prepare: (attempt) => {
-        calls.push(`prepare ${String(attempt)}`);
-        return null;
-      },
-      commit: (attempt, sequence) => calls.push(`commit ${String(attempt)} as ${String(sequence)}`),
-      abort: (attempt) => calls.push(`abort ${String(attempt)}`),
-    };
-    const path = await harness.open();
-    let t = 0;
-    await autocommit(path, async (s) => {
-      t =
-        (
-          await s.changeCatalog({
-            kind: "createTable",
-            table: tableInput("t", [column("id", INT, false)]),
-          })
-        ).id ?? 0;
+  // The second insert's statement end freezes the first memtable, and its flush starts at once.
+  // Its publication may be refused before or after the second commit (a slow runner reversed the
+  // order this test once assumed: CI 46990730274, Node 22). Each order is driven, not raced.
+  for (const order of ["after the second commit", "before the second commit"] as const)
+    it(`a rejected publish aborts its attempt; nothing after it commits (refused ${order})`, async () => {
+      const harness = new Harness("strict", "memory", 2);
+      const calls: string[] = [];
+      harness.extentDeltas = {
+        prepare: (attempt) => {
+          calls.push(`prepare ${String(attempt)}`);
+          return null;
+        },
+        commit: (attempt, sequence) =>
+          calls.push(`commit ${String(attempt)} as ${String(sequence)}`),
+        abort: (attempt) => calls.push(`abort ${String(attempt)}`),
+      };
+      const path = await harness.open();
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", [column("id", INT, false)]),
+            })
+          ).id ?? 0;
+      });
+      const failure = new Error("injected publish refusal");
+      let refuse!: () => void;
+      const refused = new Promise<void>((done) => {
+        refuse = done;
+      });
+      harness.space.publish = () => refused.then(() => Promise.reject(failure));
+      // Two commits: the first fills a memtable, the second's statement freezes it, so its flush
+      // publishes.
+      await autocommit(path, (s) => s.table(t).insert(batch(ints([1, 2])), null));
+      const tx = await path.begin();
+      const statement = tx.statement({ rules });
+      await statement.table(t).insert(batch(ints([3])), null);
+      await statement.end();
+      if (order === "after the second commit") {
+        await (
+          await tx.commit(null)
+        ).durable;
+        refuse();
+        await path.quiesce().catch(() => undefined);
+      } else {
+        refuse();
+        for (let waited = 0; path.failure === null; waited++) {
+          if (waited === 2000) throw new Error("the refused flush never failed the write path");
+          await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+        // The path failed first: the commit is refused with that failure, and writes nothing.
+        await expect(tx.commit(null)).rejects.toBe(path.failure);
+      }
+      // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
+      // invariant failure (XX000), with the injected error as its cause.
+      expect(path.failure).toBeInstanceOf(WritePathInvariantError);
+      expect(path.failure?.cause).toBe(failure);
+      // Nothing commits after it.
+      await expect(path.begin()).rejects.toBe(path.failure);
+      // The initial root, then a prepared flush that failed: nothing after it was published.
+      expect(calls).toEqual(["prepare 1", "commit 1 as 1", "prepare 2", "abort 2"]);
+      await harness.close();
     });
-    const failure = new Error("injected publish refusal");
-    harness.space.publish = () => Promise.reject(failure);
-    // Two commits: the first fills a memtable, the second freezes it, so its flush publishes.
-    await autocommit(path, (s) => s.table(t).insert(batch(ints([1, 2])), null));
-    await autocommit(path, (s) => s.table(t).insert(batch(ints([3])), null));
-    await path.quiesce().catch(() => undefined);
-    // The lead's #86 r2/r3 ruling: an unclassified failure (this plain Error) is the write path's
-    // invariant failure (XX000), with the injected error as its cause.
-    expect(path.failure).toBeInstanceOf(WritePathInvariantError);
-    expect(path.failure?.cause).toBe(failure);
-    // The initial root, then a prepared flush that failed: nothing after it was published.
-    expect(calls).toEqual(["prepare 1", "commit 1 as 1", "prepare 2", "abort 2"]);
-    await harness.close();
-  });
 
   it("a sink that rejects a merge's prepare fails the write path (no retry around it)", async () => {
     const harness = new Harness("strict", "memory", 2, undefined, { merges: { fanIn: 2 } });
@@ -1094,7 +1123,14 @@ it("an observer cannot retire an unlisted unpublished allocation", async () => {
       before = harness.space.root?.slice();
     status.armed = true;
     await autocommit(path, (s) => s.table(table).insert(batch(ints([1, 2, 3, 4])), null));
-    await autocommit(path, (s) => s.table(table).insert(batch(ints([5])), null));
+    // This insert's statement freezes the first memtable and starts its flush, which the space
+    // refuses. On a slow runner the refusal fails the path before this commit (as at the sink
+    // callbacks above): then the commit is refused with that same failure.
+    await autocommit(path, (s) => s.table(table).insert(batch(ints([5])), null)).catch(
+      (error: unknown) => {
+        expect(error).toBe(path.failure);
+      },
+    );
     await path.quiesce().catch(() => undefined);
     // Surfaced typed (#86 r2): the space's RangeError is the failure's cause.
     expect(path.failure).toBeInstanceOf(WritePathInvariantError);
