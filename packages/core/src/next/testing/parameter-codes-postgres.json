@@ -630,6 +630,36 @@
       "params": [1, 2, 3, 4],
       "code": "42P18",
       "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "WITH c AS (SELECT $1 AS v) SELECT 1 AS x",
+      "params": ["v"],
+      "rows": [["1"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT x FROM (SELECT 1 AS x, $1 AS unused) s",
+      "params": ["v"],
+      "rows": [["1"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "WITH c AS (SELECT 1 AS x, $1 AS y) SELECT x FROM c",
+      "params": ["v"],
+      "rows": [["1"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT x FROM (SELECT 1 AS x, $2 AS unused) s",
+      "params": ["a", "b"],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "WITH c AS (SELECT $2 AS v) SELECT 1 AS x",
+      "params": ["a", "b"],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
     }
   ]
 }

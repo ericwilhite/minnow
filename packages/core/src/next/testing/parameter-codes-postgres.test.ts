@@ -17,7 +17,8 @@
  *   preferred type, so float48pl wins and the result is double precision (it was real).
  * - A placeholder below the highest a statement names that it never names has no type: 42P18
  *   "could not determine data type of parameter $n" (it was bound as text, and a value for it was
- *   refused 22023).
+ *   refused 22023). Named means named in the text: one in an unused CTE or in a subquery's column
+ *   nothing reads is typed text, as PostgreSQL types it, though next/ never lowers it.
  *
  * Law: PostgreSQL 18.3 for every case: the SQLSTATE and message of a refusal; the result columns'
  * types and values of an answer.

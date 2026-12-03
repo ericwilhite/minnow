@@ -136,7 +136,9 @@ it.each(seedsFor("next-executor-parameter-lifecycle", [0xc803, 0xc804]))(
             prepared = preparedInput({ kind: "text" }, 12, mode === "zero");
           const a = (unicode ? "🦦é" : "a").repeat(size),
             b = "b".repeat(size);
-          const left = start(prepared, [mode === "error" ? 123 : a], governor);
+          // A binding error: a text slot takes a number as its text (PostgreSQL receives every
+          // parameter as text), so the refused value is bytes.
+          const left = start(prepared, [mode === "error" ? new Uint8Array(4) : a], governor);
           const right = start(prepared, [b], governor);
           try {
             if (mode === "error") {

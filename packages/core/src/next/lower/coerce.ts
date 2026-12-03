@@ -52,20 +52,21 @@ const NO_TYPES: ReadonlyArray<PhysicalType | null> = [];
 /** Placeholder types by `$n` index, fixed by the first position that types each one. */
 export class ParameterTypes {
   readonly #types: Array<PhysicalType | null>;
-  /** Placeholders the statement names (`reference`), beside those a type fixed. */
-  readonly #referenced = new Set<number>();
-  constructor(count: number, fixed: ReadonlyArray<PhysicalType | null> = []) {
+  /** The placeholders the statement's text names (`namedPlaceholders`); null: all of them. */
+  readonly #named: ReadonlySet<number> | null;
+  constructor(
+    count: number,
+    fixed: ReadonlyArray<PhysicalType | null> = [],
+    named: ReadonlySet<number> | null = null,
+  ) {
     this.#types = Array.from({ length: count }, (_, index) => fixed[index] ?? null);
+    this.#named = named;
   }
   get count(): number {
     return this.#types.length;
   }
   type(index: number): PhysicalType | null {
     return this.#types[index] ?? null;
-  }
-  /** The statement names `$index+1` (its type may still be undecided). */
-  reference(index: number): void {
-    this.#referenced.add(index);
   }
   fix(index: number, type: PhysicalType): PhysicalType {
     if (index >= this.#types.length)
@@ -85,13 +86,15 @@ export class ParameterTypes {
   }
   /**
    * Every placeholder's type; one the statement names but nothing fixed is `text`. One below the
-   * highest it names that it never names, with no declared type, has none: PostgreSQL refuses it,
-   * "could not determine data type of parameter $n" (42P18), for the first such `$n`.
+   * highest it names that its text never names, with no declared type, has none: PostgreSQL refuses
+   * it, "could not determine data type of parameter $n" (42P18), for the first such `$n`. Decided by
+   * the text, not by the expressions lowered: an unused CTE, or a subquery's column nothing reads,
+   * is not lowered, and its placeholders were refused 42P18 where PostgreSQL types them text.
    */
   settled(): PhysicalType[] {
     return this.#types.map((type, index) => {
       if (type !== null) return type;
-      if (!this.#referenced.has(index))
+      if (this.#named !== null && !this.#named.has(index))
         throw new PlanningError(
           `could not determine data type of parameter $${String(index + 1)}`,
           "42P18",
