@@ -190,6 +190,36 @@
       "case": "5cd03a27e8ededf157f94e2d4c702e29a633ee3bd00676bc69d4807c441204bf",
       "types": ["numeric"],
       "rows": [["123456789012345678901234567890.123456789012345678901234567890"]]
+    },
+    "arith/nines-plus-0.5": {
+      "case": "be0ec79cbd3b7b8b64651fde841f7945768682305da2d8019d30b2b2f06f0f85",
+      "types": ["numeric"],
+      "rows": [["sha256:5e23b73f35e8521965f437f1e25a8cb4fa8ae058493458546abee84c29fc84c2:131074"]]
+    },
+    "arith/nines-minus-0.25": {
+      "case": "612a82e62d182f68d56c8f3ef4410d43da57fe7758416e97924929eac9bf6e9f",
+      "types": ["numeric"],
+      "rows": [["sha256:fd8393d985e90fa8cd8132665be6bdcdaf55bf5f548015d1d35d551225561932:131075"]]
+    },
+    "arith/nines-times-1.00": {
+      "case": "b95312fefcc2a77b36842457e2a5c8edc853aa05adab4afdabbbf026d422ebcc",
+      "types": ["numeric"],
+      "rows": [["sha256:8a06447b908412ae8036235bec0f897415855053d722e93ea5b8749e6bb8494f:131075"]]
+    },
+    "arith/nines-div-1.0": {
+      "case": "001fff68c9c7415fcca1baf706e974717c9542468a628e5f858256ada0b91ad2",
+      "types": ["numeric"],
+      "rows": [["sha256:7e2d990dfe8af2cf878497c671f0013e43f6716d43f4c262483bb670945d5a9e:131074"]]
+    },
+    "arith/sixes-times-1.5": {
+      "case": "a0f60b9cd7b3504a0b87206539c59a8b1ffb4babd0fc37f08ef9f65dcdda908e",
+      "types": ["numeric"],
+      "rows": [["sha256:7e2d990dfe8af2cf878497c671f0013e43f6716d43f4c262483bb670945d5a9e:131074"]]
+    },
+    "arith/sum-nines-and-0.5": {
+      "case": "e4551bb6e01d5fc9631d97b5de26a306098d07f3694164790113fb3e613fe192",
+      "types": ["numeric"],
+      "rows": [["sha256:5e23b73f35e8521965f437f1e25a8cb4fa8ae058493458546abee84c29fc84c2:131074"]]
     }
   }
 }

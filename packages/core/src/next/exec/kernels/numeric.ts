@@ -71,10 +71,20 @@ export function pow10(exponent: number): bigint {
  */
 export const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
 
+/**
+ * 10^131072 and its negation, made at the first check: a coefficient strictly between them has at
+ * most 131,072 digits, so it is in range at any scale ≥ 0 (scales here are never negative), and a
+ * BigInt compare decides it. Only a longer one has its digits counted (#98 review P2-1: counted
+ * past 10^38, for every past-128-bit product and quotient, it cost those paths 25–60%).
+ */
+let rangeCeiling: bigint | undefined;
+let rangeFloor: bigint | undefined;
+
 /** Throws 22003 when `coefficient × 10^−scale` has more integer digits than NUMERIC allows. */
 export function checkNumericRange(coefficient: bigint, scale: number): bigint {
-  // Only values far past 128 bits can be out of range (39 digits), so the digit count is rare.
-  if (coefficient > 10n ** 38n || coefficient < -(10n ** 38n)) {
+  rangeCeiling ??= 10n ** BigInt(NUMERIC_MAX_INTEGER_DIGITS);
+  rangeFloor ??= -rangeCeiling;
+  if (coefficient >= rangeCeiling || coefficient <= rangeFloor) {
     const digits = (coefficient < 0n ? -coefficient : coefficient).toString().length;
     if (digits - scale > NUMERIC_MAX_INTEGER_DIGITS)
       throw new NumericOutOfRangeError("value overflows numeric format");

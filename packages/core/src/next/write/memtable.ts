@@ -452,6 +452,7 @@ export class Memtable {
         sum: new Float64Array(this.#summarySlots),
       };
     }
+    const start = this.rowCount;
     let done = 0;
     while (done < count) {
       const chunkIndex = Math.floor(this.rowCount / MEMORY_CHUNK_ROWS);
@@ -485,6 +486,9 @@ export class Memtable {
             this.#releaseChunk(chunk);
           }
         }
+        // A batch that crossed a chunk boundary already counted its earlier chunks' rows, and no
+        // undo entry names them yet: they go too, or the next statement's mark would show them.
+        if (this.rowCount > start) this.truncate(start, Number.POSITIVE_INFINITY);
         throw error;
       }
       this.rowCount += take;

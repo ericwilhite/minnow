@@ -34,6 +34,8 @@ import { builtInCatalogType } from "./catalog-type-names.js";
 import { utf8Length } from "../vector/varlen.js";
 import { integerLiteralValue } from "./literals.js";
 import type { FlatVector } from "../vector/vector.js";
+import { INT128_MAX, INT128_MIN } from "../vector/int128.js";
+import { UnsupportedPlanError } from "../errors.js";
 import { coerce, ParameterTypes } from "./coerce.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
@@ -562,7 +564,19 @@ export function missingValue(
       "alterTable",
       `ADD COLUMN ${column.name} with a constant default of type ${type.kind}`,
     );
-  return typed.expr.value;
+  const missing = typed.expr.value;
+  // A NUMERIC past 128 bits (only a wide coefficient can be) has no stored form yet
+  // (write/columns.ts): refused here, as the memtable refuses it, before any row reads it.
+  const data = missing.data;
+  if (data.layout === "decimal" && data.coefficients.repr === "wide") {
+    const coefficient = data.coefficients.values[0] ?? 0n;
+    if (coefficient < INT128_MIN || coefficient > INT128_MAX)
+      throw new UnsupportedPlanError(
+        "storing a NUMERIC value whose digits, without the decimal point, pass 2^127 − 1 (39 digits)",
+        { construct: "numeric-past-128-bits" },
+      );
+  }
+  return missing;
 }
 
 export interface DdlResult {

@@ -32,6 +32,7 @@ const cases: Case[] = [];
 const add = (id: string, sql: string, params: readonly string[] = [], setup?: readonly string[]) =>
   cases.push({ id, sql, params, ...(setup ? { setup } : {}) });
 const nines = "9".repeat(131072);
+const sixes = "6".repeat(131072);
 add("arith/param-nines-plus-1", "SELECT $1::numeric + 1 AS x", [nines]);
 add("arith/quoted-nines-plus-1", `SELECT '${nines}'::numeric + 1 AS x`);
 add("arith/param-nines-plus-0", "SELECT $1::numeric + 0 AS x", [nines]);
@@ -63,6 +64,19 @@ add("arith/round-nines", "SELECT round($1::numeric + 0.5, 0) AS x", [nines]);
 add("arith/nines-plus-1-minus-1", "SELECT ($1::numeric + 1) - 1 AS x", [nines]);
 add("arith/nines-times-1.0", "SELECT $1::numeric * 1.0 AS x", [nines]);
 add("arith/nines-div-1", "SELECT $1::numeric / 1 AS x", [nines]);
+// Exactly 131,072 digits before the point, and a nonzero scale: in range, and long enough that the
+// range check counts their digits (#98 review P2-1: its ±10^131072 bound), so a limit off by one
+// refuses them.
+add("arith/nines-plus-0.5", "SELECT $1::numeric + 0.5 AS x", [nines]);
+add("arith/nines-minus-0.25", "SELECT $1::numeric - 0.25 AS x", [nines]);
+add("arith/nines-times-1.00", "SELECT $1::numeric * 1.00 AS x", [nines]);
+add("arith/nines-div-1.0", "SELECT $1::numeric / 1.0 AS x", [nines]);
+add("arith/sixes-times-1.5", "SELECT $1::numeric * 1.5 AS x", [sixes]);
+add(
+  "arith/sum-nines-and-0.5",
+  "SELECT sum(x) AS s FROM (VALUES ($1::numeric), (0.5::numeric)) v(x)",
+  [nines],
+);
 add(
   "arith/column-plus",
   "SELECT n + $1::numeric AS x FROM nt",
@@ -210,6 +224,43 @@ describe("NUMERIC range and storage against PostgreSQL 18.3", () => {
         [7, "7", "g"],
       ]);
       expect(await rows("SELECT * FROM nt WHERE id = 4")).toEqual([[4, "4", "d"]]);
+    } finally {
+      await owner.close();
+    }
+  });
+
+  // #98 review P1-2: ADD COLUMN with such a default was taken, and every row then read it: reads
+  // failed untyped (a RangeError) and the table refused every later row with 0A000. PostgreSQL
+  // stores it; next/ refuses the ALTER (lower/ddl.ts missingValue), and the table is unchanged.
+  it("refuses ADD COLUMN with a default past 128 bits, and the table stays usable", async () => {
+    const owner = await publicOwner();
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    const rows = async (sql: string) => (await db.execute(sql)).tuples().map((row) => [...row]);
+    const refused = (sql: string) =>
+      db.execute(sql).then(
+        () => "ok",
+        (error: unknown) => {
+          const { sqlState, message } = error as { sqlState?: string; message?: string };
+          return `${String(sqlState)} ${String(message)}`;
+        },
+      );
+    try {
+      await db.execute("CREATE TABLE nt (id int PRIMARY KEY, n numeric, t text)");
+      await db.execute("INSERT INTO nt VALUES (1, 1, 'a')");
+      const answer = await refused("ALTER TABLE nt ADD COLUMN m numeric DEFAULT 1e39");
+      expect(answer).toMatch(/^0A000 /u);
+      expect(answer).toContain("2^127 − 1");
+      expect(await refused("ALTER TABLE nt ADD COLUMN m numeric DEFAULT -1e39")).toMatch(
+        /^0A000 /u,
+      );
+      // 10^38 has 39 digits and is within 128 bits: stored, and read back.
+      expect(await refused("ALTER TABLE nt ADD COLUMN m numeric DEFAULT 1e38")).toBe("ok");
+      await db.execute("UPDATE nt SET t = 'b' WHERE id = 1");
+      await db.execute("INSERT INTO nt (id, n, t) VALUES (2, 2, 'c')");
+      expect(await rows("SELECT id, n, t, m FROM nt ORDER BY id")).toEqual([
+        [1, "1", "b", "100000000000000000000000000000000000000"],
+        [2, "2", "c", "100000000000000000000000000000000000000"],
+      ]);
     } finally {
       await owner.close();
     }
