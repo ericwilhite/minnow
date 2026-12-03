@@ -1,6 +1,5 @@
 import {
   jsonCallSource,
-  unboundedVarcharSource,
   rewriteSource,
   unaryPlusSource,
   rowFieldSource,
@@ -775,7 +774,8 @@ function foldedTypes(
 const TRUTH: RewriteForm = 1,
   ARRAY_LIST: RewriteForm = 2,
   NEGATED: RewriteForm = 3,
-  SUBPLAN: RewriteForm = 4;
+  SUBPLAN: RewriteForm = 4,
+  VARCHAR: RewriteForm = 6;
 
 /** The form the front end rewrote an operand from (engine/json-call-sources.ts `RewriteForm`). */
 function rewriteOf(expression: Expression): RewriteForm | undefined {
@@ -1329,7 +1329,7 @@ function lowerCall(
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;
       const cast = coerce(input, type, "explicit", state.parameters);
-      if (!unboundedVarcharSource(target)) return cast;
+      if (rewriteOf(target) !== VARCHAR) return cast;
       // Character varying without a length, which next/ stores as text (#87 r10 review).
       const { planned: _planned, ...varchar } = cast;
       void _planned;

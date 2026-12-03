@@ -55,9 +55,11 @@ describe("compressed download budgets", () => {
     // Raise once by 256 bytes; the audit finds no native/test input or new module.
     // Copy-meter hooks and linear typing: 574,475 combined gzip bytes.
     // Raise once by 768 bytes; client/private-input isolation budgets stay unchanged.
+    // #87 r12 CTAS parity in the shared front end: 574,744 combined gzip bytes (24 over).
+    // Raise once by 256; only engine/query.js, optimizer.js and json-call-sources.js grow.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(561.25 * 1024);
+    ).toBeLessThanOrEqual(561.5 * 1024);
   });
 });

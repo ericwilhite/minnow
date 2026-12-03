@@ -32,8 +32,6 @@ import {
   rememberRowObject,
   rememberRewrite,
   rememberUnaryPlus,
-  rememberGroupingNull,
-  rememberUnboundedVarchar,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -9625,7 +9623,7 @@ class Parser {
         first === "VARCHAR" ||
         (first === "CHARACTER" && this.tokens[start + 1]?.text.toUpperCase() === "VARYING")
       )
-        rememberUnboundedVarchar(literal);
+        rememberRewrite(6 /* varchar */, literal);
       return literal;
     }
     if (value !== "datetime") return { kind: "literal", value };
@@ -13724,7 +13722,7 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
         const nullified = nullify(copyLowered(item.expression));
         if (away.count === 0) return item;
         const grouped = { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression;
-        if (recordDeclaredTypes) rememberGroupingNull(grouped);
+        if (recordDeclaredTypes) rememberRewrite(5 /* grouping */, grouped);
         return { alias: item.alias, expression: grouped };
       });
     return assembleSelectBlock(
