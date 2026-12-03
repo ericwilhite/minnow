@@ -1,6 +1,7 @@
 import {
   jsonCallSource,
   rewriteSource,
+  unaryPlusSource,
   rowFieldSource,
   rowObjectSource,
   type RewriteForm,
@@ -14,7 +15,7 @@ import { identifierSource } from "../../engine/identifier-sources.js";
 import type { CatalogView } from "../access/catalog.js";
 import { NON_STRICT_FUNCTIONS, VOLATILE_FUNCTIONS, sqlTypeOf } from "../ir/functions.js";
 import type { Collation, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
 import { isAggregateCall } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
@@ -35,9 +36,13 @@ import {
   listCommonType,
   nameOf,
   operandName,
+  pgTypes,
+  plannedOf,
   resolveFunction,
+  samePlanned,
   settle,
   type ParameterTypes,
+  type PgTypes,
   type Typed,
   arrayElementType,
   typedAs,
@@ -50,6 +55,7 @@ import {
   integerLiteral,
   integerLiteralValue,
   intervalLiteral,
+  isNullLiteral as isNullConstant,
   parseDecimalText,
   textLiteral,
   timestampLiteral,
@@ -78,6 +84,8 @@ export interface Scope {
   fts?(expression: Extract<Expression, { kind: "fts" }>, scope: Scope): Typed;
   /** Presence of a whole row, distinct from an actual row whose fields are all NULL. */
   rowPresence?(qualifier: string): Typed;
+  /** Whether `qualifier`'s whole row has a named composite type (a table or view entry). */
+  namedRow?(qualifier: string): boolean;
   /** Exact source identity and declaration ordinal, independent of printed dotted names. */
   rowField?(qualifier: string, ordinal: number): Typed | undefined;
   /**
@@ -428,10 +436,51 @@ export function callFunction(
     type: resolved.result,
   };
   return {
+    ...typesOf(fn, resolved.result, args, coerced),
     expr: foldConstant(expr) ?? expr,
     nullable: nullable ?? anyNullable,
     big: resolved.result.kind === "int64" && coerced.some((arg) => arg.big),
   };
+}
+
+/**
+ * PostgreSQL's types of a call that takes its arguments' common type (`pgTypes`). The planner
+ * drops COALESCE's NULL constants and every argument after its first other constant
+ * (eval_const_expressions), so `COALESCE(n42, NULL)` plans as n42; GREATEST and LEAST fold
+ * nothing. Any other call's type is its function's, with no modifier.
+ */
+function typesOf(
+  fn: string,
+  type: PhysicalType,
+  args: readonly Typed[],
+  coerced: readonly Typed[],
+): PgTypes {
+  if (fn === "greatest" || fn === "least") return pgTypes(type, args, coerced);
+  if (fn !== "coalesce") return {};
+  // A parameter's bound value is a constant to the plan: a non-NULL one ends the COALESCE, a
+  // NULL one is dropped. The type is the one for non-NULL values; where a NULL changes it, its
+  // slots are named (`Typed.nonNull`) and CREATE TABLE AS refuses a NULL there.
+  const keptWith = (nullParameters: boolean) => {
+    const kept: number[] = [];
+    let unknown = false;
+    for (const [index, arg] of coerced.entries()) {
+      const fold = folded(arg.expr);
+      if (fold === "null" || (fold === "param" && nullParameters)) continue;
+      unknown ||= fold === "unknown";
+      kept.push(index);
+      if (fold === "constant" || fold === "true" || fold === "false" || fold === "param") break;
+    }
+    return foldedTypes(type, args, coerced, kept, unknown);
+  };
+  const pg = keptWith(false);
+  const slots = new Set<number>();
+  for (const arg of coerced) if (folded(arg.expr) === "param") parameterSlots(arg.expr, slots);
+  if (slots.size === 0) return pg;
+  const ifNull = keptWith(true);
+  const planned = (types: PgTypes) => types.planned ?? types.analysed ?? type;
+  return samePlanned(planned(pg), planned(ifNull))
+    ? pg
+    : { ...pg, nonNull: [...slots].sort((a, b) => a - b) };
 }
 
 const INTEGER_FAMILY = new Set(["int2", "int4", "int8"]);
@@ -475,7 +524,14 @@ function nullIf(args: readonly Typed[], state: ExpressionState): Typed {
     big: common.kind === "int64" && first.big,
   };
   // Widening an integer (or a float4) and back is exact, so the value is the first argument's.
-  return sameFamily ? coerce(call, a.expr.type, "explicit", state.parameters) : call;
+  // The result is the `=` operator's left operand (PostgreSQL's NullIfExpr), so a numeric(4,2)
+  // first argument compared as numeric keeps its modifier; its values already fit it.
+  const modified =
+    a.pending === undefined &&
+    a.expr.type.kind === "decimal" &&
+    common.kind === "decimal" &&
+    !samePhysicalType(a.expr.type, common);
+  return sameFamily || modified ? coerce(call, a.expr.type, "explicit", state.parameters) : call;
 }
 
 /**
@@ -558,22 +614,87 @@ function hasCommonType(values: readonly Typed[]): boolean {
 
 /** Whether `expr` reads a column (of any query level: the 0.x front end moves an enclosing
  * query's values into the block reading them, so none is told apart here). */
-function readsColumn(expr: ScalarExpr): boolean {
-  if (expr.op === "column") return true;
+function readsColumn(expr: ScalarExpr, leaves: ReadonlySet<string> = COLUMN): boolean {
+  if (leaves.has(expr.op)) return true;
   for (const value of Object.values(expr) as unknown[]) {
     if (Array.isArray(value)) {
       for (const element of value as unknown[])
         if (typeof element === "object" && element !== null) {
-          if ("op" in element && readsColumn(element as ScalarExpr)) return true;
+          if ("op" in element && readsColumn(element as ScalarExpr, leaves)) return true;
           if ("when" in element) {
             const branch = element as { when: ScalarExpr; then: ScalarExpr };
-            if (readsColumn(branch.when) || readsColumn(branch.then)) return true;
+            if (readsColumn(branch.when, leaves) || readsColumn(branch.then, leaves)) return true;
           }
         }
     } else if (typeof value === "object" && value !== null && "op" in value && "type" in value)
-      if (readsColumn(value as ScalarExpr)) return true;
+      if (readsColumn(value as ScalarExpr, leaves)) return true;
   }
   return false;
+}
+const COLUMN: ReadonlySet<string> = new Set(["column"]);
+
+const PARAM: ReadonlySet<string> = new Set(["param"]);
+
+/**
+ * A lowered value as PostgreSQL's planner folds it (eval_const_expressions), for its planned
+ * type (`Typed.planned`): a NULL constant, a true or false one, another constant, a value that
+ * reads a column, one of parameters, which CREATE TABLE AS plans with their bound values as
+ * constants (observed in PGlite: `COALESCE(n42, $1)` is numeric(4,2) for NULL and numeric for
+ * 1.005), or a constant expression next/ does not evaluate (`1 = 1`, `random() > 0.5`).
+ */
+function folded(
+  expr: ScalarExpr,
+): "null" | "true" | "false" | "constant" | "input" | "param" | "unknown" {
+  if (expr.op === "literal") {
+    if (isNullConstant(expr)) return "null";
+    if (expr.type.kind !== "bool" || expr.value.data.layout !== "bool") return "constant";
+    return expr.value.data.values[0] === 1 ? "true" : "false";
+  }
+  if (readsColumn(expr)) return "input";
+  return readsColumn(expr, PARAM) ? "param" : "unknown";
+}
+
+/** The parameter slots `expr` reads. */
+function parameterSlots(expr: ScalarExpr, into = new Set<number>()): Set<number> {
+  if (expr.op === "param") into.add(expr.slot);
+  for (const value of Object.values(expr) as unknown[])
+    for (const element of Array.isArray(value) ? (value as unknown[]) : [value])
+      if (typeof element === "object" && element !== null) {
+        if ("op" in element && "type" in element) parameterSlots(element as ScalarExpr, into);
+        else if ("when" in element) {
+          const branch = element as { when: ScalarExpr; then: ScalarExpr };
+          parameterSlots(branch.when, into);
+          parameterSlots(branch.then, into);
+        }
+      }
+  return into;
+}
+
+/**
+ * `pgTypes` of a CASE or COALESCE whose planner keeps `kept` of its values. Under a fold next/
+ * does not follow (`unknown`), any of the values may be kept, so the planned type is the
+ * analysis's only when every value plans as it; otherwise it is unknown.
+ */
+function foldedTypes(
+  type: PhysicalType,
+  inputs: readonly Typed[],
+  coerced: readonly Typed[],
+  kept: readonly number[],
+  unknown: boolean,
+): PgTypes {
+  const pg = pgTypes(type, inputs, coerced, kept);
+  if (!unknown) return pg;
+  const analysis = pg.analysed ?? type;
+  const same = inputs.every((input, index) => {
+    const value = coerced[index];
+    return (
+      input.pending !== undefined ||
+      (value !== undefined && samePlanned(plannedOf(value), analysis))
+    );
+  });
+  return same
+    ? { ...(pg.analysed === undefined ? {} : { analysed: pg.analysed }) }
+    : { ...pg, planned: "unknown" };
 }
 
 /** The front end's rewrite marks (engine/json-call-sources.ts `RewriteForm`). */
@@ -987,11 +1108,13 @@ function lowerJsonRecord(
   pretty: Expression,
 ): Collated {
   const field = expression.arguments[1];
-  const presence =
+  const qualifier =
     jsonCallSource(expression) === "ROW_OBJECT" && field?.kind === "column"
-      ? (scope.rowPresence?.(
-          rowObjectSource(expression) ?? field.reference.slice(0, field.reference.indexOf(".")),
-        ) ?? {
+      ? (rowObjectSource(expression) ?? field.reference.slice(0, field.reference.indexOf(".")))
+      : null;
+  const presence =
+    qualifier !== null
+      ? (scope.rowPresence?.(qualifier) ?? {
           expr: boolLiteral(true),
           nullable: false,
           big: false,
@@ -1009,6 +1132,9 @@ function lowerJsonRecord(
       true,
     ),
     record: true,
+    ...(qualifier !== null && scope.namedRow?.(qualifier) === true
+      ? { composite: true as const }
+      : {}),
   };
 }
 
@@ -1242,6 +1368,17 @@ export function lowerExpression(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
+  const lowered = lowerNode(expression, scope, state);
+  // A unary `+` is numeric_uplus to PostgreSQL, a call whose result has no modifier: `+n42` is
+  // numeric. The parser drops it and marks its operand (`unaryPlusSource`).
+  if (!unaryPlusSource(expression) || lowered.expr.type.kind !== "decimal") return lowered;
+  const type = baseType(lowered.expr.type);
+  return samePhysicalType(type, lowered.expr.type)
+    ? lowered
+    : { ...coerce(lowered, type, "explicit", state.parameters), big: false };
+}
+
+function lowerNode(expression: Expression, scope: Scope, state: ExpressionState): Collated {
   const matched = scope.match?.(expression);
   if (matched !== undefined) return matched;
   switch (expression.kind) {
@@ -1399,7 +1536,26 @@ export function lowerExpression(
       // The common type, not a result's: a numeric(4,2) result beside a numeric one is no cast,
       // so its own type keeps the modifier that the CASE's values do not all have.
       const type = unified.type;
+      // The planner drops a WHEN that is false or NULL, and one that is true ends the CASE with
+      // its result (eval_const_expressions): `CASE WHEN true THEN n42 END` plans as n42.
+      const kept: number[] = [];
+      let ended = false;
+      let unknown = false;
+      for (const [index, when] of whens.entries()) {
+        const fold = folded(when.expr);
+        if (fold === "false" || fold === "null") continue;
+        // A parameter WHEN plans as its bound value, true, false or NULL: not followed.
+        unknown ||= fold === "unknown" || fold === "param";
+        kept.push(index + 1);
+        if (fold === "true") {
+          ended = true;
+          break;
+        }
+      }
+      if (!ended) kept.push(0);
+      const pg = foldedTypes(type, [otherwise, ...thens], unified.values, kept, unknown);
       return {
+        ...pg,
         expr: {
           op: "case",
           branches: whens.map((when, index) => ({

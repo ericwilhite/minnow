@@ -143,6 +143,12 @@ export interface LoweredDdl extends LoweredBase {
    * for every other DDL.
    */
   readonly followUp: string | null;
+  /**
+   * CREATE TABLE AS: parameter slots whose NULL value would give a column another type, which
+   * PostgreSQL plans with the bound values (`COALESCE(n42, $1)`: numeric(4,2) for NULL, numeric
+   * otherwise; lower/coerce.ts `Typed.nonNull`). The owner refuses a NULL there with 0A000.
+   */
+  readonly nonNullParameters?: readonly number[];
 }
 
 export interface LoweredTransactionControl extends LoweredBase {

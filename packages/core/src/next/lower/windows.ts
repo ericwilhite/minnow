@@ -23,7 +23,7 @@ import type {
   WindowFrame,
   WindowSpec,
 } from "../../plan/model.js";
-import { baseType, coerce, type Typed } from "./coerce.js";
+import { baseType, coerce, unmodified, type Typed } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
@@ -74,7 +74,13 @@ function int(value: number | bigint, type: PhysicalType): ScalarExpr {
 function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
-): { fn: string; type: PhysicalType; nullable: boolean; big: boolean } {
+): {
+  fn: string;
+  type: PhysicalType;
+  analysed?: "bpchar" | "varchar";
+  nullable: boolean;
+  big: boolean;
+} {
   const name = RANKING[spec.name];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;
@@ -113,7 +119,14 @@ function signature(
     if (aggregateResult(name, [arg]) === null)
       throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
   }
-  return { fn: name, type: arg, nullable: true, big: argument?.big ?? false };
+  // The result has no modifier, as in PostgreSQL (#87 r9 ruling 4): lag over numeric(4,2) is
+  // numeric, over varchar(3) character varying; max over varchar(3) is text.
+  return {
+    fn: name,
+    ...unmodified({ ...argument, type: arg }, name !== "min" && name !== "max"),
+    nullable: true,
+    big: argument?.big ?? false,
+  };
 }
 
 function fallbackOf(
@@ -354,6 +367,7 @@ export function lowerWindowed(
         type: result.type,
         nullable: result.nullable,
         big: result.big,
+        ...(result.analysed === undefined ? {} : { analysed: result.analysed }),
       });
     }
     columns = [...columns, ...added];

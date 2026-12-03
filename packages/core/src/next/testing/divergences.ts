@@ -843,8 +843,10 @@ export const IN_LIST_OVER_COLUMNS = {
  * the common type, and the value's cast to it is refused 0A000 on every plan of the statement
  * (lower/coerce.ts `commonType`). PostgreSQL types the result bpchar and compares it without
  * trailing blanks; r8 typed it as text and answered `COALESCE(c3, 'ab ') = 'ab'` false. Beside
- * NULL alone the result is character(n) where PostgreSQL says bpchar, with the same rows. A view
- * over such a CASE is created, and reading its column is the same refusal.
+ * NULL alone the result is character(n) where PostgreSQL says bpchar, with the same rows, and so is
+ * min, max, lag or first_value of a char(n) column (#87 r10). A view over such a CASE is created,
+ * and reading its column is the same refusal; CREATE TABLE AS of a bpchar column is refused
+ * (CTAS_TYPE_NEXT_CANNOT_CREATE).
  */
 export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
   id: "char-beside-a-value-is-refused",
@@ -858,7 +860,9 @@ export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
  * KNOWN BUG, on main too (#87 r8 review P3; filed unowned by the lead's #87 r9 ruling 6): the
  * common type of varchar(n) beside a value, or of two bounded text types, is named `text`
  * (lower/coerce.ts `matchTypes` takes the base type) where PostgreSQL says `character varying`
- * (and bpchar for two CHAR lengths). The values are the same.
+ * (and bpchar for two CHAR lengths); so is lag or first_value of a varchar(n) column (#87 r10).
+ * The values are the same. CREATE TABLE AS of such a column is refused
+ * (CTAS_TYPE_NEXT_CANNOT_CREATE).
  */
 export const BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT = {
   id: "bounded-text-common-type-renders-text",
@@ -868,14 +872,40 @@ export const BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT = {
 } as const;
 
 /**
- * PostgreSQL's CREATE TABLE AS takes its columns' modifiers from the planned target list, where
- * the planner has simplified `COALESCE(n42, NULL)` to `n42` (numeric(4,2)); its parse analysis
- * (a view, WITH NO DATA) says numeric. next/ follows the analysis in both (#87 r8 review note 1:
- * a PostgreSQL inconsistency, not a defect). The rows are the same.
+ * #87 r10 (lead's #87 r9 rulings 3 and 4): a CREATE TABLE AS column has PostgreSQL's type, the
+ * type of the planned query (createas.c, after eval_const_expressions: `COALESCE(n42, NULL)` is
+ * numeric(4,2); WITH NO DATA, numeric). Where next/ cannot create that type it refuses 0A000,
+ * never a different type: a column PostgreSQL types as unbounded bpchar (`max(c3)`, `lag(c3)`,
+ * `COALESCE(c3, NULL) WITH NO DATA`) or unbounded character varying (`lag(v3)`,
+ * `COALESCE(v3, NULL) WITH NO DATA`), which next/ has no column for; and one whose planned type
+ * depends on a fold next/ does not follow: a subquery's or CTE's column whose own plan keeps a
+ * modifier its analysis drops (PostgreSQL may or may not flatten it: `WITH s AS MATERIALIZED` is
+ * numeric, `WITH s AS` numeric(4,2)), a CASE or COALESCE over a constant expression next/ does
+ * not evaluate (`WHEN 1 = 1`, `WHEN $1`), or a UNION of such a column; and a COALESCE of a `$n`
+ * bound to NULL, which PostgreSQL's plan drops (`COALESCE(n42, $1)` is numeric(4,2) for NULL,
+ * numeric for 1.005: next/ creates numeric and refuses the NULL at execution). A folded varchar(n)
+ * column (`COALESCE(v3, NULL)`) is refused too: its rows are text, which next/ cannot write into
+ * a bounded text column yet. A query, a view and WITH NO DATA are typed by the analysis, as in
+ * PostgreSQL.
  */
-export const CTAS_MODIFIER_FROM_ANALYSIS = {
-  id: "ctas-modifier-from-analysis",
-  ruling: "#87 r8 review note 1 (2026-12-03): follow the parse analysis; not counted",
+export const CTAS_TYPE_NEXT_CANNOT_CREATE = {
+  id: "ctas-type-next-cannot-create",
+  ruling:
+    "lead 2026-12-03 (#87 r9 rulings 3-4): a CTAS column's type equals PostgreSQL's; where next/ cannot match, 0A000",
   authority:
-    "PostgreSQL createas.c builds the table from the planned target list (exprTypmod after planning); analysis gives -1; observed in PGlite",
+    "PostgreSQL createas.c builds the table from the planned target list (exprTypmod after eval_const_expressions); observed in PGlite",
+} as const;
+
+/**
+ * Main's, kept by #87 r10: PostgreSQL refuses DROP INDEX of a UNIQUE constraint's index (2BP01,
+ * "cannot drop index t_v_key because constraint t_v_key on table t requires it") and drops a
+ * CREATE UNIQUE INDEX's. next/ stores both as a unique index (role "unique") and cannot tell them
+ * apart without a catalog field, so it drops either, with its uniqueness rule, as main does. A
+ * primary key's and a foreign key's index are refused with 2BP01.
+ */
+export const UNIQUE_CONSTRAINT_INDEX_IS_DROPPED = {
+  id: "unique-constraint-index-is-dropped",
+  ruling: "#87 r10: kept from main; telling them apart needs a stored catalog field (follow-up)",
+  authority:
+    "PostgreSQL index_drop / dependency.c: a constraint's index is an internal dependency (2BP01); observed in PGlite",
 } as const;
