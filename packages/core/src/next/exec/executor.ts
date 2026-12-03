@@ -107,8 +107,10 @@
  *   storage errors (constraint violations, corruption) pass through unchanged.
  *
  * Native `settled()` is a separate resource fence for owner retirement. It also drains
- * deferred launch/program and sizing work after cancellation, and a scan's read still in flight
- * when it was aborted (exec/table-scan.ts `retire`). It does not delay or change
+ * deferred launch/program and sizing work after cancellation, and the read in flight of a table
+ * scan aborted mid-read: the plan's table scans and late fetches' scans (exec/table-scan.ts
+ * `retire`). Other scans a query runs end their reads before the operator that owns them ends
+ * (point fetches, domain probes). It does not delay or change
  * executed/delivered outcomes; cancellation still reaches admission and IO immediately.
  * The fence is allocated only when requested.
  *

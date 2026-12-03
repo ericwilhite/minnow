@@ -9,6 +9,7 @@ import { compileModificationInput } from "../exec/plan.js";
 import { NativeParameterBinding } from "../exec/native-parameters.js";
 import { QueryRuntime, type Program, type ProgramSink } from "../exec/run.js";
 import { ResultBuffers } from "../exec/result-buffer.js";
+import { sizingSettled } from "../page/read-bounds.js";
 import type { ImageCaptureContext } from "./registry-images.js";
 import { DeferredGrant } from "../exec/deferred-grant.js";
 import {
@@ -212,6 +213,9 @@ export class NativeInputProgram {
       }
       for (const close of [
         () => runtime?.close(),
+        // An aborted scan's read in flight is registered on the runtime's signal (exec/plan.ts
+        // `retire`), which no Execution fences here: the input ends only once that read has.
+        () => sizingSettled(request.signal),
         () => deferred.close(),
         () => binding?.retire(),
         () => request.metadata.free(NATIVE_INPUT_CAPTURE_BYTES),

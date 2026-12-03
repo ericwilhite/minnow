@@ -415,6 +415,8 @@ class Connection {
   readonly #sessions = new Map<number, SessionSlot>();
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
+  /** Runs whose outcome is answered but whose resources are still retiring (`Run.cleaned`). */
+  readonly #cleaning = new Set<Promise<void>>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
   readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
   readonly #streams = new Map<number, Stream>();
@@ -1481,6 +1483,16 @@ class Connection {
     }
     goAsync();
     running.run = run;
+    const cleaned = run.cleaned;
+    if (cleaned !== undefined) {
+      // Drain (owner close) also waits for the run's resources, not only its outcome.
+      const fence = cleaned.catch(() => undefined);
+      this.#cleaning.add(fence);
+      void fence.then(() => {
+        this.#cleaning.delete(fence);
+        this.#checkDrained();
+      });
+    }
     return this.#stream(request, planned, run, session, before, running).finally(finish);
   }
 
@@ -2200,6 +2212,7 @@ class Connection {
     return (
       this.#state === "closed" &&
       this.#running.size === 0 &&
+      this.#cleaning.size === 0 &&
       this.#sessions.size === 0 &&
       this.#snapshotClosing === undefined
     );

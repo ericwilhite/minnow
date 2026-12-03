@@ -698,6 +698,7 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
 /** A `Run` whose `reachedCommit` the composition sets as it crosses the boundary. */
 interface MutableRun extends Run {
   done: Promise<RunOutcome>;
+  cleaned?: Promise<void> | undefined;
   reachedCommit: boolean;
 }
 
@@ -1257,6 +1258,9 @@ class ComposedSession implements EngineSession {
       return {
         results: execution.results,
         done: this.#abortOnFailure(done),
+        get cleaned() {
+          return execution.settled?.() ?? execution.delivered;
+        },
         reachedCommit: false,
         commits: false,
       };
@@ -1303,6 +1307,7 @@ class ComposedSession implements EngineSession {
           abort: (reason: unknown) => {
             execution.cancel(reason);
           },
+          settled: () => execution.settled?.() ?? execution.delivered,
         };
       },
       context,
@@ -1386,12 +1391,15 @@ class ComposedSession implements EngineSession {
       }>;
       readonly acknowledge: () => void;
       readonly abort: (reason: unknown) => void;
+      /** The statement's execution has given back its resources (`Run.cleaned`). */
+      readonly settled?: () => Promise<void>;
     },
     context: RunContext,
   ): Run {
     const stream = new DeferredStream(toOutputColumns(columns));
     const run = makeRun(stream, true);
     const writePath = this.#writePath();
+    let retired: Promise<void> | undefined;
     run.done = (async (): Promise<RunOutcome> => {
       let tx: WriteTransaction;
       try {
@@ -1403,6 +1411,7 @@ class ComposedSession implements EngineSession {
       let started: ReturnType<typeof body> | null = null;
       try {
         started = body(tx, stream);
+        retired = started.settled?.();
         const executed = await started.executed;
         context.signal.throwIfAborted();
         run.reachedCommit = true;
@@ -1433,6 +1442,12 @@ class ComposedSession implements EngineSession {
       }
     })();
     run.done.catch(() => undefined);
+    // The body starts after the writer slot is won: its execution's fence is known once `done`
+    // settles, and the run is clean only after that execution has retired its reads.
+    run.cleaned = run.done.then(
+      () => retired,
+      () => retired,
+    );
     return run;
   }
 

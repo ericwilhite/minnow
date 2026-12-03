@@ -1,120 +1,263 @@
 /**
  * A cancelled query's resources are all given back once its execution has settled
  * (`Execution.settled()`, the owner's resource fence), even when the cancel arrives while a scan
- * is suspended inside a read of recently written rows. LIVE-RUNTIME-GOVERNOR-LEAK: a cancelled
- * live re-execution's scan was streaming a 1 MiB value from a memtable when the live query
- * closed; the drive ended at once on the abort, the execution settled, and the read finished
- * after it, keeping the scan's grant (3,216,940 B, closing) and the view pin that holds the write
- * path's memory (1,192,456 B) past the owner's close: `live-runtime`'s pressure test then found
- * 4,409,396 B held. Law: once `settled()` resolves, every grant of the query is closed and the
- * governor holds what it held before the query (exec/executor.ts "Native `settled()` is a
- * separate resource fence for owner retirement").
+ * is suspended inside a read. LIVE-RUNTIME-GOVERNOR-LEAK: a cancelled live re-execution's scan
+ * was streaming a 1 MiB value from a memtable when the live query closed; the drive ended at once
+ * on the abort, the execution settled, and the read finished after it, keeping the scan's grant
+ * (3,216,940 B, closing) and the view pin that holds the write path's memory (1,192,456 B) past
+ * the owner's close: `live-runtime`'s pressure test then found 4,409,396 B held. Law: once
+ * `settled()` resolves, every grant of the query is closed, no read the query started is still
+ * running, and the governor holds what it held before the query (exec/executor.ts "Native
+ * `settled()` is a separate resource fence for owner retirement").
+ *
+ * Every case passes a caller signal, as the live runtime does: a read registered on that signal
+ * rather than the execution's own is not waited for. The cases hold a read at different points:
+ * the first streamed value of recent rows, the second (a later suspension of the same scan), a
+ * stored group's value load, and the value load of a late fetch (`ORDER BY k LIMIT 1`).
  */
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { Governor, type Grant } from "../memory/governor.js";
 import { ChunkReader } from "../page/reader.js";
-import { autocommit, batch, texts } from "../write/test-support.js";
+import { autocommit, batch, ints, texts } from "../write/test-support.js";
 import { StorageCore } from "./storage-core.js";
 
+const held = new Map<Grant, number>();
+Governor.observeHoldings = (grant, delta) => {
+  held.set(grant, (held.get(grant) ?? 0) + delta);
+};
+afterAll(() => {
+  Governor.observeHoldings = null;
+});
 afterEach(() => {
   vi.restoreAllMocks();
+  held.clear();
 });
 
-/** Holds the first streamed value read after its first part until `release` (one read). */
-function holdOneStream(): { reached: Promise<void>; release: () => void } {
-  const original = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "valueParts")?.value as (
-    this: ChunkReader,
-    row: number,
-  ) => AsyncGenerator<Uint8Array>;
+/** The query's grants that still hold bytes. */
+function queryHeld(queryId: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [grant, bytes] of held)
+    if (bytes !== 0 && grant.label.startsWith(`query#${String(queryId)}/`))
+      out[grant.label] = bytes;
+  return out;
+}
+
+interface Hold {
+  readonly reached: Promise<void>;
+  release(): void;
+}
+
+function gate(): Hold & { reach(): void; wait: Promise<void> } {
   let reach = (): void => undefined,
     release = (): void => undefined;
   const reached = new Promise<void>((resolve) => {
     reach = resolve;
   });
-  const gate = new Promise<void>((resolve) => {
+  const wait = new Promise<void>((resolve) => {
     release = resolve;
   });
-  let held = false;
+  return { reached, release, reach, wait };
+}
+
+/** Holds the `skip + 1`-th streamed value read after its first part until `release`. */
+function holdStream(skip: number): Hold {
+  const original = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "valueParts")?.value as (
+    this: ChunkReader,
+    row: number,
+  ) => AsyncGenerator<Uint8Array>;
+  const hold = gate();
+  let streams = 0;
   vi.spyOn(ChunkReader.prototype, "valueParts").mockImplementation(async function* (
     this: ChunkReader,
     row: number,
   ) {
+    const index = streams++;
+    let first = true;
     for await (const part of original.call(this, row)) {
       yield part;
-      if (!held) {
-        held = true;
-        reach();
-        await gate;
+      if (first && index === skip) {
+        hold.reach();
+        await hold.wait;
       }
+      first = false;
     }
   });
-  return { reached, release };
+  return hold;
+}
+
+/** Holds the first value load that suspends, once its values are loaded and charged. */
+function holdValueLoad(): Hold {
+  const original = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "loadValues")?.value as (
+    this: ChunkReader,
+    from: number,
+    to: number,
+  ) => unknown;
+  const hold = gate();
+  let hit = false;
+  vi.spyOn(ChunkReader.prototype, "loadValues").mockImplementation(function (
+    this: ChunkReader,
+    from: number,
+    to: number,
+  ) {
+    const result = original.call(this, from, to) as Promise<void> | void;
+    if (hit || !(result instanceof Promise)) return result;
+    hit = true;
+    return result.then(async () => {
+      hold.reach();
+      await hold.wait;
+    });
+  });
+  return hold;
 }
 
 const turns = async (count: number): Promise<void> => {
   for (let i = 0; i < count; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
-it("a query cancelled while its scan streams a recent value settles only once the read ends", async () => {
-  // One row a memtable: the value's memtable is full, so the flush below publishes it.
-  const core = await new StorageCore(1).open();
-  try {
-    await core.execute("CREATE TABLE t (v text)");
-    const table = core.harness.path.catalog.tables.find((def) => def.name === "t");
-    if (table === undefined) throw new Error("table t missing");
-    // Written by the write API: SQL text is capped at 1 MiB. It stays in the memtable.
-    await autocommit(core.harness.path, (statement) =>
-      statement.table(table.id).insert(batch(texts(["x".repeat(1 << 20)])), null),
-    );
-    // A second row starts the next memtable, so the value's is full and flushable.
-    await autocommit(core.harness.path, (statement) =>
-      statement.table(table.id).insert(batch(texts(["y"])), null),
-    );
-    // The view is pinned before the memtable's flush publishes it: the view still reads it as
-    // recent rows, now through the published group's pages, streaming the value part by part.
-    const prepared = core.prepare("SELECT v FROM t");
-    const snapshot = core.harness.path.pin();
-    await core.harness.path.quiesce();
-    const run = (queryId: number) =>
-      prepared.execute({
-        snapshot,
-        statement: null,
-        parameters: [],
-        statementTime: 0n,
-        governor,
-        spill: core.spill,
-        queryId,
-        reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
-        sequences: null,
-        sequenceSession: null,
-        returning: "atExecuted",
-      });
-    const governor = core.harness.governor;
-    // Once in full first: the page cache keeps the value's pages, which are not the query's.
-    const warm = run(1);
-    for (let frame; (frame = await warm.results.next()) !== null;) frame.release();
-    await (warm.settled?.() ?? warm.delivered);
-    const before = governor.usedBytes;
-    const stream = holdOneStream();
-    const execution = run(2);
-    const release = (): void => {
+const BIG = "x".repeat(1 << 20);
+
+interface Case {
+  readonly name: string;
+  readonly sql: string;
+  /** Values of v for k = 1, 2, …: each row its own memtable write. */
+  readonly rows: readonly string[];
+  /** recent: the view pinned before the flush publishes its memtable, so it reads the rows as
+   * recent rows through the published group's pages (a streamed read). stored: pinned after. */
+  readonly layout: "recent" | "stored";
+  readonly hold: () => Hold;
+  readonly abort: "cancel" | "signal";
+  /** Run once in full first, so the page cache's bytes are not the query's (a warmed stored
+   * value load would not suspend). */
+  readonly warm: boolean;
+}
+
+const cases: readonly Case[] = [
+  {
+    name: "a recent value's stream, cancelled",
+    sql: "SELECT v FROM t",
+    rows: [BIG, "y"],
+    layout: "recent",
+    hold: () => holdStream(0),
+    abort: "cancel",
+    warm: true,
+  },
+  {
+    name: "a recent value's stream, the caller's signal aborted",
+    sql: "SELECT v FROM t",
+    rows: [BIG, "y"],
+    layout: "recent",
+    hold: () => holdStream(0),
+    abort: "signal",
+    warm: true,
+  },
+  {
+    // The scan's first suspension has already ended: only a retirement of the step in flight at
+    // the abort, not of the scan's first step, waits for this one.
+    name: "the second recent value's stream",
+    sql: "SELECT v FROM t",
+    rows: [BIG, BIG, "y"],
+    layout: "recent",
+    hold: () => holdStream(1),
+    abort: "signal",
+    warm: true,
+  },
+  {
+    name: "a stored group's value load",
+    sql: "SELECT v FROM t",
+    rows: [BIG, "y"],
+    layout: "stored",
+    hold: holdValueLoad,
+    abort: "signal",
+    warm: false,
+  },
+  {
+    // The late fetch's own TableScan (exec/late-fetch.ts), not the plan's.
+    name: "a late fetch's value load",
+    sql: "SELECT v FROM t ORDER BY k LIMIT 1",
+    rows: [BIG, "y"],
+    layout: "recent",
+    hold: holdValueLoad,
+    abort: "cancel",
+    warm: true,
+  },
+];
+
+it.each(cases)(
+  "a query cancelled while its scan reads ($name) settles only once the read ends",
+  async (c) => {
+    const core = await new StorageCore(1).open();
+    try {
+      await core.execute("CREATE TABLE t (k int PRIMARY KEY, v text)");
+      const table = core.harness.path.catalog.tables.find((def) => def.name === "t");
+      if (table === undefined) throw new Error("table t missing");
+      // Written by the write API: SQL text is capped at 1 MiB. Each row starts a memtable, so the
+      // ones before the last are full and flushable.
+      for (let k = 0; k < c.rows.length; k++)
+        await autocommit(core.harness.path, (statement) =>
+          statement.table(table.id).insert(batch(ints([k + 1]), texts([c.rows[k] ?? ""])), null),
+        );
+      const prepared = core.prepare(c.sql);
+      let snapshot;
+      if (c.layout === "recent") {
+        snapshot = core.harness.path.pin();
+        await core.harness.path.quiesce();
+      } else {
+        await core.harness.path.quiesce();
+        snapshot = core.harness.path.pin();
+      }
+      const governor = core.harness.governor;
+      const run = (queryId: number, signal: AbortSignal) =>
+        prepared.execute({
+          snapshot,
+          statement: null,
+          parameters: [],
+          statementTime: 0n,
+          governor,
+          spill: core.spill,
+          queryId,
+          signal,
+          reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
+          sequences: null,
+          sequenceSession: null,
+          returning: "atExecuted",
+        });
+      if (c.warm) {
+        const warm = run(1, new AbortController().signal);
+        for (let frame; (frame = await warm.results.next()) !== null;) frame.release();
+        await (warm.settled?.() ?? warm.delivered);
+      }
+      const before = governor.usedBytes;
+      const hold = c.hold();
+      const controller = new AbortController();
+      const execution = run(2, controller.signal);
+      let atSettle: Record<string, number> | null = null;
+      const fence = (execution.settled?.() ?? execution.delivered)
+        .catch(() => undefined)
+        .then(() => {
+          atSettle = queryHeld(2);
+        });
+      void execution.executed.catch(() => undefined);
+      const consume = (async () => {
+        try {
+          for (let frame; (frame = await execution.results.next()) !== null;) frame.release();
+        } catch {
+          /* cancelled */
+        }
+      })();
+      await hold.reached;
+      const reason = new Error("cancelled mid-read");
+      if (c.abort === "cancel") execution.cancel(reason);
+      else controller.abort(reason);
+      await turns(32);
+      expect(atSettle, "settled while its scan's read was still in flight").toBe(null);
+      hold.release();
+      await fence;
+      await consume;
+      expect(atSettle, "a grant of the query held at its settlement").toEqual({});
       snapshot.release();
-    };
-    let settled = false;
-    const fence = (execution.settled?.() ?? execution.delivered)
-      .catch(() => undefined)
-      .then(() => {
-        settled = true;
-      });
-    void execution.executed.catch(() => undefined);
-    await stream.reached;
-    execution.cancel(new Error("cancelled mid-stream"));
-    await turns(16);
-    expect(settled, "settled while its scan's read was still in flight").toBe(false);
-    stream.release();
-    await fence;
-    release();
-    expect(governor.usedBytes, "held once the query settled").toBe(before);
-  } finally {
-    await core.close();
-  }
-});
+      if (c.warm) expect(governor.usedBytes, "held once the query settled").toBe(before);
+    } finally {
+      await core.close();
+    }
+  },
+);

@@ -83,8 +83,8 @@ vectors and queued replacements, even if application code retains the closed han
 and reconnect preserve the captured parameters. Active consumer jobs retain their receiving
 charges until they drain. Dispose cancels admission/execution and owner close drains it. Internal `Run.cleaned`
 forwards `Execution.settled()`, including deferred launch, program, delivery and sizing-job
-cleanup, and a cancelled scan's read still in flight (it holds its view's pin and its grant
-until it unwinds). The cohort launcher installs its work fence before synchronous planning/admission,
+cleanup, and a cancelled table scan's read still in flight (it holds its view's pin and its
+grant until it unwinds). Owner close waits for every run's `cleaned`, queries and writes alike. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.

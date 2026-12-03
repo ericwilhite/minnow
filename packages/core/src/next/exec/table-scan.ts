@@ -250,8 +250,11 @@ export interface TableScanOptions {
    * Given the step in flight when the scan is aborted, which still holds what it reads (a read of
    * recent rows keeps its view's pin and charges the scan's grant) until it unwinds: the caller's
    * resource fence waits for it (exec/plan.ts registers it with the execution's retirement,
-   * `trackSizing`). LIVE-RUNTIME-GOVERNOR-LEAK: without it a cancelled live re-execution settled
-   * while its scan still streamed a value, and 4,409,396 B stayed held after the owner closed.
+   * `trackSizing`; exec/late-fetch.ts likewise). LIVE-RUNTIME-GOVERNOR-LEAK: without it a
+   * cancelled live re-execution settled while its scan still streamed a value, and 4,409,396 B
+   * stayed held after the owner closed. A caller that aborts only once its awaited `next()` has
+   * settled (a point fetch, a domain probe), or whose close awaits that `next()` (prefix images,
+   * command checks), has no step in flight to hand over.
    */
   readonly retire?: (work: Promise<unknown>) => void;
   /** A streaming consumer's remaining demand, including OFFSET. Bounds emitted rows and
