@@ -1,10 +1,11 @@
 /**
  * The client's statement classifier (owner/sequence.ts `classifyStatementText`) against its
- * authority, the front end itself (engine/query.ts `compileStatement`), on generated spellings:
+ * authority, the front end itself as next/ compiles (engine/query.ts `compileStatement` under
+ * `compileWithDeclaredTypes`), on generated spellings:
  * every transaction-control form the front end accepts, savepoints, reads and writes whose
- * literals hide `;` and keywords, in random letter case, with quoted keywords, comments (including
- * a bracketed comment that opens another, which the front end does not nest), and trailing or
- * extra statements.
+ * literals hide `;` and keywords, in random letter case, with quoted keywords, comments (a line
+ * comment ended by a carriage return; bracketed comments nested, as the front end nests them, one
+ * holding `--`, and one left open, which it refuses), and trailing or extra statements.
  *
  * Law: when the front end compiles the text, the classifier gives the same kind (its transaction
  * action, or `other`). Text with a statement separator besides one trailing `;` is `unknown`
@@ -13,7 +14,7 @@
  */
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { compileStatement } from "../../engine/query.js";
+import { compileStatement, compileWithDeclaredTypes } from "../../engine/query.js";
 import { STATEMENT_KIND_STATES, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { classifyStatementText, type StatementKind } from "../owner/sequence.js";
@@ -66,7 +67,11 @@ const SEPARATORS = [
   "/*;*/",
   " /* COMMIT; BEGIN */ ",
   " -- BEGIN; COMMIT\n",
+  " -- BEGIN; COMMIT\r",
   " /* a /* b */ ",
+  " /* a /* COMMIT; */ BEGIN */ ",
+  // A `--` inside a bracketed comment is comment text: it does not hide the `*/`.
+  " /* -- */ ",
 ] as const;
 
 const KEYWORDS = new Set([
@@ -128,7 +133,8 @@ const text = fc
 function authority(sql: string): StatementKind | "error" {
   let compiled: ReturnType<typeof compileStatement>;
   try {
-    compiled = compileStatement(sql);
+    // As next/ compiles it: a `--` comment ends at a carriage return there (0.x: a line feed).
+    compiled = compileWithDeclaredTypes(() => compileStatement(sql));
   } catch {
     return "error";
   }
@@ -165,6 +171,11 @@ describe("classifyStatementText against the front end", () => {
           return;
         }
         reach.reach(`compiled ${expected === "unknown" ? "other" : expected}`);
+        if (sql.includes("COMMIT\r"))
+          reach.reach("compiled past a line comment ended by a carriage return");
+        if (sql.includes("/* COMMIT; */ BEGIN */"))
+          reach.reach("compiled past a nested comment that hides a keyword");
+        if (sql.includes("/* -- */")) reach.reach("compiled past a bracketed comment holding --");
         expect(kind, sql).toBe(expected);
       }),
       { seed, numRuns: 3_000 },
@@ -178,7 +189,10 @@ describe("classifyStatementText against the front end", () => {
       ["  begin work ;", "begin"],
       ["/* x */ Start Transaction Read Only", "begin"],
       ['-- lead\n"BEGIN"', "begin"],
-      ["/* a /* b */ COMMIT", "commit"],
+      // Bracketed comments nest: the front end refuses this one as unterminated.
+      ["/* a /* b */ COMMIT", "unknown"],
+      ["/* a /* b */ COMMIT */ SELECT 1", "other"],
+      ["-- lead\rCOMMIT", "commit"],
       ["end", "commit"],
       ["Abort", "rollback"],
       ["ROLLBACK TO SAVEPOINT a", "savepoint"],

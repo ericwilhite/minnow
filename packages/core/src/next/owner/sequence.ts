@@ -142,7 +142,8 @@ type Token =
 /**
  * The front end's lexical rules (engine/query.ts `tokenize`, `normalizeSql`), as far as finding
  * the leading keyword and statement separators needs: whitespace; `--` comments to the end of the
- * line; bracketed comments, not nested (the first `* /` ends one, as in the front end); string
+ * line (a line feed or a carriage return); bracketed comments, nested as the front end and
+ * PostgreSQL nest them (`/* a /* b * / c * /` is one comment); string
  * literals `'…'` (`''` escapes), `E'…'` (backslash escapes) and `$tag$…$tag$`; quoted identifiers
  * `"…"`, which the front end routes like keywords when they spell one; bare identifiers. Returns
  * null for text the front end would refuse to lex (an unterminated literal or comment).
@@ -198,12 +199,20 @@ function lex(sql: string): Token[] | null {
       }
       tokens.push({ kind: "other" });
     } else if (sql.startsWith("--", i)) {
-      const newline = sql.indexOf("\n", i);
-      i = newline < 0 ? n : newline + 1;
+      i += 2;
+      while (i < n && sql[i] !== "\n" && sql[i] !== "\r") i++;
     } else if (sql.startsWith("/*", i)) {
-      const close = sql.indexOf("*/", i + 2);
-      if (close < 0) return null;
-      i = close + 2;
+      let depth = 0;
+      do {
+        if (i >= n) return null;
+        if (sql.startsWith("/*", i)) {
+          depth++;
+          i += 2;
+        } else if (sql.startsWith("*/", i)) {
+          depth--;
+          i += 2;
+        } else i++;
+      } while (depth > 0);
     } else if (c === ";") {
       tokens.push({ kind: "semicolon" });
       i++;

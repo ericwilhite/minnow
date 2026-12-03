@@ -42,7 +42,9 @@ export interface SqlScan {
 /**
  * Counts SQL tokens without building them. Identifiers (unquoted ones folded to lower case) are
  * reported to `name`; strings, quoted identifiers, numbers, comments and operators are skipped
- * in place. Unknown characters count as one token each, which only raises the bound.
+ * in place. Comments end where next/'s front end ends them: a `--` at a line feed or a carriage
+ * return, a bracketed comment at its own `*` `/` (they nest). Unknown characters count as one token
+ * each, which only raises the bound.
  */
 export function scanSql(sql: string, name?: (identifier: string) => void): SqlScan {
   let tokens = 0,
@@ -59,12 +61,18 @@ export function scanSql(sql: string, name?: (identifier: string) => void): SqlSc
       continue;
     }
     if (c === 45 && sql.charCodeAt(i + 1) === 45) {
-      while (i < n && sql.charCodeAt(i) !== 10) i++;
+      while (i < n && sql.charCodeAt(i) !== 10 && sql.charCodeAt(i) !== 13) i++;
       continue;
     }
     if (c === 47 && sql.charCodeAt(i + 1) === 42) {
-      const end = sql.indexOf("*/", i + 2);
-      i = end < 0 ? n : end + 2;
+      for (let depth = 0; i < n;)
+        if (sql.charCodeAt(i) === 47 && sql.charCodeAt(i + 1) === 42) {
+          depth++;
+          i += 2;
+        } else if (sql.charCodeAt(i) === 42 && sql.charCodeAt(i + 1) === 47) {
+          i += 2;
+          if (--depth === 0) break;
+        } else i++;
       continue;
     }
     tokens++;

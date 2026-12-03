@@ -1026,7 +1026,9 @@ export const DOUBLE_AGGREGATE_STATES = [
 
 /**
  * The client's statement classifier against the front end (next/testing/owner-statement-kind
- * .test.ts): every kind the front end compiles, multi-statement text, and text it refuses.
+ * .test.ts): every kind the front end compiles, multi-statement text, text it refuses, and text it
+ * compiles past a line comment ended by a carriage return, a nested comment hiding a keyword, or a
+ * bracketed comment holding `--`.
  */
 export const STATEMENT_KIND_STATES = [
   "compiled begin",
@@ -1036,6 +1038,9 @@ export const STATEMENT_KIND_STATES = [
   "compiled other",
   "multi-statement",
   "refused by the front end",
+  "compiled past a line comment ended by a carriage return",
+  "compiled past a nested comment that hides a keyword",
+  "compiled past a bracketed comment holding --",
 ] as const;
 
 /**
@@ -12237,6 +12242,8 @@ export const NATIVE_ROOT_CREDITS_REACH = [
 /** Static native preparation bounds cover the real lowerer and rule compiler. */
 export const NATIVE_PREPARATION_BOUND_REACH = [
   "insert",
+  "long chain after a CR-ended comment",
+  "long chain after a nested comment",
   "update",
   "delete",
   "long chain",
