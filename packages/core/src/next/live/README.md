@@ -97,8 +97,11 @@ the run retires; the client gets the stream's error (the run's own, when the run
 A snapshot import's drain also waits for every cancelled run's `cleaned` on the connections it
 keeps open before it admits the import, its own included; it never waits for its own
 connection's drain, which ends only after the import request has, so an import whose connection
-ends while it waits fails and lets the owner close. A failed stream inside a transaction aborts
-it (25P02 for the next statement; COMMIT rolls back). The cohort launcher installs its work fence before synchronous planning/admission,
+ends while it waits fails and lets the owner close. It checks for that after each of its waits, so
+an import that ended never waits for a later import in turn. Replacement ends every greeted
+connection and leaves one whose hello is not read yet open: that hello is answered with the
+replacement database's identity. A failed stream inside a transaction aborts it (25P02 for the
+next statement; COMMIT rolls back), whether or not its run had already finished. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.

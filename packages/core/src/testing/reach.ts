@@ -11438,6 +11438,28 @@ export const NATIVE_ROOT_LIST_FUNDING_REACH = [
   "zero final charge",
 ] as const;
 
+/** next/testing/owner-close-generated: close and replacement histories (#93). */
+export const OWNER_CLOSE_REACH = [
+  "a read or commit held",
+  "the write path failed while a read or commit was held",
+  "an import opened while a read or commit was held",
+  "an import on a client that exported",
+  "an import opened after an earlier importer's client ended",
+  "an importer's client ended while it waited",
+  "a second import while an ended importer that exported waited",
+  "both importers' clients ended behind a commit whose client ended",
+  "an import on a client whose dropped connection still ran a held statement",
+  "the owner closed while a read or commit was held",
+  "the owner closed during an import",
+  "an import admitted",
+  "a connection greeted after an import began",
+  "a read in a transaction failed with the write path",
+  "a result beyond its window failed with the write path",
+  "a read that had finished failed with the write path",
+  "a statement after an error in its transaction answered 25P02",
+  "the owner closed at 0 B",
+] as const;
+
 export const NATIVE_WRITE_GROWTH_REACH = [
   "other native accounts own real buffers",
   "unused working floors surrendered",

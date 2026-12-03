@@ -280,9 +280,14 @@ export class OwnerServer {
         other.drainForReplacement(other === connection ? seq : null),
       ),
     );
+    // An import whose connection ended meanwhile stops here: its reservation may already be
+    // released (end() closes the connection's snapshot transport), and a later import's request,
+    // which waits for this one, must not be waited for in turn.
+    signal.throwIfAborted();
     await Promise.all(
       [...this.#inFlight].filter(([key]) => key !== current).map(([, done]) => done),
     );
+    signal.throwIfAborted();
     // Disconnected clients can still own started native cleanup after their request
     // has settled. Never close/reuse the native path or scratch beneath that work.
     // Not the importer's own connection: it is drained only once this request has ended, so
@@ -315,6 +320,9 @@ export class OwnerServer {
     // Connection generations and request sequences belong to this database incarnation.
     if (connection.databaseId !== this.#engine.databaseId) this.#generations.clear();
     for (const old of [...this.#connections]) {
+      // Not greeted yet (its hello is still queued): it belongs to no incarnation, and its hello
+      // is answered with the current database's identity.
+      if (old.databaseId === 0n) continue;
       old.post(
         old.databaseId === this.#engine.databaseId
           ? { t: "connectionReset" }
@@ -1830,6 +1838,9 @@ class Connection {
         if (!(runError instanceof QueryCancelledError && runError.cause === error))
           failure = runError;
       });
+      // An error inside a transaction aborts it, also when its run had finished before its
+      // result failed (its `done` resolved, so `#abortOnFailure` never saw an error).
+      if (before !== "idle") session?.fail();
       this.#finishLedger(request, planned, before, session, null, true, failure, run);
       this.post({
         t: "error",

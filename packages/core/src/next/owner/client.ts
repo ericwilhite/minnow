@@ -2026,9 +2026,20 @@ export class ProtocolClient {
         else console.error(message.context, error);
         return;
       }
-      case "stepDown":
+      case "stepDown": {
+        // An owner stepping down before it read our hello (its quiesce ended the connection
+        // ungreeted) answers nothing else: the handshake is refused as its hello would be.
+        const welcome = this.#welcome;
+        this.#welcome = null;
+        welcome?.reject(
+          new ConnectionRefusedError(
+            message.reason === "superseded" ? "superseded" : "steppingDown",
+            this.protocol,
+          ),
+        );
         this.onStepDown?.(message.reason);
         return;
+      }
       default:
         return;
     }

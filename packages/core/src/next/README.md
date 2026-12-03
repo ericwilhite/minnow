@@ -3393,7 +3393,9 @@ not require a home cache directory.
   against the session's catalog, a transaction's own DDL included; plans of uncommitted schema
   stay private to the session.
 - A hello whose generation is not newer than one already seen from the client is refused
-  (`staleGeneration`). A retried write whose RETURNING rows are lost fails with
+  (`staleGeneration`). A hello read while the owner steps down is refused (`steppingDown`, or
+  `superseded`); a connection the owner ends before reading its hello gets only `stepDown`, and
+  the client refuses its own handshake the same way. A retried write whose RETURNING rows are lost fails with
   `CommittedWithoutResultError`, never an empty result.
 - Result frames are the executor's payloads, pulled and transferred without a copy, and charged
   until the client releases them. Dictionaries are per stream, sent as frame-level deltas.
