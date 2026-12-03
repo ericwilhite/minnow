@@ -59,7 +59,14 @@ import {
   toBigInt,
   toDouble,
 } from "../kernels/limbs.js";
-import { POW10, coefficientAt, scaleAt, specialAt, type DecimalData } from "../kernels/numeric.js";
+import {
+  POW10,
+  checkNumericRange,
+  coefficientAt,
+  scaleAt,
+  specialAt,
+  type DecimalData,
+} from "../kernels/numeric.js";
 import { IDENTITY, flatOf } from "../kernels/vectors.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { bigintBytes } from "../../memory/governor.js";
@@ -386,24 +393,6 @@ class CountAccumulator implements Accumulator {
 // Exact integer sums (SUM(int2/int4/int8), the sum inside AVG of integers)
 
 const TWO128 = 1n << 128n;
-/**
- * PostgreSQL's NUMERIC limits (numeric.c NUMERIC_WEIGHT_MAX / NUMERIC_DSCALE_MAX): at most 131,072
- * digits before the decimal point and 16,383 after. A result beyond them is 22003 "value overflows
- * numeric format" when it is produced (emitted): exact intermediates may pass it and come back.
- */
-const NUMERIC_MAX_INTEGER_DIGITS = 131_072;
-
-/** Throws 22003 when `coefficient × 10^−scale` has more integer digits than NUMERIC allows. */
-function checkNumericRange(coefficient: bigint, scale: number): bigint {
-  // Only values far past 128 bits can be out of range (39 digits), so the digit count is rare.
-  if (coefficient > 10n ** 38n || coefficient < -(10n ** 38n)) {
-    const digits = (coefficient < 0n ? -coefficient : coefficient).toString().length;
-    if (digits - scale > NUMERIC_MAX_INTEGER_DIGITS)
-      throw new NumericOutOfRangeError("value overflows numeric format");
-  }
-  return coefficient;
-}
-
 /** A slot of a JS array of BigInts (the pointer), charged per group of a dense offset array. */
 const SLOT_BYTES = 8;
 

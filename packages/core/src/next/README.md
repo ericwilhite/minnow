@@ -961,7 +961,9 @@ flat/dictionary source and all-valid/sparse-null campaigns live in
 - NUMERIC: a declared scale makes a fixed-scale chunk; an unconstrained NUMERIC keeps each
   value's scale (a per-row section, or one scale per page), and its min/max are normalized sort
   keys (value order, scale ignored, R15.10), chosen by comparing the exact key bytes. Coefficients are stored by the int64 rules when they
-  fit, else as 128-bit limbs. Past 128 bits is `UnsupportedPageLayoutError`.
+  fit, else as 128-bit limbs. A value whose digits, without the point, pass 2^127 − 1 (39 digits)
+  is not stored yet: the memtable refuses the statement with 0A000 before the row is in, and takes
+  back the row's columns it already appended (PostgreSQL stores such values; a known gap).
 - Large values (`large-value.ts`, R15.4): a text, bytes, json or array value over 64 KiB is stored
   out of line, as consecutive parts of at most 1 MiB (each with its own xxHash32) in the chunk's
   own extent, written straight from the caller's vector through the builder (the writer holds no
