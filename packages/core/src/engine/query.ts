@@ -16180,6 +16180,7 @@ export function mergeJoinColumns(
           rememberMerged(read, {
             sides: mirrored ? [right, left] : [left, right],
             kept: +mirrored,
+            ...(join.kind === "inner" ? { inner: true as const } : {}),
           });
           replacements.set(name, read);
         }

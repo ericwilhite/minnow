@@ -24,16 +24,22 @@
  *     (subselect.c `build_subplan`);
  *   - a call whose function has one result type: parse_func.c `ParseFuncOrColumn` (FuncExpr and
  *     OpExpr have typmod -1, nodeFuncs.c `exprTypmod`), and unary `+`, numeric_uplus;
- *   - COALESCE, GREATEST, LEAST, NULLIF and CASE over listed values: parse_expr.c
- *     `transformCoalesceExpr`, `transformMinMaxExpr`, `transformCaseExpr`, `transformAExprNullIf`,
+ *   - COALESCE, GREATEST, LEAST and CASE over listed values: parse_expr.c
+ *     `transformCoalesceExpr`, `transformMinMaxExpr`, `transformCaseExpr`,
  *     typed by parse_coerce.c `select_common_type` and nodeFuncs.c `exprTypmod`, then folded by
  *     clauses.c `eval_const_expressions` (lower/coerce.ts `pgTypes`, lower/expressions.ts);
+ *   - NULLIF over listed values: parse_expr.c `transformAExprNullIf` and nodeFuncs.c `exprTypmod`
+ *     take the type and typmod of its first operand after operator resolution;
  *   - a scalar subquery over a listed value: nodeFuncs.c `exprType`/`exprTypmod` of its SubLink;
- *   - min / max / mode / percentile_disc / lag, lead and the other window functions over listed
+ *   - min / max over listed values: parse_func.c `ParseFuncOrColumn` resolves the overload
+ *     (e.g. `max(numeric)` in pg_proc.dat); nodeFuncs.c `exprTypmod` returns -1 for an Aggref;
+ *   - mode / percentile_disc / lag, lead and the other polymorphic window functions over listed
  *     values: parse_func.c `ParseFuncOrColumn` with parse_coerce.c
  *     `enforce_generic_type_consistency` (anyelement / anycompatible; no modifier);
  *   - an aggregate with one result type: parse_agg.c `transformAggregateCall`, typmod -1;
- *   - a boolean node (comparison, AND / OR / NOT, IS NULL, IN, LIKE): boolean, no modifier.
+ *   - a boolean node (comparison, AND / OR / NOT, IS NULL, IN, LIKE): boolean, no modifier;
+ *     nodeFuncs.c `exprType` / `exprTypmod` for BoolExpr and NullTest, and parse_oper.c `make_op`
+ *     for comparison and pattern operators (`transformAExprIn` builds the IN predicate).
  * - **Varying** (`varying`): PostgreSQL's planner never folds the value to a constant
  *   (eval_const_expressions, after subquery pull-up), so a WHEN or COALESCE argument of it is
  *   kept as it is. Only a grammar over varying column reads and non-NULL constants qualifies;

@@ -351,9 +351,9 @@ for (const seed of seedsFor("next-ctas-comments", [0xc7a5, 0xc7a6]))
     }
   });
 
-// #87 r14 review P3-5 (lead's r15 ruling 8): PostgreSQL renames the query's columns by a column
-// name list (`CREATE TABLE t (a, b) AS …`); next/ does not yet, and refuses it 0A000, never a
-// syntax error (CTAS_COLUMN_NAME_LIST). A column list without AS stays a syntax error.
+// PostgreSQL renames the query's columns by a column name list (`CREATE TABLE t (a, b) AS …`).
+// next/ refuses a simple list with 0A000; validation and storage options are deferred under
+// CTAS_COLUMN_NAME_LIST. A column list without AS stays a syntax error.
 it("CREATE TABLE AS with a column name list is refused 0A000", async () => {
   const db = await setup();
   try {

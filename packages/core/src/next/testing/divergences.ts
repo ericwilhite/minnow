@@ -816,13 +816,15 @@ export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
 
 /**
  * #87 r15 (lead's ruling 8 on the r14 review, P3-5): `CREATE TABLE t (a, b) AS …` names the
- * created columns in PostgreSQL (the list may be shorter than the query's columns). next/'s front
- * end does not parse the list yet and refuses it 0A000 (engine/query.ts `parseCreateTable`),
- * never a syntax error. Filed.
+ * created columns in PostgreSQL (the list may be shorter than the query's columns). next/'s
+ * front end recognizes the simple list followed immediately by AS and refuses it with 0A000
+ * without checking its length, duplicates, or reserved words (PostgreSQL: 42601, 42701, 42601).
+ * A list followed by storage options is not recognized and gets 42601 even if valid. Filed.
  */
 export const CTAS_COLUMN_NAME_LIST = {
   id: "ctas-column-name-list",
-  ruling: "lead 2026-12-03 (#87 r15 ruling 8): declared 0A000, never 42601; filed",
+  ruling:
+    "lead 2026-12-03 (#87 r16 ruling 5): simple lists refused 0A000; validation and storage options filed",
   authority: "PostgreSQL sql-createtableas: column_name list",
 } as const;
 

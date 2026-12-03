@@ -12968,6 +12968,17 @@ export const COMMON_TYPE_MODIFIER_REACH = [
   "a column beside another modifier",
   "a $1 typed by a char comparison, CTAS",
   "a view of an unbounded bpchar or character varying, refused",
+  // #87 r15 review P1-1, P1-2, P2-1 (lead's r16 ruling 2): a merged column grouped and
+  // deduplicated, merged with the common type itself and with a bare varchar.
+  "GROUP BY",
+  "DISTINCT",
+  "merged with common type",
+  "merged with bare varchar",
+  "GROUP BY over a merged column of two types or modifiers, matched",
+  "DISTINCT over a merged column of two types or modifiers, matched",
+  "an INNER merge keeps the uncoerced side, matched",
+  "a merge with a bare varchar, refused",
+  "a merge with a bare varchar that keeps the listed text side, refused",
 ] as const;
 
 /**
@@ -13048,6 +13059,17 @@ export const COMMON_TYPE_MODIFIER_TREE_REACH = [
   "CTAS refused where a constant fold keeps a modifier",
   "NULLIF over a fold that keeps the column, CTAS",
   "a NULL $1 under an operator beside the column, CTAS",
+  // #87 r15 review P2-2 (lead's r16 ruling 2): the tree over a merged column.
+  "over a merged column, USING",
+  "over a merged column, LEFT USING",
+  "over a merged column, RIGHT USING",
+  "over a merged column, FULL USING",
+  "merged with NUMERIC(4,2)",
+  "merged with NUMERIC",
+  "merged with INT",
+  "merged with NUMERIC(5,1)",
+  "over a merged column of two types or modifiers, matched",
+  "an INNER merge keeps the uncoerced side, matched",
 ] as const;
 
 /**
