@@ -503,6 +503,25 @@ describe("other statements", () => {
     expect(lowered.followUp).toMatch(/^INSERT INTO "big" \("id", "amount"\) SELECT/u);
   });
 
+  // PostgreSQL (PGlite 18): a CTAS placeholder its text never names is 42P18; one it names that
+  // nothing types is text.
+  it("refuses a CREATE TABLE AS placeholder its text skips, and types a named one text", () => {
+    const { run } = database();
+    expect(() => run("CREATE TABLE x AS SELECT $2::int AS a")).toThrow(
+      expect.objectContaining({
+        sqlState: "42P18",
+        message: "could not determine data type of parameter $1",
+      }),
+    );
+    const lowered = run("CREATE TABLE y AS SELECT $1::int AS a, $2 AS b");
+    if (lowered.kind !== "ddl" || lowered.change?.kind !== "createTable")
+      throw new Error("Expected CTAS");
+    expect(lowered.change.table.columns.map((column) => column.type.kind)).toEqual([
+      "int32",
+      "text",
+    ]);
+  });
+
   it("classifies transaction control and answers SHOW", () => {
     const { run } = database();
     expect(run("SAVEPOINT a")).toMatchObject({

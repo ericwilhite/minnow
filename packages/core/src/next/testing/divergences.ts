@@ -662,22 +662,6 @@ export const PLANNING_ERROR_IN_ABORTED_TRANSACTION = {
 } as const;
 
 /**
- * KNOWN BUG, not an accepted divergence (lead, 2026-12-02: a main bug, filed for a separate fix;
- * the matcher stays until then). Found by the CREATE TABLE AS writer-turn generator (#87 r3): a
- * wire value that does not fit its numeric parameter (text such as `["v5"]` for `intcol = $1`, or a
- * number out of the type's range) is refused with 22023 (exec/parameters.ts); PostgreSQL receives
- * every parameter as text and reports the input function's failure: 22P02 ("invalid input syntax
- * for type integer") or 22003 (out of range). Both refuse the statement before it runs; only the
- * code differs.
- */
-export const TEXT_VALUE_FOR_NUMERIC_PARAMETER = {
-  id: "text-value-for-numeric-parameter",
-  ruling: "known bug (lead 2026-12-02): filed for a separate fix; not an accepted divergence",
-  authority:
-    "PostgreSQL: parameters arrive as text and a numeric input function refuses an invalid one with 22P02; observed in PGlite",
-} as const;
-
-/**
  * R21's "REAL as float32", an intended divergence (found by the CREATE TABLE AS writer-turn
  * generator at seed 1001, #87 r7 review): a REAL value reaches the client as the float32 it
  * stores, as a JavaScript number, so 12345.67 reads back as 12345.669921875. PostgreSQL's float4
@@ -689,35 +673,6 @@ export const REAL_AS_FLOAT32 = {
   ruling: "R21: REAL values are float32 on the wire (intended divergence)",
   authority:
     "PostgreSQL float4out prints the shortest text that reads back as the same float4 (docs: datatype-numeric, extra_float_digits); observed in PGlite",
-} as const;
-
-/**
- * KNOWN BUG, the mirror of TEXT_VALUE_FOR_NUMERIC_PARAMETER (found by the CREATE TABLE AS
- * writer-turn generator at 64 runs, #87 r5; reported to the lead, ruling pending): a number bound
- * to a parameter typed text (`textcol = $1` with `[-2]`) is refused with 22023 ("text value
- * expected", exec/parameters.ts). PostgreSQL receives every parameter as text, so `-2` is the
- * text '-2' and the statement runs. Here PostgreSQL does not refuse at all.
- */
-export const NUMBER_VALUE_FOR_TEXT_PARAMETER = {
-  id: "number-value-for-text-parameter",
-  ruling:
-    "known bug (#87 r5, 2026-12-02): reported to the lead with TEXT_VALUE_FOR_NUMERIC_PARAMETER",
-  authority:
-    "PostgreSQL: parameters arrive as text and textin accepts any text; observed in PGlite",
-} as const;
-
-/**
- * KNOWN BUG, not an accepted divergence (lead, 2026-12-02: already filed for a separate fix; the
- * matcher stays until then). Found by the CREATE TABLE AS writer-turn generator (#87 r3):
- * `real + integer` is typed real here; PostgreSQL resolves it to `float4 + float8` (the integer
- * takes its preferred float type) and types it double precision. The values agree on the tested
- * inputs; a copied column's declared type differs.
- */
-export const REAL_INTEGER_ARITHMETIC_IS_REAL = {
-  id: "real-integer-arithmetic-is-real",
-  ruling: "known bug (lead 2026-12-02): filed for a separate fix; not an accepted divergence",
-  authority:
-    "PostgreSQL operator resolution: real + integer is float4pl after casting the integer to float8, result double precision; observed in PGlite",
 } as const;
 
 /**
@@ -739,8 +694,8 @@ export const COPY_PLANNED_BEFORE_THE_TURN = {
 } as const;
 
 /**
- * KNOWN BUG, on main too, the comparison twin of REAL_INTEGER_ARITHMETIC_IS_REAL (found by the
- * CREATE TABLE AS writer-turn generator, #87 r6; reported to the lead): `int = real` (and
+ * KNOWN BUG, on main too, the comparison twin of the real + integer arithmetic bug #94 fixed
+ * (found by the CREATE TABLE AS writer-turn generator, #87 r6; reported to the lead): `int = real` (and
  * `bigint = real`) compares in real here, so `16777217::int = 16777216::real` is true. PostgreSQL
  * resolves it to `float84eq` (the integer takes its preferred float type, double precision) and
  * finds them unequal. A prepared handle whose `$1` stays real while its column becomes an integer
