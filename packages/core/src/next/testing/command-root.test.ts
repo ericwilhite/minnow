@@ -179,3 +179,30 @@ for (const seed of seedsFor("next-native-command-root", [0xb675, 0xb676]))
       await pg.close();
     }
   }, 120000);
+
+// A root's setup bytes cover its constraint checks over every table they read, not just the
+// written ones (#97 review P2-2): the checks' size follows the widest index key of their tables,
+// and a read-only child's foreign-key support index is wider than its parent's int key. The
+// fixture asserts that the install fits the declared setup bytes.
+it("charges the checks' setup for a child the statement only reads", async () => {
+  const f = await commandRootFixture(
+    [
+      "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+      "CREATE TABLE c (id INT PRIMARY KEY, pid INT REFERENCES p (id) ON DELETE RESTRICT, v INT)",
+      "CREATE TABLE log (id INT)",
+      "CREATE TRIGGER g AFTER DELETE ON p FOR EACH ROW BEGIN INSERT INTO log VALUES (1); END",
+      "INSERT INTO p VALUES (1, 0), (2, 0)",
+    ],
+    "DELETE FROM p WHERE id = 1",
+    false,
+    64 << 20,
+    true,
+  );
+  try {
+    const c = f.statement.catalog.tables.find((table) => table.name === "c");
+    expect(f.nativeReach?.checkTables).toContain(c?.id);
+    expect(f.nativeReach?.tables).not.toContain(c?.id);
+  } finally {
+    await f.close();
+  }
+});

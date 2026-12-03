@@ -217,6 +217,18 @@ for (const seed of seedsFor("next-native-command-fk-reach", [0xb681, 0xb682]))
               ...(mutates ? ["p", "c", "log"] : ["p"]),
               ...(generated ? ["q"] : []),
             ]);
+            // The checks also read what they only look up (ri_triggers.c): a NO ACTION or
+            // RESTRICT child of a deleted or moved key (`ri_restrict`), and nothing else here,
+            // since c's parent p is written and log and q reference nothing (#97 review P3-2).
+            expect(prepared.checkTables.map((id) => catalog.table(id)?.name)).toEqual([
+              "p",
+              ...(mutates
+                ? ["c", "log"]
+                : moves && (mode === "restrict" || mode === "noAction")
+                  ? ["c"]
+                  : []),
+              ...(generated ? ["q"] : []),
+            ]);
             expect(prepared.frames).toBe((mutates ? 2 : 1) + (generated ? 1 : 0));
             // Child UPDATE conservatively reserves its outgoing reference descriptor as well.
             expect(prepared.rowEvents).toBe(

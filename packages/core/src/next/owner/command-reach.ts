@@ -40,6 +40,7 @@ export class NativeCommandReach {
   #offsets: Float64Array | null;
   #prepared: Uint8Array | null;
   #tables: number[] = [];
+  #checked: number[] = [];
   #triggers: TriggerDef[] = [];
   #frames = 1;
   #rowEvents = 0;
@@ -84,6 +85,15 @@ export class NativeCommandReach {
   get tables(): readonly number[] {
     if (!this.#charge) invalid();
     return this.#tables;
+  }
+  /**
+   * `tables` and the tables its constraint checks only read: each enforced reference's parent
+   * of a table it inserts into or updates, and each enforced reference's child of a table it
+   * deletes from (NO ACTION and RESTRICT look for the child rows). Sorted stable IDs.
+   */
+  get checkTables(): readonly number[] {
+    if (!this.#charge) invalid();
+    return this.#checked;
   }
   get triggers(): readonly TriggerDef[] {
     if (!this.#charge) invalid();
@@ -142,6 +152,8 @@ export class NativeCommandReach {
     const states = this.#states ?? invalid(),
       prepared = this.#prepared ?? invalid(),
       offsets = this.#offsets ?? invalid();
+    // The tables a constraint check only reads (see `checkTables`).
+    const reads = new Set<number>();
     let dirty = true;
     while (dirty) {
       dirty = false;
@@ -190,16 +202,36 @@ export class NativeCommandReach {
                   this.#push(child.id, event, budget, event === "update" ? fk.columnIds : null);
                 else if (mode === "follow" || mode === "setNull" || mode === "setDefault")
                   this.#push(child.id, "update", budget, fk.columnIds);
+                // NO ACTION and RESTRICT look for the child rows of a deleted or moved key.
+                else reads.add(child.id);
               }
           this.#rowEvents = Math.max(this.#rowEvents, events);
         }
     }
-    for (const [i, table] of this.catalog.tables.entries())
-      if (states.subarray(i * 9, (i + 1) * 9).some((value) => value !== 0))
-        this.#tables.push(table.id);
+    for (const [i, table] of this.catalog.tables.entries()) {
+      const at = i * 9;
+      if (!states.subarray(at, at + 9).some((value) => value !== 0)) continue;
+      this.#tables.push(table.id);
+      // An inserted or updated row looks up its parents: any budget's insert or update route
+      // (route = 3 * (budget + 1) + the event's place in EVENTS: insert 0, update 1).
+      if (
+        table.foreignKeys.length > 0 &&
+        (states[at] !== 0 ||
+          states[at + 1] !== 0 ||
+          states[at + 3] !== 0 ||
+          states[at + 4] !== 0 ||
+          states[at + 6] !== 0 ||
+          states[at + 7] !== 0)
+      )
+        for (const fk of table.foreignKeys) if (fk.enforced) reads.add(fk.parentTableId);
+    }
     for (const [i, trigger] of this.catalog.triggers.entries())
       if (prepared[i]) this.#triggers.push(trigger);
     await sortInSlices(this.#tables, (a, b) => a - b, work);
+    for (const id of this.#tables) reads.delete(id);
+    // Usually the checks read only what the command writes; the arrays are then shared.
+    this.#checked = reads.size === 0 ? this.#tables : [...this.#tables, ...reads];
+    if (reads.size !== 0) await sortInSlices(this.#checked, (a, b) => a - b, work);
     await sortInSlices(this.#triggers, (a, b) => compareNames(a.name, b.name) || a.id - b.id, work);
     work.signal.throwIfAborted();
   }
@@ -208,7 +240,7 @@ export class NativeCommandReach {
     const charge = this.#charge;
     this.#charge = this.#catalog = null;
     this.#states = this.#columns = this.#offsets = this.#prepared = null;
-    this.#tables.length = this.#triggers.length = 0;
+    this.#tables.length = this.#checked.length = this.#triggers.length = 0;
     charge.free(this.#bytes);
   }
 }
