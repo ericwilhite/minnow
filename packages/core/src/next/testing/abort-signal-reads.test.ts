@@ -9,15 +9,20 @@
  * pipeline section) and next/signals.ts: a read's cancellation is linked for that read and removed
  * when it ends, so a statement's signal keeps nothing per finished read.
  */
-import { afterEach, expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
 
-const ROWS = 100_000;
+/** Rows, each its own group; the aggregate spills under the 44 MiB cap below. (At 24 MiB a table
+ * this small plans 34.5 MB of fixed buffers, above the cap.) At 100,000 rows the case took up to
+ * 147 s on CI's coverage shard; at 30,000 it takes about a fifth as long. */
+const ROWS = 30_000;
 /** Far above what this query's own work takes between task yields (about 20 ms here, the rest
- * V8's collector), and far below the composites' cleanup (4.4 s per task on main at these rows). */
+ * V8's collector), and far below the composites' cleanup (4.4 s per task on main at 100,000
+ * rows). At this test's rows a composite per read (90,040 of them) is rejected by the count
+ * below; its cleanup's longest task is then about 0.1 s. */
 const LONGEST_TASK_MS = 1000;
 /** Signals composed per statement at most, never per read or step: its write credits' growth
  * signal and its read step's, each one shared composite for the statement's whole life
@@ -30,15 +35,29 @@ const PER_STATEMENT = 3;
  * registries, its session: 9 here), never per row. */
 const STATEMENT_COMPOSITES = 16;
 
-let restore: (() => void) | null = null;
-afterEach(() => {
-  restore?.();
-  restore = null;
-});
+/**
+ * Counts `AbortSignal.any` calls until `stop`. Each case owns its patch: `stop` is idempotent,
+ * also runs when the case ends (a timed-out case's body may still run after it), and never undoes
+ * a later case's patch.
+ */
+function countComposites(): { count(): number; stop(): void } {
+  const any = AbortSignal.any.bind(AbortSignal);
+  let count = 0;
+  const counting = (signals: AbortSignal[]) => {
+    count++;
+    return any(signals);
+  };
+  AbortSignal.any = counting;
+  const stop = () => {
+    if (AbortSignal.any === counting) AbortSignal.any = any;
+  };
+  onTestFinished(stop);
+  return { count: () => count, stop };
+}
 
 it("a spilling GROUP BY under a small cap composes no signal per read and runs no multi-second task", async () => {
   const core = new StorageCore();
-  (core.harness as { governor: Governor }).governor = new Governor(24 << 20);
+  (core.harness as { governor: Governor }).governor = new Governor(44 << 20);
   await core.open();
   try {
     await core.execute("CREATE TABLE t (id int PRIMARY KEY, a int, g int, s text)");
@@ -51,15 +70,7 @@ it("a spilling GROUP BY under a small cap composes no signal per read and runs n
       spillFiles++;
       return create(queryId);
     };
-    let composites = 0;
-    const any = AbortSignal.any.bind(AbortSignal);
-    AbortSignal.any = (signals: AbortSignal[]) => {
-      composites++;
-      return any(signals);
-    };
-    restore = () => {
-      AbortSignal.any = any;
-    };
+    const composites = countComposites();
     // The longest task: the longest gap between turns of an immediate chain.
     let last = performance.now(),
       longest = 0,
@@ -88,13 +99,12 @@ it("a spilling GROUP BY under a small cap composes no signal per read and runs n
       ticking = false;
       longest = Math.max(longest, performance.now() - last);
     }
-    restore();
-    restore = null;
+    composites.stop();
     // a = i * 7919 mod a prime above ROWS: every row its own group.
     expect(rows).toBe(ROWS);
     expect(spillFiles, "the aggregate spilled").toBeGreaterThan(0);
     expect
-      .soft(composites, "AbortSignal.any calls while the query ran")
+      .soft(composites.count(), "AbortSignal.any calls while the query ran")
       .toBeLessThanOrEqual(PER_STATEMENT);
     expect.soft(longest, "the longest task while the query ran (ms)").toBeLessThan(LONGEST_TASK_MS);
   } finally {
@@ -114,15 +124,7 @@ it("inserts, updates and deletes over an index compose no signal per step or rea
   try {
     await core.execute("CREATE TABLE t (id int PRIMARY KEY, a int, s text)");
     await core.execute("CREATE INDEX t_a ON t (a)");
-    let composites = 0;
-    const any = AbortSignal.any.bind(AbortSignal);
-    AbortSignal.any = (signals: AbortSignal[]) => {
-      composites++;
-      return any(signals);
-    };
-    restore = () => {
-      AbortSignal.any = any;
-    };
+    const composites = countComposites();
     let statements = 2;
     for (let from = 1; from <= 200_000; from += 20_000, statements++)
       await core.execute(
@@ -130,9 +132,8 @@ it("inserts, updates and deletes over an index compose no signal per step or rea
       );
     await core.execute("UPDATE t SET s = 'y' WHERE id % 3 = 0");
     await core.execute("DELETE FROM t WHERE id % 5 = 0");
-    restore();
-    restore = null;
-    expect(composites, "AbortSignal.any calls while the writes ran").toBeLessThanOrEqual(
+    composites.stop();
+    expect(composites.count(), "AbortSignal.any calls while the writes ran").toBeLessThanOrEqual(
       PER_STATEMENT * statements,
     );
   } finally {
@@ -158,19 +159,10 @@ it("a trigger UPDATE through the native owner composes no signal per row", async
     );
     await db.execute("INSERT INTO p SELECT i, i FROM generate_series(1, 2000) AS i");
     await db.execute("INSERT INTO c SELECT i, i, i FROM generate_series(1, 2000) AS i");
-    let composites = 0;
-    const any = AbortSignal.any.bind(AbortSignal);
-    AbortSignal.any = (signals: AbortSignal[]) => {
-      composites++;
-      return any(signals);
-    };
-    restore = () => {
-      AbortSignal.any = any;
-    };
+    const composites = countComposites();
     await db.execute("UPDATE p SET v = v + 1");
-    restore();
-    restore = null;
-    expect(composites, "AbortSignal.any calls while the UPDATE ran").toBeLessThanOrEqual(
+    composites.stop();
+    expect(composites.count(), "AbortSignal.any calls while the UPDATE ran").toBeLessThanOrEqual(
       STATEMENT_COMPOSITES,
     );
     const audit = await db.query<{ n: number }>("SELECT count(*) AS n FROM audit");
@@ -198,19 +190,10 @@ it.each([
       await db.execute(`CREATE TABLE c (id int PRIMARY KEY, pid int REFERENCES p(id) ${rule})`);
       await db.execute(`INSERT INTO p SELECT i FROM generate_series(1, ${String(n)}) AS i`);
       await db.execute(`INSERT INTO c SELECT i, i FROM generate_series(1, ${String(n)}) AS i`);
-      let composites = 0;
-      const any = AbortSignal.any.bind(AbortSignal);
-      AbortSignal.any = (signals: AbortSignal[]) => {
-        composites++;
-        return any(signals);
-      };
-      restore = () => {
-        AbortSignal.any = any;
-      };
+      const composites = countComposites();
       await db.execute("UPDATE p SET id = id + 1000");
-      restore();
-      restore = null;
-      expect(composites, "AbortSignal.any calls while the UPDATE ran").toBeLessThanOrEqual(
+      composites.stop();
+      expect(composites.count(), "AbortSignal.any calls while the UPDATE ran").toBeLessThanOrEqual(
         STATEMENT_COMPOSITES,
       );
       const moved = await db.query<{ n: number }>("SELECT count(*) AS n FROM c WHERE pid > 1000");
