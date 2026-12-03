@@ -48,6 +48,7 @@ import {
   BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT,
   CHAR_BESIDE_A_VALUE_IS_REFUSED,
   CTAS_TYPE_NEXT_CANNOT_CREATE,
+  NUMERIC_WINDOW_MAX_IS_REFUSED,
 } from "./divergences.js";
 import { droppingLink, setup, until } from "./live-runtime.test-support.js";
 
@@ -385,18 +386,94 @@ const codeOf = (error: unknown) => {
     : `no SQLSTATE: ${(error as { name?: string }).name ?? ""} ${String((error as { message?: unknown }).message)}`;
 };
 
-/**
- * An empty PostgreSQL for a draw: one PGlite per property run, its schema dropped and recreated
- * between draws (#87 r15 review P2-3: 7 ms where a new PGlite costs about 400 ms). Each draw starts
- * from a catalog with no user relation or type, or the property fails.
- */
+/** Reuse one PGlite per seed, with no user catalog objects or SQL preparations between draws. */
 async function emptied(pg: PGlite): Promise<PGlite> {
   await pg.exec("DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s; SET search_path = s");
   const left = await pg.query<{ n: number }>(
-    "SELECT (SELECT count(*) FROM pg_class WHERE oid >= 16384)::int + (SELECT count(*) FROM pg_type WHERE oid >= 16384)::int AS n",
+    `SELECT ((SELECT count(*) FROM pg_class WHERE oid >= 16384)
+           + (SELECT count(*) FROM pg_type WHERE oid >= 16384)
+           + (SELECT count(*) FROM pg_proc WHERE oid >= 16384)
+           + (SELECT count(*) FROM pg_namespace WHERE oid >= 16384 AND nspname <> 's')
+           + (SELECT count(*) FROM pg_prepared_statements))::int AS n`,
   );
   expect(left.rows[0]?.n, "a draw starts from an empty catalog").toBe(0);
   return pg;
+}
+
+// Only these statement errors are outcomes of this generator. An oracle failure must
+// escape even when next/ legitimately refuses this draw.
+function oracleCode(error: unknown): string {
+  const code = (error as { code?: string } | null)?.code;
+  if (!code || !["22001", "22003", "42P02", "42P08", "42P16"].includes(code)) throw error;
+  return code;
+}
+
+const mergedPairArb = fc.record({
+  form: fc.constantFrom("aggregate", "division", "GROUP BY", "DISTINCT"),
+  qualifiedFirst: fc.boolean(),
+  integerOnRight: fc.boolean(),
+  ctas: fc.boolean(),
+  scale: fc.integer({ min: 1, max: 4 }),
+});
+type MergedPair = typeof mergedPairArb extends fc.Arbitrary<infer T> ? T : never;
+const formsAndPairs = fc.oneof(
+  { weight: 11, arbitrary: caseArb },
+  mergedPairArb.map((pair) => ({ pair })),
+);
+
+/** PostgreSQL matches group expressions after flattening join aliases and shares aggregates only
+ * with equal arguments (parse_agg.c and prepagg.c). With an int joined to a numeric, the merged
+ * key reads the numeric while the qualified int still divides as an integer. */
+async function comparePair(
+  oracle: PGlite,
+  { form, qualifiedFirst, integerOnRight, ctas, scale }: MergedPair,
+): Promise<void> {
+  const int = integerOnRight ? "r" : "l";
+  const decimal = integerOnRight ? "l" : "r";
+  const setupSql = [
+    `CREATE TABLE ${int} (k INTEGER)`,
+    `CREATE TABLE ${decimal} (k NUMERIC)`,
+    `INSERT INTO ${int} VALUES (1), (3), (3)`,
+    `INSERT INTO ${decimal} VALUES (1.000), (3.${"0".repeat(scale)})`,
+  ];
+  const aggregate = form === "aggregate" || form === "division";
+  const qualified = `${int}.k`;
+  const mergeOutput = aggregate ? "max(k)" : "k";
+  const intOutput =
+    form === "division" ? `max(${qualified}) / 2` : aggregate ? `max(${qualified})` : qualified;
+  const outputs: [string, string] = qualifiedFirst
+    ? [intOutput, mergeOutput]
+    : [mergeOutput, intOutput];
+  const keys = qualifiedFirst ? `${qualified}, k` : `k, ${qualified}`;
+  const query = `SELECT ${form === "DISTINCT" ? "DISTINCT " : ""}${outputs[0]} AS x, ${outputs[1]} AS y FROM l JOIN r USING (k)${form === "GROUP BY" ? ` GROUP BY ${keys}` : ""}`;
+  const read = `SELECT x, y, x::text AS xx, y::text AS yy FROM ${ctas ? "w" : `(${query}) s`} ORDER BY xx, yy`;
+  const pg = await emptied(oracle);
+  const db = await setup();
+  try {
+    for (const sql of ctas ? [...setupSql, `CREATE TABLE w AS ${query}`] : setupSql) {
+      await pg.exec(sql);
+      await db.client.query(sql);
+    }
+    const want = await pg.query<{ xx: string; yy: string }>(read);
+    const got = await db.client.query(read);
+    expect(
+      got.rows().map((row) => row.slice(2)),
+      query,
+    ).toEqual(want.rows.map(({ xx, yy }) => [xx, yy]));
+    const { rows: types } = await pg.query<{ x: string; y: string }>(
+      ctas
+        ? `SELECT format_type(x.atttypid, x.atttypmod) AS x, format_type(y.atttypid, y.atttypmod) AS y
+           FROM pg_attribute x JOIN pg_attribute y USING (attrelid)
+           WHERE attrelid = 'w'::regclass AND x.attnum = 1 AND y.attnum = 2`
+        : `SELECT pg_typeof(x)::text AS x, pg_typeof(y)::text AS y FROM (${query}) s LIMIT 1`,
+    );
+    expect(
+      got.columns.slice(0, 2).map(({ sqlType }) => sqlType),
+      query,
+    ).toEqual([types[0]?.x, types[0]?.y]);
+  } finally {
+    await db.close();
+  }
 }
 
 /**
@@ -424,7 +501,8 @@ async function postgres(
         `CREATE VIEW analysed AS ${query(c).replace("$1", `'${VALUES[c.column][c.value]}'`)}`,
       );
       analysed = await formatOf("analysed");
-    } catch {
+    } catch (error) {
+      oracleCode(error);
       analysed = null;
     }
     try {
@@ -437,7 +515,7 @@ async function postgres(
           await pg.exec(sql);
           writes.push("ok");
         } catch (error) {
-          writes.push((error as { code?: string }).code ?? String(error));
+          writes.push(oracleCode(error));
         }
       const rows = c.wrapper === "query" ? ran : await pg.query<{ v: string | null }>(READ("w"));
       return {
@@ -446,7 +524,7 @@ async function postgres(
       };
     } catch (error) {
       return {
-        outcome: { ok: false, code: (error as { code?: string }).code ?? String(error) },
+        outcome: { ok: false, code: oracleCode(error) },
         analysed,
       };
     }
@@ -580,14 +658,43 @@ void [
   CTAS_TYPE_NEXT_CANNOT_CREATE,
 ];
 
+it(NUMERIC_WINDOW_MAX_IS_REFUSED.id, async () => {
+  const db = await setup();
+  try {
+    for (const sql of [
+      "CREATE TABLE l (k INTEGER)",
+      "CREATE TABLE r (k NUMERIC(4,2))",
+      "INSERT INTO l VALUES (3)",
+      "INSERT INTO r VALUES (3.00)",
+    ])
+      await db.client.query(sql);
+    const from = "FROM l JOIN r USING (k)";
+    await expect(db.client.query(`SELECT (max(k) OVER ())::int ${from}`)).rejects.toMatchObject({
+      sqlState: "0A000",
+    });
+    expect((await db.client.query(`SELECT max(l.k) OVER () ${from}`)).rows()).toEqual([[3]]);
+  } finally {
+    await db.close();
+  }
+});
+
 for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
   it(`a value beside a column with a modifier is typed as PostgreSQL types it, on every plan (seed ${String(seed)})`, async () => {
     const reach = createReach("common type with a modifier", COMMON_TYPE_MODIFIER_REACH);
     const oracle = new PGlite();
     try {
       await fc.assert(
-        fc.asyncProperty(caseArb, async (c) => {
+        fc.asyncProperty(formsAndPairs, async (c) => {
           reach.beginHistory();
+          if ("pair" in c) {
+            await comparePair(oracle, c.pair);
+            reach.reach(
+              c.pair.qualifiedFirst ? "qualified before merged" : "merged before qualified",
+            );
+            reach.reach(`paired merge with ${c.pair.form}`);
+            if (c.pair.ctas) reach.reach("paired merge materialized in CTAS");
+            return;
+          }
           const label = `${statement(c)} ${JSON.stringify(params(c))}`;
           const outcomes: Outcome[] = [];
           for (const timing of TIMINGS) outcomes.push(await minnow(c, timing));
@@ -1435,7 +1542,8 @@ async function postgresTree(
       // `$1` and an untyped literal are both UNKNOWN to the analysis.
       await pg.exec(`CREATE VIEW analysed AS ${treeQuery(c).replaceAll("$1", "'1.005'")}`);
       analysed = await formatOf("analysed");
-    } catch {
+    } catch (error) {
+      oracleCode(error);
       analysed = null;
     }
     try {
@@ -1448,7 +1556,7 @@ async function postgresTree(
           await pg.exec(sql);
           writes.push("ok");
         } catch (error) {
-          writes.push((error as { code?: string }).code ?? String(error));
+          writes.push(oracleCode(error));
         }
       const rows = c.wrapper === "query" ? ran : await pg.query<{ v: string | null }>(READ("w"));
       return {
@@ -1457,7 +1565,7 @@ async function postgresTree(
       };
     } catch (error) {
       return {
-        outcome: { ok: false, code: (error as { code?: string }).code ?? String(error) },
+        outcome: { ok: false, code: oracleCode(error) },
         analysed,
       };
     }

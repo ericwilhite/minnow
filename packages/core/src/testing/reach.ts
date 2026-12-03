@@ -12979,6 +12979,13 @@ export const COMMON_TYPE_MODIFIER_REACH = [
   "an INNER merge keeps the uncoerced side, matched",
   "a merge with a bare varchar, refused",
   "a merge with a bare varchar that keeps the listed text side, refused",
+  "merged before qualified",
+  "qualified before merged",
+  "paired merge with aggregate",
+  "paired merge with division",
+  "paired merge with GROUP BY",
+  "paired merge with DISTINCT",
+  "paired merge materialized in CTAS",
 ] as const;
 
 /**
