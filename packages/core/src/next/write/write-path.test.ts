@@ -527,6 +527,24 @@ describe("sequences and catalog", () => {
     await harness.close();
   });
 
+  it("a change the stored catalog refuses carries a SQLSTATE", async () => {
+    // #87 r8 review: a CHAR without its width reached a client as CatalogChangeError with no
+    // SQLSTATE. Every refusal a client can reach carries one (#87 r9 ruling 1).
+    const harness = new Harness();
+    const path = await harness.open();
+    try {
+      await expect(
+        createTable(path, [column("id", INT, false), column("c", { kind: "text", fixed: true })]),
+      ).rejects.toMatchObject({
+        code: "MINNOW_CATALOG_CHANGE",
+        sqlState: "XX000",
+        message: "Fixed text requires its width",
+      });
+    } finally {
+      await harness.close();
+    }
+  });
+
   it("drops a table and its owned sequences; ids are not reused", async () => {
     const harness = new Harness();
     const path = await harness.open();

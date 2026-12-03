@@ -1384,20 +1384,18 @@ export function lowerExpression(
         asBool(lowerExpression(branch.when, scope, state), state),
       );
       const thens = expression.branches.map((branch) => lowerExpression(branch.then, scope, state));
+      // PostgreSQL resolves the ELSE result first (transformCaseExpr), then the THEN results. A
+      // CASE without ELSE has an ELSE NULL there, an untyped NULL with no modifier, so `CASE WHEN
+      // c THEN n42 END` is numeric, not numeric(4,2) (#87 r8 review); the plan keeps no ELSE.
+      const explicit = expression.otherwise !== undefined;
       const otherwise =
         expression.otherwise === undefined
-          ? null
+          ? lowerLiteral({ kind: "literal", value: null })
           : lowerExpression(expression.otherwise, scope, state);
-      // PostgreSQL resolves the ELSE result first (transformCaseExpr), then the THEN results.
-      const unified = unify(otherwise === null ? thens : [otherwise, ...thens], state, "CASE");
-      const ordered = unified.values;
-      const [resolvedElse] = ordered;
-      const results =
-        otherwise === null || resolvedElse === undefined
-          ? ordered
-          : [...ordered.slice(1), resolvedElse];
-      const values = otherwise === null ? results : results.slice(0, -1);
-      const last = otherwise === null ? null : (results.at(-1) ?? null);
+      const unified = unify([otherwise, ...thens], state, "CASE");
+      const [resolvedElse, ...values] = unified.values;
+      const last = explicit ? (resolvedElse ?? null) : null;
+      const results = last === null ? values : [...values, last];
       // The common type, not a result's: a numeric(4,2) result beside a numeric one is no cast,
       // so its own type keeps the modifier that the CASE's values do not all have.
       const type = unified.type;

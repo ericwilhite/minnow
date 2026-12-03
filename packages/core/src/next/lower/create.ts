@@ -625,9 +625,10 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
  * commit recorded, never from today's catalog (where a CREATE TABLE AS's target now exists, or a
  * column the statement named may be gone). Null when the text does not parse.
  *
- * - `returnsRows`: the statement returns rows (a query, or a modify with RETURNING). The ledger
- *   keeps no rows, so such a replay answers that its rows were lost; any other statement answers
- *   its tag (#87 r6 review: a prepared CREATE TABLE replayed as \"its returned rows were lost\").
+ * - `returnsRows`: the statement returns rows (a query, SHOW, or a modify with RETURNING). The
+ *   ledger keeps no rows, so such a replay answers that its rows were lost; any other statement
+ *   answers its tag (#87 r6 review: a prepared CREATE TABLE replayed as \"its returned rows were
+ *   lost\"; #87 r8 review: a SHOW that no longer planned replayed `SHOW 0` with no rows).
  * - A CREATE TABLE AS answers `SELECT n` when it copied n rows into its target, `CREATE TABLE AS`
  *   when it copied none (WITH NO DATA, or IF NOT EXISTS over an existing relation).
  */
@@ -667,7 +668,10 @@ export function replaySummary(
   return {
     command: statementClass.command,
     rowCount: null,
-    returnsRows: statementClass.kind === "query" || (statementClass.kind === "modify" && returning),
+    returnsRows:
+      statementClass.kind === "query" ||
+      statementClass.command === "SHOW" ||
+      (statementClass.kind === "modify" && returning),
     createTableAs: false,
   };
 }

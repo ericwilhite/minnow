@@ -12902,6 +12902,25 @@ export const CTAS_WRITER_TURN_REACH = [
   "reopened",
 ] as const;
 
+/** next/testing/common-type-modifier-pglite.test.ts (#87 r9 ruling 1). */
+export const COMMON_TYPE_MODIFIER_REACH = [
+  "CASE",
+  "CASE without ELSE",
+  "CASE of the column alone",
+  "COALESCE",
+  "UNION",
+  "query",
+  "view",
+  "CREATE TABLE AS",
+  "a value wider than the column",
+  "numeric beside $1",
+  "numeric beside literal",
+  "numeric beside NULL",
+  "char beside a value, refused",
+  "char beside NULL",
+  "varchar beside a value or NULL",
+] as const;
+
 /**
  * CREATE TABLE AS through the owner against PostgreSQL (next/testing/ctas-pglite.test.ts): each
  * transaction mode, data clause, existing target and fault reached with an outcome compared.

@@ -29,6 +29,8 @@ import type { Execution, PreparedPlan } from "../exec/executor.js";
 import type { PhysicalPlan } from "../ir/ir.js";
 import { PLANNING_ERROR_IN_ABORTED_TRANSACTION } from "./divergences.js";
 import { setup } from "./live-runtime.test-support.js";
+import { MinnowDatabase } from "../owner/database.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 
 // The one divergence the outcome comparison maps (see its use below).
 void PLANNING_ERROR_IN_ABORTED_TRANSACTION;
@@ -537,3 +539,52 @@ const PINNED: Case[] = [
   { ...BASE, mode: "savepoint", fault: "startup refusal" },
   { ...BASE, fault: "startup refusal" },
 ];
+
+it("CREATE TABLE AS with data creates and fills its table through the composed owner and the public database", async () => {
+  // L-C (2026-12-03), on main: through the composed owner and `MinnowDatabase.open`, both
+  // shapes failed with 42P01 ("relation c does not exist") and created nothing. Law: PostgreSQL
+  // 18 CREATE TABLE AS creates the table with the query's columns and rows (PGlite).
+  const shapes = [
+    ["c", "CREATE TABLE c AS SELECT id, v FROM src"],
+    ["d", "CREATE TABLE d AS SELECT 1 AS a"],
+  ] as const;
+  const source = ["CREATE TABLE src (id INT, v TEXT)", "INSERT INTO src VALUES (1, 'a'), (2, 'b')"];
+  const read = (table: string) => `SELECT * FROM ${table} ORDER BY 1`;
+  const pg = new PGlite();
+  const expected: string[] = [];
+  try {
+    for (const sql of source) await pg.exec(sql);
+    for (const [table, sql] of shapes) {
+      await pg.exec(sql);
+      const r = await pg.query<Record<string, unknown>>(read(table), [], { rowMode: "array" });
+      expected.push(JSON.stringify(r.rows));
+    }
+  } finally {
+    await pg.close();
+  }
+  const composed = await setup();
+  try {
+    for (const sql of source) await composed.client.query(sql);
+    for (const [at, [table, sql]] of shapes.entries()) {
+      await composed.client.query(sql);
+      const rows = (await composed.client.query(read(table))).rows();
+      expect(JSON.stringify(rows), `${sql}, composed owner`).toBe(expected[at]);
+    }
+  } finally {
+    await composed.close();
+  }
+  const db = await MinnowDatabase.open({
+    backend: new MemoryBackend(),
+    memoryLimitBytes: 32 * MiB,
+  });
+  try {
+    for (const sql of source) await db.execute(sql);
+    for (const [at, [table, sql]] of shapes.entries()) {
+      await db.execute(sql);
+      const rows = (await db.query(read(table))).tuples();
+      expect(JSON.stringify(rows), `${sql}, public database`).toBe(expected[at]);
+    }
+  } finally {
+    await db.close();
+  }
+});
