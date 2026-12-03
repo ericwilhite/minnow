@@ -95,7 +95,10 @@ that fails (a durability wait after a write-path failure, a failed post) cancels
 run's result before it awaits the run's `done`, so a producer waiting for window credit ends and
 the run retires; the client gets the stream's error (the run's own, when the run failed by itself).
 A snapshot import's drain also waits for every cancelled run's `cleaned` on the connections it
-keeps open before it admits the import. The cohort launcher installs its work fence before synchronous planning/admission,
+keeps open before it admits the import, its own included; it never waits for its own
+connection's drain, which ends only after the import request has, so an import whose connection
+ends while it waits fails and lets the owner close. A failed stream inside a transaction aborts
+it (25P02 for the next statement; COMMIT rolls back). The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.

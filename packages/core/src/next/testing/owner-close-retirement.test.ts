@@ -1,24 +1,28 @@
 /**
  * An owner's close resolves only once every statement it ran has given its resources back and
  * ended its reads. A client query suspended while its scan streams a recent 1 MiB value, when the
- * owner closes (or the client closes first): the connection's drain waited for the run's
- * delivery, not its retirement (`run.cleaned`, `Execution.settled()`), so the close resolved with
- * the scan's grant still holding 25,765,932 B (25,917,768 B in all). A modification's source scan
- * held mid value load: its run had no `cleaned` at all (owner/compose.ts), and a trigger-firing
- * statement's input registered its read on a signal nothing awaited (owner/native-input.ts), so
- * the close resolved while the read still ran. After a write-path failure (the device gone), a
- * strict statement's durability wait rejects: its stream ended without cancelling the rest of the
- * run's result, so the run never retired and the owner's close, which waits for it, never
- * resolved (main closed and left the result's 1,048,576 B charged). When the rest of that result
- * was larger than its window, the stream awaited the run's end before cancelling it, and the run
- * waited for window credit nobody gave: the statement never answered and kept its window until
- * the connection ended. A snapshot import (a close of the old store) was admitted while a
- * statement it cancelled was still reading. Law: once close() resolves, owner or client, every
+ * owner closes (or the client closes first): the connection's drain waited for the run's delivery,
+ * not its retirement (`run.cleaned`, `Execution.settled()`), so the close resolved with the scan's
+ * grant still holding 25,765,932 B (25,917,768 B in all). A modification's source scan held mid
+ * value load: its run had no `cleaned` at all (owner/compose.ts), and a trigger-firing statement's
+ * input registered its read on a signal nothing awaited (owner/native-input.ts), so the close
+ * resolved while the read still ran. After a write-path failure (the device gone), a strict
+ * statement's durability wait rejects: its stream ended without cancelling the rest of the run's
+ * result, so the run never retired and the owner's close, which waits for it, never resolved (main
+ * closed and left the result's 1,048,576 B charged). When the rest of that result was larger than
+ * its window, the stream awaited the run's end before cancelling it, and the run waited for window
+ * credit nobody gave: the statement never answered and kept its window until the connection ended.
+ * A snapshot import (a close of the old store) was admitted while a statement it cancelled was
+ * still reading. An import waiting for such a read, or for another client's commit in flight, when
+ * its own connection ended (the owner or the importer's client closed) then waited for that
+ * connection's drain, which ends only after the import: the owner's close never resolved, and
+ * every other client's request was refused. Law: once close() resolves, owner or client, every
  * grant is closed, the governor holds nothing, and no read a statement started is still running
- * (owner/server.ts `isDrained`); the close resolves; a statement that fails answers with its
- * error and gives its memory back as it ends; an import replaces the store only once no read a
- * statement started on it is running. Every wait here has a deadline asserted, never the test's
- * timeout.
+ * (owner/server.ts `isDrained`); the close resolves; a statement that fails answers with its error
+ * and gives its memory back as it ends; an import replaces the store only once no read a statement
+ * started on it is running, and an import whose connection ends ends with it (a statement inside a
+ * transaction that fails this way aborts the transaction: 25P02, then COMMIT rolls back). Every
+ * wait here has a deadline asserted, never the test's timeout.
  */
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { Governor, type Grant } from "../memory/governor.js";
@@ -34,11 +38,19 @@ import { FileStoreSession } from "../storage/file-store.js";
 import { Harness, autocommit, batch, ints, texts } from "../write/test-support.js";
 
 const held = new Map<Grant, number>();
+/** The case each grant was first charged in. */
+const chargedIn = new WeakMap<Grant, number>();
+let currentCase = 0;
 Governor.observeHoldings = (grant, delta) => {
+  if (!chargedIn.has(grant)) chargedIn.set(grant, currentCase);
+  // A failed case's abandoned close can still release its grants during a later case.
+  if (chargedIn.get(grant) !== currentCase) return;
   held.set(grant, (held.get(grant) ?? 0) + delta);
 };
-// Each case sees only its own grants: one a failed case leaked cannot fail the next.
+// Each case sees only its own grants: one a failed case leaked cannot fail the next, and its
+// late releases cannot show in the next case as negative holdings.
 beforeEach(() => {
+  currentCase++;
   held.clear();
 });
 afterAll(() => {
@@ -175,12 +187,44 @@ async function expectWriteFailure(statement: Promise<unknown>, what: string): Pr
   expect(text).toContain("close and reopen the database");
 }
 
+/** A failed statement aborted its read-only transaction (session 1), as any error inside a
+ * transaction does in PostgreSQL: the next statement fails with 25P02, and COMMIT rolls back. */
+async function expectAborted(client: ProtocolClient): Promise<void> {
+  expect(
+    await answer(client.query("SELECT 1", [], { session: 1 })),
+    "the next statement",
+  ).toContain("InFailedTransactionError");
+  const commit = client.commit(1);
+  expect(await answer(commit), "COMMIT answered").toBe("ok");
+  expect((await commit).summary.command, "COMMIT of an aborted transaction").toBe("ROLLBACK");
+}
+
 /** The device goes away: every log append fails from now on, so the next commit fails the write
  * path (`WritePathFailedError`) and every later durability wait rejects. */
 function loseDevice(): void {
   vi.spyOn(FileStoreSession.prototype, "appendLog").mockImplementation(() =>
     Promise.reject(new Error("the device is gone")),
   );
+}
+
+/** Holds the next log append (a commit's durability, past its commit point) until `release`. */
+function holdAppend(): Hold {
+  const original = Object.getOwnPropertyDescriptor(FileStoreSession.prototype, "appendLog")
+    ?.value as (this: FileStoreSession, ...args: unknown[]) => Promise<unknown>;
+  const hold = gate();
+  let hit = false;
+  vi.spyOn(FileStoreSession.prototype, "appendLog").mockImplementation(async function (
+    this: FileStoreSession,
+    ...args: unknown[]
+  ) {
+    if (!hit) {
+      hit = true;
+      hold.reach();
+      await hold.wait;
+    }
+    return original.apply(this, args);
+  } as never);
+  return hold;
 }
 
 interface Case {
@@ -310,6 +354,7 @@ it.each(cases)(
           "the failed commit",
         );
         await expectWriteFailure(client.query(c.sql, [], { session: 1 }), "the failed query");
+        await expectAborted(client);
       } else {
         hold = c.mode === "recent" ? holdStream() : holdValueLoad();
         const query = client.query(c.sql, [], c.mode === "stored" ? {} : { session: 1 });
@@ -327,6 +372,7 @@ it.each(cases)(
           hold.release();
           hold = null;
           await expectWriteFailure(query, "the failed query");
+          await expectAborted(client);
         }
       }
       // A failed statement gives its memory back as its run ends, not when its connection does.
@@ -364,114 +410,190 @@ it.each(cases)(
     } finally {
       hold?.release();
       vi.restoreAllMocks();
-      if (close === null) {
-        client.close();
-        await engine.close();
-        await h.close();
-      } else await within(close, 0);
+      // Bounded: a close that hangs here would report the test's timeout, not the failure.
+      if (close === null)
+        await within(
+          (async () => {
+            client.close();
+            await engine.close();
+            await h.close();
+          })(),
+          CLOSE_DEADLINE_MS,
+        );
+      else await within(close, 0);
     }
   },
 );
 
 // A snapshot import replaces the store: a close of the old one. It cancels every statement on the
-// connections it keeps open, and must not be admitted while a cancelled statement still reads.
-it("a snapshot import is admitted only once a query it cancelled has stopped reading", async () => {
-  let publish = (): void => undefined;
-  const flushes = new Promise<void>((resolve) => {
-    publish = resolve;
-  });
-  const h = new Harness("strict", "memory", 1, undefined, { beforeFlushPublish: () => flushes });
-  Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
-  await h.open();
-  const engine = composeEngine({
-    planner: createLowerer(),
-    writePath: h.path,
-    governor: h.governor,
-    spill: new MemorySpillService(),
-    reads: chunkReads,
-  });
-  let readHeld = false;
-  const imports: Array<{ readHeld: boolean; holdings: Record<string, number> }> = [];
-  // Stands in for the native import: records when the store would be replaced.
-  const snapshots: OwnerSnapshotOperations = {
-    governor: h.governor,
-    exportMinimumBytes: 0,
-    export: () => Promise.reject(new Error("no export here")),
-    importGrants: [],
-    async import(source) {
-      imports.push({ readHeld, holdings: queryHoldings() });
-      for await (const chunk of source) void chunk;
-    },
-  };
-  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test", snapshots });
-  const reader = new ProtocolClient(),
-    importer = new ProtocolClient();
-  const a = new MessageChannel(),
-    b = new MessageChannel();
-  server.accept(a.port1);
-  server.accept(b.port1);
-  await reader.connect(a.port2);
-  await importer.connect(b.port2);
-  let hold: Hold | null = null,
-    close: Promise<void> | null = null;
-  try {
-    await reader.query("CREATE TABLE t (k int, v text)");
-    const table = h.path.catalog.tables.find((def) => def.name === "t");
-    if (table === undefined) throw new Error("table t missing");
-    for (const [k, v] of [
-      [1, "x".repeat(1 << 20)],
-      [2, "y"],
-    ] as const)
-      await autocommit(h.path, (statement) =>
-        statement.table(table.id).insert(batch(ints([k]), texts([v])), null),
-      );
-    await reader.begin(1, true);
-    await reader.query("SELECT k FROM t", [], { session: 1 });
-    publish();
-    await h.path.quiesce();
-    hold = holdStream();
-    const query = reader.query(SELECT, [], { session: 1 });
-    query.catch(() => undefined);
-    expect(await reachedBefore(hold, query), "the hold was reached before the query ended").toBe(
-      true,
-    );
-    readHeld = true;
-    const open = importer.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
-    open.catch(() => undefined);
-    await turns(64);
-    expect(imports, "imports admitted while the cancelled query reads").toEqual([]);
-    readHeld = false;
-    hold.release();
-    hold = null;
-    expect(await within(open, CLOSE_DEADLINE_MS), "the import opened").toBe(true);
-    const { value: id } = await open;
-    if (typeof id !== "string") throw new TypeError("An import handle is a string");
-    expect(imports).toEqual([{ readHeld: false, holdings: {} }]);
-    const abort = importer.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise;
-    expect(await within(abort, CLOSE_DEADLINE_MS), "the import aborted").toBe(true);
-    let usedAtClose: number | null = null;
-    close = (async () => {
-      reader.close();
-      importer.close();
-      const stop = server.quiesce("closing");
-      await stop.drained;
-      stop.finish();
-      for (const port of [a.port1, a.port2, b.port1, b.port2]) port.close();
-      await engine.close();
-      await h.close();
-      usedAtClose = h.governor.usedBytes;
-    })();
-    void close.catch(() => undefined);
-    expect(await within(close, CLOSE_DEADLINE_MS), "the owner's close resolved").toBe(true);
-    expect(usedAtClose, "held once the owner closed").toBe(0);
-  } finally {
-    hold?.release();
-    vi.restoreAllMocks();
-    if (close === null) {
-      reader.close();
-      importer.close();
-      await engine.close();
-      await h.close();
-    } else await within(close, 0);
+// connections it keeps open, its own included, and must not be admitted while a cancelled
+// statement still reads or a commit is still in flight. If its own connection ends while it waits
+// (the owner closes, or the importer's client does), the import ends with it: its connection is
+// drained only once the import request has ended, so the import must not wait for that drain.
+interface ImportCase {
+  /** What the import waits for, and on whose connection. */
+  readonly name: string;
+  /** A statement's cancelled read, held mid-stream, or another client's commit, held in its log
+   * append. */
+  readonly waits: "read" | "commit";
+  readonly reader: "reader" | "importer";
+  /** Who closes while the import waits: nobody (the import then opens and is aborted). */
+  readonly closer: "nobody" | "owner" | "importer's client";
+}
+
+const importCases: readonly ImportCase[] = [
+  { name: "another connection's read", waits: "read", reader: "reader", closer: "nobody" },
+  { name: "the importer's own read", waits: "read", reader: "importer", closer: "nobody" },
+  { name: "another connection's read", waits: "read", reader: "reader", closer: "owner" },
+  {
+    name: "another connection's read",
+    waits: "read",
+    reader: "reader",
+    closer: "importer's client",
+  },
+  { name: "the importer's own read", waits: "read", reader: "importer", closer: "owner" },
+  { name: "a commit in flight", waits: "commit", reader: "reader", closer: "owner" },
+];
+
+/** Whether a new client's `SELECT 1` is answered within the deadline: "ok", or the last answer
+ * (null for none). A client that connects while a replacement is still ending is ended with the
+ * replacement's connections, so each attempt is a new client. */
+async function served(server: OwnerServer): Promise<string | null> {
+  const end = Date.now() + CLOSE_DEADLINE_MS;
+  for (;;) {
+    const client = new ProtocolClient();
+    const { port1, port2 } = new MessageChannel();
+    server.accept(port1);
+    let last = await answer(client.connect(port2));
+    if (last === "ok") last = await answer(client.query("SELECT 1"));
+    client.close();
+    port1.close();
+    port2.close();
+    if (last === "ok" || Date.now() >= end) return last;
+    await new Promise((resolve) => setTimeout(resolve, 5));
   }
-});
+}
+
+it.each(importCases)(
+  "an import waiting for $name ($closer closing) is never admitted while it runs; the owner's close resolves",
+  async (c) => {
+    let publish = (): void => undefined;
+    const flushes = new Promise<void>((resolve) => {
+      publish = resolve;
+    });
+    const h = new Harness("strict", "memory", 1, undefined, { beforeFlushPublish: () => flushes });
+    Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+    await h.open();
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: h.path,
+      governor: h.governor,
+      spill: new MemorySpillService(),
+      reads: chunkReads,
+    });
+    let waiting = false;
+    const imports: Array<{ waiting: boolean; holdings: Record<string, number> }> = [];
+    // Stands in for the native import: records when the store would be replaced.
+    const snapshots: OwnerSnapshotOperations = {
+      governor: h.governor,
+      exportMinimumBytes: 0,
+      export: () => Promise.reject(new Error("no export here")),
+      importGrants: [],
+      async import(source) {
+        imports.push({ waiting, holdings: queryHoldings() });
+        for await (const chunk of source) void chunk;
+      },
+    };
+    const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test", snapshots });
+    const reader = new ProtocolClient(),
+      importer = new ProtocolClient();
+    const a = new MessageChannel(),
+      b = new MessageChannel();
+    server.accept(a.port1);
+    server.accept(b.port1);
+    await reader.connect(a.port2);
+    await importer.connect(b.port2);
+    const holder = c.reader === "importer" ? importer : reader;
+    let hold: Hold | null = null,
+      close: Promise<void> | null = null,
+      usedAtClose: number | null = null;
+    const closeOwner = (): Promise<void> => {
+      const closing = (async () => {
+        reader.close();
+        importer.close();
+        const stop = server.quiesce("closing");
+        await stop.drained;
+        stop.finish();
+        for (const port of [a.port1, a.port2, b.port1, b.port2]) port.close();
+        await engine.close();
+        await h.close();
+        usedAtClose = h.governor.usedBytes;
+      })();
+      void closing.catch(() => undefined);
+      return closing;
+    };
+    try {
+      await reader.query("CREATE TABLE t (k int, v text)");
+      const table = h.path.catalog.tables.find((def) => def.name === "t");
+      if (table === undefined) throw new Error("table t missing");
+      for (const [k, v] of [
+        [1, "x".repeat(1 << 20)],
+        [2, "y"],
+      ] as const)
+        await autocommit(h.path, (statement) =>
+          statement.table(table.id).insert(batch(ints([k]), texts([v])), null),
+        );
+      if (c.waits === "read") {
+        await holder.begin(1, true);
+        await holder.query("SELECT k FROM t", [], { session: 1 });
+      }
+      publish();
+      await h.path.quiesce();
+      let statement: Promise<unknown>;
+      if (c.waits === "read") {
+        hold = holdStream();
+        statement = holder.query(SELECT, [], { session: 1 });
+      } else {
+        hold = holdAppend();
+        statement = reader.query("INSERT INTO t VALUES (3, 'z')");
+      }
+      statement.catch(() => undefined);
+      expect(
+        await reachedBefore(hold, statement),
+        "the hold was reached before the statement ended",
+      ).toBe(true);
+      waiting = true;
+      const open = importer.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+      open.catch(() => undefined);
+      await turns(64);
+      expect(imports, "imports admitted while what the import waits for runs").toEqual([]);
+      if (c.closer === "owner") close = closeOwner();
+      else if (c.closer === "importer's client") importer.close();
+      await turns(32);
+      expect(usedAtClose, "closed while the import still waited").toBe(null);
+      waiting = false;
+      hold.release();
+      hold = null;
+      if (c.closer === "nobody") {
+        expect(await within(open, CLOSE_DEADLINE_MS), "the import opened").toBe(true);
+        const { value: id } = await open;
+        if (typeof id !== "string") throw new TypeError("An import handle is a string");
+        expect(imports).toEqual([{ waiting: false, holdings: {} }]);
+        const abort = importer.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise;
+        expect(await within(abort, CLOSE_DEADLINE_MS), "the import aborted").toBe(true);
+      } else if (c.closer === "importer's client")
+        // The import ended with its connection: the database serves everyone else again.
+        expect(await served(server), "a new client's query").toBe("ok");
+      close ??= closeOwner();
+      expect(await within(close, CLOSE_DEADLINE_MS), "the owner's close resolved").toBe(true);
+      expect(usedAtClose, "held once the owner closed").toBe(0);
+      if (c.closer !== "nobody")
+        expect(imports, "imports admitted after the importer's connection ended").toEqual([]);
+    } finally {
+      hold?.release();
+      vi.restoreAllMocks();
+      // Bounded: a close that hangs here would report the test's timeout, not the failure.
+      await within(close ?? closeOwner(), close === null ? CLOSE_DEADLINE_MS : 0);
+    }
+  },
+);

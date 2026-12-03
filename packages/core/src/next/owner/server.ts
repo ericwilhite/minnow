@@ -285,7 +285,11 @@ export class OwnerServer {
     );
     // Disconnected clients can still own started native cleanup after their request
     // has settled. Never close/reuse the native path or scratch beneath that work.
-    await Promise.all([...this.#draining].map((other) => other.drained()));
+    // Not the importer's own connection: it is drained only once this request has ended, so
+    // waiting for it would wait for itself (its runs' cleanup was awaited by its drain above).
+    await Promise.all(
+      [...this.#draining].filter((other) => other !== connection).map((other) => other.drained()),
+    );
     // Live sessions are outside ordinary request slots. Drain their native cleanup and
     // detach the old feed before import admission, path close or scratch reuse.
     await this.#engine.retireLive?.();
