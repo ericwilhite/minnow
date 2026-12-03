@@ -169,9 +169,10 @@ describe("resendable requests", () => {
       ["BEGIN", "begin"],
       ["  begin;", "begin"],
       ["-- note\nCOMMIT", "commit"],
-      // Bracketed comments do not nest: the first `*/` ends it, and `c` is not a statement.
-      ["/* a /* nested */ c */ rollback", "other"],
-      ["/* a /* b */ rollback", "rollback"],
+      // Bracketed comments nest, as in the front end: the second `*/` ends this one.
+      ["/* a /* nested */ c */ rollback", "rollback"],
+      // The front end refuses this one as unterminated.
+      ["/* a /* b */ rollback", "unknown"],
       ["START TRANSACTION", "begin"],
       ["end", "commit"],
       ["SAVEPOINT a", "savepoint"],

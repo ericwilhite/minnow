@@ -163,9 +163,11 @@ function scan(text: string): Token[] | null {
       continue;
     }
     const start = index;
+    // A line comment ends at a line feed or a carriage return, as PostgreSQL's scanner ends it.
     if (code === 45 && text.charCodeAt(index + 1) === 45) {
-      const newline = text.indexOf("\n", index);
-      index = newline === -1 ? length : newline + 1;
+      index += 2;
+      while (index < length && text.charCodeAt(index) !== 10 && text.charCodeAt(index) !== 13)
+        index += 1;
       continue;
     }
     if (code === 47 && text.charCodeAt(index + 1) === 42) {

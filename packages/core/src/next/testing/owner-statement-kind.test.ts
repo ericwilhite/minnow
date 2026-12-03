@@ -2,9 +2,9 @@
  * The client's statement classifier (owner/sequence.ts `classifyStatementText`) against its
  * authority, the front end itself (engine/query.ts `compileStatement`), on generated spellings:
  * every transaction-control form the front end accepts, savepoints, reads and writes whose
- * literals hide `;` and keywords, in random letter case, with quoted keywords, comments (including
- * a bracketed comment that opens another, which the front end does not nest), and trailing or
- * extra statements.
+ * literals hide `;` and keywords, in random letter case, with quoted keywords, comments (a line
+ * comment ended by a carriage return; bracketed comments nested, as the front end nests them, and
+ * one left open, which it refuses), and trailing or extra statements.
  *
  * Law: when the front end compiles the text, the classifier gives the same kind (its transaction
  * action, or `other`). Text with a statement separator besides one trailing `;` is `unknown`
@@ -66,7 +66,9 @@ const SEPARATORS = [
   "/*;*/",
   " /* COMMIT; BEGIN */ ",
   " -- BEGIN; COMMIT\n",
+  " -- BEGIN; COMMIT\r",
   " /* a /* b */ ",
+  " /* a /* COMMIT; */ BEGIN */ ",
 ] as const;
 
 const KEYWORDS = new Set([
@@ -165,6 +167,10 @@ describe("classifyStatementText against the front end", () => {
           return;
         }
         reach.reach(`compiled ${expected === "unknown" ? "other" : expected}`);
+        if (sql.includes("COMMIT\r"))
+          reach.reach("compiled past a line comment ended by a carriage return");
+        if (sql.includes("/* COMMIT; */ BEGIN */"))
+          reach.reach("compiled past a nested comment that hides a keyword");
         expect(kind, sql).toBe(expected);
       }),
       { seed, numRuns: 3_000 },
@@ -178,7 +184,10 @@ describe("classifyStatementText against the front end", () => {
       ["  begin work ;", "begin"],
       ["/* x */ Start Transaction Read Only", "begin"],
       ['-- lead\n"BEGIN"', "begin"],
-      ["/* a /* b */ COMMIT", "commit"],
+      // Bracketed comments nest: the front end refuses this one as unterminated.
+      ["/* a /* b */ COMMIT", "unknown"],
+      ["/* a /* b */ COMMIT */ SELECT 1", "other"],
+      ["-- lead\rCOMMIT", "commit"],
       ["end", "commit"],
       ["Abort", "rollback"],
       ["ROLLBACK TO SAVEPOINT a", "savepoint"],

@@ -93,6 +93,8 @@ describe("parameterize: what is lifted", () => {
       placeholders: 2,
       values: [5],
     });
+    // A line comment ends at a carriage return, as PostgreSQL's scanner ends it.
+    expect(parameterize("SELECT name FROM customers -- note\rWHERE id = 5")?.values).toEqual([5]);
     // Assignments stay: `SET tier = 2` is a cast of the literal, not a comparison.
     expect(
       parameterize("UPDATE customers SET tier = 2 WHERE id = 3 RETURNING name")?.values,

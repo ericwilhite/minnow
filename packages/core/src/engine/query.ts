@@ -16457,9 +16457,11 @@ function tokenize(sql: string): Token[] {
     }
     const pair = sql.slice(index, index + 2);
     if (pair === "--") {
-      // E161: a simple comment runs to the end of the line.
-      const newline = sql.indexOf("\n", index);
-      index = newline === -1 ? sql.length : newline + 1;
+      // E161: a simple comment runs to the end of the line, which PostgreSQL's scanner ends at a
+      // line feed or a carriage return (scan.l `newline [\n\r]`).
+      let end = index + 2;
+      while (end < sql.length && sql[end] !== "\n" && sql[end] !== "\r") end += 1;
+      index = Math.min(end + 1, sql.length);
       continue;
     }
     if (pair === "/*") {
