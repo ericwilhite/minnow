@@ -197,8 +197,9 @@ export const INT64_MIN = -(2n ** 63n);
 export const INT64_MAX = 2n ** 63n - 1n;
 /** C's isspace (PostgreSQL's input functions skip these around a value). */
 const SPACE = "[ \\t\\n\\v\\f\\r]*";
+const DIGITS = "\\d(?:_?\\d)*";
 const NUMERIC_TEXT = new RegExp(
-  `^${SPACE}([+-]?)(?:0([xob])((?:_?[0-9a-f])+)|((?:\\d(?:_?\\d)*(?:\\.(?:\\d(?:_?\\d)*)?)?|\\.\\d(?:_?\\d)*)(?:e[+-]?\\d(?:_?\\d)*)?)|(nan|infinity|inf))${SPACE}$`,
+  `^${SPACE}([+-]?)(?:0([xob])((?:_?[0-9a-f])+)|(?:(${DIGITS})(?:\\.(${DIGITS})?)?|\\.(${DIGITS}))(?:e([+-]?${DIGITS}))?|(nan|infinity|inf))${SPACE}$`,
   "iu",
 );
 const RADIX_DIGITS = { x: /^[0-9a-f]+$/iu, o: /^[0-7]+$/u, b: /^[01]+$/u } as const;
@@ -257,27 +258,84 @@ export function integerInput(text: string, bits: 16 | 32 | 64): bigint | "22P02"
   return negative ? -value : value;
 }
 
+/** The common spelling, a sign, digits, a point and an exponent with nothing around them: a
+ * subset of NUMERIC_TEXT, read without its underscores, spaces and other forms. */
+const PLAIN_DECIMAL = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/u;
+/** Digits without their underscores. */
+const plain = (digits: string | undefined) =>
+  digits === undefined ? "" : digits.includes("_") ? digits.replaceAll("_", "") : digits;
+
+/** A finite NUMERIC value: `coefficient × 10^−scale`, `scale` its display scale (dscale). */
+export interface NumericValue {
+  readonly coefficient: bigint;
+  readonly scale: number;
+}
+
 /**
- * NUMERIC's input (PostgreSQL 16+'s numeric_in, numeric.c) as plain decimal text: `NaN` (no
- * sign), `Infinity` or `-Infinity` (also spelled inf, any case), or a sign, digits, a point
- * and an exponent with the underscores dropped, a 0x, 0o or 0b integer in decimal. Null when
- * numeric_in refuses the syntax (22P02); its range (22003) is the caller's.
+ * NUMERIC's input (PostgreSQL 16+'s numeric_in, numeric.c): `NaN` (no sign), `Infinity` or
+ * `-Infinity` (also spelled inf, any case), or a sign, digits, a point and an exponent, with an
+ * underscore between digits, or a 0x, 0o or 0b integer, between C spaces. Its value, or the code
+ * numeric_in refuses it with: 22P02 for the syntax; 22003 "value overflows numeric format" for an
+ * exponent past INT32_MAX / 2 (set_var_from_str), a display scale past 16,383, or a nonzero value
+ * with more than 131,072 digits before the point (make_result's int16 weight). A zero takes any
+ * exponent. Constants (lower/coerce.ts) and parameters (exec/parameters.ts) alike.
+ *
+ * Limit: numeric_in reports an exponent past INT32_MAX / 2 while it scans, so `1e1073741824x` is
+ * 22003 there and 22P02 here.
  */
-export function numericInput(text: string): string | null {
+export function numericInput(
+  text: string,
+): NumericValue | "NaN" | "Infinity" | "-Infinity" | "22P02" | "22003" {
+  const simple = PLAIN_DECIMAL.exec(text);
+  if (simple !== null && (simple[2] !== "" || (simple[3] ?? "") !== ""))
+    return decimalValue(
+      simple[1] === "-",
+      simple[2] ?? "",
+      simple[3] ?? "",
+      simple[4] === undefined ? 0 : Number(simple[4]),
+    );
   const match = NUMERIC_TEXT.exec(text);
-  if (match === null) return null;
-  const [, sign = "", prefix, radixDigits, decimal, special] = match;
+  if (match === null) return "22P02";
+  const [, sign = "", prefix, radixDigits, whole, point, fractionOnly, exponentText, special] =
+    match;
+  const negative = sign === "-";
   if (special !== undefined) {
-    if (special.toLowerCase() === "nan") return sign === "" ? "NaN" : null;
-    return sign === "-" ? "-Infinity" : "Infinity";
+    if (special.toLowerCase() === "nan") return sign === "" ? "NaN" : "22P02";
+    return negative ? "-Infinity" : "Infinity";
   }
-  if (prefix === undefined) return `${sign}${(decimal ?? "").replaceAll("_", "")}`;
-  const value = radixValue(prefix, radixDigits ?? "");
-  return value === null ? null : `${sign === "-" ? "-" : ""}${String(value)}`;
+  if (prefix !== undefined) {
+    const value = radixValue(prefix, radixDigits ?? "");
+    if (value === null) return "22P02";
+    if (String(value).length > NUMERIC_MAX_WEIGHT_DIGITS) return "22003";
+    return { coefficient: negative ? -value : value, scale: 0 };
+  }
+  const exponent = exponentText === undefined ? 0 : Number(plain(exponentText));
+  return decimalValue(negative, plain(whole), plain(point ?? fractionOnly), exponent);
+}
+
+/** `±integral.fraction × 10^exponent` (decimal digits), or 22003 past numeric_in's range. */
+function decimalValue(
+  negative: boolean,
+  integral: string,
+  fraction: string,
+  exponent: number,
+): NumericValue | "22003" {
+  if (Math.abs(exponent) > INT32_MAX >>> 1) return "22003";
+  const digits = integral + fraction;
+  const scale = Math.max(0, fraction.length - exponent);
+  if (scale > NUMERIC_MAX_SCALE) return "22003";
+  const first = digits.search(/[1-9]/u);
+  if (first === -1) return { coefficient: 0n, scale };
+  // The first nonzero digit's power of ten: a weight past 32,767 base-10,000 digits overflows.
+  if (integral.length - first + exponent > NUMERIC_MAX_WEIGHT_DIGITS) return "22003";
+  let coefficient = BigInt(digits);
+  if (exponent > fraction.length) coefficient *= 10n ** BigInt(exponent - fraction.length);
+  return { coefficient: negative ? -coefficient : coefficient, scale };
 }
 export const MICROS_PER_DAY = 86_400_000_000;
 /** PostgreSQL's NUMERIC limits: 131,072 digits before the point, 16,383 after. */
 export const NUMERIC_MAX_SCALE = 16_383;
+const NUMERIC_MAX_WEIGHT_DIGITS = 131_072;
 /** Current native enum sort keys store a two-byte declaration rank. */
 export const ENUM_LABEL_LIMIT = CATALOG_NATIVE_GRAMMAR.maximumEnumLabels;
 export const ENUM_LABEL_BYTES = CATALOG_NATIVE_GRAMMAR.maximumEnumLabelBytes;

@@ -37,10 +37,19 @@ interface Recorded {
   readonly message?: string;
 }
 
+/** A recorded parameter: `{ bigint: "5" }` and `{ number: "NaN" }` stand for a JS bigint and a
+ * non-finite number, which JSON cannot hold (node-postgres sent their `String`). */
+function parameter(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  const { bigint, number } = value as { bigint?: string; number?: string };
+  return bigint === undefined ? Number(number) : BigInt(bigint);
+}
+
 /** A value next/ returns, as PostgreSQL's text output reads for the column's type. */
 function same(type: string, value: unknown, text: string): boolean {
   if (type === "real") return Object.is(Math.fround(Number(text)), value);
   if (type === "double precision") return Object.is(Number(text), value);
+  if (type === "boolean") return (value === true ? "t" : "f") === text;
   return String(value) === text;
 }
 
@@ -50,8 +59,9 @@ it("answers every recorded parameter case as PostgreSQL 18.3 does", async () => 
   const wrong: unknown[] = [];
   for (const c of recorded.cases as readonly Recorded[]) {
     try {
-      const result = await db.query(c.sql, c.params as never);
-      const types = result.columns.map((column) => column.sqlType);
+      const result = await db.query(c.sql, c.params.map(parameter) as never);
+      // PostgreSQL names a result column's type without its modifier (numeric(5,2) is numeric).
+      const types = result.columns.map((column) => column.sqlType.replace(/\(.*\)$/u, ""));
       const rows = result.tuples();
       const agrees =
         c.rows !== undefined &&

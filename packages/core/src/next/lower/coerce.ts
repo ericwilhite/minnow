@@ -25,7 +25,6 @@ import {
   integerLiteralValue,
   nullLiteral,
   numericSpecialLiteral,
-  parseDecimalText,
   textLiteral,
 } from "./literals.js";
 
@@ -202,17 +201,17 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
       return literal;
     }
     case "decimal": {
-      // numeric_in's syntax first (22P02), then its value; NaN / Infinity and declared scales go
-      // through the executor's cast.
+      // numeric_in (types.ts `numericInput`); a declared precision and scale is the executor's
+      // cast of that value.
       const input = numericInput(text);
-      if (input === null)
+      if (input === "22P02")
         throw new PlanningError(`invalid input syntax for type numeric: "${text}"`, "22P02");
-      if ((input === "NaN" || input.endsWith("Infinity")) && type.scale === null)
-        return numericSpecialLiteral(input as "NaN" | "Infinity" | "-Infinity", type);
-      const parsed = parseDecimalText(input);
-      if (parsed === null || type.scale !== null)
-        return castTo(textLiteral(input), type, assignment);
-      return decimalLiteral(parsed.coefficient, parsed.scale, type);
+      if (input === "22003") throw new PlanningError("value overflows numeric format", "22003");
+      const value = (of?: PhysicalType) =>
+        typeof input === "string"
+          ? numericSpecialLiteral(input, of)
+          : decimalLiteral(input.coefficient, input.scale, of);
+      return type.scale === null ? value(type) : castTo(value(), type, assignment);
     }
     default:
       return castTo(textLiteral(text), type, assignment);

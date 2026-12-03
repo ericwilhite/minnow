@@ -12,9 +12,16 @@
  * float48pl (the integer takes float8, its category's preferred type), double precision. A
  * placeholder below the highest one a statement names that it never names is 42P18.
  *
- * Declared exception (the accepted forms, exec/executor.ts `ParameterValue`): a JS number that is
+ * Declared exceptions (the accepted forms, exec/executor.ts `ParameterValue`): a JS number that is
  * an unsafe integer and fits a bigint slot is refused (22023), because it was already rounded;
- * PostgreSQL reads its text. Those values are not drawn for bigint slots.
+ * PostgreSQL reads its text. A JS -0 bound to a float slot keeps its sign; PostgreSQL reads "0".
+ * Neither is drawn for those slots.
+ *
+ * Oracle gap: PGlite's strtof (musl) rounds a negative text just past a midpoint between two
+ * subnormal floats toward zero (`-2.1019477e-45` is -1e-45, and just past -2^-150 is refused
+ * 22003), where PostgreSQL's (glibc) rounds it to the nearest float, as next/ does (-3e-45 and
+ * -1e-45). Negative subnormal midpoints are not drawn; parameter-codes-postgres.json holds
+ * PostgreSQL's answers for them.
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
@@ -98,16 +105,66 @@ const agree = (a: Outcome, b: Outcome) =>
       a.values.length === b.values.length &&
       a.values.every((value, k) => Object.is(value, b.values[k]));
 
+/** Spaces around a value: C's isspace, which every input function skips, and non-ASCII spaces
+ * (JS `\s` takes them), which none does. */
+const space = fc.constantFrom("", " ", "  ", "\t", "\n\v", "\f\r", "\u00a0", "\u3000");
+
+/** A float (binary32) as a JS number; the next one up; the exact decimal text of a double. */
+const f32 = new Float32Array(1);
+const f32Bits = new Uint32Array(f32.buffer);
+function nextUp(f: number): number {
+  if (f === 0) return 2 ** -149;
+  f32[0] = f;
+  f32Bits[0] = (f32Bits[0] ?? 0) + (f > 0 ? 1 : -1);
+  return f32[0];
+}
+function exactDecimal(d: number): { digits: bigint; places: number } {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, d);
+  const high = view.getUint32(0);
+  const biased = (high >>> 20) & 0x7ff;
+  let n = (BigInt(high & 0xfffff) << 32n) | BigInt(view.getUint32(4));
+  if (biased !== 0) n |= 1n << 52n;
+  if (d < 0) n = -n;
+  const k = (biased === 0 ? 1 : biased) - 1075;
+  return k >= 0
+    ? { digits: n << BigInt(k), places: 0 }
+    : { digits: n * 5n ** BigInt(-k), places: -k };
+}
+const decimalText = (digits: bigint, places: number) => {
+  const magnitude = (digits < 0n ? -digits : digits).toString().padStart(places + 1, "0");
+  const point = magnitude.length - places;
+  return `${digits < 0n ? "-" : ""}${magnitude.slice(0, point)}${places > 0 ? `.${magnitude.slice(point)}` : ""}`;
+};
+
+/** strtof's one rounding where a double's is not enough: decimal text at the midpoint between two
+ * floats (normal and subnormal), just above it, just below it, and the midpoint as a JS number. */
+const midpoint = fc
+  .tuple(
+    fc.float({ noNaN: true, min: Math.fround(-3e38), max: Math.fround(3e38) }),
+    fc.constantFrom("exact", "above", "below", "number"),
+    fc.integer({ min: 1, max: 30 }),
+  )
+  .filter(([f]) => !(f < 0 && f >= -(2 ** -126)))
+  .map(([f, side, depth]): string | number => {
+    const mid = (f + nextUp(f)) / 2;
+    if (side === "number") return mid;
+    const { digits, places } = exactDecimal(mid);
+    const scale = 10n ** BigInt(depth);
+    const step = side === "exact" ? 0n : side === "above" ? 1n : -1n;
+    return decimalText(digits * scale + step, places + depth);
+  });
+
 /** Text an input function may meet: integers dressed in whitespace, signs and zeros, decimals,
  * exponents past every range, and text no numeric type takes. */
 const text = fc.oneof(
   fc
     .tuple(
-      fc.constantFrom("", " ", "  "),
+      space,
       fc.constantFrom("", "+", "-"),
       fc.constantFrom("", "0", "000"),
       fc.bigInt({ min: 0n, max: 2n ** 70n }),
-      fc.constantFrom("", " "),
+      space,
     )
     .map(([a, sign, zeros, digits, b]) => `${a}${sign}${zeros}${String(digits)}${b}`),
   fc.double({ noNaN: true, noDefaultInfinity: true }).map(String),
@@ -115,6 +172,7 @@ const text = fc.oneof(
     .tuple(fc.integer({ min: 1, max: 9 }), fc.integer({ min: -460, max: 460 }))
     .map(([m, e]) => `${String(m)}e${String(e)}`),
   fc.constantFrom("", "abc", "0x1F", "1_000", "1.", ".5", " ", "--1", "1e", "1.5", "v5"),
+  fc.constantFrom("nan(abc_1)", "nan(\u212a)", "nan(\u017f)", "0e200000", "-0e999999", "1e-16384"),
   fc.constantFrom("NaN", "nan", "Infinity", "-Infinity", "inf", "-inf", "+inf", "infinity"),
   // PostgreSQL 16+'s grammar: a base prefix, underscores (also misplaced), trailing junk after
   // digits that may already overflow.
@@ -142,18 +200,22 @@ const text = fc.oneof(
   },
 );
 const value = fc.oneof(
-  text,
+  { weight: 4, arbitrary: text },
   fc.integer({ min: -(2 ** 40), max: 2 ** 40 }),
   fc.double(),
   fc.constantFrom(32767, 32768, -32769, 2147483647, 2147483648, -2147483649, 2 ** 60),
+  fc.constantFrom(NaN, Infinity, -Infinity),
+  fc.bigInt({ min: -(2n ** 140n), max: 2n ** 140n }),
   fc.boolean(),
 );
-const unsafeBigint = (type: SqlType, v: unknown) =>
-  type === "bigint" &&
-  typeof v === "number" &&
-  Number.isInteger(v) &&
-  !Number.isSafeInteger(v) &&
-  Math.abs(v) < 2 ** 63;
+/** The declared exceptions, not drawn. */
+const declared = (type: SqlType, v: unknown) =>
+  (type === "bigint" &&
+    typeof v === "number" &&
+    Number.isInteger(v) &&
+    !Number.isSafeInteger(v) &&
+    Math.abs(v) < 2 ** 63) ||
+  ((type === "real" || type === "double precision") && Object.is(v, -0));
 
 for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
   it(`binds every generated value to a numeric slot as PostgreSQL does (seed ${String(seed)})`, async () => {
@@ -168,14 +230,22 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
     };
     // A value bound to one slot.
     for (const [type, v] of fc.sample(
-      fc.tuple(fc.constantFrom(...TYPES), value).filter(([type, v]) => !unsafeBigint(type, v)),
+      fc.tuple(fc.constantFrom(...TYPES), value).filter(([type, v]) => !declared(type, v)),
       { seed, numRuns: 320 },
     )) {
       reach.beginHistory();
       const expected = await check(`SELECT $1::${type} AS x`, [v]);
       if ("code" in expected) reach.reach(expected.code === "22P02" ? "22P02" : "22003 or other");
       else if (typeof v === "string") reach.reach("text accepted");
+      else if (typeof v === "bigint" && (type === "real" || type === "double precision"))
+        reach.reach("a bigint bound to a float slot");
+      else if (typeof v === "number" && !Number.isFinite(v) && type === "numeric")
+        reach.reach("NaN or Infinity bound to numeric");
       else reach.reach("number accepted");
+      if (typeof v === "string" && /^[\t\n\v\f\r]/u.test(v) && !("code" in expected))
+        reach.reach("a C space other than ' ' skipped");
+      if (typeof v === "string" && /[\u00a0\u3000]/u.test(v) && "code" in expected)
+        reach.reach("a non-ASCII space refused");
       if (typeof v === "string" && /^[ +-]*0[xob]/iu.test(v) && !("code" in expected))
         reach.reach("a 0x, 0o or 0b integer accepted");
       if (typeof v === "string" && /\d_\d/u.test(v) && !("code" in expected))
@@ -187,6 +257,13 @@ for (const seed of seedsFor("next-parameter-codes", [0x5c01, 0x5c02]))
         expected.code === "22003"
       )
         reach.reach("an overflow before trailing junk");
+    }
+    // A real slot given text or a number at a midpoint between two floats: strtof rounds once.
+    for (const v of fc.sample(midpoint, { seed: seed + 4, numRuns: 80 })) {
+      reach.beginHistory();
+      const expected = await check("SELECT $1::real AS x", [v]);
+      if ("values" in expected && !Object.is(Math.fround(Number(v)), expected.values[0]))
+        reach.reach("a real two roundings get wrong");
     }
     // A number or boolean bound to a text slot, and a constant's text for an integer or numeric.
     for (const [v, type] of fc.sample(
