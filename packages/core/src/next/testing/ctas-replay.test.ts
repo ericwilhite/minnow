@@ -254,6 +254,47 @@ it("a copy resent inside its transaction replays its own count", async () => {
   }
 });
 
+for (const [sql, answer] of [
+  ["SHOW max_identifier_length", "rows lost"],
+  ["INSERT INTO t VALUES (2) RETURNING i", "rows lost"],
+  ["INSERT INTO t VALUES (3)", "tag"],
+  ["SET application_name TO 'x'", "tag"],
+  // A query is not recorded: its duplicate runs again.
+  ["SELECT 7 AS i", "run again"],
+] as const)
+  it(`a duplicate of ${sql} inside its transaction: ${answer}`, async () => {
+    // #87 r7 review: a SHOW (a utility statement that returns one row) delivered again inside its
+    // transaction replayed `SHOW 0` with no rows. Law: the changelog, "one that returns rows ...
+    // gets an error that says its rows were lost ... never an empty result".
+    const db = await setup();
+    try {
+      await db.client.query("CREATE TABLE t (i INT)");
+      const c = raw(db.server);
+      c.deliver(c.statement(1, "BEGIN", [], { session: 1 }));
+      expect(await c.reply(1)).toMatchObject({ t: "done" });
+      const request = c.statement(2, sql, [], { session: 1 });
+      c.deliver(request);
+      expect(await c.reply(2), "the original").toMatchObject({ t: "done" });
+      c.deliver({ ...request, retry: true });
+      await until(() => answers(c, 2).length === 2);
+      const duplicate = answers(c, 2)[1];
+      if (answer === "rows lost")
+        expect(duplicate, "unknown rows are not none").toMatchObject({
+          t: "error",
+          error: { name: "CommittedWithoutResultError" },
+        });
+      else
+        expect(duplicate).toMatchObject({
+          t: "done",
+          summary: { replayed: answer === "tag" },
+        });
+      c.deliver(c.statement(3, "ROLLBACK", [], { session: 1 }));
+      expect(await c.reply(3)).toMatchObject({ t: "done" });
+    } finally {
+      await db.close();
+    }
+  });
+
 for (const [label, sql, answer] of [
   ["copy", "CREATE TABLE x AS SELECT 7 AS i", { command: "SELECT", rowCount: 1, replayed: true }],
   ["skip", "CREATE TABLE IF NOT EXISTS t AS SELECT 7 AS i", { command: "CREATE TABLE AS" }],

@@ -12892,8 +12892,13 @@ export const CTAS_WRITER_TURN_REACH = [
   "prepared, parameter type changed",
   "prepared request lost, resent",
   "prepared request lost, parameter type changed",
+  "prepared in a transaction",
   "assignment",
   "prepared, assignment typmod changed",
+  "beside $1 in CASE",
+  "beside $1 in UNION",
+  "beside $1 in COALESCE",
+  "prepared, beside $1, typmod changed",
   "reopened",
 ] as const;
 

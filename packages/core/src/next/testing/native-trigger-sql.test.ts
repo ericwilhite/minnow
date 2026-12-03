@@ -61,6 +61,77 @@ it("enables ordinary row-trigger SQL and refuses statement-level/transaction-con
   expect(owner.core.harness.governor.usedBytes).toBe(0);
 });
 
+// #87 r7: a body binds NEW/OLD as the column's exact type, modifiers included; a statement on a
+// table whose trigger reads a numeric(p,s), varchar(n) or char(n) column was refused XX000, even
+// when it touched no row. PostgreSQL (PL/pgSQL, PGlite) is the authority for every answer. Bounded
+// text is written as NULL: next/ refuses every non-NULL bounded-text write 0A000 for now.
+it("writes tables whose triggers read typmod columns, with and without rows", async () => {
+  const pg = new PGlite();
+  try {
+    for (const [type, value, next] of [
+      ["numeric(4,2)", "1.25", "2.50"],
+      ["varchar(5)", "NULL", "NULL"],
+      ["char(3)", "NULL", "NULL"],
+    ] as const)
+      for (const event of ["INSERT", "UPDATE", "DELETE"] as const) {
+        const body = `INSERT INTO audit VALUES (${
+          event === "INSERT"
+            ? "NEW.id, NULL, NEW.x"
+            : event === "UPDATE"
+              ? "NEW.id, OLD.x, NEW.x"
+              : "OLD.id, OLD.x, NULL"
+        })`;
+        const statements =
+          event === "INSERT"
+            ? [
+                `INSERT INTO src SELECT id + 1, x FROM src WHERE id = 9`,
+                `INSERT INTO src VALUES (2, ${value})`,
+              ]
+            : event === "UPDATE"
+              ? [
+                  `UPDATE src SET x = ${next} WHERE id = 9`,
+                  `UPDATE src SET x = ${next} WHERE id = 1`,
+                ]
+              : ["DELETE FROM src WHERE id = 9", "DELETE FROM src WHERE id = 1"];
+        const setup = [
+          `CREATE TABLE src(id INT PRIMARY KEY, x ${type})`,
+          `CREATE TABLE audit(id INT, before ${type}, after ${type})`,
+          `INSERT INTO src VALUES (1, ${value})`,
+        ];
+        const reads = [
+          "SELECT id, CAST(x AS TEXT) AS x FROM src ORDER BY id",
+          "SELECT id, CAST(before AS TEXT) AS before, CAST(after AS TEXT) AS after FROM audit ORDER BY id",
+        ];
+        await pg.exec("DROP TABLE IF EXISTS src, audit CASCADE");
+        for (const text of setup) await pg.exec(text);
+        await pg.exec(
+          `CREATE OR REPLACE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$`,
+        );
+        await pg.exec(`CREATE TRIGGER tr AFTER ${event} ON src FOR EACH ROW EXECUTE FUNCTION tr()`);
+        const owner = await publicOwner({ capBytes }),
+          db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+        try {
+          for (const text of setup) await db.execute(text);
+          await db.execute(`CREATE TRIGGER tr AFTER ${event} ON src BEGIN ${body}; END`);
+          for (const text of statements) {
+            const label = `${type} ${event}: ${text}`;
+            const expected = (await pg.query(text)).affectedRows;
+            expect((await db.execute(text)).affectedRows, label).toBe(expected);
+            for (const read of reads)
+              expect((await db.query(read)).rows(), `${label}; ${read}`).toEqual(
+                (await pg.query(read)).rows,
+              );
+          }
+        } finally {
+          await db.close();
+          await owner.close();
+        }
+      }
+  } finally {
+    await pg.close();
+  }
+}, 120000);
+
 for (const seed of seedsFor("next-native-trigger-sql", [46976, 46977])) {
   const reach = createReach("guarded native SQL", NATIVE_TRIGGER_SQL_REACH);
   const ledgers = [

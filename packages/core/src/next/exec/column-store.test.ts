@@ -196,6 +196,21 @@ describe("column store", () => {
     store.close();
   });
 
+  it("refuses, typed, a decimal whose scale is not its column's, and keeps no part of it", () => {
+    // #87 r7 review: a CASE typed numeric(4,2) carried a scale-3 value into the modification
+    // spool, and the store's internal TypeError reached the client. Its scale must never be
+    // relabelled (1.005 stored as a numeric(4,2)) nor rounded here.
+    const ledger = new Ledger();
+    const store = new ColumnStore([NUM], ledger, { chunkRows: 16 });
+    store.append([vectorOf(NUM, [150])], null, 0, 1);
+    const scale3: PhysicalType = { kind: "decimal", precision: 12, scale: 3 };
+    expect(() => store.append([{ ...vectorOf(scale3, [1005]), type: NUM }], null, 0, 1)).toThrow(
+      expect.objectContaining({ name: "ExecutionError", sqlState: "XX000" }),
+    );
+    expect(storeValues(store, 0)).toEqual([150n]);
+    store.close();
+  });
+
   it("stops at a row boundary when refused and keeps charges exact", () => {
     const ledger = new Ledger();
     const store = new ColumnStore([INT, TEXT], ledger, { chunkRows: 32, varlenBytes: 64 });
