@@ -24,12 +24,13 @@ import { afterEach, expect, it } from "vitest";
 import { MAX_LSN, type Snapshot } from "../access/snapshot.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { Governor, type Grant } from "../memory/governor.js";
-import { createReach, STEP_HOLD_REACH } from "../../testing/reach.js";
+import { createReach, STEP_CANCEL_REACH, STEP_HOLD_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
 import { WriteCredits } from "./credits.js";
 import { MetadataBudget } from "./budget.js";
 import { WritePathImpl } from "./engine.js";
+import { TableWriterImpl } from "./transaction.js";
 import { ViewIndex } from "./view.js";
 import { ReadDeniedError } from "../storage/extents.js";
 import {
@@ -48,7 +49,8 @@ import {
 } from "./test-support.js";
 
 const MiB = 1 << 20;
-/** The row of t a `parentDelete` statement deletes: no row of c references it. */
+/** The row of t a `parentDelete` statement deletes: a row of c references it only with a cascade or
+ * SET NULL. */
 const UNREFERENCED = 5001;
 const PENDING = Symbol("pending");
 const FREE = { allocate: () => true, free: () => undefined };
@@ -152,8 +154,10 @@ interface History {
   readonly leftKiB?: number;
   /** The table updated is a foreign-key parent: c references each row the step writes (ON DELETE
    * RESTRICT), and the statement also deletes a row of t c does not reference, so its end runs the
-   * parent-side check of c's index (`#actions`; #89 r4 review P2-2). */
-  readonly parentDelete?: boolean;
+   * parent-side check of c's index (`#actions`; #89 r4 review P2-2). With "cascade" or "setNull",
+   * c's foreign key has that action and one row of c references the deleted row: the check's
+   * action writes c (#89 r6 review P3-3). */
+  readonly parentDelete?: true | "cascade" | "setNull";
 }
 
 interface Outcome {
@@ -319,7 +323,8 @@ async function history(h: History, withR = true, released?: () => void): Promise
         await autocommit(path, async (s) => {
           await s.table(t).insert(batch(ints(ids), texts(ids.map(() => "x"))), null);
         });
-      if (h.parentDelete === true) {
+      if (h.parentDelete !== undefined) {
+        const action = h.parentDelete;
         await autocommit(path, async (s) => {
           await s.table(t).insert(batch(ints([UNREFERENCED]), texts(["x"])), null);
         });
@@ -338,15 +343,16 @@ async function history(h: History, withR = true, released?: () => void): Promise
                       parentTableId: t,
                       parentIndexId,
                       enforced: true,
-                      onDelete: "restrict",
+                      onDelete: action === true ? "restrict" : action,
                     },
                   ],
                 }),
               })
             ).id ?? 0;
         });
+        const children = action === true ? ids : [...ids, UNREFERENCED];
         await autocommit(path, async (s) => {
-          await s.table(c).insert(batch(ints(ids), ints(ids)), null);
+          await s.table(c).insert(batch(ints(children), ints(children)), null);
         });
         await path.runMaintenance();
       }
@@ -397,7 +403,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
       try {
         statement.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
         const located = h.kind === "update" ? await locate(statement.view, t, ids) : [];
-        if (h.parentDelete === true)
+        if (h.parentDelete !== undefined)
           await statement
             .table(t)
             .delete(batch(locators(await locate(statement.view, t, [UNREFERENCED]), t)), null);
@@ -810,7 +816,7 @@ for (const [label, h] of PINNED)
 // The #89 r4 review's failing histories with R holding for good (seeds 23, 91157, 5150, and 1999
 // with R holding), as drawn then: the step stalled. r4's generator draws other histories for those
 // seeds (#89 r4 review P3-2), so they are pinned. Now each is written alone, and beside R written or
-// refused typed by its wait (GOVERNOR-WAIT-POLICY point 5), naming R's lifetime holding as the cause,
+// refused typed by its wait (GOVERNOR-WAIT-POLICY point 5), naming memory held for good as the cause,
 // not a batch too large (it said "needs a minimum above the cap: plan smaller batches" for a 1.7 MB
 // step at a 32 MiB cap; #89 r4 review P3-1). Seed 1999 with R closing is pinned above.
 const R4_HOLDING: ReadonlyArray<readonly [string, History]> = [
@@ -891,11 +897,11 @@ for (const [label, h] of R4_HOLDING)
     const besideAnswer =
       beside.step === "written"
         ? "written"
-        : typed(beside.step) && beside.step.includes("other sessions hold for good")
-          ? "refused typed, naming R's holding"
+        : typed(beside.step) && beside.step.includes("needs memory held for good beside it")
+          ? "refused typed, naming memory held for good"
           : beside.step;
     expect(wrong).toEqual([]);
-    expect(["written", "refused typed, naming R's holding"]).toContain(besideAnswer);
+    expect(["written", "refused typed, naming memory held for good"]).toContain(besideAnswer);
     expect(alone?.step ?? "written").toBe("written");
   }, 60_000);
 
@@ -1156,6 +1162,440 @@ for (const kind of ["insert", "update"] as const)
     }
   }, 60_000);
 
+/** A step rolled back while it waits for its rows, then the next step (#89 r6 review P2-2). */
+interface Cancelled {
+  /** A's INSERT: rows × width, waiting for its rows when its owner rolls it back. */
+  readonly aRows: number;
+  readonly aWidth: number;
+  /** B's INSERT, begun while A's admission is still suspended. */
+  readonly bRows: number;
+  readonly bWidth: number;
+  readonly memtableRows: number | undefined;
+  /** R, queued behind B's wait: a share of what the other holder frees. */
+  readonly share: number;
+  /** B's metadata cut to none: its freezes' pins come from its hold (`#stepPin`). */
+  readonly tight: boolean;
+  /** "statement": A's statement rolled back, B in the same transaction; "transaction": both. */
+  readonly mode: "statement" | "transaction";
+  /** Free memory the other holder leaves (KiB): B's begin fits its metadata in it. */
+  readonly leftKiB: number;
+  /** A's admission completes only once B's step was admitted: A's end (`#stored`, its statement
+   * already rolled back) comes after B began, as a slower turn order has it. */
+  readonly late: boolean;
+}
+
+/**
+ * B's step, after A's (`withA`) was rolled back while it waited in the governor with no abort
+ * (`WriteTransaction.rollback`, `Statement.rollback`: the owner may cancel at any await). A's wait
+ * stays queued, and once served its admission chain resumes after B's began. Then the other
+ * holder closes.
+ */
+async function cancelled(o: Cancelled, withA: boolean) {
+  Governor.stallAfterMs = 5_000;
+  const harness = new Harness("strict", "memory", o.memtableRows);
+  const governor = new Governor(32 * MiB);
+  Object.defineProperty(harness, "governor", { value: governor });
+  const path = await harness.open();
+  const engine = WritePathImpl.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply)
+  const { admit } = engine;
+  let bAdmitted = false;
+  let bSettled = false;
+  let who = "setup";
+  let admittedB: () => void = () => undefined;
+  const bAdmits = new Promise<void>((resolve) => {
+    admittedB = resolve;
+  });
+  /** A's admission completed after B's step was admitted (`late`). */
+  let aLate = false;
+  engine.admit = function (this: WritePathImpl, ...args: Parameters<WritePathImpl["admit"]>) {
+    if (who === "B") {
+      bAdmitted = true;
+      admittedB();
+    }
+    const admitted = admit.apply(this, args);
+    if (who !== "A" || !o.late) return admitted;
+    return Promise.resolve(admitted).then(async () => {
+      await bAdmits;
+      aLate = true;
+    });
+  };
+  const undo: Array<() => void> = [];
+  let other: Grant | null = null;
+  try {
+    let t = 0;
+    await autocommit(path, async (s) => {
+      t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("id", INT, false), column("v", TEXT)]),
+          })
+        ).id ?? 0;
+    });
+    await path.quiesce();
+    const txA = await path.begin();
+    const sA = withA ? txA.statement({ rules }) : null;
+    if (sA !== null) sA.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
+    const [rows, metadata, commits, merge] = path.writerHoldings().grants;
+    const forecasts: Array<() => void> = [];
+    const take = (grant: Grant | undefined, list: Array<() => void>) => {
+      if (grant === undefined) return;
+      const idle = grant.held - grant.allocated - grant.loaned;
+      if (idle > 0 && grant.allocate(idle)) list.push(() => grant.free(idle));
+    };
+    take(rows, undo);
+    take(commits, forecasts);
+    take(merge, forecasts);
+    undo.push(() => {
+      for (const each of forecasts.splice(0)) each();
+    });
+    const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - o.leftKiB * 1024;
+    other = governor.tryAdmit({ label: "another holder", minimumBytes: free, spillable: false });
+    if (other === null) throw new Error("the other holder");
+    const waitsBefore = path.maintenance.rowWaits;
+    let aWaited = false;
+    /** When A's insert settled: before B's step was admitted, while it was in flight, or after. */
+    let aEnded = "before B";
+    let aWrite: Promise<unknown> = Promise.resolve();
+    if (sA !== null) {
+      who = "A";
+      const ids = Array.from({ length: o.aRows }, (_, i) => 100 + i);
+      aWrite = (async () => {
+        await sA
+          .table(t)
+          .insert(batch(ints(ids), texts(ids.map(() => "a".repeat(o.aWidth)))), null);
+      })().then(
+        () => undefined,
+        () => {
+          if (bAdmitted) aEnded = bSettled ? "after B" : "in flight";
+        },
+      );
+      await sleep(100);
+      aWaited = path.maintenance.rowWaits > waitsBefore;
+      sA.rollback();
+      if (o.mode === "transaction") txA.rollback();
+    }
+    let txB = txA;
+    if (sA !== null && o.mode === "transaction") {
+      for (const each of forecasts.splice(0)) each();
+      txB = await path.begin();
+      take(commits, forecasts);
+      take(merge, forecasts);
+    }
+    const sB = txB.statement({ rules });
+    sB.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
+    if (o.tight && metadata !== undefined) take(metadata, undo);
+    who = "B";
+    const bIds = Array.from({ length: o.bRows }, (_, i) => 1 + i);
+    const bWrite = (async () => {
+      await sB
+        .table(t)
+        .insert(batch(ints(bIds), texts(bIds.map(() => "b".repeat(o.bWidth)))), null);
+    })()
+      .then(
+        () => "written",
+        (error: unknown) => answerOf(error),
+      )
+      .finally(() => {
+        bSettled = true;
+      });
+    const early = await within(bWrite, 200);
+    const bWaited = path.maintenance.rowWaits > waitsBefore + (aWaited ? 1 : 0);
+    const asked = Math.max(1, Math.floor(o.share * free));
+    const queued =
+      early === PENDING
+        ? governor.admit({ label: "R", minimumBytes: asked, spillable: false }).then(
+            (grant) => {
+              grant.close();
+            },
+            () => undefined,
+          )
+        : Promise.resolve();
+    await sleep(10);
+    other.close();
+    other = null;
+    for (const each of undo.splice(0)) each();
+    path
+      .writerHoldings()
+      .grants.find((grant) => grant.held >= grant.allocated + grant.loaned)
+      ?.release(0);
+    const settled = await within(bWrite, 8_000);
+    const b = settled === PENDING ? "pending" : settled;
+    await within(aWrite, 2_000);
+    let ended = "n/a";
+    if (b === "written")
+      try {
+        await sB.end();
+        await txB.commit(null);
+        ended = "committed";
+      } catch (error) {
+        ended = answerOf(error);
+        sB.rollback();
+        txB.rollback();
+      }
+    else {
+      sB.rollback();
+      txB.rollback();
+    }
+    await within(queued, 6_000);
+    return {
+      b,
+      ended,
+      bWaited,
+      aWaited,
+      aEnded,
+      aLate,
+      failure: path.failure === null ? "null" : answerOf(path.failure),
+    };
+  } finally {
+    engine.admit = admit;
+    other?.close();
+    for (const each of undo) each();
+    await harness.close();
+  }
+}
+
+// The step's admission state (its hold, its need record, its pins) was one slot per write path,
+// keyed by the published state, not by the step (#89 r6 review P2-2): a statement rolled back while
+// its step waited (no abort) left its admission chain alive, and once served it reused the next
+// step's need, replaced its hold and ended it while that step was in flight. B was refused 53200
+// where it is written alone (statement mode, 6 or 8 × 512 KiB, tight, 2 MiB left: a regression
+// since r4), and beside A's chain in 8 more statement shapes (pre-existing). Each step now owns its
+// admission (a token): a chain whose step is no longer current transfers nothing and ends nothing.
+// Law: B answers no worse than it does alone (WriteTransaction.rollback, "the owner may cancel
+// before commit": a cancelled statement leaves the next one nothing to pay).
+// Drawn: the review's 32 shapes, and a wider family around them.
+const CANCEL_SHAPES: fc.Arbitrary<Cancelled> = fc
+  .record<Cancelled>({
+    aRows: fc.constant(4),
+    aWidth: fc.constant(MiB),
+    bRows: fc.constantFrom(4, 6, 8),
+    bWidth: fc.constant(MiB / 2),
+    memtableRows: fc.constantFrom(2, undefined),
+    share: fc.constantFrom(0.6, 0.9),
+    tight: fc.boolean(),
+    mode: fc.constantFrom("statement", "transaction"),
+    leftKiB: fc.constantFrom(1024, 2048),
+    late: fc.boolean(),
+  })
+  .map((o) =>
+    // The review's 32: 4 × 1 MiB untight (memtables of 2 or the default), or 6 or 8 × 512 KiB tight.
+    o.bRows === 4 ? { ...o, bWidth: MiB, tight: false } : { ...o, memtableRows: 2, tight: true },
+  );
+const CANCEL_WIDER: fc.Arbitrary<Cancelled> = fc
+  .record<Cancelled>({
+    aRows: fc.integer({ min: 1, max: 4 }),
+    aWidth: fc.constantFrom(MiB / 2, MiB),
+    bRows: fc.integer({ min: 2, max: 10 }),
+    bWidth: fc.constantFrom(MiB / 4, MiB / 2, MiB),
+    memtableRows: fc.constantFrom(2, 4, undefined),
+    share: fc.constantFrom(0.6, 0.75, 0.9, 0.95),
+    tight: fc.boolean(),
+    mode: fc.constantFrom("statement", "transaction"),
+    // At least 1 MiB: B's begin fits its metadata in what the other holder leaves.
+    leftKiB: fc.constantFrom(1024, 2048),
+    late: fc.boolean(),
+  })
+  // A up to the review's 4 MiB: B's next transaction begins beside the other holder, and its begin's
+  // metadata must fit in what is left (a holder that never lets go would stall it by construction).
+  .filter((o) => o.bRows * o.bWidth <= 6 * MiB);
+
+it("lets a step rolled back while it waits take nothing from the next step, generated", async () => {
+  const reach = createReach("step cancel", STEP_CANCEL_REACH);
+  const wrong: unknown[] = [];
+  for (const seed of seedsFor("next-step-hold-cancel", [0x3a11, 0x3a12]))
+    for (const o of fc.sample(
+      fc.oneof({ weight: 1, arbitrary: CANCEL_SHAPES }, { weight: 1, arbitrary: CANCEL_WIDER }),
+      { seed, numRuns: 24 },
+    )) {
+      reach.beginHistory();
+      const beside = await cancelled(o, true);
+      const alone = await cancelled(o, false);
+      const answer = (outcome: typeof beside) => ({
+        b: outcome.b,
+        ended: outcome.ended,
+        failure: outcome.failure,
+      });
+      // Never worse than alone: written alone, written beside with the same end; refused alone
+      // (typed: a tight shape main refuses too), written or refused typed beside.
+      const laws =
+        beside.failure === "null" &&
+        alone.failure === "null" &&
+        (alone.b === "written"
+          ? beside.b === "written" && beside.ended === alone.ended
+          : typed(alone.b) && (beside.b === "written" || typed(beside.b)));
+      if (!laws) wrong.push({ seed, ...o, beside: answer(beside), alone: answer(alone) });
+      reach.reach(`a step rolled back while it waited (${o.mode})`);
+      if (beside.aWaited && beside.aEnded !== "before B")
+        reach.reach("its admission resumed after the next step began");
+      if (beside.aWaited && beside.aEnded === "in flight")
+        reach.reach("its admission resumed while the next step was in flight");
+      if (beside.bWaited) reach.reach("the next step waited for its rows");
+      if (beside.aLate) reach.reach("its admission completed after the next step was admitted");
+      if (beside.b === "written") reach.reach("the next step written beside the rolled-back one");
+    }
+  expect(wrong).toEqual([]);
+  reach.assertReached();
+}, 600_000);
+
+// Relief refused part way (#89 r6 review P2-1): `#relieve` freezes the two largest live memtables,
+// and a refused pin threw out of the loop before relief staged and scheduled the flush. With the
+// first freeze published and the second refused, the first memtable stayed frozen with no flush,
+// and the step waited in the governor for memory its own flush would free: stalled while the other
+// holder kept its memory, refused 53200 once it let go, where it is written in milliseconds
+// unforced. A refusal now stops the freezing, not the relief. Forced at each of relief's pins in
+// turn (the first, the second, every one), with the other holder keeping its memory or letting go.
+// Shape: u holds 6 × 1 MiB committed live rows, t one small row; the other holder takes all free
+// memory but 64 KiB; the step inserts 2 × 1 MiB into t.
+// With the first pin refused, nothing is frozen and u's rows stay: the step waits, so only a holder
+// that lets go is drawn there (one that keeps its memory would stall it by construction).
+const RELIEF_REFUSED = [
+  ["first", "lets go"],
+  ["second", "keeps"],
+  ["second", "lets go"],
+  ["every", "lets go"],
+] as const;
+for (const [refused, holder] of RELIEF_REFUSED)
+  it(`relief whose ${refused} pin is refused still flushes what it froze (holder ${holder})`, async () => {
+    Governor.stallAfterMs = 5_000;
+    const harness = new Harness("strict", "memory");
+    const governor = new Governor(32 * MiB);
+    Object.defineProperty(harness, "governor", { value: governor });
+    const path = await harness.open();
+    const budget = MetadataBudget.prototype;
+    const prototype = Governor.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
+    const { allocate } = budget;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
+    const { transferCredit } = prototype;
+    let armed = false;
+    let pins = 0;
+    let refusedPins = 0;
+    const reliefPin = () => {
+      if (!armed) return false;
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      const stack = new Error().stack ?? "";
+      Error.stackTraceLimit = limit;
+      return stack.includes("#relieve") && stack.includes("#setView");
+    };
+    // The pin a relief publication charges: refused when it is the one this case refuses. The
+    // move of the hold's credit into the account is refused with it.
+    let refusing = false;
+    budget.allocate = function (this: MetadataBudget, bytes: number) {
+      if (reliefPin()) {
+        pins++;
+        refusing = refused === "every" || (refused === "first" ? pins === 1 : pins === 2);
+        if (refusing) {
+          refusedPins++;
+          return false;
+        }
+      }
+      return allocate.call(this, bytes);
+    };
+    prototype.transferCredit = function (this: Governor, source: Grant, target: Grant, bytes) {
+      return reliefPin() && refusing ? false : transferCredit.call(this, source, target, bytes);
+    };
+    const undo: Array<() => void> = [];
+    let other: Grant | null = null;
+    try {
+      let t = 0,
+        u = 0;
+      for (const name of ["t", "u"])
+        await autocommit(path, async (s) => {
+          const id =
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput(name, [column("id", INT, false), column("v", TEXT)]),
+              })
+            ).id ?? 0;
+          if (name === "t") t = id;
+          else u = id;
+        });
+      const uIds = [1, 2, 3, 4, 5, 6];
+      await autocommit(path, async (s) => {
+        await s.table(u).insert(batch(ints(uIds), texts(uIds.map(() => "u".repeat(MiB)))), null);
+      });
+      await autocommit(path, async (s) => {
+        await s.table(t).insert(batch(ints([1000]), texts(["p"])), null);
+      });
+      await path.quiesce();
+      const tx = await path.begin();
+      const statement = tx.statement({ rules });
+      statement.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
+      const [rows, , commits, merge] = path.writerHoldings().grants;
+      for (const grant of [rows, commits, merge]) {
+        if (grant === undefined) continue;
+        const idle = grant.held - grant.allocated - grant.loaned;
+        if (idle > 0 && grant.allocate(idle)) undo.push(() => grant.free(idle));
+      }
+      const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - 64 * 1024;
+      other = governor.tryAdmit({
+        label: "another holder",
+        minimumBytes: free,
+        spillable: false,
+      });
+      if (other === null) throw new Error("the other holder");
+      const waitsBefore = path.maintenance.rowWaits;
+      armed = true;
+      const ids = [1, 2];
+      const write = (async () => {
+        await statement
+          .table(t)
+          .insert(batch(ints(ids), texts(ids.map(() => "w".repeat(MiB)))), null);
+      })().then(
+        () => "written",
+        (error: unknown) => answerOf(error),
+      );
+      if (holder === "lets go") {
+        await sleep(200);
+        other.close();
+        other = null;
+        for (const step of undo.splice(0)) step();
+      }
+      const settled = await within(write, 8_000);
+      armed = false;
+      const step = settled === PENDING ? "pending" : settled;
+      const frozen = [...(path.state().tables.get(u)?.memtables ?? [])].filter(
+        (memtable) => memtable.state === "frozen",
+      ).length;
+      expect(refusedPins, "the pin this case refuses was refused").toBeGreaterThan(0);
+      const answer = step === "written" ? step : typed(step) ? "written or typed" : step;
+      expect({
+        answer,
+        waited: path.maintenance.rowWaits > waitsBefore,
+        frozen,
+        failure: path.failure === null ? "null" : answerOf(path.failure),
+      }).toEqual({
+        // What the first freeze made room for funds the step at once: written with no wait.
+        // With nothing frozen, the step waits, then is written or refused typed.
+        answer: refused === "second" ? "written" : answer === "written" ? step : "written or typed",
+        waited: refused !== "second",
+        frozen: 0,
+        failure: "null",
+      });
+      other?.close();
+      other = null;
+      for (const each of undo.splice(0)) each();
+      if (step === "written") {
+        await statement.end();
+        await tx.commit(null);
+      } else {
+        statement.rollback();
+        tx.rollback();
+      }
+    } finally {
+      armed = false;
+      budget.allocate = allocate;
+      prototype.transferCredit = transferCredit;
+      other?.close();
+      for (const each of undo) each();
+      await harness.close();
+    }
+  }, 60_000);
+
 // A statement that deletes a parent's row runs the parent-side check at its end (`#actions`:
 // `#deleted` reads the children's index for the key); its refused read escaped as the untyped
 // ReadDeniedError (32 bytes; #89 r4 review P2-2, 2 of 2 runs), outside the check's mapping. Now
@@ -1195,6 +1635,58 @@ it("refuses a parent-side foreign-key check's read at the statement's end, typed
     ]);
   } finally {
     index.holders = holders;
+  }
+}, 60_000);
+
+// The 53200 mapping covers the check's own reads only (#89 r6 review P3-3): it wrapped all of
+// `#actions`, so a cascade's or SET NULL's child write refused memory was answered "statement
+// constraint check … other sessions hold", alone too. Forced: the child write (`#deleted`'s
+// `applyDelete` or `applyUpdate`) is refused as its old rows' read is, untyped until R* PR 4 funds
+// it. Alone, the statement's end answers that refusal as it is, with its own type and text.
+it("keeps a cascade's or SET NULL's own refusal at the statement's end, not the check's", async () => {
+  const writer = TableWriterImpl.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply)
+  const { applyDelete, applyUpdate } = writer;
+  const thrown: ReadDeniedError[] = [];
+  const refuse = () => {
+    const error = new ReadDeniedError(32);
+    thrown.push(error);
+    return Promise.reject(error);
+  };
+  writer.applyDelete = function (this: TableWriterImpl, ...args: Parameters<typeof applyDelete>) {
+    return (new Error().stack ?? "").includes("#deleted")
+      ? refuse()
+      : applyDelete.apply(this, args);
+  };
+  writer.applyUpdate = function (this: TableWriterImpl, ...args: Parameters<typeof applyUpdate>) {
+    return (new Error().stack ?? "").includes("#deleted")
+      ? refuse()
+      : applyUpdate.apply(this, args);
+  };
+  try {
+    for (const action of ["cascade", "setNull"] as const) {
+      const before = thrown.length;
+      const outcome = await history(
+        {
+          kind: "update",
+          rows: 2,
+          width: MiB / 2,
+          memtableRows: 2,
+          share: 0.6,
+          parentDelete: action,
+        },
+        false,
+      );
+      expect(thrown.length, `${action}: the child write was refused`).toBe(before + 1);
+      expect({ action, step: outcome.step, ended: outcome.ended }).toEqual({
+        action,
+        step: "written",
+        ended: answerOf(need(thrown.at(-1))),
+      });
+    }
+  } finally {
+    writer.applyDelete = applyDelete;
+    writer.applyUpdate = applyUpdate;
   }
 }, 60_000);
 

@@ -3468,7 +3468,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * after relief so a small next batch never carries the old arena's resize estimate. Throws
    * `MemtableMemoryError` when nothing more can be freed.
    */
-  admit(bytes: number, growth?: () => number, wait?: RowsWait, rows?: number): MaybePromise<void> {
+  admit(
+    bytes: number,
+    growth?: () => number,
+    wait?: RowsWait,
+    rows?: number,
+    token?: object,
+  ): MaybePromise<void> {
+    // This step owns the hold, its pins and its need's record until `stepStored` (`#step`).
+    const step = token ?? {};
+    this.#step = step;
     // The pins its freezes need beyond what the metadata step prepays: for each memtable its rows
     // may open, its rollback reserve and the new state's pin, held with its rows (`#stepPin`).
     // `#insertRows` opens at most ceil(rows ÷ `#memtableRows`) memtables, each with the new state's
@@ -3489,37 +3498,68 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const prepared = this.#prepareMinimum(undefined, wait?.signal, false, wait?.holdings);
       admitted =
         prepared instanceof Promise
-          ? this.#admitAfterMinimum(prepared, bytes, growth)
-          : this.#heldRows(bytes, growth);
+          ? this.#admitAfterMinimum(prepared, bytes, growth, step)
+          : this.#heldRows(bytes, growth, step);
       // Funded at once: `#funded` held its full need in the same turn.
       if (!(admitted instanceof Promise)) return admitted;
     } catch (error) {
       this.stepStored();
       throw error;
     }
-    // Relief could not free enough: with the statement's holdings, wait for the rest in the
-    // governor rather than refuse (a finite holder, another connection's read, may hold it).
+    // One continuation for both outcomes, as main's one `catch` (#89 r6 review P3-2: four chained
+    // promises per step). Relief could not free enough: with the statement's holdings, wait for
+    // the rest in the governor rather than refuse (a finite holder, another connection's read, may
+    // hold it). A failure ends the step's hold (a superseded step's ends nothing of the current's).
     const holdings = wait?.holdings;
-    const waited =
-      holdings === undefined
-        ? admitted
-        : admitted.catch((error: unknown) => {
-            if (!(error instanceof MemtableMemoryError)) throw error;
-            return this.#waitForRows(bytes, growth, holdings, wait?.signal);
-          });
-    // The re-arm is inside the failure handling: a hold that throws is released with the step
-    // (#89 r2 review P3-2: left set, it kept the row account's idle credit from reclaim).
-    return waited
-      .then(() => {
-        // Its need again, as the step will charge it after relief (`growth` is recomputed), unless
-        // the turn that funded it held it on the state still published (`#stepNeedAt`).
-        const held = this.#stepNeedAt;
-        if (held?.held !== true || held.state !== this.#state) this.#holdStep(bytes, growth);
-      })
-      .catch((error: unknown) => {
-        this.stepStored();
-        throw error;
-      });
+    const failed = (error: unknown): never => {
+      this.stepStored(step);
+      throw error;
+    };
+    return admitted.then(
+      () => {
+        this.#rearm(bytes, growth, step);
+      },
+      (error: unknown) => {
+        if (holdings === undefined || !(error instanceof MemtableMemoryError)) return failed(error);
+        return this.#waitForRows(bytes, growth, holdings, wait?.signal, step).then(() => {
+          this.#rearm(bytes, growth, step);
+        }, failed);
+      },
+    );
+  }
+
+  /**
+   * The step's hold once its asynchronous admission resolves: its need again, as the step will
+   * charge it after relief (`growth` is recomputed), unless the turn that funded it held it on the
+   * state still published (`#stepNeedAt`). A hold that throws is released with the step (#89 r2
+   * review P3-2: left set, it kept the row account's idle credit from reclaim).
+   */
+  #rearm(bytes: number, growth: (() => number) | undefined, step: object): void {
+    try {
+      this.#current(step);
+      const held = this.#stepNeedAt;
+      if (held?.held !== true || held.state !== this.#state) this.#holdStep(bytes, growth);
+    } catch (error) {
+      this.stepStored(step);
+      throw error;
+    }
+  }
+
+  /**
+   * The step that owns the hold, its pins and its need's record, from its `admit` to its
+   * `stepStored`. A statement rolled back while its step waited (at any await, without an abort:
+   * `rollback-at-await.test.ts`) left that step's admission running; once served, it used and
+   * replaced the next step's hold and record, read that step's need, and ended its hold in flight,
+   * so the next step was refused 53200 where main writes it (#89 r6 review P2-2). Each continuation
+   * of a step now checks that it is still the current one (`#current`) before it holds, records or
+   * takes credit, and a superseded one fails with its ended statement's error. The caller names
+   * the step (`admit`'s `token`): a statement rolled back after its step was admitted, before it
+   * stored its rows, reached `stepStored` after the next step began and ended that one's hold.
+   */
+  #step: object | null = null;
+
+  #current(step: object): void {
+    if (this.#step !== step) throw new TransactionStateError("The statement is ended");
   }
 
   /**
@@ -3590,24 +3630,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * (#89 r2 review P1). Held only once `admit` resumes, a queued admission served by relief's last
    * drain reclaimed the rows first (H7).
    */
-  #heldRows(bytes: number, growth?: () => number): MaybePromise<void> {
-    return this.#admitRows(bytes, growth, undefined, true);
+  #heldRows(bytes: number, growth: (() => number) | undefined, step: object): MaybePromise<void> {
+    return this.#admitRows(bytes, growth, undefined, step);
   }
 
   /** Whether the step's rows fit now (`#headroom`); for a step (`admit`), its full need is then
    * held in the same turn. */
-  #funded(bytes: number, growth: (() => number) | undefined, step: boolean): boolean {
+  #funded(bytes: number, growth: (() => number) | undefined, step?: object): boolean {
+    if (step !== undefined) this.#current(step);
     // A step's need is evaluated once for both (#89 r4 review P3-1: `growth` ran for each), and
     // once with `admit`'s hold while nothing was published between (`#stepNeedAt`).
     const known = this.#stepNeedAt;
     this.#stepNeedAt = null;
-    const need = !step
-      ? bytes + (growth?.() ?? 0)
-      : known?.state === this.#state
-        ? known.need
-        : this.#stepNeed(bytes, growth);
+    const need =
+      step === undefined
+        ? bytes + (growth?.() ?? 0)
+        : known?.state === this.#state
+          ? known.need
+          : this.#stepNeed(bytes, growth);
     if (!this.#headroom(need)) return false;
-    if (step) this.#holdNeed(need, true);
+    if (step !== undefined) this.#holdNeed(need, true);
     return true;
   }
 
@@ -3616,7 +3658,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#stepHold !== null;
   }
 
-  stepStored(): void {
+  stepStored(step?: object): void {
+    // A superseded step's end ends nothing of the current step's (#89 r6 review P2-2).
+    if (step !== undefined && this.#step !== step) return;
+    this.#step = null;
     const release = this.#stepHold;
     this.#stepHold = null;
     this.#stepPins = 0;
@@ -3638,6 +3683,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     growth: (() => number) | undefined,
     holdings: () => WaitingHoldings,
     signal: AbortSignal | undefined,
+    step: object,
   ) {
     const governor = this.#credits.governor;
     this.maintenance.rowWaits += 1;
@@ -3646,6 +3692,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       for (;;) {
         signal?.throwIfAborted();
         this.#check();
+        this.#current(step);
         const need = this.#stepNeed(bytes, growth);
         if (this.#headroom(need)) {
           // Held in the turn that found it fits, as `#funded` does (#89 r3 review P3-2: on the first
@@ -3668,6 +3715,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
         });
         try {
           this.#check();
+          // Served after its statement ended and a later step began: the credit is closed, and
+          // the later step's hold stays its own.
+          this.#current(step);
           if (
             credit === undefined ||
             !governor.transferCredit(credit, this.#grant, credit.held - credit.allocated)
@@ -3719,15 +3769,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
-  #admitAfterMinimum(prepared: Promise<void>, bytes: number, growth?: () => number): Promise<void> {
-    return prepared.then(() => this.#heldRows(bytes, growth));
+  #admitAfterMinimum(
+    prepared: Promise<void>,
+    bytes: number,
+    growth: (() => number) | undefined,
+    step: object,
+  ): Promise<void> {
+    return prepared.then(() => this.#heldRows(bytes, growth, step));
   }
 
   #admitRows(
     bytes: number,
     growth?: () => number,
     signal?: AbortSignal,
-    step = false,
+    step?: object,
   ): MaybePromise<void> {
     signal?.throwIfAborted();
     this.#check();
@@ -3757,7 +3812,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     bytes: number,
     growth?: () => number,
     signal?: AbortSignal,
-    step = false,
+    step?: object,
   ): Promise<void> {
     for (let attempt = 0; attempt < 8; attempt++) {
       signal?.throwIfAborted();
@@ -3767,6 +3822,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           (memtable): memtable is Memtable => memtable?.state === "live" && memtable.rowCount > 0,
         )
         .sort((a, b) => b.bytes - a.bytes);
+      // A refused pin stops the freezing, not the relief: what was frozen before it is staged and
+      // flushed as usual, and the refusal is thrown only when that did not fund the step. Thrown at
+      // once, it left the frozen memtable with no flush, and the step waited in the governor for
+      // memory its own flush would free (#89 r6 review P2-1: stalled, then 53200, where it writes
+      // in 56 ms without the refusal).
+      let refused: unknown = null;
       for (const memtable of live.slice(0, 2)) {
         const state = need(this.#tables.get(memtable.tableId));
         memtable.state = "frozen";
@@ -3779,7 +3840,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           });
         } catch (error) {
           memtable.state = "live";
-          throw error;
+          refused = error;
+          break;
         }
       }
       // A byte-limited live memtable may freeze before its row limit, including pending
@@ -3800,6 +3862,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       this.#check();
       if (this.#funded(bytes, growth, step)) return;
+      if (refused !== null)
+        throw refused instanceof Error
+          ? refused
+          : new Error("Relief's freeze was refused", { cause: refused });
     }
     // The whole charge the step asked: its base and its growth, recomputed as last tried.
     throw new MemtableMemoryError(

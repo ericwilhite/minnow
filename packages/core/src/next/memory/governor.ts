@@ -2664,22 +2664,30 @@ export class Governor implements MemoryGovernor {
         return refused;
       }
       this.#noKnotAt = null;
-      const member = this.#knotMember(members, blocked);
-      const request = member?.request;
+      const core = this.#knotCore(members, blocked);
+      const request = core[0]?.request;
       if (request === null || request === undefined) return refused;
       const queue = this.#queueOf(request);
       if (queue === null) return refused;
       this.#reject(
         queue,
         request,
-        this.#refusal(request, Math.max(0, roomMost(this, state, request.includesProgress))),
+        this.#refusal(
+          request.label,
+          request.bytes,
+          request.includesProgress,
+          Math.max(0, roomMost(this, state, request.includesProgress)),
+          // Alone, it cannot be served even once every other waiting statement has finished and
+          // every finite holder has released: beside what it keeps, the rest is held for good.
+          core.length === 1 && this.permanentBytes > 0 ? "lifetime" : "knot",
+        ),
       );
       refused = true;
     }
   }
 
   /**
-   * The youngest member of a minimal knot (`#breakKnots`, #77 r2 review P1): starting from every
+   * A minimal knot, youngest first (`#breakKnots`, #77 r2 review P1): starting from every
    * blocked member, youngest first, a member is dropped when the members that are not blocked
    * and the rest of the blocked still leave a knot without it; what remains is a core no smaller
    * set of the blocked forms, and its youngest is refused. A request that only waits behind the
@@ -2687,7 +2695,7 @@ export class Governor implements MemoryGovernor {
    * dropped, never refused. One run of the safety order per blocked member, and only when a knot
    * remains, never on a drain that makes progress.
    */
-  #knotMember(members: readonly Member[], blocked: readonly Member[]): Member | undefined {
+  #knotCore(members: readonly Member[], blocked: readonly Member[]): readonly Member[] {
     const blockedSet = new Set(blocked);
     const others = members.filter((other) => !blockedSet.has(other));
     let core = [...blocked].sort((a, b) => b.seq - a.seq);
@@ -2696,7 +2704,7 @@ export class Governor implements MemoryGovernor {
       if (without.length > 0 && this.#bank([...others, ...without]).blocked.length > 0)
         core = without;
     }
-    return core[0];
+    return core;
   }
 
   #queueOf(request: Request): Request[] | null {
@@ -2720,26 +2728,39 @@ export class Governor implements MemoryGovernor {
     for (const queue of [this.#holders, this.#session, this.#admissions])
       for (const request of [...queue]) {
         const usable = this.usableCapacity(request.includesProgress);
-        if (request.bytes > usable) this.#reject(queue, request, this.#refusal(request, usable));
+        if (request.bytes > usable)
+          this.#reject(
+            queue,
+            request,
+            this.#refusal(request.label, request.bytes, request.includesProgress, usable),
+          );
       }
   }
 
   /**
-   * A waiting request's refusal (53200), with its cause: a minimum above what the cap admits is a
-   * batch too large; one within it was refused beside memory other sessions keep, for good (a
-   * registered lifetime holding) or while they wait. It said "plan smaller batches" for a 1.7 MB
-   * write step at a 32 MiB cap beside a reader holding for good (#89 r4 review P3-1).
+   * A refusal (53200), with its cause: a minimum above what the cap admits is a batch too large;
+   * one within it was refused beside the registered lifetime holdings (on entry, queued by
+   * `#refuseUnservable`, or a knot of one: memory held for good, the engine's own included) or in
+   * a knot of waiting statements (`#breakKnots`). It said "plan smaller batches" for a 1.7 MB write step at a 32 MiB
+   * cap beside a reader holding for good (#89 r4 review P3-1), then "other sessions hold for good"
+   * for every refusal, the write path's own lifetime holding counted as another session's (#89 r6
+   * review P3-1).
    */
-  #refusal(request: Request, capacity: number): MemoryAdmissionError {
-    const bound = request.includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
-    if (request.bytes > bound)
-      return new MemoryAdmissionError(request.label, request.bytes, capacity);
+  #refusal(
+    label: string,
+    bytes: number,
+    includesProgress: boolean,
+    capacity: number,
+    cause: "knot" | "lifetime" = "lifetime",
+  ): MemoryAdmissionError {
+    const bound = includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
+    if (bytes > bound) return new MemoryAdmissionError(label, bytes, capacity);
     return new MemoryAdmissionError(
-      request.label,
-      request.bytes,
+      label,
+      bytes,
       capacity,
-      this.permanentBytes > 0
-        ? "needs memory other sessions hold for good: retry once they end"
+      cause === "lifetime"
+        ? "needs memory held for good beside it"
         : "needs memory other waiting statements keep: retry once they finish",
     );
   }
@@ -3687,11 +3708,7 @@ export class Governor implements MemoryGovernor {
     this.assertMutable();
     if (options.holdsCredit !== undefined) this.#checkHolder(options, options.holdsCredit);
     if (options.minimumBytes > this.usableCapacity(false))
-      throw new MemoryAdmissionError(
-        options.label,
-        options.minimumBytes,
-        this.usableCapacity(false),
-      );
+      throw this.#refusal(options.label, options.minimumBytes, false, this.usableCapacity(false));
     return this.#enqueue(
       options.holdsCredit !== undefined ? this.#holders : this.#admissions,
       {
@@ -3735,7 +3752,7 @@ export class Governor implements MemoryGovernor {
     if (!waitOnlyAbort) signal?.throwIfAborted();
     // The cap less every registered permanent holding: above it, this can never be served.
     const capacity = this.usableCapacity(includesProgress === true);
-    if (total > capacity) throw new MemoryAdmissionError(label, total, capacity);
+    if (total > capacity) throw this.#refusal(label, total, includesProgress === true, capacity);
     const pool = options.idleCredit;
     if (pool !== undefined) {
       if (

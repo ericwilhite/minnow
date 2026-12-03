@@ -1,5 +1,5 @@
 /**
- * #77 r2 review: the knot rule (`#knotMember`) over four waiters: the youngest member of a minimal
+ * #77 r2 review: the knot rule (`#knotCore`) over four waiters: the youngest member of a minimal
  * knot is refused, never a request hanging off it.
  *
  * Law (memory/README.md "Knots", as this PR states it): "Only a member of the knot is refused,

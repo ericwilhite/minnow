@@ -14250,6 +14250,21 @@ export const STEP_HOLD_REACH = [
 ] as const;
 
 /**
+ * A write step rolled back while it waits for its rows, then the next step
+ * (next/write/step-hold.test.ts, #89 r6 review P2-2): the rolled-back step's admission resumes
+ * after the next one began, and must take nothing from it.
+ */
+export const STEP_CANCEL_REACH = [
+  "a step rolled back while it waited (statement)",
+  "a step rolled back while it waited (transaction)",
+  "its admission resumed after the next step began",
+  "its admission resumed while the next step was in flight",
+  "the next step waited for its rows",
+  "its admission completed after the next step was admitted",
+  "the next step written beside the rolled-back one",
+] as const;
+
+/**
  * The holder-grants property (next/memory/holder-grants-generated.test.ts, #71 r7 review): three
  * owners, three to five statement holders sharing or not their outer statement's grant, identity
  * pins and a withdrawal, checked against an exact FIFO oracle.

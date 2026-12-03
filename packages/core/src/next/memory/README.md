@@ -468,7 +468,13 @@ the writer's minimum, and that flush's metadata growth would be refused as above
 the write path. The full need is held in the same turn as the check that finds the step's rows
 fit, before any queued admission can be served. `admit` holds it again after relief or a wait only
 when a state was published since (the need reads the live memtable), so a step funded at once
-evaluates it once (#89 r5: every 1-row step evaluated it twice). It includes the state pins the step's memtable
+evaluates it once (#89 r5: every 1-row step evaluated it twice). The hold, the need's record and
+the pins belong to one step, from its `admit` to its `stepStored`, both named by the caller's
+token: a statement rolled back while its step waited (at any await, without an abort) leaves that
+step's admission running, and once served it transfers nothing, holds nothing and ends nothing of
+the next step's; it fails with its ended statement's error. Keyed by the published state alone,
+it used and ended the next step's hold, and that step was refused 53200 where it is written alone
+(#89 r6 review P2-2). It includes the state pins the step's memtable
 freezes may still reserve (its rollback reserve, the new state's pin), two per memtable it may
 open, `2 × ceil(rows ÷ memtableRows)`: an upper bound, met in 479 of 604 instrumented steps, and
 held from `admit` whether or not a freeze comes. So the smallest cap a step is written at alone
@@ -482,7 +488,10 @@ step's effect, as is one charged before any hold (an `UPDATE`'s delete half open
 its tombstones; #89 r4 review P2-3, an untyped `ParseBudgetError` before). So is relief's freeze
 of the largest live memtables to make room for a step's rows (#89 r4 review P2-2): refused, the
 memtable stays live and the old state published, and the refusal is relief's "not enough freed",
-so the step waits for its rows in the governor, and is written or refused 53200 there. The
+so the step waits for its rows in the governor, and is written or refused 53200 there. A refused
+pin stops the freezing, not the relief: a memtable frozen before it is staged and flushed as usual,
+and the refusal counts only when that did not make room (#89 r6 review P2-1: thrown at once, the
+frozen memtable had no flush, and the step waited for memory its own flush would free). The
 freezes outside a statement's write keep their untyped refusal: `begin`'s freeze of blocking
 tails, a staged commit's tail freeze after its log append (a refusal there is not the
 statement's), recycling, and discarding staged rows (R* PR 3b). A wait refreshes the
@@ -538,12 +547,16 @@ is the space's background reclaim, whose rounds each do reclaim work that others
 
 Memory refusals carry `code: "MINNOW_MEMORY_ADMISSION"`, SQLSTATE `53200`, and a
 `cause` with `requestedBytes` and `admittedBytes`. The message names the cause: a minimum above
-what the cap admits "needs a minimum above the cap: plan smaller batches"; a waiting request
-refused within it (a knot, or a bound below it) "needs memory other sessions hold for good" when
-lifetime holdings are registered, else "needs memory other waiting statements keep" (#89 r4 review
-P3-1: a 1.7 MB write step at a 32 MiB cap was told to plan smaller batches beside a reader holding
-for good); a statement's unique or foreign-key check at its end, the parent side's included,
-refused a read beside other sessions "was refused memory other sessions hold" (#89 r4 review P2-2). A private progress step larger
+what the cap admits "needs a minimum above the cap: plan smaller batches"; one within it refused
+beside the registered lifetime holdings (on entry, queued, or a knot of one, which cannot be served
+even once every other waiting statement has finished) "needs memory held for good beside it", the
+engine's own holdings included; a knot of several waiting statements "needs memory other waiting
+statements keep" (#89 r4 review P3-1: a 1.7 MB write step at a 32 MiB cap was told to plan smaller
+batches beside a reader holding for good; #89 r6 review P3-1: every refusal then said "other
+sessions hold for good", the write path's own lifetime holding counted as another session's). A
+statement's unique or foreign-key check at its end, the parent side's included, refused a read
+beside other sessions "was refused memory other sessions hold" (#89 r4 review P2-2); only the
+check's reads: a cascade's or SET NULL's child write keeps its own refusal (#89 r6 review P3-3). A private progress step larger
 than its admitted lane raises the same error before allocating or waiting; it
 does not consume the lane or hide a still-active-loan ownership violation.
 This structured refusal does not repair an underestimated minimum. Sorts retain
@@ -668,7 +681,7 @@ grants a live member holds (a statement's own grant an owner lists, the #77 r3 r
 Only a member of the knot is refused, never a bystander that waits behind it: a request of a
 lower tier, a chain of requests hanging off the knot, or one that needs only the credit of a
 member whose transaction ends once that member is refused. The governor finds a minimal knot
-(`#knotMember`): starting from every blocked request, youngest first, it drops each one whose
+(`#knotCore`): starting from every blocked request, youngest first, it drops each one whose
 going still leaves a knot among the rest (with every request that is not blocked); what remains
 is a core no smaller set forms, and its youngest member is refused
 (`memory/knot-bystander.test.ts`, `memory/knot-chain.test.ts`; generated over three and four
