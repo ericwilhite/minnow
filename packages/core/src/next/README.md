@@ -3735,7 +3735,9 @@ not require a home cache directory.
   producer phases (text concatenation, JSON expansion, a JSON aggregate) inside a UNION ALL arm
   is refused (0A000): earlier arms' rows would already be downstream when a later arm cut a
   phase. ROLLUP, CUBE and GROUPING SETS with several sets lower to a UNION ALL of grouped
-  aggregates over the same input, so such an expression in their input is refused too. EXCEPT, INTERSECT and distinct UNION share one hash-count operator (exec/except.ts) that
+  aggregates over the same input, so a producer-phase expression is refused there too. This
+  includes `SELECT k::text FROM l JOIN r USING (k) GROUP BY ROLLUP (k)` when the common type of
+  the two columns is numeric. EXCEPT, INTERSECT and distinct UNION share one hash-count operator (exec/except.ts) that
   counts every distinct row's copies on each side and emits PostgreSQL's count for the kind;
   their arms are phase parents, so such expressions run there. They compare rows, so json arms
   are refused with PostgreSQL's 42883 and blank-padded CHAR arms with 0A000.

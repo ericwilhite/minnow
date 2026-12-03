@@ -193,12 +193,13 @@ lookup table from the smaller side. Equality joins can use the unique-key lookup
 one.
 
 A `USING` or `NATURAL` join merges its join columns, as PostgreSQL and SQLite do: an unqualified
-`customer_id` after `JOIN customers USING (customer_id)` is one column — the left side's value for
-an inner or left join, the right side's for a right join, and the first non-null of the two for a
-full join — and `SELECT *` lists it once, first. A later `USING` may name a column any earlier
-source supplies. The qualified `o.customer_id` and `c.customer_id` still name each side. In the 1.0
-rebuild the merged column has the two sides' common type, as in PostgreSQL: an `integer` column
-merged with a `numeric(4,2)` one is `numeric`, so `k / 2` divides as `numeric`.
+`customer_id` after `JOIN customers USING (customer_id)` names one column, and `SELECT *` lists it
+once, first. A later `USING` may name a column any earlier source supplies. The qualified
+`o.customer_id` and `c.customer_id` still name each side. A left join uses the left value, a right
+join the right value, and a full join the first non-null value. In the 1.0 rebuild, the merged
+column has the two sides' common type, as in PostgreSQL: an `integer` column merged with a
+`numeric(4,2)` one is `numeric`, so `k / 2` divides as `numeric`. An inner join uses the left value
+unless only the right side already has that common type and modifier. In 0.x, it uses the left value.
 
 A parenthesized join group — `FROM (orders o CROSS JOIN stores s)` — is accepted as the first
 source or as the operand of a comma, `CROSS JOIN`, or `INNER JOIN`, whose `ON` condition then

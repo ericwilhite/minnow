@@ -51,7 +51,7 @@ import {
   arrayElementType,
   typedAs,
 } from "./coerce.js";
-import { list, listed, modified, varying } from "./allow-list.js";
+import { list, listed, modified, vary, varying } from "./allow-list.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   boolLiteral,
@@ -751,22 +751,29 @@ function foldedTypes(
 function mergedRead(merged: Merged, scope: Scope, state: ExpressionState): Collated {
   const sides = merged.sides.map((side) => lowerExpression(side as Expression, scope, state));
   const { values, type } = unify(sides, state, "JOIN/USING");
-  const kept = values[merged.kept];
+  // JOIN_INNER: either side, the one that needed no coercion first (parse_clause.c).
+  const coerced = (index: number) => !samePhysicalType(sides[index]?.expr.type ?? type, type);
+  const keep = merged.inner === true && coerced(0) && !coerced(1) ? 1 : merged.kept;
+  const kept = values[keep];
   if (kept === undefined) throw new PlanningError("JOIN … USING column without its sides", "XX000");
   const pg = pgTypes(type, sides, values);
   // bpchar (char(n) beside another length or string type): its blank-insensitive semantics are
   // next/'s to add, so the read is refused, as the cast of any other side is.
   if (pg.analysed === "bpchar")
     throw unsupported("function", "a JOIN … USING column of bpchar (two character types)");
-  const collation = sides[merged.kept]?.collation;
-  // A modifier the common type drops is relabelled away (coerce keeps it for a comparison).
-  const expr: ScalarExpr = samePhysicalType(kept.expr.type, type)
-    ? kept.expr
-    : { op: "cast", input: kept.expr, type };
+  const collation = sides[keep]?.collation;
+  const all = listedAll(sides);
+  // A modifier the common type drops is relabelled away (coerce keeps it for a comparison). A
+  // kept side that is listed stays listed as a node, so an unlisted other side needs a new one.
+  const expr: ScalarExpr = !samePhysicalType(kept.expr.type, type)
+    ? { op: "cast", input: kept.expr, type }
+    : all
+      ? kept.expr
+      : vary({ ...kept.expr }, varying(kept.expr));
   return {
     ...(collation === undefined ? {} : { collation }),
     ...pg,
-    expr: list(expr, listedAll(sides)),
+    expr: list(expr, all),
     nullable: kept.nullable,
     big: kept.big,
   };
@@ -1160,7 +1167,7 @@ export function lowerJsonValue(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
-  if (expression.kind === "column") {
+  if (expression.kind === "column" && mergedSides(expression) === undefined) {
     const field = rowFieldSource(expression);
     if (field !== undefined) {
       const value = scope.rowField?.(field.qualifier, field.ordinal);

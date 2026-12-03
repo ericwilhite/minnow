@@ -20,6 +20,8 @@ interface Provenance {
 export interface Merged {
   readonly sides: readonly object[];
   readonly kept: number;
+  /** An inner join, which keeps either side: the one that needed no coercion first. */
+  readonly inner?: true;
 }
 /**
  * The PostgreSQL form the front end rewrote a node from, for next/'s lowering (numbers, not
