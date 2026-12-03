@@ -17,6 +17,11 @@ import {
 
 export const MIN_WARM = 5;
 
+export const LEGACY_MAINTENANCE_CELLS = [
+  "pk_read_compacted",
+  "pk_read_after_2k_writes",
+] as const satisfies readonly PointCellName[];
+
 const KNOWN = new Set([
   "suite",
   "minnow",
@@ -73,12 +78,9 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   const minnowVariant = (option("minnow") ?? "legacy") as MinnowVariant;
   if (!MINNOW_VARIANTS.includes(minnowVariant))
     throw new Error(`--minnow must be one of ${MINNOW_VARIANTS.join(", ")}`);
-  // The point suite is not wired for the rebuild yet: it defaults to analytics, and only that.
   const suite = option("suite") ?? (minnowVariant === "legacy" ? "all" : "analytics");
   if (suite !== "point" && suite !== "analytics" && suite !== "all")
     throw new Error(`--suite must be point, analytics or all`);
-  if (minnowVariant !== "legacy" && suite !== "analytics")
-    throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   const update = flag("update");
   const warm = Number(option("warm") ?? MIN_WARM);
   if (!Number.isInteger(warm) || warm < 1) throw new Error("--warm must be a positive integer");
@@ -88,6 +90,14 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   const only = (option("only") ?? "").split(",").filter((s) => s.length > 0);
   // `--only=,` would otherwise select every cell, so `--update` would recalibrate them all.
   if (option("only") !== undefined && only.length === 0) throw new Error("--only names no cell");
+  const legacyOnly = minnowVariant === "legacy" ? [] : LEGACY_MAINTENANCE_CELLS;
+  if (only.length > 0) {
+    const excluded = legacyOnly.filter((cell) => matchesOnly(`point/${cell}`, only));
+    if (excluded.length > 0)
+      throw new Error(
+        `${excluded.join(", ")} requires explicit table compaction; use --minnow=legacy`,
+      );
+  }
 
   const scale = option("scale") ?? "default";
   const datasets =
@@ -102,7 +112,8 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
             : scale.split(",").map(analyticsDataset);
 
   const includeAnalytics = (cell: AnalyticsCell): boolean => matchesOnly(cell.id, only);
-  const includePoint = (cell: PointCellName): boolean => matchesOnly(`point/${cell}`, only);
+  const includePoint = (cell: PointCellName): boolean =>
+    !legacyOnly.some((excluded) => cell === excluded) && matchesOnly(`point/${cell}`, only);
   const pointSelected = suite !== "analytics" && POINT_CELLS.some(includePoint);
   const selected = [
     ...(pointSelected ? POINT_CELLS.filter(includePoint).map((c) => `point/${c}`) : []),

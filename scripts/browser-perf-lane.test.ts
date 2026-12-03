@@ -3,6 +3,7 @@ import { PGlite } from "@electric-sql/pglite";
 import {
   analyticsCells,
   analyticsDataset,
+  POINT_CELLS,
   sqlFor,
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
@@ -632,19 +633,41 @@ describe("lane options", () => {
     ]);
   });
 
-  it("runs the rebuild on the analytics suite only, and keeps legacy's default", () => {
-    expect(laneOptions([]).minnowVariant).toBe("legacy");
-    expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(true);
+  it("runs 11 point cells on the rebuild when requested, without changing either default", () => {
+    const legacy = laneOptions([]);
+    expect(legacy.minnowVariant).toBe("legacy");
+    expect(legacy.selected.filter((cell) => cell.startsWith("point/"))).toEqual(
+      POINT_CELLS.map((cell) => `point/${cell}`),
+    );
     for (const variant of ["next-opfs", "next-idb"]) {
       const options = laneOptions([`--minnow=${variant}`]);
       expect(options.suite).toBe("analytics");
       expect(options.selected.length).toBeGreaterThan(0);
       expect(options.selected.some((cell) => cell.startsWith("point/"))).toBe(false);
-      for (const suite of ["point", "all"])
-        expect(() => laneOptions([`--minnow=${variant}`, `--suite=${suite}`])).toThrow(
-          "runs only --suite=analytics",
-        );
+      const point = laneOptions([`--minnow=${variant}`, "--suite=point"]);
+      expect(point.selected).toHaveLength(11);
+      expect(point.selected).toEqual(
+        POINT_CELLS.filter(
+          (cell) => cell !== "pk_read_compacted" && cell !== "pk_read_after_2k_writes",
+        ).map((cell) => `point/${cell}`),
+      );
+      expect(laneOptions([`--minnow=${variant}`, "--suite=all"]).selected).toEqual([
+        ...point.selected,
+        ...options.selected,
+      ]);
     }
     expect(() => laneOptions(["--minnow=next"])).toThrow("--minnow must be one of");
+  });
+
+  it("refuses an explicitly named legacy maintenance cell on next, even with a valid name", () => {
+    for (const unsupported of ["pk_read_compacted", "point/pk_read_after_2k_writes"]) {
+      expect(() =>
+        laneOptions([
+          "--minnow=next-opfs",
+          "--suite=point",
+          `--only=pk_read_cross_tab,${unsupported}`,
+        ]),
+      ).toThrow(/pk_read_.* requires explicit table compaction.*legacy/);
+    }
   });
 });

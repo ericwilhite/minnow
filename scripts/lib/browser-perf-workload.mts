@@ -41,7 +41,14 @@ export function browserWorkload(cellId: string, variant: MinnowVariant = "legacy
           UPDATE_SQL(t),
         ];
       }),
-      { id, cell: name, rows: POINT_ROWS, uuidRows: POINT_UUID_ROWS, generator: GENERATOR_VERSION },
+      {
+        id,
+        cell: name,
+        rows: POINT_ROWS,
+        uuidRows: POINT_UUID_ROWS,
+        generator: GENERATOR_VERSION,
+        ...(variant === "legacy" ? {} : { budgetBytes: NEXT_MEMORY_LIMIT_BYTES }),
+      },
     );
   }
   const dataset = analyticsDataset(id ?? "");

@@ -88,46 +88,80 @@ export async function openNext(
   const store: NextStore = variant === "next-idb" ? "indexeddb" : "opfs";
   const name = storeName(variant, request.db);
   if (request.fresh === true) await deleteStore(store, name);
-  if ((request.connections ?? 1) !== 1)
-    throw new Error("next/ connections beyond the first are not wired into the lane yet");
   const cap = request.minnowOptions?.executionMemoryBudgetBytes;
   if (cap === null) throw new Error("next/ has no unbounded memory setting");
   const memoryLimitBytes = cap ?? NEXT_MEMORY_LIMIT_BYTES;
   const durability = request.durability ?? "strict";
+  const connections = Math.max(1, request.connections ?? 1);
   const workers: Worker[] = [];
   const ownerErrors: string[] = [];
-  const db: MinnowDatabaseClient = connectNativeWorkerClient({
-    database: name,
-    locks: navigator.locks as unknown as WebLockManager,
-    openBroker: null,
-    context: () => ({
-      kind: "page",
-      visible: true,
+  const connect = () =>
+    connectNativeWorkerClient({
+      database: name,
+      locks: navigator.locks as unknown as WebLockManager,
+      // Web Locks elect the owner, but only the broker can give a follower its port.
+      openBroker:
+        connections > 1 || request.sharedOwner === true
+          ? () =>
+              new SharedWorker("/next-broker.js", { type: "module", name: "minnow-next-broker" })
+                .port
+          : null,
+      context: () => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
       platform: { mobile: false },
-      superseded: false,
-    }),
-    platform: { mobile: false },
-    createOwnerWorker: () => {
-      const worker = new Worker(`/next-worker.js?store=${store}`, { type: "module" });
-      workers.push(worker);
-      return worker;
-    },
-    settings: { memoryLimitBytes, durability },
-    onOwnerError: (event) => {
-      const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
-      ownerErrors.push(message.slice(0, 500));
-      console.log(`minnow-worker-error ${message.slice(0, 300)}`);
-    },
-  });
-  await db.ready();
+      createOwnerWorker: () => {
+        const worker = new Worker(`/next-worker.js?store=${store}`, { type: "module" });
+        workers.push(worker);
+        return worker;
+      },
+      settings: { memoryLimitBytes, durability },
+      onOwnerError: (event) => {
+        const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
+        ownerErrors.push(message.slice(0, 500));
+        console.log(`minnow-worker-error ${message.slice(0, 300)}`);
+      },
+    });
+  const db = connect();
+  const clients: MinnowDatabaseClient[] = [db];
+  const kill = () => {
+    for (const worker of workers) worker.terminate();
+  };
+  const close = async () => {
+    // Close followers before the owner, so they do not try to elect a successor on teardown.
+    await Promise.race([
+      Promise.allSettled(clients.slice(1).map((client) => client.close())).then(() =>
+        db.close().catch(() => undefined),
+      ),
+      new Promise((resolve) => setTimeout(resolve, 20_000)),
+    ]);
+    kill();
+  };
+  try {
+    await db.ready();
+    // Let the first connection elect the owner, then attach independent follower clients.
+    for (let i = 1; i < connections; i++) {
+      const client = connect();
+      clients.push(client);
+      await client.ready();
+    }
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  const pick = (connection = 0) => clients[connection % clients.length] ?? db;
   return {
     kind: "minnow",
-    connections: 1,
+    connections,
     config: {
       variant,
       store,
       database: name,
       durability,
+      connections,
       memoryLimitBytes,
       memoryLimitProvisional: cap === undefined,
       ownerErrors,
@@ -144,11 +178,11 @@ export async function openNext(
       };
       return consumeWideExport(batches(), wide);
     },
-    async write(sql, params) {
-      await db.execute(sql, params);
+    async write(sql, params, connection) {
+      await pick(connection).execute(sql, params);
     },
-    async read(sql, params) {
-      return (await db.query(sql, params)).rowCount;
+    async read(sql, params, connection) {
+      return (await pick(connection).query(sql, params)).rowCount;
     },
     async insertColumns(table, columns) {
       // The client's batch `insert` is not wired in the native owner yet ("IR request 3"), so a
@@ -181,15 +215,7 @@ export async function openNext(
       );
       await db.execute(`CREATE TABLE ${name} (${list.join(", ")})`);
     },
-    async close() {
-      await Promise.race([
-        db.close().catch(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 20_000)),
-      ]);
-      for (const worker of workers) worker.terminate();
-    },
-    kill() {
-      for (const worker of workers) worker.terminate();
-    },
+    close,
+    kill,
   };
 }

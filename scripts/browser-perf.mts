@@ -9,7 +9,7 @@
  *   npm run benchmark:browser -- --update                     # recalibrate this profile
  *
  * Options:
- *   --suite=point|analytics|all     default all
+ *   --suite=point|analytics|all     default all for legacy, analytics for the rebuild
  *   --minnow=legacy|next-opfs|next-idb
  *                                   which Minnow: the published 0.x (default), or the 1.0
  *                                   rebuild on OPFS or IndexedDB; each has its own profile
@@ -69,7 +69,7 @@ import {
 } from "./lib/browser-perf-workload.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
 import { compareNumericRatio } from "./lib/browser-perf-numeric.mts";
-import { laneOptions } from "./lib/browser-perf-options.mts";
+import { LEGACY_MAINTENANCE_CELLS, laneOptions } from "./lib/browser-perf-options.mts";
 import {
   compareCohortMonth,
   compareResults,
@@ -394,6 +394,8 @@ function summaryTables(
           ? j.minnow.timing.median / j.reference.timing.median
           : undefined;
       const target = baseline?.targets[j.minnow.cell];
+      const diagnosticRead =
+        minnowVariant !== "legacy" && j.minnow.cell.startsWith("point/pk_read_");
       const versusRecord =
         target?.versus === undefined
           ? undefined
@@ -433,12 +435,14 @@ function summaryTables(
                 ? "unchecked"
                 : "—"),
         verdict,
-        targetProgress(
-          target,
-          outcome(j.minnow) ?? { ok: false },
-          outcome(j.reference),
-          outcome(versusRecord),
-        ),
+        diagnosticRead
+          ? "not judged: maintenance state unverified"
+          : targetProgress(
+              target,
+              outcome(j.minnow) ?? { ok: false },
+              outcome(j.reference),
+              outcome(versusRecord),
+            ),
       ];
     });
     lines.push(renderTable(header, rows));
@@ -577,6 +581,9 @@ async function main(): Promise<number> {
     `Browser performance lane — ${profile} — run ${run} — ${firstMinutes.toFixed(1)} min`,
     `${minnowLabel()}, DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,
     `Columns: warm median / p95 · cold · peak renderer RSS. Ratio = Minnow ÷ reference warm medians (lower is better).`,
+    ...(minnowVariant !== "legacy" && pointSelected
+      ? [`Legacy only: ${LEGACY_MAINTENANCE_CELLS.join(", ")} require explicit table compaction.`]
+      : []),
     summaryTables(judged, loads, profile),
   ].join("\n");
   writeFileSync(summaryFile, `${summary}\n`);
