@@ -1,6 +1,7 @@
 /** Replays B1/B2's immutable MetadataJournal inventory through one charged window.
  * Generic preparation uses captureAudit's cooperative producer boundary, not a second store.
  */
+import { ownedController, sharedSignal } from "../signals.js";
 import { pauseIfDue, type TaskWork } from "../task.js";
 import { DATA_ALIGN, StoreCorruptionError } from "./contract.js";
 import { ReadDeniedError, type ByteBudget } from "./extents.js";
@@ -44,7 +45,7 @@ class Cursor implements RetirementCursor {
   #lastLength = 0;
   #steps = 0;
   #consumed = 0;
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   readonly #signal: AbortSignal;
   constructor(
     readonly inventory: Inventory,
@@ -96,7 +97,7 @@ class Cursor implements RetirementCursor {
       const signal =
         work.signal === undefined || work.signal === this.#signal
           ? this.#signal
-          : AbortSignal.any([work.signal, this.#signal]);
+          : sharedSignal([work.signal, this.#signal]);
       if (this.#window === undefined) throw new RetirementClosedError();
       const loaded = await this.inventory.context.read(
         this.inventory.handle,
@@ -166,7 +167,7 @@ class Cursor implements RetirementCursor {
 }
 class Inventory implements RetirementInventory {
   readonly #cursors = new Set<Cursor>();
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   get signal(): AbortSignal {
     return this.#stop.signal;
   }

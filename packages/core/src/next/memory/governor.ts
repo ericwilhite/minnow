@@ -30,6 +30,7 @@
  * bigintBytes per retained BigInt; collation-fallback strings use stringBytes. Managed memory
  * only; browser RSS is measured separately at Gate D.
  */
+import { ownedOrNone } from "../signals.js";
 import { BATCH_TARGET_BYTES } from "../vector/vector.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "./retry-guard.js";
 import { MemoryAdmissionError } from "../memory-values.js";
@@ -2876,10 +2877,10 @@ export class Governor implements MemoryGovernor {
         // wait without pretending the other holder's outstanding operation finished.
         await new Promise<void>((resolve, reject) => {
           const abort = () => reject(abortReason(signal));
-          signal?.addEventListener("abort", abort, { once: true });
+          ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
           void work
             .then(resolve, reject)
-            .finally(() => signal?.removeEventListener("abort", abort));
+            .finally(() => ownedOrNone(signal)?.removeEventListener("abort", abort));
           if (signal?.aborted) abort();
         });
       }
@@ -3127,7 +3128,7 @@ export class Governor implements MemoryGovernor {
     }
     return new Promise<void>((resolve, reject) => {
       const open = () => {
-        signal?.removeEventListener("abort", abort);
+        ownedOrNone(signal)?.removeEventListener("abort", abort);
         resolve();
       };
       const abort = () => {
@@ -3138,7 +3139,7 @@ export class Governor implements MemoryGovernor {
         abort();
         return;
       }
-      signal?.addEventListener("abort", abort, { once: true });
+      ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
       this.#turnstile.add(open);
     });
   }
@@ -3534,7 +3535,7 @@ export class Governor implements MemoryGovernor {
         resolve,
         reject,
         detach: () => {
-          signal?.removeEventListener("abort", cancel);
+          ownedOrNone(signal)?.removeEventListener("abort", cancel);
         },
         aborted: () => signal?.aborted === true && !first,
         withdraw: cancel,
@@ -3552,7 +3553,7 @@ export class Governor implements MemoryGovernor {
         if (this.#queueOf(entry) !== null) cancel();
         return;
       }
-      signal?.addEventListener("abort", cancel, { once: true });
+      ownedOrNone(signal)?.addEventListener("abort", cancel, { once: true });
       this.#watchStall(entry);
       this.#drain();
     });

@@ -1,5 +1,6 @@
 /** Expanding JSON retires producer credit before a larger atomic admission.
  * Prefix output is file-backed until this pass completes; no ancestor sees replayed rows. */
+import { ownedController, ownedSignal } from "../signals.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
@@ -71,7 +72,7 @@ export interface JsonPhaseContext {
   readonly dispose: (release: () => MaybePromise<void>) => void;
 }
 export class JsonPhaseOperator implements Operator {
-  readonly #controller = new AbortController();
+  readonly #controller = ownedController();
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
   readonly #read: SpillIo;
   readonly #write: SpillIo;
@@ -163,7 +164,7 @@ export class JsonPhaseOperator implements Operator {
           collector,
         );
     this.#parentAbort = () => this.abort(shared.signal.reason);
-    shared.signal.addEventListener("abort", this.#parentAbort, { once: true });
+    ownedSignal(shared.signal).addEventListener("abort", this.#parentAbort, { once: true });
     this.#constructed = true;
     this.#constructionCleanup.length = 0;
     if (shared.signal.aborted) this.#parentAbort();
@@ -375,7 +376,7 @@ export class JsonPhaseOperator implements Operator {
       } catch (e) {
         errors.push(e);
       }
-      this.shared.signal.removeEventListener("abort", this.#parentAbort);
+      ownedSignal(this.shared.signal).removeEventListener("abort", this.#parentAbort);
       if (errors.length) throw new AggregateError(errors, "JSON checkpoint cleanup failed");
     })());
   }

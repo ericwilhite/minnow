@@ -336,7 +336,12 @@ export class RestoredAggregateOperator {
         const output = [...this.#keyTypes, ...this.rel.aggregates.map((a) => a.type)];
         for await (const batch of this.#read(this.phase.output.read(output))) {
           this.check();
+          // A task yield once the slice is due, before and after each push (as hybrid.ts's
+          // output loop: in-memory spill reads settle in microtasks).
+          await this.pace();
+          this.check();
           if (this.downstream.push(batch) === "blocked") await this.downstream.ready();
+          await this.pace();
         }
       }
     } finally {

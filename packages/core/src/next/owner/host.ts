@@ -1,3 +1,4 @@
+import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 /**
  * The owner runtime: what runs inside the owner worker (a dedicated worker a page started, or a
@@ -363,6 +364,8 @@ export async function startOwnerHost<F>(
     return fenceClosing;
   };
   const isReleasing = () => fenceClosing !== null;
+  /** Removes the locks' loss listeners when the owner lets them go (#84 round 5 review, P2). */
+  const lossWatches: Array<() => void> = [];
   const stop = (reason: StepDown["reason"], graceful: boolean): Promise<void> => {
     if (stopped !== null) {
       if (!graceful)
@@ -430,6 +433,8 @@ export async function startOwnerHost<F>(
         failure = error;
         console.error("Owner could not report release; reload this page", error);
       }
+      // The providers may keep their loss signals alive: the watches go with the locks.
+      for (const unwatch of lossWatches.splice(0)) unwatch();
       lock.release();
       heldHostLock.release();
       skew?.close();
@@ -467,8 +472,10 @@ export async function startOwnerHost<F>(
         void stop("superseded", true);
     };
 
-  lock.lost.addEventListener("abort", () => void stop("lockLost", false), { once: true });
-  heldHostLock.lost.addEventListener("abort", () => void stop("lockLost", false), { once: true });
+  lossWatches.push(
+    followAbort(lock.lost, () => void stop("lockLost", false)),
+    followAbort(heldHostLock.lost, () => void stop("lockLost", false)),
+  );
 
   // Announce this owner, now registered: a client connected to a previous owner (idle, its port
   // dead without a word) learns of the change at once and reconnects (connector.ts "Losing the

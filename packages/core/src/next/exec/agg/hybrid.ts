@@ -2,6 +2,7 @@
  * freezes, resident groups keep transitioning; new groups spill in source order.
  * Law: REL_17_STABLE nodeAgg.c, "Spilling To Disk" (lines 196-226).
  */
+import { ownedController, ownedOrNone } from "../../signals.js";
 import type { MaybePromise } from "../../access/key-index.js";
 import type { Grant } from "../../memory/governor.js";
 import type { Rel } from "../../ir/ir.js";
@@ -89,7 +90,7 @@ export class HybridAggregateOperator implements Operator {
   readonly #residentRows: Uint16Array;
   readonly #newRows: Uint16Array;
   readonly #ids: Int32Array;
-  readonly #controller = new AbortController();
+  readonly #controller = ownedController();
   readonly #parentAbort: () => void;
   #workspace: HashWorkspace;
   #arena: OutputArena;
@@ -182,7 +183,7 @@ export class HybridAggregateOperator implements Operator {
       this.#restore = this.#resume(shared.resume);
     }
     this.#parentAbort = () => this.abort(shared.signal?.reason);
-    shared.signal?.addEventListener("abort", this.#parentAbort, { once: true });
+    ownedOrNone(shared.signal)?.addEventListener("abort", this.#parentAbort, { once: true });
     if (shared.signal?.aborted) this.#parentAbort();
   }
   #makeHash(): AggregateOperator {
@@ -625,8 +626,16 @@ export class HybridAggregateOperator implements Operator {
         }),
         ...this.rel.aggregates.map((c) => c.type),
       ];
-      for await (const batch of this.#output.read(outputTypes))
+      for await (const batch of this.#output.read(outputTypes)) {
+        // A task yield once the slice is due, before and after each push: over an in-memory spill
+        // service every read settles in a microtask, so neither the reads nor a downstream ready
+        // at once would ever yield, and a slow consumer's push spends the same slice (#84 review).
+        const before = this.#pace();
+        if (before) await before;
         if (this.downstream.push(batch) === "blocked") await this.downstream.ready();
+        const paced = this.#pace();
+        if (paced) await paced;
+      }
     }
     this.profile.spilledBytes = this.#files.written;
     await this.downstream.finish();
@@ -670,7 +679,7 @@ export class HybridAggregateOperator implements Operator {
       clean(() => this.#ioPool.free(8 * BATCH_ROWS + PASS_METADATA_BYTES));
       clean(() => this.#ioPool.close());
       clean(() => this.#grants.close());
-      this.shared.signal?.removeEventListener("abort", this.#parentAbort);
+      ownedOrNone(this.shared.signal)?.removeEventListener("abort", this.#parentAbort);
       if (errors.length) throw new AggregateError(errors, "Hybrid aggregate cleanup failed");
     })());
   }

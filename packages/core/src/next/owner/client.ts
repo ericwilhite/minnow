@@ -1,3 +1,4 @@
+import { ownedSignal, ownedOrNone } from "../signals.js";
 import type { RekeyEffect } from "../access/changes.js";
 import {
   SnapshotClient,
@@ -159,6 +160,9 @@ export interface ProtocolTask {
    * caller rejection. Also resolves on proven never-sent refusal and irreversible close;
    * retirement alone is NOT proof of commitment. */
   readonly retired: Promise<void>;
+  /** Whether the request was ever posted to an owner. False after it settles means no owner saw
+   * it: nothing it asked for took effect, and nothing needs undoing. */
+  sent(): boolean;
 }
 
 /** Internal bridge for B6's lossless decoder/external store. Delivery is backpressured until
@@ -249,7 +253,8 @@ interface Pending {
   sentOn: number;
   readonly cursor: CursorQueue | null;
   signal: AbortSignal | undefined;
-  readonly mutation: boolean;
+  /** Set once from the caller's options, after the request is registered (`#request`). */
+  mutation: boolean;
   cancelCleanup: (() => void) | null;
   cancelRequested: boolean;
   /** Caller got unknown; retain the wire identity, but no longer retain result payloads. */
@@ -399,6 +404,26 @@ export class ProtocolClient {
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
+  /**
+   * Whether requests may go on the current connection: its welcome came and the requests made
+   * before it went first (`connect`, `reconnect`). Until then a request waits in `#pending`, so
+   * the owner receives a client's requests in issue order (#84 round 5 review, P1: an UPDATE
+   * issued during hello was posted at once and ran before the INSERT issued before it).
+   */
+  #drained = false;
+  /**
+   * The requests waiting to be posted, in issue order: `#send` only adds here, and `#pump` alone
+   * posts, in this order, once the connection is ready (#84 round 6 review, P1: a request issued
+   * while an earlier one's parameters were being copied, or while a replaced connection's drain
+   * ran, was posted ahead of requests issued before it). A drain rebuilds it from `#pending`.
+   */
+  #outbox: Array<
+    | { readonly pending: Pending; readonly retry: boolean }
+    /** A message that must follow the requests queued before it (a prepared handle's release). */
+    | { readonly pending: null; readonly post: (port: MessagePort) => void }
+  > = [];
+  /** `#pump` is posting: a request it causes (a getter, a callback) waits behind it. */
+  #pumping = false;
   #prepared = 0;
   /** Prepared id → its statement kind, as the owner's front end classified it (`Prepared`). */
   readonly #preparedKinds = new Map<number, PreparedStatementKind>();
@@ -499,11 +524,16 @@ export class ProtocolClient {
 
   /** Opens the first connection. */
   async connect(port: MessagePort, signal?: AbortSignal): Promise<Welcome> {
-    const welcome = await this.#open(port, signal);
+    const opening = this.#open(port, signal);
+    const generation = this.#generation;
+    const welcome = await opening;
+    // A newer connection replaced this one meanwhile: its own continuation drains.
+    if (generation !== this.#generation) return welcome;
     this.#unreachable = null;
-    // Requests made while connecting were never sent: they go now, as a reconnect's would.
+    // Requests made while connecting were never sent: they go now, in issue order, as a
+    // reconnect's would, and only then does a new request go at once.
     for (const live of this.#live) live.generation = this.#generation;
-    this.#resendPending(true);
+    this.#resendPending();
     return welcome;
   }
 
@@ -533,7 +563,11 @@ export class ProtocolClient {
 
   /** Opens the next generation on `port` and resends unanswered requests. */
   async reconnect(port: MessagePort, signal?: AbortSignal): Promise<Welcome> {
-    const welcome = await this.#open(port, signal);
+    const opening = this.#open(port, signal);
+    const generation = this.#generation;
+    const welcome = await opening;
+    // A newer connection replaced this one meanwhile: its own continuation drains.
+    if (generation !== this.#generation) return welcome;
     // Every session with a transaction open on the old generation is lost with it: a cause before
     // every unanswered request.
     for (const [session, state] of this.#sessions) if (state !== "idle") this.#addCause(session, 0);
@@ -542,16 +576,17 @@ export class ProtocolClient {
     this.#session0.transaction = "idle";
     this.#unreachable = null;
     this.#restartLives();
-    this.#resendPending(false);
+    this.#resendPending();
     return welcome;
   }
 
   /**
    * Sends every request without a terminal reply on the new connection (`connect`, `reconnect`):
-   * once, in issue order, with its original request id. A request already posted on this very
-   * connection (issued during its handshake) is not sent again.
+   * once, in issue order, with its original request id. Nothing goes on a connection before
+   * this runs (`#drained`), so requests issued during its handshake go here too, in their place.
    */
-  #resendPending(first: boolean): void {
+  #resendPending(): void {
+    const outbox: Array<{ readonly pending: Pending; readonly retry: boolean }> = [];
     // In send order. Nothing is decided here: every request that was sent goes back to the new
     // owner unchanged, whose ledger answers it (a recorded outcome, or a refusal saying what its
     // absence proves). A request that depended on the old connection is not resendable, so the
@@ -559,11 +594,11 @@ export class ProtocolClient {
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
       if (pending.sentOn === this.#generation) continue;
       const { session, kind } = pending;
-      // An unanswered BEGIN (or unknown text) may have opened a transaction there: a cause at its
-      // place in the sequence, discharged only by a confirmed end after it. On the first
-      // connection only one actually sent (on a handshake that failed) can have: one made while
-      // connecting and never sent opened nothing, and goes now like any other.
-      if (session !== null && (kind === "begin" || kind === "unknown") && (!first || pending.sent))
+      // An unanswered BEGIN (or unknown text) that was sent may have opened a transaction there:
+      // a cause at its place in the sequence, discharged only by a confirmed end after it. One
+      // never sent opened nothing, on the first connection or a reconnect, and goes now like any
+      // other (#84 round 6 review, P1: a BEGIN issued during a reconnect was refused as lost).
+      if (session !== null && (kind === "begin" || kind === "unknown") && pending.sent)
         this.#addCause(session, pending.seq);
       if (!pending.sent && session !== null && this.#isLost(session) && kind !== "rollback") {
         // Never sent, so nothing took effect; on the new owner it would run outside the lost
@@ -581,8 +616,12 @@ export class ProtocolClient {
       pending.dictionaries = new StreamDictionaries();
       if (pending.cursor !== null) pending.cursor.dictionaries = pending.dictionaries;
       pending.columns = null;
-      this.#send(pending, pending.sent);
+      outbox.push({ pending, retry: pending.sent });
     }
+    // Everything not yet on this connection, in issue order; nothing went before it.
+    this.#outbox = outbox;
+    this.#drained = true;
+    this.#pump();
   }
 
   /**
@@ -611,7 +650,11 @@ export class ProtocolClient {
           pending.frames.length = 0; // Buffered frames already returned their owner credit.
           pending.columns = null;
           pending.dictionaries = new StreamDictionaries();
-          const error = new OutcomeUnknownError("unresponsive", { cause });
+          // Formatted, with its cause: a kept rejection otherwise keeps this client (#84 round 9
+          // review, P3: 24 of 24 closed clients reachable while their callers kept the errors).
+          const error = formatted(
+            new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
+          );
           if (pending.cursor !== null) {
             if (pending.cursor instanceof ExportQueue) {
               const window =
@@ -653,35 +696,56 @@ export class ProtocolClient {
     // Releases name the old connection's streams, which ended with it.
     this.#takeReleases();
     this.#port?.close();
+    // A handshake still waiting on the port this one replaces ends now: its promise settles and
+    // its listener goes (#84 round 6 review, P2: 24 superseded handshakes never settled and kept
+    // 24 closed clients reachable).
+    const superseded = this.#welcome;
+    this.#welcome = null;
+    // Its stack formatted at once: V8 keeps an unformatted stack's receivers, this client among
+    // them, for as long as the caller keeps the error (#84 round 7 review, P2: 24 kept
+    // supersession errors kept 24 closed clients).
+    superseded?.reject(
+      formatted(new OwnerUnreachableError("a newer connection replaced this handshake")),
+    );
     this.#port = port;
+    this.#drained = false;
     this.#generation++;
     port.onmessage = (event: MessageEvent) => {
       if (this.#port !== port) return;
       this.#receive(event.data as OwnerMessage);
     };
+    if (signal?.aborted === true) {
+      // Refused before anything is registered: a listener left on the signal would keep this
+      // client reachable after it closes (#84 round 5 review, P2: 24 refused connects kept 24).
+      this.#port = null;
+      port.close();
+      const refused = new OwnerUnreachableError("the owner did not answer the handshake");
+      // Formatted now: V8 keeps an unformatted stack's receivers, this client among them, for as
+      // long as the caller keeps the error.
+      void refused.stack;
+      return Promise.reject(refused);
+    }
     return new Promise<Welcome>((resolve, reject) => {
       const onAbort = () => {
         if (this.#port !== port || this.#welcome === null) return;
         this.#welcome = null;
         this.#port = null;
         port.close();
-        reject(new OwnerUnreachableError("the owner did not answer the handshake"));
+        reject(formatted(new OwnerUnreachableError("the owner did not answer the handshake")));
       };
-      signal?.addEventListener("abort", onAbort, { once: true });
+      ownedOrNone(signal)?.addEventListener("abort", onAbort, { once: true });
       this.#welcome = {
         resolve: (welcome) => {
-          signal?.removeEventListener("abort", onAbort);
+          ownedOrNone(signal)?.removeEventListener("abort", onAbort);
           resolve(welcome);
         },
         reject: (error) => {
-          signal?.removeEventListener("abort", onAbort);
-          reject(error);
+          ownedOrNone(signal)?.removeEventListener("abort", onAbort);
+          // Every handshake rejection formatted here, a refusal's and a failure's too (#84 round 8
+          // review, P3: 24 kept refusals kept 24 closed clients).
+          reject(formatted(error));
         },
       };
-      if (signal?.aborted === true) {
-        onAbort();
-        return;
-      }
       port.postMessage({
         t: "hello",
         databaseId: this.#databaseId,
@@ -712,11 +776,13 @@ export class ProtocolClient {
     this.#port?.close();
     const welcome = this.#welcome;
     this.#welcome = null;
-    welcome?.reject(new ClientClosedError());
+    welcome?.reject(formatted(new ClientClosedError()));
     for (const pending of [...this.#pending.values()]) this.#fail(pending, new ClientClosedError());
     this.#sessions.clear();
     this.#lostCauses.clear();
     this.#preparedKinds.clear();
+    this.#heldReleases.clear();
+    this.#outbox = [];
     this.#session0.transaction = "idle";
   }
 
@@ -942,8 +1008,31 @@ export class ProtocolClient {
   /** Releases a connection-scoped prepared handle. It cannot survive a reconnect. */
   unprepare(id: number): void {
     this.#preparedKinds.delete(id);
-    if (!this.#closed) this.#port?.postMessage({ t: "unprepare", id });
+    if (this.#closed) return;
+    // After the requests issued before it that use the handle have finished: the owner releases a
+    // handle at once, while an execution may still wait behind its session (#84 round 7 review,
+    // P2: a release posted at once overtook an execution issued before it, which then failed with
+    // "Prepared statement 1 does not exist"). A reconnect drops it with the handle.
+    const uses = new Set<number>();
+    for (const pending of this.#pending.values())
+      if ((pending.body as { prepared?: unknown }).prepared === id) uses.add(pending.seq);
+    if (uses.size > 0) this.#heldReleases.set(id, uses);
+    else this.#queueUnprepare(id);
   }
+
+  /** Posts a prepared handle's release behind every request queued before it. */
+  #queueUnprepare(id: number): void {
+    this.#outbox.push({
+      pending: null,
+      post: (port) => {
+        port.postMessage({ t: "unprepare", id });
+      },
+    });
+    this.#pump();
+  }
+
+  /** Prepared handles released while requests issued before still use them: id → their seqs. */
+  readonly #heldReleases = new Map<number, Set<number>>();
 
   execute(
     id: number,
@@ -1002,7 +1091,7 @@ export class ProtocolClient {
         signal?.throwIfAborted();
         const { seq, promise } = this.#request({ t: "admin", op, args });
         const abort = () => this.cancel(seq);
-        signal?.addEventListener("abort", abort, { once: true });
+        ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
         if (signal?.aborted) abort();
         try {
           return (await promise).value;
@@ -1016,7 +1105,7 @@ export class ProtocolClient {
             throw signal.reason;
           throw error;
         } finally {
-          signal?.removeEventListener("abort", abort);
+          ownedOrNone(signal)?.removeEventListener("abort", abort);
         }
       },
       () => {
@@ -1173,8 +1262,12 @@ export class ProtocolClient {
     const abort = () => {
       if (this.#pending.has(pending.seq)) this.cancel(pending.seq);
     };
-    signal.addEventListener("abort", abort, { once: true });
-    pending.cancelCleanup = () => signal.removeEventListener("abort", abort);
+    // Removed from the signal it was added to, looked up once (#84 round 6 review, P2).
+    const owned = ownedSignal(signal);
+    owned.addEventListener("abort", abort, { once: true });
+    pending.cancelCleanup = () => {
+      owned.removeEventListener("abort", abort);
+    };
     if (signal.aborted) abort();
   }
 
@@ -1327,8 +1420,11 @@ export class ProtocolClient {
     cursor: CursorQueue | null = null,
     options: ProtocolCallOptions = {},
   ): ProtocolTask {
-    if (options.signal?.aborted)
-      return this.#refuse(new CancelledError(), cursor, options.signal.reason);
+    // Read once: a getter runs caller code, which may close this client. A later read that closed
+    // it bound a listener for the settled request on the caller's signal's follower, which nothing
+    // removed (#84 round 9 review, P3: 24 of 24 closed clients kept while the signal lived).
+    const signal = options.signal;
+    if (signal?.aborted) return this.#refuse(new CancelledError(), cursor, signal.reason);
     if (this.#replaced !== null) return this.#refuse(this.#replaced, cursor);
     if (this.#closed) return this.#refuse(new ClientClosedError(), cursor);
     if (this.#unreachable !== null) {
@@ -1382,12 +1478,7 @@ export class ProtocolClient {
       sentOn: 0,
       cursor,
       signal: undefined,
-      mutation:
-        body.t === "write" ||
-        kind === "commit" ||
-        (body.t === "statement" &&
-          options.mutation === true &&
-          (kind === "other" || kind === "unknown")),
+      mutation: body.t === "write" || kind === "commit",
       cancelCleanup: null,
       cancelRequested: false,
       abandoned: false,
@@ -1408,21 +1499,73 @@ export class ProtocolClient {
       };
       promise.then(closeCursor, closeCursor);
     }
-    if (options.signal) this.#bindSignal(pending, options.signal);
+    // Registered before the caller's options are read: a getter on them runs caller code, which
+    // may release a prepared handle this request uses (held behind it, as it is pending) or close
+    // the client (which settles it). Read before, the release overtook the execution and failed
+    // it, and a request registered on the closed client stayed pending (#84 round 8 review, P3).
+    if (body.t === "statement" && (kind === "other" || kind === "unknown"))
+      pending.mutation = options.mutation === true;
+    if (this.#pending.get(seq) !== pending)
+      return { seq, promise, retired, sent: () => pending.sent };
+    if (signal) this.#bindSignal(pending, signal);
     if (this.#pending.has(seq)) this.#send(pending, false);
     this.onActivity?.();
-    return { seq, promise, retired };
+    return { seq, promise, retired, sent: () => pending.sent };
   }
 
+  /** Queues `pending` behind every request issued before it (`#outbox`), and sends what it can. */
   #send(pending: Pending, retry: boolean): void {
-    if (this.#port !== null) {
-      // First sent now: it belongs to this connection (generation 0 means none was ever open).
-      if (!pending.sent) pending.generation = this.#generation;
-      pending.sent = true;
-      pending.sentOn = this.#generation;
+    this.#outbox.push({ pending, retry });
+    this.#pump();
+  }
+
+  /**
+   * The one sender: posts the queued requests in issue order while the connection is ready (its
+   * welcome came and the drain ran). Not reentrant: a request issued while it posts (a parameter
+   * getter during the message's copy, a callback) waits in the queue behind the others.
+   */
+  #pump(): void {
+    if (this.#pumping) return;
+    this.#pumping = true;
+    try {
+      while (this.#outbox.length > 0 && this.#ready()) {
+        const next = this.#outbox.shift();
+        if (next === undefined) continue;
+        if (next.pending === null) {
+          if (this.#port !== null) next.post(this.#port);
+          continue;
+        }
+        // Settled meanwhile (cancelled before it was sent, the client closed): not sent.
+        if (this.#pending.get(next.pending.seq) !== next.pending) continue;
+        this.#post(next.pending, next.retry);
+      }
+    } finally {
+      this.#pumping = false;
     }
+  }
+
+  /** Requests may go now: a port whose welcome came, after the drain of the earlier requests. */
+  #ready(): boolean {
+    return this.#port !== null && this.#welcome === null && this.#drained;
+  }
+
+  #post(pending: Pending, retry: boolean): void {
+    // Cancelled before it was ever sent: it is not sent (its effect is none). The signal is read
+    // here too, not only through its listener (#84 round 3 review, P1: an INSERT cancelled
+    // before the first connection, behind a listener that stopped the event, committed once the
+    // owner connected).
+    if (!pending.sent && (pending.cancelRequested || pending.signal?.aborted === true)) {
+      this.cancel(pending.seq);
+      return;
+    }
+    const port = this.#port;
+    if (port === null) return;
+    // First sent now: it belongs to this connection (generation 0 means none was ever open).
+    if (!pending.sent) pending.generation = this.#generation;
+    pending.sent = true;
+    pending.sentOn = this.#generation;
     const releases = this.#takeReleases();
-    this.#port?.postMessage({
+    port.postMessage({
       ...pending.body,
       ...(releases === null ? {} : { releases }),
       seq: pending.seq,
@@ -1480,8 +1623,20 @@ export class ProtocolClient {
     const pending = this.#pending.get(seq);
     if (pending === undefined) return;
     this.#pending.delete(seq);
+    // A settled request leaves the queue now, not when the pump next runs: a disconnected client
+    // may never pump again, and the entry holds the request's body and signal (#84 round 7 review,
+    // P2: 64 cancelled offline INSERTs kept their signals and 64 KiB parameters past close).
+    if (!pending.sent) {
+      const at = this.#outbox.findIndex((entry) => entry.pending === pending);
+      if (at >= 0) this.#outbox.splice(at, 1);
+    }
     pending.cancelCleanup?.();
     pending.cancelCleanup = null;
+    for (const [id, uses] of this.#heldReleases)
+      if (uses.delete(seq) && uses.size === 0) {
+        this.#heldReleases.delete(id);
+        if (!this.#closed) this.#queueUnprepare(id);
+      }
     this.#sequencer.resolve(seq);
     if (pending.control && pending.session === 0) this.#session0.unresolvedControl--;
     pending.retire();
@@ -1524,14 +1679,20 @@ export class ProtocolClient {
    * rejects, and so does a cursor's queue, which its consumer waits on.
    */
   #refuse(error: Error, cursor: CursorQueue | null, reason: unknown = error): ProtocolTask {
+    formatted(error);
     if (cursor !== null) {
       cursor.error = error;
       cursor.rejectColumns(error);
       cursor.wake?.();
     }
     // AbortSignal.reason may be any value; preserve it as the cancellation contract requires.
-    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-    return { seq: -1, promise: Promise.reject(reason), retired: Promise.resolve() };
+    return {
+      seq: -1,
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+      promise: Promise.reject(reason),
+      retired: Promise.resolve(),
+      sent: () => false,
+    };
   }
 
   /**
@@ -1540,6 +1701,9 @@ export class ProtocolClient {
    * reply, a broken frame, a reconnect, `close()`.
    */
   #fail(pending: Pending, error: Error): void {
+    // Formatted before the caller can keep it (`formatted`; #84 round 8 review, P3: 24 kept
+    // rejections of `close()` kept 24 closed clients).
+    formatted(error);
     const reason: unknown =
       pending.signal?.aborted && "code" in error && error.code === "MINNOW_CANCELLED"
         ? pending.signal.reason
@@ -1882,4 +2046,10 @@ function emptySummary(): StatementSummary {
     transaction: "idle",
     catalogVersion: 0,
   };
+}
+
+/** `error` with its stack formatted now, so it keeps no receiver of the frames that made it. */
+function formatted<E extends Error>(error: E): E {
+  void error.stack;
+  return error;
 }

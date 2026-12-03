@@ -1,5 +1,6 @@
 /** Original child identity ranges for deferred actions. All ranges share the root directory;
  * current versions are a spilled table/row radix, never a Map or a file per rowset. */
+import { ownedController, linkSignals, type LinkedSignal } from "../signals.js";
 import type { RowTargetRange } from "../access/statement-command.js";
 import { SpillCorruptionError } from "../spill/contract.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -36,7 +37,7 @@ function rowId(id: number): void {
 }
 
 export class RegistryTargets {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: RegistryTargetScope | null;
   #record: Uint8Array | null = null;
   #next = 0;
@@ -140,13 +141,31 @@ export class RegistryTargets {
     source: (signal: AbortSignal) => AsyncIterable<NativeRowIdentity>,
   ): Promise<RowTargetRange> {
     return this.#work(async () => {
+      // Linked for this capture, not `AbortSignal.any` (next/signals.ts): one capture per changed
+      // parent row of a cascade (#84 review: 2 composites per parent). Checked from its sources
+      // (`#check` reads the scope's; `linked.check()` both) and released when the capture ends.
+      const linked = linkSignals([this.scope.signal, this.#stop.signal]);
+      try {
+        return await this.#capture(source, linked);
+      } finally {
+        linked.release();
+      }
+    });
+  }
+  async #capture(
+    source: (signal: AbortSignal) => AsyncIterable<NativeRowIdentity>,
+    linked: LinkedSignal,
+  ): Promise<RowTargetRange> {
+    {
       const from = this.#allocate(),
-        signal = AbortSignal.any([this.scope.signal, this.#stop.signal]);
+        signal = linked.signal;
       let count = 0;
       for await (const row of source(signal)) {
         this.#check(signal);
+        linked.check();
         await this.scope.checkpoint();
         this.#check(signal);
+        linked.check();
         const current = await this.#resolve(row.tableId, row.rowId),
           record = this.#record;
         if (!current || !record) continue;
@@ -158,17 +177,20 @@ export class RegistryTargets {
         view.setUint8(16, 1);
         await this.scope.directory.put(TARGET, id, record);
         this.#check(signal);
+        linked.check();
         count++;
       }
       this.#check(signal);
+      linked.check();
       const record = this.#record;
       if (!record) invalid();
       record.fill(0);
       viewOf(record).setFloat64(0, count, true);
       await this.scope.directory.put(TARGET, from, record);
       this.#check(signal);
+      linked.check();
       return { spoolId: this.scope.rootId, from, count };
-    });
+    }
   }
   async *rows(range: RowTargetRange, signal: AbortSignal): AsyncIterable<CapturedRowIdentity> {
     this.#check(signal);

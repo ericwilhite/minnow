@@ -1,5 +1,6 @@
 /** Real native composition for local and worker owners. No simulator/test executor or 0.x
  * engine fallback. Backend selection/namespace preflight belongs to the storage adapter. */
+import { ownedSignal } from "../signals.js";
 import {
   OwnershipLostError,
   type StorageBackend,
@@ -14,7 +15,7 @@ import { listedRootExtents, reachableExtents } from "../format/reachable.js";
 import { openWritePath } from "../write/engine.js";
 import type { WritePath } from "../access/write-path.js";
 import { createLowerer } from "../lower/create.js";
-import { ChunkReader } from "../page/reader.js";
+import { directChunkReads } from "../exec/scan.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { ScratchSpillService } from "../spill/scratch-spill.js";
 import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
@@ -178,7 +179,7 @@ async function openResources(
       writePath: path,
       governor,
       spill,
-      reads: { open: (pages, chunk, read) => ChunkReader.open(pages, chunk, read) },
+      reads: directChunkReads,
       ...(options.transactionIdleTimeoutMs === undefined
         ? {}
         : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
@@ -236,7 +237,7 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
   let closing: Promise<void> | null = null;
   const close = () =>
     (closing ??= (async () => {
-      lease.signal.removeEventListener("abort", lost);
+      ownedSignal(lease.signal).removeEventListener("abort", lost);
       const drain = server.quiesce("closing");
       try {
         await cleanup([() => drain.drained, () => resources.close(), () => lease.release()]);
@@ -250,7 +251,7 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
       console.error("Native owner close after ownership loss failed", error);
     });
   };
-  lease.signal.addEventListener("abort", lost, { once: true });
+  ownedSignal(lease.signal).addEventListener("abort", lost, { once: true });
   if (lease.signal.aborted) {
     await close();
     checkLease(lease);

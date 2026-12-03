@@ -55,6 +55,7 @@
  * without changing the owner's epoch. Ordinary I/O checks epoch; publication checks full identity.
  * Missing identifies a fresh store; malformed/exhausted records refuse, never reset.
  */
+import { followAbort } from "../signals.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { validLogHeaderEnvelope } from "./durable-header.js";
 import {
@@ -421,7 +422,12 @@ class IdbLease implements OwnerLease {
   readonly epoch: number;
   readonly database: TrackedConnection;
   readonly #lock: NativeAuthority;
+  /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
+   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
+  /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
+  #unwatch: () => void = () => undefined;
 
   readonly #closeConnection: () => Promise<ReleaseReport>;
   #metadataCache: IdbMetadataCache | null = null;
@@ -456,7 +462,7 @@ class IdbLease implements OwnerLease {
     this.#closeConnection = closeConnection;
     if (lock.lost.aborted) this.lose();
     else
-      lock.lost.addEventListener("abort", () => {
+      this.#unwatch = followAbort(lock.lost, () => {
         this.lose();
       });
   }
@@ -561,6 +567,7 @@ class IdbLease implements OwnerLease {
    * rejects with `ReleaseUnsettledError`.
    */
   async release(): Promise<ReleaseReport> {
+    this.#unwatch();
     this.lose();
     try {
       return await this.#closeConnection();

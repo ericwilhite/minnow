@@ -13,6 +13,7 @@ import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
 import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
+import { ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 
 /** Fixed bookkeeping for the one prepared native row step. */
 export const WRITE_ROW_STEP_BYTES = 256;
@@ -55,7 +56,7 @@ export class WriteCredits {
   readonly metadata: Grant;
   readonly commits: Grant;
   readonly merge: Grant;
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   readonly #abort: () => void;
   #closed = false;
   #mergeActive: Grant | null = null;
@@ -357,7 +358,7 @@ export class WriteCredits {
     this.merge = merge;
     this.#rowMinimum = minimum.rows;
     this.#abort = () => this.cancel(signal?.reason);
-    signal?.addEventListener("abort", this.#abort, { once: true });
+    ownedOrNone(signal)?.addEventListener("abort", this.#abort, { once: true });
     if (signal?.aborted) this.#abort();
   }
 
@@ -711,8 +712,31 @@ export class WriteCredits {
     nativeMinimum = false,
     holdings?: () => WaitingHoldings,
   ): Promise<void> {
-    const stop =
-      signal === undefined ? this.#stop.signal : AbortSignal.any([signal, this.#stop.signal]);
+    // One composite per statement (or open) and owner (next/signals.ts `sharedSignal`): an
+    // `AbortSignal.any` per growth on a long-lived signal costs Node a cleanup pass over every
+    // earlier one.
+    await this.#grow(
+      grant,
+      wanted,
+      signal === undefined ? this.#stop.signal : sharedSignal([signal, this.#stop.signal]),
+      metadata,
+      includesProgress,
+      funding,
+      nativeMinimum,
+      holdings,
+    );
+  }
+
+  async #grow(
+    grant: Grant,
+    wanted: number,
+    stop: AbortSignal,
+    metadata: number,
+    includesProgress: boolean,
+    funding: "commit" | "merge" | undefined,
+    nativeMinimum: boolean,
+    holdings: (() => WaitingHoldings) | undefined,
+  ): Promise<void> {
     const accounts = [this.rows, this.metadata, this.commits, this.merge];
     const target = accounts.indexOf(grant);
     if (target < 0) throw new Error("Growth must belong to the native write owner");
@@ -1102,7 +1126,7 @@ export class WriteCredits {
     this.#closed = true;
     this.#changed = null;
     this.cancel(new GrantClosedError("write owner minimum"));
-    this.signal?.removeEventListener("abort", this.#abort);
+    ownedOrNone(this.signal)?.removeEventListener("abort", this.#abort);
     for (const grant of [this.metadata, this.commits, this.merge]) grant.close();
     if (!keepRowsForReaders) this.rows.close();
     if (this.ownsHolderChain) this.holderChain.close();

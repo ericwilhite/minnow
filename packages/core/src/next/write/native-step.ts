@@ -1,4 +1,5 @@
 /** One writer's funding witness and pressure wakeup, never an execution or governor. */
+import { linkSignals, ownedController, ownedSignal } from "../signals.js";
 import type {
   NativeWriteStepBoundary,
   NativeWriteStepOptions,
@@ -30,7 +31,7 @@ export interface NativeWriteStepScope {
 }
 
 class Boundary implements NativeWriteStepBoundary {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #parent: NativeWriteSteps | null;
   readonly invalidated = this.#stop.signal;
   constructor(
@@ -101,7 +102,7 @@ export class NativeWriteSteps {
     return new Promise<void>((resolve, reject) => {
       const clear = () => {
         if (this.#wake === ready) this.#wake = null;
-        signal.removeEventListener("abort", abort);
+        ownedSignal(signal).removeEventListener("abort", abort);
       };
       const ready = () => {
         clear();
@@ -114,7 +115,7 @@ export class NativeWriteSteps {
         reject(signal.reason);
       };
       this.#wake = ready;
-      signal.addEventListener("abort", abort, { once: true });
+      ownedSignal(signal).addEventListener("abort", abort, { once: true });
       if (signal.aborted) abort();
       else if (version !== this.#version) ready();
     });
@@ -134,8 +135,11 @@ export class NativeWriteSteps {
     const ordinary = scope.governor.capBytes - scope.governor.reserveBytes,
       capacity = options.includesProgress === true ? scope.governor.capBytes : ordinary;
     if (rootBytes > capacity) throw new MemoryAdmissionError("native root", rootBytes, capacity);
-    const request = new AbortController(),
-      stop = AbortSignal.any([signal, request.signal]);
+    // Linked for this preparation only (next/signals.ts): one per native step, many per row of a
+    // trigger body, on the statement's long-lived signal.
+    const request = ownedController(),
+      linked = linkSignals([signal, request.signal]),
+      stop = linked.signal;
     this.#owner = owner;
     this.#request = request;
     const pending = Promise.resolve().then(async () => {
@@ -144,7 +148,8 @@ export class NativeWriteSteps {
         const version = this.#version;
         await scope.stabilize(owner, rootBytes, capacity, stop);
         scope.check(owner);
-        stop.throwIfAborted();
+        // From the sources, not the link's listener (next/signals.ts `check`).
+        linked.check();
         // A native change can land after stabilize returns, before this continuation.
         // Retry preparation, not SQL, rather than publish unfunded/stale headroom or
         // classify a temporary change as an impossible compound minimum.
@@ -155,6 +160,7 @@ export class NativeWriteSteps {
         const bytes = scope.protectedBytes();
         if (bytes + rootBytes > capacity)
           throw new MemoryAdmissionError("native root and writer", bytes + rootBytes, capacity);
+        linked.check();
         const boundary = new Boundary(this, bytes, ordinary, capacity, scope.holderChain, () =>
           scope.holdings(owner),
         );
@@ -164,8 +170,14 @@ export class NativeWriteSteps {
     });
     this.#pending = pending;
     void pending.then(
-      () => this.#finished(pending),
-      () => this.#finished(pending),
+      () => {
+        linked.release();
+        this.#finished(pending);
+      },
+      () => {
+        linked.release();
+        this.#finished(pending);
+      },
     );
     return pending;
   }

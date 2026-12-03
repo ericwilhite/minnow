@@ -43,6 +43,7 @@
  * row was inserted and deleted within the merged layers); a run written to the bottom level also
  * drops the tombstones left (no older put can exist below it).
  */
+import { ownedController } from "../signals.js";
 import { DURABLE_CODECS, RUN_CODEC, requireHeader, requireBits } from "../durable-format.js";
 
 import { runOutsideKeys } from "./run-bounds.js";
@@ -1620,7 +1621,7 @@ export class RunReader {
         { lower: { kind: "atLeast", key }, upper: { kind: "through", key } },
         1,
         Infinity,
-        new AbortController().signal,
+        ownedController().signal,
       );
       await input.open();
       while (await input.advance())
@@ -1655,7 +1656,7 @@ export class RunReader {
           { lower: from === null ? null : { kind: "atLeast", key: from }, upper: null },
           1,
           Infinity,
-          new AbortController().signal,
+          ownedController().signal,
         );
         await input.open();
         while (await input.advance()) {

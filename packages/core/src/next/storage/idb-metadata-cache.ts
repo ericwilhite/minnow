@@ -5,6 +5,7 @@
  * Refused credit writes/reads through the caller's prepaid frame. Dirty eviction retains its
  * charge until the native write settles, then wakes the governor by returning that credit.
  */
+import { ownedSignal } from "../signals.js";
 import { StoreClosedError, type MetadataStore } from "./contract.js";
 import type { CacheMemory, EvictableCacheLike } from "./extents.js";
 
@@ -54,7 +55,7 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
       void this.close().catch(() => undefined);
     };
     if (signal.aborted) this.#onLost();
-    else signal.addEventListener("abort", this.#onLost, { once: true });
+    else ownedSignal(signal).addEventListener("abort", this.#onLost, { once: true });
   }
   get residentBytes(): number {
     return this.#bytes;
@@ -294,7 +295,7 @@ export class IdbMetadataCache implements MetadataStore, EvictableCacheLike {
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing;
     this.#closed = true;
-    this.signal.removeEventListener("abort", this.#onLost);
+    ownedSignal(this.signal).removeEventListener("abort", this.#onLost);
     this.#closing = this.#queue.then(async () => {
       try {
         if (!this.signal.aborted) {

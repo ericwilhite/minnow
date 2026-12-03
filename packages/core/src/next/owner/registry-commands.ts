@@ -1,5 +1,6 @@
 /** Command ownership and accepted/deferred work in the root's spilled directory. Three live
  * frames at most; successful checkpoints advance through newly accepted work, not undo.length. */
+import { ownedController, linkSignals } from "../signals.js";
 import type {
   CommandToken,
   ReferentialEntry,
@@ -81,7 +82,7 @@ export interface RegistryCommandScope {
   referentialName(fkId: number, event: ReferentialEntry["event"]): string;
 }
 export class RegistryCommands {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: RegistryCommandScope | null;
   #frames: Array<Frame | null> = [];
   #record: Uint8Array | null = null;
@@ -344,20 +345,32 @@ export class RegistryCommands {
             ? "referencesCount"
             : "followTargetsCount",
       remaining = frame.count - frame[countKey],
-      combined = AbortSignal.any([signal, this.scope.signal, this.#stop.signal]);
+      // Linked for this run only (next/signals.ts: no `AbortSignal.any` per row on the scope).
+      linked = linkSignals([signal, this.scope.signal, this.#stop.signal]),
+      combined = linked.signal,
+      // The sources themselves, not only the link's listener (next/signals.ts `check`).
+      verify = (): void => {
+        linked.check();
+        this.#check(combined);
+      };
     const run = async () => {
       let cursor = frame[kind]
         ? (await this.#work(() => this.#row(command, frame[kind]))).next
         : frame.head;
+      // After every wait, the sources (#84 round 3 review, P2: reloading an already verified row
+      // returned success after the abort).
+      verify();
       let left = remaining;
       while (left-- > 0) {
         positive(cursor);
-        this.#check(combined);
+        verify();
         await this.scope.checkpoint();
-        this.#check(combined);
+        verify();
         const item = await this.#work(() => this.#row(command, cursor));
+        // Not one downstream check after an abort (#84 round 3 review, P2).
+        verify();
         await check(item.row, combined);
-        this.#check(combined);
+        verify();
         this.#frame(command);
         frame[kind] = cursor;
         frame[countKey]++;
@@ -370,11 +383,22 @@ export class RegistryCommands {
       }
     };
     const pending = run()
-      .catch((reason: unknown) => {
+      .catch((error: unknown) => {
+        // A rejected wait (a checkpoint on the command's root, a read) reports the sources in
+        // their order, as every check after a wait does: an earlier caller's abort is the reason,
+        // not the root's (#84 round 7 review, P2: a checkpoint that rejected on the owner's
+        // signal replaced the caller's reason with `CancelledError`).
+        let reason = error;
+        try {
+          verify();
+        } catch (ordered) {
+          reason = ordered;
+        }
         this.#failure = { reason };
         throw reason;
       })
       .finally(() => {
+        linked.release();
         if (frame.checking === pending) frame.checking = null;
       });
     frame.checking = pending;

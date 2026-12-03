@@ -1,4 +1,5 @@
 /** Ordered index cursors and private locator fetches share the query's pinned view. */
+import { ownedSignal } from "../signals.js";
 import type { IndexCursor, IndexReader, IndexRangePlan } from "../access/key-index.js";
 import { trackSizing, type ReadBound } from "../page/read-bounds.js";
 import { admitWorkingSet } from "../memory/working-set.js";
@@ -105,7 +106,7 @@ async function readWindow(
       open = false;
       cursor.close();
     };
-    signal.addEventListener("abort", close, { once: true });
+    ownedSignal(signal).addEventListener("abort", close, { once: true });
     try {
       let skip = offset;
       while (skip > 0) {
@@ -126,7 +127,7 @@ async function readWindow(
         filled += count;
       }
     } finally {
-      signal.removeEventListener("abort", close);
+      ownedSignal(signal).removeEventListener("abort", close);
       close();
       grant.free(locatorBytes);
       grant.close();

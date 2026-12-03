@@ -1,3 +1,4 @@
+import { ownedSignal } from "../signals.js";
 import {
   SnapshotFormatError,
   SnapshotBudgetError,
@@ -648,12 +649,12 @@ export class SnapshotStreamReader {
                     ? signal.reason
                     : new Error("Snapshot cancelled", { cause: signal.reason }),
                 );
-              signal.addEventListener("abort", cancel, { once: true });
+              ownedSignal(signal).addEventListener("abort", cancel, { once: true });
               if (signal.aborted) cancel();
             }),
           ]);
         } finally {
-          signal.removeEventListener("abort", cancel);
+          ownedSignal(signal).removeEventListener("abort", cancel);
         }
       }
       check(!this.#closed, "Snapshot reader closed");

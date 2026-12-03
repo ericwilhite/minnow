@@ -5,6 +5,7 @@
  * (2026-11-05): the lock frees 2 ms–2 s before the handle of a dead owner, and a lock steal does
  * not free a live owner's handle.
  */
+import { ownedOrNone } from "../signals.js";
 import { OwnerUnresponsiveError, OwnershipLostError, isBusyError } from "./contract.js";
 
 /** The slice of the Web Locks API ownership needs (`navigator.locks` adapts to it). */
@@ -73,9 +74,11 @@ export async function requestUntil(
 ): Promise<HeldLock> {
   if (signal?.aborted === true || Date.now() > deadline)
     throw new OwnerUnresponsiveError(timeoutMs);
+  // The lock manager's own target, one per request (it may be injected): the engine only reads
+  // `aborted` on it, never listens there (#84 round 4 review: it was given an owned signal).
   const waiting = new AbortController();
   const cancel = () => waiting.abort();
-  signal?.addEventListener("abort", cancel, { once: true });
+  ownedOrNone(signal)?.addEventListener("abort", cancel, { once: true });
   const timer = setTimeout(
     () => {
       waiting.abort();
@@ -97,7 +100,7 @@ export async function requestUntil(
     throw error;
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", cancel);
+    ownedOrNone(signal)?.removeEventListener("abort", cancel);
   }
 }
 

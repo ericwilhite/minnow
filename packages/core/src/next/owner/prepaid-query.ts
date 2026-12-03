@@ -1,6 +1,7 @@
 /** Query-local shares of the native root's admitted workspace. This is not another
  * governor: no admission/loan/cache ownership is delegated to the real governor.
  * A complete producer group may wait only after every previous source share retired. */
+import { ownedController, linkSignals, withLinkedSignal } from "../signals.js";
 import type {
   AdmitOptions,
   EvictableCache,
@@ -51,8 +52,10 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
     if (!scope.metadata.allocate(PREPAID_QUERY_BYTES))
       throw new RangeError("Native query metadata must be admitted");
     try {
-      this.#stop = new AbortController();
-      this.#signal = AbortSignal.any([scope.signal, this.#stop.signal]);
+      this.#stop = ownedController();
+      // Linked, not `AbortSignal.any` (next/signals.ts): one query per trigger body row on the
+      // scope's long-lived signal. close() aborts #stop, which releases the link.
+      this.#signal = linkSignals([scope.signal, this.#stop.signal]).signal;
     } catch (error) {
       scope.metadata.free(PREPAID_QUERY_BYTES);
       throw error;
@@ -74,6 +77,9 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
     return this.scope.governor.peakBytes;
   }
   #check(signal?: AbortSignal) {
+    // The link's sources themselves first (next/signals.ts: its listener can be kept from running).
+    this.scope.signal.throwIfAborted();
+    this.#stop.signal.throwIfAborted();
     this.#signal.throwIfAborted();
     signal?.throwIfAborted();
     if (this.#closed) throw new GrantClosedError("native query workspace");
@@ -84,10 +90,18 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
     this.#check();
     return null;
   }
-  async admit(options: AdmitOptions): Promise<Grant> {
+  admit(options: AdmitOptions): Promise<Grant> {
+    return withLinkedSignal(
+      options.signal ? [this.#signal, options.signal] : [this.#signal],
+      (signal) => this.#admit(options, signal),
+      (late) => {
+        late.close();
+      },
+    );
+  }
+  async #admit(options: AdmitOptions, signal: AbortSignal): Promise<Grant> {
     this.#check(options.signal);
     size(options.minimumBytes);
-    const signal = options.signal ? AbortSignal.any([this.#signal, options.signal]) : this.#signal;
     const bytes = size(options.minimumBytes + SHARE_BYTES);
     if (!this.scope.metadata.allocate(bytes)) {
       if (this.#held !== 0) throw new TypeError("Native producer metadata must be prepaid");
@@ -131,9 +145,11 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
         throw new TypeError("Invalid native query phase credit");
       idle.release(idle.held);
     }
-    const signal = options.signal ? AbortSignal.any([this.#signal, options.signal]) : this.#signal;
+    const linked = linkSignals(options.signal ? [this.#signal, options.signal] : [this.#signal]);
+    const signal = linked.signal;
     const work = (async () => {
       this.#check(signal);
+      linked.check();
       // Headers belong to the SAME complete producer step. Protect them before
       // allocating its source share; late per-share allocation could refuse while
       // its own unused source credit occupied the remaining room.
@@ -144,6 +160,7 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
         if (this.scope.source.held) this.scope.source.release(this.scope.source.held);
         await this.scope.prepareMetadata(headerBytes, signal);
         this.#check(signal);
+        linked.check();
         if (!this.scope.metadata.allocate(headerBytes))
           throw new Error("Native root did not protect query headers");
       }
@@ -152,18 +169,21 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
       const shares: PrepaidShare[] = [];
       try {
         this.#check(signal);
+        linked.check();
         if (this.scope.source.held - this.scope.source.allocated < total) {
           // Source recipes or phase metadata can be retained, but a live producer cannot
           // request another working set while keeping its admitted minimum.
           if (this.#held !== 0) throw new TypeError("Native producer must retire before admission");
           await this.scope.prepare(total, signal);
           this.#check(signal);
+          linked.check();
         }
         if (!this.scope.source.allocate(total))
           throw new Error("Native root did not protect the complete query minimum");
         remaining = total;
         for (const part of options.grants) {
           this.#check(signal);
+          linked.check();
           const share = new PrepaidShare(this, part.label, part.spillable, part.minimumBytes, true);
           headers -= SHARE_BYTES;
           share.next = this.#first;
@@ -183,6 +203,7 @@ export class PrepaidQueryGovernor implements MemoryGovernor {
       }
     })();
     const pending = work.finally(() => {
+      linked.release();
       if (this.#pending === pending) this.#pending = null;
     });
     this.#pending = pending;

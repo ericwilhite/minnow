@@ -1,3 +1,4 @@
+import { ownedController, ownedOrNone } from "../signals.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
 import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
@@ -1753,7 +1754,7 @@ export class QueryExecution implements Execution {
   readonly results: ResultChannel;
   readonly delivered: Promise<void>;
   readonly executed: Promise<ExecutionSummary>;
-  readonly #controller = new AbortController();
+  readonly #controller = ownedController();
   readonly #resolve: (summary: ExecutionSummary) => void;
   readonly #reject: (reason: unknown) => void;
   #state: ExecutionState = "running";
@@ -1819,7 +1820,7 @@ export class QueryExecution implements Execution {
         await this.#modifySpool?.close();
         await this.#runtime?.modification?.close?.();
         this.#result?.close();
-        request.signal?.removeEventListener("abort", onAbort);
+        ownedOrNone(request.signal)?.removeEventListener("abort", onAbort);
       },
       async (error: unknown) => {
         this.#delivered = true;
@@ -1831,7 +1832,7 @@ export class QueryExecution implements Execution {
         await this.#modifySpool?.close();
         await this.#runtime?.modification?.close?.();
         this.#result?.close();
-        request.signal?.removeEventListener("abort", onAbort);
+        ownedOrNone(request.signal)?.removeEventListener("abort", onAbort);
         throw error;
       },
     );
@@ -1859,7 +1860,7 @@ export class QueryExecution implements Execution {
       };
       void this.executed.then(restore, restore);
     }
-    request.signal?.addEventListener("abort", onAbort, { once: true });
+    ownedOrNone(request.signal)?.addEventListener("abort", onAbort, { once: true });
     try {
       if (request.signal?.aborted === true) this.cancel(request.signal.reason);
       this.#controller.signal.throwIfAborted();

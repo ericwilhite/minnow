@@ -20,7 +20,10 @@ for (const seed of seedsFor("next-native-root-credits", [46972, 46973]))
         fc.boolean(),
         fc.boolean(),
         fc.integer({ min: 1, max: 16384 }),
-        async (cap, progress, invalidate, cancel, width) => {
+        // An earlier listener of the caller's signal stops the abort event (#84 round 2 review,
+        // P1: the queued admission then waited for the foreign holder to leave).
+        fc.boolean(),
+        async (cap, progress, invalidate, cancel, width, stopped) => {
           reach.beginHistory();
           const core = new StorageCore(64),
             governor = new Governor(cap << 20),
@@ -144,6 +147,11 @@ for (const seed of seedsFor("next-native-root-credits", [46972, 46973]))
             if (foreign === null) throw new Error("Missing foreign holder");
             expect(foreign.allocate(foreign.held)).toBe(true);
             const abort = new AbortController();
+            // Registered before the engine's own listeners, so it runs first.
+            if (cancel && stopped)
+              abort.signal.addEventListener("abort", (event) => event.stopImmediatePropagation(), {
+                once: true,
+              });
             // Publish a deterministic gate only after fresh admission was requested.
             let queued: () => void = () => undefined;
             const waiting = new Promise<void>((resolve) => {
@@ -163,8 +171,14 @@ for (const seed of seedsFor("next-native-root-credits", [46972, 46973]))
             if (cancel) {
               const reason = new Error("cancel compound admission");
               abort.abort(reason);
-              expect(await outcome).toBe(reason);
+              // Before the foreign holder leaves, within a turn: a missed abort would wait for it.
+              const settled = await Promise.race([
+                outcome,
+                new Promise<string>((resolve) => setImmediate(() => resolve("pending"))),
+              ]);
+              expect(settled, "the cancelled admission settled at once").toBe(reason);
               reach.reach("temporary pressure cancels");
+              if (stopped) reach.reach("stopped source cancels");
             } else {
               foreign.close();
               foreign = null;
@@ -208,10 +222,11 @@ for (const seed of seedsFor("next-native-root-credits", [46972, 46973]))
         seed,
         numRuns: 12,
         examples: [
-          [32, false, false, false, 1024],
-          [64, true, true, true, 16384],
-          [32, true, true, false, 1],
-          [64, false, false, true, 8192],
+          [32, false, false, false, 1024, false],
+          [64, true, true, true, 16384, false],
+          [32, true, true, false, 1, false],
+          [64, false, false, true, 8192, false],
+          [64, false, false, true, 8192, true],
         ],
       },
     );

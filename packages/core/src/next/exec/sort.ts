@@ -34,6 +34,7 @@
  * loans cover one bounded step. `push` returns `blocked` while a run is written; `finish` awaits
  * downstream readiness. Without a spill the whole sort runs without an await.
  */
+import { ownedController } from "../signals.js";
 import { semanticStepBytes, type SemanticStep } from "./semantic-step.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
@@ -2886,7 +2887,7 @@ export class GroupTopKOperator implements Operator {
   #done = false;
   #working: Promise<void> | null = null;
   #closing: Promise<void> | null = null;
-  readonly #cancel = new AbortController();
+  readonly #cancel = ownedController();
 
   constructor(spec: GroupTopKSpec, context: SortContext, downstream: Operator) {
     this.spec = spec;

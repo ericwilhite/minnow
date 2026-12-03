@@ -1,3 +1,4 @@
+import { ownedController, ownedSignal } from "../signals.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -499,7 +500,7 @@ class Connection {
       });
       return;
     }
-    const abort = new AbortController();
+    const abort = ownedController();
     const running: Running = {
       abort,
       session: null,
@@ -1317,7 +1318,7 @@ class Connection {
   ): void | Promise<void> {
     const server = this.#server;
     const engine = server.engine;
-    const abort = new AbortController();
+    const abort = ownedController();
     const running: Running = {
       abort,
       session: slot?.id ?? null,
@@ -2036,7 +2037,7 @@ class Connection {
       if (this.#watch !== null) return;
       const started = watch(this.#livenessLock);
       this.#watch = started;
-      started.gone.addEventListener(
+      ownedSignal(started.gone).addEventListener(
         "abort",
         () => {
           if (this.#watch !== started) return;

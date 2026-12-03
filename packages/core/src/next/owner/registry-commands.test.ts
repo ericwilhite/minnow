@@ -424,3 +424,60 @@ for (const seed of seedsFor("next-registry-three-checkpoints", [0xb621, 0xb622])
     );
     reach.assertReached();
   }, 60000);
+
+// A checkpoint that rejects on the command's root after the gate's caller aborted reports the
+// caller's reason, the first aborted source in order, as every check after a wait does (#84 round
+// 7 review, P2: seed 33953 of stopped-caller-gates saw `CancelledError` where the caller supplied
+// `Error("caller")`; native-command.ts's checkpoint checks the root when its pause ends).
+it("a checkpoint rejecting on the root keeps the gate caller's earlier reason", async () => {
+  const root = new AbortController(),
+    caller = new AbortController();
+  let entered: () => void = () => undefined,
+    resume: () => void = () => undefined;
+  const inside = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const paused = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const reason = new Error("caller");
+  const charge = { allocate: () => true, free: () => undefined };
+  const directory = new RegistryDirectory(charge, new MemorySpillService(), 1, root.signal);
+  const registry = new RegistryCommands({
+    rootId: 27,
+    frames: 3,
+    rowEvents: 4,
+    directory,
+    charge,
+    signal: root.signal,
+    referentialName: () => "fk",
+    async checkpoint() {
+      entered();
+      await paused;
+      root.signal.throwIfAborted();
+    },
+  });
+  try {
+    const command = registry.beginCommand(1, 1);
+    await registry.accept({
+      command,
+      tableId: 7,
+      event: "insert",
+      images: { spoolId: 27, row: 1 },
+      oldRowId: null,
+      newRowId: 42,
+    });
+    const pending = registry
+      .verify(command, "unique", () => Promise.resolve(), caller.signal)
+      .catch((error: unknown) => error);
+    await inside;
+    caller.abort(reason);
+    root.abort(new Error("the owner's root"));
+    resume();
+    expect(await pending, "the caller's reason").toBe(reason);
+  } finally {
+    resume();
+    await registry.close();
+    await directory.close();
+  }
+});

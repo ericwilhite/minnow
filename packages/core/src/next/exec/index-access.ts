@@ -1,4 +1,5 @@
 /** Native planner index input: prepaid cursors, bounded locator sorting and physical fetches. */
+import { ownedSignal } from "../signals.js";
 import type { IndexCursor, IndexRangePlan, KeyRange, MaybePromise } from "../access/key-index.js";
 import { SnapshotReleasedError, type TableSnapshot } from "../access/snapshot.js";
 import type { PhysicalPlan, Rel, ScalarExpr } from "../ir/ir.js";
@@ -206,7 +207,7 @@ async function readLookup(
         open = false;
         cursor.close();
       };
-      signal.addEventListener("abort", close, { once: true });
+      ownedSignal(signal).addEventListener("abort", close, { once: true });
       try {
         for (;;) {
           const count = await cursor.next(out.subarray(state.filled, bound + 1));
@@ -223,7 +224,7 @@ async function readLookup(
           }
         }
       } finally {
-        signal.removeEventListener("abort", close);
+        ownedSignal(signal).removeEventListener("abort", close);
         close();
       }
     };

@@ -41,6 +41,7 @@
  * these handles. Clients never open these files: any
  * other opener would block the owner.
  */
+import { followAbort } from "../signals.js";
 import {
   ROOT_SLOT_MAX_BYTES,
   DURABLE_READER_VERSION,
@@ -252,7 +253,12 @@ class OpfsLease implements OwnerLease {
   readonly #handles: readonly SyncFile[];
   readonly #lock: NativeAuthority;
   readonly publication: PublicationGate;
+  /** The lease's loss, handed to the backend's caller (its `signal`): a plain signal, which the
+   * engine follows through its owned signal (#84 round 6 review, P2: an owned one let a
+   * forwarding backend's listener and the engine's share a target). */
   readonly #lost = new AbortController();
+  /** Removes the lock's loss listener on a voluntary release (`followAbort`). */
+  #unwatch: () => void = () => undefined;
 
   constructor(lock: NativeAuthority, opened: OpenFiles, observe: StorageObserver | null) {
     this.#lock = lock;
@@ -291,7 +297,7 @@ class OpfsLease implements OwnerLease {
     // The handle, not the lock, stops a hung owner: close every handle the moment the lock goes.
     if (lock.lost.aborted) this.#lose();
     else
-      lock.lost.addEventListener("abort", () => {
+      this.#unwatch = followAbort(lock.lost, () => {
         this.#lose();
       });
   }
@@ -311,6 +317,7 @@ class OpfsLease implements OwnerLease {
   }
 
   async release(): Promise<void> {
+    this.#unwatch();
     this.#lose();
     this.#lock.release();
   }
@@ -714,6 +721,8 @@ export function webLocks(locks: WebLocksLike): LockManagerLike {
         }),
     request(name, { steal, signal }) {
       return new Promise<HeldLock>((resolve, reject) => {
+        // Handed to the lock's holder: a plain controller, followed by the engine through its
+        // owned signal (#84 round 6 review, P2: this adapter still handed out an owned one).
         const lost = new AbortController();
         let granted = false;
         let release!: () => void;

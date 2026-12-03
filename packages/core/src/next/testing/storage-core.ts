@@ -19,7 +19,7 @@ import { StatementRules } from "../exec/statement-rules.js";
 import { compileTableRules } from "../exec/rules.js";
 import type { LoweringContext } from "../lower/lowerer.js";
 import { createLowerer } from "../lower/create.js";
-import { ChunkReader } from "../page/reader.js";
+import { directChunkReads } from "../exec/scan.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { Harness } from "../write/test-support.js";
@@ -101,7 +101,7 @@ export class StorageCore implements NextCore {
         governor: this.harness.governor,
         spill: this.spill,
         queryId: ++this.#queryId,
-        reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
+        reads: directChunkReads,
         sequences: null,
         sequenceSession: null,
         returning: "atExecuted",
@@ -158,7 +158,7 @@ export class StorageCore implements NextCore {
         governor: this.harness.governor,
         spill: this.spill,
         queryId: ++this.#queryId,
-        reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
+        reads: directChunkReads,
         sequences: null,
         sequenceSession: null,
         returning: "atCommit",

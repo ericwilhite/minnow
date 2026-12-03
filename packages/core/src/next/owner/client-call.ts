@@ -1,5 +1,6 @@
 /** Abort requests, not promises: only a terminal no-effect cancellation becomes signal.reason. */
-import type { ProtocolClient, ClientResult } from "./client.js";
+import { ownedOrNone } from "../signals.js";
+import type { ProtocolClient } from "./client.js";
 import { decodeResult } from "./result.js";
 import type { Result, Row } from "./api.js";
 export type RequestBody = Parameters<ProtocolClient["send"]>[0];
@@ -17,14 +18,14 @@ export async function callTask<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   const abort = () => client.cancel(task.seq);
-  signal?.addEventListener("abort", abort, { once: true });
+  ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
   if (signal?.aborted) abort();
   try {
     return await task.promise;
   } catch (error) {
     throw cancelledReason(error, signal);
   } finally {
-    signal?.removeEventListener("abort", abort);
+    ownedOrNone(signal)?.removeEventListener("abort", abort);
   }
 }
 export function callResult<TRow = Row>(
@@ -35,6 +36,12 @@ export function callResult<TRow = Row>(
   // Clone BEFORE awaiting readiness or a terminal reply. Retries keep precisely this input;
   // a user's later mutation cannot change the meaning of an unanswered write (R9).
   signal?.throwIfAborted();
-  const task = client.send(structuredClone(body));
-  return callTask<ClientResult>(client, task, signal).then(decodeResult<TRow>);
+  const input = structuredClone(body);
+  // Cloning can run the caller's code (a getter on its parameters), which may abort: the request
+  // takes the signal, so it is refused unsent if that happened, and is cancelled through it after
+  // (#84 round 4 review: an INSERT aborted during the clone was sent, and committed).
+  const task = client.send(input, signal === undefined ? {} : { signal });
+  return task.promise.then(decodeResult<TRow>, (error: unknown) => {
+    throw cancelledReason(error, signal);
+  });
 }

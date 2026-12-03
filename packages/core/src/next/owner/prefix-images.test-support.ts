@@ -1,7 +1,7 @@
 /** Real native source/image fixture shared by payload and complete-input tests. */
 import { Governor } from "../memory/governor.js";
 import { expect } from "vitest";
-import { ChunkReader } from "../page/reader.js";
+import { directChunkReads } from "../exec/scan.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { decimal } from "../exec/kernels/test-support.js";
 import type { FlatVector } from "../vector/vector.js";
@@ -141,7 +141,7 @@ export async function prefixFixture(
     statement,
     tables: [tableId],
     images,
-    reads: { open: (pages, chunk, options) => ChunkReader.open(pages, chunk, options) },
+    reads: directChunkReads,
     charge: root,
     signal: stop.signal,
     checkpoint: () => undefined,

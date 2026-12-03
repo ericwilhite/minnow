@@ -1,6 +1,7 @@
 /** One native root's accounts on the SAME governor. Funding only; never runs SQL.
  * Callers retire source/image/producer leases before growth and close their graph,
  * bindings and parameter buffers before these accounts. The write owner is not re-admitted. */
+import { ownedController, linkSignals } from "../signals.js";
 import type {
   NativeWriteStepBoundary,
   NativeWriteStepOptions,
@@ -63,7 +64,7 @@ export function openRootCredits(
 }
 
 export class NativeRootCredits {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   readonly #base = { metadata: NATIVE_ROOT_CREDIT_BYTES, source: 0, rules: 0, parameters: 0 };
   readonly #wanted = { ...this.#base };
   readonly #grants: Record<Role, Grant>;
@@ -117,6 +118,9 @@ export class NativeRootCredits {
           })),
         });
         boundary.check();
+        // Cancelled while it was admitted: the grants go back, not to a caller that has left
+        // (#84 round 3 review, P2: 4,096 B handed to an aborted opening).
+        scope.signal.throwIfAborted();
         return new NativeRootCredits(scope, grants);
       } catch (error) {
         closeAll(grants);
@@ -238,12 +242,16 @@ export class NativeRootCredits {
     this.#reclaim();
   }
   #fund(signal: AbortSignal): Promise<void> {
-    const stop = AbortSignal.any([this.scope.signal, this.#stop.signal, signal]);
+    // Linked for this funding only (next/signals.ts): several per row of a trigger body, on the
+    // scope's long-lived signal, where an `AbortSignal.any` each costs Node a cleanup pass over
+    // every earlier one.
+    const linked = linkSignals([this.scope.signal, this.#stop.signal, signal]);
+    const stop = linked.signal;
     const work = (async () => {
       const guard = retryGuard("native root funding");
       for (;;) {
         guard.retry();
-        stop.throwIfAborted();
+        linked.check();
         this.#reclaim();
         let total = 0,
           missing = 0;
@@ -268,6 +276,7 @@ export class NativeRootCredits {
           includesProgress: this.scope.includesProgress === true,
         });
         let provisional: readonly Grant[] | null = null;
+        let waitLink: { release: () => void } | null = null;
         const moved = [0, 0, 0, 0];
         // What a source may size for until the next step: this step's capacity beside the
         // writer's protected floor, less what the other roles take.
@@ -279,6 +288,11 @@ export class NativeRootCredits {
         );
         try {
           boundary.check();
+          // The funding's own sources too, read from the sources after the wait: a listener of
+          // the caller's that stopped the abort event keeps the link from aborting, so a cancelled
+          // zero-growth funding returned success and the statement committed (#84 round 2
+          // review, P1: 24 parent updates and 24 audit rows where main rolled back).
+          linked.check();
           if (missing === 0) {
             boundary.check();
             return;
@@ -301,9 +315,10 @@ export class NativeRootCredits {
             },
             grants: delta,
             includesProgress: this.scope.includesProgress === true,
-            signal: AbortSignal.any([stop, boundary.invalidated]),
+            signal: (waitLink = linkSignals([stop, boundary.invalidated])).signal,
           });
           boundary.check();
+          linked.check();
           for (const [i, role] of ROLES.entries()) {
             const from = provisional[i],
               amount = delta[i]?.minimumBytes ?? 0;
@@ -312,7 +327,7 @@ export class NativeRootCredits {
             moved[i] = amount;
           }
           boundary.check();
-          stop.throwIfAborted();
+          linked.check();
           return;
         } catch (error) {
           // No caller buffer can allocate before this promise resolves. Unwind ONLY
@@ -329,9 +344,10 @@ export class NativeRootCredits {
             )
               throw new Error("Native root provisional transfer rollback failed", { cause: error });
           }
-          stop.throwIfAborted();
+          linked.check();
           if (!changed(error)) throw error;
         } finally {
+          waitLink?.release();
           closeAll(provisional);
           boundary.release();
         }
@@ -340,9 +356,11 @@ export class NativeRootCredits {
     this.#pending = work;
     void work.then(
       () => {
+        linked.release();
         if (this.#pending === work) this.#pending = null;
       },
       () => {
+        linked.release();
         if (this.#pending === work) this.#pending = null;
       },
     );

@@ -2321,7 +2321,7 @@ describe("requests end in bounded time too (client.ts connect and giveUp)", () =
       post(message, transfer ?? []);
     }) as typeof port2.postMessage;
     const connecting = client.connect(port2);
-    // The port is open but not welcomed: this goes right after the hello.
+    // The port is open but not welcomed: this waits for the welcome and goes once, in its place.
     const { seq, promise } = client.send({
       t: "statement",
       session: 0,

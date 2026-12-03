@@ -2367,6 +2367,72 @@ export const FLUSH_ROLLBACK_REACH = [
   "later committed row survives publication and reopen",
 ] as const;
 
+/** testing/stopped-caller-gates.test.ts (#84 round 3): a native statement cancelled at each owner
+ * gate, with and without an earlier listener that stops the abort event. */
+/** next/testing/published-read-signals.test.ts (#84 round 3 review). */
+export const PUBLISHED_READ_SIGNALS_REACH = [
+  "reader borrow",
+  "reader wait",
+  "reader fail",
+  "stopped caller listener",
+  "cleanup in the caller's listener",
+  "memoized read",
+  "primitive reason",
+] as const;
+
+export const STOPPED_CALLER_GATES_REACH = [
+  "cancelled at native step",
+  "cancelled at root funding",
+  "cancelled at row bindings",
+  "cancelled at registry commands",
+  "cancelled at registry following",
+  "cancelled at unique check",
+  "cancelled at prepaid admission",
+  "stopped propagation",
+  "cascading statement",
+  // #84 round 3 review: the command execution's, prefix images' and child inputs' gates, the
+  // statement's own signal aborted after a gate and before the commit, and an abort that lands
+  // while the gate's call still waits.
+  "cancelled at command row bindings",
+  "cancelled at command unique",
+  "cancelled at command references",
+  "cancelled at referential execution",
+  "cancelled at prefix capture",
+  "cancelled at prefix visit",
+  "cancelled at child seal",
+  "cancelled at child describe",
+  "cancelled at child row",
+  "cancelled at child retire",
+  "informational foreign key",
+  "statement signal aborted before commit",
+  "abort during a pending wait",
+  // #84 round 4 review: an abort while the client captures the statement's parameters.
+  "cancelled at parameter capture",
+] as const;
+
+// #84 round 5 review, P1: requests across the first welcome keep issue order, and a call
+// cancelled before its request was sent ends with no effect.
+export const PRE_WELCOME_ORDER_REACH = [
+  "issued before connect",
+  "issued during hello",
+  "issued before drain",
+  "issued connected",
+  "cancelled before connect",
+  "cancelled during hello",
+  "cancelled before drain",
+  "transaction cancelled before welcome",
+  "stopped propagation",
+  "writes on either side of hello",
+  // #84 round 6 review, P1: the queue's one sender, across a reconnect too.
+  "issued while an earlier request is copied",
+  "transaction committed",
+  "transaction across a reconnect",
+  "on the first connection",
+  "on a reconnect",
+  "on a replace",
+  "a connection replaced before its drain",
+] as const;
+
 export const ROOT_CREDIT_REACH = [
   "five overlapping root frames prepaid",
   "large frame credit and encoded compatibility",
@@ -12134,6 +12200,8 @@ export const NATIVE_ROOT_CREDITS_REACH = [
   "loan cannot span funding",
   "source cannot span funding",
   "temporary pressure cancels",
+  // #84 round 3: cancelled behind a listener that stops the caller's abort event.
+  "stopped source cancels",
   "temporary pressure waits",
   "premature close preserves ownership",
   "zero root ownership",

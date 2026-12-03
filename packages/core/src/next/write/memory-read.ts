@@ -1,5 +1,16 @@
 /** Publication-stable memory reads: size logical rows, then fill only caller-owned output. */
 import type { ColumnDef } from "../access/catalog.js";
+import { ioLink, ownedController, ownedSignal } from "../signals.js";
+
+/**
+ * The reason to end a read with when the snapshot or the memo ends it: the parent's, when it has
+ * aborted already (a listener of the caller's that releases the snapshot or closes the memo runs
+ * before the read's own follower does: #84 round 3 review, P2, the caller's Error became a
+ * default AbortError), else the default.
+ */
+function endedReason(parent: AbortSignal): unknown {
+  return parent.aborted ? parent.reason : undefined;
+}
 import type { MaybePromise } from "../access/key-index.js";
 import {
   MEMORY_CHUNK_ROWS,
@@ -14,7 +25,7 @@ import {
   type MemoryOutputNeed,
 } from "../access/snapshot.js";
 import { MemoDeclinedError, type ReaderMemo, type ReaderMemoEntry } from "../access/reader-memo.js";
-import type { ByteBudget, SpaceReader } from "../access/space.js";
+import type { ByteBudget, ReadLease, SpaceReader } from "../access/space.js";
 import { taskClock, yieldTask } from "../exec/pipeline.js";
 import {
   MetadataReader,
@@ -145,7 +156,10 @@ class PublishedReaders implements ReaderMemoEntry {
   /** Bytes the memo's budget refused during the current read (0: none). */
   refused = 0;
   #root: Held<GroupRoot> | null = null;
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
+  readonly #forward = (): void => {
+    this.#stop.abort(this.memo.signal.reason);
+  };
   #unwatch: (() => void) | null;
   #closed = false;
   /** Reads using the entry now. Its snapshot watch (which keeps the snapshot's pins) is given up
@@ -175,8 +189,18 @@ class PublishedReaders implements ReaderMemoEntry {
       },
     };
     this.budget = budget;
-    this.signal = AbortSignal.any([memo.signal, this.#stop.signal]);
+    // Its own controller, ended by the memo's signal through one listener that close() removes
+    // (no `AbortSignal.any` per entry: see `MemoryReads.#during`).
+    this.signal = this.#stop.signal;
+    if (memo.signal.aborted) this.#stop.abort(memo.signal.reason);
+    // On the memo signal's owned signal, never the caller's own (next/signals.ts: a listener of the
+    // caller's that stops the abort event's propagation would keep this one from running).
+    else ownedSignal(memo.signal).addEventListener("abort", this.#forward, { once: true });
     const check = (): void => {
+      // The memo's signal itself first (next/signals.ts: a listener can be kept from running),
+      // and before the snapshot: a caller's cancellation keeps its reason when its listener also
+      // released the snapshot (#84 round 3 review, P2).
+      memo.signal.throwIfAborted();
       source.check();
       this.signal.throwIfAborted();
     };
@@ -187,11 +211,20 @@ class PublishedReaders implements ReaderMemoEntry {
       },
       read: async (refs, options) => {
         check();
-        const lease = await base.read(refs, {
-          ...options,
-          budget: this.budget,
-          signal: this.signal,
-        });
+        // The reader gets a target of its own, never the entry's owned signal (#84 round 3
+        // review, P1: a reader stopped that signal's event and borrowed through a scoped grant
+        // with it, which then never woke, 2,623,240 B charged).
+        const io = ioLink(this.signal);
+        let lease: ReadLease;
+        try {
+          lease = await base.read(refs, { ...options, budget: this.budget, signal: io.signal });
+        } catch (error) {
+          // Cancelled meanwhile: the cancellation's reason, not the reader's failure after it.
+          check();
+          throw error;
+        } finally {
+          io.release();
+        }
         try {
           check();
           return lease;
@@ -218,11 +251,18 @@ class PublishedReaders implements ReaderMemoEntry {
             },
           }),
     };
-    this.#unwatch = source.watch(() => {
-      this.#stop.abort();
-      if (memo.entry(owner) === this) memo.invalidate();
-      else this.close();
-    });
+    try {
+      this.#unwatch = source.watch(() => {
+        this.#stop.abort(endedReason(memo.signal));
+        if (memo.entry(owner) === this) memo.invalidate();
+        else this.close();
+      });
+    } catch (error) {
+      // An entry that is never made leaves nothing on the memo's signal (#84 review: 32 listeners
+      // left by 32 refused watches, past the memo's close).
+      ownedSignal(memo.signal).removeEventListener("abort", this.#forward);
+      throw error;
+    }
   }
 
   /** A read begins using the entry: a new attempt, so no refusal yet. */
@@ -301,7 +341,8 @@ class PublishedReaders implements ReaderMemoEntry {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#stop.abort();
+    ownedSignal(this.memo.signal).removeEventListener("abort", this.#forward);
+    this.#stop.abort(endedReason(this.memo.signal));
     try {
       for (const reader of this.readers.values()) if (!("missing" in reader)) reader.close();
       this.readers.clear();
@@ -516,16 +557,31 @@ export class MemoryReads {
       };
       return run(execute());
     }
-    const stop = new AbortController();
-    const signal = AbortSignal.any([context.signal, stop.signal]);
+    // The read's signal ends with the caller's or at the snapshot's release. It is the read's own
+    // controller with one listener on the caller's signal, removed when the read ends: not an
+    // `AbortSignal.any` per read, whose dependants Node's cleanup walks on every collection, so a
+    // statement of many reads on one long-lived signal became quadratic (seconds-long tasks under
+    // a small cap: 401,034 reads of one GROUP BY).
+    const stop = ownedController();
+    const signal = stop.signal;
+    const parent = context.signal;
+    // Its listener goes on the caller signal's owned signal (next/signals.ts).
+    const watched = ownedSignal(parent);
+    const forward = (): void => {
+      stop.abort(parent.reason);
+    };
+    watched.addEventListener("abort", forward, { once: true });
     const check = (): void => {
+      // The caller's first, then the snapshot (see the memo entry's check).
+      parent.throwIfAborted();
       this.source.check();
       signal.throwIfAborted();
     };
     let unwatch: () => void;
     try {
-      unwatch = this.source.watch(() => stop.abort());
+      unwatch = this.source.watch(() => stop.abort(endedReason(parent)));
     } catch (error) {
+      watched.removeEventListener("abort", forward);
       context.budget.free(1024);
       throw error;
     }
@@ -537,11 +593,22 @@ export class MemoryReads {
       },
       read: async (refs, options) => {
         check();
-        const lease = await context.pages.read(refs, {
-          ...options,
-          budget: context.budget,
-          signal,
-        });
+        // The reader's own target, never this read's owned signal (see the memo entry's).
+        const io = ioLink(signal);
+        let lease: ReadLease;
+        try {
+          lease = await context.pages.read(refs, {
+            ...options,
+            budget: context.budget,
+            signal: io.signal,
+          });
+        } catch (error) {
+          // Cancelled meanwhile: the cancellation's reason, not the reader's failure after it.
+          check();
+          throw error;
+        } finally {
+          io.release();
+        }
         try {
           check();
           return lease;
@@ -564,6 +631,7 @@ export class MemoryReads {
         return yield* work(routed, check);
       } finally {
         unwatch();
+        watched.removeEventListener("abort", forward);
         context.budget.free(1024);
       }
     };

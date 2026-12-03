@@ -3,6 +3,7 @@ import type { ByteBudget, ReadLease, SpaceReader } from "../access/space.js";
 import { ReadDeniedError } from "../access/space.js";
 import { MAX_READ_BYTES } from "../access/space.js";
 import { ReadStepBoundaryError } from "../memory/governor.js";
+import { ioLink, linkSignals, type LinkedSignal } from "../signals.js";
 
 export const READ_STEP_BYTES = MAX_READ_BYTES;
 function dropLease(lease: ReadLease | null): void {
@@ -71,15 +72,25 @@ export class ReadStep {
       attach: (ref, parsed, bytes, of) => pages.attach?.(ref, parsed, bytes, of) ?? false,
       read: (refs, options): Promise<ReadLease> => {
         this.#requests++;
-        const signal =
-          options.signal === undefined
-            ? this.signal
-            : AbortSignal.any([this.signal, options.signal]);
+        // The step's and the caller's signals, linked on their owned signals for this read and
+        // released when it ends (next/signals.ts): no native composite per read. A caller's
+        // per-read signal (a published memory read's I/O target) is followed through the owned
+        // signal it came from (#84 round 3 review, P2: a composite of the step's signal with each
+        // cold read's, 2 to 20 per statement and 385 for 64 point reads).
+        // The pacing task's own signal is a source too when it is another signal: its target
+        // below follows this link (#84 round 5 review, P2: the task's target followed only the
+        // step's and the caller's signals, so a read whose task alone was cancelled succeeded).
+        const sources =
+          options.signal === undefined ? [this.signal] : [this.signal, options.signal];
+        const task = options.task?.signal;
+        if (task !== undefined && !sources.includes(task)) sources.push(task);
+        const linked = linkSignals(sources);
+        const signal = linked.signal;
         const previous = this.#tail;
         const work =
           previous === null
-            ? this.#read(pages, refs, options, nonRetaining)
-            : previous.then(() => this.#read(pages, refs, options, nonRetaining));
+            ? this.#read(pages, refs, options, nonRetaining, linked)
+            : previous.then(() => this.#read(pages, refs, options, nonRetaining, linked));
         const tail = work.then(
           () => undefined,
           () => undefined,
@@ -102,12 +113,21 @@ export class ReadStep {
           const done = () => {
             this.#requests--;
             signal.removeEventListener("abort", cancel);
+            linked.release();
           };
           void work.then(
             (lease) => {
               done();
-              if (signal.aborted) lease.release();
-              else resolve(lease);
+              // Cancelled: reject here too, not only from the listener above, which an abort
+              // dispatched before it was added may never reach (#84 round 2 review, P1: the lease
+              // was released and the read never settled).
+              try {
+                linked.check();
+                resolve(lease);
+              } catch {
+                lease.release();
+                cancel();
+              }
             },
             (error: unknown) => {
               done();
@@ -124,9 +144,11 @@ export class ReadStep {
     refs: Parameters<SpaceReader["read"]>[0],
     options: Parameters<SpaceReader["read"]>[1],
     nonRetaining: boolean,
+    /** The read's link of the step's and the caller's signals (`read`). */
+    linked: LinkedSignal,
   ): Promise<ReadLease> {
-    this.signal.throwIfAborted();
-    options.signal?.throwIfAborted();
+    const check = linked.check;
+    check();
     const budget = new LeaseBudget({
       allocate: (bytes) => {
         if (!this.step.allocate(bytes)) return false;
@@ -140,31 +162,40 @@ export class ReadStep {
     });
     this.#pending++;
     let lease: ReadLease | null = null;
-    try {
-      const signal =
-        options.signal === undefined ? this.signal : AbortSignal.any([this.signal, options.signal]);
+    // The I/O's own target, one per call (next/signals.ts `ioLink`), its task's signal included:
+    // whatever the reader does with its abort event cannot keep the caller's waiter above from
+    // waking (#84 round 2 review, P1), nor another read's (#84 round 3 review, P2: two read steps
+    // given one target, the first reader's stopped event kept the second's lane busy), nor the
+    // fallback's (#84 round 4 review: a one-pass read and its fallback shared one target, and both
+    // kept the caller's task signal). The link includes the task's own signal (`read`).
+    const call = async (extra: Partial<Parameters<SpaceReader["read"]>[1]>): Promise<ReadLease> => {
+      const io = ioLink(linked.signal);
       try {
-        lease = await pages.read(refs, {
+        return await pages.read(refs, {
           ...options,
-          ...(nonRetaining && options.once !== true ? { retain: false } : {}),
+          ...(options.task === undefined ? {} : { task: { ...options.task, signal: io.signal } }),
           budget,
-          signal,
+          signal: io.signal,
           reuseBuffers: false,
+          ...extra,
         });
+      } finally {
+        io.release();
+      }
+    };
+    try {
+      try {
+        lease = await call(nonRetaining && options.once !== true ? { retain: false } : {});
       } catch (error) {
         // Optional one-pass gaps/pool rounding must not expand the admitted step. The
         // ordinary verified path charges exactly the references and uses its fixed slabs.
         if (!(error instanceof ReadDeniedError) || options.once !== true) throw error;
-        lease = await pages.read(refs, {
-          ...options,
-          budget,
-          signal,
-          once: false,
-          ...(nonRetaining ? { retain: false } : {}),
-          reuseBuffers: false,
-        });
+        // Cancelled meanwhile: no fallback read (#84 round 3 review, P2: it kept the lane busy
+        // after the caller had rejected).
+        check();
+        lease = await call({ once: false, ...(nonRetaining ? { retain: false } : {}) });
       }
-      signal.throwIfAborted();
+      check();
       // The caller owns the decoded input and its resident readers. Retained leases are
       // charged there before a downstream operator can request any memory.
       if (!budget.move(options.budget)) throw new ReadStepBoundaryError();

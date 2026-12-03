@@ -1,5 +1,6 @@
 /** Native OLD payload capture. The source step is prepaid, one physical row is decoded,
  * then streamed to the root image file. No legacy uncharged row copies or user callbacks. */
+import { ownedController, ownedSignal } from "../signals.js";
 import type { TableDef } from "../access/catalog.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -164,7 +165,7 @@ function decimalSlot(): DecimalSlot {
   };
 }
 export class NativePrefixImages {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: NativePrefixImageScope | null;
   #pending: Promise<unknown> | null = null;
   #closing: Promise<void> | null = null;
@@ -284,7 +285,7 @@ export class NativePrefixImages {
     const checkPhase = this.scope.statement.readOwnCheck();
     // No root-dependent composite history per captured row. All operation listeners
     // retire with its one pending slot, even when an un-aborted root lives a long time.
-    const operation = new AbortController(),
+    const operation = ownedController(),
       stop = operation.signal,
       rootSignal = this.scope.signal,
       closeSignal = this.#stop.signal;
@@ -298,10 +299,11 @@ export class NativePrefixImages {
         this.scope.abortRoot(reason);
       },
       closeAbort = () => operation.abort(closeSignal.reason as unknown);
-    stop.addEventListener("abort", abort, { once: true });
-    rootSignal.addEventListener("abort", rootAbort, { once: true });
-    if (signal !== rootSignal) signal.addEventListener("abort", callerAbort, { once: true });
-    closeSignal.addEventListener("abort", closeAbort, { once: true });
+    ownedSignal(stop).addEventListener("abort", abort, { once: true });
+    ownedSignal(rootSignal).addEventListener("abort", rootAbort, { once: true });
+    if (signal !== rootSignal)
+      ownedSignal(signal).addEventListener("abort", callerAbort, { once: true });
+    ownedSignal(closeSignal).addEventListener("abort", closeAbort, { once: true });
     if (rootSignal.aborted) rootAbort();
     if (signal.aborted && signal !== rootSignal) callerAbort();
     if (closeSignal.aborted) closeAbort();
@@ -477,10 +479,10 @@ export class NativePrefixImages {
         throw reason;
       })
       .finally(() => {
-        stop.removeEventListener("abort", abort);
-        rootSignal.removeEventListener("abort", rootAbort);
-        if (signal !== rootSignal) signal.removeEventListener("abort", callerAbort);
-        closeSignal.removeEventListener("abort", closeAbort);
+        ownedSignal(stop).removeEventListener("abort", abort);
+        ownedSignal(rootSignal).removeEventListener("abort", rootAbort);
+        if (signal !== rootSignal) ownedSignal(signal).removeEventListener("abort", callerAbort);
+        ownedSignal(closeSignal).removeEventListener("abort", closeAbort);
         if (this.#pending === pending) this.#pending = null;
       });
     this.#pending = pending;

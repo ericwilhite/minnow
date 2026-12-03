@@ -1,4 +1,5 @@
 /** R9/R16: only the owner's terminal reply decides whether cancellation beat commit. */
+import { ownedSignal } from "../signals.js";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
@@ -32,7 +33,8 @@ for (const seed of seedsFor("next-mutation-cancel-native", [0xb701, 0xb702]))
             reason = primitive
               ? "local abort reason"
               : new Error("local abort", { cause: new Error("abort cause") });
-          const removed = vi.spyOn(stop.signal, "removeEventListener");
+          // Where the client listens: the caller's owned signal (next/signals.ts).
+          const removed = vi.spyOn(ownedSignal(stop.signal), "removeEventListener");
           try {
             if (phase !== "before-send") await f.connect();
             const gate = phase === "end" || phase === "commit" ? f.arm(phase) : null;

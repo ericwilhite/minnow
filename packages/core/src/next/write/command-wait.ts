@@ -2,6 +2,7 @@
  * provisional writer here. One cached completion observer per maintenance promise prevents
  * cancelled commands from accumulating reactions on a stalled native job. The one active
  * writer supplies at most one waiter; abort removes its complete record immediately. */
+import { ownedSignal } from "../signals.js";
 interface Waiting {
   readonly signal: AbortSignal;
   readonly abort: () => void;
@@ -25,7 +26,7 @@ function completion(work: Promise<void>): Completion {
     const current = cell.waiting;
     cell.waiting = null;
     if (!current) return;
-    current.signal.removeEventListener("abort", current.abort);
+    ownedSignal(current.signal).removeEventListener("abort", current.abort);
     if (failed) current.reject(reason);
     else current.resolve();
   };
@@ -50,11 +51,11 @@ export function waitCommandMaintenance(work: Promise<void>, signal: AbortSignal)
       const current = cell.waiting;
       if (current?.abort !== abort) return;
       cell.waiting = null;
-      current.signal.removeEventListener("abort", abort);
+      ownedSignal(current.signal).removeEventListener("abort", abort);
       current.reject(current.signal.reason as unknown);
     };
     cell.waiting = { signal, abort, resolve, reject };
-    signal.addEventListener("abort", abort, { once: true });
+    ownedSignal(signal).addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
   });
 }

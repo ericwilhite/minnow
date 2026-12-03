@@ -1,5 +1,6 @@
 /** Native primary continuation. Root owns BEFORE/rules/image capture and RI sequencing.
  * This private adapter consumes pre-admitted progress, never a producer loan. */
+import { ownedController } from "../signals.js";
 import type { CommandToken, WriteEvent } from "../access/statement-command.js";
 import type { TableDef } from "../access/catalog.js";
 import type { Batch } from "../vector/vector.js";
@@ -54,7 +55,7 @@ function supported(table: TableDef): void {
       invalid("indexed domain preflight is unavailable");
 }
 export class NativePrimaryAdapter {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: NativePrimaryScope | null;
   #signal: AbortSignal | null;
   #prepared: Prepared | null = null;

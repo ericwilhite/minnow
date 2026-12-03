@@ -55,6 +55,7 @@
  * fixed window of result bytes in flight to the client and returns `blocked` beyond it, so a
  * slow consumer pauses the pipeline instead of growing a buffer (exec/result.ts).
  */
+import { ownedSignal } from "../signals.js";
 import type { ByteBudget } from "../access/space.js";
 import type { MaybePromise } from "../access/key-index.js";
 import type { Batch } from "../vector/vector.js";
@@ -145,14 +146,14 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
     const onAbort = () => {
       reject(abortReason(signal));
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    ownedSignal(signal).addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => {
-        signal.removeEventListener("abort", onAbort);
+        ownedSignal(signal).removeEventListener("abort", onAbort);
         resolve(value);
       },
       (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
+        ownedSignal(signal).removeEventListener("abort", onAbort);
         reject(error instanceof Error ? error : new Error(String(error)));
       },
     );

@@ -1,5 +1,6 @@
 /** Root-owned immutable OLD/NEW images. Directory records and fragmented scalar payloads
  * outlive queue packets; only one projected, charged image lease may be live at a time. */
+import { ownedController, withLinkedSignal } from "../signals.js";
 import type { ColumnDef } from "../access/catalog.js";
 import type { MaybePromise } from "../access/key-index.js";
 import {
@@ -84,7 +85,7 @@ function nextId(value: number): number {
 }
 
 export class RegistryImages {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #signal: AbortSignal | null = null;
   #header: Uint8Array | null = null;
   #scalar: Uint8Array | null = null;
@@ -549,9 +550,27 @@ export class RegistryImages {
     projection: RowBindingProjection | null,
     signal: AbortSignal,
   ): Promise<RowBindingLease> {
-    signal = AbortSignal.any([signal, this.scope.signal, this.#stop.signal]);
-    this.#check(signal);
-    this.#origin(ref);
+    // Linked for this read only (next/signals.ts): one per row binding on the scope's signal.
+    // Released on every exit, a synchronous refusal of `#readWork` included (#84 review: 64
+    // listeners left by 64 overlapping reads), and a lease that arrives after a source aborted
+    // is released (`withLinkedSignal`).
+    return withLinkedSignal(
+      [signal, this.scope.signal, this.#stop.signal],
+      (linked) => {
+        this.#check(linked);
+        this.#origin(ref);
+        return this.#readWork(ref, projection, linked);
+      },
+      (late) => {
+        late.release();
+      },
+    );
+  }
+  #readWork(
+    ref: RowImageRef,
+    projection: RowBindingProjection | null,
+    signal: AbortSignal,
+  ): Promise<RowBindingLease> {
     return this.#work(async () => {
       const { table, oldHead, nextHead, hasOld, hasNext } = await this.#info(ref, signal);
       if (projection) this.#validateProjection(table, projection);

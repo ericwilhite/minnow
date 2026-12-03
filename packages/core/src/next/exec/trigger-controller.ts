@@ -1,5 +1,6 @@
 /** Named row-trigger sequencing. This is an injected native-runtime component, not a SQL
  * capability. Root owns admission, registries, source execution and final commit/rollback. */
+import { ownedController } from "../signals.js";
 import type { Statement } from "../access/modify.js";
 import type {
   CommandToken,
@@ -105,7 +106,7 @@ function compareNames(a: string, b: string): number {
   return a.length - i - (b.length - j);
 }
 export class TriggerController implements NativeRowHooks {
-  readonly #cancel = new AbortController();
+  readonly #cancel = ownedController();
   readonly #scope: TriggerBodyScope;
   readonly #frames: Frame[] = [];
   /** At most one entry per admitted live native command, covered by FRAME_BYTES. */

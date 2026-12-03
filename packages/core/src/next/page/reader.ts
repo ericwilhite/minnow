@@ -39,6 +39,7 @@
  *
  * Decoding is synchronous over loaded pages; every target buffer is the caller's.
  */
+import { signalIdentity } from "../signals.js";
 import { pauseIfDue, sortInSlices, type TaskWork } from "../task.js";
 import type { ChunkData, ColumnChunk, PageEntry } from "../format/manifest.js";
 import { PageEncoding } from "../format/manifest.js";
@@ -714,8 +715,10 @@ export class ChunkReader {
         let alone =
           reader.#space !== first.#space ||
           reader.#options.budget !== first.#options.budget ||
-          reader.#options.signal !== first.#options.signal ||
-          reader.#options.task?.signal !== first.#options.task?.signal ||
+          // The same work, whatever target each reader was handed (`signalIdentity`).
+          signalIdentity(reader.#options.signal) !== signalIdentity(first.#options.signal) ||
+          signalIdentity(reader.#options.task?.signal) !==
+            signalIdentity(first.#options.task?.signal) ||
           (reader.#options.once === true) !== (first.#options.once === true);
         for (const index of pages) {
           const entry = entries[index];

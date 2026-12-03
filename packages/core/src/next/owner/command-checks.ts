@@ -1,5 +1,6 @@
 /** Native, non-ending command checks over immutable accepted images and bounded index cursors.
  * Root funds the shared cursor step; image leases end before its progress callback. */
+import { linkSignals, ownedController, ownedSignal, withLinkedSignal } from "../signals.js";
 import type { CatalogView, ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { IndexCursor, IndexRangePlan } from "../access/key-index.js";
 import {
@@ -75,7 +76,7 @@ export interface NativeCommandCheckScope {
   };
 }
 export class NativeCommandChecks {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: NativeCommandCheckScope | null;
   #keys: KeyBatch | null = null;
   #account: MinimumBudget | null = null;
@@ -154,8 +155,12 @@ export class NativeCommandChecks {
   #work<T>(signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     this.#check(signal);
     if (this.#pending) invalid();
-    const combined = AbortSignal.any([signal, this.scope.signal, this.#stop.signal]);
-    const work = Promise.resolve(this.scope.statement.guard(() => run(combined)));
+    // Linked for this work only (next/signals.ts): an `AbortSignal.any` per row on the scope's
+    // long-lived signal costs Node a cleanup pass over every earlier one.
+    // Released on every exit, and the outcome checked against the sources (`withLinkedSignal`).
+    const work = withLinkedSignal([signal, this.scope.signal, this.#stop.signal], (linked) =>
+      Promise.resolve(this.scope.statement.guard(() => run(linked))),
+    );
     const pending = work.finally(() => {
       this.#columns.length = this.#vectors.length = this.#parts.length = 0;
       if (this.#pending === pending) this.#pending = null;
@@ -309,44 +314,52 @@ export class NativeCommandChecks {
         scope = this.scope,
         out = this.#out ?? invalid();
       return targets.capture(async function* (captureSignal) {
-        const combined = AbortSignal.any([stop, captureSignal]);
-        combined.throwIfAborted();
-        if (!key) return;
-        const pin = scope.statement.readOwn();
-        let cursor: IndexCursor | null = null,
-          pending: Promise<number> | null = null;
+        // Linked for this capture (next/signals.ts): one per changed parent row of a cascade
+        // (#84 review: an `AbortSignal.any` per parent). Checked from its sources, released here.
+        const linked = linkSignals([stop, captureSignal]),
+          combined = linked.signal;
         try {
-          const table = pin.internalTable(childId),
-            reader = new ViewIndex({ ...support, unique: false }, table),
-            plan = reader.planProbe(key),
-            budget = await scope.prepareRange(plan, combined);
-          combined.throwIfAborted();
-          pin.checkRead();
-          if (budget.loaned !== 0 || budget.held - budget.allocated < plan.minimumBytes) invalid();
-          cursor = plan.open({ budget, signal: combined });
-          for (;;) {
-            const next = cursor.next(out);
-            pending = next instanceof Promise ? next : null;
-            const count = await next;
-            combined.throwIfAborted();
+          linked.check();
+          if (!key) return;
+          const pin = scope.statement.readOwn();
+          let cursor: IndexCursor | null = null,
+            pending: Promise<number> | null = null;
+          try {
+            const table = pin.internalTable(childId),
+              reader = new ViewIndex({ ...support, unique: false }, table),
+              plan = reader.planProbe(key),
+              budget = await scope.prepareRange(plan, combined);
+            linked.check();
             pin.checkRead();
-            if (count === 0) break;
-            for (let i = 0; i < count; i++) {
-              combined.throwIfAborted();
+            if (budget.loaned !== 0 || budget.held - budget.allocated < plan.minimumBytes)
+              invalid();
+            cursor = plan.open({ budget, signal: combined });
+            for (;;) {
+              const next = cursor.next(out);
+              pending = next instanceof Promise ? next : null;
+              const count = await next;
+              linked.check();
               pin.checkRead();
-              yield { tableId: childId, rowId: table.rowId(out[i] ?? invalid()) };
-              // A continuation may have yielded/cancelled on the LAST result too.
-              combined.throwIfAborted();
-              pin.checkRead();
+              if (count === 0) break;
+              for (let i = 0; i < count; i++) {
+                linked.check();
+                pin.checkRead();
+                yield { tableId: childId, rowId: table.rowId(out[i] ?? invalid()) };
+                // A continuation may have yielded/cancelled on the LAST result too.
+                linked.check();
+                pin.checkRead();
+              }
+            }
+          } finally {
+            cursor?.close();
+            try {
+              await pending?.catch(() => undefined);
+            } finally {
+              pin.release();
             }
           }
         } finally {
-          cursor?.close();
-          try {
-            await pending?.catch(() => undefined);
-          } finally {
-            pin.release();
-          }
+          linked.release();
         }
       });
     });
@@ -373,52 +386,58 @@ export class NativeCommandChecks {
     if (source.visit) {
       const visit = source.visit.bind(source);
       return targets.capture(async function* (stop) {
-        if (!key) return;
-        const combined = AbortSignal.any([signal, stop]);
-        signal.throwIfAborted();
-        stop.throwIfAborted();
-        // Locator/deletion metadata stays under the native snapshot's existing owner.
-        // No column chunk or source lease is borrowed across a point-source admission.
-        // The complete target set is sealed before ANY referential writer can run.
-        const pin = scope.statement.readOwn();
+        // Linked for this capture (next/signals.ts), released here; checked from its sources.
+        const linked = linkSignals([signal, stop]),
+          combined = linked.signal;
         try {
-          const table = pin.internalTable(child.id);
-          for (const segment of table.segments) {
-            const deleted = await segment.deletions();
-            signal.throwIfAborted();
-            stop.throwIfAborted();
-            pin.checkRead();
-            for (let position = 0; position < segment.rowCount; position++) {
-              if (deleted?.isDeleted(position)) continue;
-              const rowId = table.rowId(segment.index * 65536 + position);
-              const equal = await visit(child.id, rowId, ids, combined, (batch, row) => {
-                const parts: KeyColumn[] = batch.columns.map((vector) => ({
-                  vector,
-                  direction: "asc",
-                  nulls: "first",
-                }));
-                if (parts.some((part) => isNullAt(part.vector, row))) return false;
-                one[0] = row;
-                const encoded = encodeKeyBatch(
-                  "equality",
-                  parts,
-                  { length: batch.length, selection: { rows: one, count: 1 } },
-                  keys,
-                );
-                if (!encoded.done || encoded.encoded !== 1) invalid();
-                const candidate = keys.key(0);
-                if (candidate.length !== length) return false;
-                for (let i = 0; i < length; i++) if (candidate[i] !== previous[i]) return false;
-                return true;
-              });
+          if (!key) return;
+          signal.throwIfAborted();
+          stop.throwIfAborted();
+          // Locator/deletion metadata stays under the native snapshot's existing owner.
+          // No column chunk or source lease is borrowed across a point-source admission.
+          // The complete target set is sealed before ANY referential writer can run.
+          const pin = scope.statement.readOwn();
+          try {
+            const table = pin.internalTable(child.id);
+            for (const segment of table.segments) {
+              const deleted = await segment.deletions();
               signal.throwIfAborted();
               stop.throwIfAborted();
               pin.checkRead();
-              if (equal) yield { tableId: child.id, rowId };
+              for (let position = 0; position < segment.rowCount; position++) {
+                if (deleted?.isDeleted(position)) continue;
+                const rowId = table.rowId(segment.index * 65536 + position);
+                const equal = await visit(child.id, rowId, ids, combined, (batch, row) => {
+                  const parts: KeyColumn[] = batch.columns.map((vector) => ({
+                    vector,
+                    direction: "asc",
+                    nulls: "first",
+                  }));
+                  if (parts.some((part) => isNullAt(part.vector, row))) return false;
+                  one[0] = row;
+                  const encoded = encodeKeyBatch(
+                    "equality",
+                    parts,
+                    { length: batch.length, selection: { rows: one, count: 1 } },
+                    keys,
+                  );
+                  if (!encoded.done || encoded.encoded !== 1) invalid();
+                  const candidate = keys.key(0);
+                  if (candidate.length !== length) return false;
+                  for (let i = 0; i < length; i++) if (candidate[i] !== previous[i]) return false;
+                  return true;
+                });
+                signal.throwIfAborted();
+                stop.throwIfAborted();
+                pin.checkRead();
+                if (equal) yield { tableId: child.id, rowId };
+              }
             }
+          } finally {
+            pin.release();
           }
         } finally {
-          pin.release();
+          linked.release();
         }
       });
     }
@@ -443,8 +462,8 @@ export class NativeCommandChecks {
       let scan: TableScan | null = null,
         arena: OutputArena | null = null;
       const abort = () => scan?.abort();
-      signal.addEventListener("abort", abort, { once: true });
-      stop.addEventListener("abort", abort, { once: true });
+      ownedSignal(signal).addEventListener("abort", abort, { once: true });
+      ownedSignal(stop).addEventListener("abort", abort, { once: true });
       try {
         const table = pin.internalTable(child.id);
         arena = new OutputArena(budget, BATCH_ROWS);
@@ -511,8 +530,8 @@ export class NativeCommandChecks {
           }
         }
       } finally {
-        signal.removeEventListener("abort", abort);
-        stop.removeEventListener("abort", abort);
+        ownedSignal(signal).removeEventListener("abort", abort);
+        ownedSignal(stop).removeEventListener("abort", abort);
         scan?.abort();
         arena?.close();
         pin.release();

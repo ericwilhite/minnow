@@ -8,6 +8,7 @@
  *   successor. The owner watches a client's liveness lock with it; a client watches the host lock
  *   while it needs an owner.
  */
+import { ownedController } from "../signals.js";
 import type { HeldLock, LockManagerLike } from "../storage/fence.js";
 
 /** The slice of `navigator.locks` used here. */
@@ -34,6 +35,8 @@ export function webLocks(locks: WebLockManager): LockManagerLike {
   return {
     request(name, options): Promise<HeldLock> {
       return new Promise<HeldLock>((resolve, reject) => {
+        // Handed to the lock's holder: a plain controller, followed by the engine through its
+        // owned signal (#84 round 5 review, P2).
         const lost = new AbortController();
         let granted = false;
         let release: () => void = () => undefined;
@@ -75,7 +78,8 @@ export function watchLock(
   locks: WebLockManager,
   name: string,
 ): { readonly gone: AbortSignal; stop(): void } {
-  const gone = new AbortController();
+  const gone = ownedController();
+  // Handed to the Web Locks service, code outside the engine: a plain controller.
   const waiting = new AbortController();
   let granted = false;
   locks

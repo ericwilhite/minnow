@@ -1,6 +1,7 @@
 /** Client-side portable snapshot transport. The published 0.x entry point is unchanged.
  * One acknowledged chunk at a time; owner handles belong to one connection generation.
  */
+import { ownedSignal, ownedOrNone } from "../signals.js";
 import type { SnapshotExportOptions, SnapshotImportOptions } from "../../engine/database.js";
 import type { WireValue } from "./protocol.js";
 
@@ -49,12 +50,12 @@ async function nextChunk(iterator: AsyncIterator<Uint8Array>, signal?: AbortSign
         // AbortSignal reasons may be arbitrary caller values, as with throwIfAborted().
         // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
         abort = () => reject(signal.reason);
-        signal.addEventListener("abort", abort, { once: true });
+        ownedSignal(signal).addEventListener("abort", abort, { once: true });
         if (signal.aborted) abort();
       }),
     ]);
   } finally {
-    if (abort !== undefined) signal?.removeEventListener("abort", abort);
+    if (abort !== undefined) ownedOrNone(signal)?.removeEventListener("abort", abort);
   }
 }
 
@@ -104,7 +105,7 @@ export class SnapshotClient implements SnapshotApi {
     const abort = () => {
       void close().finally(release);
     };
-    signal?.addEventListener("abort", abort, { once: true });
+    ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
     try {
       signal?.throwIfAborted();
       for (;;) {
@@ -126,7 +127,7 @@ export class SnapshotClient implements SnapshotApi {
         yield value;
       }
     } finally {
-      signal?.removeEventListener("abort", abort);
+      ownedOrNone(signal)?.removeEventListener("abort", abort);
       try {
         await close();
       } finally {
@@ -164,7 +165,7 @@ export class SnapshotClient implements SnapshotApi {
     const abort = () => {
       void cleanup();
     };
-    signal?.addEventListener("abort", abort, { once: true });
+    ownedOrNone(signal)?.addEventListener("abort", abort, { once: true });
     try {
       iterator = source[Symbol.asyncIterator]();
       onProgress?.({ phase: "blocks", writtenBytes, totalBytes: 0 });
@@ -189,7 +190,7 @@ export class SnapshotClient implements SnapshotApi {
       complete = true;
       onProgress?.({ phase: "done", writtenBytes, totalBytes: writtenBytes });
     } finally {
-      signal?.removeEventListener("abort", abort);
+      ownedOrNone(signal)?.removeEventListener("abort", abort);
       try {
         if (!complete) {
           try {

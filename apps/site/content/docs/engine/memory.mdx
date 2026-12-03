@@ -84,7 +84,11 @@ statement keeps (its grants, the memory its snapshots keep from release, and the
 memory while it holds the writer turn) and beside the work served before it is refused with
 SQLSTATE 53200 at once. A result your application keeps open while it awaits its own write can
 therefore make that write wait until the result is released; aborting the write's signal ends the
-wait with an `AbortError`, and nothing of the write is kept. Two statements that each keep memory
+wait with the signal's reason (an `AbortError` unless you abort with a reason of your own; a reason
+that is not an `Error` can arrive wrapped in one), and nothing of the write is kept. Other
+listeners on your signal cannot change this: one that stops the abort event's propagation still
+lets the write be cancelled, whether it was waiting to be sent or running. A write aborted before
+it is sent, also while the database client copies its parameters, is never sent. Two statements that each keep memory
 the other needs do not wait for each other: the one that asked last is refused with SQLSTATE
 53200 when they come to need each other's memory, whether that is when it asks or later, while
 it waits (another transaction's snapshot came to keep more), and the other goes on. Where a statement's

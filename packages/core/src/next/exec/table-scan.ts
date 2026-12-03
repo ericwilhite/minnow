@@ -1,3 +1,4 @@
+import { ioLink, ownedController, type IoLink } from "../signals.js";
 import { prepareGroup } from "../page/query-roots.js";
 import type { ChunkReadOptions } from "../page/reader.js";
 /**
@@ -128,7 +129,7 @@ import {
   type PushedColumn,
   type PushedPredicate,
 } from "./pushdown.js";
-import type { ChunkPages, ChunkReads } from "./scan.js";
+import { engineChunkReads, type ChunkPages, type ChunkReads } from "./scan.js";
 import { PAGE_CONSUMER_METADATA_BYTES, type ScanPageConsumer } from "./page-consumer.js";
 
 /** Fixed staging needed when a scan reaches a resident or re-pointed memory segment.
@@ -428,7 +429,20 @@ export class TableScan implements BatchSource {
   /** Memory segments' staging (re-pointed chunks decode into it) and selection, charged. */
   #memoryOut: { out: ChunkOutput[]; selection: Selection; bytes: number } | null = null;
   #loan: Loan | null = null;
-  readonly #readAbort = new AbortController();
+  readonly #readAbort = ownedController();
+  readonly #reads: ChunkReads;
+  /**
+   * An injected `ChunkReads` is code outside the engine: each open gets an I/O target of its own
+   * (`ioLink`), for its signal and its task's, so one reader's listener cannot keep another's
+   * cancellation from running (#84 round 6 review, P2: a group-wide target let one column's
+   * stopping listener hide the next column's cancel). They are released when their stored group
+   * closes (#84 round 5 review: kept until teardown, 128 links in a 16,384-row scan), and they
+   * share one identity (`signalIdentity`), so a factory's `loadTogether` still coalesces a
+   * group's readers across columns. The engine's own readers take the owned signal: they link
+   * each storage read themselves (exec/read-step.ts).
+   */
+  readonly #injected: boolean;
+  readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
   #aborted = false;
   #released = false;
   /** A step is suspended on a Promise (an access in flight). */
@@ -436,6 +450,8 @@ export class TableScan implements BatchSource {
 
   constructor(options: TableScanOptions) {
     this.#options = options;
+    this.#reads = options.reads;
+    this.#injected = !engineChunkReads(options.reads);
     this.#transferOutputs =
       (options.transferOutputs === true || options.transferOutputs === "dictionary") &&
       options.filter === null &&
@@ -773,6 +789,18 @@ export class TableScan implements BatchSource {
 
   *#open(segment: GroupSegment): Step<OpenGroup | null> {
     yield* this.#wait(prepareGroup(segment, this.#options.columns), () => segment.releaseRoot?.());
+    const links: IoLink[] = [];
+    if (this.#injected) this.#groupLinks.set(segment, links);
+    /** The signal and task an open takes: the owned ones, or a target of its own. */
+    const targets = () => {
+      if (!this.#injected) return { signal: this.#readAbort.signal, task: this.#readTask };
+      const link = ioLink(this.#readAbort.signal);
+      links.push(link);
+      return {
+        signal: link.signal,
+        task: this.#readTask === undefined ? undefined : { ...this.#readTask, signal: link.signal },
+      };
+    };
     const columns: GroupColumn[] = [];
     const opened: ChunkPages[] = [];
     const windowBytes =
@@ -790,15 +818,16 @@ export class TableScan implements BatchSource {
         }
         storedBytes += chunk.data.length;
         // Its page and value leases are charged through the scan's memory (see `ScanMemory`).
+        const { signal, task } = targets();
         const pages = yield* this.#wait(
-          this.#options.reads.open(this.#options.pages, chunk, {
+          this.#reads.open(this.#options.pages, chunk, {
             budget: this.#memory,
-            signal: this.#readAbort.signal,
+            signal,
             ...(this.#options.directories === undefined
               ? {}
               : { directories: this.#options.directories }),
             ...(windowBytes > 0 || this.#options.directoryOnce === true
-              ? { once: true, ...(this.#readTask ? { task: this.#readTask } : {}) }
+              ? { once: true, ...(task ? { task } : {}) }
               : {}),
           }),
           (late) => {
@@ -822,7 +851,7 @@ export class TableScan implements BatchSource {
               pages.close();
             }
             this.stats.groupsPruned += 1;
-            segment.releaseRoot?.();
+            this.#endSegment(segment);
             return null;
           }
           pushed.push(ALWAYS);
@@ -848,7 +877,7 @@ export class TableScan implements BatchSource {
             pages.close();
           }
           this.stats.groupsPruned += 1;
-          segment.releaseRoot?.();
+          this.#endSegment(segment);
           return null;
         }
         if (compiled.encoded) this.stats.encodedPredicates += 1;
@@ -890,9 +919,18 @@ export class TableScan implements BatchSource {
       };
     } catch (error) {
       for (const pages of opened) pages.close();
-      segment.releaseRoot?.();
+      this.#endSegment(segment);
       throw error;
     }
+  }
+
+  /** A group's readers are closed: its root and its readers' target go. */
+  #endSegment(segment: GroupSegment): void {
+    segment.releaseRoot?.();
+    const links = this.#groupLinks.get(segment);
+    if (links === undefined) return;
+    this.#groupLinks.delete(segment);
+    for (const link of links) link.release();
   }
 
   /** Whether pushed conjunct `p` holds for a missing column's constant. */
@@ -1282,7 +1320,7 @@ export class TableScan implements BatchSource {
         group.retained--;
         if (group.retired && group.retained === 0) {
           for (const column of group.columns) column.pages?.close();
-          group.segment.releaseRoot?.();
+          this.#endSegment(group.segment);
         }
         for (const wake of this.#ownedWaiters) wake();
         this.#ownedWaiters.clear();
@@ -1551,7 +1589,7 @@ export class TableScan implements BatchSource {
         if (group.retained === 0) column.pages?.close();
         else column.pages?.release(); // Dictionary bytes/charge survive retained batches.
       }
-      if (group.retained === 0) group.segment.releaseRoot?.();
+      if (group.retained === 0) this.#endSegment(group.segment);
     }
     this.#group = null;
     this.#memoryScan?.close();
@@ -1570,6 +1608,8 @@ export class TableScan implements BatchSource {
       this.#memory.settle();
       if (this.#ownedMemory !== this.#memory) this.#ownedMemory.settle();
       for (const target of this.#targets) target.close();
+      for (const links of this.#groupLinks.values()) for (const link of links) link.release();
+      this.#groupLinks.clear();
       if (this.#memoryOut !== null) this.#memory.give(this.#memoryOut.bytes);
       this.#memoryOut = null;
       this.#memory.give(this.#scratchBytes);

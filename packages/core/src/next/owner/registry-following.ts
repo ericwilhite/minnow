@@ -1,5 +1,6 @@
 /** Original follow inputs bind by scalar RI ID. Queued entries never change, and every
  * range shares the root directory. Source capture is a checkpoint, not an AFTER drain. */
+import { ownedController, withLinkedSignal } from "../signals.js";
 import type { CatalogView, ForeignKeyDef, TableDef } from "../access/catalog.js";
 import type {
   CommandToken,
@@ -51,7 +52,7 @@ function corrupt(): never {
 const viewOf = (bytes: Uint8Array) =>
   new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 export class RegistryFollowing {
-  readonly #stop = new AbortController();
+  readonly #stop = ownedController();
   #scope: RegistryFollowingScope | null;
   #record: Uint8Array | null = null;
   #pending: Promise<unknown> | null = null;
@@ -99,11 +100,15 @@ export class RegistryFollowing {
   #work<T>(signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
     this.#check(signal);
     if (this.#pending) invalid();
-    const combined = AbortSignal.any([signal, this.scope.signal, this.#stop.signal]);
-    const work = run(combined).catch((reason: unknown) => {
-      this.#failure = { reason };
-      throw reason;
-    });
+    // Linked for this work only (next/signals.ts): an `AbortSignal.any` per row on the scope's
+    // long-lived signal costs Node a cleanup pass over every earlier one.
+    // Released on every exit, and the outcome checked against the sources (`withLinkedSignal`).
+    const work = withLinkedSignal([signal, this.scope.signal, this.#stop.signal], run).catch(
+      (reason: unknown) => {
+        this.#failure = { reason };
+        throw reason;
+      },
+    );
     const pending = work.finally(() => {
       if (this.#pending === pending) this.#pending = null;
     });
