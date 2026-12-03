@@ -613,8 +613,20 @@ function hasCommonType(values: readonly Typed[]): boolean {
 }
 
 /** Whether `expr` reads a column (of any query level: the 0.x front end moves an enclosing
- * query's values into the block reading them, so none is told apart here). */
+ * query's values into the block reading them, so none is told apart here). Kept per expression,
+ * which is not changed once lowered: each call or CASE asks it of its arguments as it is lowered,
+ * and walked afresh each time, a nested expression cost time and memory quadratic in its depth
+ * (#87 r10 CI: native-preparation-scaling, "function nesting"). */
 function readsColumn(expr: ScalarExpr, leaves: ReadonlySet<string> = COLUMN): boolean {
+  let memo = READS.get(leaves);
+  if (memo === undefined) READS.set(leaves, (memo = new WeakMap()));
+  let reads = memo.get(expr);
+  if (reads === undefined) memo.set(expr, (reads = readsAny(expr, leaves)));
+  return reads;
+}
+const READS = new WeakMap<ReadonlySet<string>, WeakMap<ScalarExpr, boolean>>();
+
+function readsAny(expr: ScalarExpr, leaves: ReadonlySet<string>): boolean {
   if (leaves.has(expr.op)) return true;
   for (const value of Object.values(expr) as unknown[]) {
     if (Array.isArray(value)) {
@@ -654,21 +666,28 @@ function folded(
   return readsColumn(expr, PARAM) ? "param" : "unknown";
 }
 
-/** The parameter slots `expr` reads. */
+/** The parameter slots `expr` reads, added to `into`; kept per expression, as `readsColumn`. */
 function parameterSlots(expr: ScalarExpr, into = new Set<number>()): Set<number> {
-  if (expr.op === "param") into.add(expr.slot);
-  for (const value of Object.values(expr) as unknown[])
-    for (const element of Array.isArray(value) ? (value as unknown[]) : [value])
-      if (typeof element === "object" && element !== null) {
-        if ("op" in element && "type" in element) parameterSlots(element as ScalarExpr, into);
-        else if ("when" in element) {
-          const branch = element as { when: ScalarExpr; then: ScalarExpr };
-          parameterSlots(branch.when, into);
-          parameterSlots(branch.then, into);
+  let slots = SLOTS.get(expr);
+  if (slots === undefined) {
+    const own = new Set<number>();
+    if (expr.op === "param") own.add(expr.slot);
+    for (const value of Object.values(expr) as unknown[])
+      for (const element of Array.isArray(value) ? (value as unknown[]) : [value])
+        if (typeof element === "object" && element !== null) {
+          if ("op" in element && "type" in element) parameterSlots(element as ScalarExpr, own);
+          else if ("when" in element) {
+            const branch = element as { when: ScalarExpr; then: ScalarExpr };
+            parameterSlots(branch.when, own);
+            parameterSlots(branch.then, own);
+          }
         }
-      }
+    SLOTS.set(expr, (slots = [...own]));
+  }
+  for (const slot of slots) into.add(slot);
   return into;
 }
+const SLOTS = new WeakMap<ScalarExpr, readonly number[]>();
 
 /**
  * `pgTypes` of a CASE or COALESCE whose planner keeps `kept` of its values. Under a fold next/

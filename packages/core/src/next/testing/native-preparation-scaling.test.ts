@@ -97,6 +97,9 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
     `DELETE FROM t WHERE (id, v) NOT IN (${Array.from({ length: n }, (_, i) => `(${String(i)}, 1)`).join(", ")})`,
   "function nesting": (n) =>
     `UPDATE t SET v = ${"coalesce(".repeat(n)}1${", 0)".repeat(n)} WHERE id = 1`,
+  // Each COALESCE names the parameters its arguments read (lower/expressions.ts `typesOf`).
+  "parameter nesting": (n) =>
+    `UPDATE t SET v = ${"coalesce(".repeat(n)}$1${", 0)".repeat(n)} WHERE id = 1`,
   "subquery nesting": (n) =>
     `DELETE FROM t WHERE id IN ${"(SELECT k FROM u WHERE k IN ".repeat(n)}(1)${")".repeat(n)}`,
   "join chain": (n) =>
@@ -112,7 +115,12 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
 };
 
 /** Nesting stays under the parser's 128-level limit at 8N. */
-const NESTED = new Set(["nested parentheses", "function nesting", "subquery nesting"]);
+const NESTED = new Set([
+  "nested parentheses",
+  "function nesting",
+  "parameter nesting",
+  "subquery nesting",
+]);
 /** Shapes whose plan grows with joins x columns run at quarter size, to keep the 8N run short. */
 const JOINED = new Set(["join chain", "USING join chain", "correlated select items"]);
 const sizeOf = (shape: string, n: number): number =>
