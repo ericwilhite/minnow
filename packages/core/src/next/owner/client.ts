@@ -451,6 +451,8 @@ export class ProtocolClient {
    * (protocol.ts `RequestHeader.transaction`): a duplicate end never ends a later transaction.
    */
   readonly #openedBy = new Map<number, number>();
+  /** Session → the seq of the last BEGIN issued on it; an end never clears it. */
+  readonly #lastBegin = new Map<number, number>();
   /** Releases waiting for a request to ride on, by target. */
   readonly #releases = new Map<number, { through: number; bytes: number }>();
   #releaseTimer: ReturnType<typeof setTimeout> | null = null;
@@ -810,6 +812,7 @@ export class ProtocolClient {
     this.#outbox = [];
     this.#preparedFallbacks.clear();
     this.#openedBy.clear();
+    this.#lastBegin.clear();
     this.#session0.transaction = "idle";
   }
 
@@ -1483,7 +1486,10 @@ export class ProtocolClient {
     if (session !== null && (kind === "commit" || kind === "rollback")) {
       transaction = this.#openedBy.get(session);
       this.#openedBy.delete(session);
-    } else if (session !== null && kind === "begin") this.#openedBy.set(session, seq);
+    } else if (session !== null && kind === "begin") {
+      this.#openedBy.set(session, seq);
+      this.#lastBegin.set(session, seq);
+    }
     let resolve: (result: ClientResult) => void = () => undefined;
     let reject: (error: unknown) => void = () => undefined;
     const promise = new Promise<ClientResult>((res, rej) => {
@@ -1769,7 +1775,10 @@ export class ProtocolClient {
       error instanceof CancelledError &&
       pending.transaction !== undefined &&
       pending.session !== null &&
-      !this.#openedBy.has(pending.session)
+      !this.#openedBy.has(pending.session) &&
+      // No BEGIN issued since (review #91 r6: a later end that took a later BEGIN's name was
+      // cancelled too, and this one gave back the ended transaction's name instead).
+      this.#lastBegin.get(pending.session) === pending.transaction
     )
       this.#openedBy.set(pending.session, pending.transaction);
     if (pending.abandoned) return; // The caller's original unknown outcome stays terminal.

@@ -14904,3 +14904,51 @@ export const TRANSACTION_END_IDENTITY_REACH = [
   "cancelled while queued: ROLLBACK",
   "cancelled while queued: plain statement",
 ] as const;
+
+/**
+ * request-outcomes.test.ts "a run lost with its connection has no outcome": the lead's ruling
+ * RESEND_AFTER_LOST_RUN_ANSWERS_57014 (#93 r6's property found it).
+ */
+export const LOST_RUN_RESEND_REACH = [
+  "write with an effect",
+  "update with an effect",
+  "update matching no row",
+  "refused while running",
+  "create table",
+  "waiting for the writer turn",
+  "its commit flushing",
+  "lost by a reconnect",
+  "lost by an owner change",
+  "strict",
+  "relaxed",
+  "the recorded answer",
+  "run by its resend",
+] as const;
+
+/**
+ * request-outcomes.test.ts "pipelined, cancelled and resent ends end only their own transaction":
+ * the #91 r6 review's shapes (a second end pipelined behind the first, a stray end, two cancelled
+ * ends with an end that ran between, a BEGIN by prepared handle cancelled) and their duplicates.
+ */
+export const TRANSACTION_END_SEQUENCE_REACH = [
+  "via SQL",
+  "via session requests",
+  "before: idle",
+  "before: open",
+  "before: open and wrote",
+  "duplicate plain",
+  "duplicate retry",
+  "own end COMMIT",
+  "own end ROLLBACK",
+  "rows committed",
+  "nothing committed",
+  "duplicate of an unnamed end",
+  "duplicate of a named end",
+  "a duplicate after a later BEGIN",
+  "a second end pipelined behind the first",
+  "a stray end before any BEGIN",
+  "two cancelled ends, an end ran between",
+  "an end cancelled",
+  "a BEGIN cancelled",
+  "a BEGIN by prepared handle cancelled",
+] as const;

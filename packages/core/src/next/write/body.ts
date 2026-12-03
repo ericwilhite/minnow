@@ -3,7 +3,9 @@
  *
  *   u8 registered commitBody version; catalog effects contain MCHG1
  *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson,
- *                   u8 hasFailure; [string failureJson]]   (body10: a refusal's code and SQLSTATE)
+ *                   u8 hasFailure; [string failureJson],   (body10: a refusal's code and SQLSTATE)
+ *                   u8 hasCatalogVersion; [varuint catalogVersion]]   (body10: the version its
+ *                                                                      answer's columns are of)
  *   varuint effectCount; effects, each `u8 kind` then:
  *     1 createTable   varuint tableId, blob definition
  *     2 alterTable    varuint tableId, varuint schemaVersion, blob definition

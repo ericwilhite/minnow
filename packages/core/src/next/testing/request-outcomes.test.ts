@@ -26,12 +26,21 @@ import {
   createReach,
   REQUEST_OUTCOME_REACH,
   TRANSACTION_END_IDENTITY_REACH,
+  TRANSACTION_END_SEQUENCE_REACH,
+  LOST_RUN_RESEND_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
 import { FileStoreSession } from "../storage/file-store.js";
 import { SimDisk } from "../storage/sim-disk.js";
-import { powerLossImage } from "../write/test-support.js";
+import { chunkReads } from "../exec/scan.js";
+import { createLowerer } from "../lower/create.js";
+import { Governor } from "../memory/governor.js";
+import { composeEngine } from "../owner/compose.js";
+import { OwnerServer } from "../owner/server.js";
+import { ChunkReader } from "../page/reader.js";
+import { MemorySpillService } from "../spill/memory-spill.js";
+import { Harness, autocommit, batch, ints, powerLossImage, texts } from "../write/test-support.js";
 import { raw } from "./owner-harness.js";
 import { ProtocolClient } from "../owner/client.js";
 import { TransactionEndedError } from "../owner/errors.js";
@@ -831,10 +840,580 @@ for (const seed of seedsFor("next-transaction-end-identity", [0xd1b1, 0xd1b2]))
     reach.assertReached();
   });
 
-for (const via of ["SQL", "session requests"] as const)
+it("a write lost with its connection before its commit point is executed by its resend", async () => {
+  // L-C's minimal case for RESEND_AFTER_LOST_RUN_ANSWERS_57014 (#93 r6's owner-close-generated
+  // property): an INSERT … SELECT held in its source's value load when its client reconnects. The
+  // ledger recorded the lost run's own QueryCancelledError, and the resend answered
+  // RecordedFailureError(MINNOW_QUERY_CANCELLED), 57014, with no row written.
+  let publish = (): void => undefined;
+  const flushes = new Promise<void>((resolve) => {
+    publish = resolve;
+  });
+  const h = new Harness("strict", "memory", 1, undefined, { beforeFlushPublish: () => flushes });
+  Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test" });
+  const client = new ProtocolClient();
+  const a = new MessageChannel(),
+    b = new MessageChannel();
+  server.accept(a.port1);
+  await client.connect(a.port2);
+  // Read through an object: the spy below sets `reached`, which control flow cannot see.
+  const hold = { armed: false, reached: false };
+  let release = (): void => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const loadValues = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "loadValues")
+    ?.value as (this: ChunkReader, from: number, to: number) => unknown;
+  vi.spyOn(ChunkReader.prototype, "loadValues").mockImplementation(function (
+    this: ChunkReader,
+    from: number,
+    to: number,
+  ) {
+    const result = loadValues.call(this, from, to) as Promise<void> | void;
+    if (!(result instanceof Promise) || !hold.armed || hold.reached) return result;
+    hold.reached = true;
+    return result.then(() => gate);
+  });
+  try {
+    await client.query("CREATE TABLE t (k int, v text)");
+    await client.query("CREATE TABLE u (k int, v text)");
+    const table = h.path.catalog.tables.find((def) => def.name === "t");
+    if (table === undefined) throw new Error("table t missing");
+    for (const [k, v] of [
+      [1, "x".repeat(1 << 20)],
+      [2, "y"],
+    ] as const)
+      await autocommit(h.path, (s) => s.table(table.id).insert(batch(ints([k]), texts([v])), null));
+    publish();
+    await h.path.quiesce();
+    hold.armed = true;
+    const copy = client.query("INSERT INTO u SELECT k, v FROM t");
+    copy.catch(() => undefined);
+    for (let i = 0; i < 64 && !hold.reached; i++) await new Promise((r) => setImmediate(r));
+    expect(hold.reached, "held in its source's value load").toBe(true);
+    // Reconnect: the old connection is dropped while the write runs; the client resends it.
+    server.accept(b.port1);
+    await client.reconnect(b.port2);
+    release();
+    const answer = await copy.then(
+      () => "ok",
+      (error: unknown) => `${(error as { code?: string }).code ?? ""} ${String(error)}`,
+    );
+    expect(answer, "its resend ran it").toBe("ok");
+    const rows = (await client.query("SELECT count(*) AS n FROM u")).rows();
+    expect(rows, "it committed once").toEqual([[2]]);
+  } finally {
+    release();
+    vi.restoreAllMocks();
+    client.close();
+    for (const port of [a.port1, a.port2, b.port1, b.port2]) port.close();
+    const stop = server.quiesce("closing");
+    await stop.drained;
+    stop.finish();
+    await engine.close();
+    await h.close();
+  }
+});
+
+/**
+ * Requests that run, each with its answer and what `t` holds once it ran exactly once: run twice,
+ * the UPDATE adds 2 and the INSERT is refused 23505.
+ */
+const LOST_KINDS = {
+  "write with an effect": {
+    sql: "INSERT INTO t VALUES (7, 7)",
+    answer: "done INSERT 1",
+    t: [
+      ["1", "0"],
+      ["7", "7"],
+    ],
+  },
+  "update with an effect": {
+    sql: "UPDATE t SET v = v + 1 WHERE id = 1",
+    answer: "done UPDATE 1",
+    t: [["1", "1"]],
+  },
+  "update matching no row": {
+    sql: "UPDATE t SET v = v + 1 WHERE id = 9",
+    answer: "done UPDATE 0",
+    t: [["1", "0"]],
+  },
+  "refused while running": {
+    sql: "INSERT INTO t VALUES (1, 5)",
+    answer: "error 23505",
+    t: [["1", "0"]],
+  },
+  "create table": { sql: "CREATE TABLE u (id INT)", answer: "done CREATE TABLE", t: [["1", "0"]] },
+} as const;
+type LostKind = keyof typeof LOST_KINDS;
+
+const lostArb = fc
+  .record({
+    kind: fc.constantFrom(...(Object.keys(LOST_KINDS) as LostKind[])),
+    /**
+     * Where the run is when its connection ends: waiting for the writer turn another session
+     * holds (before its commit point), or with its strict commit waiting for the log flush (past
+     * its commit point).
+     */
+    at: fc.constantFrom("waiting for the writer turn" as const, "its commit flushing" as const),
+    by: fc.constantFrom("a reconnect" as const, "an owner change" as const),
+    durability: fc.constantFrom("strict" as const, "relaxed" as const),
+  })
+  // A flush held open would hold the owner change's close; a relaxed commit waits for no flush.
+  .map((c) =>
+    c.at === "its commit flushing"
+      ? { ...c, by: "a reconnect" as const, durability: "strict" as const }
+      : c,
+  );
+
+/** The answer without its LSN: a resend that runs the request commits at a new one. */
+function plainAnswer(message: unknown): string {
+  const m = message as {
+    t: string;
+    summary?: { command: string; rowCount: number | null };
+    error?: { name?: string; props?: { sqlState?: string } };
+  };
+  if (m.t !== "done") return `error ${String(m.error?.props?.sqlState ?? m.error?.name)}`;
+  const count = m.summary?.rowCount;
+  return `done ${String(m.summary?.command)}${count === null || count === undefined ? "" : ` ${String(count)}`}`;
+}
+
+/**
+ * Law: the lead's ruling RESEND_AFTER_LOST_RUN_ANSWERS_57014 (2026-12-03), consistent with the #91
+ * ruling: a run lost with its connection before its commit point has no outcome, so its resend
+ * executes the request and it commits exactly once; a resend after the commit point gets the first
+ * answer or CommittedWithoutResultError; 57014 is answered only to a request someone cancelled.
+ * Found by #93 r6's owner-close-generated property: the lost run's own QueryCancelledError (or its
+ * SessionLostError) was recorded as its outcome, and the resend answered RecordedFailureError.
+ * Oracle: `LOST_KINDS` (the answer of one run, and `t` after one run); a duplicate of the resend
+ * changes nothing.
+ */
+for (const seed of seedsFor("next-lost-run-resend", [0xd1d1, 0xd1d2]))
+  it(`a run lost with its connection has no outcome: its resend runs it once (seed ${String(seed)})`, async () => {
+    const reach = createReach("lost run resend", LOST_RUN_RESEND_REACH);
+    await fc.assert(
+      fc.asyncProperty(lostArb, async (c) => {
+        reach.beginHistory();
+        const flushing = c.at === "its commit flushing";
+        const db = await setup(
+          undefined,
+          undefined,
+          c.durability,
+          flushing ? new SimDisk() : undefined,
+        );
+        let open = (): void => undefined;
+        const gate = new Promise<void>((resolve) => {
+          open = resolve;
+        });
+        let held = false;
+        try {
+          await db.client.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+          await db.client.query("INSERT INTO t VALUES (1, 0)");
+          await db.client.query("CREATE TABLE h (id INT)");
+          const { sql, answer: expected, t } = LOST_KINDS[c.kind];
+          const id = "c".repeat(32);
+          const first = raw(db.server, id, 1);
+          if (flushing)
+            vi.spyOn(FileStoreSession.prototype, "flushLog").mockImplementation(async function (
+              this: FileStoreSession,
+            ) {
+              held = true;
+              await gate;
+              return flushLog.call(this);
+            });
+          else {
+            // Another session holds the writer turn: the request waits before its commit point.
+            await db.client.query("BEGIN");
+            await db.client.query("INSERT INTO h VALUES (1)");
+          }
+          const request = first.statement(1, sql);
+          first.deliver(request);
+          const answeredFirst = () =>
+            first.replies.find(
+              (m) => (m.t === "done" || m.t === "error") && "seq" in m && m.seq === 1,
+            );
+          if (flushing) await until(() => held);
+          else await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(answeredFirst(), "unanswered when its connection ends").toBeUndefined();
+          let client: ReturnType<typeof raw>;
+          if (c.by === "a reconnect") {
+            client = raw(db.server, id, 2);
+            open();
+            vi.restoreAllMocks();
+            if (!flushing) await db.client.query("COMMIT");
+          } else {
+            await db.changeOwner();
+            // The holding session's transaction was lost with its owner.
+            await db.client.query("ROLLBACK").catch(() => undefined);
+            client = raw(db.server, id, 2);
+          }
+          client.deliver({ ...request, retry: true });
+          const resent = await client.reply(1);
+          const answer = plainAnswer(resent);
+          expect(answer, "never the loss, never a cancellation nobody asked for").not.toMatch(
+            /57014|SessionLostError|MINNOW_SESSION_LOST/,
+          );
+          expect(answer, "the answer of one run").toBe(expected);
+          const replayed = (resent as { summary?: { replayed?: boolean } }).summary?.replayed;
+          const name = (resent as { error?: { name?: string } }).error?.name;
+          if (!flushing) {
+            // Lost before its commit point: no outcome, so the resend ran it.
+            expect(replayed ?? false, "run by its resend").toBe(false);
+            expect(name, "run by its resend").not.toBe("RecordedFailureError");
+          }
+          reach.reach(
+            replayed === true || name === "RecordedFailureError"
+              ? "the recorded answer"
+              : "run by its resend",
+          );
+          const rows = (await db.client.query("SELECT id, v FROM t ORDER BY id")).rows();
+          expect(
+            rows.map((row) => row.map(String)),
+            "t after one run",
+          ).toEqual(t);
+          // Its own duplicate now gets the same answer and changes nothing.
+          const once = await dump(db);
+          client.deliver({ ...request, retry: true });
+          const replies = () =>
+            client.replies.filter(
+              (m) => (m.t === "done" || m.t === "error") && "seq" in m && m.seq === 1,
+            );
+          await until(() => replies().length === 2);
+          expect(plainAnswer(replies()[1]), "the duplicate's answer").toBe(answer);
+          expect(await dump(db), "a duplicate of the resend changed nothing").toBe(once);
+          reach.reach(c.kind);
+          reach.reach(c.at);
+          reach.reach(`lost by ${c.by}`);
+          reach.reach(c.durability);
+        } finally {
+          open();
+          vi.restoreAllMocks();
+          await db.close();
+        }
+      }),
+      {
+        seed,
+        numRuns: 24,
+        // Every kind at each hold.
+        examples: (Object.keys(LOST_KINDS) as LostKind[]).flatMap((kind, k) =>
+          (["waiting for the writer turn", "its commit flushing"] as const).map((at) => [
+            {
+              kind,
+              at,
+              by:
+                at === "its commit flushing" || k % 2 === 0
+                  ? ("a reconnect" as const)
+                  : ("an owner change" as const),
+              durability:
+                at === "its commit flushing" || k % 3 !== 0
+                  ? ("strict" as const)
+                  : ("relaxed" as const),
+            },
+          ]),
+        ),
+      },
+    );
+    reach.assertReached();
+  });
+
+/**
+ * One request of a session's sequence, and whether the client cancels it while it waits or the
+ * link delivers it again. A BEGIN on session 0 may go by prepared handle, with no text
+ * (`ProtocolClient.execute`; #91 r6 review P-G4).
+ */
+const stepArb = fc.record({
+  op: fc.constantFrom("BEGIN" as const, "INSERT" as const, "COMMIT" as const, "ROLLBACK" as const),
+  cancelled: fc.boolean(),
+  again: fc.boolean(),
+  byHandle: fc.boolean(),
+});
+type Step = typeof stepArb extends fc.Arbitrary<infer T> ? T : never;
+const isEnd = (step: Step) => step.op === "COMMIT" || step.op === "ROLLBACK";
+
+const sequenceArb = fc.record({
+  via: fc.constantFrom("SQL" as const, "session requests" as const),
+  /** The session before the held requests: idle, or in a transaction that may have written. */
+  before: fc.constantFrom("idle" as const, "open" as const, "open and wrote" as const),
+  /** Requests issued while an unread result holds the session: they reach the owner pipelined. */
+  held: fc.array(stepArb, { minLength: 1, maxLength: 7 }),
+  duplicate: fc.constantFrom("plain" as const, "retry" as const),
+  /** The client's own end, after the duplicates. */
+  last: fc.constantFrom("COMMIT" as const, "ROLLBACK" as const),
+});
+type Sequence = typeof sequenceArb extends fc.Arbitrary<infer T> ? T : never;
+
+/**
+ * What PostgreSQL does with the requests that were not cancelled (a cancelled request never ran):
+ * BEGIN inside a transaction, and COMMIT or ROLLBACK outside one, are warnings that change
+ * nothing; a COMMIT commits the rows of the transaction it is sent in and a ROLLBACK drops them;
+ * an INSERT outside a transaction commits at once. A `begin` session request inside a transaction
+ * is refused and changes nothing (owner/compose.ts `begin`). Held INSERT i writes id i + 1, the
+ * one before the hold 1000.
+ */
+function shadow(c: Sequence): { answers: string[]; last: string; rows: number[][] } {
+  let open = c.before !== "idle";
+  let pending = c.before === "open and wrote" ? [1000] : [];
+  const rows: number[] = [];
+  const apply = (op: Step["op"], id: number): string => {
+    if (op === "BEGIN") {
+      if (open) return c.via === "SQL" ? "BEGIN" : "TypeError";
+      open = true;
+      return "BEGIN";
+    }
+    if (op === "INSERT") {
+      if (open) pending.push(id);
+      else rows.push(id);
+      return "INSERT";
+    }
+    if (open && op === "COMMIT") rows.push(...pending);
+    pending = [];
+    open = false;
+    return op;
+  };
+  const answers = c.held.map((step, i) => (step.cancelled ? "AbortError" : apply(step.op, i + 1)));
+  const last = apply(c.last, -1);
+  return { answers, last, rows: rows.sort((a, b) => a - b).map((id) => [id]) };
+}
+
+/** The shapes of the #91 r6 review that a sequence has, for reach. */
+function sequenceShapes(c: Sequence): Array<(typeof TRANSACTION_END_SEQUENCE_REACH)[number]> {
+  const shapes: Array<(typeof TRANSACTION_END_SEQUENCE_REACH)[number]> = [];
+  let endSinceBegin = false;
+  let begun = c.before !== "idle";
+  // 0: none; 1: an end was cancelled; 2: then an end ran.
+  let cancelledThenRan = 0;
+  for (const step of c.held) {
+    if (step.op === "BEGIN") {
+      if (step.cancelled) {
+        shapes.push("a BEGIN cancelled");
+        if (step.byHandle && c.via === "SQL") shapes.push("a BEGIN by prepared handle cancelled");
+      } else {
+        begun = true;
+        endSinceBegin = false;
+      }
+    }
+    if (!isEnd(step)) continue;
+    if (step.cancelled) {
+      shapes.push("an end cancelled");
+      if (cancelledThenRan === 2) shapes.push("two cancelled ends, an end ran between");
+      cancelledThenRan = 1;
+      continue;
+    }
+    if (cancelledThenRan === 1) cancelledThenRan = 2;
+    if (!begun) shapes.push("a stray end before any BEGIN");
+    if (endSinceBegin) shapes.push("a second end pipelined behind the first");
+    endSinceBegin = true;
+  }
+  const resent = c.held.flatMap((step, i) =>
+    isEnd(step) && !step.cancelled && step.again ? [i] : [],
+  );
+  const firstResent = resent[0];
+  if (
+    firstResent !== undefined &&
+    c.held.slice(firstResent + 1).some((step) => step.op === "BEGIN" && !step.cancelled)
+  )
+    shapes.push("a duplicate after a later BEGIN");
+  return shapes;
+}
+
+const plain = (op: Step["op"]): Step => ({ op, cancelled: false, again: false, byHandle: false });
+
+/**
+ * Law: the lead's #91 ruling (2026-12-02): COMMIT and ROLLBACK carry the identity of the
+ * transaction they end, so one delivered again, named or not, never ends a different transaction
+ * (protocol.ts "Exactly-once": a duplicate gets the original answer and changes nothing);
+ * owner/errors.ts `CancelledError`: a request cancelled while it waits has no effect; PostgreSQL
+ * ends only the transaction a COMMIT or ROLLBACK is sent in.
+ * #91 r6 review: P1, a second end pipelined behind the first, or a stray end before any BEGIN,
+ * went out unnamed, and its duplicate ended the session's later transaction; P2, a cancelled end
+ * gave back the name of a transaction a later end had already ended, so the open transaction's
+ * own COMMIT was refused; P2, a BEGIN by prepared handle cancelled while it waited was not named.
+ * Oracle: `shadow` for every request's answer, the client's own end and the committed rows; a
+ * duplicate's answer is its first answer.
+ */
+for (const seed of seedsFor("next-transaction-end-sequences", [0xd1c1, 0xd1c2]))
+  it(`pipelined, cancelled and resent ends end only their own transaction (seed ${String(seed)})`, async () => {
+    const reach = createReach("transaction end sequences", TRANSACTION_END_SEQUENCE_REACH);
+    await fc.assert(
+      fc.asyncProperty(sequenceArb, async (c) => {
+        reach.beginHistory();
+        const db = await setup();
+        const link = tappedLink(db.server);
+        const other = new ProtocolClient();
+        try {
+          await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+          await db.client.query("CREATE TABLE long (id INT)");
+          await db.client.query(LONG);
+          await other.connect(link.port);
+          const sql = c.via === "SQL";
+          const session = sql ? 0 : 1;
+          const handle = sql ? (await other.prepare("BEGIN")).id : null;
+          const answer = (promise: Promise<{ summary: { command: string } }>) =>
+            promise.then(
+              (result) => result.summary.command,
+              (error: unknown) => (error as { name?: string }).name ?? String(error),
+            );
+          const issue = (step: Step, id: number, signal?: AbortSignal) => {
+            const options = signal === undefined ? {} : { signal };
+            if (step.op === "INSERT")
+              return answer(
+                other.query(`INSERT INTO t VALUES (${String(id)})`, [], { session, ...options }),
+              );
+            if (!sql)
+              return answer(
+                step.op === "BEGIN"
+                  ? other.begin(session, false, options)
+                  : step.op === "COMMIT"
+                    ? other.commit(session, options)
+                    : other.rollback(session, options),
+              );
+            if (step.op === "BEGIN" && step.byHandle && handle !== null)
+              return answer(other.execute(handle, [], 0, -1, options));
+            return answer(other.query(step.op, [], options));
+          };
+          if (c.before !== "idle") await issue(plain("BEGIN"), 0);
+          if (c.before === "open and wrote") await issue(plain("INSERT"), 1000);
+          // A result the client has not read holds the session: every request below reaches the
+          // owner behind it, and a cancelled one is answered before it starts (owner/server.ts).
+          const held = other.exportStream("SELECT * FROM long", [], {
+            windowBytes: 16 * 1024,
+            session,
+          });
+          const aborts: AbortController[] = [];
+          const requests = new Set(["statement", "begin", "commit", "rollback"]);
+          const issued = c.held.map((step, i) => {
+            const abort = step.cancelled ? new AbortController() : null;
+            if (abort !== null) aborts.push(abort);
+            const mark = link.sent.length;
+            const answered = issue(step, i + 1, abort?.signal);
+            const message = link.sent.slice(mark).find((m) => requests.has(String(m.t)));
+            return { step, answered, message };
+          });
+          expect(await settled(held.done), "the held statement still holds the session").toBe(
+            false,
+          );
+          for (const abort of aborts) abort.abort();
+          for await (const frame of held.frames) frame.release();
+          expect((await held.done).command, "the held statement ran").toBe("SELECT");
+          const model = shadow(c);
+          const answers = await Promise.all(issued.map((x) => x.answered));
+          expect(answers, "each held request's answer").toEqual(model.answers);
+          // Each end marked `again` is delivered again on the same connection, after every
+          // request issued behind it.
+          const resent = issued.filter((x) => isEnd(x.step) && !x.step.cancelled && x.step.again);
+          for (const { message } of resent) {
+            if (message === undefined) throw new Error("the end was not posted when issued");
+            link.again({ ...message, retry: c.duplicate === "retry" });
+          }
+          // Requests on a session are served in order: once a later one is answered, the
+          // duplicates were. One the client already acknowledged is stale and gets no answer.
+          await other.query("SELECT 1", [], { session });
+          for (const { message } of resent) {
+            const replies = link.received.filter(
+              (m) => (m.t === "done" || m.t === "error") && m.seq === message?.seq,
+            );
+            expect(replies.length, "answered at most once more").toBeLessThanOrEqual(2);
+            if (replies[1] !== undefined)
+              expect(answered(replies[1]), "the duplicate's answer").toBe(answered(replies[0]));
+            reach.reach(
+              message?.transaction === undefined
+                ? "duplicate of an unnamed end"
+                : "duplicate of a named end",
+            );
+          }
+          expect(await issue(plain(c.last), -1), "the client's own end").toBe(model.last);
+          const rows = (await db.client.query("SELECT id FROM t ORDER BY id")).rows();
+          expect(rows, "the rows PostgreSQL commits").toEqual(model.rows);
+          for (const shape of sequenceShapes(c)) reach.reach(shape);
+          reach.reach(`via ${c.via}`);
+          reach.reach(`before: ${c.before}`);
+          reach.reach(`duplicate ${c.duplicate}`);
+          reach.reach(`own end ${c.last}`);
+          reach.reach(model.rows.length > 0 ? "rows committed" : "nothing committed");
+        } finally {
+          other.close();
+          link.close();
+          await db.close();
+        }
+      }),
+      {
+        seed,
+        numRuns: 40,
+        examples: [
+          // #91 r6 review P-U1: a second COMMIT pipelined behind the first, delivered again after
+          // a later BEGIN, then that transaction's own ROLLBACK.
+          [
+            {
+              via: "SQL",
+              before: "open and wrote",
+              held: [
+                plain("COMMIT"),
+                { ...plain("COMMIT"), again: true },
+                plain("BEGIN"),
+                plain("INSERT"),
+              ],
+              duplicate: "plain",
+              last: "ROLLBACK",
+            },
+          ],
+          // P-U2: a stray ROLLBACK, a BEGIN behind it, the ROLLBACK again, then COMMIT.
+          [
+            {
+              via: "session requests",
+              before: "idle",
+              held: [{ ...plain("ROLLBACK"), again: true }, plain("BEGIN"), plain("INSERT")],
+              duplicate: "plain",
+              last: "COMMIT",
+            },
+          ],
+          // P-G5: two cancelled COMMITs with a COMMIT that ran between them.
+          [
+            {
+              via: "SQL",
+              before: "open and wrote",
+              held: [
+                { ...plain("COMMIT"), cancelled: true },
+                plain("BEGIN"),
+                plain("COMMIT"),
+                plain("BEGIN"),
+                plain("INSERT"),
+                { ...plain("COMMIT"), cancelled: true },
+              ],
+              duplicate: "plain",
+              last: "COMMIT",
+            },
+          ],
+          // P-G4: a BEGIN by prepared handle cancelled while it waits inside a transaction.
+          [
+            {
+              via: "SQL",
+              before: "open and wrote",
+              held: [{ ...plain("BEGIN"), cancelled: true, byHandle: true }],
+              duplicate: "plain",
+              last: "COMMIT",
+            },
+          ],
+        ],
+      },
+    );
+    reach.assertReached();
+  });
+
+for (const via of ["SQL", "session requests", "prepared handle"] as const)
   it(`a BEGIN cancelled while it waits inside a transaction leaves its COMMIT committing it (${via})`, async () => {
     // #91 r5 review P-G: the transaction's COMMIT answered TransactionEndedError, its 60,000 rows
     // stayed uncommitted, and it kept the writer turn (another connection's INSERT waited).
+    // #91 r6 review P-G4: the same by prepared handle, which `ProtocolClient.execute` sends
+    // without its text.
     const db = await setup();
     const channel = new MessageChannel();
     db.server.accept(channel.port1);
@@ -842,8 +1421,9 @@ for (const via of ["SQL", "session requests"] as const)
     try {
       await client.connect(channel.port2);
       await client.query("CREATE TABLE t (id INT PRIMARY KEY)");
-      const session = via === "SQL" ? 0 : 1;
-      await (via === "SQL" ? client.query("BEGIN") : client.begin(session));
+      const session = via === "session requests" ? 1 : 0;
+      const handle = via === "prepared handle" ? (await client.prepare("BEGIN")).id : null;
+      await (session === 0 ? client.query("BEGIN") : client.begin(session));
       await client.query("INSERT INTO t SELECT g FROM generate_series(1, 60000) AS s(g)", [], {
         session,
       });
@@ -851,9 +1431,11 @@ for (const via of ["SQL", "session requests"] as const)
       const held = client.exportStream("SELECT * FROM t", [], { windowBytes: 16 * 1024, session });
       const abort = new AbortController();
       const nested = (
-        via === "SQL"
-          ? client.query("BEGIN", [], { session, signal: abort.signal })
-          : client.begin(session, false, { signal: abort.signal })
+        handle !== null
+          ? client.execute(handle, [], session, -1, { signal: abort.signal })
+          : via === "SQL"
+            ? client.query("BEGIN", [], { session, signal: abort.signal })
+            : client.begin(session, false, { signal: abort.signal })
       ).then(
         () => "ran",
         (error: unknown) => (error as { name?: string }).name,
@@ -863,7 +1445,7 @@ for (const via of ["SQL", "session requests"] as const)
       for await (const frame of held.frames) frame.release();
       await held.done;
       expect(await nested, "cancelled while it waited").toBe("AbortError");
-      const committed = await (via === "SQL" ? client.query("COMMIT") : client.commit(session));
+      const committed = await (session === 0 ? client.query("COMMIT") : client.commit(session));
       expect(committed.summary.command).toBe("COMMIT");
       expect((await db.client.query("SELECT count(*) FROM t")).rows()).toEqual([[60000]]);
       // The writer turn is free: another connection writes at once.

@@ -452,7 +452,7 @@ class Connection {
     number,
     { readonly slot: SessionSlot; readonly begins: boolean; readonly opens: boolean }
   >();
-  /** Ended transactions' answers, by `slot:begin seq`, oldest first (`#namesEndedTransaction`). */
+  /** Ends' answers, by `slot:end seq`, oldest first (`#namesEndedTransaction`). */
   readonly #ended = new Map<string, Extract<OwnerMessage, { t: "done" | "error" }>>();
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
@@ -1071,12 +1071,17 @@ class Connection {
   #answerCancelledBeforeStart(request: Request, slot: SessionSlot, close: boolean): void {
     // The client names every BEGIN it sends (client.ts `#openedBy`): one cancelled before it
     // ran, inside an open transaction, names that transaction too, as a refused one does.
+    // A request by prepared handle carries no text: the handle's own SQL (review #91 r6).
+    const text =
+      request.t === "statement"
+        ? (request.text ??
+          (request.prepared === null
+            ? null
+            : (this.#prepared.get(String(request.prepared))?.text ?? null)))
+        : null;
     if (
       (slot.engine?.transaction ?? "idle") !== "idle" &&
-      (request.t === "begin" ||
-        (request.t === "statement" &&
-          request.text !== null &&
-          classifyStatementText(request.text) === "begin"))
+      (request.t === "begin" || (text !== null && classifyStatementText(text) === "begin"))
     )
       slot.transaction.add(request.seq);
     if (!close) {
@@ -1277,33 +1282,39 @@ class Connection {
     }
     if (control !== "commit" && control !== "rollback") return false;
     const named = request.transaction;
-    if (named !== undefined && !slot.transaction.has(named)) {
-      const remembered = this.#ended.get(`${String(slot.id)}:${String(named)}`);
-      // Only a duplicate of that end (the same request) gets its answer.
-      const ended = remembered?.seq === request.seq ? remembered : undefined;
-      const state = slot.engine?.transaction ?? "idle";
-      if (ended !== undefined || state !== "idle") {
-        this.#server.engine.ledger.settle(this.clientId, request.seq);
-        if (ended === undefined)
-          this.post({
-            t: "error",
-            seq: request.seq,
-            error: toWireError(new TransactionEndedError(named)),
-          });
-        else if (ended.t === "done")
-          this.post({
-            ...ended,
-            seq: request.seq,
-            summary: {
-              ...ended.summary,
-              replayed: true,
-              transaction: state,
-              catalogVersion: slot.engine?.catalogVersion ?? this.#server.engine.catalogVersion,
-            },
-          });
-        else this.post({ ...ended, seq: request.seq });
-        return true;
-      }
+    // A duplicate of an end gets that end's answer, named or not (review #91 r6: an unnamed end
+    // delivered again ended the session's later transaction).
+    const ended = this.#ended.get(`${String(slot.id)}:${String(request.seq)}`);
+    const state = slot.engine?.transaction ?? "idle";
+    if (
+      ended === undefined &&
+      named !== undefined &&
+      !slot.transaction.has(named) &&
+      state !== "idle"
+    ) {
+      this.#server.engine.ledger.settle(this.clientId, request.seq);
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new TransactionEndedError(named)),
+      });
+      return true;
+    }
+    if (ended !== undefined) {
+      this.#server.engine.ledger.settle(this.clientId, request.seq);
+      if (ended.t === "done")
+        this.post({
+          ...ended,
+          seq: request.seq,
+          summary: {
+            ...ended.summary,
+            replayed: true,
+            transaction: state,
+            catalogVersion: slot.engine?.catalogVersion ?? this.#server.engine.catalogVersion,
+          },
+        });
+      else this.post({ ...ended, seq: request.seq });
+      return true;
     }
     this.#naming.set(request.seq, { slot, begins: false, opens: false });
     return false;
@@ -1325,12 +1336,10 @@ class Connection {
     // An end that left a transaction open (refused before it ran) ended nothing.
     if (open) return;
     const kept = message.t === "done" ? { ...message, columns: null, frames: [] } : message;
-    for (const begin of slot.transaction) {
-      this.#ended.set(`${String(slot.id)}:${String(begin)}`, kept);
-      if (this.#ended.size > ENDED_TRANSACTIONS_KEPT) {
-        const oldest = this.#ended.keys().next().value;
-        if (oldest !== undefined) this.#ended.delete(oldest);
-      }
+    this.#ended.set(`${String(slot.id)}:${String(message.seq)}`, kept);
+    if (this.#ended.size > ENDED_TRANSACTIONS_KEPT) {
+      const oldest = this.#ended.keys().next().value;
+      if (oldest !== undefined) this.#ended.delete(oldest);
     }
     slot.transaction.clear();
   }
@@ -1699,12 +1708,13 @@ class Connection {
         }
       }
     } catch (error) {
-      this.#finishLedger(request, planned, before, session, null, true, error);
+      const lost = this.#settleLost(request, running, run);
+      if (!lost) this.#finishLedger(request, planned, before, session, null, true, error);
       const mapped = this.#mapError(error, running);
       const refused = () => {
         this.post({ t: "error", seq: request.seq, error: toWireError(mapped) });
       };
-      const recording = this.#recordRefusal(request, planned, before, mapped, run);
+      const recording = lost ? null : this.#recordRefusal(request, planned, before, mapped, run);
       if (recording === null) {
         refused();
         finish();
@@ -2038,9 +2048,11 @@ class Connection {
       await run.done.catch((runError: unknown) => {
         failure = runError;
       });
-      this.#finishLedger(request, planned, before, session, null, true, failure, run);
       const mapped = this.#mapError(failure, running);
-      await this.#recordRefusal(request, planned, before, mapped, run);
+      if (!this.#settleLost(request, running, run)) {
+        this.#finishLedger(request, planned, before, session, null, true, failure, run);
+        await this.#recordRefusal(request, planned, before, mapped, run);
+      }
       this.post({
         t: "error",
         seq: request.seq,
@@ -2087,6 +2099,20 @@ class Connection {
       transfer,
       "result" in request && request.result.recycle === true,
     );
+  }
+
+  /**
+   * A run its connection lost before the commit point (the connection ended, the owner is being
+   * replaced, or its unread result was swept) has no outcome: its error is the loss, not an answer
+   * (lead's ruling, RESEND_AFTER_LOST_RUN_ANSWERS_57014: it was recorded with the run's own
+   * cancellation, so a resend answered a 57014 nobody asked for). Its admission is settled and
+   * nothing is recorded, so a resend runs it and it commits once. True when that applies.
+   */
+  #settleLost(request: Request, running: Running, run: Run | SyncRun | null | undefined): boolean {
+    if (running.lost === null || (run != null && "reachedCommit" in run && run.reachedCommit))
+      return false;
+    this.#server.engine.ledger.settle(this.clientId, request.seq);
+    return true;
   }
 
   #mapError(error: unknown, running: Running): unknown {
