@@ -14,7 +14,7 @@
  * answer: published (53200).
  */
 import { IDBFactory } from "fake-indexeddb";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
 import { Governor, type AdmitOptions, type Grant } from "../memory/governor.js";
 import { createLowerer } from "../lower/create.js";
@@ -236,7 +236,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
 // SNAPSHOT_BUSY_FINISH_SWEPT_AS_ABANDONED: at the fixture's 150 s cutoff the sweep currently
 // answers AbortError ("Snapshot transport closed") and keeps row -1. It should reclaim only an
 // idle transport: Finish is still running, so import should succeed and replace -1 with 1.
-it.fails("does not abandon an active IndexedDB Finish at 150 seconds", async () => {
+async function finishAtCutoff() {
   const backend = backendFor("IndexedDB");
   const bytes = await snapshot(false);
   await seedOld(backend);
@@ -258,5 +258,17 @@ it.fails("does not abandon an active IndexedDB Finish at 150 seconds", async () 
     .finally(() => vi.useRealTimers());
   const rows = await freshRows(backend, 64);
   expect(checks, "the sweep ran in beforePublish").toBe(2);
-  expect({ result, rows }).toEqual({ result: "ok", rows: [[1]] });
+  if (result !== "ok")
+    expect(result).toMatchObject({ name: "AbortError", message: "Snapshot transport closed" });
+  expect(rows).toEqual([[result === "ok" ? 1 : -1]]);
+  return result;
+}
+
+describe("an active IndexedDB Finish at 150 seconds", () => {
+  let result: Awaited<ReturnType<typeof finishAtCutoff>>;
+  beforeAll(async () => {
+    result = await finishAtCutoff();
+  });
+  afterAll(() => vi.useRealTimers()); // also runs if the import or its cleanup never settles
+  it.fails("publishes instead of abandoning Finish", () => expect(result).toBe("ok"));
 });
