@@ -185,7 +185,16 @@ const cases: readonly Case[] = [
 it.each(cases)(
   "a query cancelled while its scan reads ($name) settles only once the read ends",
   async (c) => {
-    const core = await new StorageCore(1).open();
+    // A background flush publishes only once this gate opens: in the recent layout, the
+    // memtables the writes below fill are published after the pin, never before it (otherwise a
+    // value may already be a stored group's, and the hold below never comes).
+    let open: (() => void) | null = null,
+      gate: Promise<void> = Promise.resolve();
+    const core = await new StorageCore(1, { beforeFlushPublish: () => gate }).open();
+    if (c.layout === "recent")
+      gate = new Promise<void>((resolve) => {
+        open = resolve;
+      });
     try {
       await core.execute("CREATE TABLE t (k int PRIMARY KEY, v text)");
       const table = core.harness.path.catalog.tables.find((def) => def.name === "t");
@@ -200,6 +209,8 @@ it.each(cases)(
       let snapshot;
       if (c.layout === "recent") {
         snapshot = core.harness.path.pin();
+        gate = Promise.resolve();
+        (open as (() => void) | null)?.();
         await core.harness.path.quiesce();
       } else {
         await core.harness.path.quiesce();
@@ -244,7 +255,11 @@ it.each(cases)(
           /* cancelled */
         }
       })();
-      await hold.reached;
+      const reached = await Promise.race([
+        hold.reached.then(() => true),
+        consume.then(() => false),
+      ]);
+      expect(reached, "the hold was reached before the query ended").toBe(true);
       const reason = new Error("cancelled mid-read");
       if (c.abort === "cancel") execution.cancel(reason);
       else controller.abort(reason);

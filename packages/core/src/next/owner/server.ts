@@ -1816,6 +1816,10 @@ class Connection {
       await run.done.catch((runError: unknown) => {
         failure = runError;
       });
+      // Nobody takes the rest of this result (a failed durability wait after a write-path
+      // failure, a failed post): cancel it, so its frames go back and the run's delivery ends,
+      // and with it `cleaned`, which the drain waits for. After `done`: its error is reported.
+      run.results.cancel(failure);
       this.#finishLedger(request, planned, before, session, null, true, failure, run);
       this.post({
         t: "error",

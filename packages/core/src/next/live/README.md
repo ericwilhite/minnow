@@ -84,7 +84,15 @@ and reconnect preserve the captured parameters. Active consumer jobs retain thei
 charges until they drain. Dispose cancels admission/execution and owner close drains it. Internal `Run.cleaned`
 forwards `Execution.settled()`, including deferred launch, program, delivery and sizing-job
 cleanup, and a cancelled table scan's read still in flight (it holds its view's pin and its
-grant until it unwinds). Owner close waits for every run's `cleaned`, queries and writes alike. The cohort launcher installs its work fence before synchronous planning/admission,
+grant until it unwinds). Owner close waits for every run's `cleaned`, and a run without one is retired by its `done`.
+Queries and cursors (a continued point read aside), autocommit writes, and writes in a
+transaction that fire no trigger have `cleaned` (`Execution.settled()`; an autocommit write's
+follows its `done`, since its execution starts once it wins the writer slot). A continued point
+read (`runNow`) is covered by `done` (its index fetch closes before `executed`), as is a
+trigger-firing write, whose native command awaits its root's close. DDL's follow-up write
+(`CREATE TABLE … AS`) awaits only its execution's outcome: its reads are not fenced. A stream
+that fails (a durability wait after a write-path failure) cancels the rest of its run's result,
+so the run still retires. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.
