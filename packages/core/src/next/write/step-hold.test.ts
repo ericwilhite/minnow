@@ -30,6 +30,8 @@ import { need } from "./bytes.js";
 import { WriteCredits } from "./credits.js";
 import { MetadataBudget } from "./budget.js";
 import { WritePathImpl } from "./engine.js";
+import { ViewIndex } from "./view.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import {
   autocommit,
   batch,
@@ -46,6 +48,8 @@ import {
 } from "./test-support.js";
 
 const MiB = 1 << 20;
+/** The row of t a `parentDelete` statement deletes: no row of c references it. */
+const UNREFERENCED = 5001;
 const PENDING = Symbol("pending");
 const FREE = { allocate: () => true, free: () => undefined };
 const within = <T>(work: Promise<T>, ms: number) =>
@@ -146,6 +150,10 @@ interface History {
   readonly fk?: boolean;
   /** Free memory the other holder leaves beside the step's metadata (default 64 KiB). */
   readonly leftKiB?: number;
+  /** The table updated is a foreign-key parent: c references each row the step writes (ON DELETE
+   * RESTRICT), and the statement also deletes a row of t c does not reference, so its end runs the
+   * parent-side check of c's index (`#actions`; #89 r4 review P2-2). */
+  readonly parentDelete?: boolean;
 }
 
 interface Outcome {
@@ -311,6 +319,37 @@ async function history(h: History, withR = true, released?: () => void): Promise
         await autocommit(path, async (s) => {
           await s.table(t).insert(batch(ints(ids), texts(ids.map(() => "x"))), null);
         });
+      if (h.parentDelete === true) {
+        await autocommit(path, async (s) => {
+          await s.table(t).insert(batch(ints([UNREFERENCED]), texts(["x"])), null);
+        });
+        const parentIndexId = need(path.catalog.table(t)?.primaryKey);
+        let c = 0;
+        await autocommit(path, async (s) => {
+          c =
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput("c", [column("id", INT, false), column("pid", INT)], {
+                  foreignKeys: [
+                    {
+                      name: "cfk",
+                      columns: [1],
+                      parentTableId: t,
+                      parentIndexId,
+                      enforced: true,
+                      onDelete: "restrict",
+                    },
+                  ],
+                }),
+              })
+            ).id ?? 0;
+        });
+        await autocommit(path, async (s) => {
+          await s.table(c).insert(batch(ints(ids), ints(ids)), null);
+        });
+        await path.runMaintenance();
+      }
       const preRows = h.preRows ?? 0;
       if (h.preRows !== undefined) await path.runMaintenance();
       if (preRows > 0) {
@@ -358,6 +397,10 @@ async function history(h: History, withR = true, released?: () => void): Promise
       try {
         statement.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
         const located = h.kind === "update" ? await locate(statement.view, t, ids) : [];
+        if (h.parentDelete === true)
+          await statement
+            .table(t)
+            .delete(batch(locators(await locate(statement.view, t, [UNREFERENCED]), t)), null);
         // No idle credit of the writer's own (rows, commits, merge), and no free memory but the
         // step's metadata: another holder, finite, takes it.
         const [rows, metadata, commits, merge] = path.writerHoldings().grants;
@@ -764,6 +807,98 @@ for (const [label, h] of PINNED)
     });
   }, 60_000);
 
+// The #89 r4 review's failing histories with R holding for good (seeds 23, 91157, 5150, and 1999
+// with R holding), as drawn then: the step stalled. r4's generator draws other histories for those
+// seeds (#89 r4 review P3-2), so they are pinned. Now each is written alone, and beside R written or
+// refused typed by its wait (GOVERNOR-WAIT-POLICY point 5), naming R's lifetime holding as the cause,
+// not a batch too large (it said "needs a minimum above the cap: plan smaller batches" for a 1.7 MB
+// step at a 32 MiB cap; #89 r4 review P3-1). Seed 1999 with R closing is pinned above.
+const R4_HOLDING: ReadonlyArray<readonly [string, History]> = [
+  [
+    "seed 23",
+    {
+      kind: "update",
+      rows: 9,
+      width: MiB / 2,
+      memtableRows: undefined,
+      share: 0.9,
+      tight: "zero",
+      snapshot: true,
+      rHolds: true,
+      preRows: 1,
+      preWide: true,
+      flushMetadata: 0,
+      leftKiB: 512,
+    },
+  ],
+  [
+    "seed 91157",
+    {
+      kind: "update",
+      rows: 9,
+      width: MiB / 2,
+      memtableRows: 2,
+      share: 0.9,
+      tight: "zero",
+      snapshot: true,
+      rHolds: true,
+      preRows: 1,
+      preWide: true,
+      flushMetadata: MiB / 2,
+      leftKiB: 512,
+    },
+  ],
+  [
+    "seed 5150",
+    {
+      kind: "update",
+      rows: 6,
+      width: MiB,
+      memtableRows: 2,
+      share: 0.95,
+      tight: "pin",
+      rHolds: true,
+      preRows: 1,
+      preWide: true,
+      flushMetadata: 0,
+      leftKiB: 512,
+    },
+  ],
+  [
+    "seed 1999, R holding",
+    {
+      kind: "insert",
+      rows: 9,
+      width: MiB / 2,
+      memtableRows: 2,
+      share: 0.95,
+      tight: "pin",
+      rFirst: true,
+      snapshot: true,
+      idleRows: true,
+      rHolds: true,
+      preRows: 8,
+      preWide: true,
+      flushMetadata: 0,
+      leftKiB: 64,
+    },
+  ],
+];
+
+for (const [label, h] of R4_HOLDING)
+  it(`refuses beside an R holding for good only typed, naming it: ${label}`, async () => {
+    const { beside, alone, wrong } = await besideAndAlone(h);
+    const besideAnswer =
+      beside.step === "written"
+        ? "written"
+        : typed(beside.step) && beside.step.includes("other sessions hold for good")
+          ? "refused typed, naming R's holding"
+          : beside.step;
+    expect(wrong).toEqual([]);
+    expect(["written", "refused typed, naming R's holding"]).toContain(besideAnswer);
+    expect(alone?.step ?? "written").toBe("written");
+  }, 60_000);
+
 const anyHistory: fc.Arbitrary<History> = fc
   .record<History>({
     kind: fc.constantFrom("insert", "update"),
@@ -955,6 +1090,111 @@ it("refuses the pin of the delete half's new memtable typed, before the step's a
   } finally {
     engine.liveMemtable = liveMemtable;
     budget.allocate = allocate;
+  }
+}, 60_000);
+
+// Relief's freezes (`#relieve`: the largest live memtables frozen to make room for a step's rows)
+// published their new state outside `#freezing`, so a refused pin escaped as the untyped
+// ParseBudgetError (346 bytes; #89 r4 review P2-2, 6 of 6 runs). Now it is charged as a step's
+// freeze's: from the step's hold, else refused typed before relief's effect (the memtable live, the
+// state unpublished), and that refusal is relief's "not enough freed": the step waits for its rows
+// in the governor, and is written or refused 53200 (the history checks every row stored). Forced: the
+// metadata account and the move of the hold's credit into it refuse only relief's publication,
+// once the history's setup has run. Relief is private, so it is told by its frame.
+for (const kind of ["insert", "update"] as const)
+  it(`refuses the pin of relief's freeze typed, and the step waits for its rows (${kind})`, async () => {
+    const governor = Governor.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+    const { tryAdmit, transferCredit } = governor;
+    const budget = MetadataBudget.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+    const { allocate } = budget;
+    let armed = false;
+    let refused = 0;
+    const relief = () => {
+      if (!armed) return false;
+      // Deeper than V8's default ten frames: the charge is reached through the state's pin.
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = 40;
+      const stack = new Error().stack ?? "";
+      Error.stackTraceLimit = limit;
+      return stack.includes("#relieve") && stack.includes("#setView");
+    };
+    governor.tryAdmit = function (this: Governor, ...args) {
+      if (args[0].label === "another holder") armed = true;
+      return tryAdmit.apply(this, args);
+    };
+    governor.transferCredit = function (this: Governor, source: Grant, target: Grant, bytes) {
+      return relief() ? false : transferCredit.call(this, source, target, bytes);
+    };
+    budget.allocate = function (this: MetadataBudget, bytes: number) {
+      if (relief()) {
+        refused++;
+        return false;
+      }
+      return allocate.call(this, bytes);
+    };
+    try {
+      const outcome = await history(
+        { kind, rows: 4, width: MiB, memtableRows: 8, share: 0.9, preRows: 4, preWide: false },
+        false,
+      );
+      expect(refused, "relief's new state's pin was refused").toBeGreaterThan(0);
+      expect({
+        step: outcome.step === "written" || typed(outcome.step) ? "written or typed" : outcome.step,
+        ended: outcome.ended,
+        failure: outcome.failure,
+      }).toEqual({
+        step: "written or typed",
+        ended: outcome.step === "written" ? "committed" : "n/a",
+        failure: "null",
+      });
+    } finally {
+      governor.tryAdmit = tryAdmit;
+      governor.transferCredit = transferCredit;
+      budget.allocate = allocate;
+    }
+  }, 60_000);
+
+// A statement that deletes a parent's row runs the parent-side check at its end (`#actions`:
+// `#deleted` reads the children's index for the key); its refused read escaped as the untyped
+// ReadDeniedError (32 bytes; #89 r4 review P2-2, 2 of 2 runs), outside the check's mapping. Now
+// 53200, typed, before the statement's effect is kept. Forced: the children's index read refuses only
+// under `#deleted`, alone and beside R. The read's funding is R* PR 4's.
+it("refuses a parent-side foreign-key check's read at the statement's end, typed", async () => {
+  const index = ViewIndex.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
+  const { holders } = index;
+  let refused = 0;
+  index.holders = function (this: ViewIndex, ...args: Parameters<ViewIndex["holders"]>) {
+    if ((new Error().stack ?? "").includes("#deleted")) {
+      refused++;
+      return Promise.reject(new ReadDeniedError(32));
+    }
+    return holders.apply(this, args);
+  };
+  try {
+    const h: History = {
+      kind: "update",
+      rows: 2,
+      width: MiB / 2,
+      memtableRows: 2,
+      share: 0.6,
+      parentDelete: true,
+    };
+    const ends = [];
+    for (const withR of [false, true]) {
+      const outcome = await history(h, withR);
+      ends.push({ step: outcome.step, ended: typed(outcome.ended) ? "typed" : outcome.ended });
+      expect(outcome.failure).toBe("null");
+    }
+    expect(refused, "the children's index read was refused").toBeGreaterThan(0);
+    expect(ends).toEqual([
+      { step: "written", ended: "typed" },
+      { step: "written", ended: "typed" },
+    ]);
+  } finally {
+    index.holders = holders;
   }
 }, 60_000);
 

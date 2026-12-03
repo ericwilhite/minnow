@@ -3203,6 +3203,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#stepHold = this.#credits.holdRowsWhileWaiting(
       Math.max(0, floor - bytes - rows.allocated - rows.loaned),
     );
+    this.#stepNeedAt = null;
     previous();
     return true;
   }
@@ -3510,8 +3511,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // (#89 r2 review P3-2: left set, it kept the row account's idle credit from reclaim).
     return waited
       .then(() => {
-        // Its need again, as the step will charge it after relief (`growth` is recomputed).
-        this.#holdStep(bytes, growth);
+        // Its need again, as the step will charge it after relief (`growth` is recomputed), unless
+        // the turn that funded it held it on the state still published (`#stepNeedAt`).
+        const held = this.#stepNeedAt;
+        if (held?.held !== true || held.state !== this.#state) this.#holdStep(bytes, growth);
       })
       .catch((error: unknown) => {
         this.stepStored();
@@ -3539,20 +3542,42 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #holdStep(bytes: number, growth: (() => number) | undefined, heldOnly = false): void {
-    let need = 0;
-    if (heldOnly) {
-      // Its idle credit, if any, before the need: none idle holds nothing, and `growth` (the
-      // step's columns walked) is not evaluated for it (#89 r4 review P3-1).
-      const rows = this.#credits.rows;
-      const idle = Math.max(0, rows.held - rows.allocated - rows.loaned);
-      if (idle > 0) need = Math.min(this.#stepNeed(bytes, growth), idle);
-    } else need = this.#stepNeed(bytes, growth);
-    this.#holdNeed(need);
+    if (!heldOnly) {
+      this.#holdNeed(this.#stepNeed(bytes, growth), true);
+      return;
+    }
+    // Its idle credit, if any, before the need: none idle holds nothing, and `growth` (the step's
+    // columns walked) is not evaluated for it (#89 r4 review P3-1).
+    const rows = this.#credits.rows;
+    const idle = Math.max(0, rows.held - rows.allocated - rows.loaned);
+    if (idle === 0) {
+      this.#holdNeed(0);
+      return;
+    }
+    const full = this.#stepNeed(bytes, growth);
+    this.#holdNeed(Math.min(full, idle));
+    this.#stepNeedAt = { state: this.#state, need: full, held: false };
   }
 
-  #holdNeed(need: number): void {
+  /**
+   * The step's need as last evaluated, the state it was evaluated on, and whether the step's hold
+   * is that full need: `#funded`'s headroom check reuses the need `admit`'s idle-credit hold
+   * evaluated, and `admit`'s re-arm is skipped when the turn that funded the step held its full need,
+   * while that state is still published. `growth` reads only the live memtable, and every freeze,
+   * relief and staging publishes a new state, so a step funded at once walks its columns once, as
+   * on main (#89 r4 review P2-1: twice, the SQL 64-row upsert +5% to +8%; #89 r5: the re-arm after
+   * an asynchronous minimum walked them again for every step, the 1-row write INSERT +4%).
+   */
+  #stepNeedAt: {
+    readonly state: WriteState;
+    readonly need: number;
+    readonly held: boolean;
+  } | null = null;
+
+  #holdNeed(need: number, full = false): void {
     const previous = this.#stepHold;
     this.#stepHold = this.#credits.holdRowsWhileWaiting(need);
+    this.#stepNeedAt = full ? { state: this.#state, need, held: true } : null;
     previous?.();
   }
 
@@ -3572,10 +3597,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Whether the step's rows fit now (`#headroom`); for a step (`admit`), its full need is then
    * held in the same turn. */
   #funded(bytes: number, growth: (() => number) | undefined, step: boolean): boolean {
-    // A step's need is evaluated once for both (#89 r4 review P3-1: `growth` ran for each).
-    const need = step ? this.#stepNeed(bytes, growth) : bytes + (growth?.() ?? 0);
+    // A step's need is evaluated once for both (#89 r4 review P3-1: `growth` ran for each), and
+    // once with `admit`'s hold while nothing was published between (`#stepNeedAt`).
+    const known = this.#stepNeedAt;
+    this.#stepNeedAt = null;
+    const need = !step
+      ? bytes + (growth?.() ?? 0)
+      : known?.state === this.#state
+        ? known.need
+        : this.#stepNeed(bytes, growth);
     if (!this.#headroom(need)) return false;
-    if (step) this.#holdNeed(need);
+    if (step) this.#holdNeed(need, true);
     return true;
   }
 
@@ -3588,6 +3620,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const release = this.#stepHold;
     this.#stepHold = null;
     this.#stepPins = 0;
+    this.#stepNeedAt = null;
     release?.();
   }
 
@@ -3625,9 +3658,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // The rows it holds stay while it waits, and after, until it stores them (the step's
         // hold, `admit`): reclaim for this very admission must not return them (it did, and the
         // step asked again forever), nor a later admission's before the append (G1).
-        const previous = this.#stepHold;
-        this.#stepHold = this.#credits.holdRowsWhileWaiting(need);
-        previous?.();
+        this.#holdNeed(need);
         const deficit = need - (this.#grant.held - this.#grant.allocated);
         const [credit] = await governor.admitGroup({
           label: "write path memtable",
@@ -3737,10 +3768,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
         )
         .sort((a, b) => b.bytes - a.bytes);
       for (const memtable of live.slice(0, 2)) {
+        const state = need(this.#tables.get(memtable.tableId));
         memtable.state = "frozen";
-        this.#setView(need(this.#tables.get(memtable.tableId)), {
-          ...need(this.#tables.get(memtable.tableId)).view,
-        });
+        // Its pin, as a step's freeze's: funded within a step's hold (`#stepPin`), else the typed
+        // refusal (53200) with the memtable live again and the previous state still published. It
+        // escaped as an untyped ParseBudgetError (#89 r4 review P2-2).
+        try {
+          this.#freezing(() => {
+            this.#setView(state, { ...state.view });
+          });
+        } catch (error) {
+          memtable.state = "live";
+          throw error;
+        }
       }
       // A byte-limited live memtable may freeze before its row limit, including pending
       // transaction rows. Freezing is representation-only; row/delta undo still names it,

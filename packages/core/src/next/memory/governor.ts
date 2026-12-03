@@ -2672,11 +2672,7 @@ export class Governor implements MemoryGovernor {
       this.#reject(
         queue,
         request,
-        new MemoryAdmissionError(
-          request.label,
-          request.bytes,
-          Math.max(0, roomMost(this, state, request.includesProgress)),
-        ),
+        this.#refusal(request, Math.max(0, roomMost(this, state, request.includesProgress))),
       );
       refused = true;
     }
@@ -2724,13 +2720,28 @@ export class Governor implements MemoryGovernor {
     for (const queue of [this.#holders, this.#session, this.#admissions])
       for (const request of [...queue]) {
         const usable = this.usableCapacity(request.includesProgress);
-        if (request.bytes > usable)
-          this.#reject(
-            queue,
-            request,
-            new MemoryAdmissionError(request.label, request.bytes, usable),
-          );
+        if (request.bytes > usable) this.#reject(queue, request, this.#refusal(request, usable));
       }
+  }
+
+  /**
+   * A waiting request's refusal (53200), with its cause: a minimum above what the cap admits is a
+   * batch too large; one within it was refused beside memory other sessions keep, for good (a
+   * registered lifetime holding) or while they wait. It said "plan smaller batches" for a 1.7 MB
+   * write step at a 32 MiB cap beside a reader holding for good (#89 r4 review P3-1).
+   */
+  #refusal(request: Request, capacity: number): MemoryAdmissionError {
+    const bound = request.includesProgress ? this.capBytes : this.capBytes - this.reserveBytes;
+    if (request.bytes > bound)
+      return new MemoryAdmissionError(request.label, request.bytes, capacity);
+    return new MemoryAdmissionError(
+      request.label,
+      request.bytes,
+      capacity,
+      this.permanentBytes > 0
+        ? "needs memory other sessions hold for good: retry once they end"
+        : "needs memory other waiting statements keep: retry once they finish",
+    );
   }
   readonly #caches: EvictableCache[] = [];
   readonly #grants = new Set<GrantImpl>();

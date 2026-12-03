@@ -1520,8 +1520,25 @@ export class StatementImpl implements Statement {
     return Promise.resolve(
       this.guard(async () => {
         this.beginMutation();
-        await this.#actions();
-        await this.#verify();
+        try {
+          await this.#actions();
+          await this.#verify();
+        } catch (error) {
+          // A check's read refused memory beside other sessions: the typed refusal (53200), before
+          // the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step
+          // beside a queued request completed (#89 r3 review P3-3), and from a parent-side check
+          // of the children's index (`#actions`' `#deleted`, `#follow`; #89 r4 review P2-2); the
+          // read's funding is R* PR 4's.
+          if (isBudgetRefusal(error))
+            throw new MemoryAdmissionError(
+              "statement constraint check",
+              error.bytes,
+              0,
+              // Not a batch too large: a read beside other sessions' memory (#89 r4 review P3-5).
+              "was refused memory other sessions hold: retry once they finish",
+            );
+          throw error;
+        }
       }),
     ).then(finish);
   }
@@ -1561,43 +1578,27 @@ export class StatementImpl implements Statement {
   async #verify(): Promise<void> {
     if (this.suspects.length === 0 && this.childChecks.length === 0) return;
     const current = this.current();
-    try {
-      const lookup = async (tableId: number, indexId: number, key: Uint8Array): Promise<number> => {
-        const table = current.internalTable(tableId);
-        const def = table.def.indexes.find((index) => index.id === indexId);
-        if (def === undefined) return 0;
-        return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
-      };
-      for (const suspect of this.suspects)
-        if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
-          throw new UniqueViolationError(suspect.tableId, suspect.indexId, suspect.key);
-      for (const check of this.childChecks)
-        if (
-          this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
-          (await lookup(check.parentTableId, check.parentIndexId, check.key)) === 0
-        )
-          throw new ForeignKeyViolationError(
-            check.childTableId,
-            check.fkId,
-            "missingParent",
-            check.key,
-          );
-    } catch (error) {
-      // A check's read refused memory beside other sessions: the typed refusal (53200), before
-      // the statement's effect is kept. It escaped as an untyped ReadDeniedError once the step
-      // beside a queued request completed (#89 r3 review P3-3); the read's funding is R* PR 4's.
-      if (isBudgetRefusal(error))
-        throw new MemoryAdmissionError(
-          "statement constraint check",
-          error.bytes,
-          0,
-          // Not a batch too large: a read beside other sessions' memory (#89 r4 review P3-5).
-          "was refused memory other sessions hold: retry once they finish",
+    const lookup = async (tableId: number, indexId: number, key: Uint8Array): Promise<number> => {
+      const table = current.internalTable(tableId);
+      const def = table.def.indexes.find((index) => index.id === indexId);
+      if (def === undefined) return 0;
+      return new ViewIndex(nonUnique(def), table).countRange(key, 0, key.length);
+    };
+    for (const suspect of this.suspects)
+      if ((await lookup(suspect.tableId, suspect.indexId, suspect.key)) > 1)
+        throw new UniqueViolationError(suspect.tableId, suspect.indexId, suspect.key);
+    for (const check of this.childChecks)
+      if (
+        this.deleted.get(check.childTableId)?.has(check.rowId) !== true &&
+        (await lookup(check.parentTableId, check.parentIndexId, check.key)) === 0
+      )
+        throw new ForeignKeyViolationError(
+          check.childTableId,
+          check.fkId,
+          "missingParent",
+          check.key,
         );
-      throw error;
-    } finally {
-      // `current` belongs to the statement (released with it).
-    }
+    // `current` belongs to the statement (released with it).
   }
 
   /**
