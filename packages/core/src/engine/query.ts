@@ -16462,10 +16462,15 @@ function tokenize(sql: string): Token[] {
       // line feed or a carriage return (scan.l `newline [\n\r]`); next/ reads it so (it compiles
       // under `compileWithDeclaredTypes`). 0.x ends it at a line feed only, so the view, CHECK,
       // generated-column and trigger texts a 0.x database stored read as they did (user ruling).
-      let end = index + 2;
-      while (end < sql.length && sql[end] !== "\n" && (sql[end] !== "\r" || !recordDeclaredTypes))
-        end += 1;
-      index = Math.min(end + 1, sql.length);
+      index += 2;
+      while (
+        index < sql.length &&
+        sql[index] !== "\n" &&
+        (sql[index] !== "\r" || !recordDeclaredTypes)
+      )
+        index += 1;
+      // Past the line's end; one past the text's end ends the loop below as well.
+      index += 1;
       continue;
     }
     if (pair === "/*") {
