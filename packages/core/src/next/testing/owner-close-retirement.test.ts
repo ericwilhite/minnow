@@ -9,21 +9,49 @@
  * the close resolved while the read still ran. After a write-path failure (the device gone), a
  * strict statement's durability wait rejects: its stream ended without cancelling the rest of the
  * run's result, so the run never retired and the owner's close, which waits for it, never
- * resolved (main closed and left the result's 1,048,576 B charged). Law: once close() resolves,
- * owner or client, every grant is closed, the governor holds nothing, and no read a statement
- * started is still running (owner/server.ts `isDrained`); and the close resolves.
+ * resolved (main closed and left the result's 1,048,576 B charged). When the rest of that result
+ * was larger than its window, the stream awaited the run's end before cancelling it, and the run
+ * waited for window credit nobody gave: the statement never answered and kept its window until
+ * the connection ended. A snapshot import (a close of the old store) was admitted while a
+ * statement it cancelled was still reading. Law: once close() resolves, owner or client, every
+ * grant is closed, the governor holds nothing, and no read a statement started is still running
+ * (owner/server.ts `isDrained`); the close resolves; a statement that fails answers with its
+ * error and gives its memory back as it ends; an import replaces the store only once no read a
+ * statement started on it is running. Every wait here has a deadline asserted, never the test's
+ * timeout.
  */
-import { expect, it, vi } from "vitest";
-import { Governor } from "../memory/governor.js";
+import { afterAll, beforeEach, expect, it, vi } from "vitest";
+import { Governor, type Grant } from "../memory/governor.js";
 import { createLowerer } from "../lower/create.js";
 import { chunkReads } from "../exec/scan.js";
 import { composeEngine } from "../owner/compose.js";
 import { ProtocolClient } from "../owner/client.js";
 import { OwnerServer } from "../owner/server.js";
+import type { OwnerSnapshotOperations } from "../owner/snapshot-connection.js";
 import { ChunkReader } from "../page/reader.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { FileStoreSession } from "../storage/file-store.js";
 import { Harness, autocommit, batch, ints, texts } from "../write/test-support.js";
+
+const held = new Map<Grant, number>();
+Governor.observeHoldings = (grant, delta) => {
+  held.set(grant, (held.get(grant) ?? 0) + delta);
+};
+// Each case sees only its own grants: one a failed case leaked cannot fail the next.
+beforeEach(() => {
+  held.clear();
+});
+afterAll(() => {
+  Governor.observeHoldings = null;
+});
+
+/** What the statements' grants hold now, by label (empty when they hold nothing). */
+function queryHoldings(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [grant, bytes] of held)
+    if (bytes !== 0 && grant.label.startsWith("query#")) out[grant.label] = bytes;
+  return out;
+}
 
 interface Hold {
   readonly reached: Promise<void>;
@@ -109,6 +137,44 @@ const within = (work: Promise<unknown>, ms: number): Promise<boolean> =>
     new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
   ]);
 
+/** A statement's answer within the deadline: "ok", its error's text, or null for no answer. */
+const answer = (work: Promise<unknown>): Promise<string | null> =>
+  Promise.race([
+    work.then(
+      () => "ok",
+      (error: unknown) => String(error),
+    ),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), CLOSE_DEADLINE_MS)),
+  ]);
+
+/** Whether `hold` is reached before `statement` answers (a miss fails at once, by assertion). */
+const reachedBefore = (hold: Hold, statement: Promise<unknown>): Promise<boolean> =>
+  Promise.race([
+    hold.reached.then(() => true),
+    statement.then(
+      () => false,
+      () => false,
+    ),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), CLOSE_DEADLINE_MS)),
+  ]);
+
+/** Whether the statements' grants are all given back within the deadline. */
+async function released(): Promise<boolean> {
+  const end = Date.now() + CLOSE_DEADLINE_MS;
+  while (Object.keys(queryHoldings()).length !== 0) {
+    if (Date.now() > end) return false;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return true;
+}
+
+/** Asserts that a statement that failed on the failed write path answered with that error. */
+async function expectWriteFailure(statement: Promise<unknown>, what: string): Promise<void> {
+  const text = await answer(statement);
+  expect(text, `${what} answered`).not.toBe(null);
+  expect(text).toContain("close and reopen the database");
+}
+
 /** The device goes away: every log append fails from now on, so the next commit fails the write
  * path (`WritePathFailedError`) and every later durability wait rejects. */
 function loseDevice(): void {
@@ -118,6 +184,7 @@ function loseDevice(): void {
 }
 
 interface Case {
+  /** Unique, and short enough that the test's title shows all of it. */
   readonly name: string;
   /** Who closes: the owner, or the client and then the owner. */
   readonly closing: "owner" | "client then owner";
@@ -132,36 +199,32 @@ interface Case {
    * it is held mid-read (it fails when the read resumes; both before the close), or during the
    * close, while it is held mid-read. */
   readonly failure?: "before" | "mid-read" | "during";
+  /** The query's result is about 8 MiB, more than its 2 MiB result window: its producer waits for
+   * credit after the failure, so its run ends only once the rest of its result is cancelled. */
+  readonly wide?: boolean;
 }
 
 const SELECT = "SELECT v FROM t",
+  WIDE = "SELECT v FROM t CROSS JOIN generate_series(1, 8) AS g",
   COPY = "INSERT INTO u SELECT k, v FROM t",
   TRIGGER = "CREATE TRIGGER keep AFTER INSERT ON u BEGIN INSERT INTO log VALUES (NEW.k); END";
 
+/** The write-path-failure cases, each with a result within its window and one beyond it. */
+const failing = (
+  name: string,
+  closing: Case["closing"],
+  failure: "before" | "mid-read",
+): Case[] => [
+  { name, closing, setup: [], mode: "recent", sql: SELECT, failure },
+  { name: `${name}, wide`, closing, setup: [], mode: "recent", sql: WIDE, failure, wide: true },
+];
+
 const cases: readonly Case[] = [
+  { name: "query stream", closing: "owner", setup: [], mode: "recent", sql: SELECT },
+  { name: "query stream", closing: "client then owner", setup: [], mode: "recent", sql: SELECT },
+  { name: "autocommit write's source", closing: "owner", setup: [], mode: "stored", sql: COPY },
   {
-    name: "a query's stream, held mid-read",
-    closing: "owner",
-    setup: [],
-    mode: "recent",
-    sql: SELECT,
-  },
-  {
-    name: "a query's stream, held mid-read",
-    closing: "client then owner",
-    setup: [],
-    mode: "recent",
-    sql: SELECT,
-  },
-  {
-    name: "an autocommit write's source, held mid-read",
-    closing: "owner",
-    setup: [],
-    mode: "stored",
-    sql: COPY,
-  },
-  {
-    name: "a transaction's write's source, held mid-read",
+    name: "transaction write's source",
     closing: "owner",
     setup: [],
     mode: "transaction",
@@ -169,42 +232,21 @@ const cases: readonly Case[] = [
   },
   {
     // A table with a trigger: the statement runs as a native command (owner/native-input.ts).
-    name: "a trigger-firing write's source, held mid-read",
+    name: "trigger-firing write's source",
     closing: "owner",
     setup: ["CREATE TABLE log (k int)", TRIGGER],
     mode: "stored",
     sql: COPY,
   },
-  {
-    // A read-only transaction's snapshot predates the failure: its query streams, and its first
-    // frame's durability wait rejects.
-    name: "a query that failed on a failed write path",
-    closing: "owner",
-    setup: [],
-    mode: "recent",
-    sql: SELECT,
-    failure: "before",
-  },
-  {
-    name: "a query that failed on a failed write path",
-    closing: "client then owner",
-    setup: [],
-    mode: "recent",
-    sql: SELECT,
-    failure: "before",
-  },
-  {
-    // Streaming when the write path fails: its next frame's durability wait rejects.
-    name: "a query held mid-read while the write path fails, then failed",
-    closing: "owner",
-    setup: [],
-    mode: "recent",
-    sql: SELECT,
-    failure: "mid-read",
-  },
+  // A read-only transaction's snapshot predates the failure: its query streams, and its first
+  // frame's durability wait rejects.
+  ...failing("query failed before", "owner", "before"),
+  ...failing("query failed before", "client then owner", "before"),
+  // Streaming when the write path fails: its next frame's durability wait rejects.
+  ...failing("query failed mid-read", "owner", "mid-read"),
   {
     // Held mid-stream when the owner starts closing; the write path fails before the read ends.
-    name: "a query held mid-read while the write path fails",
+    name: "write path failed during close",
     closing: "owner",
     setup: [],
     mode: "recent",
@@ -214,7 +256,7 @@ const cases: readonly Case[] = [
 ];
 
 it.each(cases)(
-  "an owner close ($closing closing) resolves, holding nothing, only once $name has ended",
+  "$name ($closing closing): the owner's close resolves, holding nothing, once it has ended",
   async (c) => {
     // A background flush publishes only once this gate opens (just before the test's quiesce),
     // so a recent layout's memtables are published after its snapshot, never before it.
@@ -263,27 +305,33 @@ it.each(cases)(
       await h.path.quiesce();
       if (c.failure === "before") {
         loseDevice();
-        await expect(client.query("INSERT INTO u VALUES (0, 'z')")).rejects.toThrow(
-          "close and reopen the database",
+        await expectWriteFailure(
+          client.query("INSERT INTO u VALUES (0, 'z')"),
+          "the failed commit",
         );
-        await expect(client.query(c.sql, [], { session: 1 })).rejects.toThrow(
-          "close and reopen the database",
-        );
+        await expectWriteFailure(client.query(c.sql, [], { session: 1 }), "the failed query");
       } else {
         hold = c.mode === "recent" ? holdStream() : holdValueLoad();
         const query = client.query(c.sql, [], c.mode === "stored" ? {} : { session: 1 });
         query.catch(() => undefined);
-        await hold.reached;
+        expect(
+          await reachedBefore(hold, query),
+          "the hold was reached before the query ended",
+        ).toBe(true);
         if (c.failure === "mid-read") {
           loseDevice();
-          await expect(client.query("INSERT INTO u VALUES (0, 'z')")).rejects.toThrow(
-            "close and reopen the database",
+          await expectWriteFailure(
+            client.query("INSERT INTO u VALUES (0, 'z')"),
+            "the failed commit",
           );
           hold.release();
           hold = null;
-          await expect(query).rejects.toThrow("close and reopen the database");
+          await expectWriteFailure(query, "the failed query");
         }
       }
+      // A failed statement gives its memory back as its run ends, not when its connection does.
+      if (c.failure === "before" || c.failure === "mid-read")
+        expect(await released(), "the failed query's memory given back").toBe(true);
       let usedAtClose: number | null = null;
       close = (async () => {
         if (c.closing === "client then owner") client.close();
@@ -302,11 +350,12 @@ it.each(cases)(
         expect(usedAtClose, "closed while a statement's read was still in flight").toBe(null);
         if (c.failure === "during") {
           loseDevice();
-          await expect(
+          await expectWriteFailure(
             autocommit(h.path, (statement) =>
               statement.table(table.id).insert(batch(ints([3]), texts(["z"])), null),
             ),
-          ).rejects.toThrow("close and reopen the database");
+            "the failed commit",
+          );
         }
         hold.release();
       }
@@ -323,3 +372,106 @@ it.each(cases)(
     }
   },
 );
+
+// A snapshot import replaces the store: a close of the old one. It cancels every statement on the
+// connections it keeps open, and must not be admitted while a cancelled statement still reads.
+it("a snapshot import is admitted only once a query it cancelled has stopped reading", async () => {
+  let publish = (): void => undefined;
+  const flushes = new Promise<void>((resolve) => {
+    publish = resolve;
+  });
+  const h = new Harness("strict", "memory", 1, undefined, { beforeFlushPublish: () => flushes });
+  Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  let readHeld = false;
+  const imports: Array<{ readHeld: boolean; holdings: Record<string, number> }> = [];
+  // Stands in for the native import: records when the store would be replaced.
+  const snapshots: OwnerSnapshotOperations = {
+    governor: h.governor,
+    exportMinimumBytes: 0,
+    export: () => Promise.reject(new Error("no export here")),
+    importGrants: [],
+    async import(source) {
+      imports.push({ readHeld, holdings: queryHoldings() });
+      for await (const chunk of source) void chunk;
+    },
+  };
+  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test", snapshots });
+  const reader = new ProtocolClient(),
+    importer = new ProtocolClient();
+  const a = new MessageChannel(),
+    b = new MessageChannel();
+  server.accept(a.port1);
+  server.accept(b.port1);
+  await reader.connect(a.port2);
+  await importer.connect(b.port2);
+  let hold: Hold | null = null,
+    close: Promise<void> | null = null;
+  try {
+    await reader.query("CREATE TABLE t (k int, v text)");
+    const table = h.path.catalog.tables.find((def) => def.name === "t");
+    if (table === undefined) throw new Error("table t missing");
+    for (const [k, v] of [
+      [1, "x".repeat(1 << 20)],
+      [2, "y"],
+    ] as const)
+      await autocommit(h.path, (statement) =>
+        statement.table(table.id).insert(batch(ints([k]), texts([v])), null),
+      );
+    await reader.begin(1, true);
+    await reader.query("SELECT k FROM t", [], { session: 1 });
+    publish();
+    await h.path.quiesce();
+    hold = holdStream();
+    const query = reader.query(SELECT, [], { session: 1 });
+    query.catch(() => undefined);
+    expect(await reachedBefore(hold, query), "the hold was reached before the query ended").toBe(
+      true,
+    );
+    readHeld = true;
+    const open = importer.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+    open.catch(() => undefined);
+    await turns(64);
+    expect(imports, "imports admitted while the cancelled query reads").toEqual([]);
+    readHeld = false;
+    hold.release();
+    hold = null;
+    expect(await within(open, CLOSE_DEADLINE_MS), "the import opened").toBe(true);
+    const { value: id } = await open;
+    if (typeof id !== "string") throw new TypeError("An import handle is a string");
+    expect(imports).toEqual([{ readHeld: false, holdings: {} }]);
+    const abort = importer.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise;
+    expect(await within(abort, CLOSE_DEADLINE_MS), "the import aborted").toBe(true);
+    let usedAtClose: number | null = null;
+    close = (async () => {
+      reader.close();
+      importer.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      for (const port of [a.port1, a.port2, b.port1, b.port2]) port.close();
+      await engine.close();
+      await h.close();
+      usedAtClose = h.governor.usedBytes;
+    })();
+    void close.catch(() => undefined);
+    expect(await within(close, CLOSE_DEADLINE_MS), "the owner's close resolved").toBe(true);
+    expect(usedAtClose, "held once the owner closed").toBe(0);
+  } finally {
+    hold?.release();
+    vi.restoreAllMocks();
+    if (close === null) {
+      reader.close();
+      importer.close();
+      await engine.close();
+      await h.close();
+    } else await within(close, 0);
+  }
+});

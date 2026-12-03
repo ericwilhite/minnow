@@ -485,6 +485,9 @@ class Connection {
     }
     // Abandonment may already have moved a live connection's handle into cleanup.
     if (except === null) await this.#snapshotClosing;
+    // A cancelled statement's read may still be running on the path this import replaces: wait
+    // until every run this connection started has retired (`Run.cleaned`), as owner close does.
+    while (this.#cleaning.size !== 0) await Promise.all(this.#cleaning);
   }
 
   /** Snapshot transport has generation-scoped handles, not replayable ledger outcomes.
@@ -1813,13 +1816,16 @@ class Connection {
       // The stream fails as a consequence when the run itself failed (a failed commit discards
       // the RETURNING spool): report the run's error, not the stream's.
       let failure: unknown = error;
-      await run.done.catch((runError: unknown) => {
-        failure = runError;
-      });
       // Nobody takes the rest of this result (a failed durability wait after a write-path
-      // failure, a failed post): cancel it, so its frames go back and the run's delivery ends,
-      // and with it `cleaned`, which the drain waits for. After `done`: its error is reported.
-      run.results.cancel(failure);
+      // failure, a failed post): cancel it now, so its frames go back, a producer waiting for
+      // window credit ends (a query's `done` waits for its last frame to be offered), and the
+      // run's delivery ends, and with it `cleaned`, which the drain waits for. The cancel this
+      // causes is not the run's own error: the stream's is reported then.
+      run.results.cancel(error);
+      await run.done.catch((runError: unknown) => {
+        if (!(runError instanceof QueryCancelledError && runError.cause === error))
+          failure = runError;
+      });
       this.#finishLedger(request, planned, before, session, null, true, failure, run);
       this.post({
         t: "error",

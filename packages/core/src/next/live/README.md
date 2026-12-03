@@ -91,8 +91,11 @@ follows its `done`, since its execution starts once it wins the writer slot). A 
 read (`runNow`) is covered by `done` (its index fetch closes before `executed`), as is a
 trigger-firing write, whose native command awaits its root's close. DDL's follow-up write
 (`CREATE TABLE … AS`) awaits only its execution's outcome: its reads are not fenced. A stream
-that fails (a durability wait after a write-path failure) cancels the rest of its run's result,
-so the run still retires. The cohort launcher installs its work fence before synchronous planning/admission,
+that fails (a durability wait after a write-path failure, a failed post) cancels the rest of its
+run's result before it awaits the run's `done`, so a producer waiting for window credit ends and
+the run retires; the client gets the stream's error (the run's own, when the run failed by itself).
+A snapshot import's drain also waits for every cancelled run's `cleaned` on the connections it
+keeps open before it admits the import. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.
