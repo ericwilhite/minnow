@@ -36,7 +36,12 @@ export function orderedSlabBytes(leaves: number): number {
   if (leaves > 1) return slabsBytes(leaves) + DIRECTORY_BYTES;
   return slabsBytes(leaves);
 }
+/** `slabsBytes` by leaf count, kept as computed (0: not yet): a pure function of a small count,
+ * asked for by every replayed step's charge (`leafBytes`; #70 round 13). */
+const SLABS_BYTES = new Float64Array(1024);
 function slabsBytes(leaves: number): number {
+  const known = leaves < SLABS_BYTES.length ? (SLABS_BYTES[leaves] ?? 0) : 0;
+  if (known > 0) return known;
   let most = 0;
   for (let start = 1; start <= SLAB_LEAVES; start *= 2) {
     let bytes = 0,
@@ -47,6 +52,7 @@ function slabsBytes(leaves: number): number {
     }
     most = Math.max(most, bytes);
   }
+  if (leaves < SLABS_BYTES.length) SLABS_BYTES[leaves] = most;
   return most;
 }
 /** The leaf list's array (its 4-byte leaf ids) and its headers. */

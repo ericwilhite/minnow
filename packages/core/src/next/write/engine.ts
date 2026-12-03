@@ -2789,8 +2789,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const before = memtable.rowCount;
     memtable.append(columns, null, done, take);
     memtable.mark(lsn);
-    const rowIds = Array.from({ length: take }, (_, k) => memtable.firstRowId + before + k);
-    const rows = Uint16Array.from({ length: take }, (_, k) => done + k);
+    // Filled by a loop: `Array.from({ length }, fn)` and its typed form took about 1 µs a step,
+    // about 1% of a replay of small commits (#70 round 13).
+    const rowIds: number[] = [];
+    const rows = new Uint16Array(take);
+    for (let k = 0; k < take; k++) {
+      rowIds.push(memtable.firstRowId + before + k);
+      rows[k] = done + k;
+    }
     this.#putEntries(def, def.indexes, memtable, indexed, rows, rowIds, lsn);
     return take;
   }
@@ -3043,11 +3049,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
         }
         const delta = memtable.deltas.get(index.id);
         if (delta === undefined) continue;
-        const columns = index.columnIds.map((columnId) => ({
-          vector: need(vectors[def.columns.findIndex((column) => column.id === columnId)]),
-          direction: "asc" as const,
-          nulls: "first" as const,
-        }));
+        const columns: Array<{ vector: Vector; direction: "asc"; nulls: "first" }> = [];
+        for (const columnId of index.columnIds) {
+          let at = 0;
+          while (at < def.columns.length && def.columns[at]?.id !== columnId) at++;
+          columns.push({ vector: need(vectors[at]), direction: "asc", nulls: "first" });
+        }
         const length = vectors[0]?.length ?? rowIds.length;
         const selection = rows === null ? null : { rows, count: rows.length };
         for (let from = 0; from < rowIds.length;) {
@@ -3059,7 +3066,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
           for (let k = 0; k < result.encoded; k++) {
             const at = from + k,
               row = rows === null ? at : (rows[at] ?? 0);
-            if (columns.some((column) => isNullAt(column.vector, row))) continue;
+            // A loop, not `some`: no closure per row (#70 round 13).
+            let nulls = false;
+            for (let c = 0; c < columns.length && !nulls; c++)
+              nulls = isNullAt(need(columns[c]).vector, row);
+            if (nulls) continue;
             delta.add(
               keys.writer.bytes,
               keys.offsets[k] ?? 0,
