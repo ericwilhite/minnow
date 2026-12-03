@@ -14,7 +14,9 @@
  * effect) × whether a change that would alter a rerun comes between (the skipped table dropped,
  * the missing one created, the missing row inserted, the missing column added, ...) × the resend
  * on the same owner, after an owner change (the frame replays), or after a log recycle and an owner
- * change (the root's ledger checkpoint holds it).
+ * change (the root's ledger checkpoint holds it) × strict or relaxed durability (#91 cost ruling:
+ * a relaxed record with no effect is appended without starting a flush; a clean close or a
+ * recycle still makes it durable) × sent as text or by a prepared handle.
  * Oracle: the first answer (command, rows, LSN; or the SQLSTATE) and the database as it stood
  * before the resend.
  */
@@ -83,6 +85,14 @@ const caseArb = fc.record({
     "after an owner change" as const,
     "after a log recycle and an owner change" as const,
   ),
+  durability: fc.constantFrom("strict" as const, "relaxed" as const),
+  /**
+   * Sent as text, or by a prepared handle (#87 r5 review, owed to #91: a handle's refusal was kept
+   * in memory only and replayed without its SQLSTATE). After an owner change the new connection
+   * has no handle: the resend carries its SQL and prepared types, as ProtocolClient's does. A
+   * statement refused while planned has no handle (its Prepare fails), so it is sent as text.
+   */
+  via: fc.constantFrom("text" as const, "prepared" as const),
 });
 type Case = typeof caseArb extends fc.Arbitrary<infer T> ? T : never;
 
@@ -130,16 +140,24 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
     await fc.assert(
       fc.asyncProperty(caseArb, async (c: Case) => {
         reach.beginHistory();
-        const db = await setup();
+        const db = await setup(undefined, undefined, c.durability);
         try {
           await db.client.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
           await db.client.query("INSERT INTO t VALUES (1, 0)");
           await db.client.query("CREATE INDEX tv ON t (v)");
           const { sql, change } = KINDS[c.kind];
           let client = raw(db.server);
-          const request = client.statement(1, sql);
+          const prepared = c.via === "prepared" && c.kind !== "refused while planned";
+          const seq = prepared ? 2 : 1;
+          if (prepared) {
+            client.deliver({ ...client.statement(1, ""), t: "prepare", id: 1, text: sql });
+            expect((await client.reply(1)).t, `${sql}: prepared`).toBe("prepared");
+          }
+          const request = prepared
+            ? client.statement(seq, null as unknown as string, [], { prepared: 1, text: null })
+            : client.statement(seq, sql);
           client.deliver(request);
-          const first = await client.reply(1);
+          const first = await client.reply(seq);
           expect(first.t, `${sql}: answered`).toMatch(/^(done|error)$/);
           if (first.t === "error")
             expect(
@@ -164,13 +182,17 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
             client = raw(db.server);
           }
           const before = await dump(db);
-          client.deliver({ ...request, retry: true });
+          client.deliver(
+            prepared && c.resend !== "same owner"
+              ? { ...request, retry: true, text: sql, parameterTypes: [] }
+              : { ...request, retry: true },
+          );
           const replies = () =>
             client.replies.filter(
               (message) =>
                 (message.t === "done" || message.t === "error") &&
                 "seq" in message &&
-                message.seq === 1,
+                message.seq === seq,
             );
           const expected = c.resend === "same owner" ? 2 : 1;
           await until(() => replies().length === expected);
@@ -184,14 +206,17 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           expect(await dump(db), `${sql}: the resend changed nothing`).toBe(before);
           reach.reach(c.kind);
           reach.reach(`resent ${c.resend}`);
+          reach.reach(c.durability);
           reach.reach(first.t === "done" ? "first answer done" : "first answer refused");
+          if (prepared)
+            reach.reach(first.t === "done" ? "by prepared handle" : "by prepared handle, refused");
         } finally {
           await db.close();
         }
       }),
       {
         seed,
-        numRuns: 40,
+        numRuns: 80,
         // Every kind with its change, each resend mode in turn.
         examples: (Object.keys(KINDS) as Kind[]).map((kind, k) => [
           {
@@ -204,12 +229,84 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
                 "after a log recycle and an owner change",
               ] as const
             )[k % 3],
+            durability: k % 2 === 0 ? ("strict" as const) : ("relaxed" as const),
+            via: k % 2 === 0 ? ("text" as const) : ("prepared" as const),
           },
         ]),
       },
     );
     reach.assertReached();
   });
+
+it("a refusal inside a transaction replays its SQLSTATE", async () => {
+  // #87 r4 review (P3, owed to #91): a resent statement refused inside a transaction answered
+  // RecordedFailureError without its SQLSTATE, so the caller could not tell 42703 from 42P07.
+  // Law: owner/protocol.ts "Exactly-once": a duplicate gets the original answer (the same error).
+  const db = await setup();
+  try {
+    await db.client.query("CREATE TABLE src (v INT)");
+    const client = raw(db.server);
+    client.deliver(client.statement(1, "BEGIN"));
+    expect((await client.reply(1)).t).toBe("done");
+    const request = client.statement(2, "CREATE TABLE x AS SELECT i FROM src");
+    client.deliver(request);
+    const first = (await client.reply(2)) as {
+      t: string;
+      error?: { props?: { sqlState?: string } };
+    };
+    expect(first.error?.props?.sqlState, "the first refusal").toBe("42703");
+    client.deliver({ ...request, retry: true });
+    await until(
+      () => client.replies.filter((message) => "seq" in message && message.seq === 2).length === 2,
+    );
+    const resent = client.replies.filter((message) => "seq" in message && message.seq === 2)[1] as {
+      t: string;
+      error?: { props?: { sqlState?: string } };
+    };
+    expect(resent.t).toBe("error");
+    expect(resent.error?.props?.sqlState, "the resend's refusal").toBe("42703");
+  } finally {
+    await db.close();
+  }
+});
+
+it("a relaxed request that changed nothing arms no timer", async () => {
+  // Law: the lead's #91 cost ruling (2026-12-02), Gate D (zero idle wakeups): in relaxed
+  // durability a request with no effect, or a refused one, is recorded without arming a flush or
+  // idle timer. #91 r3 committed a request-only frame through the log's group commit, which armed
+  // its 5 ms flush timer for each group. A zero-delay yield inside the statement is no wakeup.
+  const db = await setup(undefined, undefined, "relaxed");
+  try {
+    await db.client.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+    await db.client.query("INSERT INTO t VALUES (1, 0)");
+    // The setup's own flush and idle header run first.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const statements: Array<[string, string]> = [
+      ["no row updated", "UPDATE t SET v = v + 1 WHERE id = 9"],
+      ["no row deleted", "DELETE FROM t WHERE id = 9"],
+      ["conflict inserts nothing", "INSERT INTO t VALUES (1, 5) ON CONFLICT (id) DO NOTHING"],
+      ["skip", "CREATE TABLE IF NOT EXISTS t (id INT)"],
+      ["refused while running", "INSERT INTO t VALUES (1, 5)"],
+      ["refused while planned", "INSERT INTO t (id, w) VALUES (5, 1)"],
+    ];
+    for (const [label, sql] of statements) {
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      try {
+        for (let k = 0; k < 20; k++)
+          await db.client.query(sql).then(
+            () => undefined,
+            () => undefined,
+          );
+        const deferred = timers.mock.calls.filter(([, delay]) => (delay ?? 0) > 0);
+        expect(deferred.length, `${label}: deferred timers armed`).toBe(0);
+      } finally {
+        timers.mockRestore();
+      }
+    }
+  } finally {
+    await db.close();
+  }
+});
 
 /**
  * A client port to `server` that records what the client posts and what it receives, and can

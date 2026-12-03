@@ -22,8 +22,9 @@ export async function until(check: () => boolean): Promise<void> {
 export async function setup(
   cap?: number,
   configure?: (engine: ReturnType<typeof composeEngine>, governor: Governor) => void,
+  durability: "strict" | "relaxed" = "strict",
 ) {
-  const h = new Harness("strict", "memory");
+  const h = new Harness(durability, "memory");
   if (cap !== undefined) Object.defineProperty(h, "governor", { value: new Governor(cap) });
   await h.open();
   const spill = new MemorySpillService();

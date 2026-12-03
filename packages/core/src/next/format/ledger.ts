@@ -134,6 +134,8 @@ export type Outcome =
       readonly status: "ok" | "failed";
       readonly counts: Readonly<Record<string, number>>;
       readonly code?: string;
+      /** A failed statement's SQLSTATE, replayed to a resend; null when it had none. */
+      readonly sqlState?: string | null;
       readonly recordedAtMs: number;
     };
 

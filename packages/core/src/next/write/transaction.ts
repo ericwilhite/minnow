@@ -362,14 +362,6 @@ export class TransactionImpl implements WriteTransaction {
   #lastNativeCommands = false;
   #savepointMap: Map<number, number> | null = null;
 
-  /** `recordRequest`: the commit writes a frame for its request even with no effect. */
-  recordsRequest = false;
-
-  recordRequest(): void {
-    this.#requireOpen();
-    this.recordsRequest = true;
-  }
-
   /** An idle transaction retains its actual rows, not a future step's forecast. */
   get hasWritableStatement(): boolean {
     return this.#open !== null && !this.#open.readOnly;

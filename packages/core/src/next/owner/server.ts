@@ -1376,7 +1376,7 @@ class Connection {
       (outcome.kind === "statement" && outcome.status === "failed")
     ) {
       const code = outcome.kind === "failed" ? outcome.code : (outcome.code ?? "Error");
-      const sqlState = outcome.kind === "failed" ? (outcome.sqlState ?? null) : null;
+      const sqlState = outcome.sqlState ?? null;
       this.post({
         t: "error",
         seq: request.seq,
@@ -2123,7 +2123,7 @@ class Connection {
           kind: "statement",
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
-          ...(failed ? { code: errorCode(error) } : {}),
+          ...(failed ? { code: errorCode(error), sqlState: sqlStateOf(error) } : {}),
           recordedAtMs: now,
         });
         return;

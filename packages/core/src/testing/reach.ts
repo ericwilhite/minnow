@@ -14835,8 +14835,12 @@ export const REQUEST_OUTCOME_REACH = [
   "resent same owner",
   "resent after an owner change",
   "resent after a log recycle and an owner change",
+  "strict",
+  "relaxed",
   "first answer done",
   "first answer refused",
+  "by prepared handle",
+  "by prepared handle, refused",
 ] as const;
 
 /**

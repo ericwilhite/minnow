@@ -195,11 +195,15 @@ export class LogAppender {
    * whose last frame would pass `MAX_LSN` (committed LSNs end there; pending statement seqs lie
    * above it) is refused with `LogExhaustedError` before anything changes (review B3-p2a-3 #5);
    * so is one too large for the log.
+   *
+   * `lazy` (relaxed only): queue the frames without starting a flush. They become durable with
+   * the next flush another append, a `durable` wait, an idle header or `close` starts, so an
+   * append that answers nobody's durability wait arms no timer (a request record with no effect).
    */
-  append(body: Uint8Array, seal?: AppendSeal): MaybePromise<number> {
+  append(body: Uint8Array, seal?: AppendSeal, lazy = false): MaybePromise<number> {
     this.#check();
     this.checkAppend?.();
-    if (this.#streaming !== null) return this.#streaming.then(() => this.append(body, seal));
+    if (this.#streaming !== null) return this.#streaming.then(() => this.append(body, seal, lazy));
     const frameParts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
     const framed = body.length + frameParts * (40 + COMMIT_BUFFER_OVERHEAD);
     if (this.buffers !== undefined && framed > LOG_QUEUE_BYTES)
@@ -215,7 +219,7 @@ export class LogAppender {
       this.#queuedCost + this.#inFlightBytes + this.#deferredBytes + framed > LOG_QUEUE_BYTES
     ) {
       const drain = this.#deferred !== null ? this.#recycled : this.flushEncoded();
-      return need(drain).then(() => this.append(body, seal));
+      return need(drain).then(() => this.append(body, seal, lazy));
     }
     const parts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
     if (parts > MAX_FRAME_PARTS) throw new RangeError("A transaction is too large for the log");
@@ -238,7 +242,7 @@ export class LogAppender {
       return this.#lastLsn;
     }
     this.#encode(body, first, parts, seal);
-    this.#schedule();
+    if (!lazy || this.#strict) this.#schedule();
     return this.#lastLsn;
   }
 

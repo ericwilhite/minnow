@@ -1006,8 +1006,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       throw new Error("Bounded request-record workspace was exhausted");
     let lsn: number;
     try {
+      // Relaxed: queued without starting a flush (no timer for a record with no effect); it is
+      // durable with the next flush. Strict: the caller waits for it, which flushes at once.
       const appended = this.#appender.append(
         encodeBody({ request, effects: [] }, this.#sequenceBody),
+        undefined,
+        true,
       );
       lsn = appended instanceof Promise ? await appended : appended;
       this.#check();
@@ -4711,7 +4715,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const temporaries = this.#commitTemporaries;
       try {
         const effects = tx.effects(this.#columns, staged, this.#commitAllocator);
-        if (effects.length === 0 && !(request !== null && tx.recordsRequest)) {
+        if (effects.length === 0) {
           this.release(tx);
           this.#afterAppend();
           return Promise.resolve({ wrote: false, lsn: tx.baseLsn, durable: Promise.resolve() });
@@ -4885,7 +4889,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       const counter = new ByteWindow(scratch.subarray(0, 0), 0, scratch);
       const effectCount = await streamBody(tx, request, staged, counter, () => this.#check());
-      if (effectCount === 0 && !(request !== null && tx.recordsRequest)) {
+      if (effectCount === 0) {
         this.release(tx);
         this.#afterAppend();
         return { wrote: false, lsn: tx.baseLsn, durable: Promise.resolve() };

@@ -1444,13 +1444,16 @@ class ComposedSession implements EngineSession {
         const executed = await started.executed;
         context.signal.throwIfAborted();
         run.reachedCommit = true;
+        const request =
+          context.request === null ? null : { ...context.request, counts: executed.counts ?? {} };
+        const receipt = await tx.commit(request);
         // Recorded even when it changed nothing (format/ledger.ts "Outcomes by kind"): a resend
-        // must replay this answer, never run again where it could now change something.
-        if (context.request !== null) tx.recordRequest();
-        const receipt = await tx.commit(
-          context.request === null ? null : { ...context.request, counts: executed.counts ?? {} },
-        );
-        if (writePath.durability === "strict") await receipt.durable;
+        // must replay this answer, never run again where it could now change something. With no
+        // effect the commit wrote nothing and freed the transaction; the request alone is
+        // recorded, as a refusal is, with the light standalone frame (#91 cost ruling).
+        const recorded =
+          request !== null && !receipt.wrote ? await writePath.recordOutcome(request) : receipt;
+        if (writePath.durability === "strict") await recorded.durable;
         started.acknowledge();
         // A body without rows (DDL) never attached a stream: the result is empty.
         stream.attach(emptyStream());
@@ -1462,7 +1465,8 @@ class ComposedSession implements EngineSession {
           command: executed.command,
           rowCount: executed.rowCount,
           counts: executed.counts,
-          lsn: receipt.wrote ? receipt.lsn : null,
+          // The record's LSN when only the request was recorded: a replay answers it too.
+          lsn: recorded.wrote ? recorded.lsn : null,
         };
       } catch (error) {
         // The run's stream ends with the error either way: a spool behind a failed commit (or a
