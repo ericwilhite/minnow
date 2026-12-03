@@ -143,6 +143,17 @@ describe("DDL", () => {
 });
 
 describe("SELECT", () => {
+  // The client sends `$n`; the lowerer also takes `?` placeholders, numbered in order, so none is
+  // skipped: one nothing types is text, where a `$n` the text skips is 42P18 (PostgreSQL's).
+  it("types a ? placeholder nothing types text, and refuses a skipped $n", () => {
+    const { run } = database();
+    // An output column types its placeholder; one in a column nothing reads is never lowered.
+    expect(query(run("SELECT x FROM (SELECT 1 AS x, ? AS unused) s")).parameters).toEqual([
+      { kind: "text" },
+    ]);
+    expect(() => run("SELECT $2 AS x")).toThrow("could not determine data type of parameter $1");
+  });
+
   it("reads one row by primary key as a point read with a typed placeholder", () => {
     const { run } = database(...RETAIL);
     const lowered = query(run("SELECT name, tier FROM customers WHERE id = $1"));

@@ -16233,6 +16233,20 @@ function validNumericLiteral(text: string, radix: number): boolean {
   return new RegExp(pattern).test(text);
 }
 
+/**
+ * The `$n` placeholders a statement's text names, as 0-based indexes; null for `?` placeholders,
+ * which are numbered in order and so leave no gap.
+ */
+export function namedPlaceholders(sql: string): ReadonlySet<number> | null {
+  const named = new Set<number>();
+  for (const token of tokenize(sql)) {
+    if (token.kind !== "parameter") continue;
+    if (token.text === "") return null;
+    named.add(Number(token.text) - 1);
+  }
+  return named;
+}
+
 function tokenize(sql: string): Token[] {
   const tokens: Token[] = [];
   let nestingDepth = 0;

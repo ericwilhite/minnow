@@ -80,6 +80,17 @@ export interface Overload {
 const numericTypes = ["int2", "int4", "int8", "float4", "float8", "numeric"] as const;
 const same = (types: readonly SqlType[], arity: number): Overload[] =>
   types.map((type) => ({ args: Array<SqlType>(arity).fill(type), result: type }));
+/**
+ * PostgreSQL's cross-width float operators (float48pl, float84pl, … for `+ - * /`): a real beside
+ * a double precision computes and answers in double precision. With them, `real + integer`
+ * resolves as PostgreSQL resolves it: the integer takes its category's preferred type, float8, so
+ * float48pl wins over float4pl and the result is double precision. The float kernel reads a
+ * real as its exact double.
+ */
+const crossFloat: Overload[] = [
+  { args: ["float4", "float8"], result: "float8" },
+  { args: ["float8", "float4"], result: "float8" },
+];
 
 /** `fn` → overloads. Names are PostgreSQL's function names, or the operator's name below. */
 export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
@@ -143,6 +154,7 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   ],
   add: [
     ...same(numericTypes, 2),
+    ...crossFloat,
     { args: ["date", "int4"], result: "date" },
     { args: ["int4", "date"], result: "date" },
     { args: ["date", "interval"], result: "timestamp" },
@@ -153,6 +165,7 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   ],
   sub: [
     ...same(numericTypes, 2),
+    ...crossFloat,
     { args: ["date", "date"], result: "int4" },
     { args: ["date", "int4"], result: "date" },
     { args: ["date", "interval"], result: "timestamp" },
@@ -165,11 +178,16 @@ export const FUNCTIONS: Readonly<Record<string, readonly Overload[]>> = {
   ],
   mul: [
     ...same(numericTypes, 2),
+    ...crossFloat,
     { args: ["interval", "float8"], result: "interval" },
     { args: ["float8", "interval"], result: "interval" },
   ],
   /** Integer division truncates toward zero (PostgreSQL's int `/`). */
-  div: [...same(numericTypes, 2), { args: ["interval", "float8"], result: "interval" }],
+  div: [
+    ...same(numericTypes, 2),
+    ...crossFloat,
+    { args: ["interval", "float8"], result: "interval" },
+  ],
   mod: same(["int2", "int4", "int8", "numeric"], 2),
   neg: [...same(numericTypes, 1), { args: ["interval"], result: "interval" }],
   /** `||` on text (PostgreSQL's textcat); a non-text operand is cast to text first. */

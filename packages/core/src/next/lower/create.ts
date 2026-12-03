@@ -9,7 +9,11 @@ import type {
   ViewSourceSchema,
 } from "../access/catalog.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
-import type { CompiledStatement, TransactionMode } from "../../engine/query.js";
+import {
+  namedPlaceholders,
+  type CompiledStatement,
+  type TransactionMode,
+} from "../../engine/query.js";
 import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import { samePhysicalType } from "../types.js";
@@ -105,8 +109,13 @@ interface Planning {
   readonly placeholders: number;
 }
 
-function planning(placeholders: number, context: LoweringContext): Planning {
-  const parameters = new ParameterTypes(placeholders, context.parameterTypes ?? []);
+/** `text`: the statement's, whose `$n` decide which placeholders it names (42P18). */
+function planning(placeholders: number, context: LoweringContext, text?: string): Planning {
+  const parameters = new ParameterTypes(
+    placeholders,
+    context.parameterTypes ?? [],
+    text === undefined || placeholders === 0 ? null : namedPlaceholders(text),
+  );
   let builder: PlanBuilder | null = null;
   const state: ExpressionState = {
     parameters,
@@ -183,7 +192,7 @@ function placeholderCount(statement: { readonly parameterCount?: number }): numb
 }
 
 function lowerSelect(text: string, parsed: CompiledQuery, context: LoweringContext): LoweredQuery {
-  const plan = planning(placeholderCount(parsed), context);
+  const plan = planning(placeholderCount(parsed), context, text);
   const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
   return {
     kind: "query",
@@ -201,7 +210,7 @@ function lowerModify(
   statement: Extract<CompiledStatement, { kind: "insert" | "update" | "delete" | "merge" }>,
   context: LoweringContext,
 ): LoweredModify {
-  const plan = planning(placeholderCount(statement), context);
+  const plan = planning(placeholderCount(statement), context, text);
   const write =
     statement.kind === "insert"
       ? lowerInsert(statement, plan.builder)
@@ -378,7 +387,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         for (const nested of Object.values(entry)) visit(nested);
       };
       visit(parsed);
-      const plan = planning(placeholderCount(parsed), context);
+      const plan = planning(placeholderCount(parsed), context, text);
       if (plan.placeholders > 0)
         throw new PlanningError("there is no parameter in a view definition", "42P02");
       const metadataPlans: Array<{
@@ -558,7 +567,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
-      const plan = planning(placeholderCount(statement.query), context);
+      const plan = planning(placeholderCount(statement.query), context, text);
       const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
       const columns = block.columns.map((column) => ({
         name: column.name,

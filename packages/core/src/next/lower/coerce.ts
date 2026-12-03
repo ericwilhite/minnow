@@ -14,7 +14,7 @@ import {
   type SqlType,
 } from "../ir/functions.js";
 import type { ScalarExpr } from "../ir/ir.js";
-import { samePhysicalType, type PhysicalType } from "../types.js";
+import { integerInput, numericInput, samePhysicalType, type PhysicalType } from "../types.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { sqlTypeName } from "./result.js";
 import {
@@ -24,7 +24,7 @@ import {
   integerLiteral,
   integerLiteralValue,
   nullLiteral,
-  parseDecimalText,
+  numericSpecialLiteral,
   textLiteral,
 } from "./literals.js";
 
@@ -51,8 +51,15 @@ const NO_TYPES: ReadonlyArray<PhysicalType | null> = [];
 /** Placeholder types by `$n` index, fixed by the first position that types each one. */
 export class ParameterTypes {
   readonly #types: Array<PhysicalType | null>;
-  constructor(count: number, fixed: ReadonlyArray<PhysicalType | null> = []) {
+  /** The placeholders the statement's text names (`namedPlaceholders`); null: all of them. */
+  readonly #named: ReadonlySet<number> | null;
+  constructor(
+    count: number,
+    fixed: ReadonlyArray<PhysicalType | null> = [],
+    named: ReadonlySet<number> | null = null,
+  ) {
     this.#types = Array.from({ length: count }, (_, index) => fixed[index] ?? null);
+    this.#named = named;
   }
   get count(): number {
     return this.#types.length;
@@ -76,9 +83,23 @@ export class ParameterTypes {
   restore(snapshot: ReadonlyArray<PhysicalType | null>): void {
     for (let i = 0; i < this.#types.length; i++) this.#types[i] = snapshot[i] ?? null;
   }
-  /** Every placeholder's type; one nothing fixed is `text`. */
+  /**
+   * Every placeholder's type; one the statement names but nothing fixed is `text`. One below the
+   * highest it names that its text never names, with no declared type, has none: PostgreSQL refuses
+   * it, "could not determine data type of parameter $n" (42P18), for the first such `$n`. Decided by
+   * the text, not by the expressions lowered: an unused CTE, or a subquery's column nothing reads,
+   * is not lowered, and its placeholders were refused 42P18 where PostgreSQL types them text.
+   */
   settled(): PhysicalType[] {
-    return this.#types.map((type) => type ?? { kind: "text" });
+    return this.#types.map((type, index) => {
+      if (type !== null) return type;
+      if (this.#named !== null && !this.#named.has(index))
+        throw new PlanningError(
+          `could not determine data type of parameter $${String(index + 1)}`,
+          "42P18",
+        );
+      return { kind: "text" };
+    });
   }
 }
 
@@ -165,12 +186,13 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
     }
     case "int32":
     case "int64": {
-      if (!/^\s*[+-]?\d+\s*$/u.test(text))
+      const value = integerInput(text, type.kind === "int64" ? 64 : type.bits);
+      if (value === "22P02")
         throw new PlanningError(
           `invalid input syntax for type ${operandName(type)}: "${text}"`,
           "22P02",
         );
-      const literal = integerLiteral(BigInt(text.trim()), type);
+      const literal = value === "22003" ? null : integerLiteral(value, type);
       if (literal === null)
         throw new PlanningError(
           `value "${text}" is out of range for type ${operandName(type)}`,
@@ -179,11 +201,17 @@ function constantOf(text: string, type: PhysicalType, context: CoercionContext):
       return literal;
     }
     case "decimal": {
-      const parsed = parseDecimalText(text);
-      // NaN / Infinity and declared scales go through the executor's cast.
-      if (parsed === null || type.scale !== null)
-        return castTo(textLiteral(text), type, assignment);
-      return decimalLiteral(parsed.coefficient, parsed.scale, type);
+      // numeric_in (types.ts `numericInput`); a declared precision and scale is the executor's
+      // cast of that value.
+      const input = numericInput(text);
+      if (input === "22P02")
+        throw new PlanningError(`invalid input syntax for type numeric: "${text}"`, "22P02");
+      if (input === "22003") throw new PlanningError("value overflows numeric format", "22003");
+      const value = (of?: PhysicalType) =>
+        typeof input === "string"
+          ? numericSpecialLiteral(input, of)
+          : decimalLiteral(input.coefficient, input.scale, of);
+      return type.scale === null ? value(type) : castTo(value(), type, assignment);
     }
     default:
       return castTo(textLiteral(text), type, assignment);

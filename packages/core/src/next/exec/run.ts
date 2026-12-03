@@ -38,6 +38,7 @@ import type {
   OperatorProfile,
 } from "./executor.js";
 import {
+  integerParameter,
   prepareParameters,
   needsParameterSizing,
   PARAMETER_SIZING_BYTES,
@@ -1325,18 +1326,10 @@ export class QueryRuntime {
     if (value === null) return null;
     if (type?.kind !== "int32" && type?.kind !== "int64")
       throw new TypeError("LIMIT/OFFSET is not an integer");
-    if (typeof value !== "bigint" && (typeof value !== "number" || !Number.isSafeInteger(value)))
-      throw new ParameterBindError(`$${String(slot + 1)}: integer value expected`, slot);
-    const bits = type.kind === "int64" ? 64 : type.bits;
-    const low = bits === 64 ? -(1n << 63n) : bits === 16 ? -32768 : -2147483648;
-    const high = bits === 64 ? (1n << 63n) - 1n : bits === 16 ? 32767 : 2147483647;
-    if (value < low || value > high)
-      throw new ParameterBindError(
-        `$${String(slot + 1)}: integer value out of range`,
-        slot,
-        "22003",
-      );
-    return value;
+    if (value === undefined) throw new ParameterBindError("missing parameter", slot);
+    // The value the slot binds (exec/parameters.ts): text takes the integer input function.
+    const integer = integerParameter(type, value, slot);
+    return typeof value === "number" ? value : integer;
   }
 
   profile(rel: OperatorIdentity): MutableOperatorProfile {

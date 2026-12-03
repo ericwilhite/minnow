@@ -63,6 +63,9 @@ const each = (
   Object.fromEntries(types.map((type) => [Array<SqlType>(arity).fill(type).join(","), binding]));
 
 const ARITH: Binding = { kernel: "arith" };
+/** float48pl and float84pl (ir/functions.ts `crossFloat`): the float kernel reads a real operand as
+ * its exact double and answers in double precision. */
+const CROSS_FLOAT = { "float4,float8": ARITH, "float8,float4": ARITH };
 const DATETIME = refuse("date, time and interval arithmetic (temporal kernels come later)");
 const INTERVAL = refuse("interval arithmetic (temporal kernels come later)");
 
@@ -118,6 +121,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   generate_series: refuse("set-returning GENERATE_SERIES requires its relational operator"),
   add: per({
     ...each(NUMERIC, 2, ARITH),
+    ...CROSS_FLOAT,
     "date,int4": DATETIME,
     "int4,date": DATETIME,
     "date,interval": { kernel: "calendarAdd" },
@@ -128,6 +132,7 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   }),
   sub: per({
     ...each(NUMERIC, 2, ARITH),
+    ...CROSS_FLOAT,
     "date,date": { kernel: "temporalSub" },
     "date,int4": DATETIME,
     "date,interval": { kernel: "calendarAdd" },
@@ -140,11 +145,13 @@ export const FUNCTION_BINDINGS: Readonly<Record<string, Binding | PerOverload>> 
   }),
   mul: per({
     ...each(NUMERIC, 2, ARITH),
+    ...CROSS_FLOAT,
     "interval,float8": INTERVAL,
     "float8,interval": INTERVAL,
   }),
   div: per({
     ...each(NUMERIC, 2, ARITH),
+    ...CROSS_FLOAT,
     "interval,float8": INTERVAL,
   }),
   mod: per({

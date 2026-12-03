@@ -6,7 +6,17 @@
  * the executor, which owns those parsers.
  */
 import type { ScalarExpr } from "../ir/ir.js";
-import { INT16_MAX, INT16_MIN, INT32_MAX, INT32_MIN, INT64_MAX, INT64_MIN } from "../types.js";
+import { PlanningError } from "./errors.js";
+import {
+  INT16_MAX,
+  INT16_MIN,
+  INT32_MAX,
+  INT32_MIN,
+  INT64_MAX,
+  INT64_MIN,
+  numericInput,
+  type NumericValue,
+} from "../types.js";
 import type { PhysicalType } from "../types.js";
 import { allocateValidity } from "../vector/validity.js";
 import { allocateData, type FlatVector, type Int64Values } from "../vector/vector.js";
@@ -112,6 +122,24 @@ export function decimalLiteral(
   };
 }
 
+/** NUMERIC's NaN, Infinity or -Infinity (an unconstrained numeric's constant). */
+export function numericSpecialLiteral(
+  special: "NaN" | "Infinity" | "-Infinity",
+  type: PhysicalType = { kind: "decimal", precision: null, scale: null },
+): ScalarExpr {
+  return {
+    op: "literal",
+    type,
+    value: flat(type, {
+      layout: "decimal",
+      scale: 0,
+      scales: null,
+      coefficients: int64Values(0n),
+      specials: Uint8Array.of(special === "NaN" ? 1 : special === "Infinity" ? 2 : 3),
+    }),
+  };
+}
+
 export function textLiteral(value: string, type: PhysicalType = { kind: "text" }): ScalarExpr {
   const bytes = encoder.encode(value);
   return {
@@ -137,21 +165,13 @@ export function timestampLiteral(micros: bigint, zoned: boolean): ScalarExpr {
   };
 }
 
-/** Exact decimal text (`-12.50`, `1e3`, `.5`) as coefficient and display scale, or null. */
-export function parseDecimalText(text: string): { coefficient: bigint; scale: number } | null {
-  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/u.exec(text.trim());
-  if (match === null) return null;
-  const [, sign = "", whole = "", fraction = "", exponentText] = match;
-  if (whole === "" && fraction === "") return null;
-  const exponent = exponentText === undefined ? 0 : Number(exponentText);
-  let digits = `${whole}${fraction}`.replace(/^0+(?=\d)/u, "");
-  let scale = fraction.length - exponent;
-  if (scale < 0) {
-    digits += "0".repeat(-scale);
-    scale = 0;
-  }
-  const coefficient = BigInt(digits === "" ? "0" : digits);
-  return { coefficient: sign === "-" ? -coefficient : coefficient, scale };
+/** Exact decimal text (`-12.50`, `1e3`, `.5`) as coefficient and display scale, or null for
+ * text numeric_in refuses or one of its specials; 22003 past NUMERIC's range (types.ts
+ * `numericInput`). */
+export function parseDecimalText(text: string): NumericValue | null {
+  const value = numericInput(text);
+  if (value === "22003") throw new PlanningError("value overflows numeric format", "22003");
+  return typeof value === "object" ? value : null;
 }
 
 /** The value of an integer-typed literal, or null for NULL or a non-integer literal. */

@@ -1,0 +1,1675 @@
+{
+  "recorded": "PostgreSQL 18.3 (embedded-postgres binaries), recorded by L-P on 2026-12-02 through node-postgres's extended protocol: parameters are sent as text (a JS number or boolean as its String form), values are PostgreSQL's text output, types are the result columns' type names.",
+  "cases": [
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["v5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"v5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["5"],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [" 7 "],
+      "rows": [["7"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["+8"],
+      "rows": [["8"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [""],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [1099511627776],
+      "code": "22003",
+      "message": "value \"1099511627776\" is out of range for type integer"
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["99999999999"],
+      "code": "22003",
+      "message": "value \"99999999999\" is out of range for type integer"
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [1.5],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1.5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1.5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1.5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [true],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"true\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [-7],
+      "rows": [["-7"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["v5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \"v5\""
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["9223372036854775808"],
+      "code": "22003",
+      "message": "value \"9223372036854775808\" is out of range for type bigint"
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["-9223372036854775808"],
+      "rows": [["-9223372036854775808"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": [70000],
+      "code": "22003",
+      "message": "value \"70000\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["-32768"],
+      "rows": [["-32768"]],
+      "types": ["smallint"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["abc"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"abc\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["12.50"],
+      "rows": [["12.50"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [true],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"true\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e200000"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric(3,1) AS x",
+      "params": ["123.4"],
+      "code": "22003",
+      "message": "numeric field overflow"
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT $1",
+      "params": ["2"],
+      "rows": [["1"], ["2"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT $1",
+      "params": ["x"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \"x\""
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (1), (2), (3)) v(x) ORDER BY x LIMIT $1",
+      "params": [1099511627776],
+      "rows": [["1"], ["2"], ["3"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1.5"],
+      "rows": [["1.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["abc"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"abc\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["abc"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"abc\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [" 1.5e3 "],
+      "rows": [["1500"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["NaN"],
+      "rows": [["NaN"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["-Infinity"],
+      "rows": [["-Infinity"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["inf"],
+      "rows": [["Infinity"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1e400"],
+      "code": "22003",
+      "message": "\"1e400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1e-400"],
+      "code": "22003",
+      "message": "\"1e-400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [true],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"true\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [2.5],
+      "rows": [["2.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [""],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1e39"],
+      "code": "22003",
+      "message": "\"1e39\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [1e39],
+      "code": "22003",
+      "message": "\"1e+39\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1e-50"],
+      "code": "22003",
+      "message": "\"1e-50\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0.1"],
+      "rows": [["0.1"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [-0.5],
+      "rows": [["-0.5"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["123456789012345678901234567890"],
+      "code": "22003",
+      "message": "value \"123456789012345678901234567890\" is out of range for type integer"
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["00000000000000000000042"],
+      "rows": [["42"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": [" -0009223372036854775807 "],
+      "rows": [["-9223372036854775807"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT 1.5::real + 1 AS x",
+      "params": [],
+      "rows": [["2.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 1 + 1.5::real AS x",
+      "params": [],
+      "rows": [["2.5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 1 AS x",
+      "params": [],
+      "rows": [["1.1000000014901161"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real - 1::bigint AS x",
+      "params": [],
+      "rows": [["-0.8999999985098839"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real * 3::smallint AS x",
+      "params": [],
+      "rows": [["0.30000000447034836"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 3 / 0.1::real AS x",
+      "params": [],
+      "rows": [["29.99999955296517"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 0.2 AS x",
+      "params": [],
+      "rows": [["0.30000000149011613"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 0.2::real AS x",
+      "params": [],
+      "rows": [["0.3"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT 0.1::real + 0.2::float8 AS x",
+      "params": [],
+      "rows": [["0.30000000149011613"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT 1::real / 0 AS x",
+      "params": [],
+      "code": "22012",
+      "message": "division by zero"
+    },
+    {
+      "sql": "SELECT 3.4e38::real * 10 AS x",
+      "params": [],
+      "rows": [["3.399999952144364e+39"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $2::int AS x",
+      "params": [1, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $2::int AS x",
+      "params": [null, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $1::int + $3::int AS x",
+      "params": [1, 2, 3],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $2"
+    },
+    {
+      "sql": "SELECT $3::int AS x",
+      "params": [1, 2, 3],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $1 AS x",
+      "params": ["t"],
+      "rows": [["t"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::int AS x, $2::int AS y",
+      "params": [1, 2],
+      "rows": [["1", "2"]],
+      "types": ["integer", "integer"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [-2],
+      "rows": [["-2"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [1.5],
+      "rows": [["1.5"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [1e21],
+      "rows": [["1e+21"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text AS x",
+      "params": [true],
+      "rows": [["true"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1 AS x",
+      "params": [7],
+      "rows": [["7"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::text || 'a' AS x",
+      "params": [12],
+      "rows": [["12a"]],
+      "types": ["text"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0x1F"],
+      "rows": [["31"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["-0X_1f"],
+      "rows": [["-31"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0o17"],
+      "rows": [["15"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0b101"],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0b102"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"0b102\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["0x"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"0x\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1_000"],
+      "rows": [["1000"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["_1"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"_1\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1__0"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1__0\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["1_"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"1_\""
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["-27529118041609.88"],
+      "code": "22003",
+      "message": "value \"-27529118041609.88\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["32769x"],
+      "code": "22P02",
+      "message": "invalid input syntax for type smallint: \"32769x\""
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["327690x"],
+      "code": "22003",
+      "message": "value \"327690x\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["0x7FFF_FFFF_FFFF_FFFF"],
+      "rows": [["9223372036854775807"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["-0x8000000000000000"],
+      "rows": [["-9223372036854775808"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["0x8000000000000000"],
+      "code": "22003",
+      "message": "value \"0x8000000000000000\" is out of range for type bigint"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["0x1F"],
+      "rows": [["31"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-0o17"],
+      "rows": [["-15"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1_000.000_5"],
+      "rows": [["1000.0005"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1._5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"1._5\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1_000e1_0"],
+      "rows": [["10000000000000"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["inf"],
+      "rows": [["Infinity"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-INF"],
+      "rows": [["-Infinity"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-NaN"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"-NaN\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [" nan "],
+      "rows": [["NaN"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1.8p1"],
+      "rows": [["3"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1F"],
+      "rows": [["31"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1_000"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"1_000\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [" 1e400 "],
+      "code": "22003",
+      "message": "\"1e400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["1e400x"],
+      "code": "22003",
+      "message": "\"1e400\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-inf"],
+      "rows": [["-Infinity"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT '0x1F'::int AS x",
+      "params": [],
+      "rows": [["31"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT '1_000'::bigint AS x",
+      "params": [],
+      "rows": [["1000"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT '-27529118041609.88'::smallint AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value \"-27529118041609.88\" is out of range for type smallint"
+    },
+    {
+      "sql": "SELECT '1_000.5'::numeric AS x",
+      "params": [],
+      "rows": [["1000.5"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '0x1F'::numeric AS x",
+      "params": [],
+      "rows": [["31"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT 'abc'::numeric AS x",
+      "params": [],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"abc\""
+    },
+    {
+      "sql": "SELECT $2::int + $4::int AS x",
+      "params": [1, 2, 3, 4],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "WITH c AS (SELECT $1 AS v) SELECT 1 AS x",
+      "params": ["v"],
+      "rows": [["1"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT x FROM (SELECT 1 AS x, $1 AS unused) s",
+      "params": ["v"],
+      "rows": [["1"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "WITH c AS (SELECT 1 AS x, $1 AS y) SELECT x FROM c",
+      "params": ["v"],
+      "rows": [["1"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT x FROM (SELECT 1 AS x, $2 AS unused) s",
+      "params": ["a", "b"],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "WITH c AS (SELECT $2 AS v) SELECT 1 AS x",
+      "params": ["a", "b"],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1.1000000834465026855468750000000000000000000000000000"],
+      "rows": [["1.1000001"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1.1000000834465026855468750000000000000000000000000000000001"],
+      "rows": [["1.1000001"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1.1000000834465026855468749999999999999999999999999999999999"],
+      "rows": [["1.1"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [1.1000000834465027],
+      "rows": [["1.1000001"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-123456.699218750000000000000000000000000000"],
+      "rows": [["-123456.7"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-123456.699218749999999999999999999999999999999999"],
+      "rows": [["-123456.695"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-123456.699218750000000000000000000000000000000001"],
+      "rows": [["-123456.7"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [-123456.69921875],
+      "rows": [["-123456.7"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        "0.0000000000000000000000000000000000000000300010994719621710799415885134454594126447680446052644154329534239384821847629325475281802937388420104980468750000000000000000000000000000000000000"
+      ],
+      "rows": [["3.0002e-41"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        "0.0000000000000000000000000000000000000000300010994719621710799415885134454594126447680446052644154329534239384821847629325475281802937388420104980468750000000000000000000000000000000000000000001"
+      ],
+      "rows": [["3.0002e-41"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        "0.0000000000000000000000000000000000000000300010994719621710799415885134454594126447680446052644154329534239384821847629325475281802937388420104980468749999999999999999999999999999999999999999999"
+      ],
+      "rows": [["3e-41"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [3.000109947196217e-41],
+      "rows": [["3e-41"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["7000000558679445894622762500096"],
+      "rows": [["7.000001e+30"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["7000000558679445894622762500096.000001"],
+      "rows": [["7.000001e+30"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["7000000558679445894622762500095.999999"],
+      "rows": [["7e+30"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [7.000000558679446e30],
+      "rows": [["7.000001e+30"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["16777217.000000001"],
+      "rows": [["1.6777218e+07"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-16777217.000000001"],
+      "rows": [["-1.6777218e+07"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["16777217"],
+      "rows": [["1.6777216e+07"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["16777217.0000000000000000000000001e0"],
+      "rows": [["1.6777218e+07"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1.0000000596046448"],
+      "rows": [["1.0000001"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["1.0000000596046447"],
+      "rows": [["1"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["3.4028235677973366e38"],
+      "rows": [["3.4028235e+38"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["3.4028235677973367e38"],
+      "code": "22003",
+      "message": "\"3.4028235677973367e38\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-3.4028235677973366e38"],
+      "rows": [["-3.4028235e+38"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["3.4028236e38"],
+      "code": "22003",
+      "message": "\"3.4028236e38\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.000001p0"],
+      "rows": [["1"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.0000010000000001p0"],
+      "rows": [["1.0000001"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.fffffefp127"],
+      "rows": [["3.4028235e+38"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.ffffffp127"],
+      "code": "22003",
+      "message": "\"0x1.ffffffp127\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x0.000001p-126"],
+      "code": "22003",
+      "message": "\"0x0.000001p-126\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x0.0000008p-126"],
+      "code": "22003",
+      "message": "\"0x0.0000008p-126\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1p-149"],
+      "rows": [["1e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.0000001p-150"],
+      "rows": [["1e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.8p-149"],
+      "rows": [["3e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["0x1.4p-148"],
+      "rows": [["3e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-7.1e-46"],
+      "rows": [["-1e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["7.1e-46"],
+      "rows": [["1e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-7.006492321624085e-46"],
+      "code": "22003",
+      "message": "\"-7.006492321624085e-46\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-2.1019477e-45"],
+      "rows": [["-3e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["-2.1019476e-45"],
+      "rows": [["-1e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["2.1019477e-45"],
+      "rows": [["3e-45"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [1.0000000596046448],
+      "rows": [["1.0000001"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [3.4028235677973366e38],
+      "rows": [["3.4028235e+38"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT x FROM (VALUES (16777216::real), (16777218::real)) v(x) WHERE x = $1",
+      "params": ["16777217.000000001"],
+      "rows": [["1.6777218e+07"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [
+        "0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffp-2200"
+      ],
+      "rows": [["9.332636185032189e-302"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [
+        "0x1000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000p-1200"
+      ],
+      "rows": [["1"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1.00000000000008p0"],
+      "rows": [["1"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1.000000000000080000001p0"],
+      "rows": [["1.0000000000000002"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1p-1075"],
+      "code": "22003",
+      "message": "\"0x1p-1075\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1.0000001p-1075"],
+      "rows": [["5e-324"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1p-99999999999"],
+      "code": "22003",
+      "message": "\"0x1p-99999999999\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["0x1p99999999999"],
+      "code": "22003",
+      "message": "\"0x1p99999999999\" is out of range for type double precision"
+    },
+    {
+      "sql": "SELECT '1e-65536'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '5e-65537'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '1e-16384'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '1e1073741823'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '1e1073741824'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '1e-1073741823'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '1e131072'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '0e200000'::numeric AS x",
+      "params": [],
+      "rows": [["0"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '-0e999999'::numeric AS x",
+      "params": [],
+      "rows": [["0"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '0e1073741823'::numeric AS x",
+      "params": [],
+      "rows": [["0"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '0e1073741824'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '0e-1073741824'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '0e-20000'::numeric AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '0.0e-16382'::numeric AS x",
+      "params": [],
+      "rows": [
+        [
+          "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+        ]
+      ],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '1_0e1_0'::numeric AS x",
+      "params": [],
+      "rows": [["100000000000"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT '000001e131071x'::numeric AS x",
+      "params": [],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"000001e131071x\""
+    },
+    {
+      "sql": "SELECT '1e-16383'::numeric > 0 AS x",
+      "params": [],
+      "rows": [["t"]],
+      "types": ["boolean"]
+    },
+    {
+      "sql": "SELECT '1e131071'::numeric > 0 AS x",
+      "params": [],
+      "rows": [["t"]],
+      "types": ["boolean"]
+    },
+    {
+      "sql": "SELECT '0.00001e131076'::numeric > 0 AS x",
+      "params": [],
+      "rows": [["t"]],
+      "types": ["boolean"]
+    },
+    {
+      "sql": "SELECT '000001e131071'::numeric > 0 AS x",
+      "params": [],
+      "rows": [["t"]],
+      "types": ["boolean"]
+    },
+    {
+      "sql": "SELECT 1e-65536 AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT 1e-16384 AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT 1.5 + '1e-65536' AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '1e-65536'::numeric(5,2) AS x",
+      "params": [],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT '123.456'::numeric(5,2) AS x",
+      "params": [],
+      "rows": [["123.46"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT 'Infinity'::numeric(5,2) AS x",
+      "params": [],
+      "code": "22003",
+      "message": "numeric field overflow"
+    },
+    {
+      "sql": "SELECT 'NaN'::numeric(5,2) AS x",
+      "params": [],
+      "rows": [["NaN"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e-65536"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["5e-65537"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e-16384"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e1073741823"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e131072"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["0e200000"],
+      "rows": [["0"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["-0e999999"],
+      "rows": [["0"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["0e1073741823"],
+      "rows": [["0"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["0e-20000"],
+      "code": "22003",
+      "message": "value overflows numeric format"
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["1e1_0"],
+      "rows": [["10000000000"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["0xffffffffffffffffffff"],
+      "rows": [["1208925819614629174706175"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric > 0 AS x",
+      "params": ["1e131071"],
+      "rows": [["t"]],
+      "types": ["boolean"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [
+        {
+          "bigint": "5"
+        }
+      ],
+      "rows": [["5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        {
+          "bigint": "5"
+        }
+      ],
+      "rows": [["5"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [
+        {
+          "bigint": "-1180591620717411303424"
+        }
+      ],
+      "rows": [["-1.1805916207174113e+21"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        {
+          "bigint": "-1180591620717411303424"
+        }
+      ],
+      "rows": [["-1.1805916e+21"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        {
+          "bigint": "1361129467683753853853498429727072845824"
+        }
+      ],
+      "code": "22003",
+      "message": "\"1361129467683753853853498429727072845824\" is out of range for type real"
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [
+        {
+          "bigint": "16777217"
+        }
+      ],
+      "rows": [["1.6777216e+07"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [
+        {
+          "number": "NaN"
+        }
+      ],
+      "rows": [["NaN"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [
+        {
+          "number": "Infinity"
+        }
+      ],
+      "rows": [["Infinity"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [
+        {
+          "number": "-Infinity"
+        }
+      ],
+      "rows": [["-Infinity"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric(5,2) AS x",
+      "params": [
+        {
+          "number": "NaN"
+        }
+      ],
+      "rows": [["NaN"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric(5,2) AS x",
+      "params": [
+        {
+          "number": "Infinity"
+        }
+      ],
+      "code": "22003",
+      "message": "numeric field overflow"
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [
+        {
+          "number": "-Infinity"
+        }
+      ],
+      "rows": [["-Infinity"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["\t5\n"],
+      "rows": [["5"]],
+      "types": ["smallint"]
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["\u000b5\f"],
+      "rows": [["5"]],
+      "types": ["smallint"]
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["\r5 "],
+      "rows": [["5"]],
+      "types": ["smallint"]
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": [" 5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type smallint: \" 5\""
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["5　"],
+      "code": "22P02",
+      "message": "invalid input syntax for type smallint: \"5　\""
+    },
+    {
+      "sql": "SELECT $1::smallint AS x",
+      "params": ["﻿5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type smallint: \"﻿5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["\t5\n"],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["\u000b5\f"],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["\r5 "],
+      "rows": [["5"]],
+      "types": ["integer"]
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": [" 5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \" 5\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["5　"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"5　\""
+    },
+    {
+      "sql": "SELECT $1::int AS x",
+      "params": ["﻿5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type integer: \"﻿5\""
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["\t5\n"],
+      "rows": [["5"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["\u000b5\f"],
+      "rows": [["5"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["\r5 "],
+      "rows": [["5"]],
+      "types": ["bigint"]
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": [" 5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \" 5\""
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["5　"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \"5　\""
+    },
+    {
+      "sql": "SELECT $1::bigint AS x",
+      "params": ["﻿5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type bigint: \"﻿5\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["\t5\n"],
+      "rows": [["5"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["\u000b5\f"],
+      "rows": [["5"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["\r5 "],
+      "rows": [["5"]],
+      "types": ["numeric"]
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": [" 5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \" 5\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["5　"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"5　\""
+    },
+    {
+      "sql": "SELECT $1::numeric AS x",
+      "params": ["﻿5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type numeric: \"﻿5\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["\t5\n"],
+      "rows": [["5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["\u000b5\f"],
+      "rows": [["5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["\r5 "],
+      "rows": [["5"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": [" 5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \" 5\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["5　"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"5　\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["﻿5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"﻿5\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["\t5\n"],
+      "rows": [["5"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["\u000b5\f"],
+      "rows": [["5"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["\r5 "],
+      "rows": [["5"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": [" 5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \" 5\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["5　"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"5　\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["﻿5"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"﻿5\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["nan(K)"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"nan(K)\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["nan(K)"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"nan(K)\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["nan(ſ)"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"nan(ſ)\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["nan(ſ)"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"nan(ſ)\""
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["nan(K)"],
+      "rows": [["NaN"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["nan(K)"],
+      "rows": [["NaN"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["nan(abc_1)"],
+      "rows": [["NaN"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["nan(abc_1)"],
+      "rows": [["NaN"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["NAN(Ab)"],
+      "rows": [["NaN"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["NAN(Ab)"],
+      "rows": [["NaN"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["nan()"],
+      "rows": [["NaN"]],
+      "types": ["real"]
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["nan()"],
+      "rows": [["NaN"]],
+      "types": ["double precision"]
+    },
+    {
+      "sql": "SELECT $1::real AS x",
+      "params": ["nan(a-b)"],
+      "code": "22P02",
+      "message": "invalid input syntax for type real: \"nan(a-b)\""
+    },
+    {
+      "sql": "SELECT $1::float8 AS x",
+      "params": ["nan(a-b)"],
+      "code": "22P02",
+      "message": "invalid input syntax for type double precision: \"nan(a-b)\""
+    },
+    {
+      "sql": "SELECT $2::int AS x, '$1' AS y",
+      "params": [1, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $2::int AS x /* $1 */",
+      "params": [1, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $2::int AS x, $$ $1 $$ AS y",
+      "params": [1, 2],
+      "code": "42P18",
+      "message": "could not determine data type of parameter $1"
+    },
+    {
+      "sql": "SELECT $2::int AS x, '' || $1 AS y",
+      "params": ["a", 2],
+      "rows": [["2", "a"]],
+      "types": ["integer", "text"]
+    }
+  ]
+}

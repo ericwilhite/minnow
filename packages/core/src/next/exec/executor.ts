@@ -142,14 +142,14 @@ export { YIELD_INTERVAL_MS } from "./pipeline.js";
  * | Slot type          | Accepted                                                                 |
  * | ------------------ | ------------------------------------------------------------------------ |
  * | bool               | boolean                                                                  |
- * | int32 (16/32 bits) | integer `number` or `bigint` in range                                    |
- * | int64              | `bigint`, or a safe-integer `number` (an unsafe one was already rounded) |
- * | float64 / float32  | `number` (float32 rounds with `Math.fround`)                             |
- * | decimal            | exact text (`"12.50"`, `"NaN"`, `"Infinity"`), `bigint`, finite `number` (its shortest round-trip text) |
+ * | int32 (16/32 bits) | `bigint` or integer `number`; other text, numbers and booleans as their text, read by int2in/int4in |
+ * | int64              | `bigint`, a safe-integer `number` (an unsafe one was already rounded), or text, read by int8in |
+ * | float64 / float32  | `number`; text, `bigint` or boolean as its text, read by float8in/float4in (strtod/strtof: float32 rounds once) |
+ * | decimal            | text, read by numeric_in (`"12.50"`, `"NaN"`, `"0x1F"`), `bigint`, or `number` (its shortest round-trip text; NaN and ±Infinity too) |
  * | date               | PostgreSQL date text (`"2024-02-29"`, `"infinity"`)                      |
  * | time, interval     | PostgreSQL text                                                          |
  * | timestamp(tz)      | ISO or PostgreSQL text (µs exact), or `Date` (ms exact)                  |
- * | text, json         | `string` (JSONB is canonicalized)                                        |
+ * | text, json         | `string` (JSONB is canonicalized); a text slot also takes a `number`, `bigint` or boolean as its text |
  * | bytes              | `Uint8Array`                                                             |
  * | uuid               | `string`, any case                                                       |
  * | enum               | `string`: one of its labels                                              |
