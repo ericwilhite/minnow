@@ -850,7 +850,18 @@ export async function runPoint(
 ): Promise<CellRecord[]> {
   const records: CellRecord[] = [];
   for (const engine of engines) {
-    const run: PointRun = { ctx, engine, include, records };
+    // A targeted next/ cross-tab run still needs SQLite's warm read for its comparison.
+    const withReference = engine === "sqlite" && ctx.browser.options.minnowVariant !== "legacy";
+    const run: PointRun = {
+      ctx,
+      engine,
+      include: (cell) =>
+        include(cell) ||
+        (withReference &&
+          cell === POINT_REFERENCE_CELL.pk_read_cross_tab &&
+          include("pk_read_cross_tab")),
+      records,
+    };
     await pointEngine(run);
   }
   return records;
@@ -858,6 +869,7 @@ export async function runPoint(
 
 async function pointEngine(run: PointRun): Promise<void> {
   const { ctx, engine, include } = run;
+  const next = engine === "minnow" && ctx.browser.options.minnowVariant !== "legacy";
   const warmBatches = Math.max(ctx.warm, 5) + 2;
   const durability = (config: Record<string, unknown>): string => durabilityOf(engine, config);
   const readCells: PointCellName[] = [
@@ -900,8 +912,11 @@ async function pointEngine(run: PointRun): Promise<void> {
         ctx.log(
           `${engine} point: pt_uuid loaded (${String(POINT_UUID_ROWS)} rows) in ${(uuid.value.totalMs / 1000).toFixed(1)} s`,
         );
-        const idle = await settleAfterLoad(ctx, page, engine, 180_000);
-        ctx.log(`${engine} point: maintenance settled ${String(idle)} ms after the loads`);
+        if (next) ctx.log("minnow point: next/ does not expose maintenance state");
+        else {
+          const idle = await settleAfterLoad(ctx, page, engine, 180_000);
+          ctx.log(`${engine} point: maintenance settled ${String(idle)} ms after the loads`);
+        }
         return undefined;
       },
     );
@@ -1015,8 +1030,8 @@ async function pointEngine(run: PointRun): Promise<void> {
     include("pk_read_warm_uuid")
   ) {
     const outcome = await withEngine(run, strictOpen(engine, POINT_DB), async (page, opened) => {
-      // Reads are timed on a settled store, not against maintenance the open started.
-      await settleAfterLoad(ctx, page, engine, 180_000);
+      // Rebuild reads are diagnostic: renderer idleness would not prove maintenance has settled.
+      if (!next) await settleAfterLoad(ctx, page, engine, 180_000);
       if (include("pk_read_warm_int")) {
         await measurePoint(run, page, "pk_read_warm_int", opened, durability(opened.config), () =>
           page.call(
@@ -1139,46 +1154,40 @@ async function pointEngine(run: PointRun): Promise<void> {
 
   // 6. Cross-tab: one page holds the store; a second page's reads go through it.
   if (include("pk_read_cross_tab") && engine === "minnow") {
+    const open = strictOpen(engine, POINT_DB, next ? { sharedOwner: true } : {});
     const holder = await ctx.browser.openPage();
     try {
-      const held = await attempt(
-        () => holder.call("open", strictOpen(engine, POINT_DB), 600_000),
-        "open holder",
-      );
+      const held = await attempt(() => holder.call("open", open, 600_000), "open holder");
       if (!held.ok) pointFailure(run, "pk_read_cross_tab", held.failure);
       else {
-        await settleAfterLoad(ctx, holder, engine, 180_000);
+        if (!next) await settleAfterLoad(ctx, holder, engine, 180_000);
         await holder.call(
           "pointRead",
           { table: "pt_int", rows: POINT_ROWS, seed: 13, batches: 1, perBatch: 50 },
           300_000,
         );
-        const outcome = await withEngine(
-          run,
-          strictOpen(engine, POINT_DB),
-          async (page, opened) => {
-            await measurePoint(
-              run,
-              page,
-              "pk_read_cross_tab",
-              opened,
-              durability(opened.config),
-              () =>
-                page.call(
-                  "pointRead",
-                  {
-                    table: "pt_int",
-                    rows: POINT_ROWS,
-                    seed: 14,
-                    batches: warmBatches,
-                    perBatch: 200,
-                  },
-                  600_000,
-                ),
-            );
-            return undefined;
-          },
-        );
+        const outcome = await withEngine(run, open, async (page, opened) => {
+          await measurePoint(
+            run,
+            page,
+            "pk_read_cross_tab",
+            opened,
+            durability(opened.config),
+            () =>
+              page.call(
+                "pointRead",
+                {
+                  table: "pt_int",
+                  rows: POINT_ROWS,
+                  seed: 14,
+                  batches: warmBatches,
+                  perBatch: 200,
+                },
+                600_000,
+              ),
+          );
+          return undefined;
+        });
         if (outcome !== undefined) pointFailure(run, "pk_read_cross_tab", outcome);
         await holder.call("close", undefined, 120_000).catch(() => undefined);
       }

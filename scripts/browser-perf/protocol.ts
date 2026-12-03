@@ -34,6 +34,8 @@ export interface OpenRequest {
   };
   /** Minnow worker connections to open in this page; one leads, the rest follow. */
   readonly connections?: number;
+  /** Attach next/ through its real port broker even with only one client in this page. */
+  readonly sharedOwner?: boolean;
   readonly duckdbMemoryLimitBytes?: number;
   readonly sqlitePragmas?: SqlitePragmaSet;
   /** Delete the database first, so a load starts empty. */

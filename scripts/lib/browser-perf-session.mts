@@ -74,6 +74,7 @@ export async function buildPage(outDirectory: string): Promise<void> {
       "minnow-worker": path.join(pageSources, "minnow-worker.ts"),
       // The 1.0 rebuild's owner worker, bundled from source: next/ has no package export yet.
       "next-worker": path.join(pageSources, "next-worker.ts"),
+      "next-broker": path.join(pageSources, "next-broker.ts"),
       "sqlite-worker": path.join(pageSources, "sqlite-worker.ts"),
     },
     outdir: outDirectory,

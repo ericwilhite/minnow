@@ -151,8 +151,11 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
 it("includes the default governor cap in the next workload but preserves explicit and legacy caps", () => {
   const lookup = "W500/lookup_point_pk";
   const spill = "W1M/spill_group_1m@64MiB";
+  const point = "point/pk_read_cross_tab";
   expect(browserWorkload(lookup, "next-idb")).not.toBe(browserWorkload(lookup));
   expect(browserWorkload(spill, "next-idb")).toBe(browserWorkload(spill));
+  expect(browserWorkload(point, "next-idb")).not.toBe(browserWorkload(point));
+  expect(browserWorkload(point, "next-idb")).toBe(browserWorkload(point, "next-opfs"));
 });
 
 it("does not judge or calibrate an unexecuted or unverified analytics cell", () => {

@@ -1537,6 +1537,7 @@ npm run benchmark:browser -- --suite=point
 npm run benchmark:browser -- --suite=analytics --scale=W1M --only=scan_proj3_agg,agg_numeric_sum
 npm run benchmark:browser -- --suite=analytics --scale=large         # W5M and S5, hours
 npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 rebuild on OPFS
+npm run benchmark:browser -- --suite=point --minnow=next-idb          # rebuild point timings on IndexedDB
 ```
 
 | Option                                 | Effect                                                                                                                                                                                                                             |
@@ -1613,8 +1614,13 @@ now:
 - Its client's batch insert is not wired yet, so a load is parameterized multi-row `INSERT`
   statements (at most 4,096 parameters each), one transaction per 50,000 rows. Its load times
   measure that path, not the columnar batch load 0.x uses.
-- The point suite does not run on it yet: a rebuild variant runs the analytics suite by default,
-  and `--suite=point` or `--suite=all` with it is an error.
+- A rebuild variant defaults to analytics. `--suite=point` or `--suite=all` adds the 11 supported
+  point cells. Concurrent inserts and the cross-tab read use the rebuild's SharedWorker port
+  broker to reach one owner. `pk_read_compacted` and `pk_read_after_2k_writes` are legacy-only:
+  both require explicit table compaction. Naming either with `--only` on a rebuild variant is an
+  error. The rebuild's point-read timings are diagnostic; the lane does not judge them against
+  the point targets until it can verify both maintained and write-fragmented storage states.
+  Renderer idleness does not establish either state.
 
 **Storage microbench.** The nightly run also records `npm run benchmark:storage`: the rebuild
 core's storage layer (`packages/core/src/next/storage`, not yet shipped) on OPFS and on IndexedDB in
