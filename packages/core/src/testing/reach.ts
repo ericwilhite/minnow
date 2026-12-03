@@ -14317,6 +14317,149 @@ export const EXPRESSION_BOUND_CENSUS_REACH = [
 ] as const;
 
 /**
+ * Writes waiting behind another connection's DDL (next/testing/plan-stale-wait-pglite.test-support.ts,
+ * run by plan-stale-wait-pglite.test.ts and -2).
+ */
+/**
+ * Every history next/ answers is some serial order of what it acknowledged
+ * (next/testing/plan-stale-wait-serial.test.ts, #69 r8 review).
+ */
+export const PLAN_STALE_SERIAL_REACH = [
+  "A acts after a waiter arrived",
+  "a waiter served beside A's replacement of t and its trigger",
+  "a foreign-key CREATE beside A's DROP of its table",
+  "three or more acknowledged statements",
+  "a waiter served beside a cancelled one",
+  // #69 r9 review finding 9: the fourth waiter the generator promised.
+  "four waiters",
+  // #69 r9 review P1 1.
+  "a conditional CREATE … AS served beside A's change of its source and name",
+  // #69 r10 review P1 1 and 2, and answers compared by outcome.
+  "a prepared waiter refused across its replaced enum",
+  "a prepared waiter served across a replaced table whose result type stays",
+  "a conditional creator served beside A's later creation of its name",
+  "a conditional creator refused in the race PostgreSQL refuses",
+  "a refused waiter matched by its refusal in a serial order",
+  // #69 r11 review P1 and P2.
+  "a conditional creator refused in two waiters' race after A's ROLLBACK",
+  "a conditional creator served beside A's DROP IF EXISTS, then creation",
+] as const;
+
+/**
+ * Writers queued behind a waiting ALTER that is cancelled, decided again in one pass
+ * (next/testing/plan-stale-wait-reconsider.test.ts, #69 r15 review P1 1).
+ */
+export const PLAN_STALE_RECONSIDER_REACH = [
+  "1000 writers or more",
+  "two or more answered on reconsideration",
+  "300 or more answered on reconsideration",
+  "an ALTER kept waiting",
+  "a writer kept behind a kept ALTER",
+  "an INSERT run on reconsideration",
+] as const;
+
+/**
+ * The writer turn's fairness property (next/testing/writer-turn-fairness.test.ts, #69 r9 review
+ * P1 2): a waiting write and unrelated writes arriving before and after its blocker ends.
+ */
+export const WRITER_TURN_FAIRNESS_REACH = [
+  "writers queued while the holder was open",
+  "no writer queued before the holder ended",
+  "the holder committed",
+  "the holder rolled back",
+  "a waiting schema change",
+] as const;
+
+export const PLAN_STALE_WAIT_REACH = [
+  // #69 r9 review P1 1: next/ runs on its turn, after the holder, a waiter PostgreSQL ran before.
+  "a waiter PostgreSQL ran before the holder, run after it",
+  "served",
+  "unprepared",
+  "prepared",
+  "parameters",
+  "returning computed",
+  "returning star",
+  "planned after the turn, served",
+  "planned after the turn, refused",
+  "re-planned, refused",
+  "prepared result shape refused",
+  "prepared parameter type kept",
+  "result shape changed, unprepared",
+  "table recreated",
+  "column renamed",
+  "column dropped",
+  "trigger added",
+  "trigger dropped",
+  "three waiters",
+  "cancelled while waiting",
+  "rolled back",
+  "answered at once",
+  "DDL planned on its turn",
+  "DDL after an earlier waiter's write",
+  // #69 r5: DDL whose answer depends on where PostgreSQL locks (the r4 review's N, E shapes).
+  "a name taken, answered at once",
+  "a name A drops and creates again",
+  "CREATE INDEX on a table A did not change",
+  "CREATE INDEX on a table A changed, planned on its turn",
+  "DROP COLUMN beside A's drop of a dependent object",
+  // #69 r7: names resolved at arrival, locks by mode, the holder in begin()'s merge stall. Each
+  // is credited only from what next/ was seen to do (its phase and answer), for that object.
+  "DROP TRIGGER of A's uncommitted trigger, answered at once",
+  "DROP TRIGGER waiting for A's lock on t",
+  "a CREATE served after an earlier waiter's DROP of its name",
+  "holder in begin's merge stall",
+  "stalled holder cancelled at once",
+  "a write PostgreSQL runs at once waits for the turn",
+  "a name another writer created first (23505)",
+  // #69 r11 review P2: a foreign-key check's FOR KEY SHARE behind A's row lock.
+  "a foreign-key check behind A's FOR UPDATE, after a DELETE queued ahead of it",
+  "a foreign-key check PostgreSQL runs at once beside A's FOR KEY SHARE",
+  "IF EXISTS of a name A created, skipped at once",
+  "IF NOT EXISTS of a name A drops, skipped at once",
+  // #69 r13 review P2s: row locks a generated key, a waiter's trigger or action, or a parent's
+  // foreign key reaches, each behind a write queued ahead of it.
+  "a foreign-key check behind A's change of a generated unique column",
+  "a waiter's trigger write of row 1 behind A's row lock",
+  "a parent DELETE's NO ACTION check behind A's lock of a child row",
+  "a parent DELETE's cascade behind A's lock of a child row",
+  "a foreign-key check behind A's action on a unique child column",
+  // #69 r14 review P2: A holds the child row a waiting parent DELETE reaches, or another one; a
+  // child INSERT behind it. R5: a cascade behind A's FOR KEY SHARE of the child row.
+  "a child INSERT behind a parent DELETE waiting for A's lock of its child row",
+  "a child INSERT after a parent DELETE PostgreSQL runs at once beside A's lock of another child row",
+  "a parent DELETE's cascade behind A's FOR KEY SHARE of a child row",
+  // #69 r15 review P1 2: A holds another row of t; a child INSERT under row 1, or an INSERT of key
+  // 1 again, behind a DELETE of row 1 PostgreSQL ran at once.
+  "a child INSERT behind a DELETE of its parent beside A's hold of another row",
+  "an INSERT of a deleted key behind its DELETE beside A's hold of another row",
+  // #69 r16 (ROW_LOCKS_BY_TABLE, main's answer): a child INSERT behind a DELETE of its parent that
+  // waits for A's FOR NO KEY UPDATE, FOR SHARE or FOR KEY SHARE of it.
+  "a foreign-key check behind a DELETE waiting for A's weaker lock of its row",
+] as const;
+
+/**
+ * The plan-stale-wait campaign's pairs beside A's lock of row 1 (its `rowLockArms`), each needed
+ * at least three times per seed and credited from generated histories only, never from `PINNED`
+ * (#69 r17 review P2: the predicate-scan pair was reached by a pin alone).
+ */
+export const PLAN_STALE_WAIT_ARMS_REACH = [
+  // #69 r16 review P1: a write PostgreSQL runs at once beside a waiting write whose scan its rows
+  // would reach (by predicate, or a subquery of t2), or that copies the row it changes.
+  "a write into a waiting predicate scan's range, served",
+  "a write of t2 beside a waiting subquery read of it, served",
+  "a copy of row 1 behind a waiting write of it, served",
+  // #69 r17 review P1 1: a creator of u PostgreSQL runs at once, behind a waiting write, then a
+  // statement naming u; a read of u before its creator was acknowledged, and u's rows after.
+  "a creator of u PostgreSQL runs at once, behind a waiting write, served",
+  "a statement naming u behind a creator PostgreSQL ran at once, served",
+  "a read of u before its creator was acknowledged (42P01)",
+  "u's rows read after its creator was acknowledged",
+  // #69 r17 review P1 2: a trigger body reading row 1, behind a waiting write of it.
+  "a trigger body's read of row 1 behind a waiting write of it, served",
+  "a granted creator and a later catalog waiter contend for the same name",
+] as const;
+
+/**
  * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
  * waits for its rows, with a request queued behind it.
  */

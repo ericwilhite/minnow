@@ -18,7 +18,7 @@ import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
 import { samePhysicalType } from "../types.js";
 import { ParameterTypes } from "./coerce.js";
-import { descriptorOf, lowerDdl, tableInput } from "./ddl.js";
+import { descriptorOf, lowerDdl, relationExists, tableInput } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
@@ -359,10 +359,6 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
     }
     case "create-view": {
       const before = context.catalog.views.find((view) => view.name === statement.view);
-      if (before !== undefined && statement.orReplace !== true)
-        throw new PlanningError(`relation "${statement.view}" already exists`, "42P07");
-      if (context.catalog.tableByName(statement.view) !== undefined)
-        throw new PlanningError(`relation "${statement.view}" already exists`, "42P07");
       const parsed = captureCatalogDeclarations(() => parseQuery(statement.sql));
       const dependencies: CatalogDependency[] = [];
       const seen = new Set<object>();
@@ -415,6 +411,18 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
       plan.builder.catalogDeclarations = bindDeclarations;
       const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
+      // The name is checked once the query is analysed, as PostgreSQL's DefineView analyses it
+      // before DefineVirtualRelation creates the relation (#69 r5: a missing table is 42P01 even
+      // when the name is taken). Any relation of the name: a table, an index or a sequence too
+      // (an index's name was free for a view).
+      if (before !== undefined && statement.orReplace !== true)
+        throw new PlanningError(`relation "${statement.view}" already exists`, "42P07");
+      if (before === undefined && relationExists(context.catalog, statement.view))
+        // OR REPLACE of another kind of relation: PostgreSQL's DefineVirtualRelation finds it and
+        // refuses to replace it (42809); without OR REPLACE the name is taken (42P07).
+        throw statement.orReplace === true
+          ? new PlanningError(`"${statement.view}" is not a view`, "42809")
+          : new PlanningError(`relation "${statement.view}" already exists`, "42P07");
       const addDependency = (kind: "sequence" | "type", objectId: number) => {
         if (!dependencies.some((dep) => dep.kind === kind && dep.objectId === objectId))
           dependencies.push({ kind, objectId, columnIds: [] });
@@ -562,13 +570,23 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
     }
     case "create-table-as": {
-      if (context.catalog.tableByName(statement.table) !== undefined) {
+      // The query is analysed first, as PostgreSQL's parse analysis precedes ExecCreateTableAs's
+      // name check (CreateTableAsRelExists): a missing source is 42P01 even when the name is
+      // taken (#69 r5).
+      // Its placeholders are the statement's (the parser counts them there), typed by the query
+      // and bound to its follow-up INSERT (#69 r10 review P3: counted on the query, none, so
+      // `CAST($1 AS integer)` was 42P02).
+      const plan = planning(placeholderCount(statement), context, text);
+      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
+      const parameters = plan.state.parameters.settled();
+      // Any relation of the name, as CREATE TABLE (#69 r5: an index's name was free, and a
+      // view's failed untyped when the catalog applied it).
+      if (relationExists(context.catalog, statement.table)) {
+        // Any relation of the name (CreateTableAsRelExists checks the namespace, not the kind).
         if (statement.ifNotExists === true)
-          return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };
+          return { ...base, kind: "ddl", parameters, change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
-      const plan = planning(placeholderCount(statement.query), context, text);
-      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
       const columns = block.columns.map((column) => ({
         name: column.name,
         type: column.type,
@@ -598,7 +616,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       return {
         ...base,
         kind: "ddl",
-        parameters: [],
+        parameters,
         change,
         rowLocking: noData ? "none" : rowLockIntent(plan.builder.rowLocking),
         followUp: noData
@@ -624,6 +642,21 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
   }
 }
 
+/**
+ * A relation named where a table or view is read or written that is an index: PostgreSQL finds it
+ * and refuses it (42809, "cannot open relation"), where next/'s name lookups see no table (42P01).
+ */
+function indexNamed(error: unknown, catalog: CatalogView): unknown {
+  if (!(error instanceof PlanningError) || error.sqlState !== "42P01") return error;
+  const name = /^relation "(.+)" does not exist$/u.exec(error.message)?.[1];
+  if (name === undefined || catalog.tableByName(name) !== undefined) return error;
+  if (!catalog.tables.some((table) => table.indexes.some((index) => index.name === name)))
+    return error;
+  return new PlanningError(`cannot open relation "${name}": it is an index`, "42809", {
+    cause: error,
+  });
+}
+
 export function createLowerer(): Lowerer {
   return {
     lower(text: string, context: LoweringContext): LoweredStatement {
@@ -631,7 +664,7 @@ export function createLowerer(): Lowerer {
       try {
         return lowerStatement(text, context);
       } catch (error) {
-        throw frontEndError(error);
+        throw indexNamed(frontEndError(error), context.catalog);
       }
     },
 

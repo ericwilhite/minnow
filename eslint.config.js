@@ -158,6 +158,8 @@ export default tseslint.config(
       "packages/core/browser-tests/next-storage-owner-reopen.spec.ts",
       // The same, to prove the aggregate keeps no reference to a pushed batch's buffers.
       "packages/core/src/next/exec/agg/fused.test.ts",
+      // The same, to measure what the lock bookkeeping's parse cache keeps of long statements.
+      "packages/core/src/next/testing/holder-lock-work.test.ts",
       // Bundles the built package with esbuild to prove the storage adapters tree-shake.
       "packages/core/src/tree-shaking.test.ts",
       // Bundles and imports a temporary minified client to check error identity across RPC.

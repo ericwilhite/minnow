@@ -83,6 +83,7 @@ import {
   PROTOCOL_VERSION,
   ProtocolError,
   type OwnerMessage,
+  type PreparedShape,
   type PreparedStatementKind,
   type Request,
   type StatementSummary,
@@ -128,6 +129,8 @@ export interface ClientResult {
   readonly dictionaries: StreamDictionaries;
   /** PREPARE's input types (not returned for ordinary statements). */
   readonly parameters?: readonly PhysicalType[];
+  /** PREPARE's input types' enum identities (`Prepared.parameterTypeIds`). */
+  readonly parameterTypeIds?: ReadonlyArray<number | null>;
   /** Structured administrative reply, including null/false/zero. */
   readonly value?: unknown;
   /** Decoded rows (test helper: bool, int32, int64, float64, text and dictionary text). */
@@ -292,7 +295,19 @@ export interface PreparedInfo {
   readonly id: number;
   readonly columns: readonly WireColumnMeta[];
   readonly parameters: readonly PhysicalType[];
+  /** `Prepared.parameterTypeIds`. */
+  readonly parameterTypeIds?: ReadonlyArray<number | null>;
   readonly catalogVersion: number;
+}
+/** What a prepared handle's fallback sends (protocol.ts `StatementRequest.preparedShape`). */
+export function preparedShape(info: PreparedInfo): PreparedShape {
+  return info.parameterTypeIds === undefined
+    ? { columns: info.columns, parameters: info.parameters }
+    : {
+        columns: info.columns,
+        parameters: info.parameters,
+        parameterTypeIds: info.parameterTypeIds,
+      };
 }
 export interface OrdinaryCursor {
   readonly seq: number;
@@ -346,7 +361,7 @@ function makeResult(
   frames: readonly FramePayload[],
   summary: StatementSummary,
   dictionaries: StreamDictionaries,
-  extra?: Pick<Partial<ClientResult>, "parameters" | "value">,
+  extra?: Pick<Partial<ClientResult>, "parameters" | "parameterTypeIds" | "value">,
 ): ClientResult {
   return {
     columns,
@@ -1000,6 +1015,9 @@ export class ProtocolClient {
         id,
         columns: result.columns,
         parameters: result.parameters ?? [],
+        ...(result.parameterTypeIds === undefined
+          ? {}
+          : { parameterTypeIds: result.parameterTypeIds }),
         catalogVersion: result.summary.catalogVersion,
       })),
     };
@@ -1149,6 +1167,7 @@ export class ProtocolClient {
       readonly frameRows?: number;
       readonly queryOnly?: boolean;
       readonly prepared?: number;
+      readonly preparedShape?: PreparedShape;
     } = {},
   ): OrdinaryCursor {
     const queue = new CursorQueue();
@@ -1158,6 +1177,7 @@ export class ProtocolClient {
         session: options.session ?? 0,
         text: sql,
         prepared: options.prepared ?? null,
+        ...(options.preparedShape === undefined ? {} : { preparedShape: options.preparedShape }),
         ...(options.queryOnly === undefined ? {} : { queryOnly: options.queryOnly }),
         knownColumnsVersion: -1,
         params,
@@ -1954,7 +1974,9 @@ export class ProtocolClient {
               catalogVersion: message.catalogVersion,
             },
             pending.dictionaries,
-            { parameters: message.parameters },
+            message.parameterTypeIds === undefined
+              ? { parameters: message.parameters }
+              : { parameters: message.parameters, parameterTypeIds: message.parameterTypeIds },
           ),
         );
         return;

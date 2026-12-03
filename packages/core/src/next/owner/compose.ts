@@ -1,3 +1,19 @@
+import { samePrepared } from "./engine.js";
+import {
+  arrivalDecision,
+  lockSet,
+  LockSetBuilder,
+  lockSteps,
+  RUN_AT_ONCE,
+  type ArrivalDecision,
+  type LockSet,
+  ownedNamesHold,
+  QueuedIndex,
+} from "./locks.js";
+import { relationExists } from "../lower/ddl.js";
+import { PlanningError } from "../lower/errors.js";
+import type { BeginOptions, HolderStatement, QueuedWriter } from "../access/write-path.js";
+import type { PhysicalType } from "../types.js";
 import { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
@@ -68,6 +84,7 @@ import {
 } from "../exec/executor.js";
 import { createExecutor } from "../exec/create.js";
 import { compileTableRules } from "../exec/rules.js";
+import { PlanShapeChangedError } from "../exec/errors.js";
 import { ResultChannel, type ResultFrame, type ResultStream } from "../exec/result.js";
 import type { ChunkReads } from "../exec/scan.js";
 import type { ExecutorCosts } from "../ir/costs.js";
@@ -177,6 +194,85 @@ type CachedPlan =
       readonly template: ParameterizedPlan;
       readonly planned: PlannedStatement;
     };
+/** An autocommit write's body: starts the statement on the transaction holding the writer turn. */
+type AutocommitBody = (
+  tx: WriteTransaction,
+  stream: DeferredStream,
+) => {
+  readonly executed: Promise<{
+    command: string;
+    rowCount: number | null;
+    counts: Record<string, number> | null;
+    tables: readonly number[];
+  }>;
+  readonly acknowledge: () => void;
+  readonly abort: (reason: unknown) => void;
+};
+
+type LoweredDdl = Extract<LoweredStatement, { kind: "ddl" }>;
+
+/** What a waiting write tells the writer queue (`BeginOptions`) of its arrival decision. */
+function beginFlags(
+  arrival: ArrivalDecision | undefined,
+): Pick<BeginOptions, "ranAtOnce" | "held" | "waits" | "creating"> {
+  return arrival === undefined || arrival.kind === "final"
+    ? {}
+    : {
+        ranAtOnce: arrival.ranAtOnce,
+        held: arrival.held === true,
+        waits: arrival.kind === "wait" && arrival.granted !== true,
+        creating: arrival.created,
+      };
+}
+
+/**
+ * A name an autocommit write creates, which another writer had already created, uncommitted, when
+ * it arrived (`ArrivalDecision.racing`), is taken once it holds the turn: PostgreSQL's insertion
+ * into its catalog's unique index waited for that writer and then failed (23505). A name that was
+ * free when it arrived is decided on its turn by its own plan (an IF NOT EXISTS skip, or 42P07): a
+ * writer ahead that created it later was not in that race (#69 r10 review P1 2: a conditional
+ * CREATE answered 23505, which neither serial order gives).
+ *
+ * `plan` is the write's analysis on its turn, and its errors come first: PostgreSQL analyses the
+ * statement (a view's or CREATE TABLE AS's query, an index's table and columns, a prepared
+ * statement's revalidation) before it inserts the relation (#69 r12: a CREATE VIEW u AS … FROM t,
+ * whose t a DROP run at once removed, answered 23505 where PostgreSQL answers 42P01). The planner
+ * checks the created name after that analysis (lower/create.ts, lower/ddl.ts), so its refusal of
+ * a racing name, taken (42P07) or of another kind (42809), is the race's 23505. So is a racing
+ * CREATE OR REPLACE VIEW's refusal of the view it found there for its columns (42P16):
+ * PostgreSQL never saw that writer's uncommitted view, and its insertion of a new one failed (#69
+ * r13 review P2). Not its refusal of a cycle through that view (42P17), which no racing CREATE
+ * reaches (#69 r14 review M2): its query would name a view depending on the uncommitted one, which
+ * is the holder's own and not visible to it (42P01 at once), or a committed view the holder
+ * replaces, whose lock it waits for first, and then it is no longer racing.
+ */
+function plannedOnTurn<T>(
+  arrival: ArrivalDecision | undefined,
+  catalog: CatalogView,
+  plan: () => T,
+): T {
+  let planned: T;
+  try {
+    planned = plan();
+  } catch (error) {
+    if (error instanceof PlanningError && ["42P07", "42809", "42P16"].includes(error.sqlState))
+      takenOnTurn(arrival, catalog);
+    throw error;
+  }
+  takenOnTurn(arrival, catalog);
+  return planned;
+}
+
+function takenOnTurn(arrival: ArrivalDecision | undefined, catalog: CatalogView): void {
+  if (arrival === undefined || arrival.kind === "final") return;
+  for (const name of arrival.racing)
+    if (relationExists(catalog, name))
+      throw new PlanningError(
+        `duplicate key value violates unique constraint "pg_class_relname_nsp_index": relation "${name}" was created by another transaction first`,
+        "23505",
+      );
+}
+
 function boundParameters(
   statement: PlannedStatement,
   params: readonly WireValue[],
@@ -224,7 +320,7 @@ function oneTextRow(column: WireColumnMeta, value: string): ResultStream {
  * first): it forwards to the execution's stream once attached.
  */
 class DeferredStream implements ResultStream {
-  readonly columns: readonly OutputColumn[];
+  readonly #columns: readonly OutputColumn[];
   #target: ResultStream | null = null;
   #failure: unknown = null;
   #failed = false;
@@ -232,7 +328,12 @@ class DeferredStream implements ResultStream {
   #waiting: Array<() => void> = [];
 
   constructor(columns: readonly OutputColumn[]) {
-    this.columns = columns;
+    this.#columns = columns;
+  }
+
+  /** The attached stream's columns (a re-planned statement's), else the ones it was made with. */
+  get columns(): readonly OutputColumn[] {
+    return this.#target?.columns ?? this.#columns;
   }
 
   /** Attaches the stream once; later calls are ignored. */
@@ -410,6 +511,135 @@ class ComposedEngine implements CatalogOwnerEngine {
     return this.#options.writePath.catalog.version;
   }
 
+  /** The turn holder's locks, built as its statements arrive (`arrivalDecision`). */
+  #holderLocks: {
+    readonly statements: readonly HolderStatement[];
+    readonly committed: number;
+    readonly builder: LockSetBuilder;
+  } | null = null;
+  readonly #queuedLocks = new WeakMap<
+    readonly HolderStatement[],
+    { readonly committed: number; readonly locks: LockSet }
+  >();
+  /** The writers queued at the last arrival, counted (`#queuedIndex`). */
+  #queued: {
+    readonly committed: number;
+    readonly writers: QueuedWriter[];
+    readonly index: QueuedIndex;
+  } | null = null;
+
+  /**
+   * `mine`: the statements a waiting writer said it runs (`BeginOptions.statements`), deciding it
+   * again (`BeginOptions.reconsider`): only the writers ahead of it count, as PostgreSQL's lock
+   * queue puts a request behind those that came first.
+   */
+  arrivalDecision(text: string, mine?: readonly HolderStatement[]): ArrivalDecision {
+    const path = this.#options.writePath;
+    const statements = path.holderStatements ?? null;
+    let queued = path.queuedWriters ?? [];
+    if (mine !== undefined) {
+      const at = queued.findIndex((w) => w.statements === mine);
+      if (at >= 0) queued = queued.slice(0, at);
+    }
+    // No holder: its lock set, and the statements it holds, go with it.
+    if (statements === null) this.#holderLocks = null;
+    // No writer queued: the count of those that were goes too.
+    if (queued.length === 0) this.#queued = null;
+    if (statements === null && queued.length === 0) return RUN_AT_ONCE;
+    const committed = path.catalog;
+    const own = path.holderCatalog ?? null;
+    let holder: LockSet | null = null;
+    if (statements !== null) {
+      // Built statement by statement: a new statement adds its own locks (#69 r9 review finding
+      // 8). Another array (a savepoint's rollback replaced it), catalog or own catalog: anew.
+      // Only a catalog changed (the holder's DDL): its statements are resolved again, not parsed
+      // again (#69 r10 review P2).
+      let cached = this.#holderLocks;
+      if (
+        cached?.statements !== statements ||
+        cached.committed !== committed.version ||
+        cached.builder.own !== own ||
+        statements.length < cached.builder.seen
+      ) {
+        const parsed =
+          cached?.statements === statements && statements.length >= cached.builder.seen
+            ? cached.builder.parsed
+            : [];
+        cached = {
+          statements,
+          committed: committed.version,
+          builder: new LockSetBuilder(committed, own, parsed),
+        };
+        this.#holderLocks = cached;
+      }
+      cached.builder.add(statements);
+      holder = cached.builder.set;
+    }
+    return arrivalDecision(
+      lockSteps(text),
+      committed,
+      own,
+      holder,
+      this.#queuedIndex(queued, committed),
+    );
+  }
+
+  /**
+   * `queued` counted (`QueuedIndex`), from the index the last arrival left: writers served from the
+   * front are counted out and those that joined at the back counted in, so an arrival behind N
+   * writers costs a comparison of each, not N lock sets read (#69 r17: 4,000 waiting INSERTs
+   * queued in 2.2× main's time). Any other change (one cancelled, decided again or placed ahead of
+   * another, a catalog change, or a writer leaving whose names a sequence behind it was named
+   * after) counts them anew. Each writer's lock set, with the names those ahead of it create or own
+   * taken (`LockSetBuilder`), is kept while its owned sequences still take the same names.
+   */
+  #queuedIndex(queued: readonly QueuedWriter[], committed: CatalogView): QueuedIndex {
+    const cached = this.#queued;
+    let writers: QueuedWriter[] = [],
+      index = new QueuedIndex();
+    if (cached?.committed === committed.version) {
+      const first = queued[0];
+      const served = first === undefined ? cached.writers.length : cached.writers.indexOf(first);
+      const kept = cached.writers.length - served;
+      let same = served >= 0 && kept <= queued.length;
+      for (let i = 0; same && i < kept; i++) same = queued[i] === cached.writers[served + i];
+      for (let i = 0; same && i < served; i++) {
+        const w = cached.index.writers[i];
+        same = w !== undefined && !cached.index.namesDependOn(w);
+      }
+      if (same) {
+        ({ writers, index } = cached);
+        writers.splice(0, served);
+        index.shift(served);
+      }
+    }
+    for (let i = writers.length; i < queued.length; i++) {
+      const w = queued[i];
+      if (w === undefined) continue;
+      let entry = this.#queuedLocks.get(w.statements);
+      if (
+        entry?.committed !== committed.version ||
+        (entry.locks.owned.length > 0 && !ownedNamesHold(entry.locks, committed, index.names))
+      ) {
+        // Read while it is built, before the names of this writer join it.
+        entry = {
+          committed: committed.version,
+          locks: lockSet(w.statements, committed, null, index.names),
+        };
+        this.#queuedLocks.set(w.statements, entry);
+      }
+      writers.push(w);
+      index.push({
+        locks: entry.locks,
+        ranAtOnce: w.ranAtOnce,
+        held: w.held === true,
+        creating: w.creating,
+      });
+    }
+    this.#queued = { committed: committed.version, writers, index };
+    return index;
+  }
+
   get ledger(): OwnerLedger {
     return this.#options.writePath.ledger;
   }
@@ -434,13 +664,25 @@ class ComposedEngine implements CatalogOwnerEngine {
     return ++this.#sessionId;
   }
 
-  #context(catalog: CatalogView): PlannerContext {
-    return { catalog, statistics: this.#statistics, costs: this.#options.costs ?? EXECUTOR_COSTS };
+  #context(catalog: CatalogView, parameterTypes?: readonly PhysicalType[]): PlannerContext {
+    return {
+      catalog,
+      statistics: this.#statistics,
+      costs: this.#options.costs ?? EXECUTOR_COSTS,
+      ...(parameterTypes === undefined ? {} : { parameterTypes }),
+    };
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */
-  lower(text: string, catalog: CatalogView): PlannedStatement {
-    return toPlanned(this.#options.planner.lower(text, this.#context(catalog)));
+  lower(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    return toPlanned(
+      this.#options.planner.lower(text, this.#context(catalog, parameterTypes)),
+      catalog,
+    );
   }
 
   #drifted(statement: LoweredStatement): boolean {
@@ -452,8 +694,12 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
-  plan(text: string, catalog: CatalogView = this.#options.writePath.catalog): PlannedStatement {
-    const context = this.#context(catalog);
+  plan(
+    text: string,
+    catalog: CatalogView = this.#options.writePath.catalog,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    const context = this.#context(catalog, parameterTypes);
     const prefix = `${String(catalog.version)}\u0000${JSON.stringify(context.parameterTypes ?? [])}\u0000`;
     const parameterized = this.#options.planner.parameterize(text);
     if (parameterized !== null) {
@@ -474,7 +720,7 @@ class ComposedEngine implements CatalogOwnerEngine {
             : {
                 kind: "parameterized",
                 template: result,
-                planned: toPlanned(result.statement),
+                planned: toPlanned(result.statement, catalog),
               };
         this.#plans.set(key, cached);
       }
@@ -495,7 +741,7 @@ class ComposedEngine implements CatalogOwnerEngine {
     )
       return cached;
     if (cached !== undefined) this.#plans.delete(key);
-    const planned = toPlanned(this.#options.planner.lower(text, context));
+    const planned = toPlanned(this.#options.planner.lower(text, context), catalog);
     this.#plans.set(key, planned);
     return planned;
   }
@@ -675,18 +921,58 @@ function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
   return "other";
 }
 
-function toPlanned(lowered: LoweredStatement): PlannedStatement {
-  const columns =
+/** The name of the user-defined type (an enum) `type` names, at any array depth; else null. */
+function userTypeName(type: PhysicalType): string | null {
+  if (type.kind === "enum") return type.name;
+  return type.kind === "array" ? userTypeName(type.element) : null;
+}
+
+/**
+ * Result columns with the catalog identity of the enum each names (`WireColumnMeta.typeId`), as
+ * PostgreSQL's row description carries type OIDs: a prepared statement whose type was dropped and
+ * created again, however alike, has a different result type (0A000 on re-analysis, #69 r10 review
+ * P1 1). The same array when no column names one.
+ */
+function withTypeIds(
+  columns: readonly WireColumnMeta[],
+  catalog: CatalogView,
+): readonly WireColumnMeta[] {
+  if (columns.every((column) => userTypeName(column.type) === null)) return columns;
+  return columns.map((column) => {
+    const name = userTypeName(column.type);
+    const id = name === null ? undefined : catalog.typeByName(name)?.id;
+    return id === undefined ? column : { ...column, typeId: id };
+  });
+}
+
+/** `PlannedStatement.parameterTypeIds`: absent when no parameter type names an enum. */
+function parameterTypeIds(
+  parameters: readonly PhysicalType[],
+  catalog: CatalogView,
+): ReadonlyArray<number | null> | undefined {
+  if (parameters.every((type) => userTypeName(type) === null)) return undefined;
+  return parameters.map((type) => {
+    const name = userTypeName(type);
+    return name === null ? null : (catalog.typeByName(name)?.id ?? null);
+  });
+}
+
+function toPlanned(lowered: LoweredStatement, catalog: CatalogView): PlannedStatement {
+  const typeIds = parameterTypeIds(lowered.parameters, catalog);
+  const columns = withTypeIds(
     lowered.kind === "query" || lowered.kind === "modify"
       ? lowered.columns
       : lowered.kind === "utility" && lowered.show !== null
         ? [lowered.show.column]
-        : [];
+        : [],
+    catalog,
+  );
   return {
     text: lowered.text,
     kind: lowered.kind,
     columns,
     parameters: lowered.parameters,
+    ...(typeIds === undefined ? {} : { parameterTypeIds: typeIds }),
     controlsTransaction: lowered.controlsTransaction,
     control: controlOf(lowered),
     catalogVersion: lowered.catalogVersion,
@@ -699,6 +985,7 @@ function toPlanned(lowered: LoweredStatement): PlannedStatement {
 interface MutableRun extends Run {
   done: Promise<RunOutcome>;
   reachedCommit: boolean;
+  columns?: readonly WireColumnMeta[] | undefined;
 }
 
 function makeRun(results: ResultStream, commits: boolean): MutableRun {
@@ -707,6 +994,7 @@ function makeRun(results: ResultStream, commits: boolean): MutableRun {
     done: Promise.resolve({ command: "", rowCount: null, counts: null, lsn: null }),
     reachedCommit: false,
     commits,
+    columns: undefined,
   };
 }
 
@@ -801,8 +1089,13 @@ class ComposedSession implements EngineSession {
   }
 
   /** Plans only: a statement takes the snapshot when it runs (`#guard`, `statementFailed`). */
-  plan(text: string): PlannedStatement {
+  plan(text: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement {
     const catalog = this.#catalog();
+    // A prepared statement re-planned keeps the parameter types its client binds with.
+    if (parameterTypes !== undefined)
+      return this.#tx === null || catalog.version === this.#writePath().catalog.version
+        ? this.#engine.plan(text, catalog, parameterTypes)
+        : this.#engine.lower(text, catalog, parameterTypes);
     // A transaction whose DDL moved its catalog past the committed one plans privately: another
     // transaction could reach the same version number with different contents.
     if (this.#tx === null || catalog.version === this.#writePath().catalog.version)
@@ -937,6 +1230,9 @@ class ComposedSession implements EngineSession {
     this.#privatePlans?.clear();
     this.#txRules?.clear();
     this.#txCounts = {};
+    // The finished transaction's query texts and statement array (#69 r10 review P2: kept by an
+    // idle session until its next read).
+    this.#notedReads = null;
   }
 
   #guard(statement: PlannedStatement): Error | null {
@@ -1079,7 +1375,25 @@ class ComposedSession implements EngineSession {
       get reachedCommit() {
         return run.reachedCommit;
       },
+      // Read live: an autocommit write re-planned on the catalog it runs on reports its plan's.
+      get columns() {
+        return run.columns;
+      },
     };
+  }
+
+  /** The query texts noted for the holder's statements now (`#noteRead`): a new transaction or a
+   * savepoint's rollback replaces that array, and the texts start again. */
+  #notedReads: { readonly statements: unknown; readonly texts: Set<string> } | null = null;
+
+  /** Notes a query the open transaction ran (`WriteTransaction.noteStatement`), each text once. */
+  #noteRead(tx: WriteTransaction, text: string): void {
+    const statements = this.#writePath().holderStatements ?? null;
+    if (this.#notedReads?.statements !== statements)
+      this.#notedReads = { statements, texts: new Set() };
+    if (this.#notedReads.texts.has(text)) return;
+    this.#notedReads.texts.add(text);
+    tx.noteStatement?.(text);
   }
 
   #run(statement: PlannedStatement, params: readonly WireValue[], context: RunContext): Run {
@@ -1088,13 +1402,23 @@ class ComposedSession implements EngineSession {
     const lowered = statement.lowered;
     if (this.#state === "open" && (lowered.kind === "modify" || lowered.kind === "ddl"))
       this.#hasWrites = true;
+    if (lowered.kind === "modify" || lowered.kind === "ddl") {
+      if (!(this.#state === "open" && this.#tx !== null))
+        return this.#autocommitWrite(statement, params, context);
+      // What it locks, for statements arriving while this transaction holds the turn.
+      this.#tx.noteStatement?.(statement.text);
+    }
+    // A query inside it locks what it reads (AccessShare) to the end: noted too, once per text
+    // (#69 r9 review finding 6).
+    if (lowered.kind === "query" && this.#state === "open" && this.#tx !== null)
+      this.#noteRead(this.#tx, statement.text);
     switch (lowered.kind) {
       case "query":
         return this.#query(lowered, boundParameters(statement, params), context);
       case "modify":
         return this.#modify(lowered, boundParameters(statement, params), context);
       case "ddl":
-        return this.#ddl(lowered, context);
+        return this.#ddl(lowered, boundParameters(statement, params), context);
       case "transactionControl":
         return this.#control(lowered, context);
       case "utility":
@@ -1209,19 +1533,196 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  #modify(lowered: LoweredModify, params: readonly WireValue[], context: RunContext): Run {
+  /** Whether `lowered` runs on the native command path (triggers, referential actions). */
+  #native(lowered: LoweredModify, catalog: CatalogView): boolean {
     const root = lowered.plan.root;
-    if (root.op === "modify" && nativeTriggerFiringEnabled()) {
-      const reach = statementRuleReach(
-        this.#tx?.catalog ?? this.#writePath().catalog,
-        root.tableId,
-        root,
+    if (root.op !== "modify" || !nativeTriggerFiringEnabled()) return false;
+    const reach = statementRuleReach(catalog, root.tableId, root);
+    return reach.triggers || reach.unsupportedReferentialActions;
+  }
+
+  /**
+   * An autocommit write (a modification or DDL outside a transaction). It is planned when it
+   * arrives, but it runs once it holds the writer turn, which may be after another
+   * transaction's DDL committed: it then runs against the catalog it executes on, re-planned
+   * from its text, as PostgreSQL plans a statement after taking its locks (a dropped table is
+   * 42P01, a new index takes its row). Never PlanStaleError (exec/errors.ts: the owner
+   * re-plans; nothing ran). A re-plan that changes what the client was told (result columns,
+   * parameter types) is refused as PostgreSQL refuses it for a cached plan (0A000).
+   */
+  #autocommitWrite(
+    statement: PlannedStatement,
+    params: readonly WireValue[],
+    context: RunContext,
+  ): Run {
+    const arrival = context.arrival;
+    const arrived = statement.lowered;
+    // A skip decided where it arrived (IF EXISTS of a name not visible, IF NOT EXISTS of one
+    // taken), before any wait: PostgreSQL answers it at once, and no later catalog changes it.
+    if (
+      arrival !== undefined &&
+      arrival.kind !== "wait" &&
+      arrived.kind === "ddl" &&
+      arrived.change === null &&
+      arrived.followUp === null
+    )
+      return {
+        results: emptyStream(),
+        done: Promise.resolve({
+          command: arrived.command,
+          rowCount: null,
+          counts: null,
+          lsn: null,
+        }),
+        reachedCommit: true,
+        commits: true,
+      };
+    // The columns it reports: its arrival plan's, until the plan it runs replaces them.
+    const run: MutableRun = this.#autocommit(
+      statement.columns,
+      (tx, stream) => {
+        // As decided last (`context.arrival`: again while it waited, when a writer ahead left).
+        // It runs here, by name, on the catalog the holder left: next/'s outcome is the serial
+        // order "the holder, then this write" (lead ruling 2026-12-01, #69 r8 review P1 1 and 2:
+        // bound to the object found on arrival and voided when that was gone, it lost effects on
+        // other tables and acknowledged a CREATE it never made; WAITING_WRITE_RUNS_AFTER_HOLDER).
+        const current = plannedOnTurn(context.arrival, tx.catalog, () =>
+          this.#replanned(statement, tx.catalog, context.prepared),
+        );
+        run.columns = current.columns;
+        const lowered = current.lowered;
+        const bound = boundParameters(current, params);
+        if (lowered.kind === "ddl") return this.#ddlBody(lowered, bound, context, tx);
+        if (lowered.kind !== "modify")
+          throw new TypeError("A write statement re-planned as another kind");
+        return this.#native(lowered, tx.catalog)
+          ? this.#nativeBody(lowered, bound, context, tx)
+          : this.#modifyBody(lowered, bound, context, tx, stream);
+      },
+      context,
+      statement.text,
+    );
+    run.columns = statement.columns;
+    return run;
+  }
+
+  runOnTurn(text: string, params: readonly WireValue[], context: RunContext): Run {
+    if (this.#state !== "idle")
+      throw new TypeError("Only an autocommit write is planned on its turn");
+    const run: MutableRun = this.#autocommit(
+      [],
+      (tx, stream) => {
+        // Planned now, on the catalog it runs on: its answer when this fails. A prepared one keeps
+        // the parameter types its client binds with, and its result columns must be those its
+        // client was told at prepare (0A000 otherwise), as PostgreSQL re-analyses it after the
+        // lock it waited for (#69 r9 review P2 3).
+        const prepared = context.prepared;
+        const current = plannedOnTurn(context.arrival, tx.catalog, () => {
+          const planned =
+            prepared === undefined
+              ? this.#engine.plan(text, tx.catalog)
+              : this.#engine.plan(text, tx.catalog, prepared.parameters);
+          if (prepared !== undefined && !samePrepared(planned, prepared))
+            throw new PlanShapeChangedError();
+          return planned;
+        });
+        run.columns = current.columns;
+        const lowered = current.lowered;
+        const bound = boundParameters(current, params);
+        if (lowered.kind === "ddl") return this.#ddlBody(lowered, bound, context, tx);
+        if (lowered.kind !== "modify")
+          throw new TypeError("A statement planned on its turn is not a write");
+        return this.#native(lowered, tx.catalog)
+          ? this.#nativeBody(lowered, bound, context, tx)
+          : this.#modifyBody(lowered, bound, context, tx, stream);
+      },
+      context,
+      text,
+    );
+    run.columns = [];
+    return run;
+  }
+
+  /** The session's open read-write transaction (autocommit writes run through #autocommitWrite). */
+  #openTransaction(): WriteTransaction {
+    if (this.#state !== "open" || this.#tx === null)
+      throw new TypeError("A write outside a transaction runs as an autocommit write");
+    return this.#tx;
+  }
+
+  /**
+   * `statement` as planned against `catalog`: itself when it was, else re-planned from its text.
+   * An unprepared statement re-plans freely: its client learns its columns with its result and
+   * binds its parameters after planning (PostgreSQL's simple protocol). A prepared one keeps the
+   * parameter types its client binds with, and its result columns must stay what its client was
+   * told at prepare: else PostgreSQL's 0A000 ("cached plan must not change result type").
+   */
+  #replanned(
+    statement: PlannedStatement,
+    catalog: CatalogView,
+    prepared: RunContext["prepared"],
+  ): PlannedStatement {
+    if (statement.catalogVersion === catalog.version) return statement;
+    if (prepared === undefined) return this.#engine.plan(statement.text, catalog);
+    const current = this.#engine.plan(statement.text, catalog, prepared.parameters);
+    if (current.kind !== statement.kind || !samePrepared(current, prepared))
+      throw new PlanShapeChangedError();
+    return current;
+  }
+
+  /** A modification inside the session's open read-write transaction. */
+  #modify(lowered: LoweredModify, params: readonly WireValue[], context: RunContext): Run {
+    const tx = this.#openTransaction();
+    if (this.#native(lowered, tx.catalog)) return this.#nativeModify(lowered, params, context);
+    if (lowered.plan.root.op !== "modify") throw new TypeError("Missing modification root");
+    const rowRules = new StatementRules(
+      tx.catalog,
+      lowered.plan.root.tableId,
+      this.#rules(() => tx.catalog),
+      lowered.plan.root,
+    );
+    const statement = tx.statement({
+      rules: (id) => rowRules.table(id),
+      targets: rowRules.targets,
+      signal: context.signal,
+    });
+    let execution: Execution;
+    try {
+      execution = this.#execute(
+        lowered.plan,
+        params,
+        context,
+        { snapshot: null, statement, rowRules },
+        "atExecuted",
       );
-      if (reach.triggers || reach.unsupportedReferentialActions)
-        return this.#nativeModify(lowered, params, context);
+    } catch (error) {
+      statement.rollback();
+      this.#state = "failed";
+      return failedRun(error);
     }
-    if (this.#state === "open" && this.#tx !== null) {
-      const tx = this.#tx;
+    const done = execution.executed.then((summary) => {
+      const counts = countsOf(summary, lowered, statement.catalog);
+      for (const [table, rows] of Object.entries(counts))
+        this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+      return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
+    });
+    return {
+      results: execution.results,
+      done: this.#abortOnFailure(done),
+      reachedCommit: false,
+      commits: false,
+    };
+  }
+
+  /** An autocommit modification's body on the transaction holding the writer turn. */
+  #modifyBody(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+    stream: DeferredStream,
+  ): ReturnType<AutocommitBody> {
+    {
       if (lowered.plan.root.op !== "modify") throw new TypeError("Missing modification root");
       const rowRules = new StatementRules(
         tx.catalog,
@@ -1241,131 +1742,100 @@ class ComposedSession implements EngineSession {
           params,
           context,
           { snapshot: null, statement, rowRules },
-          "atExecuted",
+          "atCommit",
         );
       } catch (error) {
         statement.rollback();
-        this.#state = "failed";
-        return failedRun(error);
+        throw error;
       }
-      const done = execution.executed.then((summary) => {
-        const counts = countsOf(summary, lowered, statement.catalog);
-        for (const [table, rows] of Object.entries(counts))
-          this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
-        return { command: lowered.command, rowCount: summary.rowCount, counts, lsn: null };
-      });
+      stream.attach(execution.results);
       return {
-        results: execution.results,
-        done: this.#abortOnFailure(done),
-        reachedCommit: false,
-        commits: false,
+        executed: execution.executed.then((summary) => ({
+          command: lowered.command,
+          rowCount: summary.rowCount,
+          counts: countsOf(summary, lowered, statement.catalog),
+          tables: lowered.writes,
+        })),
+        acknowledge: () => {
+          execution.acknowledgeCommit();
+        },
+        abort: (reason: unknown) => {
+          execution.cancel(reason);
+        },
       };
     }
-    return this.#autocommit(
-      lowered.columns,
-      (tx, stream) => {
-        if (lowered.plan.root.op !== "modify") throw new TypeError("Missing modification root");
-        const rowRules = new StatementRules(
-          tx.catalog,
-          lowered.plan.root.tableId,
-          this.#rules(() => tx.catalog),
-          lowered.plan.root,
-        );
-        const statement = tx.statement({
-          rules: (id) => rowRules.table(id),
-          targets: rowRules.targets,
-          signal: context.signal,
-        });
-        let execution: Execution;
-        try {
-          execution = this.#execute(
-            lowered.plan,
-            params,
-            context,
-            { snapshot: null, statement, rowRules },
-            "atCommit",
-          );
-        } catch (error) {
-          statement.rollback();
-          throw error;
-        }
-        stream.attach(execution.results);
-        return {
-          executed: execution.executed.then((summary) => ({
-            command: lowered.command,
-            rowCount: summary.rowCount,
-            counts: countsOf(summary, lowered, statement.catalog),
-            tables: lowered.writes,
-          })),
-          acknowledge: () => {
-            execution.acknowledgeCommit();
-          },
-          abort: (reason: unknown) => {
-            execution.cancel(reason);
-          },
-        };
-      },
-      context,
-    );
   }
 
   /** Same SQL/session/commit boundary as ordinary modifications; no public guard override. */
   #nativeModify(lowered: LoweredModify, params: readonly WireValue[], context: RunContext): Run {
-    const execute = async (tx: WriteTransaction) => {
-      const options = this.#engine.options,
-        queryId = this.#engine.nextQueryId();
-      const result = await executeNativeCommand({
-        transaction: tx,
-        rootId: queryId,
-        plan: lowered.plan,
-        parameters: params,
-        planner: options.planner,
-        context: {
-          catalog: tx.catalog,
-          statistics: options.statistics ?? { table: () => null },
-          costs: options.costs ?? EXECUTOR_COSTS,
-        },
-        governor: options.governor,
-        signal: context.signal,
-        execution: {
-          reads: options.reads,
-          spill: options.spill,
-          queryId,
-          statementTime: this.#statementTime(),
-          sequences: this.#sequenceAccess,
-          sequenceSession: this.sequences,
-          returning: "atExecuted",
-        },
-      });
-      return {
-        command: lowered.command,
-        rowCount: result.rowCount,
-        counts: countsOf(result, lowered, tx.catalog),
-        tables: result.tables,
-      };
-    };
-    if (this.#state === "open" && this.#tx !== null) {
-      const done = execute(this.#tx).then(({ command, rowCount, counts }) => {
+    const tx = this.#openTransaction();
+    const done = this.#executeNative(lowered, params, context, tx).then(
+      ({ command, rowCount, counts }) => {
         for (const [table, rows] of Object.entries(counts))
           this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
         return { command, rowCount, counts, lsn: null };
-      });
-      return {
-        results: emptyStream(),
-        done: this.#abortOnFailure(done),
-        reachedCommit: false,
-        commits: false,
-      };
-    }
-    return this.#autocommit(
-      lowered.columns,
-      (tx) => ({
-        executed: execute(tx),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
-      context,
+      },
     );
+    return {
+      results: emptyStream(),
+      done: this.#abortOnFailure(done),
+      reachedCommit: false,
+      commits: false,
+    };
+  }
+
+  /** An autocommit native command's body. */
+  #nativeBody(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+  ): ReturnType<AutocommitBody> {
+    return {
+      executed: this.#executeNative(lowered, params, context, tx),
+      acknowledge: () => undefined,
+      abort: () => undefined,
+    };
+  }
+
+  /** A native command (triggers, referential actions) on the transaction holding the turn. */
+  async #executeNative(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+  ) {
+    const options = this.#engine.options,
+      queryId = this.#engine.nextQueryId();
+    const result = await executeNativeCommand({
+      transaction: tx,
+      rootId: queryId,
+      plan: lowered.plan,
+      parameters: params,
+      planner: options.planner,
+      context: {
+        catalog: tx.catalog,
+        statistics: options.statistics ?? { table: () => null },
+        costs: options.costs ?? EXECUTOR_COSTS,
+      },
+      governor: options.governor,
+      signal: context.signal,
+      execution: {
+        reads: options.reads,
+        spill: options.spill,
+        queryId,
+        statementTime: this.#statementTime(),
+        sequences: this.#sequenceAccess,
+        sequenceSession: this.sequences,
+        returning: "atExecuted",
+      },
+    });
+    return {
+      command: lowered.command,
+      rowCount: result.rowCount,
+      counts: countsOf(result, lowered, tx.catalog),
+      tables: result.tables,
+    };
   }
 
   /**
@@ -1374,31 +1844,62 @@ class ComposedSession implements EngineSession {
    */
   #autocommit(
     columns: readonly WireColumnMeta[],
-    body: (
-      tx: WriteTransaction,
-      stream: DeferredStream,
-    ) => {
-      readonly executed: Promise<{
-        command: string;
-        rowCount: number | null;
-        counts: Record<string, number> | null;
-        tables: readonly number[];
-      }>;
-      readonly acknowledge: () => void;
-      readonly abort: (reason: unknown) => void;
-    },
+    body: AutocommitBody,
     context: RunContext,
-  ): Run {
+    text: string,
+  ): MutableRun {
     const stream = new DeferredStream(toOutputColumns(columns));
     const run = makeRun(stream, true);
     const writePath = this.#writePath();
     run.done = (async (): Promise<RunOutcome> => {
       let tx: WriteTransaction;
+      // Decided again while it waits (`#reconsider`): answered at once when its wait is gone. Only
+      // a statement that waits for a lock is decided again; the others wait on the caller's
+      // signal itself (#69 r7 review P3 perf: a controller and a listener per autocommit write).
+      const statements: readonly HolderStatement[] = [text];
+      const arrival = context.arrival;
+      const waits = arrival?.kind === "wait";
+      const wait = waits ? new AbortController() : null;
+      const forward = () => {
+        wait?.abort(context.signal.reason);
+      };
+      if (wait !== null) {
+        if (context.signal.aborted) forward();
+        else context.signal.addEventListener("abort", forward, { once: true });
+      }
+      // Set inside the queue's callback, which the compiler cannot follow.
+      const reconsidered: {
+        settled: { readonly error: unknown } | { readonly command: string } | null;
+      } = { settled: null };
       try {
-        tx = await writePath.begin({ signal: context.signal });
+        // What it locks, for statements arriving behind it (owner/locks.ts).
+        tx = await writePath.begin({
+          signal: wait?.signal ?? context.signal,
+          statements,
+          ...beginFlags(arrival),
+          ...(wait !== null
+            ? {
+                reconsider: () => {
+                  const answer = this.#reconsider(text, statements, context);
+                  if (answer === null) return beginFlags(context.arrival);
+                  reconsidered.settled = answer;
+                  wait.abort(answer);
+                  return null;
+                },
+              }
+            : {}),
+        });
       } catch (error) {
-        stream.fail(error);
-        throw error;
+        const answer = reconsidered.settled;
+        if (answer !== null && "command" in answer) {
+          stream.attach(emptyStream());
+          return { command: answer.command, rowCount: null, counts: null, lsn: null };
+        }
+        const failure = answer === null ? error : answer.error;
+        stream.fail(failure);
+        throw failure;
+      } finally {
+        if (wait !== null) context.signal.removeEventListener("abort", forward);
       }
       let started: ReturnType<typeof body> | null = null;
       try {
@@ -1436,8 +1937,71 @@ class ComposedSession implements EngineSession {
     return run;
   }
 
-  #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
-    const apply = async (tx: WriteTransaction): Promise<void> => {
+  /**
+   * A waiting autocommit write decided again (`BeginOptions.reconsider`, #69 r7 review P1 4): a
+   * writer ahead of it left the queue unserved, and PostgreSQL grants the lock it queued for
+   * behind that one at once, resolving its names then. Its answer when that is final now (an
+   * error, or the IF [NOT] EXISTS skip), else null with `context.arrival` updated.
+   */
+  #reconsider(
+    text: string,
+    statements: readonly HolderStatement[],
+    context: RunContext,
+  ): { readonly error: unknown } | { readonly command: string } | null {
+    const next = this.#engine.arrivalDecision(text, statements);
+    context.arrival = next;
+    if (next.kind === "wait") return null;
+    let planned: PlannedStatement;
+    try {
+      planned = this.#engine.plan(text, this.#writePath().catalog);
+    } catch (error) {
+      // Answered now, as at arrival: PostgreSQL runs it once its wait is gone (`run`), or answers
+      // it from the catalog (`final`), and a planning error is its answer then (the generator's
+      // DROP COLUMN of a missing column behind a cancelled waiter).
+      return { error };
+    }
+    const lowered = planned.lowered;
+    if (lowered.kind === "ddl" && lowered.change === null && lowered.followUp === null)
+      return { command: lowered.command };
+    return null;
+  }
+
+  /** DDL inside the session's open read-write transaction. */
+  #ddl(lowered: LoweredDdl, params: readonly WireValue[], context: RunContext): Run {
+    const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    const done = this.#abortOnFailure(
+      this.#applyDdl(lowered, params, context, this.#openTransaction()).then(() => outcome),
+    );
+    return { results: emptyStream(), done, reachedCommit: false, commits: false };
+  }
+
+  /** An autocommit DDL statement's body. */
+  #ddlBody(
+    lowered: LoweredDdl,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+  ): ReturnType<AutocommitBody> {
+    return {
+      executed: this.#applyDdl(lowered, params, context, tx).then(() => ({
+        command: lowered.command,
+        rowCount: null,
+        counts: null,
+        tables: [],
+      })),
+      acknowledge: () => undefined,
+      abort: () => undefined,
+    };
+  }
+
+  /** `params`: a CREATE TABLE AS's, bound to its follow-up INSERT … SELECT (#69 r10 review P3). */
+  async #applyDdl(
+    lowered: LoweredDdl,
+    params: readonly WireValue[],
+    context: RunContext,
+    tx: WriteTransaction,
+  ): Promise<void> {
+    {
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1450,7 +2014,13 @@ class ComposedSession implements EngineSession {
         throw error;
       }
       if (lowered.followUp !== null) {
-        const plannedFollowUp = this.plan(lowered.followUp);
+        // Against the transaction's catalog, which holds the table its change just made (an
+        // autocommit CREATE TABLE AS has no session transaction to plan in).
+        const plannedFollowUp = this.#engine.lower(
+          lowered.followUp,
+          tx.catalog,
+          lowered.parameters,
+        );
         const followUp = plannedFollowUp.lowered;
         if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
         if (followUp.plan.root.op !== "modify")
@@ -1468,29 +2038,17 @@ class ComposedSession implements EngineSession {
         });
         const execution = this.#execute(
           followUp.plan,
-          boundParameters(plannedFollowUp, []),
+          boundParameters(plannedFollowUp, params),
           context,
           { snapshot: null, statement: next, rowRules },
           "atExecuted",
         );
-        execution.results.cancel();
+        // Its results are none of this statement's: release them once it has run (cancelling
+        // first would cancel the run itself, 57014).
         await execution.executed;
+        execution.results.cancel();
       }
-    };
-    const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
-    if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(() => outcome));
-      return { results: emptyStream(), done, reachedCommit: false, commits: false };
     }
-    return this.#autocommit(
-      [],
-      (tx) => ({
-        executed: apply(tx).then(() => ({ ...outcome, tables: [] })),
-        acknowledge: () => undefined,
-        abort: () => undefined,
-      }),
-      context,
-    );
   }
 
   #control(

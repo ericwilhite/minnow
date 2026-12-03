@@ -7,6 +7,8 @@
     "src/next/format/root-before-r25.fixture.json",
     "src/engine/line-comments-0x.fixture.json",
     "src/next/testing/executor-catalogue.json",
+    "src/next/testing/plan-stale-wait-postgres.json",
+    "src/next/testing/plan-stale-wait-live.json",
     "src/next/testing/parameter-codes-postgres.json",
     "src/next/testing/numeric-range-postgres.json"
   ]

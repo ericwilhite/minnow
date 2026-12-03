@@ -142,6 +142,8 @@ it.each(layers)("keeps only proven bounded call spreads in rebuild layer %s", (l
     ["testing/json-group-generated-lifetime.test.fixture.ts", new Set(["decode"])],
     // The snapshot corpus draws one of its seven fixed mutation kinds (`MUTATIONS`).
     ["testing/grammar-corpus.ts", new Set(["fc.constantFrom"])],
+    // The plan-stale-wait histories draw from their fixed verb lists and changes (at most 14).
+    ["testing/plan-stale-wait.test-support.ts", new Set(["fc.oneof", "fc.constantFrom"])],
   ]);
   const unbounded: string[] = [];
   function walk(directory: string, descend = true) {

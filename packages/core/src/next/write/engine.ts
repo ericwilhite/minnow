@@ -156,7 +156,9 @@ import {
   type Durability,
   type ExtentDeltaResult,
   type ExtentDeltaSink,
+  type HolderStatement,
   type OpenWritePathInput,
+  type QueuedWriter,
   type PinOptions,
   type TableSummary,
   type WritePath,
@@ -286,6 +288,33 @@ import {
 import { taskClock, yieldTask } from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
+
+/**
+ * `work`, or the abort's own reason as soon as `signal` aborts (`BeginOptions.signal` covers
+ * backpressure): the work goes on and is the write path's own; only the wait ends.
+ */
+const NO_QUEUED_WRITERS: readonly QueuedWriter[] = [];
+
+function untilAborted(work: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+  if (signal === undefined) return work;
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- Preserve the caller's exact reason.
+    const abort = () => reject(signal.reason as unknown);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(
+      () => {
+        signal.removeEventListener("abort", abort);
+        resolve();
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- The work's own failure.
+        reject(error);
+      },
+    );
+  });
+}
 import { GroupDirectory } from "./groups.js";
 import {
   GroupDeletes,
@@ -579,6 +608,24 @@ function tableStatistics(groupCount: number, totals: ReadonlyMap<number, Totals>
   return { groupCount, columns };
 }
 
+/** A writer or maintenance waiting for the writer slot (`WritePathImpl.#queue`). */
+interface SlotWaiter {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  take: () => void;
+  /** What the writer will run (`BeginOptions`); null for maintenance or a BEGIN. */
+  writer: QueuedWriter | null;
+  /** `BeginOptions.waits`: 0 PostgreSQL ran it already, 1 it waits on a catalog row, 2 on a
+   * lock. Maintenance and a BEGIN are 0. */
+  order: number;
+  /** `BeginOptions.reconsider`, applied to `writer` and `order`; null when not given. */
+  reconsider: (() => void) | null;
+  /** The turn it arrived under (`WritePathImpl.#turn`): it waits behind that holder only. */
+  readonly turn: number;
+  /** Arrival order. */
+  readonly seq: number;
+}
+
 export class WritePathImpl implements WritePath, EngineHooks {
   #ftsRenderer: FtsWriteRenderer | null = null;
   #ftsPending: { transaction: number; ref: BlobRef; lsn: number; invalidated: boolean } | null =
@@ -645,11 +692,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #closing: Promise<void> | null = null;
   #holder: TransactionImpl | null = null;
   /** Writers and maintenance waiting for the slot, FIFO; `take` claims it for the waiter. */
-  readonly #queue: Array<{
-    resolve: () => void;
-    reject: (error: Error) => void;
-    take: () => void;
-  }> = [];
+  readonly #queue: SlotWaiter[] = [];
+  /** Counts the slot's holders: each take starts a new turn (`SlotWaiter.turn`). */
+  #turn = 0;
+  #waiterSeq = 0;
   #flushes: Promise<void> = Promise.resolve();
   readonly #commandLogMaintenance = new CommandMaintenance();
   #flushScheduled = false;
@@ -4008,6 +4054,32 @@ export class WritePathImpl implements WritePath, EngineHooks {
     });
   }
 
+  /** Writers waiting now for the slot (`WritePath.waitingWriters`); one at the turnstile is not
+   * one of them. */
+  get waitingWriters(): number {
+    return this.#queue.length;
+  }
+
+  /** The catalog of the transaction holding the slot (`WritePath.holderCatalog`). */
+  get holderCatalog(): Catalog | null {
+    return this.#holder?.catalog ?? null;
+  }
+
+  /** What the writer holding the slot runs (`WritePath.holderStatements`): counted from the
+   * moment it takes the slot. */
+  get holderStatements(): readonly HolderStatement[] | null {
+    if (this.#claimed) return this.#claimStatements;
+    return this.#holder?.statements ?? null;
+  }
+
+  /** `WritePath.queuedWriters`. */
+  get queuedWriters(): readonly QueuedWriter[] {
+    if (this.#queue.length === 0) return NO_QUEUED_WRITERS;
+    const queued: QueuedWriter[] = [];
+    for (const waiter of this.#queue) if (waiter.writer !== null) queued.push(waiter.writer);
+    return queued;
+  }
+
   /** The writer slot is held (by a transaction or by maintenance). */
   get #slotBusy(): boolean {
     return this.#holder !== null || this.#maintenanceHolds || this.#claimed;
@@ -4015,11 +4087,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** A writer that has its turn and waits on backpressure holds the slot already. */
   #claimed = false;
-
-  /** Writers waiting now for the slot (`begin`); one at the turnstile is not one of them. */
-  get waitingWriters(): number {
-    return this.#queue.length;
-  }
+  /** What the claiming writer will run (`BeginOptions.statements`). */
+  #claimStatements: readonly HolderStatement[] = [];
 
   async begin(options: BeginOptions = {}): Promise<TransactionImpl> {
     this.#check();
@@ -4030,7 +4099,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const gate =
       options.holdsCredit === true ? null : this.shared.governor.turnstile?.(options.signal);
     if (gate !== null && gate !== undefined) await gate;
-    await this.#takeSlot("writer", options.signal);
+    await this.#takeSlot("writer", options.signal, options);
     try {
       this.#check();
       await this.#prepareMinimum(this.#catalog, options.signal);
@@ -4050,12 +4119,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
           break;
         const before = this.#flushProgress();
         this.#scheduleFlush();
-        await this.#flushes;
+        await untilAborted(this.#flushes, options.signal);
         await yieldTask();
         this.#check();
         if (this.#flushProgress() === before) break;
       }
-      if (this.#memtableBytes() > this.#memtableCap) await this.#relieve(0);
+      if (this.#memtableBytes() > this.#memtableCap)
+        await untilAborted(this.#relieve(0), options.signal);
       // Level-0 runs past their stall bound make writers wait for merges (merges never wait on
       // writers, so this cannot deadlock).
       // The wait is on a real signal (the merge chain) with a task yield per round, and ends
@@ -4063,12 +4133,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       while (this.#mergeMode === "auto" && this.#levelZeroMax() >= this.#stallRuns) {
         if (this.#nextMerge() === null) break;
         this.#scheduleMerge();
-        await this.#merges;
+        // A cancellation ends the wait at once, not when the merge ends (#69 r6: the merge it
+        // waited on could stay pending, and the cancelled writer held the slot with it).
+        await untilAborted(this.#merges, options.signal);
         await yieldTask();
         this.#check();
       }
     } catch (error) {
       this.#claimed = false;
+      this.#claimStatements = [];
       this.#reclaimable();
       // The turn ends here (cancelled, or refused while it waited for backpressure): reported as
       // any turn's end is, so the turnstile sees the writer idle (#77 review P2).
@@ -4078,6 +4151,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#claimed = false;
     this.#reclaimable();
     const tx = new TransactionImpl(this, this.appliedLsn);
+    for (const statement of this.#claimStatements) tx.statements.push(statement);
+    this.#claimStatements = [];
     this.#holder = tx;
     // GOVERNOR-WAIT-POLICY point 6, checked: no other holder chain grows while this is open.
     this.#credits.holderChain.transactionOpen = true;
@@ -4091,15 +4166,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * the next waiter in the same step that frees it, so nothing can take it between (a writer and a
    * recycle both holding it would deadlock: the recycle defers the writer's commit frames).
    */
-  async #takeSlot(kind: "writer" | "maintenance", signal?: AbortSignal): Promise<void> {
+  async #takeSlot(
+    kind: "writer" | "maintenance",
+    signal?: AbortSignal,
+    options: BeginOptions = {},
+  ): Promise<void> {
+    const statements = options.statements ?? null;
     const take = () => {
-      if (kind === "writer") this.#claimed = true;
-      else this.#maintenanceHolds = true;
+      this.#turn++;
+      if (kind === "writer") {
+        this.#claimed = true;
+        this.#claimStatements = statements ?? [];
+      } else this.#maintenanceHolds = true;
     };
     if (!this.#slotBusy && this.#queue.length === 0) {
       take();
       return;
     }
+    // An aborted signal ends the wait before it starts, with its reason (`BeginOptions.signal`;
+    // #69 r7 review P2: a listener added after the abort never ran, and the writer stayed queued).
     if (signal?.aborted === true) {
       const reason: unknown = signal.reason;
       throw reason instanceof Error ? reason : new Error("Aborted", { cause: reason });
@@ -4110,17 +4195,38 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // lived, 32 paths and 256 listeners on one caller).
     const owned = ownedOrNone(signal);
     await new Promise<void>((resolve, reject) => {
+      const flags = (from: BeginOptions) => {
+        const ranAtOnce = from.ranAtOnce !== false;
+        return {
+          writer:
+            statements === null
+              ? null
+              : {
+                  statements,
+                  ranAtOnce,
+                  held: from.held === true,
+                  creating: from.creating ?? [],
+                },
+          order:
+            statements === null || (ranAtOnce && from.held !== true)
+              ? 0
+              : from.waits === true
+                ? 2
+                : 1,
+        };
+      };
       const cancel = (): void => {
         const index = this.#queue.indexOf(waiter);
-        if (index >= 0) {
-          this.#queue.splice(index, 1);
-          const reason: unknown = signal?.reason;
-          reject(reason instanceof Error ? reason : new Error("Aborted", { cause: reason }));
-        }
+        if (index < 0) return;
+        this.#queue.splice(index, 1);
+        const reason: unknown = signal?.reason;
+        reject(reason instanceof Error ? reason : new Error("Aborted", { cause: reason }));
+        // The writers behind it are decided again (`BeginOptions.reconsider`).
+        this.#reconsiderFrom(index);
       };
       // Every way out removes the listener: the hand-off, and a close's rejection (#84 round 4
       // review: closing with queued writers left 56 listeners and every closed path reachable).
-      const waiter = {
+      const waiter: SlotWaiter = {
         resolve: () => {
           owned?.removeEventListener("abort", cancel);
           resolve();
@@ -4130,10 +4236,80 @@ export class WritePathImpl implements WritePath, EngineHooks {
           reject(error);
         },
         take,
+        turn: this.#turn,
+        seq: this.#waiterSeq++,
+        ...flags(options),
+        reconsider:
+          options.reconsider === undefined
+            ? null
+            : () => {
+                const next = options.reconsider?.() ?? null;
+                if (next === null) return;
+                const updated = flags(next);
+                waiter.writer = updated.writer;
+                waiter.order = updated.order;
+              },
       };
-      this.#queue.push(waiter);
+      this.#enqueue(waiter);
       owned?.addEventListener("abort", cancel, { once: true });
     });
+  }
+
+  /**
+   * Into the queue: ahead of the writers that wait longer (`BeginOptions.waits`) for the turn
+   * holder they arrived behind, and of those that arrived later at its own order; behind every
+   * other. A writer whose holder has ended waits no longer for it: nothing passes it (#69 r9 review
+   * P1 2: an older lock waiter was passed by every new autocommit write, so a steady stream kept
+   * it waiting). So the queue is the earlier turns' waiters in their order, then this turn's, by
+   * order and arrival.
+   */
+  #enqueue(waiter: SlotWaiter): void {
+    let at = this.#queue.length;
+    for (;;) {
+      const ahead = this.#queue[at - 1];
+      if (ahead?.turn !== this.#turn) break;
+      if (ahead.order < waiter.order || (ahead.order === waiter.order && ahead.seq < waiter.seq))
+        break;
+      at--;
+    }
+    this.#queue.splice(at, 0, waiter);
+  }
+
+  /**
+   * A writer left the queue unserved at `from`: each waiting behind it is asked again
+   * (`BeginOptions.reconsider`), in queue order, and placed again by its new flags; one may end
+   * its wait meanwhile.
+   */
+  #reconsiderFrom(from: number): void {
+    // Not nested: a waiter whose reconsider ends its own wait (compose.ts `wait.abort(answer)`)
+    // is cancelled inside this loop, which goes on to the writers behind it (one nested loop per
+    // such waiter overflowed the stack past a few hundred and left waiters queued for good).
+    if (this.#reconsidering) return;
+    this.#reconsidering = true;
+    try {
+      this.#reconsiderLoop(from);
+    } finally {
+      this.#reconsidering = false;
+    }
+  }
+
+  #reconsidering = false;
+
+  #reconsiderLoop(from: number): void {
+    for (const waiter of this.#queue.slice(from)) {
+      if (waiter.reconsider === null || !this.#queue.includes(waiter)) continue;
+      const order = waiter.order;
+      waiter.reconsider();
+      // Placed again only when its flags moved it: one whose place stands keeps it, behind the
+      // writers it waited behind (#69 r8 review P1 3: taken out and put back at the end of its
+      // order, it passed a surviving blocker, and a DROP TRIGGER behind that blocker ran first).
+      // One from an earlier turn keeps its place: its holder has ended (`#enqueue`).
+      if (waiter.order === order || waiter.turn !== this.#turn) continue;
+      const at = this.#queue.indexOf(waiter);
+      if (at < 0) continue;
+      this.#queue.splice(at, 1);
+      this.#enqueue(waiter);
+    }
   }
 
   /**

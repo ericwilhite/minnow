@@ -45,7 +45,7 @@ import { OwnedAdminReply } from "./admin-reply.js";
 import { RequestExpiredError, SessionLostError, DatabaseReplacedError } from "../errors.js";
 import { LIVENESS_IDLE_RELEASE_MS } from "./election.js";
 import { beginTask } from "../exec/pipeline.js";
-import { QueryCancelledError } from "../exec/errors.js";
+import { PlanShapeChangedError, QueryCancelledError } from "../exec/errors.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
 import type { Admission, Outcome } from "../format/ledger.js";
@@ -60,7 +60,8 @@ import type {
   RunOutcome,
   SyncRun,
 } from "./engine.js";
-import { IdleTransactionTimer } from "./engine.js";
+import { IdleTransactionTimer, samePrepared, sameParameters } from "./engine.js";
+import type { PhysicalType } from "../types.js";
 import {
   CancelledError,
   CommittedWithoutResultError,
@@ -82,10 +83,12 @@ import {
   type Hello,
   type OwnerMessage,
   type Request,
+  type StatementRequest,
   type StatementSummary,
   type StepDown,
   type WireColumnMeta,
 } from "./protocol.js";
+import type { ArrivalDecision } from "./locks.js";
 
 /** The slice of a MessagePort the server needs (a Worker's own scope works too). */
 export interface ServerPort {
@@ -964,7 +967,7 @@ class Connection {
       return "other";
     let planned: PlannedStatement;
     try {
-      planned = this.#planStatement(this.#engineSession(slot), request.text, request.prepared);
+      planned = this.#planStatement(this.#engineSession(slot), request);
     } catch {
       return "other";
     }
@@ -1069,7 +1072,7 @@ class Connection {
     const lowering: { text: string | null } = { text: null };
     if (request.t === "statement" && session !== null) {
       try {
-        planned = this.#planStatement(session, request.text, request.prepared, lowering);
+        planned = this.#planStatement(session, request, lowering);
         if (
           request.scopedTransaction === true &&
           (planned.control === "begin" ||
@@ -1086,6 +1089,29 @@ class Connection {
       } catch (error) {
         planError = error;
       }
+    }
+    // An autocommit write arriving while another writer holds the turn or waits for it: how
+    // PostgreSQL's locks answer it (owner/locks.ts). Planned on its turn when its arrival plan
+    // failed and it waits for a conflicting relation lock first: admitted and run like any write.
+    // One that waits only for row locks was analysed on arrival: its plan error is its answer.
+    const arrival = this.#arrival(request, session, planned);
+    let onTurn: string | null = null;
+    // A prepared one too, from its handle's text, with the parameter types and result columns its
+    // client was told (`RunContext.prepared`; #69 r9 review P2 3: refused 0A000 at once, where
+    // PostgreSQL waits for the lock and re-analyses after the holder, whose commit may restore
+    // its shape).
+    const turnText = request.t === "statement" ? this.#statementText(request) : null;
+    if (
+      planError !== null &&
+      arrival?.kind === "wait" &&
+      arrival.analysed !== true &&
+      request.t === "statement" &&
+      turnText !== null &&
+      session?.runOnTurn !== undefined
+    ) {
+      onTurn = turnText;
+      planError = null;
+      lowering.text = null;
     }
     const before = session?.transaction ?? "idle";
     const scope = ledgerScope({
@@ -1132,39 +1158,91 @@ class Connection {
       this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
       return;
     }
-    return this.#execute(request, planned, slot, session, before);
+    return this.#execute(request, planned, slot, session, before, onTurn, arrival);
+  }
+
+  /**
+   * The arrival decision of an autocommit write or DDL statement (`CatalogOwnerEngine
+   * .arrivalDecision`): its text when it planned as one, or failed to plan outside a transaction;
+   * undefined for anything else (a query, a statement inside a transaction).
+   */
+  #arrival(
+    request: Request,
+    session: EngineSession | null,
+    planned: PlannedStatement | null,
+  ): ArrivalDecision | undefined {
+    if (
+      request.t !== "statement" ||
+      session === null ||
+      request.scopedTransaction === true ||
+      request.queryOnly === true ||
+      session.transaction !== "idle"
+    )
+      return undefined;
+    const engine = this.#server.engine;
+    if (engine.arrivalDecision === undefined) return undefined;
+    if (planned !== null)
+      return planned.kind === "modify" || planned.kind === "ddl"
+        ? engine.arrivalDecision(planned.text)
+        : undefined;
+    const text = this.#statementText(request);
+    return text === null ? undefined : engine.arrivalDecision(text);
+  }
+
+  /** A statement's SQL: its text, else its prepared handle's (a held handle sends none). */
+  #statementText(request: StatementRequest): string | null {
+    if (request.text !== null) return request.text;
+    if (request.prepared === null) return null;
+    return this.#prepared.get(String(request.prepared))?.text ?? null;
   }
 
   /** Plans against the session's catalog (a transaction's own DDL included). */
   #planStatement(
     session: EngineSession,
-    text: string | null,
-    prepared: number | null,
+    request: StatementRequest,
     lowering: { text: string | null } = { text: null },
   ): PlannedStatement {
+    const { text, prepared } = request;
     // Records the text being lowered: when lowering throws, it stays (`statementFailed`).
-    const plan = (sql: string): PlannedStatement => {
+    const plan = (sql: string, parameters?: readonly PhysicalType[]): PlannedStatement => {
       lowering.text = sql;
-      const planned = session.plan(sql);
+      const planned = session.plan(sql, parameters);
       lowering.text = null;
       return planned;
     };
-    if (prepared !== null) {
-      const entry = this.#prepared.get(String(prepared));
-      if (entry === undefined) {
-        if (text !== null) return plan(text);
-        throw new ProtocolError(`Prepared statement ${String(prepared)} does not exist`);
-      }
-      if (text !== null && text !== entry.text)
-        throw new ProtocolError("Prepared fallback SQL does not match its handle");
-      // Re-planned against the session's catalog when it differs (the planned entry stays the
-      // shared one, so a transaction's private plan never outlives it).
-      return entry.planned.catalogVersion === session.catalogVersion
-        ? entry.planned
-        : plan(entry.text);
+    if (prepared === null) {
+      if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
+      return plan(text);
     }
-    if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
-    return plan(text);
+    const entry = this.#prepared.get(String(prepared));
+    if (entry === undefined) {
+      if (text === null)
+        throw new ProtocolError(`Prepared statement ${String(prepared)} does not exist`);
+      // The handle is gone here (evicted, or a new connection): its fallback text plans as the
+      // handle would, from what its client was told at prepare.
+      const shape = request.preparedShape;
+      if (shape === undefined)
+        throw new ProtocolError("A prepared fallback needs the shape its client was told");
+      const planned = plan(text);
+      if (sameParameters(planned.parameters, shape.parameters)) {
+        if (!samePrepared(planned, shape)) throw new PlanShapeChangedError();
+        return planned;
+      }
+      const replanned = plan(text, shape.parameters);
+      if (!samePrepared(replanned, shape)) throw new PlanShapeChangedError();
+      return replanned;
+    }
+    if (text !== null && text !== entry.text)
+      throw new ProtocolError("Prepared fallback SQL does not match its handle");
+    // Re-planned against the session's catalog when it differs (the planned entry stays the
+    // shared one, so a transaction's private plan never outlives it).
+    if (entry.planned.catalogVersion === session.catalogVersion) return entry.planned;
+    // Re-analysed as PostgreSQL re-analyses a prepared statement: with the parameter types its
+    // client binds with, and refused (0A000) on every execute while its result columns differ
+    // from those its client was told at prepare, until it is deallocated.
+    const replanned = plan(entry.text, entry.planned.parameters);
+    if (!samePrepared(replanned, entry.planned)) throw new PlanShapeChangedError();
+    return replanned;
   }
 
   #answerAdmission(
@@ -1275,17 +1353,37 @@ class Connection {
     });
   }
 
-  #context(request: Request, signal: AbortSignal, commits: boolean): RunContext {
+  #context(
+    request: Request,
+    signal: AbortSignal,
+    commits: boolean,
+    arrival?: ArrivalDecision,
+  ): RunContext {
     const result = "result" in request ? request.result : null;
-    return {
+    const context: {
+      -readonly [K in keyof RunContext]: RunContext[K];
+    } = {
       signal,
       request: commits
         ? { clientId: this.#clientBytes, sequence: request.seq, sentAtMs: request.sentAtMs }
         : null,
       windowBytes: result?.windowBytes ?? 2 * BATCH_TARGET_BYTES,
       frameRows: result?.frameRows ?? null,
-      ...(result?.recycle === true ? { outputBuffers: this.#returnPool() } : {}),
     };
+    if (result?.recycle === true) context.outputBuffers = this.#returnPool();
+    const prepared = this.#preparedContext(request);
+    if (prepared !== undefined) context.prepared = prepared;
+    if (arrival !== undefined) context.arrival = arrival;
+    return context;
+  }
+
+  /** What a prepared statement's client was told at prepare (`RunContext.prepared`). */
+  #preparedContext(request: Request): RunContext["prepared"] {
+    if (request.t !== "statement" || request.prepared === null) return undefined;
+    const entry = this.#prepared.get(String(request.prepared));
+    if (entry !== undefined) return entry.planned;
+    // A fallback (`#planStatement`): the shape its client sent, which it was told at prepare.
+    return request.preparedShape;
   }
 
   #returnPool(): ReturnPool {
@@ -1315,6 +1413,8 @@ class Connection {
     slot: SessionSlot | null,
     session: EngineSession | null,
     before: AnsweredRequest["before"],
+    onTurn: string | null = null,
+    arrival?: ArrivalDecision,
   ): void | Promise<void> {
     const server = this.#server;
     const engine = server.engine;
@@ -1354,7 +1454,7 @@ class Connection {
     };
 
     // The commit identity goes to every run that may commit; the composition decides.
-    const context = this.#context(request, abort.signal, true);
+    const context = this.#context(request, abort.signal, true, arrival);
     let run: Run | SyncRun | null = null;
     const inSession = (): EngineSession => {
       if (session === null) throw new ProtocolError(`${request.t} needs a session`);
@@ -1363,6 +1463,13 @@ class Connection {
     try {
       switch (request.t) {
         case "statement": {
+          if (onTurn !== null) {
+            const owner = inSession();
+            if (owner.runOnTurn === undefined)
+              throw new ProtocolError("A statement without a plan");
+            run = owner.runOnTurn(onTurn, request.params, context);
+            break;
+          }
           if (planned === null) throw new ProtocolError("A statement without a plan");
           if (request.result.recycle === true && planned.kind !== "query")
             throw new TypeError("Streaming export requires a query");
@@ -1588,6 +1695,9 @@ class Connection {
       id: request.id,
       columns: planned.columns,
       parameters: planned.parameters,
+      ...(planned.parameterTypeIds === undefined
+        ? {}
+        : { parameterTypeIds: planned.parameterTypeIds }),
       catalogVersion: planned.catalogVersion,
       controlsTransaction: planned.controlsTransaction,
       statementKind:
@@ -1684,7 +1794,9 @@ class Connection {
     const engine = this.#server.engine;
     run.done.catch(() => undefined);
     const wantRows = "result" in request ? request.result.wantRows : false;
-    const columnsMeta = planned?.columns ?? [];
+    // The plan it runs reports its columns (an autocommit write re-planned on the catalog it
+    // runs on), read when they are sent: after it holds the writer turn.
+    const columnsOf = () => run.columns ?? planned?.columns ?? [];
     let columnsSent = false;
     const stream: Stream = {
       results: run.results,
@@ -1708,7 +1820,7 @@ class Connection {
       for (const frame of pending) for (const buffer of frame.transfer) transfer.push(buffer);
       const columns = columnsSent
         ? null
-        : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1);
+        : this.#columnsFor(request, columnsOf(), planned?.catalogVersion ?? -1);
       columnsSent = true;
       this.post(
         {
@@ -1755,7 +1867,7 @@ class Connection {
         pending.push(frame);
       }
       const outcome = await run.done;
-      if (this.#drainingForRestore && !(run.reachedCommit && columnsMeta.length === 0))
+      if (this.#drainingForRestore && !(run.reachedCommit && columnsOf().length === 0))
         throw running.lost ?? new SessionLostError("result", request.seq);
       stream.finished = true;
       this.#finishLedger(request, planned, before, session, outcome, false, null, run);
@@ -1764,7 +1876,7 @@ class Connection {
         planned,
         pending,
         columnsSent,
-        columnsMeta,
+        columnsOf(),
         outcome,
         session,
         false,
@@ -1790,7 +1902,7 @@ class Connection {
           planned,
           [],
           columnsSent,
-          columnsMeta,
+          columnsOf(),
           outcome,
           session,
           true,

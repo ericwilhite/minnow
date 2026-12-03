@@ -17,6 +17,7 @@ const REFUSED: Readonly<Record<string, readonly string[]>> = {
   ],
   "union-all-phase-arm": ["SELECT 'a' || 'b' AS c UNION ALL SELECT 'c'"],
   "json-parameter-document": ["INSERT INTO j SELECT 1, ($1::text)::jsonb"],
+  "drop-column-dependent-index": ["ALTER TABLE x DROP COLUMN v"],
 };
 
 it("every listed gap names a refusal the engine raises", async () => {
@@ -27,6 +28,8 @@ it("every listed gap names a refusal the engine raises", async () => {
       "CREATE TABLE c(id INT PRIMARY KEY, v TEXT CHECK (v || 'x' <> 'zx'))",
       "CREATE TABLE g(id INT PRIMARY KEY, v TEXT, w TEXT GENERATED ALWAYS AS (v || '!') STORED)",
       "CREATE TABLE j(id INT PRIMARY KEY, d JSONB)",
+      "CREATE TABLE x(id INT PRIMARY KEY, v TEXT)",
+      "CREATE INDEX x_v ON x (v)",
     ])
       await core.execute(ddl);
     for (const [id, statements] of Object.entries(REFUSED))

@@ -1,3 +1,4 @@
+import type { ArrivalDecision } from "./locks.js";
 import type { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 /**
@@ -68,12 +69,18 @@ import type { StatementHoldings } from "../memory/governor.js";
 import type { SequenceSession } from "../exec/executor.js";
 import type { ResultFrame, ResultStream } from "../exec/result.js";
 import type { ReturnPool } from "../exec/return-pool.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import type { ParameterizedPlan, ParameterizedText } from "../lower/parameterize.js";
 import type { WireInputColumn } from "./frame.js";
 import type { LedgerSession, OwnerLedger } from "./outcomes.js";
 import type { LoweredStatement } from "./planner.js";
-import type { StatementSummary, TransactionState, WireColumnMeta, WireValue } from "./protocol.js";
+import type {
+  PreparedShape,
+  StatementSummary,
+  TransactionState,
+  WireColumnMeta,
+  WireValue,
+} from "./protocol.js";
 
 /** A statement planned for the current catalog version. Cached; shared across connections. */
 export interface PlannedStatement {
@@ -81,6 +88,8 @@ export interface PlannedStatement {
   readonly kind: "query" | "modify" | "ddl" | "transactionControl" | "utility";
   readonly columns: readonly WireColumnMeta[];
   readonly parameters: readonly PhysicalType[];
+  /** `Prepared.parameterTypeIds`: the enum identity each parameter type names. */
+  readonly parameterTypeIds?: ReadonlyArray<number | null>;
   readonly controlsTransaction: boolean;
   /** For transaction control: what it does (outcomes.ts `AnsweredRequest.control`). */
   readonly control: "begin" | "commit" | "rollback" | "other" | null;
@@ -110,6 +119,15 @@ export interface RunContext {
   readonly windowBytes: number;
   /** Upper bound on rows per frame, or null. */
   readonly frameRows: number | null;
+  /**
+   * A prepared statement's: what its client was told at prepare (its result columns, its
+   * parameter types). A re-plan keeps the parameter types and must keep the columns.
+   */
+  readonly prepared?: PreparedShape;
+  /** An autocommit write's arrival decision (`CatalogOwnerEngine.arrivalDecision`). */
+  /** Set where it arrives; decided again while it waits when a writer ahead of it leaves the
+   * queue unserved (`BeginOptions.reconsider`). */
+  arrival?: ArrivalDecision;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */
@@ -118,6 +136,9 @@ export type RunOutcome = Pick<StatementSummary, "command" | "rowCount" | "counts
 export interface Run {
   /** The executor's stream (B4), pulled by the server. Empty for statements without rows. */
   readonly results: ResultStream;
+  /** The columns of the plan it runs, when that may differ from its arrival plan's (an
+   * autocommit write re-planned on the catalog it runs on). Read once results flow. */
+  readonly columns?: readonly WireColumnMeta[] | undefined;
   /** Owner-facing: the terminal `done` may be sent (see "Completions"). */
   readonly done: Promise<RunOutcome>;
   /** After all frames return, fences result-grant/borrowed-IO cleanup. Live teardown awaits
@@ -172,7 +193,14 @@ export interface EngineSession {
    * plans against a transaction's uncommitted schema stay private to the session and are dropped
    * when the transaction ends or rolls back to a savepoint.
    */
-  plan(text: string): PlannedStatement;
+  plan(text: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement;
+  /**
+   * An autocommit write planned once it holds the writer turn, from `text` on the catalog it runs
+   * on (PostgreSQL analyses a write after locking its target): its arrival plan failed on a
+   * column or conflict target the transaction holding the turn is adding. It waits for the turn
+   * in arrival order like any write; a planning error then is its answer.
+   */
+  runOnTurn?(text: string, params: readonly WireValue[], context: RunContext): Run;
   /**
    * An admitted statement failed to plan (`text`'s lowering threw): it takes the open
    * transaction's snapshot as PostgreSQL's would once the text raw-parsed, by its first words
@@ -269,6 +297,13 @@ export interface OwnerEngine {
   /** Parses, rewrites and lowers `text`, or returns the cached plan. Throws SQL errors. */
   plan(text: string): PlannedStatement;
   /**
+   * How an autocommit write arriving now is answered while another writer holds the turn or waits
+   * for it (owner/locks.ts `arrivalDecision`): from the catalog it arrives to, at once; once it
+   * has waited for a conflicting lock, planned again on its turn (`EngineSession.runOnTurn` when
+   * its arrival plan failed); or run as it arrived. `RUN_AT_ONCE` when no other writer is there.
+   */
+  arrivalDecision?(text: string): ArrivalDecision;
+  /**
    * The write path's delivery rule (access/write-path.ts "Delivery"): null when everything up to
    * `lsn` is durable (or the mode is relaxed), else a promise for it. The server checks it per
    * frame before posting.
@@ -355,4 +390,54 @@ export class IdleTransactionTimer {
       this.#onExpire();
     }, this.#timeoutMs);
   }
+}
+
+/**
+ * Whether a statement planned again is still the prepared statement its client was told of: the
+ * same result columns (`sameColumns`), and each parameter type naming the same enum it named at
+ * prepare (`parameterTypeIds`: one dropped and created again, however alike, is another type;
+ * PostgreSQL fails such an execute, #69 r10 review P1 1). Its parameter types are its own: the
+ * caller planned it with them.
+ */
+export function samePrepared(planned: PlannedStatement, shape: PreparedShape): boolean {
+  if (!sameColumns(planned.columns, shape.columns)) return false;
+  const was = shape.parameterTypeIds ?? [];
+  const now = planned.parameterTypeIds ?? [];
+  for (let k = 0; k < Math.max(was.length, now.length); k++)
+    if ((was[k] ?? null) !== (now[k] ?? null)) return false;
+  return true;
+}
+
+/** Parameter types compared by value, as `sameColumns` compares result types. */
+export function sameParameters(a: readonly PhysicalType[], b: readonly PhysicalType[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((type, k) => {
+      const other = b.at(k);
+      return other !== undefined && samePhysicalType(type, other);
+    })
+  );
+}
+
+/**
+ * Whether two statements' result columns are the same result type, as PostgreSQL's prepared
+ * statement requires on re-analysis: names, types, SQL type names and renderings. Nullability is
+ * no part of it (a prepared statement survives SET NOT NULL); types compare by value, and an enum
+ * also by its catalog identity (`typeId`: one dropped and created again is another type).
+ */
+export function sameColumns(a: readonly WireColumnMeta[], b: readonly WireColumnMeta[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((column, k) => {
+      const other = b.at(k);
+      if (other === undefined) return false;
+      return (
+        column.name === other.name &&
+        samePhysicalType(column.type, other.type) &&
+        column.sqlType === other.sqlType &&
+        column.render === other.render &&
+        column.typeId === other.typeId
+      );
+    })
+  );
 }

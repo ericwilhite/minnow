@@ -222,6 +222,52 @@ export interface BeginOptions {
    * waits for requests that may need that credit.
    */
   readonly holdsCredit?: boolean;
+  /**
+   * What the writer will run (an autocommit statement): from the moment it waits for the slot, or
+   * takes it, until its transaction ends, a statement arriving behind it reads what it locks from
+   * these (`WritePath.holderStatements`, `queuedWriters`; owner/locks.ts), as PostgreSQL's
+   * statement holds its locks from its analysis on.
+   */
+  readonly statements?: readonly HolderStatement[];
+  /** PostgreSQL would run it at once (it waits for no lock of a writer ahead): a statement
+   * arriving after it then arrives to the catalog it leaves (owner/locks.ts `QueuedLocks`). */
+  readonly ranAtOnce?: boolean;
+  /** Run at once in PostgreSQL, held behind a writer waiting ahead (owner/locks.ts
+   * `ArrivalDecision.held`): it takes that writer's order (`waits`). */
+  readonly held?: boolean;
+  /**
+   * It waits for a lock another writer holds (owner/locks.ts `arrivalDecision` "wait"). Writers
+   * PostgreSQL would have run already take the turn before it, then those that wait for no lock
+   * but for another writer's uncommitted catalog row, then those that wait for a lock, each in
+   * arrival order: the order PostgreSQL's locks let them finish in. Only while the turn holder it
+   * arrived behind holds the turn: once that one ends, its wait is over, and no writer arriving
+   * later is served before it (#69 r9 review P1 2: a stream of unrelated autocommit writes each
+   * passed it again, and it waited as long as the stream lasted).
+   */
+  readonly waits?: boolean;
+  /** Names it creates before any wait: their catalog rows are its, uncommitted. */
+  readonly creating?: readonly string[];
+  /**
+   * Called while it waits for the slot, when a writer ahead of it leaves the queue unserved (its
+   * caller cancelled): what it waited for may be gone, as PostgreSQL grants a lock request queued
+   * behind a cancelled one at once (owner/locks.ts). Its new flags (the queue reorders it by
+   * them), or null to keep them. It may also end its own wait through its signal.
+   */
+  readonly reconsider?: () => Pick<
+    BeginOptions,
+    "ranAtOnce" | "held" | "waits" | "creating"
+  > | null;
+}
+
+/** A statement a writer runs (its text), or a batch write of a table (the client API's). */
+export type HolderStatement = string | { readonly writes: string };
+
+/** A writer waiting for the slot that said what it will run (`BeginOptions`). */
+export interface QueuedWriter {
+  readonly statements: readonly HolderStatement[];
+  readonly ranAtOnce: boolean;
+  readonly held?: boolean;
+  readonly creating: readonly string[];
 }
 
 export interface WritePath {
@@ -254,6 +300,20 @@ export interface WritePath {
   pin(options?: PinOptions): Snapshot;
   /** Waits for the writer slot (FIFO) and for backpressure. */
   begin(options?: BeginOptions): Promise<WriteTransaction>;
+  /** Writers waiting now for the slot (`begin`). */
+  readonly waitingWriters?: number;
+  /**
+   * What the writer holding the slot has run and is running (`WriteTransaction.noteStatement`,
+   * `BeginOptions.statements`), from the moment it takes the slot (it may still wait on
+   * backpressure or a merge stall before its transaction begins); null while no writer holds
+   * it (maintenance locks nothing a statement names).
+   */
+  readonly holderStatements?: readonly HolderStatement[] | null;
+  /** The writers waiting for the slot that said what they will run, in queue order. */
+  readonly queuedWriters?: readonly QueuedWriter[];
+  /** The catalog of the transaction holding the writer slot, its uncommitted changes included;
+   * null while no transaction holds it. */
+  readonly holderCatalog?: CatalogView | null;
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */
   durable(lsn: number): Promise<void> | null;
   /**
@@ -289,6 +349,8 @@ export interface WriteTransaction {
   readonly state: "open" | "committing" | "committed" | "rolledBack" | "failed";
   /** Starts the next statement. One statement at a time: the previous one must have ended. */
   statement(options: StatementOptions): Statement;
+  /** Records a statement this transaction runs, before it runs (`WritePath.holderStatements`). */
+  noteStatement?(statement: HolderStatement): void;
   /** A rollback point after every ended statement so far. */
   savepoint(): Savepoint;
   /** Undoes statements after `savepoint` (it stays usable); later savepoints are discarded. */
