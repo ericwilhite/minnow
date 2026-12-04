@@ -357,6 +357,55 @@ export const LONG_KEY_LIMIT_STATES = [
   "backfill replay",
 ] as const;
 
+/**
+ * next/write/engine.ts `#replayInvalidationsOwed` and the replay checks it rests on: one commit
+ * invalidates indexes, maybe retires them, and the log may lack a record or carry a faulty one.
+ */
+export const OVERSIZED_INVALIDATION_REPLAY_STATES = [
+  "backfill invalidates",
+  "insert invalidates",
+  "short key stays valid",
+  "two indexes invalidated in one commit",
+  "first index kept beside a second",
+  "name reused under a new id",
+  "index dropped",
+  "table dropped",
+  "index kept",
+  "unrelated ALTER keeps the invalid flag",
+  "WAL reopen",
+  "power-loss image",
+  "retired invalidated index recovers",
+  "kept invalidated index recovers",
+  "every invalidation missing refused",
+  "only the first invalidation missing refused",
+  "ALTER dropping the invalid flag refused",
+  "retired index id reused refused",
+  "another table's ALTER listing a live id refused",
+  "CREATE TABLE listing a live id refused",
+  "CREATE TABLE listing a dropped id refused",
+] as const;
+
+/** next/write/engine.ts `#replayCatalog`: a build that a later truncate in its commit replaces. */
+export const TRUNCATE_REPLACES_BUILD_STATES = [
+  "oversized row deleted before the build",
+  "oversized row kept before the build",
+  "unique build",
+  "index dropped before the truncate",
+  "index survives valid",
+  "index survives invalid",
+  "short row after the truncate",
+  "oversized row after the truncate",
+  "no row after the truncate",
+  "build before the truncate",
+  "build after the truncate",
+  "another table truncated after the build",
+  "another table's build invalidated",
+  "another table's unlogged build refused",
+  "another table's unlogged build replaced by its truncate",
+  "WAL reopen",
+  "power-loss image",
+] as const;
+
 export const OVERFLOW_PUBLICATION_STATES = [
   "hundreds of retained summaries",
   "maximum text pieces",
