@@ -191,7 +191,21 @@ for (const seed of seedsFor("next-live-column-codec", [8902, 8903])) {
             backing.set(bytes, 3);
             const unaligned = backing.subarray(3, 3 + bytes.length);
             const decoded = decodeLiveColumn(unaligned, vector.type);
-            expect(decoded).toEqual(decodeColumn(bytes, vector.type));
+            const native = decodeColumn(bytes, vector.type);
+            expect(decoded).toEqual(native);
+            // Only replay asks to share (`decodeColumnBytes`): the page reader and the default
+            // native decoder copy a varlen column's values, so neither keeps its input alive.
+            if (decoded.data.layout === "varlen" && native.data.layout === "varlen") {
+              expect(decoded.data.bytes.buffer, "page reader copies").not.toBe(unaligned.buffer);
+              expect(native.data.bytes.buffer, "default native decode copies").not.toBe(
+                bytes.buffer,
+              );
+              const shared = decodeColumn(bytes, vector.type, true).data;
+              expect(
+                shared.layout === "varlen" && shared.bytes.buffer === bytes.buffer,
+                "a shared decode views its input",
+              ).toBe(true);
+            }
             expect(encodeColumn(decoded, 0, count)).toEqual(bytes);
             expect(unaligned).toEqual(bytes);
             reach.reach(kind);

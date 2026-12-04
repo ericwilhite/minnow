@@ -1,20 +1,24 @@
 /**
  * Replay decodes a logged varlen column's values as a view of its logged blob, not a copy
  * (engine.ts `#replayRows`). That is sound only while no consumer keeps the view: the memtable's
- * chunks and the key deltas copy the values out, so once the commit is replayed nothing holds its
- * blob. A consumer that kept the view instead would keep every logged blob of the replayed tail
- * alive beside the copy it made.
+ * chunks and the key deltas copy the values out, so replayed rows and keys do not keep the
+ * preceding commit's input alive. A consumer that kept the view instead would keep logged blobs
+ * of the replayed tail alive beside the copy it made.
  *
- * The check: replay a tail of wide-row commits, record a WeakRef to the backing buffer of each
- * blob decoded as a view, collect, and require them all collected while the reopened write path
- * (and its memtable) stays open. A control blob the test holds must stay, so a collection that
- * cannot see a live buffer fails the test rather than passing it.
+ * The check wraps the decoder. For every varlen vector replay decodes, it requires the values to
+ * be a view of the input blob (so the test sees real sharing, not the request for it) and records
+ * a WeakRef to the blob's backing buffer. It collects at the start of each later commit, before
+ * that commit's body is decoded, and once more after open, and requires every surviving buffer to
+ * be the control: the first blob, which the test holds itself. Then it drops the control and
+ * requires nothing to survive. The control shows a collection can see a live buffer; comparing
+ * identity rather than counting refs lets several blobs share one backing buffer.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { setFlagsFromString } from "node:v8";
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { runInNewContext } from "node:vm";
 import { expect, it, vi } from "vitest";
+import { MEMORY_CHUNK_ROWS } from "./columns.js";
 import {
   Harness,
   autocommit,
@@ -30,8 +34,11 @@ import {
 
 const seen = vi.hoisted(() => ({
   recording: false,
-  views: [] as Array<WeakRef<ArrayBufferLike>>,
+  /** One per varlen vector decoded while recording: its input's buffer, and whether it is a view. */
+  blobs: [] as Array<{ ref: WeakRef<ArrayBufferLike>; viewed: boolean }>,
   control: null as ArrayBufferLike | null,
+  /** At the start of each replayed commit: blobs decoded before it, and how many are not the control. */
+  boundaries: [] as Array<{ earlier: number; kept: number }>,
 }));
 
 vi.mock("../vector/column-codec.js", async (original) => {
@@ -39,13 +46,44 @@ vi.mock("../vector/column-codec.js", async (original) => {
   return {
     ...actual,
     decodeColumnBytes: (...args: Parameters<typeof actual.decodeColumnBytes>) => {
-      const [bytes, , , , shareValues] = args;
-      if (seen.recording && shareValues === true) {
+      const result = actual.decodeColumnBytes(...args);
+      if (seen.recording && result.data.layout === "varlen") {
         // The backing buffer: a blob that is a subarray of a larger buffer keeps all of it.
-        seen.views.push(new WeakRef(bytes.buffer));
-        seen.control ??= bytes.buffer;
+        const buffer = args[0].buffer;
+        seen.blobs.push({ ref: new WeakRef(buffer), viewed: result.data.bytes.buffer === buffer });
+        seen.control ??= buffer;
       }
-      return actual.decodeColumnBytes(...args);
+      return result;
+    },
+  };
+});
+
+// Recovery hands each committed transaction to its sink's `commit`, which decodes and replays
+// that body. Its start is a boundary at which no earlier commit's blob may be kept.
+vi.mock("../format/log-frame.js", async (original) => {
+  const actual = await original<typeof import("../format/log-frame.js")>();
+  return {
+    ...actual,
+    scanLogIncremental: (...args: Parameters<typeof actual.scanLogIncremental>) => {
+      const [reader, slots, incarnation, sink, charge] = args;
+      return actual.scanLogIncremental(
+        reader,
+        slots,
+        incarnation,
+        {
+          part: (frame) => sink.part(frame),
+          abandon: (parts) => sink.abandon(parts),
+          commit: async (transaction, lastLsn) => {
+            if (seen.recording && seen.blobs.length > 0)
+              seen.boundaries.push({
+                earlier: seen.blobs.length,
+                kept: await keptBeyondControl(),
+              });
+            return sink.commit(transaction, lastLsn);
+          },
+        },
+        charge,
+      );
     },
   };
 });
@@ -53,16 +91,26 @@ vi.mock("../vector/column-codec.js", async (original) => {
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
 
-async function collect(): Promise<void> {
+/** Collects; then the number of recorded blobs that survive and are not the control. */
+async function keptBeyondControl(): Promise<number> {
   for (let i = 0; i < 6; i++) {
     // A WeakRef's target stays alive until the job that dereferenced or created it ends.
     await new Promise<void>((resolve) => setImmediate(resolve));
     gc();
   }
+  return seen.blobs.filter(({ ref }) => {
+    const buffer = ref.deref();
+    return buffer !== undefined && buffer !== seen.control;
+  }).length;
 }
+
+const COMMITS = 8;
+const ROWS_PER_COMMIT = 257;
 
 it("a replayed commit's logged varlen blobs go once its rows are stored", async () => {
   expect(typeof gc).toBe("function");
+  // The tail fills the first memtable chunk and starts a second, so a chunk seals during replay.
+  expect(COMMITS * ROWS_PER_COMMIT).toBeGreaterThan(MEMORY_CHUNK_ROWS);
   const h = new Harness("strict", "sim");
   let path = await h.open();
   let t = 0;
@@ -89,9 +137,18 @@ it("a replayed commit's logged varlen blobs go once its rows are stored", async 
     });
   });
   const expected: Array<[number, string | null, string]> = [];
-  for (let from = 0; from < 64; from += 8) {
-    const ids = Array.from({ length: 8 }, (_, k) => from + k);
-    const values = ids.map((id) => (id % 5 === 0 ? null : String(id).repeat(4096 / 2)));
+  for (let commit = 0; commit < COMMITS; commit++) {
+    const ids = Array.from({ length: ROWS_PER_COMMIT }, (_, k) => commit * ROWS_PER_COMMIT + k);
+    // Mostly short values, NULLs, empty strings and one wide value (1,060,001 bytes of UTF-8).
+    const values = ids.map((id) =>
+      id === 7
+        ? "é".repeat(530000) + "!"
+        : id % 5 === 0
+          ? null
+          : id % 7 === 0
+            ? ""
+            : "𐀀:" + String(id),
+    );
     const keys = ids.map((id) => "key " + String(id));
     ids.forEach((id, k) => expected.push([id, values[k] ?? null, keys[k] ?? ""]));
     await autocommit(path, (s) =>
@@ -103,14 +160,31 @@ it("a replayed commit's logged varlen blobs go once its rows are stored", async 
   path = await h.crash();
   seen.recording = false;
   try {
-    // The tail was replayed: both text columns of every commit were decoded as views.
-    expect(seen.views.length).toBeGreaterThanOrEqual(2 * 8);
-    await collect();
-    const kept = seen.views.filter((ref) => ref.deref() !== undefined).length;
-    // The control is the one blob still held, by the test.
+    // Two text columns per logged row effect. The commit that crosses the chunk boundary logs two
+    // effects (an insert is logged split at the boundary), so 9 effects in all.
+    expect(seen.blobs.length).toBe(2 * (COMMITS + 1));
+    expect(
+      seen.blobs.every(({ viewed }) => viewed),
+      "replay's varlen values are a view of their logged blob",
+    ).toBe(true);
+    // Every insert commit after the first started with the earlier commits' blobs recorded.
+    expect(seen.boundaries.map(({ earlier }) => earlier)).toEqual(
+      Array.from({ length: COMMITS - 1 }, (_, k) => 2 * (k + 1)),
+    );
+    expect(
+      seen.boundaries.filter(({ kept }) => kept > 0),
+      "an earlier commit's logged blob still reachable while a later one replays",
+    ).toEqual([]);
+
+    const kept = await keptBeyondControl();
+    // The control survives the collections: the test holds it.
     expect(seen.control).not.toBeNull();
-    expect(seen.views.some((ref) => ref.deref() === seen.control)).toBe(true);
-    expect(kept, "logged blobs still reachable after replay").toBe(1);
+    expect(seen.blobs.some(({ ref }) => ref.deref() === seen.control)).toBe(true);
+    expect(kept, "logged blobs other than the control still reachable after replay").toBe(0);
+    // Released, the control goes too, while the reopened path stays open.
+    seen.control = null;
+    expect(await keptBeyondControl(), "logged blobs still reachable after replay").toBe(0);
+
     // The rows the memtable copied out read back as written.
     const view = path.pin();
     try {
