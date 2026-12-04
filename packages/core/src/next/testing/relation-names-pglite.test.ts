@@ -480,6 +480,8 @@ const ROLES: Record<(typeof NEXT_NAME_ROLE_REACH)[number], (n: string, x: number
     `SELECT ${n} FROM rv`,
     "CREATE TABLE ct AS SELECT z AS c, y AS c FROM t WITH NO DATA",
     `SELECT ${n} FROM ct`,
+    // `*` over USING labels each column with its source's own name, not the numbered key.
+    `SELECT to_json(r)::text AS j FROM (SELECT * FROM (SELECT z, z AS c, y AS c, z + 100 AS ${n} FROM t) q JOIN t u USING (z)) r ORDER BY 1`,
   ],
   // A column two sources of a wildcard both contribute (`SELECT * FROM t x, t y`) is keyed by
   // the engine; outside that block no qualified reference may reach the key (PostgreSQL: 42P01).
@@ -494,6 +496,9 @@ const ROLES: Record<(typeof NEXT_NAME_ROLE_REACH)[number], (n: string, x: number
       `SELECT * FROM (SELECT * FROM t AS ${n}, t y) s ORDER BY 1, 3`,
       `CREATE VIEW kv AS SELECT count(*) AS c FROM (SELECT * FROM t AS ${n}, t y) s WHERE ${q}.z > 0`,
       "SELECT c FROM kv",
+      // Read through USING or NATURAL, the key is not a label, a JSON key or a view column either.
+      `SELECT to_json(q)::text AS j FROM (SELECT * FROM (SELECT *, 7 AS k FROM t AS ${n}, t y) s JOIN (SELECT 7 AS k) u USING (k)) q ORDER BY 1`,
+      `CREATE VIEW kw AS SELECT * FROM (SELECT *, 7 AS k FROM t AS ${n}, t y) s NATURAL JOIN (SELECT 7 AS k) u`,
     ];
   },
   "view, DROP with a dependent view": (n) => [
@@ -557,6 +562,7 @@ const CLEANUP = (n: string) => [
   "DROP VIEW IF EXISTS rv",
   "DROP VIEW IF EXISTS cv",
   "DROP VIEW IF EXISTS kv",
+  "DROP VIEW IF EXISTS kw",
   `DROP VIEW IF EXISTS ${n}`,
   `DROP TABLE IF EXISTS ${n}`,
   "DROP TABLE IF EXISTS g",

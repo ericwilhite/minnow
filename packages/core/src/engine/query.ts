@@ -15015,7 +15015,7 @@ export function bindPendingSelectShapes(
       block,
       (source) => source.columnAliases ?? sourceWildcardColumns(source, columnsOf),
     );
-    if (merged !== undefined) return mergedWildcardSelect(block, merged, shaped);
+    if (merged !== undefined) return mergedWildcardSelect(block, merged, shaped, columnsOf);
     // Wildcard outputs keep their bare column names, as PostgreSQL returns them; only a name
     // that two sources both contribute (`SELECT *` over a join on `id`) is alias-qualified, since
     // a result row cannot carry two columns named `id`.
@@ -15308,7 +15308,16 @@ function mergedWildcardSelect(
   block: CompiledQuery,
   merged: ReadonlyArray<{ name: string; reference: string; qualifier?: string }>,
   shaped: ReadonlyArray<{ source: TableSource; columns: readonly string[] | undefined }>,
+  columnsOf: (tableName: string) => readonly string[] | undefined,
 ): SelectItem[] {
+  // The label is the source's own output name, as `rowWildcardItem` gives it: a derived source's
+  // column may be keyed `c<NUL>2` or `a<NUL>x` while its label is `c` or `a`.
+  const labelOf = (qualifier: string | undefined, name: string): string => {
+    const found = shaped.find(({ source }) => source.alias === qualifier);
+    if (found === undefined) return name;
+    const ordinal = (found.columns ?? []).indexOf(name);
+    return sourceRowOutputNames(found.source, columnsOf)?.[ordinal] ?? name;
+  };
   const expanded = block.select.map((item) => {
     if (item.expression.kind !== "wildcard") return [{ item }];
     const table = item.expression.table;
@@ -15339,7 +15348,7 @@ function mergedWildcardSelect(
             : qualifiedOutput(qualifier, name)
           : name,
     };
-    if (recordDeclaredTypes) rememberRowOutputName(item, name);
+    if (recordDeclaredTypes) rememberRowOutputName(item, labelOf(qualifier, name));
     return item;
   });
   numberRepeatedOutputs(items);

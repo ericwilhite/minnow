@@ -6,7 +6,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
-import { displayNames, isMinted, mint } from "../../engine/minted-names.js";
+import { displayNames, isMinted, mint, qualifiedOutput } from "../../engine/minted-names.js";
 import { compileQuery, compileWithDeclaredTypes } from "../../engine/query.js";
 
 const SRC = join(import.meta.dirname, "..", "..");
@@ -60,8 +60,12 @@ describe("engine-made names", () => {
     // in the user's namespace (constraint, key and sequence names, the RI trigger sort name),
     // the FK support index (#111 mints it), and benchmark data.
     // Each template is matched whole against the exact list: a suffix such as `_key` or a second
-    // template on the line must not let another join through (#109 r4 gate). A join written with
-    // `+`, `.join`, another separator or over several lines is the properties' to catch.
+    // template on the line must not let another join through (#109 r4 gate). It reads each line
+    // on its own, so it does not see a join written with `+`, `.join` or another separator, a
+    // template split over lines, one nested in another template's `${}`, or one after a stray
+    // backtick on its line (in a string, regex or comment); and an allowed template's text passes
+    // wherever it appears (#109 r5 gate). The guard for F7 is the NUL unit test below; this check
+    // is a tripwire for the plain form.
     const joined = /(?:\$\{[^}]+\}_|_\$\{)/u;
     const postgres = new Set([
       '`${table}_${names.join("_")}_fkey`',
@@ -122,5 +126,7 @@ describe("engine-made names", () => {
     expect(new Set(native).size).toBe(3);
     for (const alias of native.slice(1)) expect(alias).toContain("\u0000");
     expect(aliases(sql)).toEqual(["c", "c_2", "c_3"]);
+    // A wildcard key never takes a numbered twin's form, whatever the alias (`FROM t "2", t y`).
+    expect(compileWithDeclaredTypes(() => qualifiedOutput("2", "c"))).not.toBe(native[1]);
   });
 });
