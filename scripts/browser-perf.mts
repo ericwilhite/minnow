@@ -70,7 +70,10 @@ import {
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
 import { compareLegacyResults, type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
-import { knownReferenceFailures } from "./lib/browser-perf-reference-check.mts";
+import {
+  knownReferenceFailures,
+  UnexpectedReferencePass,
+} from "./lib/browser-perf-reference-check.mts";
 import { formatMs, formatRatio, renderTable } from "./lib/browser-perf-results.mts";
 import {
   DEFAULT_PORT,
@@ -339,13 +342,13 @@ function judge(
             message: `reproduced the strict PostgreSQL type mismatch in #${known.issue}`,
           },
         ];
-      } else if (check === "match") {
+      } else if (minnow.failure?.name === UnexpectedReferencePass.name) {
         verdicts.push({
           cell,
           kind: "unexpected-pass",
           fatal: true,
           confirmable: false,
-          message: `matched PostgreSQL; remove this expected failure with #${known.issue}`,
+          message: minnow.failure.message,
         });
       }
     }

@@ -1,106 +1,16 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { AnalyticsCell } from "../browser-perf/catalogue.ts";
-import { canonicalValue, WrongResult } from "../browser-perf/page/canonical.ts";
+import { WrongResult } from "../browser-perf/page/canonical.ts";
 import { wideSpec, wideValue } from "../browser-perf/page/wide-data.ts";
 import type { MeasuredSample, MeasuredValue } from "../browser-perf/protocol.ts";
-import { referenceValueCheck } from "./browser-perf-comparison.mts";
-import { floatBound } from "./browser-perf-float.mts";
+import { knownMismatchValueCheck, referenceValueCheck } from "./browser-perf-comparison.mts";
+import {
+  compareFloatEndpoints,
+  compareOrder,
+  floatLimit,
+} from "./browser-perf-reference-order.mts";
 import type { ReferenceQuery, ReferenceRow } from "./browser-perf-reference-store.mts";
-
-const floatLimit = (row: ReferenceRow, column: number): number => {
-  const input = row.float?.[column];
-  return input === undefined
-    ? 0
-    : floatBound(input[0], Number(input[1]), input[3]) + (input[2] ?? 0);
-};
-
-type Endpoint = readonly [rounded: number, residual: number];
-
-function endpoint(center: number, change: number): Endpoint {
-  // TwoSum: keep the bits lost by adding a small radius to a large key. Otherwise two
-  // disjoint intervals can round to the same endpoint and incorrectly permit an exchange.
-  const rounded = center + change;
-  if (!Number.isFinite(rounded)) throw new Error("Nonfinite float8 order endpoint");
-  const virtual = rounded - center;
-  return [rounded, center - (rounded - virtual) + (change - virtual)];
-}
-
-const above = ([a, da]: Endpoint, [b, db]: Endpoint): boolean => a > b || (a === b && da > db);
-
-function compare<T extends number | bigint>(a: T, b: T): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function decimalOrder(a: string, b: string): number {
-  const left = /^.:(-?\d+)(?:e(-?\d+))?$/.exec(a);
-  const right = /^.:(-?\d+)(?:e(-?\d+))?$/.exec(b);
-  if (left?.[1] === undefined || right?.[1] === undefined)
-    throw new WrongResult("unsupported exact PostgreSQL order value");
-  const ae = Number(left[2] ?? 0);
-  const be = Number(right[2] ?? 0);
-  const scale = Math.min(ae, be);
-  return compare(
-    BigInt(left[1]) * 10n ** BigInt(ae - scale),
-    BigInt(right[1]) * 10n ** BigInt(be - scale),
-  );
-}
-
-function compareOrder(
-  meta: ReferenceQuery,
-  a: readonly MeasuredValue[],
-  b: readonly MeasuredValue[],
-  omitted?: ReferenceRow,
-): number {
-  for (const { column, descending, nullsFirst } of meta.order) {
-    const x = a[column];
-    const y = b[column];
-    if (x === undefined || y === undefined) throw new WrongResult("missing PostgreSQL order value");
-    if (x === null || y === null) {
-      if (x === y) continue;
-      return (x === null) === (nullsFirst ?? descending) ? -1 : 1;
-    }
-    const direction = descending ? -1 : 1;
-    let order: number;
-    switch (meta.fields[column]?.oid) {
-      case 20:
-      case 21:
-      case 23:
-        order = compare(BigInt(String(x)), BigInt(String(y)));
-        break;
-      case 25:
-        order = Buffer.compare(Buffer.from(String(x)), Buffer.from(String(y)));
-        break;
-      case 16:
-        order = compare(Number(x === true || x === "t"), Number(y === true || y === "t"));
-        break;
-      case 701: {
-        // For cutoff membership, compare the omitted row's worst legal key with the
-        // measured boundary. Keep sub-ULP differences when an endpoint rounds to it.
-        const left = endpoint(
-          Number(x) * direction,
-          omitted === undefined ? 0 : floatLimit(omitted, column),
-        );
-        const right = endpoint(Number(y) * direction, 0);
-        order = above(left, right) ? 1 : above(right, left) ? -1 : 0;
-        if (order !== 0) return order;
-        continue;
-      }
-      case 1700:
-        order = decimalOrder(canonicalValue(x, "decimal"), canonicalValue(y, "decimal"));
-        break;
-      case 1082:
-      case 1114:
-      case 1184:
-        order = decimalOrder(canonicalValue(x, "timestamp"), canonicalValue(y, "timestamp"));
-        break;
-      default:
-        throw new Error(`unsupported PostgreSQL sort type ${meta.fields[column]?.type}`);
-    }
-    if (order !== 0) return order * direction;
-  }
-  return 0;
-}
 
 // Remove these entries in the corresponding engine fixes, not in a baseline calibration.
 export const knownReferenceFailures = new Map<
@@ -121,6 +31,10 @@ export class KnownReferenceFailure extends WrongResult {
   }
 }
 
+export class UnexpectedReferencePass extends WrongResult {
+  override readonly name = "UnexpectedReferencePass";
+}
+
 export async function checkReferenceSample(
   db: DatabaseSync,
   cell: AnalyticsCell,
@@ -137,7 +51,7 @@ export async function checkReferenceSample(
       `${cell.id}: reference shape ${meta.rows}×${meta.fields.length}, measured ${sample.rows}×${sample.fields.length}`,
     );
   const known = engine === "minnow" ? knownReferenceFailures.get(cell.id) : undefined;
-  let knownFailure: KnownReferenceFailure | undefined;
+  const reproduced = new Map<string, string>();
   const checks = meta.fields.map((field, c) => {
     const actual = sample.fields[c];
     const check =
@@ -151,14 +65,26 @@ export async function checkReferenceSample(
         actual?.name === field.name &&
         actual.type === known.actual
       ) {
-        knownFailure ??= new KnownReferenceFailure(`${message} (#${known.issue})`, known.issue);
-        return undefined;
+        reproduced.set(field.name, message);
+        // The type is the known defect; every value, the order and the cutoff are still judged.
+        return knownMismatchValueCheck(actual.type, field.type);
       }
       throw new WrongResult(message);
     }
     return check;
   });
-  if (knownFailure !== undefined) throw knownFailure;
+  function checkKnownFields() {
+    if (known === undefined) return;
+    const missing = known.fields.filter((field) => !reproduced.has(field));
+    if (missing.length > 0)
+      throw new UnexpectedReferencePass(
+        `${cell.id}: PostgreSQL type mismatches no longer reproduced for ${missing.join(", ")}; update the expected failure for #${known.issue}`,
+      );
+    throw new KnownReferenceFailure(
+      `${[...reproduced.values()].join("; ")} (#${known.issue})`,
+      known.issue,
+    );
+  }
   const digest = createHash("sha256").update(JSON.stringify(sample.fields));
   let count = 0;
   if (meta.subset !== undefined) {
@@ -200,6 +126,7 @@ export async function checkReferenceSample(
     }
     if (count !== meta.rows)
       throw new WrongResult(`${cell.id}: only ${count} of ${meta.rows} measured rows`);
+    checkKnownFields();
     return digest.digest("hex");
   }
 
@@ -249,11 +176,17 @@ export async function checkReferenceSample(
   if (last !== undefined && meta.storedRows > meta.rows) {
     for (const row of unused.iterate(query)) {
       const omitted = parseRow(row.payload);
-      if (compareOrder(meta, omitted.values, last, omitted) < 0)
+      // A row is mandatory if even its worst legal key is before the measured boundary.
+      if (
+        compareOrder(meta, omitted.values, last, (x, y, column) =>
+          compareFloatEndpoints(x, y, floatLimit(omitted, column), 0),
+        ) < 0
+      )
         throw new WrongResult(
           `${cell.id}: mandatory PostgreSQL top-k row omitted (rank ${Number(row.ordinal) + 1})`,
         );
     }
   }
+  checkKnownFields();
   return digest.digest("hex");
 }

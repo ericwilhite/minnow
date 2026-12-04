@@ -84,7 +84,7 @@ export interface AnalyticsQuery {
   readonly sql: string;
   /** SQLite dialect override. */
   readonly sqlite?: string;
-  /** Results have a top-level ORDER BY and compare as a sequence. */
+  /** Results have a top-level ORDER BY. The rebuild checks row multiplicity and each reply's order. */
   readonly ordered?: boolean;
   /** `export` drains the cursor and verifies every streamed value. */
   readonly kind?: "export";

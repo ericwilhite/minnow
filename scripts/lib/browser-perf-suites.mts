@@ -633,6 +633,7 @@ async function referenceAnalyticsCell(
     const times: number[] = [];
     const cpu: Array<number | null> = [];
     const digests: string[] = [];
+    let known: FailureRecord | undefined;
     p.resetPeak();
     for (let sample = 0; sample <= ctx.warm; sample++) {
       const stage = sample === 0 ? "cold" : "warm";
@@ -683,16 +684,20 @@ async function referenceAnalyticsCell(
         );
       } catch (error) {
         if (!(error instanceof WrongResult)) return fail(thrownFailure("transport", error));
-        return fail({
+        const failure: FailureRecord = {
           class: "wrong-result",
           name: error.name,
           message: `${stage} ${sample}: ${error.message}`,
           stage: "verify",
           ...(error instanceof KnownReferenceFailure ? { knownIssue: error.issue } : {}),
-        });
+        };
+        // A known type defect is reported only after every sample's values were verified.
+        if (!(error instanceof KnownReferenceFailure)) return fail(failure);
+        known ??= failure;
       }
       times.push(answer.timeMs);
     }
+    if (known !== undefined) return fail(known);
     const [coldMs, ...samples] = times;
     const warmCpu = cpu.slice(1);
     const peakRssMB = p.peak();

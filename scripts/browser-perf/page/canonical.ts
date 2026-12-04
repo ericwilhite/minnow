@@ -10,7 +10,7 @@ type ValueKind =
   "integer" | "decimal" | "float" | "boolean" | "date" | "timestamp" | "timestamptz" | "text";
 
 export class WrongResult extends Error {
-  override readonly name = "WrongResult";
+  override readonly name: string = "WrongResult";
 }
 
 /**

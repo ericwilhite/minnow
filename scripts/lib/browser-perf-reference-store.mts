@@ -57,6 +57,7 @@ export function referenceKey(id: string): string {
     "apps/site/bench/benchmark.ts",
     "scripts/browser-perf/catalogue.ts",
     "scripts/browser-perf/dataset-counts.ts",
+    "scripts/browser-perf/page/canonical.ts",
     "scripts/browser-perf/star-types.ts",
     "scripts/browser-perf/page/wide-data.ts",
   ]);
@@ -64,6 +65,7 @@ export function referenceKey(id: string): string {
     "package-lock.json",
     "scripts/browser-perf/postgres-reference.mts",
     "scripts/lib/browser-perf-float.mts",
+    "scripts/lib/browser-perf-reference-order.mts",
     "scripts/lib/browser-perf-reference-store.mts",
     "scripts/browser-perf-reference.mts",
   ]);

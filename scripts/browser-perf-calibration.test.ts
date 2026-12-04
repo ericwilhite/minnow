@@ -106,7 +106,10 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
               const expectedCell = input.sql?.includes("AVG(i05)") === true;
               const minnow = replies.engine === "minnow";
               const mismatch = expectedCell && minnow && replies.fault !== "known-pass";
-              replies.knownMismatchSeen ||= mismatch && replies.fault !== "known-different";
+              replies.knownMismatchSeen ||=
+                mismatch &&
+                replies.fault !== "known-different" &&
+                replies.fault !== "known-masked-value";
               if (
                 (!expectedCell && minnow && replies.fault === "known-neighbor") ||
                 (expectedCell && !minnow && replies.fault === "known-duckdb")
@@ -123,6 +126,10 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
                     ? "numeric"
                     : "double"
                   : "bigint";
+              // A Minnow float8 travels as a JS number, as from the real worker.
+              if (type === "double precision") replies.value = Number(replies.value);
+              if (expectedCell && minnow && replies.fault === "known-masked-value")
+                replies.value = 2;
               fields = [{ name, type }];
               return { ok: true, rows: 1, timeMs: time };
             }
@@ -248,6 +255,7 @@ it("keeps #100's cold digest, warm timings and single close for each legacy cell
 it.each([
   ["known-reproduced", "schedule", "--measure-margin", 0, /expected-failure/],
   ["known-pass", "schedule", "--measure-margin", 1, /unexpected-pass/],
+  ["known-masked-value", "schedule", "--measure-margin", 1, /scan_proj3_agg: wrong-result/],
   ["known-different", "schedule", "--measure-margin", 1, /wrong-result/],
   ["known-neighbor", "schedule", "--measure-margin", 1, /scan_selective_30col: wrong-result/],
   ["known-reopen", "schedule", "--measure-margin", 1, /reopen-failure/],

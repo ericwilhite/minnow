@@ -17,8 +17,6 @@ on:
   schedule:
     # 08:00 UTC daily, after the Node performance gate: every Minnow variant.
     - cron: "0 8 * * *"
-    # 09:00 UTC Sundays: next/ on IndexedDB.
-    - cron: "0 9 * * 0"
   workflow_dispatch:
     inputs:
       minnow:
@@ -112,8 +110,6 @@ jobs:
       # together once the larger PG references qualify. Dispatch and legacy are unchanged.
       matrix: >-
         ${{ fromJSON(
-          github.event.schedule == '0 9 * * 0' &&
-            '{"include":[{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
           github.event_name == 'schedule' &&
             '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke","margin":true},{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
           format('{{"minnow":{0},"scale":["{1}"]}}',
@@ -280,7 +276,6 @@ jobs:
 
   owner:
     name: Owner latency observation (R6; not acceptance)
-    if: github.event.schedule != '0 9 * * 0'
     runs-on: ubuntu-latest
     # The latency spec takes about two minutes per engine on a quiet runner; installs dominate.
     timeout-minutes: 45
@@ -321,7 +316,7 @@ jobs:
 
   owner-acceptance:
     name: R6 acceptance (qualified quiet runner)
-    if: vars.R6_QUIET_RUNNER != '' && github.event.schedule != '0 9 * * 0'
+    if: vars.R6_QUIET_RUNNER != ''
     runs-on: ${{ vars.R6_QUIET_RUNNER }}
     timeout-minutes: 120
     steps:

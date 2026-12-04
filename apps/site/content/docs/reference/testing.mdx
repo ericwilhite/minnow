@@ -216,8 +216,8 @@ Each Intel profile takes the highest value from the gate's own `--update` runs o
 Xeon 6975P-C and Platinum 8370C from five runs each, and Platinum 8573C from four.
 `.github/workflows/browser-performance.yml` runs the [browser performance lane](#browser-performance-lane)
 nightly for each Minnow variant (0.x, and the rebuild on OPFS and on IndexedDB) on its own runner,
-also off the merge path, and uploads each one's JSON lines and summary as an artifact. A weekly run
-adds the rebuild on IndexedDB at the large scales.
+also off the merge path, and uploads each one's JSON lines and summary as an artifact. The rebuild
+runs S01 and W50K for correctness and timing until the larger PostgreSQL references qualify.
 `.github/workflows/head-to-head.yml` is the 1.0 rebuild's progress lane, nightly and on demand and
 also off the merge path. It is an internal diagnostic, not a published benchmark. For the W1M and S1
 Gate B cells it runs the checked-out ref's rebuild engine (`next/`) and the published
@@ -1592,13 +1592,15 @@ Unlisted pairs fail. The frozen 0.x profile keeps its original digest and approx
 Only PostgreSQL supplies the input count and sum of absolute inputs used to bound `float8`
 reductions. The bound accounts for [aggregate input order](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES),
 the final division of an average and inherited window-frame error, where applicable. A singleton
-must be exact. PostgreSQL's plan supplies the sort keys, directions and null placement. The
-checker matches rows with multiplicity using a disk-backed index and independently checks that
+must be exact. PostgreSQL's view definition supplies the number of `ORDER BY` keys, and its plan
+supplies the keys, directions and null placement. The checker uses a disk-backed index to check
+row multiplicity and independently checks that
 the measured values are in order by their own sort keys. Equal complete keys may appear in any
 order. For ordered `LIMIT`, a single expanded PostgreSQL result supplies both the answer size and
-the margin candidates. The checker refuses rows outside that evidence and rejects any omitted
-candidate that must sort before the measured boundary. The export and `lookup_point_pk` check
-every value, not just counts or keys. Only the unfiltered `SELECT * FROM events_wide LIMIT n`
+the margin candidates. The generator refuses a margin that ends before the cutoff ties are closed,
+an `OFFSET` that splits a tie, and a nested `LIMIT`. The checker refuses rows outside that evidence
+and rejects any omitted candidate that must sort before the measured boundary. The export and
+`lookup_point_pk` check every value, not just counts or keys. Only the unfiltered `SELECT * FROM events_wide LIMIT n`
 permits any distinct subset of generated rows, checked using the same column value rules. Replies
 travel in chunks; the report retains digests, not the rows.
 
@@ -1611,10 +1613,11 @@ until their references are qualified. For a local smoke run, generate both bundl
 
 The lane treats three named W50K type mismatches as expected failures: `scan_proj3_agg`
 and `agg_3dims_20aggs` ([#105](https://github.com/ericwilhite/minnow/pull/105)), and
-`agg_numeric_grouped` ([#87](https://github.com/ericwilhite/minnow/pull/87)). Only the named
-Minnow mismatch is expected, and only if DuckDB's samples verify and the Minnow store reopens.
-A correct result while the entry is still present fails the run. The summary lists the issue,
-and calibration never records the mismatches. Until the larger PostgreSQL references qualify,
+`agg_numeric_grouped` ([#87](https://github.com/ericwilhite/minnow/pull/87)). Every cold and warm
+Minnow sample must reproduce exactly the listed type mismatches, and all values, order and cutoff
+checks must still pass. DuckDB's samples must verify and the Minnow store must reopen. A listed
+mismatch that no longer reproduces or any additional difference fails the run. The summary lists
+the issue, and calibration never records the mismatches. Until the larger PostgreSQL references qualify,
 scheduled rebuild jobs run S01/W50K for correctness and report timings, but they are not Gate A–D
 measurements. Scheduled 0.x jobs are unchanged.
 

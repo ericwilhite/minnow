@@ -120,12 +120,13 @@ function inputColumn(batch: Record<string, Input[]>, name: string): Input[] {
   return column;
 }
 
-/** Use the view only for type discovery: the cursor executes the original SELECT, including order. */
+/** The temp view exposes PostgreSQL's field types and deparse; the cursor executes the SELECT. */
 export async function readPostgresAnswer(
   pg: PGlite,
   sql: string,
-  onFields: (fields: readonly PostgresField[]) => void | Promise<void>,
+  onFields: (fields: readonly PostgresField[]) => void,
   onRows: (rows: readonly PostgresRow[]) => void | Promise<void>,
+  cursorSql?: (viewDefinition: string) => string,
 ): Promise<void> {
   await pg.transaction(async (tx) => {
     await tx.exec(`CREATE TEMP VIEW perf_answer AS ${sql}`);
@@ -134,9 +135,20 @@ export async function readPostgresAnswer(
       FROM pg_attribute WHERE attrelid = 'pg_temp.perf_answer'::regclass AND attnum > 0
       ORDER BY attnum
     `);
-    await onFields(fields);
+    const definition =
+      cursorSql === undefined
+        ? undefined
+        : (
+            await tx.query<{ sql: string }>(
+              "SELECT pg_get_viewdef('pg_temp.perf_answer'::regclass, true) AS sql",
+            )
+          ).rows[0]?.sql;
+    if (cursorSql !== undefined && definition === undefined)
+      throw new Error("Missing PostgreSQL view definition");
+    const select = definition === undefined ? sql : (cursorSql?.(definition) ?? sql);
+    onFields(fields);
     const parsers = Object.fromEntries(fields.map(({ oid }) => [oid, (value: string) => value]));
-    await tx.exec(`DECLARE perf_rows NO SCROLL CURSOR FOR ${sql}`);
+    await tx.exec(`DECLARE perf_rows NO SCROLL CURSOR FOR ${select}`);
     for (;;) {
       const { rows } = await tx.query<PostgresRow>(
         `FETCH FORWARD ${BATCH_ROWS} FROM perf_rows`,
