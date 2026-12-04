@@ -29,6 +29,7 @@ import type {
   PageFailure,
   PageResult,
   PointSamples,
+  QueryAnswer,
   QueryResult,
 } from "../browser-perf/protocol.ts";
 import { floatCompanion } from "./browser-perf-float.mts";
@@ -105,8 +106,8 @@ export interface CellRecord {
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
   readonly canonical?: readonly string[];
-  readonly companion?: Omit<QueryResult, "times"> & { readonly canonical?: readonly string[] };
-  readonly sampleDumps?: NonNullable<QueryResult["sampleDumps"]>;
+  readonly companion?: LaneAnswer;
+  readonly sampleAnswers?: readonly LaneAnswer[];
   readonly verified?: NonNullable<QueryResult["verified"]>;
   readonly numericAverageInputs?: readonly [sum: string, count: string];
   readonly reopen?: ReopenCheck;
@@ -500,23 +501,50 @@ function openFor(engine: EngineId, cell: AnalyticsCell): OpenRequest {
   return { engine, db };
 }
 
-function invalidSamples(
+type LaneAnswer = Omit<QueryAnswer, "canonicalChunks"> & { readonly canonical?: readonly string[] };
+
+async function readAnswer(
+  page: LanePage,
+  { canonicalChunks, ...answer }: QueryAnswer,
+): Promise<LaneAnswer> {
+  if (canonicalChunks === undefined) return answer;
+  const canonical: string[] = [];
+  let rows = 0;
+  for (let i = 0; i < canonicalChunks; i++) {
+    const reply = await page.call("takeCanonical", undefined, 60_000);
+    if (!reply.ok) throw new Error(`Missing canonical result frame: ${reply.failure.message}`);
+    const { chunk } = reply;
+    canonical.push(chunk);
+    for (let n = chunk.indexOf("\n"); n >= 0; n = chunk.indexOf("\n", n + 1)) rows++;
+  }
+  if (rows !== answer.rows)
+    throw new Error(`Canonical result has ${rows} of ${String(answer.rows)} rows`);
+  return { ...answer, canonical };
+}
+
+function hasSamples(
   result: QueryResult,
   reps: number,
-  stage: string,
-): FailureRecord | undefined {
-  if (
+): result is QueryResult & { readonly sampleAnswers: readonly QueryAnswer[] } {
+  return (
     result.times.length === reps &&
     result.times.every((ms) => Number.isFinite(ms) && ms > 0) &&
     Number.isSafeInteger(result.rows) &&
     (result.rows ?? -1) >= 0 &&
     result.sampleRows?.length === reps &&
     result.sampleRows.every((rows) => rows === result.rows) &&
-    (result.dump !== undefined ||
-      result.canonicalChunks !== undefined ||
-      result.verified !== undefined)
-  )
-    return undefined;
+    result.sampleAnswers?.length === reps &&
+    result.sampleAnswers.every(
+      (answer) =>
+        answer.rows === result.rows &&
+        (answer.dump !== undefined ||
+          answer.canonicalChunks !== undefined ||
+          answer.verified !== undefined),
+    )
+  );
+}
+
+function invalidSamples(reps: number, stage: string): FailureRecord {
   return {
     class: "error",
     name: "InvalidSamples",
@@ -525,17 +553,11 @@ function invalidSamples(
   };
 }
 
-async function analyticsCell(
+async function legacyAnalyticsCell(
   ctx: LaneContext,
   engine: EngineId,
   cell: AnalyticsCell,
 ): Promise<CellRecord> {
-  const legacy = ctx.browser.options.minnowVariant === "legacy";
-  const companion = legacy ? undefined : floatCompanion(cell.query);
-  const legacyRate =
-    engine === "minnow" &&
-    ctx.browser.options.minnowVariant === "legacy" &&
-    cell.query.id === "S_q10";
   const base = {
     type: "cell" as const,
     run: ctx.run,
@@ -544,7 +566,102 @@ async function analyticsCell(
     cell: cell.id,
     engine,
     unit: "ms" as const,
-    ...(legacyRate ? { note: "Declared 0.x divergence: LEGACY_S_Q10_DOUBLE" } : {}),
+  };
+  const page = await ctx.browser.openPage();
+  const p = probe(page);
+  const fail = (failure: FailureRecord, extra: Partial<CellRecord> = {}): CellRecord => ({
+    ...base,
+    ok: false,
+    failure,
+    rssAfterOpenMB: null,
+    peakRssMB: p.peak(),
+    cpuMs: null,
+    at: now(),
+    ...extra,
+  });
+  try {
+    const opened = await attempt(() => page.call("open", openFor(engine, cell), 600_000), "open");
+    if (!opened.ok) return fail(opened.failure);
+    const rssAfterOpen = p.rss();
+    const query = {
+      sql: sqlFor(cell.query, engine, principalRows(cell.dataset)),
+      ordered: cell.query.ordered === true,
+      ...(cell.query.kind === undefined ? {} : { kind: cell.query.kind }),
+      ...(cell.query.check === "generated" || cell.query.id === "lookup_point_pk"
+        ? { check: "count" as const }
+        : {}),
+    };
+    p.resetPeak();
+    const cpu0 = p.cpu();
+    const cold = await attempt(
+      () =>
+        page.call(
+          "runQuery",
+          { ...query, reps: 1, digest: true, timeoutMs: ctx.timeoutMs },
+          ctx.timeoutMs + 60_000,
+        ),
+      "cold",
+    );
+    const cpu1 = p.cpu();
+    const shared = {
+      openMs: Math.round(opened.value.openMs),
+      config: opened.value.config,
+      rssAfterOpenMB: rssAfterOpen,
+    };
+    if (!cold.ok) return fail(cold.failure, { ...shared, peakRssMB: p.peak() });
+    const reps = ctx.warm;
+    const warm = await attempt(
+      () =>
+        page.call(
+          "runQuery",
+          { ...query, reps, digest: false, timeoutMs: ctx.timeoutMs },
+          reps * (ctx.timeoutMs + 10_000) + 60_000,
+        ),
+      "warm",
+    );
+    const cpu2 = p.cpu();
+    const digest = {
+      coldMs: Number(cold.value.times[0]?.toFixed(2)),
+      ...(cold.value.rows === undefined ? {} : { rows: cold.value.rows }),
+      ...(cold.value.columns === undefined ? {} : { columns: cold.value.columns }),
+      ...(cold.value.hash === undefined ? {} : { hash: cold.value.hash }),
+      ...(cold.value.dump === undefined ? {} : { dump: cold.value.dump }),
+      coldCpuMs: delta(cpu0, cpu1),
+    };
+    if (!warm.ok) return fail(warm.failure, { ...shared, ...digest, peakRssMB: p.peak() });
+    await page.call("close", undefined, 60_000).catch(() => undefined);
+    const samples = warm.value.times.map((t) => Number(t.toFixed(2)));
+    return {
+      ...base,
+      ok: true,
+      ...shared,
+      ...digest,
+      samples,
+      timing: summarize(samples),
+      peakRssMB: p.peak(),
+      cpuMs: delta(cpu1, cpu2, reps),
+      at: now(),
+    };
+  } finally {
+    await page.close();
+  }
+}
+
+async function analyticsCell(
+  ctx: LaneContext,
+  engine: EngineId,
+  cell: AnalyticsCell,
+): Promise<CellRecord> {
+  if (ctx.browser.options.minnowVariant === "legacy") return legacyAnalyticsCell(ctx, engine, cell);
+  const companion = floatCompanion(cell.query);
+  const base = {
+    type: "cell" as const,
+    run: ctx.run,
+    attempt: ctx.attempt,
+    suite: "analytics" as const,
+    cell: cell.id,
+    engine,
+    unit: "ms" as const,
   };
   const page = await ctx.browser.openPage();
   const p = probe(page);
@@ -568,12 +685,10 @@ async function analyticsCell(
       ordered: cell.query.ordered === true,
       ...(cell.query.kind === undefined ? {} : { kind: cell.query.kind }),
       ...(cell.query.check === undefined ? {} : { check: cell.query.check }),
-      ...(cell.query.approximate === undefined ? {} : { approximate: cell.query.approximate }),
       ...(cell.dataset.kind === "W"
         ? { wide: { columns: cell.dataset.columns, rows: cell.dataset.rows } }
         : {}),
       timeoutMs: ctx.timeoutMs,
-      ...(companion === undefined ? {} : { keepSamples: true as const }),
     };
     const numericInputs = engine === "duckdb" && cell.query.id === "agg_numeric_sum";
     p.resetPeak();
@@ -582,7 +697,7 @@ async function analyticsCell(
       () =>
         page.call(
           "runQuery",
-          { ...query, reps: 1, digest: false, ...(legacy ? {} : { sampleEvidence: "cold" }) },
+          { ...query, reps: 1, digest: false, sampleEvidence: "cold" },
           ctx.timeoutMs + 60_000,
         ),
       "cold",
@@ -594,8 +709,16 @@ async function analyticsCell(
       rssAfterOpenMB: rssAfterOpen,
     };
     if (!cold.ok) return fail(cold.failure, { ...shared, peakRssMB: p.peak() });
-    const invalidCold = legacy ? undefined : invalidSamples(cold.value, 1, "cold");
-    if (invalidCold !== undefined) return fail(invalidCold, shared);
+    const coldSample = hasSamples(cold.value, 1) ? cold.value.sampleAnswers[0] : undefined;
+    if (coldSample === undefined) return fail(invalidSamples(1, "cold"), shared);
+    const coldAnswer = await attempt(
+      async () => ({
+        ok: true as const,
+        answer: await readAnswer(page, coldSample),
+      }),
+      "verify",
+    );
+    if (!coldAnswer.ok) return fail(coldAnswer.failure, shared);
     const reps = ctx.warm;
     const warm = await attempt(
       () =>
@@ -605,7 +728,8 @@ async function analyticsCell(
             ...query,
             reps,
             digest: false,
-            ...(legacy ? {} : { sampleEvidence: "warm", numericAverageInputs: numericInputs }),
+            sampleEvidence: "warm",
+            numericAverageInputs: numericInputs,
           },
           reps * (ctx.timeoutMs + 10_000) + 60_000,
         ),
@@ -613,92 +737,29 @@ async function analyticsCell(
     );
     const cpu2 = p.cpu();
     const peakRssMB = p.peak();
-    const coldTime = cold.value.times[0] ?? NaN;
     const coldMetrics = {
-      coldMs: legacy ? Number(coldTime.toFixed(2)) : coldTime,
+      coldMs: cold.value.times[0] ?? NaN,
       coldCpuMs: delta(cpu0, cpu1),
     };
     if (!warm.ok) return fail(warm.failure, { ...shared, ...coldMetrics, peakRssMB });
-    const invalidWarm = legacy ? undefined : invalidSamples(warm.value, reps, "warm");
-    if (invalidWarm !== undefined)
-      return fail(invalidWarm, { ...shared, ...coldMetrics, peakRssMB });
-    if (engine === "duckdb" && legacy) {
-      // The old reference transport coerces BIGINT, DECIMAL and TIMESTAMP. Reopen with
-      // exact Arrow types for verification only; the timed workload stays unchanged.
-      await page.call("close", undefined, 60_000);
-      const exact = await attempt(
-        () => page.call("open", { ...openFor(engine, cell), typedVerification: true }, 600_000),
-        "verify",
-      );
-      if (!exact.ok) return fail(exact.failure, { ...shared, ...coldMetrics, peakRssMB });
-    }
-    // The frozen workload keeps its original timed transport and separate check. The rebuild
-    // uses the exact answers from the timed calls, never an additional execution of the cell.
-    const verified = !legacy
-      ? warm
-      : await attempt(
-          () =>
-            page.call(
-              "runQuery",
-              {
-                ...query,
-                reps: 1,
-                digest: true,
-                ...(legacyRate ? { legacyDoubleColumn: "return_rate" } : {}),
-                ...(numericInputs ? { numericAverageInputs: true } : {}),
-              },
-              ctx.timeoutMs + 60_000,
-            ),
-          "verify",
-        );
-    if (!verified.ok) return fail(verified.failure, { ...shared, ...coldMetrics, peakRssMB });
+    if (!hasSamples(warm.value, reps))
+      return fail(invalidSamples(reps, "warm"), { ...shared, ...coldMetrics, peakRssMB });
+    const warmSamples = warm.value.sampleAnswers;
+    const warmAnswers = await attempt(async () => {
+      const answers: LaneAnswer[] = [];
+      for (const answer of warmSamples) answers.push(await readAnswer(page, answer));
+      return { ok: true as const, answers };
+    }, "verify");
+    if (!warmAnswers.ok) return fail(warmAnswers.failure, { ...shared, ...coldMetrics, peakRssMB });
+    const digest = coldAnswer.value.answer;
+    const sampleAnswers = [digest, ...warmAnswers.value.answers];
     let bounds: CellRecord["companion"];
-    const sampleDumps =
-      companion === undefined
-        ? undefined
-        : [...(cold.value.sampleDumps ?? []), ...(warm.value.sampleDumps ?? [])];
-    if (companion !== undefined && sampleDumps?.length !== reps + 1)
-      return fail(
-        {
-          class: "wrong-result",
-          name: "InvalidSamples",
-          message: "missing float sample answers",
-          stage: "verify",
-        },
-        shared,
-      );
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- evidence is reported separately from timings
-    const { times: _, canonicalChunks, ...digest } = verified.value;
-    let canonical: string[] | undefined;
-    let hash = digest.hash;
-    if (canonicalChunks !== undefined) {
-      canonical = [];
-      const sha = createHash("sha256");
-      let rows = 0;
-      for (let i = 0; i < canonicalChunks; i++) {
-        const read = await attempt(() => page.call("takeCanonical", undefined, 60_000), "verify");
-        if (!read.ok) return fail(read.failure, { ...shared, ...coldMetrics, peakRssMB });
-        const { chunk } = read.value;
-        canonical.push(chunk);
-        sha.update(chunk);
-        for (
-          let newline = chunk.indexOf("\n");
-          newline >= 0;
-          newline = chunk.indexOf("\n", newline + 1)
-        )
-          rows++;
-      }
-      if (rows !== digest.rows)
-        return fail(
-          failureRecord("verify", {
-            name: "WrongResult",
-            message: `canonical result has ${rows} of ${String(digest.rows)} rows`,
-            timeout: false,
-          }),
-          { ...shared, ...coldMetrics, peakRssMB },
-        );
-      hash = sha.digest("hex");
-    }
+    const hash =
+      digest.canonical === undefined
+        ? digest.hash
+        : digest.canonical
+            .reduce((sha, chunk) => sha.update(chunk), createHash("sha256"))
+            .digest("hex");
     if (companion !== undefined) {
       const read = await attempt(async () => {
         const result = await page.call(
@@ -714,21 +775,13 @@ async function analyticsCell(
           ctx.timeoutMs + 60_000,
         );
         if (!result.ok) return result;
-        const { canonicalChunks: count, ...answer } = result;
-        if (count === undefined) return answer;
-        const chunks: string[] = [];
-        for (let i = 0; i < count; i++) {
-          const reply = await page.call("takeCanonical", undefined, 60_000);
-          if (!reply.ok) return reply;
-          chunks.push(reply.chunk);
-        }
-        return { ...answer, canonical: chunks };
+        return { ok: true as const, answer: await readAnswer(page, result) };
       }, "verify");
       if (!read.ok) return fail(read.failure, { ...shared, ...coldMetrics, peakRssMB });
-      bounds = read.value;
+      bounds = read.value.answer;
     }
     await page.call("close", undefined, 60_000);
-    const samples = legacy ? warm.value.times.map((t) => Number(t.toFixed(2))) : warm.value.times;
+    const samples = warm.value.times;
     return {
       ...base,
       ok: true,
@@ -737,13 +790,16 @@ async function analyticsCell(
       ...digest,
       ...(cell.query.id === "agg_numeric_grouped" &&
       engine === "minnow" &&
-      ctx.browser.options.minnowVariant !== "legacy" &&
       (digest.types?.[3] === "numeric(12,2)" || digest.types?.[4] === "numeric(12,2)")
         ? { note: "MINMAX_RESULT_TYPMOD: PostgreSQL MIN/MAX return unmodified NUMERIC" }
         : {}),
-      ...(canonical === undefined ? {} : { canonical }),
       ...(bounds === undefined ? {} : { companion: bounds }),
-      ...(sampleDumps === undefined ? {} : { sampleDumps }),
+      ...(warmAnswers.value.answers[0]?.numericAverageInputs === undefined
+        ? {}
+        : {
+            numericAverageInputs: warmAnswers.value.answers[0].numericAverageInputs,
+          }),
+      sampleAnswers,
       ...(hash === undefined ? {} : { hash }),
       samples,
       timing: summarize(samples),

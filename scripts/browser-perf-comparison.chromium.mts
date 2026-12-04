@@ -8,6 +8,7 @@ import { analyticsCells, analyticsDataset, type AnalyticsCell } from "./browser-
 import { wideSpec } from "./browser-perf/page/wide-data.ts";
 import type { PageFailure, QueryRequest } from "./browser-perf/protocol.ts";
 import { compareAnalytics } from "./lib/browser-perf-comparison.mts";
+import { floatCompanion } from "./lib/browser-perf-float.mts";
 import { LaneBrowser } from "./lib/browser-perf-session.mts";
 
 const root = path.resolve(".amp/in/orb-backup");
@@ -197,6 +198,50 @@ try {
               "SELECT * FROM events_wide",
               `SELECT ${projection("id", "CAST(id AS INTEGER)")} FROM events_wide`,
             );
+            const pk = cell("lookup_point_pk");
+            const uuid = projection("h00", "CAST(h00 AS UUID)");
+            const badUuid = await probe(reference, pk, `SELECT ${uuid}${where}`, timed);
+            const goodPk = await probe(candidate, pk, `SELECT *${where}`, timed);
+            assert(badUuid.ok && goodPk.ok, JSON.stringify({ badUuid, goodPk }));
+            assert.equal(badUuid.types?.[badUuid.names?.indexOf("h00") ?? -1], "uuid");
+            assert.equal(
+              await compareAnalytics(pk, badUuid, goodPk, variant, () => pg),
+              "mismatch",
+            );
+            for (const [wideCell, sql] of [
+              [subset, `SELECT ${uuid} FROM events_wide LIMIT 100`],
+              [cell("scan_export_all"), `SELECT ${uuid} FROM events_wide`],
+            ] as const) {
+              const bad = await probe(reference, wideCell, sql, timed);
+              assert(!bad.ok, `accepted a UUID as VARCHAR in ${wideCell.id}`);
+              assert.equal(bad.failure.name, "WrongResult");
+              assert.equal(bad.failure.message, "wrong wide schema");
+            }
+
+            const numeric = cell("agg_numeric_sum");
+            const sequence = await probe(reference, numeric, "CREATE SEQUENCE perf_avg", {
+              digest: false,
+            });
+            assert(sequence.ok, JSON.stringify(sequence));
+            const alternating = numeric.query.sql.replace(
+              "AVG(n04)",
+              "CASE WHEN nextval('perf_avg') % 2 = 1 THEN AVG(n04) ELSE nextafter(AVG(n04), CAST('Infinity' AS DOUBLE)) END",
+            );
+            assert.notEqual(alternating, numeric.query.sql);
+            const avg = await probe(reference, numeric, alternating, {
+              digest: false,
+              sampleEvidence: "warm",
+              reps: 2,
+              numericAverageInputs: true,
+            });
+            assert(
+              avg.ok,
+              `two adjacent DuckDB AVG samples must reach the host judge: ${JSON.stringify(avg)}`,
+            );
+            assert.notDeepEqual(avg.sampleAnswers?.[0]?.dump, avg.sampleAnswers?.[1]?.dump);
+            console.log(
+              `${variant}: SQL UUID rejected on all three paths; adjacent DuckDB samples reach host`,
+            );
           } else {
             const count = cell("S_q10").query.sql;
             await wrong(
@@ -241,12 +286,23 @@ try {
               sampleEvidence: "warm",
               reps: 2,
             });
-            assert(
-              !changed.ok,
-              "accepted a run that returned the wrong answer with the right row count",
+            assert(changed.ok && changed.sampleAnswers !== undefined, JSON.stringify(changed));
+            const native = { ...cold, types: ["bigint"] };
+            const expected = { ...native, sampleAnswers: [native, native, native] };
+            assert.equal(
+              await compareAnalytics(
+                repeated,
+                {
+                  ...cold,
+                  sampleAnswers: [cold, ...changed.sampleAnswers],
+                },
+                expected,
+                variant,
+                () => pg,
+              ),
+              "mismatch",
+              "the host must reject a wrong warm answer with the correct row count",
             );
-            assert.equal(changed.failure.name, "WrongResult");
-            assert.match(changed.failure.message, /worker answer changed at warm sample 2/);
 
             // The page itself receives the request. Drop the real native owner message before
             // dispatch, then prove that the page's deadline reply is not an engine answer.
@@ -286,6 +342,99 @@ try {
     } finally {
       await b.stop();
     }
+  }
+
+  // Default S1, full scale and unmodified catalogue SQL. One required engine refusing the
+  // complete timed reply was sufficient to fail on r4, even before comparing with Minnow.
+  const s1 = analyticsDataset("S1");
+  assert(s1.kind === "S");
+  const q11 = analyticsCells(s1).find((c) => c.query.id === "S_q11");
+  assert(q11);
+  const b = new LaneBrowser({
+    minnowVariant: "next-idb",
+    port: 8971,
+    laneDirectory: path.join(scratch, "full-s1"),
+    log: console.log,
+  });
+  try {
+    await b.start();
+    const page = await b.openPage();
+    try {
+      const open = await page.call(
+        "open",
+        { engine: "duckdb", db: "full-s1", fresh: true },
+        60_000,
+      );
+      assert(open.ok, JSON.stringify(open));
+      const load = await page.call("loadStar", { scale: s1.scale }, 600_000);
+      assert(load.ok, JSON.stringify(load));
+      const request = {
+        id: q11.query.id,
+        sql: q11.query.sql,
+        ordered: true,
+        reps: 2,
+        digest: false,
+        sampleEvidence: "warm",
+        timeoutMs: 60_000,
+      } as const;
+      const started = performance.now();
+      const result = await page.call("runQuery", request, 120_000);
+      assert(result.ok, `full S1 result must be verifiable: ${JSON.stringify(result)}`);
+      assert.deepEqual(result.sampleRows, [7_992, 7_992]);
+      const chunks = async (count: number) => {
+        const canonical: string[] = [];
+        for (let i = 0; i < count; i++) {
+          const reply = await page.call("takeCanonical", undefined, 60_000);
+          assert(reply.ok, JSON.stringify(reply));
+          canonical.push(reply.chunk);
+        }
+        return canonical;
+      };
+      const answers = [];
+      assert(result.sampleAnswers);
+      for (const answer of result.sampleAnswers) {
+        assert(answer.canonicalChunks);
+        answers.push({ ...answer, canonical: await chunks(answer.canonicalChunks) });
+      }
+      const spec = floatCompanion(q11.query);
+      assert(spec);
+      const stats = await page.call(
+        "runQuery",
+        {
+          id: request.id,
+          sql: spec.sql,
+          ordered: false,
+          reps: 1,
+          digest: true,
+          timeoutMs: request.timeoutMs,
+        },
+        120_000,
+      );
+      assert(stats.ok && stats.canonicalChunks, JSON.stringify(stats));
+      const companion = { ...stats, canonical: await chunks(stats.canonicalChunks) };
+      const reference = { ...result, sampleAnswers: answers, companion };
+      const good = {
+        ...reference,
+        sampleAnswers: answers.map((answer) => ({
+          ...answer,
+          types: ["text", "double precision"],
+        })),
+      };
+      const judgeStarted = performance.now();
+      assert.equal(await compareAnalytics(q11, reference, good, "next-idb", () => pg), "match");
+      const judgeMs = performance.now() - judgeStarted;
+      const bytes = answers.reduce(
+        (n, a) => n + a.canonical.reduce((sum, chunk) => sum + Buffer.byteLength(chunk), 0),
+        0,
+      );
+      console.log(
+        `S1/S_q11: 2 x 7,992 verified rows, ${bytes} timed evidence bytes, ${judgeMs.toFixed(1)} ms host judgment, ${(performance.now() - started).toFixed(1)} ms including queries/transport/companion`,
+      );
+    } finally {
+      await page.close();
+    }
+  } finally {
+    await b.stop();
   }
 } finally {
   await pg.close();

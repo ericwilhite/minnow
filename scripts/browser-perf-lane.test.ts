@@ -138,9 +138,9 @@ describe("browser lane result checks", () => {
     const reference = {
       ...evidence(["h00", "n", "s"], ["varchar", "bigint", "double"], [row]),
       companion: evidence(
-        ["h00", "n0", "s0"],
-        ["varchar", "bigint", "double"],
-        [[key, "n:1e0", 999.99]],
+        ["h00", "n0", "s0", "v0"],
+        ["varchar", "bigint", "double", "double"],
+        [[key, "n:1e0", 999.99, 999.99]],
       ),
     };
     const candidate = { ...reference, types: ["text", "bigint", "double precision"] };
@@ -160,22 +160,42 @@ describe("browser lane result checks", () => {
 
   it("checks all float samples and rejects a dropped join row or off-by-one companion", async () => {
     const q = cell("W50K/join_fact_fact_text");
-    const row = ["n:5e4", 25133604022.985897];
-    const companion = evidence(["n0", "s0"], ["bigint", "double"], [["n:5e4", 25133604023]]);
+    const sum = 25133604022.985897;
+    const row = ["n:5e4", sum];
+    const companion = evidence(
+      ["n0", "s0", "v0"],
+      ["bigint", "double", "double"],
+      [["n:5e4", 25133604023, sum]],
+    );
+    const sample = evidence(["n", "s"], ["bigint", "double"], [row]);
     const duck = {
-      ...evidence(["n", "s"], ["bigint", "double"], [row]),
+      ...sample,
       companion,
-      sampleDumps: [[row], [row]],
+      sampleAnswers: [sample, sample],
     };
     const got = ["n:5e4", 25133604022.986126];
-    const minnow = { ...duck, types: ["bigint", "double precision"], sampleDumps: [[got], [got]] };
+    const own = evidence(["n", "s"], ["bigint", "double precision"], [got]);
+    const minnow = { ...duck, ...own, sampleAnswers: [own, own] };
     const check = (answer: typeof minnow) => compareAnalytics(q, duck, answer, "next-idb", noPg);
     await expect(check(minnow)).resolves.toBe("match");
     await expect(
-      check({ ...minnow, sampleDumps: [[got], [["n:49999e0", 25133603522.986126]]] }),
+      check({
+        ...minnow,
+        sampleAnswers: [own, { ...own, dump: [["n:49999e0", 25133603522.986126]] }],
+      }),
     ).resolves.toBe("mismatch");
     await expect(
-      check({ ...minnow, companion: { ...companion, dump: [["n:50001e0", 25133604023]] } }),
+      check({
+        ...minnow,
+        companion: { ...companion, dump: [["n:50001e0", 25133604023, sum]] },
+      }),
+    ).resolves.toBe("mismatch-unverifiable");
+    await expect(
+      check({
+        ...minnow,
+        sampleAnswers: [own, { ...own, dump: [["n:5e4", 25133573159.994427]] }],
+        companion: { ...companion, dump: [["n:5e4", 16810025362977254, sum]] },
+      }),
     ).resolves.toBe("mismatch-unverifiable");
   });
 
@@ -183,13 +203,13 @@ describe("browser lane result checks", () => {
     const q = cell("W50K/win_running_sum");
     // One partition, operands 2, 5, 11. Prefixes are 2, 7, 18, not 0, 2, 7.
     const companion = evidence(
-      ["id", "n", "s"],
-      ["bigint", "bigint", "double"],
+      ["id", "n", "s", "value", "mx"],
+      ["bigint", "bigint", "double", "double", "double"],
       [
-        ["n:-1e0", "n:3e0", 27],
-        ["n:1e0", "n:1e0", 2],
-        ["n:2e0", "n:2e0", 7],
-        ["n:3e0", "n:3e0", 18],
+        ["n:-1e0", "n:3e0", 27, 27, 18],
+        ["n:1e0", "n:1e0", 2, 2, "null"],
+        ["n:2e0", "n:2e0", 7, 7, "null"],
+        ["n:3e0", "n:3e0", 18, 18, "null"],
       ],
     );
     const duck = {
@@ -218,6 +238,35 @@ describe("browser lane result checks", () => {
       );
     }
     expect(floatCompanion(cell("W50K/win_median_pct").query)).toBeUndefined();
+  });
+
+  it("refuses a constant in place of the declared outer window MAX", () => {
+    const q = cell("W50K/win_running_sum").query;
+    const sql = q.sql.replace("MAX(rs) AS mx", "CAST(123 AS DOUBLE PRECISION) AS mx");
+    expect(sql).not.toBe(q.sql);
+    expect(() => floatCompanion({ ...q, sql })).toThrow(/invalid declared float8 window/);
+  });
+
+  it("traces a declared float through the ranked CTE", () => {
+    const q = cell("S01/S_q7").query;
+    expect(floatCompanion(q)?.columns).toEqual(["revenue"]);
+    const sql = q.sql.replace(
+      "revenue, DENSE_RANK()",
+      "CAST(123 AS DOUBLE PRECISION) AS revenue, DENSE_RANK()",
+    );
+    expect(sql).not.toBe(q.sql);
+    expect(() => floatCompanion({ ...q, sql })).toThrow(
+      /missing declared unordered float8 aggregate/,
+    );
+  });
+
+  it.each([
+    ["--update", "--provisional", "--final"],
+    ["--update", "--measure-margin"],
+    ["--measure-margin", "--provisional"],
+    ["--measure-margin", "--final"],
+  ])("rejects contradictory CLI flags %j %j", (...args) => {
+    expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(/cannot/);
   });
 
   it.each([2_000, 2_001])(
@@ -344,54 +393,6 @@ describe("browser lane result checks", () => {
     ).resolves.toBe("mismatch");
   });
 
-  it("normalizes an untyped legacy value in an exact column while comparing a floating AVG", async () => {
-    const q = cell("W50K/agg_3dims_20aggs");
-    const names =
-      "d00 d01 d02 n s_i10 s_i11 s_i12 s_i13 s_i15 a_f10 a_f11 a_f12 a_f13 a_f14 mn_f15 mx_f16 mn_i16 mx_i17 s_f17 s_f18 a_i18 c_x00 mn_d10 mx_ts".split(
-        " ",
-      );
-    const duck =
-      "varchar varchar varchar bigint h h h h h double double double double double double double integer integer double double double bigint varchar timestamp"
-        .split(" ")
-        .map((type) => (type === "h" ? "hugeint" : type));
-    const row = [
-      "s:a",
-      "s:b",
-      "s:c",
-      "n:1e0",
-      "n:2e0",
-      "n:3e0",
-      "n:4e0",
-      "n:5e0",
-      "n:6e0",
-      100,
-      1,
-      2,
-      3,
-      4,
-      11.51,
-      1000,
-      "n:0",
-      "n:1e0",
-      10,
-      100,
-      4.5,
-      "n:1e0",
-      "s:d",
-      "t:17040672e5",
-    ];
-    const reference = evidence(names, duck, [row]);
-    const legacy = [...row];
-    legacy[14] = "n:1151e-2";
-    await expect(
-      compareAnalytics(q, reference, evidence(names, [], [legacy]), "legacy", noPg),
-    ).resolves.toBe("match");
-    legacy[14] = "n:1152e-2";
-    await expect(
-      compareAnalytics(q, reference, evidence(names, [], [legacy]), "legacy", noPg),
-    ).resolves.toBe("mismatch");
-  });
-
   it("requires the PostgreSQL cohort type, exact instant and exact quarter-unit revenue", async () => {
     const q = cell("S01/S_q8");
     const reference = evidence(
@@ -458,34 +459,15 @@ describe("browser lane result checks", () => {
     }
   });
 
-  it("requires legacy's rate to equal the nearest PostgreSQL double, not DuckDB's adjacent double", async () => {
-    const pg = new PGlite();
-    try {
-      const nearest = 0.16666666666666666;
-      const adjacent = 0.16666666666666669;
-      const q = cell("S01/S_q10");
-      const result = (rate: number, items = "n:6e3") =>
-        evidence(
-          ["category", "items", "returns", "return_rate"],
-          ["varchar", "bigint", "bigint", "double"],
-          [["s:Hardware", items, "n:1e3", rate]],
-        );
-      const reference = result(nearest);
-      await expect(
-        compareAnalytics(q, reference, result(nearest), "legacy", () => pg),
-      ).resolves.toBe("match");
-      await expect(
-        compareAnalytics(q, reference, result(adjacent), "legacy", () => pg),
-      ).resolves.toBe("mismatch");
-      await expect(
-        compareAnalytics(q, reference, result(nearest, "n:6001e0"), "legacy", () => pg),
-      ).resolves.toBe("mismatch");
-      await expect(
-        compareAnalytics(q, result(adjacent), result(nearest), "legacy", () => pg),
-      ).resolves.toBe("mismatch-unverifiable");
-    } finally {
-      await pg.close();
-    }
+  it("keeps #100's legacy digest verdict and approximate fallback without a SQL type check", async () => {
+    const q = cell("W50K/join_fact_fact_int");
+    const ref = { hash: "old-ref", dump: [[123, 2679.6300000000265]] };
+    const candidate = { hash: "old-candidate", dump: [[123, 2679.630000000013]] };
+    await expect(compareAnalytics(q, ref, ref, "legacy", noPg)).resolves.toBe("match");
+    await expect(compareAnalytics(q, ref, candidate, "legacy", noPg)).resolves.toBe("tolerance");
+    await expect(
+      compareAnalytics(q, ref, { ...candidate, dump: [[124, 2679.63]] }, "legacy", noPg),
+    ).resolves.toBe("mismatch");
   });
 
   it("checks the exact NUMERIC AVG and rejects a DuckDB AVG two binary64 steps away", async () => {
@@ -509,6 +491,20 @@ describe("browser lane result checks", () => {
       await expect(check(-7.8313042)).resolves.toBe("match");
       await expect(check(-7.831304200000001)).resolves.toBe("match");
       await expect(check(-7.831304200000002)).resolves.toBe("mismatch-unverifiable");
+      const cold = duck(-7.8313042);
+      const judgeWarm = (warm: number) =>
+        compareAnalytics(
+          q,
+          {
+            ...cold,
+            sampleAnswers: [cold, duck(warm)],
+          },
+          { ...minnow, sampleAnswers: [minnow, minnow] },
+          "next-idb",
+          () => pg,
+        );
+      await expect(judgeWarm(-7.831304199999999)).resolves.toBe("match");
+      await expect(judgeWarm(-7.831304199999998)).resolves.toBe("mismatch-unverifiable");
     } finally {
       await pg.close();
     }
@@ -524,7 +520,11 @@ describe("browser lane result checks", () => {
         ["bigint", "double", "double"],
         [["n:2500364e0", 15.11, sum / count]],
       ),
-      companion: evidence(["n0", "s0"], ["bigint", "double"], [["n:2500364e0", 20]]),
+      companion: evidence(
+        ["n0", "s0", "v0"],
+        ["bigint", "double", "double"],
+        [["n:2500364e0", 20, 15.11]],
+      ),
     };
     const check = (s: number, a: number) =>
       compareAnalytics(
@@ -557,12 +557,12 @@ describe("browser lane result checks", () => {
         ],
       ),
       companion: evidence(
-        ["category", "n0", "s0"],
-        ["varchar", "bigint", "double"],
+        ["category", "n0", "s0", "v0"],
+        ["varchar", "bigint", "double", "double"],
         [
-          ["s:p", "n:1e0", 4],
-          ["s:q", "n:1e0", 4],
-          ["s:z", "n:1e0", 3],
+          ["s:p", "n:1e0", 4, 4],
+          ["s:q", "n:1e0", 4, 4],
+          ["s:z", "n:1e0", 3, 3],
         ],
       ),
     };
@@ -608,19 +608,19 @@ describe("browser lane result checks", () => {
     ).resolves.toBe("mismatch");
   });
 
-  it("lets equal-bound groups exchange places at a float top-k cut but not a lower group", async () => {
+  it("lets verified ties exchange places at a top-k cutoff but rejects a singleton stealing its score", async () => {
     const original = cell("W50K/agg_highcard_text");
     const q = {
       ...original,
       query: { ...original.query, sql: original.query.sql.replace("LIMIT 100", "LIMIT 1") },
     };
     const companion = evidence(
-      ["h00", "n0", "s0"],
-      ["varchar", "bigint", "double"],
+      ["h00", "n0", "s0", "v0"],
+      ["varchar", "bigint", "double", "double"],
       [
-        ["s:a", "n:2e0", 2],
-        ["s:b", "n:2e0", 2],
-        ["s:c", "n:2e0", 1],
+        ["s:a", "n:2e0", 2, 2],
+        ["s:b", "n:2e0", 2, 2],
+        ["s:c", "n:1e0", 0.014, 0.014],
       ],
     );
     const duck = {
@@ -634,13 +634,14 @@ describe("browser lane result checks", () => {
         {
           ...duck,
           types: ["text", "bigint", "double precision"],
-          dump: [[key, "n:2e0", value]],
+          dump: [[key, key === "s:c" ? "n:1e0" : "n:2e0", value]],
         },
         "next-idb",
         noPg,
       );
     await expect(check("s:b", 2 - 2 ** -52)).resolves.toBe("match");
-    await expect(check("s:c", 1)).resolves.toBe("mismatch");
+    await expect(check("s:c", 0.014)).resolves.toBe("mismatch");
+    await expect(check("s:c", 2)).resolves.toBe("mismatch");
   });
 
   it("canonicalizes each engine's representation of the same value", async () => {

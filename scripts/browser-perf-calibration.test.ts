@@ -4,7 +4,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { GENERATOR_VERSION } from "./browser-perf/catalogue.ts";
 import type { LanePage } from "./lib/browser-perf-session.mts";
 
-const replies = vi.hoisted(() => ({ engine: "", fault: "lost-page", injected: false }));
+const replies = vi.hoisted(() => ({
+  engine: "",
+  fault: "lost-page",
+  injected: false,
+  trace: [] as string[],
+}));
 const s01: Record<string, number> = {
   regions: 160,
   customers: 2_000,
@@ -43,13 +48,16 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
           digest?: boolean;
           reps?: number;
           sampleEvidence?: string;
+          typedVerification?: boolean;
         },
       ) => {
         switch (method) {
           case "open":
             replies.engine = input.engine ?? "";
+            replies.trace.push(`open:${replies.engine}${input.typedVerification ? ":replay" : ""}`);
             return { ok: true, openMs: 1, config: {} };
           case "close":
+            replies.trace.push("close");
             return true;
           case "count": {
             const table = input.sql?.split(" ").at(-1) ?? "";
@@ -76,6 +84,7 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
           case "settle":
             return { ok: true, observable: true, settledMs: 1 };
           case "runQuery": {
+            replies.trace.push(`query:${String(input.reps)}:${String(input.digest)}`);
             let count = input.reps ?? 1;
             let time = 1;
             let withheld = false;
@@ -108,14 +117,24 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
                 withheld = true;
               }
             }
+            const answer = {
+              rows: 1,
+              columns: 1,
+              names: ["n"],
+              types: ["bigint"],
+              dump: [["n:1e0"]],
+            };
             return {
               ok: true,
               times: Array.from({ length: count }, () => time),
               ...(input.sampleEvidence === undefined
                 ? {}
-                : { sampleRows: Array.from({ length: count - Number(withheld) }, () => 1) }),
+                : {
+                    sampleRows: Array.from({ length: count }, () => 1),
+                    sampleAnswers: Array.from({ length: count - Number(withheld) }, () => answer),
+                  }),
               ...(input.digest === true || input.sampleEvidence !== undefined
-                ? { rows: 1, columns: 1, names: ["n"], types: ["bigint"], dump: [["n:1e0"]] }
+                ? { ...answer, hash: "mock-cold-digest" }
                 : {}),
             };
           }
@@ -135,6 +154,52 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
 });
 
 afterEach(() => vi.unstubAllEnvs());
+
+it("keeps #100's cold digest, warm timings and single close for each legacy cell", async () => {
+  vi.resetModules();
+  replies.fault = "ok";
+  replies.trace.length = 0;
+  const root = path.resolve(".amp/in/orb-backup");
+  mkdirSync(root, { recursive: true });
+  const scratch = mkdtempSync(path.join(root, "legacy-control-"));
+  const baseline = path.join(scratch, "baseline.json");
+  writeFileSync(baseline, '{"schemaVersion":2,"targets":{},"profiles":{}}\n');
+  vi.stubEnv("MINNOW_BROWSER_PERF_BASELINE", baseline);
+  vi.stubEnv("MINNOW_BROWSER_PERF_DIR", scratch);
+  vi.stubEnv("GITHUB_ACTIONS", "false");
+  const oldArgs = process.argv;
+  const oldExit = process.exitCode;
+  process.argv = [
+    ...oldArgs.slice(0, 2),
+    "--suite=analytics",
+    "--scale=S01",
+    "--only=S_semi",
+    "--update",
+    `--out=${scratch}`,
+  ];
+  try {
+    await import("./browser-perf.mts");
+    const calls = replies.trace;
+    for (const engine of ["minnow", "duckdb"]) {
+      const start = calls.findIndex(
+        (call, i) => call === `open:${engine}` && calls[i + 1]?.startsWith("query:"),
+      );
+      expect(calls.slice(start, start + 4)).toEqual([
+        `open:${engine}`,
+        "query:1:true",
+        "query:5:false",
+        "close",
+      ]);
+    }
+    expect(calls.filter((call) => call.startsWith("query:"))).toHaveLength(4);
+    expect(calls).not.toContain("open:duckdb:replay");
+    expect(process.exitCode).toBe(0);
+  } finally {
+    process.argv = oldArgs;
+    process.exitCode = oldExit;
+    rmSync(scratch, { force: true, recursive: true });
+  }
+});
 
 it.each([
   ["ok", "--update"],

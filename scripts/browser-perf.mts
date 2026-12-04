@@ -141,7 +141,7 @@ const emit = (record: LaneRecord | Record<string, unknown>): void => {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
     companion: _companion,
     // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
-    sampleDumps: _samples,
+    sampleAnswers: _samples,
     ...report
   } = record as Record<string, unknown>;
   appendFileSync(jsonl, `${JSON.stringify(report)}\n`);

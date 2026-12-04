@@ -1566,19 +1566,21 @@ npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 r
 - **Analytics**, against DuckDB-Wasm 1.32.0: the wide table (200 columns at 1M rows, 500 columns
   at 250k rows) and the commerce star schema from `apps/site/bench`, at the query families of
   scans, wide aggregation, joins, windows and sorts, plus three spill shapes under a 64 MiB and a
-  256 MiB cap. W5M and S5 (5M rows) are opt-in.
+  256 MiB cap. W5M and S5 (5M rows) are not in the local default; the weekly next-idb job
+  also runs them.
 
 Rebuild analytics check the actual worker reply for the cold run and every warm run. The timed
-DuckDB connection uses exact Arrow types and sets spill caps in bytes. An untimed replay cannot
+DuckDB connection keeps its exact value encodings and sets spill caps in bytes. An untimed replay cannot
 replace a missing reply. The requested number of positive, finite timings must all have checked
 answers. Latency excludes answer comparison; exports subtract in-stream validation time so they
 can check the same stream without keeping all its rows. Rebuild renderer CPU and peak RSS include
-verification. The frozen 0.x workload keeps its original timed transport and checks a separate
-execution. Peak renderer RSS is unavailable if the process cannot be identified, reset or read,
+verification. The frozen 0.x workload keeps its original cold digest, warm timings and post-close
+peak RSS measurement; it does not replay the query for verification. Peak renderer RSS is unavailable if the process cannot be identified, reset or read,
 or if Linux no longer reports its high-water mark.
 
-The comparison checks names, column count and declared SQL types, including widths and modifiers.
-The frozen 0.x client does not expose result SQL types; its names and values are still checked.
+The rebuild comparison checks names, column count and each engine's SQL result types, including
+widths and modifiers. Arrow encodings do not determine SQL types. The frozen 0.x profile keeps its
+original digest and approximate dump comparison instead.
 Values compare exactly unless the query declares a different answer contract. Ordered results
 must be monotone and agree in sequence; unordered results compare as multisets. The policy does not change for large
 results. A matching SHA-256 digest alone cannot pass the check. `lookup_point_pk` checks the full
@@ -1589,20 +1591,21 @@ stream against the generator and requires every key exactly once.
 
 Declared `float8` reductions allow only the difference explained by rounding in a different
 [aggregate input order](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES).
-Untimed companion queries on both engines use the same inputs and agree on the count. The check
-uses the larger sum of absolute inputs to set the two-sided recursive-summation bound. An average
-also accounts for its final division; a singleton always has zero allowance. Window reductions
-account for the underlying frame bounds. The companions come from the engines under test and only
-size the bound; they are not independent answer oracles. Group keys, counts, undeclared values and
-SQL types still match exactly. When a declared float result is the primary sort key, groups whose
-keys are within both bounds may occur in either order or exchange places at a tied `LIMIT` cutoff.
+Untimed companion queries on both engines use the same inputs and must agree on the count and,
+within its own summation bound, on the sum of absolute inputs. The check uses that agreed
+magnitude to bound each returned value against its group's companion scores. An average also
+accounts for its final division; a singleton must be exact. Window reductions account for the
+underlying frame bounds. The companions come from the engines under test: an identical defect in
+both companions may go undetected. Group keys, counts, undeclared values and SQL types still match
+exactly. When a declared float result determines order, only groups with overlapping verified
+intervals can exchange positions, including at a `LIMIT` cutoff.
 
 On reopen, including cache hits, the lane counts every table against a checked-in manifest for
 that scale. Missing setup, reference measurements or worker answers fail the rebuild run.
 `--update` writes nothing unless every selected cell has the required evidence; prerequisite
 measurements never update unrequested cells. `--measure-margin` never writes a baseline and
-cannot be combined with `--update`. Unknown or malformed options, including bare `--only`, are
-errors.
+cannot be combined with `--update`. `--provisional` and `--final` are mutually exclusive and
+require `--update`. Unknown or malformed options, including bare `--only`, are errors.
 
 DuckDB returns DOUBLE for `AVG` of NUMERIC and for the star query's return rate. The rebuild's
 NUMERIC result must equal the PostgreSQL quotient from the exact inputs. DuckDB's NUMERIC AVG
@@ -1614,9 +1617,6 @@ NUMERIC result. Those cells compare the two engines' floating-point results, not
 For `S_q8`, the rebuild must return TIMESTAMP without time zone, as PostgreSQL does when
 `joined_at` is declared TIMESTAMP. DuckDB returns DATE. The two results must represent exactly
 the same month start in UTC.
-For `S_q10` only, the lane labels the declared 0.x divergence `LEGACY_S_Q10_DOUBLE`: legacy's
-count columns must match exactly, and its rate must equal the nearest double to PostgreSQL's
-NUMERIC quotient, with no tolerance. The rebuild still checks the exact NUMERIC result.
 
 **Minnow variants.** `--minnow` picks the Minnow the lane measures. The variants run the same SQL
 and use the same reference engines. `legacy` (the default) is the published 0.x
@@ -1926,10 +1926,10 @@ The worker gate uses 100 ms futex sleeps so the VM can process worker terminatio
 Every wake keeps the worker parked; it does not advance the storage call or change the kill point.
 This avoids an indefinite wait retaining WebKit's owner during teardown.
 
-**What each cell records** (one JSON line per engine per cell): the warm median and p95 over at
-least five runs; the cold first run in a fresh worker after reopening the database; renderer RSS
+**What each cell records** (one JSON line per engine per cell): the warm median and p95 over the
+requested sample count (at least five for calibration); the cold first run in a fresh worker after reopening the database; renderer RSS
 after open; peak renderer RSS (`/proc/<pid>/status` VmHWM, reset with `clear_refs` before the
-cell); renderer CPU time across all threads (`/proc/<pid>/stat`); the result hash; and, when the
+cell); renderer CPU time across all threads (`/proc/<pid>/stat`); available result evidence; and, when the
 cell fails, its failure class and message. Memory and CPU need Linux and are marked unavailable
 elsewhere.
 

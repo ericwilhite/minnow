@@ -1,3 +1,5 @@
+import { parseQuery } from "../../packages/core/src/next/lower/frontend.js";
+import type { Expression, SelectItem } from "../../packages/core/src/plan/model.js";
 import type { AnalyticsQuery } from "../browser-perf/catalogue.ts";
 
 type Reduction = readonly [column: string, operand: string, operation?: "avg"];
@@ -51,6 +53,29 @@ const keyNames = (keys: string) =>
 const abs = (operand: string) =>
   `CASE WHEN (${operand}) < 0 THEN -(${operand}) ELSE (${operand}) END`;
 
+function isReduction(
+  select: readonly SelectItem[],
+  alias: string,
+  name: string,
+  input: Expression | undefined,
+): boolean {
+  const value = select.find((item) => item.alias === alias)?.expression;
+  return (
+    input !== undefined &&
+    value?.kind === "call" &&
+    value.name === name &&
+    !value.distinct &&
+    !value.aggregateOrderBy &&
+    value.arguments.length === 1 &&
+    JSON.stringify(value.arguments[0]) === JSON.stringify(input)
+  );
+}
+
+function exposesColumn(select: readonly SelectItem[], column: string): boolean {
+  const expression = select.find((item) => item.alias === column)?.expression;
+  return expression?.kind === "column" && expression.reference === column;
+}
+
 /** Preserve the timed query's relation and grouping; change only its select list and remove its
  * top-level sort and limit. The companion sizes the comparison bound, not the timed answer. */
 export function floatCompanion({
@@ -62,15 +87,32 @@ export function floatCompanion({
     const match = /\b(SUM|AVG)\((f\d+)\) OVER \(([^)]+)\) AS (rs|ma) FROM events_wide\) t$/.exec(
       sql,
     );
-    const [, operation, operand, frame] = match ?? [];
-    if (!operand || !frame || operation !== (moving ? "AVG" : "SUM"))
+    const [, operation, operand, frame, alias] = match ?? [];
+    const parsed = parseQuery(sql);
+    const windowed = parsed.base.derived?.base.windowed;
+    const window = windowed?.windows.find((item) => item.alias === alias);
+    const input = windowed?.block.select.find(
+      (item) => item.alias === window?.argumentAlias,
+    )?.expression;
+    const outerInput =
+      alias === undefined ? undefined : ({ kind: "column", reference: alias } as const);
+    if (
+      !operand ||
+      !frame ||
+      operation !== (moving ? "AVG" : "SUM") ||
+      window?.name !== operation ||
+      input?.kind !== "column" ||
+      input.reference !== (moving ? "f07" : "f06") ||
+      !isReduction(parsed.select, moving ? "s" : "total", "SUM", outerInput) ||
+      !isReduction(parsed.select, "mx", "MAX", outerInput)
+    )
       throw new Error(`${id}: invalid declared float8 window`);
     return {
       keys: ["id"],
       columns: [moving ? "s" : "total", "mx"],
       averages: [moving, false],
       window: true,
-      sql: `WITH frames AS (SELECT id, COUNT(${operand}) OVER w AS n, SUM(${abs(operand)}) OVER w AS s, ${operation}(${operand}) OVER w AS value FROM events_wide WINDOW w AS (${frame})) SELECT id, n, s FROM frames UNION ALL SELECT CAST(-1 AS BIGINT), COUNT(value), SUM(${abs("value")}) FROM frames ORDER BY id`,
+      sql: `WITH frames AS (SELECT id, COUNT(${operand}) OVER w AS n, SUM(${abs(operand)}) OVER w AS s, ${operation}(${operand}) OVER w AS value FROM events_wide WINDOW w AS (${frame})) SELECT id, n, s, value, CAST(NULL AS DOUBLE PRECISION) AS mx FROM frames UNION ALL SELECT CAST(-1 AS BIGINT), COUNT(value), SUM(${abs("value")}), SUM(value), MAX(value) FROM frames ORDER BY id`,
     };
   }
   const declaration = reductions[id];
@@ -83,22 +125,41 @@ export function floatCompanion({
   const from = grouped.indexOf(" FROM ", start);
   const order = grouped.indexOf(" ORDER BY ", from);
   const end = order < 0 ? grouped.length : order;
+  let parsed: ReturnType<typeof parseQuery>;
+  try {
+    parsed = parseQuery(sql);
+  } catch (cause) {
+    throw new Error(`${id}: missing declared unordered float8 aggregate`, { cause });
+  }
+  // Follow the actual CTE chain rather than trusting a matching SQL fragment or alias.
+  const ranked = id === "S_q7" ? parsed.base.derived : undefined;
+  const rankInput = ranked?.base.windowed?.block;
+  const aggregate = id === "S_q7" ? rankInput?.base.derived : parsed;
   if (
     start < 0 ||
     from < 0 ||
-    values.some(
-      ([column, operand, operation]) =>
-        !grouped
-          .slice(start, from)
-          .includes(`${operation === "avg" ? "AVG" : "SUM"}(${operand}) AS ${column}`),
-    )
+    values.some(([column, operand, operation]) => {
+      const input = parseQuery(`SELECT ${operand} AS operand FROM events_wide`).select[0]
+        ?.expression;
+      return (
+        !aggregate ||
+        !isReduction(aggregate.select, column, operation === "avg" ? "AVG" : "SUM", input) ||
+        (id === "S_q7" &&
+          (!ranked ||
+            !rankInput ||
+            !exposesColumn(rankInput.select, column) ||
+            !exposesColumn(ranked.select, column) ||
+            !exposesColumn(parsed.select, column)))
+      );
+    })
   )
     throw new Error(`${id}: missing declared unordered float8 aggregate`);
   const projection = [
     ...(keys === "" ? [] : [keys]),
-    ...values.flatMap(([, operand], i) => [
+    ...values.flatMap(([, operand, operation], i) => [
       `COUNT(${operand}) AS n${i}`,
       `SUM(${abs(operand)}) AS s${i}`,
+      `${operation === "avg" ? "AVG" : "SUM"}(${operand}) AS v${i}`,
     ]),
   ];
   return {

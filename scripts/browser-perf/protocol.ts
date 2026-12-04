@@ -37,8 +37,6 @@ export interface OpenRequest {
   /** Minnow worker connections to open in this page; one leads, the rest follow. */
   readonly connections?: number;
   readonly duckdbMemoryLimitBytes?: number;
-  /** Legacy timings retain 0.x's coercions; this separate untimed open uses exact Arrow types. */
-  readonly typedVerification?: boolean;
   readonly sqlitePragmas?: SqlitePragmaSet;
   /** Delete the database first, so a load starts empty. */
   readonly fresh?: boolean;
@@ -51,33 +49,24 @@ export interface OpenResult {
 }
 
 export interface QueryRequest {
-  readonly id: string;
+  readonly id?: string;
   readonly sql: string;
   readonly ordered: boolean;
   readonly kind?: "export";
-  readonly check?: "generated";
-  /** The catalogue's floating outputs for adapters without result type metadata. */
-  readonly approximate?: readonly string[];
+  readonly check?: "generated" | "count";
   /** For a generated scan or export check: the wide table the rows came from. */
   readonly wide?: { readonly columns: 200 | 500; readonly rows: number };
   readonly reps: number;
   /** Digest the first run's result (outside its timer). */
   readonly digest: boolean;
-  /** Validate all worker replies and retain one full answer. Warm calls also check the cold answer. */
+  /** Retain the actual worker reply from every timed sample for the host judge. */
   readonly sampleEvidence?: "cold" | "warm";
-  /** Keep each full answer for comparison after the two untimed float companions run. */
-  readonly keepSamples?: true;
   /** Capture DuckDB's exact SUM(n04) and COUNT(n04) to verify its floating AVG against NUMERIC. */
   readonly numericAverageInputs?: boolean;
-  /** A frozen 0.x result without type metadata that is checked as an exact DOUBLE. */
-  readonly legacyDoubleColumn?: string;
   readonly timeoutMs: number;
 }
 
-export interface QueryResult {
-  readonly times: number[];
-  /** One row count per fully checked worker reply. The full representative answer accompanies it. */
-  readonly sampleRows?: readonly number[];
+export interface QueryAnswer {
   readonly rows?: number;
   readonly columns?: number;
   readonly names?: readonly string[];
@@ -85,11 +74,16 @@ export interface QueryResult {
   readonly types?: import("./page/canonical.ts").ResultDigest["types"];
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
-  readonly sampleDumps?: Array<NonNullable<QueryResult["dump"]>>;
   /** Large verified results are read in chunks by the driver, not in one DevTools message. */
   readonly canonicalChunks?: number;
   readonly verified?: "export" | "generated";
   readonly numericAverageInputs?: readonly [sum: string, count: string];
+}
+
+export interface QueryResult extends QueryAnswer {
+  readonly times: number[];
+  readonly sampleRows?: readonly number[];
+  readonly sampleAnswers?: readonly QueryAnswer[];
 }
 
 export interface LoadResult {

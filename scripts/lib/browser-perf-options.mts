@@ -80,10 +80,14 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   if (minnowVariant !== "legacy" && suite !== "analytics")
     throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   const update = flag("update");
+  if (flag("provisional") && flag("final"))
+    throw new Error("--provisional and --final cannot be used together");
   if (flag("measure-margin") && (update || minnowVariant === "legacy"))
     throw new Error(
       "--measure-margin requires next-opfs or next-idb and cannot be used with --update",
     );
+  if (!update && (flag("provisional") || flag("final")))
+    throw new Error("--provisional and --final cannot be used without --update");
   const positiveInteger = (name: string, fallback: number) => {
     const value = option(name) ?? String(fallback);
     const number = Number(value);

@@ -14,16 +14,51 @@ import {
   type ValueKind,
 } from "../browser-perf/page/canonical.ts";
 import { wideSpec, wideValue, type WideColumn } from "../browser-perf/page/wide-data.ts";
-import type { QueryResult } from "../browser-perf/protocol.ts";
+import type { QueryAnswer } from "../browser-perf/protocol.ts";
 import { floatBound, floatCompanion, type FloatCompanion } from "./browser-perf-float.mts";
 
-type Answer = Omit<QueryResult, "times"> & { readonly canonical?: readonly string[] };
-type Evidence = Answer & { readonly companion?: Answer };
-export type ResultCheck = "match" | "mismatch" | "mismatch-unverifiable";
+type Answer = QueryAnswer & { readonly canonical?: readonly string[] };
+type Evidence = Answer & {
+  readonly companion?: Answer;
+  readonly sampleAnswers?: readonly Answer[];
+};
+export type ResultCheck = "match" | "tolerance" | "ties" | "mismatch" | "mismatch-unverifiable";
 type Row = ReadonlyArray<number | string>;
 
 export function isMismatch(check: ResultCheck | undefined): boolean {
   return check === "mismatch" || check === "mismatch-unverifiable";
+}
+
+/** Frozen #100 verdict for published 0.x, including its approximate dump fallback. */
+export function compareLegacyResults(
+  reference: Answer,
+  candidate: Answer,
+  ordered: boolean,
+): ResultCheck {
+  if (reference.hash !== undefined && reference.hash === candidate.hash) return "match";
+  if (reference.dump === undefined || candidate.dump === undefined) return "mismatch-unverifiable";
+  const a = reference.dump;
+  const b = candidate.dump;
+  if (a.length !== b.length) return "mismatch";
+  const agree = (x: Row, y: Row): boolean =>
+    x.length === y.length &&
+    x.every((v, i) => {
+      const w = y[i];
+      return (
+        v === w ||
+        (typeof v === "number" &&
+          typeof w === "number" &&
+          Math.abs(v - w) <= Math.max(1e-6, 1e-9 * Math.max(Math.abs(v), Math.abs(w))))
+      );
+    });
+  if (ordered && a.every((row, i) => agree(row, b[i] ?? []))) return "tolerance";
+  const sortKey = (row: Row): string =>
+    row.map((v) => (typeof v === "number" ? v.toPrecision(8) : v)).join("\u001f");
+  const sortedA = [...a].sort((x, y) => (sortKey(x) < sortKey(y) ? -1 : 1));
+  const sortedB = [...b].sort((x, y) => (sortKey(x) < sortKey(y) ? -1 : 1));
+  if (sortedA.every((row, i) => agree(row, sortedB[i] ?? [])))
+    return ordered ? "ties" : "tolerance";
+  return "mismatch";
 }
 
 // PostgreSQL types are written first; where DuckDB documents a different type it is second.
@@ -282,7 +317,11 @@ function fields(cell: AnalyticsCell): Field[] {
   }
 }
 
-function schemaMatches(evidence: Evidence, schema: Field[], engine: "duckdb" | "next" | "untyped") {
+function schemaMatches(
+  evidence: Evidence,
+  schema: readonly Field[],
+  engine: "duckdb" | "next" | "untyped",
+) {
   return (
     evidence.columns === schema.length &&
     evidence.names?.length === schema.length &&
@@ -291,7 +330,7 @@ function schemaMatches(evidence: Evidence, schema: Field[], engine: "duckdb" | "
       const [pg, duck] = types.split("|");
       return (
         evidence.names?.[column] === name &&
-        // 0.x has no result SQL type metadata. Do not invent or infer widths from its JS values.
+        // Optional SQLite diagnostics do not expose result SQL types.
         (engine === "untyped" ||
           evidence.types?.[column] === (engine === "duckdb" ? (duck ?? pg) : pg))
       );
@@ -352,7 +391,7 @@ function withinOneUlp(actual: number, expected: number): boolean {
   return abs(rank(actual) - rank(expected)) <= 1n;
 }
 
-async function numericReference(pg: PGlite, query: string, reference: Evidence, legacy: boolean) {
+async function numericReference(pg: PGlite, query: string, reference: Answer) {
   const rate = query === "S_q10";
   const ratio = rate ? 3 : 4;
   const rows = [...answerRows(reference, rate)];
@@ -386,7 +425,7 @@ async function numericReference(pg: PGlite, query: string, reference: Evidence, 
       if (!Number.isFinite(duck) || actual !== exactValue(duck)) return undefined;
     } else if (!withinOneUlp(finiteNumber(actual), rounded)) return undefined;
     const copy = [...row];
-    copy[ratio] = rate && legacy ? exactValue(rounded) : canonicalValue(value, "decimal");
+    copy[ratio] = canonicalValue(value, "decimal");
     exact.push(copy);
   }
   return exact;
@@ -397,7 +436,7 @@ function finiteNumber(value: string | undefined): number {
 }
 
 function companionBounds(reference: Answer, candidate: Answer, spec: FloatCompanion) {
-  const width = spec.window ? 3 : spec.keys.length + 2 * spec.columns.length;
+  const width = spec.window ? 5 : spec.keys.length + 3 * spec.columns.length;
   if (
     reference.rows !== candidate.rows ||
     reference.columns !== width ||
@@ -405,18 +444,36 @@ function companionBounds(reference: Answer, candidate: Answer, spec: FloatCompan
   )
     return undefined;
   const names = spec.window
-    ? ["id", "n", "s"]
-    : [...spec.keys, ...spec.columns.flatMap((_, i) => [`n${i}`, `s${i}`])];
+    ? ["id", "n", "s", "value", "mx"]
+    : [...spec.keys, ...spec.columns.flatMap((_, i) => [`n${i}`, `s${i}`, `v${i}`])];
   if (
     ![reference, candidate].every((answer) => names.every((name, i) => answer.names?.[i] === name))
   )
     return undefined;
-  const bounds = new Map<string, { counts: number[]; limits: number[] }>();
+  const reductions = spec.window ? 1 : spec.columns.length;
+  for (const answer of [reference, candidate]) {
+    if (answer.types?.length !== width) return undefined;
+    for (let j = 0; j < reductions; j++) {
+      const i = spec.keys.length + j * 3;
+      if (
+        answer.types?.[i] !== "bigint" ||
+        answer.types
+          .slice(i + 1, spec.window ? width : i + 3)
+          .some((type) => type !== "double" && type !== "double precision")
+      )
+        return undefined;
+    }
+  }
+  const bounds = new Map<
+    string,
+    { counts: number[]; limits: number[]; scores: Array<readonly [number, number]> }
+  >();
   const other = answerRows(candidate, spec.window === true);
   let seen = 0;
   let frameSum = 0;
   let frameMax = 0;
-  let outer: { n: number; sum: number } | undefined;
+  let outer:
+    { n: number; sum: number; disagreement: number; scores: Array<[number, number]> } | undefined;
   for (const row of answerRows(reference, spec.window === true)) {
     const right = other.next();
     if (right.done || row.length !== width || right.value.length !== width) return undefined;
@@ -424,7 +481,8 @@ function companionBounds(reference: Answer, candidate: Answer, spec: FloatCompan
     if (!keys.every((key, i) => key === right.value[i])) return undefined;
     const counts: number[] = [];
     const limits: number[] = [];
-    for (let i = spec.keys.length; i < width; i += 2) {
+    const scores: Array<[number, number]> = [];
+    for (let i = spec.keys.length; i < (spec.window ? 4 : width); i += 3) {
       const n = finiteNumber(row[i]);
       const a = finiteNumber(row[i + 1]);
       const b = finiteNumber(right.value[i + 1]);
@@ -439,40 +497,73 @@ function companionBounds(reference: Answer, candidate: Answer, spec: FloatCompan
       )
         return undefined;
       const sum = Math.max(a, b);
+      const disagreement = Math.abs(a - b);
+      const value: [number, number] = [finiteNumber(row[i + 2]), finiteNumber(right.value[i + 2])];
+      const outerWindow = spec.window && seen === 0;
+      if (!outerWindow && disagreement > floatBound(n, sum)) return undefined;
       if (spec.window) {
         // The summary row comes first; all other rows identify the actual frame by primary key.
         if (seen === 0) {
           if (finiteNumber(keys[0]) !== -1) return undefined;
-          outer = { n, sum };
+          const max: [number, number] = [finiteNumber(row[4]), finiteNumber(right.value[4])];
+          if (!max.every(Number.isFinite)) return undefined;
+          outer = { n, sum, disagreement, scores: [value, max] };
         } else {
           if (finiteNumber(keys[0]) !== seen) return undefined;
           const frame = floatBound(n, sum, spec.averages[0]);
+          if (!reductionAgrees(value, n, sum, frame, spec.averages[0])) return undefined;
           frameSum += frame;
           frameMax = Math.max(frameMax, frame);
         }
       } else {
+        const average = spec.averages[counts.length];
+        const limit = floatBound(n, sum, average);
+        if (!reductionAgrees(value, n, sum, limit, average)) return undefined;
         counts.push(n);
-        limits.push(floatBound(n, sum, spec.averages[counts.length - 1]));
+        limits.push(limit);
+        scores.push(value);
       }
     }
     if (!spec.window) {
       const key = JSON.stringify(keys);
       if (bounds.has(key)) return undefined;
-      bounds.set(key, { counts, limits });
+      bounds.set(key, { counts, limits, scores });
     }
     seen++;
   }
   if (seen !== reference.rows || !other.next().done) return undefined;
   if (spec.window) {
     if (outer === undefined || outer.n !== seen - 1) return undefined;
-    // Outer SUM has both the rounding of the outer reduction and the inherited input error.
-    // MAX is nonexpansive: it needs only the largest of the frame bounds.
-    bounds.set("[]", {
-      counts: [outer.n],
-      limits: [floatBound(outer.n, outer.sum) + frameSum, frameMax],
-    });
+    // Check agreement of the magnitude before allowing inherited frame error in the timed
+    // reduction. MAX is nonexpansive: it needs only the largest of the frame bounds.
+    const magnitudeLimit = floatBound(outer.n, outer.sum);
+    const sumLimit = magnitudeLimit + frameSum;
+    if (
+      outer.disagreement > magnitudeLimit ||
+      !outer.scores.every((score, i) => scoresAgree(score, i === 0 ? sumLimit : frameMax))
+    )
+      return undefined;
+    bounds.set("[]", { counts: [outer.n], limits: [sumLimit, frameMax], scores: outer.scores });
   }
   return bounds;
+}
+
+const scoresAgree = ([a, b]: readonly [number, number], limit: number): boolean =>
+  Math.abs(a - b) <= limit;
+
+function reductionAgrees(
+  values: readonly [number, number],
+  n: number,
+  sum: number,
+  limit: number,
+  average?: boolean,
+): boolean {
+  return (
+    scoresAgree(values, limit) &&
+    values.every((value) =>
+      n === 1 ? Math.abs(value) === sum : Math.abs(value) <= (average ? sum / n : sum) + limit,
+    )
+  );
 }
 
 function compareFloat(
@@ -495,9 +586,8 @@ function compareFloat(
   );
   const nColumn = schema.findIndex(([name]) => name === "n");
   if ([...keyColumns, ...floats].some((i) => i < 0)) return "mismatch-unverifiable";
-  const samples = (answer: Evidence) => answer.sampleDumps ?? (answer.dump ? [answer.dump] : []);
-  const left = samples(reference),
-    right = samples(candidate);
+  const left = reference.sampleAnswers ?? [reference];
+  const right = candidate.sampleAnswers ?? [candidate];
   if (left.length === 0 || left.length !== right.length) return "mismatch-unverifiable";
   const ordered = cell.query.ordered === true;
   const limit = Number(/\bLIMIT (\d+)$/.exec(cell.query.sql)?.[1]);
@@ -511,86 +601,96 @@ function compareFloat(
   const keyOf = (row: Row) => JSON.stringify(keyColumns.map((column) => row[column]));
   const tied = (a: Row, b: Row) => {
     if (primaryOrder === undefined || sortFloat < 0) return false;
-    const x = counts.get(keyOf(a))?.limits[sortFloat];
-    const y = counts.get(keyOf(b))?.limits[sortFloat];
-    return (
-      x !== undefined &&
-      y !== undefined &&
-      Math.abs(
-        finiteNumber(exactValue(a[primaryOrder] ?? "null")) -
-          finiteNumber(exactValue(b[primaryOrder] ?? "null")),
-      ) <= Math.min(x, y)
+    const x = counts.get(keyOf(a));
+    const y = counts.get(keyOf(b));
+    const xs = x?.scores[sortFloat];
+    const ys = y?.scores[sortFloat];
+    if (!x || !y || !xs || !ys) return false;
+    const allowance = ((x.limits[sortFloat] ?? NaN) + (y.limits[sortFloat] ?? NaN)) / 2;
+    // Each estimate constrains the true value to one half of the two-engine bound.
+    // All intervals must share a point, including both engines' companion estimates.
+    return [...xs, finiteNumber(exactValue(a[primaryOrder] ?? "null"))].every((v) =>
+      [...ys, finiteNumber(exactValue(b[primaryOrder] ?? "null"))].every(
+        (w) => Math.abs(v - w) <= allowance,
+      ),
     );
   };
-  const rows = (dump: NonNullable<Answer["dump"]>) => {
-    if (dump.length !== expected || dump.length !== reference.rows) return undefined;
+  const rows = (sample: Answer, side: "duckdb" | "next") => {
+    if (sample.rows !== expected || !schemaMatches(sample, schema, side)) return undefined;
     const result = new Map<string, string[]>();
     let previous: string[] | undefined;
-    for (const row of dump) {
-      const decoded = row.map(exactValue);
+    for (const decoded of answerRows(sample, ordered)) {
       const key = keyOf(decoded);
       const proof = counts.get(key);
       if (
-        row.length !== schema.length ||
+        decoded.length !== schema.length ||
         proof === undefined ||
         result.has(key) ||
         (nColumn >= 0 && decoded[nColumn] !== exactValue(proof.counts[0] ?? NaN)) ||
         (ordered && previous && keyCompare(previous, decoded) > 0 && !tied(previous, decoded))
       )
         return undefined;
-      if (floats.some((column) => !Number.isFinite(finiteNumber(decoded[column]))))
+      if (
+        floats.some((column, j) => {
+          const value = finiteNumber(decoded[column]);
+          return !proof.scores[j]?.every(
+            (score) => Math.abs(value - score) <= (proof.limits[j] ?? NaN),
+          );
+        })
+      )
         return undefined;
       result.set(key, decoded);
       previous = decoded;
     }
-    return result;
+    return result.size === expected ? result : undefined;
   };
-  for (const a of left)
-    for (const b of right) {
-      const xs = rows(a),
-        ys = rows(b);
-      if (!xs || !ys) return "mismatch";
-      const orderedRight = ys.entries();
-      const cutoff = Array.from(ys.values()).at(-1);
-      for (const [key, x] of xs) {
-        const y = ys.get(key);
-        if (ordered) {
-          const atRank = orderedRight.next().value;
-          if (atRank === undefined || (key !== atRank[0] && !tied(x, atRank[1]))) return "mismatch";
-        }
-        if (y === undefined) {
-          // A different group at a tied top-k cut is allowed only when all its other columns
-          // were checked against the companion (group keys and count).
-          if (
-            sortFloat < 0 ||
-            !Number.isFinite(limit) ||
-            !cutoff ||
-            !tied(x, cutoff) ||
-            schema.some(
-              (_, column) =>
-                column !== primaryOrder && column !== nColumn && !keyColumns.includes(column),
-            )
-          )
-            return "mismatch";
-          continue;
-        }
-        const limits = counts.get(key)?.limits;
-        for (let c = 0; c < schema.length; c++) {
-          const j = floats.indexOf(c);
-          if (
-            j < 0
-              ? x[c] !== y[c]
-              : !(Math.abs(finiteNumber(x[c]) - finiteNumber(y[c])) <= (limits?.[j] ?? NaN))
-          )
-            return "mismatch";
-        }
+  for (const [i, a] of left.entries()) {
+    const b = right[i];
+    if (b === undefined) return "mismatch-unverifiable";
+    const xs = rows(a, "duckdb"),
+      ys = rows(b, "next");
+    if (!xs || !ys) return "mismatch";
+    const orderedRight = ys.entries();
+    const cutoff = Array.from(ys.values()).at(-1);
+    for (const [key, x] of xs) {
+      const y = ys.get(key);
+      if (ordered) {
+        const atRank = orderedRight.next().value;
+        if (atRank === undefined || (key !== atRank[0] && !tied(x, atRank[1]))) return "mismatch";
       }
-      if (Number.isFinite(limit)) {
-        const cutoff = Array.from(xs.values()).at(-1);
-        if (cutoff && [...ys].some(([key, row]) => !xs.has(key) && !tied(row, cutoff)))
+      if (y === undefined) {
+        // A different group at a tied top-k cut is allowed only when all its other columns
+        // were checked against the companion (group keys and count).
+        if (
+          sortFloat < 0 ||
+          !Number.isFinite(limit) ||
+          !cutoff ||
+          !tied(x, cutoff) ||
+          schema.some(
+            (_, column) =>
+              column !== primaryOrder && column !== nColumn && !keyColumns.includes(column),
+          )
+        )
+          return "mismatch";
+        continue;
+      }
+      const limits = counts.get(key)?.limits;
+      for (let c = 0; c < schema.length; c++) {
+        const j = floats.indexOf(c);
+        if (
+          j < 0
+            ? x[c] !== y[c]
+            : !(Math.abs(finiteNumber(x[c]) - finiteNumber(y[c])) <= (limits?.[j] ?? NaN))
+        )
           return "mismatch";
       }
     }
+    if (Number.isFinite(limit)) {
+      const cutoff = Array.from(xs.values()).at(-1);
+      if (cutoff && [...ys].some(([key, row]) => !xs.has(key) && !tied(row, cutoff)))
+        return "mismatch";
+    }
+  }
   return "match";
 }
 
@@ -601,26 +701,53 @@ export async function compareAnalytics(
   variant: MinnowVariant,
   postgres: () => PGlite,
 ): Promise<ResultCheck> {
+  if (variant === "legacy")
+    return compareLegacyResults(reference, candidate, cell.query.ordered === true);
+  try {
+    return await compareRebuild(cell, reference, candidate, postgres);
+  } catch (error) {
+    if (error instanceof WrongResult || error instanceof SyntaxError)
+      return "mismatch-unverifiable";
+    throw error;
+  }
+}
+
+async function compareRebuild(
+  cell: AnalyticsCell,
+  reference: Evidence,
+  candidate: Evidence,
+  postgres: () => PGlite,
+): Promise<ResultCheck> {
   const { query, dataset } = cell;
   if (reference.rows === undefined || candidate.rows === undefined) return "mismatch-unverifiable";
+  const leftSamples = reference.sampleAnswers ?? [reference];
+  const rightSamples = candidate.sampleAnswers ?? [candidate];
+  if (leftSamples.length === 0 || leftSamples.length !== rightSamples.length)
+    return "mismatch-unverifiable";
   const verified = query.kind ?? query.check;
   if (verified !== undefined) {
-    if (dataset.kind !== "W" || reference.verified !== verified || candidate.verified !== verified)
+    if (
+      dataset.kind !== "W" ||
+      [...leftSamples, ...rightSamples].some((answer) => answer.verified !== verified)
+    )
       return "mismatch-unverifiable";
     const rows =
       verified === "export" ? dataset.rows : Math.min(generatedSubsetLimit(query), dataset.rows);
-    return reference.rows === rows &&
-      candidate.rows === rows &&
-      reference.columns === dataset.columns &&
-      candidate.columns === dataset.columns
+    return [...leftSamples, ...rightSamples].every(
+      (answer) => answer.rows === rows && answer.columns === dataset.columns,
+    )
       ? "match"
       : "mismatch";
   }
   const schema = fields(cell);
   if (
     reference.rows !== candidate.rows ||
-    !schemaMatches(reference, schema, "duckdb") ||
-    !schemaMatches(candidate, schema, variant === "legacy" ? "untyped" : "next")
+    !leftSamples.every(
+      (sample) => sample.rows === reference.rows && schemaMatches(sample, schema, "duckdb"),
+    ) ||
+    !rightSamples.every(
+      (sample) => sample.rows === candidate.rows && schemaMatches(sample, schema, "next"),
+    )
   )
     return "mismatch";
 
@@ -653,17 +780,10 @@ export async function compareAnalytics(
     }
     return 0;
   };
-  try {
-    const float = variant === "legacy" ? undefined : floatCompanion(query);
-    if (float !== undefined)
-      return compareFloat(reference, candidate, cell, schema, float, keyCompare, keys[0]?.column);
-    let left = answerRows(reference, ordered);
-    const right = answerRows(candidate, ordered);
-    if (query.id === "agg_numeric_sum" || query.id === "S_q10") {
-      const dump = await numericReference(postgres(), query.id, reference, variant === "legacy");
-      if (dump === undefined) return "mismatch-unverifiable";
-      left = answerRows({ dump }, ordered);
-    }
+  const float = floatCompanion(query);
+  if (float !== undefined)
+    return compareFloat(reference, candidate, cell, schema, float, keyCompare, keys[0]?.column);
+  const compareExact = (left: Iterable<string[]>, right: Iterator<string[]>): ResultCheck => {
     let count = 0;
     let previous: string[] | undefined;
     let previousFrame: string | undefined;
@@ -684,11 +804,35 @@ export async function compareAnalytics(
       count++;
     }
     return count === reference.rows && right.next().done ? "match" : "mismatch-unverifiable";
-  } catch (error) {
-    if (error instanceof WrongResult || error instanceof SyntaxError)
-      return "mismatch-unverifiable";
-    throw error;
+  };
+  const numeric = query.id === "agg_numeric_sum" || query.id === "S_q10";
+  const normalized: Answer[] = [];
+  for (const sample of leftSamples) {
+    if (numeric) {
+      const dump = await numericReference(postgres(), query.id, {
+        ...sample,
+        ...(reference.numericAverageInputs === undefined
+          ? {}
+          : { numericAverageInputs: reference.numericAverageInputs }),
+      });
+      if (dump === undefined) return "mismatch-unverifiable";
+      normalized.push({ dump });
+    } else normalized.push(sample);
   }
+  // Compare every answer to the opposite engine's cold answer; drift in both warm paths
+  // cannot validate itself. Numeric AVG is normalized per sample before exact comparison.
+  const [firstRef] = normalized;
+  const [firstCandidate, ...warmCandidates] = rightSamples;
+  if (!firstRef || !firstCandidate) return "mismatch-unverifiable";
+  for (const ref of normalized) {
+    const check = compareExact(answerRows(ref, ordered), answerRows(firstCandidate, ordered));
+    if (check !== "match") return check;
+  }
+  for (const sample of warmCandidates) {
+    const check = compareExact(answerRows(firstRef, ordered), answerRows(sample, ordered));
+    if (check !== "match") return check;
+  }
+  return "match";
 }
 
 export interface WideShape {
