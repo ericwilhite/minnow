@@ -2,7 +2,12 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createReach, INTEGER_AVG_REACH, INTEGER_AVG_WINDOW_FRAMES } from "../../testing/reach.js";
+import {
+  AGGREGATE_REGISTRY_GROUPING_CAST_REACH,
+  createReach,
+  INTEGER_AVG_REACH,
+  INTEGER_AVG_WINDOW_FRAMES,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { WindowOperator } from "../exec/window.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -203,13 +208,30 @@ const otherInput: Partial<Record<RegistryType, readonly [string | boolean, strin
 
 for (const seed of seedsFor("aggregate-registry", [47049, 47050]))
   it(`matches grouped aggregate registry signatures and values, seed ${String(seed)}`, async () => {
-    const reach = createReach("aggregate registry", registryTypes);
+    const reach = createReach("aggregate registry", [
+      ...registryTypes,
+      ...AGGREGATE_REGISTRY_GROUPING_CAST_REACH,
+    ]);
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1, max: 1000 }),
         fc.boolean(),
         async (magnitude, reverse) => {
           reach.beginHistory();
+          for (const shape of AGGREGATE_REGISTRY_GROUPING_CAST_REACH) {
+            const where = shape === "empty grouping sets cast" ? " WHERE false" : "";
+            const signed = reverse ? -magnitude : magnitude;
+            const sql = `SELECT k, avg(x)::text AS a
+              FROM (VALUES (0,${String(signed)}), (0,${String(1 - signed)}),
+                (1,${String(signed + 5)}), (2,NULL)) t(k,x)
+              ${where} GROUP BY GROUPING SETS ((k), ()) ORDER BY k`;
+            const expected = (await pg.query(sql, [], { rowMode: "array" })).rows;
+            await expect(
+              db.query(sql).then((result) => result.tuples()),
+              sql,
+            ).resolves.toEqual(expected);
+            reach.reach(shape);
+          }
           for (const type of registryTypes) {
             const samples = [
               `(${String(magnitude)})::${type}`,

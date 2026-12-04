@@ -98,9 +98,56 @@ export function numericDivide(
   return result(0, divideRounded(c1, s1, c2, s2, rscale), rscale);
 }
 
-/** PostgreSQL integer AVG's final step, shared by grouped and window aggregates. */
-export function integerAverage(sum: bigint, count: number): DecimalResult {
-  return numericDivide(0, sum, 0, 0, BigInt(count), 0);
+const INTEGER_SCALES = Array.from({ length: 9 }, (_, i) => 10n ** BigInt(i * 4));
+// A terminating quotient can rescale by an exact multiplier instead of dividing each row.
+const INTEGER_MULTIPLIERS = INTEGER_SCALES.map((power) =>
+  Array.from({ length: 17 }, (_, count) =>
+    count > 0 && power % BigInt(count) === 0n ? power / BigInt(count) : undefined,
+  ),
+);
+
+/** Pack the weight and first base-10000 digit of a nonnegative safe integer. */
+function integerLeading(value: number): number {
+  let weight = 0;
+  while (value >= 10000) {
+    value = Math.floor(value / 10000);
+    weight++;
+  }
+  return weight * 10000 + value;
+}
+
+/** PostgreSQL integer AVG's final step. Count is a positive safe integer. A Number sum
+ * is an exact safe integer; wider sums stay bigint through subtraction and division. */
+export function integerAverage(
+  sum: number | bigint,
+  count: number,
+  out = { special: 0, coefficient: 0n, scale: 0 },
+): DecimalResult {
+  const negative = sum < 0;
+  const magnitude = typeof sum === "number" ? Math.abs(sum) : abs(sum);
+  let units: number;
+  if (typeof magnitude === "number" && magnitude < 10000 && count < 10000) {
+    units = magnitude <= count ? 5 : 4;
+  } else {
+    const denominator = integerLeading(count);
+    let numerator: number;
+    if (typeof magnitude === "number") numerator = integerLeading(magnitude);
+    else {
+      const [weight, digit] = leadingDigit(magnitude, 0);
+      numerator = weight * 10000 + digit;
+    }
+    const weight = Math.floor(numerator / 10000) - Math.floor(denominator / 10000);
+    units = Math.max(0, 4 - weight + (numerator % 10000 <= denominator % 10000 ? 1 : 0));
+  }
+  out.scale = units * 4;
+  const multiplier = INTEGER_MULTIPLIERS[units]?.[count];
+  if (multiplier !== undefined) out.coefficient = BigInt(sum) * multiplier;
+  else {
+    const scaled = BigInt(magnitude) * (INTEGER_SCALES[units] ?? 10n ** BigInt(out.scale));
+    const rounded = (scaled + BigInt(Math.floor(count / 2))) / BigInt(count);
+    out.coefficient = negative ? -rounded : rounded;
+  }
+  return out;
 }
 
 /** `x % y` over (special, coefficient, scale) triples. */

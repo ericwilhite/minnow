@@ -76,7 +76,7 @@ import {
 } from "./except.js";
 import { readValue, boundSource, type ReadSource, type ReadBound } from "../page/read-bounds.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
-import { batchTargetFor, type Grant } from "../memory/governor.js";
+import { batchTargetFor, bigintBytes, type Grant } from "../memory/governor.js";
 import { jsonLiteralBytes, jsonInputsBounded, phaseRetainingParents } from "./json-plan.js";
 import { JsonExpressions } from "./json-expressions.js";
 import {
@@ -967,9 +967,53 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const jsonFrontier = new WeakMap<QueryRuntime, number | null>();
   const nativeParentIds = new Set<number>();
   const jsonDescendants = new Set<number>();
+  // Rels inside a UNION ALL arm cannot checkpoint a phase producer.
+  const unionArms = new Set<number>();
+  const markUnionArms = (rel: Rel, inArm: boolean): void => {
+    if (inArm) unionArms.add(rel.id);
+    const arm = inArm || (rel.op === "setOp" && rel.kind === "union" && rel.all);
+    if ("input" in rel) markUnionArms(rel.input, arm);
+    if ("left" in rel && "right" in rel) {
+      markUnionArms(rel.left, arm);
+      markUnionArms(rel.right, arm);
+    }
+    if ("inputs" in rel) for (const input of rel.inputs) markUnionArms(input, arm);
+  };
+  markUnionArms(plan.root, false);
+  let fixedAvgText = 0;
   const findJson = (rel: Rel): boolean => {
     let found =
-      (rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
+      (rel.op === "project" &&
+        rel.exprs.some((e) => {
+          if (
+            unionArms.has(rel.id) &&
+            e.op === "cast" &&
+            e.type.kind === "text" &&
+            e.input.type.kind === "decimal" &&
+            e.input.op === "column"
+          ) {
+            let source = rel.input,
+              index = e.input.index;
+            while (source.op === "project") {
+              const passthrough = source.exprs[index];
+              if (passthrough?.op !== "column") break;
+              index = passthrough.index;
+              source = source.input;
+            }
+            const call =
+              source.op === "aggregate"
+                ? source.aggregates[index - source.groupBy.length]
+                : undefined;
+            const kind = call?.args[0]?.type.kind;
+            if (call?.fn === "avg" && (kind === "int32" || kind === "int64")) {
+              // Only an integer mean: int64 magnitude, count <= 2^53, bounded display scale.
+              // Text plus compileTextOutput's simultaneous int128 formatting scratch.
+              fixedAvgText = 64 + 128 + 8 * bigintBytes(1n << 127n);
+              return false;
+            }
+          }
+          return expandingJsonExpression(e);
+        })) ||
       (rel.op === "filter" && expandingJsonExpression(rel.predicate)) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
     if ("input" in rel) found = findJson(rel.input) || found;
@@ -983,19 +1027,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     return found;
   };
   findJson(plan.root);
-  // Rels inside a UNION ALL arm: a phase producer there is refused (see the UNION ALL recipe).
-  const unionArms = new Set<number>();
-  const markUnionArms = (rel: Rel, inArm: boolean): void => {
-    if (inArm) unionArms.add(rel.id);
-    const arm = inArm || (rel.op === "setOp" && rel.kind === "union" && rel.all);
-    if ("input" in rel) markUnionArms(rel.input, arm);
-    if ("left" in rel && "right" in rel) {
-      markUnionArms(rel.left, arm);
-      markUnionArms(rel.right, arm);
-    }
-    if ("inputs" in rel) for (const input of rel.inputs) markUnionArms(input, arm);
-  };
-  markUnionArms(plan.root, false);
   const unionArmPhase = (): UnsupportedPlanError =>
     new UnsupportedPlanError(
       "an expression evaluated in producer phases (text concatenation, JSON expansion or a JSON aggregate) inside a UNION ALL arm (ROLLUP, CUBE and GROUPING SETS run as UNION ALL arms)",
@@ -3371,7 +3402,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const recipe = prepare(plan.root);
   const hasJson = jsonWorkspaces.size !== 0;
   const hasInputSizedJson = [...jsonWorkspaces.values()].some((slots) => slots > 0);
-  const jsonConstants = hasJson ? jsonLiteralBytes(plan) : 0;
+  const jsonConstants = hasJson ? Math.max(fixedAvgText, jsonLiteralBytes(plan)) : 0;
   // One document may feed several output columns in the same copied result row.
   const jsonProgressColumns = Math.max(1, plan.columns.length);
   // SQL may use the exact PK order only with a complete caller-admitted cursor.

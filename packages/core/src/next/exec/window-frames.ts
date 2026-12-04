@@ -363,34 +363,37 @@ export function* aggregate(
   // Prefix counts of valid rows (count, avg's divisor, "all NULL" for sum/min/max).
   const counts = work !== null && work.counts.length > n ? work.counts : new Int32Array(n + 1);
   counts[0] = 0;
-  for (let i = 0; i < n; i++) {
-    counts[i + 1] = (counts[i] ?? 0) + (valid === null || valid[i] === 1 ? 1 : 0);
-    if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
-  }
   const countIn = (a: number, b: number) => (counts[b + 1] ?? 0) - (counts[a] ?? 0);
-  const running = exclude === "no-others" && (yield* isRunning(starts, n, slice));
+  const additive = kind === "sum" || kind === "avg";
+  const running = !additive && exclude === "no-others" && (yield* isRunning(starts, n, slice));
   // Exact sums: prefix sums in doubles while they stay exact, else bigints.
   let prefix: Float64Array | null = null;
   let bigPrefix: bigint[] | null = null;
-  if ((kind === "sum" || kind === "avg") && values !== null && valid !== null) {
-    if (exact && arg?.big !== null && arg?.big !== undefined) {
+  let prefixCount = 0;
+  if (additive && exact && values !== null && valid !== null) {
+    if (arg?.big !== null && arg?.big !== undefined) {
       bigPrefix = new Array<bigint>(n + 1);
       bigPrefix[0] = 0n;
       for (let i = 0; i < n; i++) {
-        bigPrefix[i + 1] = (bigPrefix[i] ?? 0n) + (valid[i] === 1 ? (arg.big[i] ?? 0n) : 0n);
+        const present = valid[i] === 1;
+        bigPrefix[i + 1] = (bigPrefix[i] ?? 0n) + (present ? (arg.big[i] ?? 0n) : 0n);
+        counts[i + 1] = prefixCount += present ? 1 : 0;
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
-    } else if (exact || running) {
-      // Exact integers below 2^53 in total, or floats added left to right (a running frame's
-      // members are a prefix, so its sum is the prefix itself).
+    } else {
+      // Build the invertible integer sum and count together, with bigint promotion if needed.
       prefix = work !== null && work.prefix.length > n ? work.prefix : new Float64Array(n + 1);
       prefix[0] = 0;
       let sum = 0;
       let unsafe = false;
       for (let i = 0; i < n; i++) {
-        if (valid[i] === 1) sum += values[i] ?? 0;
+        if (valid[i] === 1) {
+          sum += values[i] ?? 0;
+          prefixCount++;
+        }
+        counts[i + 1] = prefixCount;
         prefix[i + 1] = sum;
-        if (exact && !Number.isSafeInteger(sum)) unsafe = true;
+        if (!Number.isSafeInteger(sum)) unsafe = true;
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
       if (unsafe) {
@@ -403,9 +406,39 @@ export function* aggregate(
         prefix = null;
       }
     }
+  } else {
+    for (let i = 0; i < n; i++) {
+      counts[i + 1] = prefixCount += valid === null || valid[i] === 1 ? 1 : 0;
+      if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+    }
   }
   if (kind === "avg") {
     const coefficients = (out.big = new Array<bigint>(n));
+    const quotient = { special: 0, coefficient: 0n, scale: 0 };
+    if (exclude === "no-others" && bigPrefix === null && prefix !== null) {
+      for (let i = 0; i < n; i++) {
+        const from = starts[i] ?? 0;
+        const to = ends[i] ?? -1;
+        const count = to < from ? 0 : countIn(from, to);
+        if (count === 0) out.valid[i] = 0;
+        else {
+          const right = prefix[to + 1] ?? 0;
+          const left = prefix[from] ?? 0;
+          const sum = right - left;
+          // Safe endpoints can still have an unsafe difference. Convert before subtracting.
+          const result = integerAverage(
+            Number.isSafeInteger(sum) ? sum : BigInt(right) - BigInt(left),
+            count,
+            quotient,
+          );
+          coefficients[i] = result.coefficient;
+          out.values[i] = result.scale;
+          out.valid[i] = 1;
+        }
+        if ((i & 255) === 255 && slice.due()) yield;
+      }
+      return;
+    }
     const sumTo = (at: number) => bigPrefix?.[at] ?? BigInt(prefix?.[at] ?? 0);
     for (let i = 0; i < n; i++) {
       const k = membersOf(
@@ -428,7 +461,7 @@ export function* aggregate(
       }
       if (count === 0) out.valid[i] = 0;
       else {
-        const result = integerAverage(sum, count);
+        const result = integerAverage(sum, count, quotient);
         coefficients[i] = result.coefficient;
         out.values[i] = result.scale;
         out.valid[i] = 1;

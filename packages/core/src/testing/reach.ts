@@ -5060,6 +5060,12 @@ export const INTEGER_AVG_REACH = [
   "all NULL",
 ] as const;
 
+/** Direct projections of integer AVG over GROUPING SETS, including the grand total on no rows. */
+export const AGGREGATE_REGISTRY_GROUPING_CAST_REACH = [
+  "empty grouping sets cast",
+  "populated grouping sets cast",
+] as const;
+
 /** PG float transitions across frames and spill pages, including errors before later specials. */
 export const WINDOW_FLOAT_REACH = [
   "signed zero",

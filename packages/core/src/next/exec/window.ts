@@ -1591,6 +1591,9 @@ class Evaluator implements Operator {
     const wide: boolean[] = [];
     let slots = 0;
     for (let a = 0; a < this.#argColumns.length; a++) {
+      // An i32 partition below this size cannot promote any subset's sum. Avoid scanning
+      // the values a second time just to reserve a bigint prefix we cannot make.
+      if (n < 2 ** 22 && this.spec.types[this.#argColumns[a] ?? -1]?.kind === "int32") continue;
       let max = 0;
       let exact = false;
       for (let k = 0; k < store.chunkCount; k++) {
@@ -2065,13 +2068,6 @@ class Evaluator implements Operator {
       }
       case "decimal": {
         if (call.fn === "avg") {
-          const limbs = new Uint32Array(count * 4);
-          const scales = new Uint16Array(count);
-          for (let i = 0; i < count; i++) {
-            if (valid[at + i] !== 1) continue;
-            setInt128(limbs, i, big?.[at + i] ?? 0n);
-            scales[i] = values[at + i] ?? 0;
-          }
           return {
             form: "flat",
             type,
@@ -2080,8 +2076,16 @@ class Evaluator implements Operator {
             data: {
               layout: "decimal",
               scale: null,
-              scales,
-              coefficients: { repr: "int128", limbs },
+              scales: Uint16Array.from(values.subarray(at, at + count)),
+              // The already charged coefficients are immutable after frame computation.
+              // Pass bigints on without unpacking each one into four separate limbs.
+              coefficients:
+                big === null
+                  ? { repr: "safe", values: values.subarray(at, at + count) }
+                  : {
+                      repr: "wide",
+                      values: at === 0 && big.length === count ? big : big.slice(at, at + count),
+                    },
               specials: null,
             },
           };

@@ -252,6 +252,7 @@ export class PartitionStream {
   #ringBytes = 0;
   #resultBytes = 0;
   #resultBig: Array<bigint[] | null> = [];
+  readonly #integerQuotient = { special: 0, coefficient: 0n, scale: 0 };
   // Peer groups: each row's group, each group's first row (from `#groupBase`).
   #group = new Int32Array(0);
   #groupStarts: number[] = [];
@@ -1285,7 +1286,7 @@ export class PartitionStream {
           for (let r = 0; r < k; r++)
             sum += bigTo(ranges[2 * r + 1] ?? -1) - bigTo((ranges[2 * r] ?? 0) - 1);
           if (fn === "avg") {
-            const result = integerAverage(sum, count);
+            const result = integerAverage(sum, count, this.#integerQuotient);
             (bigs[f] ??= new Array<bigint>(BATCH_ROWS))[at] = result.coefficient;
             values[at] = result.scale;
           } else {
