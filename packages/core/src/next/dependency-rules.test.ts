@@ -81,6 +81,12 @@ const SHARED_LEAVES = new Set([
   ...["semantics.js", "limits.js"].map((name) => join(SRC, "full-text", name)),
 ]);
 
+// What a non-bridge next/ source may import from a shared leaf that exports more: minted-names
+// also exports setNativeNames, the 0.x front end's process-wide mode switch (#111 r2 gate F4).
+const LEAF_NAMES: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  [join(SRC, "engine", "minted-names.js"), new Set(["mint"])],
+]);
+
 const BRIDGES = new Set(["lower", "owner", "testing"]);
 
 function sourceFiles(directory: string): string[] {
@@ -96,16 +102,28 @@ function sourceFiles(directory: string): string[] {
 interface ImportEdge {
   readonly target: string;
   readonly typeOnly: boolean;
+  /** The names a `{ … }` clause imports; null for any other form (`*`, default, bare). */
+  readonly names: readonly string[] | null;
 }
 
 function importsOf(path: string): ImportEdge[] {
   const source = readFileSync(path, "utf8");
   return [...source.matchAll(/^(import|export)(\s+type)?[^;]*?["']([^"']+)["']/gmu)]
     .filter((match) => (match[3] ?? "").startsWith("."))
-    .map((match) => ({
-      target: resolve(dirname(path), match[3] ?? ""),
-      typeOnly: match[2] !== undefined,
-    }));
+    .map((match) => {
+      const clause = /^(?:import|export)(?:\s+type)?\s*\{([^}]*)\}\s*from\s*["']/u.exec(match[0]);
+      return {
+        target: resolve(dirname(path), match[3] ?? ""),
+        typeOnly: match[2] !== undefined,
+        names:
+          clause === null
+            ? null
+            : (clause[1] ?? "")
+                .split(",")
+                .map((name) => name.trim().split(/\s+as\s+/u)[0] ?? "")
+                .filter((name) => name !== ""),
+      };
+    });
 }
 
 function moduleOf(path: string): string {
@@ -157,6 +175,13 @@ describe("next/ dependency rules", () => {
         expect(edge.typeOnly, `${relative(SRC, file)} imports ${relative(SRC, edge.target)}`).toBe(
           true,
         );
+      for (const edge of importsOf(file)) {
+        const allowed = LEAF_NAMES.get(edge.target);
+        if (allowed === undefined || edge.typeOnly) continue;
+        const what = `${relative(SRC, file)} imports ${String(edge.names ?? "*")} from ${relative(SRC, edge.target)}`;
+        expect(edge.names, what).not.toBeNull();
+        for (const name of edge.names ?? []) expect(allowed.has(name), what).toBe(true);
+      }
     }
   });
 });

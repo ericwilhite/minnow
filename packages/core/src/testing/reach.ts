@@ -7198,6 +7198,7 @@ export const DROP_COLUMN_FK_SUPPORT_REACH = [
   "primary key supports at CREATE TABLE",
   "UNIQUE constraint passed over at CREATE TABLE",
   "wider key's support with a nullable suffix passed over",
+  "wider key's support with a nullable second suffix column passed over",
   "wider key's complete support shared",
   "second key shares the support",
   "support kept",
@@ -7219,6 +7220,23 @@ export const DROP_COLUMN_FK_SUPPORT_REACH = [
   "written in the transaction",
   "built and retired in one transaction",
   "rolled back",
+  "checkpoint",
+  "WAL",
+] as const;
+
+/** A built foreign-key support's lifetime across ALTERs and migrations (#111 r2 gate F1). */
+export const FK_SUPPORT_LIFETIME_REACH = [
+  "valid support",
+  "invalid support",
+  "one key",
+  "two keys",
+  "a second key shares the support",
+  "unrelated ALTER beside a valid support",
+  "unrelated ALTER beside an invalid support",
+  "a key removed",
+  "y made NOT NULL",
+  "SET NOT NULL refused",
+  "referenced parent's delete cascaded",
   "checkpoint",
   "WAL",
 ] as const;

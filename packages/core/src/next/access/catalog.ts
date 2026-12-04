@@ -18,10 +18,12 @@
  * - **Indexes are scalar-only** (keys/key-encoding.ts `indexKeyKind`): DDL refuses indexes,
  *   primary keys, unique constraints and foreign keys over arrays or JSON with
  *   `UnindexableTypeError`. An enum index is equality-only (`IndexDef.kind`).
- * - **Every enforced foreign key has a supporting index** on the referencing columns (role
- *   `"foreignKey"`, created with the constraint unless an index with those leading columns
- *   exists). A parent's delete or rekey probes it while it is valid; after an oversized
- *   nonunique tuple invalidates that path, an exact scan of the reference columns takes over.
+ * - **Every enforced foreign key has a supporting index** that starts with the referencing
+ *   columns and whose other columns are NOT NULL: the primary key's index or one built for a
+ *   key (role `"foreignKey"`, under a name SQL cannot spell), never a user's or a UNIQUE one.
+ *   CREATE TABLE and ALTER take the first such index, else build one; a built one goes when no
+ *   enforced key uses it. A parent's delete or rekey probes it while it is valid; after an
+ *   oversized nonunique tuple invalidates it, an exact scan of the reference columns takes over.
  * - **Named types** (ruling R17.7): `CREATE TYPE … AS ENUM` is a `TypeDef`; a column of that type
  *   has an enum `PhysicalType` with the same name and labels. A type a column uses cannot be
  *   dropped.

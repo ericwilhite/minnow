@@ -815,12 +815,11 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
           "2BP01",
         );
       }
-      // An index a foreign key references or is supported by goes only with the key (2BP01).
+      // An index a foreign key references goes only with the key (2BP01). A key's support is
+      // the primary key's index or one next/ built under a name SQL cannot spell (write/catalog.ts).
       if (
         catalog.tables.some((table) =>
-          table.foreignKeys.some(
-            (key) => key.parentIndexId === index.id || key.supportIndexId === index.id,
-          ),
+          table.foreignKeys.some((key) => key.parentIndexId === index.id),
         )
       )
         throw new PlanningError(

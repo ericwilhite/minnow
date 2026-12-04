@@ -16,6 +16,7 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { isMinted } from "../../engine/minted-names.js";
+import type { MigrationStep } from "../../engine/schema.js";
 import { seedsFor } from "../../testing/seeds.js";
 import {
   createReach,
@@ -23,7 +24,11 @@ import {
   ADDED_ENUM_REACH,
   DROP_COLUMN_DEPENDENTS_REACH,
   DROP_COLUMN_FK_SUPPORT_REACH,
+  FK_SUPPORT_LIFETIME_REACH,
 } from "../../testing/reach.js";
+import { EXECUTOR_COSTS } from "../exec/executor.js";
+import { lowerMigrationStep } from "../lower/migration.js";
+import { oracleRows } from "./differential-adapter.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
 import { StorageCore } from "./storage-core.js";
@@ -443,7 +448,7 @@ for (const seed of seedsFor("next-drop-column-dependents", [0xb7a4, 0xb7a5]))
   }, 600_000);
 
 type Source = "primary" | "unique not null" | "unique nullable";
-type Wider = "none" | "nullable" | "not null";
+type Wider = "none" | "nullable" | "not null" | "last of two nullable";
 interface SupportCase {
   /** The foreign key `fk` is on `x`, or on `(x, y)`. */
   readonly wide: boolean;
@@ -451,7 +456,8 @@ interface SupportCase {
   readonly source: Source;
   /**
    * A key `fkw` on `(key, v)`, declared before `fk`: its built support can serve `fk` only when
-   * `v` is NOT NULL (a row with `v` NULL has no posting in it).
+   * `v` is NOT NULL (a row with `v` NULL has no posting in it). "last of two nullable": `fkw` is on
+   * `(key, v, u)` with `v` NOT NULL and `u` nullable, so every column after the key counts.
    */
   readonly wider: Wider;
   /** A user's index on the key, plain or unique, made after the table: never a support. */
@@ -470,7 +476,7 @@ interface SupportCase {
 const supportCase: fc.Arbitrary<SupportCase> = fc.record({
   wide: fc.boolean(),
   source: fc.constantFrom<Source>("primary", "unique not null", "unique nullable"),
-  wider: fc.constantFrom<Wider>("none", "nullable", "not null"),
+  wider: fc.constantFrom<Wider>("none", "nullable", "not null", "last of two nullable"),
   alternate: fc.constantFrom("none" as const, "index" as const, "unique index" as const),
   second: fc.boolean(),
   name: fc.constantFrom(
@@ -517,7 +523,10 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
             cols = c.wide ? "a, b" : "a",
             parent = (k: number) => (c.wide ? `(${String(k)}, 1)` : `(${String(k)})`),
             parent2 = (k: number) => (c.wide ? `(${String(k)}, 1, 1)` : `(${String(k)}, 1)`),
-            v = c.wider === "not null" ? "1" : "NULL",
+            parent3 = (k: number) => (c.wide ? `(${String(k)}, 1, 1, 1)` : `(${String(k)}, 1, 1)`),
+            vNotNull = c.wider === "not null" || c.wider === "last of two nullable",
+            // `u` gets a value: next/ refuses a short VALUES list (filed parity gap, 42601).
+            v = vNotNull ? `1${c.wider === "last of two nullable" ? ", NULL" : ""}` : "NULL",
             cascade = c.cascade ? " ON DELETE CASCADE" : "";
           await pg.exec("ROLLBACK; DROP SCHEMA public CASCADE; CREATE SCHEMA public");
           let owner = await publicOwner(),
@@ -547,6 +556,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
               ...(name === "table" ? [`CREATE TABLE ${BASE} (i int)`] : []),
               `CREATE TABLE p (a int${c.wide ? ", b int" : ""}, PRIMARY KEY (${cols}))`,
               `CREATE TABLE p2 (a int${c.wide ? ", b int" : ""}, c int, PRIMARY KEY (${cols}, c))`,
+              `CREATE TABLE p3 (a int${c.wide ? ", b int" : ""}, c int, d int, PRIMARY KEY (${cols}, c, d))`,
               // A key that references a user's unique index rather than a constraint.
               "CREATE TABLE s (a int)",
               "CREATE UNIQUE INDEX si ON s (a)",
@@ -554,7 +564,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
               // Another child with two foreign keys whose supports next/ builds: two built
               // supports on one table, each under its own name.
               `CREATE TABLE t2 (id int PRIMARY KEY, x int, y int, v int, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols}), CONSTRAINT fk3 FOREIGN KEY (v) REFERENCES t2 (id))`,
-              `CREATE TABLE t (id int${pk ? "" : " PRIMARY KEY"}, x int, y int, w int${c.source === "unique nullable" ? "" : " NOT NULL"}, z text NOT NULL, n int, v int${c.wider === "not null" ? " NOT NULL" : ""}, ${pk ? `PRIMARY KEY (${key}, w)` : `CONSTRAINT t_src UNIQUE (${key}, w)`}, ${c.wider === "none" ? "" : `CONSTRAINT fkw FOREIGN KEY (${key}, v) REFERENCES p2 (${cols}, c), `}CONSTRAINT fk FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}${c.second ? `, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}` : ""})`,
+              `CREATE TABLE t (id int${pk ? "" : " PRIMARY KEY"}, x int, y int, w int${c.source === "unique nullable" ? "" : " NOT NULL"}, z text NOT NULL, n int, v int${vNotNull ? " NOT NULL" : ""}${c.wider === "last of two nullable" ? ", u int" : ""}, ${pk ? `PRIMARY KEY (${key}, w)` : `CONSTRAINT t_src UNIQUE (${key}, w)`}, ${c.wider === "none" ? "" : c.wider === "last of two nullable" ? `CONSTRAINT fkw FOREIGN KEY (${key}, v, u) REFERENCES p3 (${cols}, c, d), ` : `CONSTRAINT fkw FOREIGN KEY (${key}, v) REFERENCES p2 (${cols}, c), `}CONSTRAINT fk FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}${c.second ? `, CONSTRAINT fk2 FOREIGN KEY (${key}) REFERENCES p (${cols})${cascade}` : ""})`,
               ...(name === "index on t" ? [`CREATE INDEX ${BASE} ON t (id)`] : []),
               ...(c.alternate === "none"
                 ? []
@@ -563,6 +573,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
                   ]),
               `INSERT INTO p VALUES ${[3, 4, 5].map(parent).join(", ")}`,
               `INSERT INTO p2 VALUES ${[3, 4, 5].map(parent2).join(", ")}`,
+              `INSERT INTO p3 VALUES ${[3, 4, 5].map(parent3).join(", ")}`,
               // Row 10 has a NULL in a nullable `w` and in `n`; row 12 a NULL key (no primary
               // key on it then).
               `INSERT INTO t VALUES (10, 3, 1, ${c.source === "unique nullable" ? "NULL" : "9"}, '1', NULL, ${v}), (11, 4, 1, 8, '2', 7, ${v})${pk ? "" : `, (12, NULL, 1, 7, '3', NULL, ${v})`}`,
@@ -596,11 +607,15 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
                 reach.reach("wider key's complete support shared");
               }
             }
-            if (c.wider === "nullable") {
+            if (c.wider === "nullable" || c.wider === "last of two nullable") {
               expect(created.fk?.id, "the wider key's support, NULL suffix").not.toBe(
                 created.fkw?.id,
               );
-              reach.reach("wider key's support with a nullable suffix passed over");
+              reach.reach(
+                c.wider === "nullable"
+                  ? "wider key's support with a nullable suffix passed over"
+                  : "wider key's support with a nullable second suffix column passed over",
+              );
             }
             if (c.second) {
               expect(created.fk2?.id, "the second key shares the support").toBe(created.fk?.id);
@@ -669,7 +684,7 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
               ...(retire
                 ? []
                 : [
-                    `INSERT INTO t (id, ${key}, z${c.wider === "not null" ? ", v" : ""}) VALUES (20, ${c.wide ? "9, 1" : "9"}, '5'${c.wider === "not null" ? ", 1" : ""})`,
+                    `INSERT INTO t (id, ${key}, z${vNotNull ? ", v" : ""}) VALUES (20, ${c.wide ? "9, 1" : "9"}, '5'${vNotNull ? ", 1" : ""})`,
                   ]),
             ])
               await same(sql, "after reopening");
@@ -719,6 +734,226 @@ for (const seed of seedsFor("next-drop-column-fk-support", [0xb7ca, 0xb7cb]))
           }
         }),
         { seed, numRuns: 120 },
+      );
+      reach.assertReached();
+    } finally {
+      await pg.close();
+    }
+  }, 600_000);
+
+type LifetimeStep =
+  | "add column"
+  | "rename column"
+  | "drop column"
+  | "delete the long row"
+  | "remove k1"
+  | "make y NOT NULL";
+const LONG = "x".repeat(13_107);
+
+/**
+ * A foreign-key support index next/ built lives exactly as long as an enforced key uses it (#111
+ * r2 gate F1). Law: PostgreSQL builds no index for a foreign key, so an ALTER that changes no key
+ * is a catalog change there, and dropping a key leaves only the user's indexes; a referenced row
+ * cannot be deleted, or its delete cascades. next/'s built support is its own: an unrelated ALTER keeps it, also
+ * when a key too long for its index (13,107 characters) has made it invalid and an exact scan
+ * serves the key (access/catalog.ts); a support no enforced key uses goes in the same change. The
+ * steps run on both engines (a key's removal and SET NOT NULL as managed-schema migrations in
+ * next/, as ALTER TABLE in PostgreSQL); after each one, and after a reopen, every built index of
+ * `t` is some key's complete support, and an unrelated step moves no support.
+ */
+for (const seed of seedsFor("next-fk-support-lifetime", [0xb7cc, 0xb7cd]))
+  it(`keeps a built support exactly while a key uses it (seed ${String(seed)})`, async () => {
+    const pg = new PGlite(),
+      reach = createReach("foreign-key support lifetime", FK_SUPPORT_LIFETIME_REACH);
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record({
+            long: fc.boolean(),
+            wide: fc.boolean(),
+            second: fc.boolean(),
+            steps: fc.array(
+              fc.constantFrom<LifetimeStep>(
+                "add column",
+                "rename column",
+                "drop column",
+                "delete the long row",
+                "remove k1",
+                "make y NOT NULL",
+              ),
+              { minLength: 1, maxLength: 4 },
+            ),
+            checkpoint: fc.boolean(),
+          }),
+          async (h) => {
+            reach.beginHistory();
+            await pg.exec("ROLLBACK; DROP SCHEMA public CASCADE; CREATE SCHEMA public");
+            const core = await new StorageCore().open();
+            const both = async (sql: string, params: readonly string[] = []) => {
+              const authority = await state(() => pg.query(sql, [...params]));
+              expect(await state(() => core.execute(sql, params)), sql).toBe(authority);
+              return authority;
+            };
+            const table = () => core.harness.path.catalog.tableByName("t");
+            /** Each key's support id; every built index is a key's complete support. */
+            const supports = (when: string) => {
+              const t = table();
+              if (t === undefined) throw new Error("no table t");
+              const complete = (indexId: number | null, columnIds: readonly number[]) => {
+                const index = t.indexes.find((candidate) => candidate.id === indexId);
+                expect(index?.role, `${when}: a support's role`).toMatch(/^(primary|foreignKey)$/u);
+                expect(index?.columnIds.slice(0, columnIds.length), `${when}: prefix`).toEqual(
+                  columnIds,
+                );
+                for (const id of index?.columnIds.slice(columnIds.length) ?? [])
+                  expect(t.columns.find((column) => column.id === id)?.nullable, when).toBe(false);
+              };
+              for (const key of t.foreignKeys) complete(key.supportIndexId, key.columnIds);
+              const used = new Set(t.foreignKeys.map((key) => key.supportIndexId));
+              expect(
+                t.indexes.filter((index) => index.role === "foreignKey" && !used.has(index.id)),
+                `${when}: built indexes no key uses`,
+              ).toEqual([]);
+              return new Map(t.foreignKeys.map((key) => [key.name, key.supportIndexId]));
+            };
+            const migrate = async (step: MigrationStep) => {
+              const change = lowerMigrationStep(step, core.harness.path.catalog, core.lowerer, {
+                statistics: { table: () => null },
+                costs: EXECUTOR_COSTS,
+              });
+              if (change === null) throw new Error("no migration change");
+              await core.change(change);
+            };
+            try {
+              for (const sql of [
+                "CREATE TABLE p (k text PRIMARY KEY)",
+                "CREATE TABLE q (a text, b int, PRIMARY KEY (a, b))",
+                // k2 is declared first: its built (x, y) support serves k1 only once y is NOT NULL.
+                `CREATE TABLE t (id int PRIMARY KEY, x text, y int, n int${h.wide ? ", CONSTRAINT k2 FOREIGN KEY (x, y) REFERENCES q (a, b) ON DELETE CASCADE" : ""}, CONSTRAINT k1 FOREIGN KEY (x) REFERENCES p (k) ON DELETE CASCADE${h.second ? ", CONSTRAINT k3 FOREIGN KEY (x) REFERENCES p (k) ON DELETE CASCADE" : ""})`,
+                "INSERT INTO p VALUES ('s')",
+                "INSERT INTO q VALUES ('s', 1)",
+                "INSERT INTO t VALUES (2, 's', 1, 1)",
+              ])
+                expect(await both(sql), sql).toBeNull();
+              if (h.long) {
+                expect(await both("INSERT INTO p VALUES ($1)", [LONG])).toBeNull();
+                // Row 1's key is too long for the built support's postings: it goes invalid.
+                expect(await both("INSERT INTO t VALUES (1, $1, NULL, 1)", [LONG])).toBeNull();
+                expect(
+                  table()?.indexes.some((index) => index.role === "foreignKey" && index.invalid),
+                  "an invalid built support",
+                ).toBe(true);
+                reach.reach("invalid support");
+              } else reach.reach("valid support");
+              let current = supports("CREATE TABLE");
+              let added = 0,
+                renamed = 0,
+                dropped = false;
+              const keys = new Set(["k1", ...(h.wide ? ["k2"] : []), ...(h.second ? ["k3"] : [])]);
+              for (const step of h.steps) {
+                const before = current;
+                let moves = false;
+                let outcome: unknown = null;
+                switch (step) {
+                  case "add column":
+                    added += 1;
+                    outcome = await both(`ALTER TABLE t ADD COLUMN c${String(added)} int`);
+                    break;
+                  case "rename column": {
+                    const from = renamed === 0 ? "n" : `n${String(renamed)}`;
+                    if (dropped) continue;
+                    renamed += 1;
+                    outcome = await both(
+                      `ALTER TABLE t RENAME COLUMN ${from} TO n${String(renamed)}`,
+                    );
+                    break;
+                  }
+                  case "drop column":
+                    if (dropped) continue;
+                    dropped = true;
+                    outcome = await both(
+                      `ALTER TABLE t DROP COLUMN ${renamed === 0 ? "n" : `n${String(renamed)}`}`,
+                    );
+                    break;
+                  case "delete the long row":
+                    outcome = await both("DELETE FROM t WHERE id = 1");
+                    break;
+                  case "remove k1": {
+                    if (!keys.has("k1")) continue;
+                    keys.delete("k1");
+                    moves = true;
+                    outcome = await state(() => pg.query("ALTER TABLE t DROP CONSTRAINT k1"));
+                    expect(outcome).toBeNull();
+                    await migrate({
+                      kind: "alter-foreign-keys",
+                      tableName: "t",
+                      foreignKeys: [...keys].map((name) => ({
+                        name,
+                        columns: name === "k2" ? ["x", "y"] : ["x"],
+                        parentTable: name === "k2" ? "q" : "p",
+                        parentColumns: name === "k2" ? ["a", "b"] : ["k"],
+                        onDelete: "cascade",
+                        enforced: true,
+                      })),
+                    });
+                    reach.reach("a key removed");
+                    break;
+                  }
+                  case "make y NOT NULL": {
+                    moves = true;
+                    outcome = await state(() =>
+                      pg.query("ALTER TABLE t ALTER COLUMN y SET NOT NULL"),
+                    );
+                    const engine = await state(() =>
+                      migrate({ kind: "tighten-nullable", tableName: "t", columnName: "y" }),
+                    );
+                    expect(engine, "SET NOT NULL").toBe(outcome);
+                    reach.reach(outcome === null ? "y made NOT NULL" : "SET NOT NULL refused");
+                    break;
+                  }
+                }
+                current = supports(step);
+                if (keys.has("k1") && keys.has("k3"))
+                  expect(current.get("k3"), "k3 shares k1's support").toBe(current.get("k1"));
+                if (outcome === null && !moves) {
+                  // An ALTER, or a delete, that changes no key keeps every key's support.
+                  expect(current, `${step} moves no support`).toEqual(before);
+                  reach.reach(
+                    h.long && table()?.indexes.some((index) => index.invalid === true)
+                      ? "unrelated ALTER beside an invalid support"
+                      : "unrelated ALTER beside a valid support",
+                  );
+                }
+              }
+              if (h.checkpoint) await core.harness.path.recycleLog();
+              reach.reach(h.checkpoint ? "checkpoint" : "WAL");
+              await core.reopen();
+              expect(supports("after reopening"), "supports after reopening").toEqual(current);
+              // Each key cascades (an explicit RESTRICT would meet FK_RESTRICT_SQLSTATE_23001):
+              // a support that missed a referencing row would leave it behind.
+              for (const [sql, params] of [
+                ["DELETE FROM p WHERE k = $1", [LONG]],
+                ["DELETE FROM q WHERE a = 's'", []],
+                ["DELETE FROM p WHERE k = 's'", []],
+              ] as const) {
+                const rows = "SELECT id FROM t ORDER BY id";
+                const before = (await pg.query(rows)).rows.length;
+                expect(await both(sql, params), sql).toBeNull();
+                if ((await pg.query(rows)).rows.length < before)
+                  reach.reach("referenced parent's delete cascaded");
+              }
+              const rows = "SELECT id, x, y FROM t ORDER BY id";
+              const result = await core.execute(rows);
+              if (!("batches" in result)) throw new Error("expected rows");
+              expect(oracleRows(result), rows).toEqual((await pg.query(rows)).rows);
+              reach.reach(h.wide ? "two keys" : "one key");
+              if (h.second) reach.reach("a second key shares the support");
+            } finally {
+              await core.close();
+            }
+          },
+        ),
+        { seed, numRuns: 48 },
       );
       reach.assertReached();
     } finally {

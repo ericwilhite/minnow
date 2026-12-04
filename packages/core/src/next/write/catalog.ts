@@ -687,8 +687,21 @@ export class Catalog implements CatalogView {
             .map((index) => ({ op: "createIndex" as const, index }))
         : [],
     );
+    // A built support no enforced key uses any more is dropped in the same change.
+    const unused = operations.flatMap((operation) =>
+      operation.op === "createTable"
+        ? before.indexes.filter(
+            (index) =>
+              !droppedIds.has(index.id) && !operation.table.indexes.some((i) => i.id === index.id),
+          )
+        : [],
+    );
     return [
-      ...dropped.map((index) => ({ op: "dropIndex" as const, tableId, indexId: index.id })),
+      ...[...dropped, ...unused].map((index) => ({
+        op: "dropIndex" as const,
+        tableId,
+        indexId: index.id,
+      })),
       ...built,
       ...operations.map((operation) =>
         operation.op === "createTable" ? { ...operation, op: "alterTable" as const } : operation,
@@ -917,18 +930,18 @@ export class Catalog implements CatalogView {
           index.columnIds
             .slice(columnIds.length)
             .every((id) => columns.find((column) => column.id === id)?.nullable === false);
-        // Only an index no DROP INDEX can remove on its own may support the key: the primary
-        // key's, or one next/ built. PostgreSQL lets a user drop any other index, a UNIQUE one
-        // included, whatever foreign keys the table has (#111 r2 ruling).
+        // Only the primary key's index or one next/ built may support the key, never a UNIQUE
+        // constraint's or a user's (#111 r2 ruling (a)): PostgreSQL lets a user drop their own
+        // index, a unique one included, whatever foreign keys the table has.
         const reusable = (index: IndexDef) =>
           index.role === "primary" || index.role === "foreignKey";
-        // The first valid one: the primary key's, then the built supports in build order. So an
-        // ALTER keeps a prior support that still serves: no supported ALTER reorders indexes,
-        // makes a column NOT NULL or adds a primary key (#111 r2; a PR that adds one of those
-        // needs a statement that tells the prior support apart, and a test of it).
-        const covering = indexes.find(
-          (index) => index.invalid !== true && reusable(index) && complete(index),
-        );
+        // The first one: the primary key's, then the built supports in build order. An ALTER
+        // that changes no key keeps each key's support. A managed-schema migration that makes a
+        // column NOT NULL can complete an earlier built support, which the key then takes, and
+        // its own built support goes; no statement's answer tells the two apart (#111 r3).
+        // An invalid one still serves: an exact scan of the key's columns takes over
+        // (access/catalog.ts), and a rebuild over the same rows would be invalid too.
+        const covering = indexes.find((index) => reusable(index) && complete(index));
         if (covering !== undefined) supportIndexId = covering.id;
         else {
           // PostgreSQL builds no index for a foreign key, so this one takes no name a user can
@@ -978,6 +991,8 @@ export class Catalog implements CatalogView {
         ? {}
         : { dependencies: resolveDependencies(check.dependencies, ids) }),
     }));
+    // A support next/ built goes once no enforced key uses it (PostgreSQL has no such index).
+    const supports = new Set(foreignKeys.map((key) => key.supportIndexId));
     const table: TableDef = {
       id: tableId,
       name: input.name,
@@ -985,7 +1000,7 @@ export class Catalog implements CatalogView {
       ...(input.managed === undefined ? {} : { managed: input.managed }),
       columns,
       primaryKey,
-      indexes,
+      indexes: indexes.filter((index) => index.role !== "foreignKey" || supports.has(index.id)),
       foreignKeys,
       checks,
     };
