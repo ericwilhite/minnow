@@ -252,8 +252,10 @@ import {
   deltaKeys,
   deltaGrowth,
   keyBytesBound,
+  markTablesPeak,
   memtableTakes,
   replayEntryBytes,
+  stagedGroupBytes,
   stepCharge,
   tombstoneBytes,
   type StepTable,
@@ -1679,6 +1681,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         this.#nextStagingId = Math.max(this.#nextStagingId, staged.transaction + 1);
     const headers = await session.readLogHeaders();
     let parts: Uint8Array[] = [];
+    let unfunded: ReplayMemoryError | null = null;
     /** Bytes of the commit being read that are charged to the row account (its frames' copies,
      * then its decoded blobs; `#replayRows` drops the logged columns' once decoded). */
     const held = { bytes: 0 };
@@ -1702,15 +1705,30 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // Synchronous unless its hold waits: a promise and a turn per frame were a measurable
           // part of a replay of small commits (#70 round 13).
           part: (frame) => {
+            if (unfunded !== null) {
+              this.#recoverySignal?.throwIfAborted();
+              return;
+            }
             const keep = () => {
               parts.push(frame.body.slice());
               held.bytes += frame.body.length;
             };
             const hold = this.#replayHold(frame.body.length);
-            if (hold !== undefined) return hold.then(keep);
+            if (hold !== undefined)
+              return hold.then(keep, (error: unknown) => {
+                this.#recoverySignal?.throwIfAborted();
+                if (!(error instanceof ReplayMemoryError)) throw error;
+                // Still validate the frame chain. A torn suffix needs none of its
+                // buffers; a complete transaction must report the original refusal.
+                unfunded = error;
+                parts = [];
+                this.#grant.free(held.bytes);
+                held.bytes = 0;
+              });
             keep();
           },
           commit: async (_transaction, lastLsn) => {
+            if (unfunded !== null) throw unfunded;
             // The encoded body, dropped once decoded: a suspended commit keeps its locals alive.
             const encoded: { bytes: Uint8Array | null } = { bytes: null };
             if (parts.length === 1) encoded.bytes = need(parts[0]);
@@ -1746,6 +1764,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             }
           },
           abandon: () => {
+            unfunded = null;
             parts = [];
             this.#grant.free(held.bytes);
             held.bytes = 0;
@@ -2914,9 +2933,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
           : await this.#replayRead("deletions", (budget) =>
               this.#bitmap(need(ref.deletions), ref.rowCount, budget),
             );
-      // Its key deltas charge their objects too (#70 round 8: 1,000 groups with 13 deltas each
-      // held 38.7 MB more than they were charged).
-      const objects = def.indexes.length * KEY_DELTA_OBJECT_BYTES;
       // And its deletion marks, one per bit set, in a table it makes (#70 round 12 review, P1).
       let deleted = 0;
       if (bits !== null)
@@ -2929,8 +2945,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             deleted++;
           }
         }
-      const marks = MarkTable.growth(undefined, deleted);
-      const memtable = await this.#replayStep(emptyMemtableBytes(stepOf) + objects + marks, () => {
+      const memtable = await this.#replayStep(stagedGroupBytes(stepOf, deleted), () => {
         const memtable = new Memtable(
           def.id,
           ref.firstRowId,
@@ -3022,17 +3037,15 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
       counts.set(target, (counts.get(target) ?? 0) + 1);
     }
-    let net = 0,
-      copied = 0;
-    for (const [table, added] of counts) {
-      const quote = MarkTable.quote(
-        typeof table === "number" ? view.groupDeletes.byGroup.get(table) : table,
-        added,
+    const quotes: Array<{ net: number; copied: number }> = [];
+    for (const [table, added] of counts)
+      quotes.push(
+        MarkTable.quote(
+          typeof table === "number" ? view.groupDeletes.byGroup.get(table) : table,
+          added,
+        ),
       );
-      net += quote.net;
-      copied = Math.max(copied, quote.copied);
-    }
-    return net + copied;
+    return markTablesPeak(quotes);
   }
 
   #markDeleted(state: TableState, rowId: number, seq: number): void {

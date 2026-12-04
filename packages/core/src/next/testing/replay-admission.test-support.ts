@@ -39,15 +39,17 @@ import {
 import { simDiskBytes } from "./replay-heap.js";
 import { RECOVERY_SCAN_BYTES } from "../format/log-frame.js";
 import { Governor, type Grant } from "../memory/governor.js";
+import type { WritePath } from "../access/write-path.js";
 import { MemoryAdmissionError } from "../memory-values.js";
 import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
 import { pinBytes } from "../storage/root-pins.js";
-import type { SimBackend } from "../storage/sim-disk.js";
+import type { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { PhysicalType } from "../types.js";
+import type { FlatVector } from "../vector/vector.js";
 import { yieldTask } from "../task.js";
 import { need } from "../write/bytes.js";
 import { WriteCredits } from "../write/credits.js";
-import { REPLAY_ACTIVITY, ReplayMemoryError } from "../write/engine.js";
+import { REPLAY_ACTIVITY, ReplayMemoryError, WritePathImpl } from "../write/engine.js";
 import { ReplayReadBudget, type ReplayRetry } from "../write/replay-read-budget.js";
 import {
   autocommit,
@@ -62,11 +64,17 @@ import {
   TEXT,
   texts,
   onGroupWait,
+  powerLossImage,
   rules,
 } from "../write/test-support.js";
 
 const MiB = 1 << 20;
 const BIGINT: PhysicalType = { kind: "int64" };
+const columnBatch = (columns: FlatVector[]) => ({
+  columns,
+  length: columns[0]?.length ?? 0,
+  selection: null,
+});
 /** The replay's row growth (write/credits.ts `growTo` on the write path's row account). */
 const GROWTH = "complete grow write path";
 
@@ -93,6 +101,8 @@ const SHAPES = [
   "memtableDeletes",
   "markGroups",
   "nullText",
+  "tornTail",
+  "intColumns",
 ] as const;
 type Shape = (typeof SHAPES)[number];
 /** none; a temporary holder that leaves at the replay's first row-growth wait; a queued
@@ -134,12 +144,48 @@ interface Case {
    * one nullable step, the NULLs first or after it. */
   readonly textBytes?: number;
   readonly nullFirst?: boolean;
+  /** The "tornTail" tail (#70 round 13 review, P1a): the share of one multipart transaction's
+   * frames durable at the power loss, or null for the whole transaction, committed. */
+  readonly tornFraction?: number | null;
+  /** That transaction's values (MiB): the uncommitted tail's length is `tornFraction` of it. */
+  readonly tornMiB?: 2 | 12 | 36;
+  /** The "intColumns" tail (#70 round 13 review, P1b): BIGINT columns, rows, and how they are
+   * stored: safe integers, one value past 2^53 in each column (widened), or a NULL in each. */
+  readonly intColumns?: 16 | 128 | 512 | 1024;
+  readonly intRows?: 1 | 64 | 2048;
+  readonly intRepr?: "safe" | "widened" | "nullable";
 }
 
-type Reach = ReturnType<typeof createReach<(typeof REPLAY_ADMISSION_REACH)[number]>>;
+export type Reach = ReturnType<typeof createReach<(typeof REPLAY_ADMISSION_REACH)[number]>>;
 
 /** Table id → row id → text value: what every open must find. */
 type Model = Map<number, Map<number, string | null>>;
+/** Table id → row id → every column's value, for tables whose columns beyond (id, v) are checked
+ * too (`checkRows`). */
+type Full = Map<number, Map<number, readonly unknown[]>>;
+
+/** A BIGINT vector: safe integers, or with any BigInt the wide representation. */
+function int64s(values: ReadonlyArray<number | bigint | null>): FlatVector {
+  const nulls = values.some((value) => value === null);
+  const validity = nulls ? new Uint32Array(Math.ceil(values.length / 32)) : null;
+  values.forEach((value, k) => {
+    if (validity !== null && value !== null)
+      validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+  });
+  const wide = values.some((value) => typeof value === "bigint");
+  return {
+    form: "flat",
+    type: BIGINT,
+    length: values.length,
+    validity,
+    data: {
+      layout: "int64",
+      values: wide
+        ? { repr: "int64", values: BigInt64Array.from(values, (value) => BigInt(value ?? 0)) }
+        : { repr: "safe", values: Float64Array.from(values, (value) => Number(value ?? 0)) },
+    },
+  };
+}
 
 const value = (id: number, bytes: number) => String(id).padEnd(bytes, "x");
 
@@ -169,8 +215,34 @@ async function writeTail(c: Case, reach: Reach) {
     logRecycleBytes: 1 << 30,
     merges: { mode: "off" },
   });
+  /** "tornTail": the store as a power loss leaves it once the transaction's `at`-th frame is
+   * durable (the frames before it too, none after), taken as the frame is appended. */
+  const torn: { at: number; parts: number; image: SimDisk | null } = {
+    at: 0,
+    parts: 0,
+    image: null,
+  };
+  if (c.shape === "tornTail") {
+    const openSession = h.backend.open.bind(h.backend);
+    h.backend.open = async (lease) => {
+      const session = await openSession(lease);
+      const append = session.appendLog.bind(session);
+      session.appendLog = async (bytes) => {
+        const offset = await append(bytes);
+        if (torn.at > 0 && ++torn.parts === torn.at) {
+          await session.flushLog();
+          torn.image = powerLossImage(h.disk);
+        }
+        return offset;
+      };
+      return session;
+    };
+  }
+  /** "tornTail": the store before the transaction (what the open must hold, and no more). */
+  let reference: SimDisk | null = null;
   const path = await h.open();
   const model: Model = new Map();
+  const full: Full = new Map();
   let written = 0;
   const create = async (name: string, wideKey = false) => {
     let id = 0;
@@ -415,13 +487,13 @@ async function writeTail(c: Case, reach: Reach) {
         await s
           .table(t)
           .insert(
-            batch(
+            columnBatch([
               ints(ids),
               texts(ids.map((id) => value(id, 200))),
               ...Array.from({ length: indexes }, (_, k) =>
                 ints(ids.map((id) => (id * (k + 3)) % 9973)),
               ),
-            ),
+            ]),
             null,
           );
         await s.end();
@@ -470,7 +542,9 @@ async function writeTail(c: Case, reach: Reach) {
         );
         written += ids.length;
         await autocommit(path, (s) =>
-          s.table(t).insert(batch(ints(ids), texts(ids.map((id) => value(id, 16))), ...keys), null),
+          s
+            .table(t)
+            .insert(columnBatch([ints(ids), texts(ids.map((id) => value(id, 16))), ...keys]), null),
         );
         for (const id of ids) need(model.get(t)).set(id, value(id, 16));
       }
@@ -658,6 +732,101 @@ async function writeTail(c: Case, reach: Reach) {
         reach.reach(memory ? "memtables deleted just past half" : "groups deleted just past half");
       break;
     }
+    case "tornTail": {
+      // #70 round 13 review (P1a): one transaction over four tables in frames of up to 1 MiB,
+      // after an acknowledged row, cut by a power loss once `tornFraction` of its frames are
+      // durable (a prefix with no commit marker) or whole. Round 13 held each frame of the prefix
+      // charged as it arrived, and refused an open the store before the transaction fits (21.9
+      // MiB asked at 24 MiB; main opened). The prefix is discarded and costs nothing to hold: the
+      // law after the opens compares it with the store before it (`reference`).
+      const tables = [await create("a"), await create("b"), await create("c"), await create("d")];
+      await insert(need(tables[0]), [0], 16);
+      await path.quiesce();
+      reference = powerLossImage(h.disk);
+      const bytes = 64 * 1024;
+      const size = (c.tornMiB ?? (c.large ? 12 : 2)) * MiB;
+      const ids = range(1, size / tables.length / bytes);
+      const fraction = c.tornFraction ?? null;
+      // A frame body holds less than 1 MiB of values: the transaction has more frames than whole
+      // MiB of values, so the cut is always inside it.
+      if (fraction !== null) torn.at = Math.max(1, Math.floor((fraction * size) / MiB));
+      holding = true;
+      const vs = texts(ids.map((id) => valueOf(id, bytes)));
+      await autocommit(path, async (s) => {
+        for (const t of tables) await s.table(t).insert(batch(ints(ids), vs), null);
+      });
+      if (fraction === null) {
+        written += ids.length * tables.length;
+        for (const t of tables)
+          for (const id of ids) need(model.get(t)).set(id, valueOf(id, bytes));
+        reach.reach("whole multipart transaction tail");
+      } else {
+        expect(torn.image, "the cut was taken").not.toBeNull();
+        expect(torn.parts, "the cut lies inside the transaction").toBeGreaterThan(torn.at);
+        reach.reach("torn multipart tail");
+        if (torn.at * 2 > torn.parts) reach.reach("torn past half its frames");
+      }
+      break;
+    }
+    case "intColumns": {
+      // #70 round 13 review (P1b): BIGINT columns stored safe, widened past 2^53 (a BigInt in
+      // each column), or with a NULL in each, their count independent of the rows. Round 13
+      // quoted each safe non-null column a NULL bitmap and a widened array it never makes (1,024
+      // columns: 16.25 MiB more than the step allocates; refused at 40 MiB where main opened).
+      const width = c.intColumns ?? 1024,
+        rows = c.intRows ?? 1,
+        repr = c.intRepr ?? "safe";
+      let t = 0;
+      await autocommit(path, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(
+                "i",
+                [
+                  column("id", INT, false),
+                  column("v", TEXT, false),
+                  ...range(0, width).map((k) =>
+                    column(`c${String(k)}`, BIGINT, repr === "nullable"),
+                  ),
+                ],
+                { primaryKey: null },
+              ),
+            })
+          ).id ?? 0;
+      });
+      model.set(t, new Map());
+      full.set(t, new Map());
+      holding = true;
+      const ids = range(0, rows);
+      const cell = (row: number, k: number): number | bigint | null =>
+        row === 0 && repr === "widened"
+          ? 2n ** 60n + BigInt(k)
+          : row === 0 && repr === "nullable"
+            ? null
+            : row * width + k;
+      await autocommit(path, (s) =>
+        s
+          .table(t)
+          .insert(
+            columnBatch([
+              ints(ids),
+              texts(ids.map((id) => value(id, 8))),
+              ...range(0, width).map((k) => int64s(ids.map((row) => cell(row, k)))),
+            ]),
+            null,
+          ),
+      );
+      written += rows;
+      for (const id of ids) {
+        need(model.get(t)).set(id, value(id, 8));
+        need(full.get(t)).set(id, [id, value(id, 8), ...range(0, width).map((k) => cell(id, k))]);
+      }
+      reach.reach(`${repr} bigint columns tail`);
+      if (width === 1024) reach.reach("a thousand bigint columns");
+      break;
+    }
     case "nullText": {
       // #70 round 12 review (P1): a nullable text step of one value at an arena growth point and
       // NULLs, in either order. With NULL first and 8 MiB + 16 B, the quote paid for an 8 MiB
@@ -805,11 +974,11 @@ async function writeTail(c: Case, reach: Reach) {
         s
           .table(t)
           .insert(
-            batch(
+            columnBatch([
               ints(ids),
               texts(ids.map((id) => value(id, 16))),
               ...extra.map((_, k) => ints(ids.map((id) => id * (k + 1)))),
-            ),
+            ]),
             null,
           ),
       );
@@ -976,30 +1145,69 @@ async function writeTail(c: Case, reach: Reach) {
     }
   }
   await h.abandon();
-  return { h, model, written };
+  if (c.shape !== "tornTail")
+    return { h, model, full, written, reference: null, torn: null, tornFrames: 0 };
+  // The torn store is the case's (its first open replays the prefix and discards it).
+  return {
+    h: torn.image === null ? h : forkStore(torn.image),
+    model,
+    full,
+    written,
+    reference,
+    torn: torn.image,
+    tornFrames: torn.at,
+  };
 }
 
-/** Every row of `model`, exactly, in a harness opened at 256 MiB on a fresh governor. */
-async function checkRows(h: Harness, model: Model): Promise<void> {
+/** A harness over a copy of `disk` as a power loss leaves it: a fresh store each call. */
+function forkStore(disk: SimDisk): Harness {
+  return new Harness("strict", "sim", undefined, powerLossImage(disk), {
+    logRecycleBytes: 1 << 30,
+    merges: { mode: "off" },
+  });
+}
+
+/** A value as a check compares it: an integer of either representation as its digits. */
+const cellOf = (value: unknown): unknown =>
+  typeof value === "bigint" || typeof value === "number" ? String(value) : value;
+
+/** Every row of `model`, exactly, in a harness opened at 256 MiB on a fresh governor; every
+ * column of the tables `full` lists. */
+async function checkRows(h: Harness, model: Model, full: Full = new Map()): Promise<void> {
   Object.defineProperty(h, "governor", { value: new Governor(256 * MiB), configurable: true });
   const path = await h.open();
   try {
-    const view = path.pin();
-    try {
-      for (const [t, rows] of model) {
-        // id and v: an altered table's added columns are not in its stored rows' groups.
-        const found = await rowsOf(view, t, 2);
-        expect(new Map(found.map((row) => [Number(row[0]), row[1]])), `table ${String(t)}`).toEqual(
-          rows,
-        );
-      }
-    } finally {
-      view.release();
-    }
+    await checkView(path, model, full);
   } finally {
     await h.close();
   }
   expect(h.governor.usedBytes).toBe(0);
+}
+
+/** Every committed row in `path`'s current state: each table's row count, and its rows by id (`id`
+ * and `v`, or every column for the tables in `full`), duplicates counted. */
+async function checkView(path: WritePath, model: Model, full: Full): Promise<void> {
+  const view = path.pin();
+  try {
+    for (const [t, rows] of model) {
+      // id and v: an altered table's added columns are not in its stored rows' groups.
+      const found = await rowsOf(view, t, 2);
+      expect(found, `table ${String(t)} row count`).toHaveLength(rows.size);
+      expect(new Map(found.map((row) => [Number(row[0]), row[1]])), `table ${String(t)}`).toEqual(
+        rows,
+      );
+    }
+    for (const [t, rows] of full) {
+      const found = await rowsOf(view, t);
+      expect(found, `table ${String(t)} row count`).toHaveLength(rows.size);
+      expect(
+        new Map(found.map((row) => [Number(row[0]), row.map(cellOf)])),
+        `table ${String(t)}, every column`,
+      ).toEqual(new Map([...rows].map(([id, row]) => [id, row.map(cellOf)])));
+    }
+  } finally {
+    view.release();
+  }
 }
 
 /**
@@ -1091,6 +1299,15 @@ async function nativeOpen(
     }
     return admitGroup.call(this, options);
   });
+  // The owner's write path, to read the admitted owner's own rows (#70 round 13 review, P2).
+  let path: WritePath | null = null;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+  const openPath = WritePathImpl.open;
+  const pathSpy = vi.spyOn(WritePathImpl, "open").mockImplementation(async (input) => {
+    const opened = await openPath.call(WritePathImpl, input);
+    path = opened;
+    return opened;
+  });
   let owner: NativeOwner | null = null;
   let error: unknown = null;
   try {
@@ -1104,6 +1321,7 @@ async function nativeOpen(
   } finally {
     timed.settled = true;
     spy.mockRestore();
+    pathSpy.mockRestore();
   }
   const settle = async () => {
     if (timer !== null) clearTimeout(timer);
@@ -1119,6 +1337,7 @@ async function nativeOpen(
   };
   return {
     owner,
+    path: path as WritePath | null,
     error,
     timedFired: timed.fired,
     waits: waits as ReturnType<typeof onGroupWait> | null,
@@ -1646,8 +1865,9 @@ const EXAMPLES: Array<[Case]> = [
   ],
 ];
 
-const caseArb: fc.Arbitrary<Case> = fc.record({
-  shape: fc.constantFrom(...SHAPES),
+const caseFields = {
+  // constantFrom's uniform index draw, without spreading the shape list into a call.
+  shape: fc.noBias(fc.nat(SHAPES.length - 1)).map((i) => need(SHAPES[i])),
   large: fc.boolean(),
   // Round 6: any cap from below the owner's minimum to past most peaks, beside the fixed ones.
   capMiB: fc.oneof(
@@ -1672,8 +1892,86 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
   projected: fc.integer({ min: 1, max: 4 }),
   deleteFraction: fc.constantFrom<0.25 | 0.5 | 0.75 | 1>(0.25, 0.5, 0.75, 1),
   textBytes: fc.constantFrom(4 * MiB + 16, 8 * MiB - 16, 8 * MiB + 16),
+  tornFraction: fc.constantFrom(null, 0.25, 0.5, 0.75, 0.97),
+  tornMiB: fc.constantFrom<2 | 12 | 36>(2, 12, 36),
+  intColumns: fc.constantFrom<16 | 128 | 512 | 1024>(16, 128, 512, 1024),
+  intRows: fc.constantFrom<1 | 64 | 2048>(1, 64, 2048),
+  intRepr: fc.constantFrom<"safe" | "widened" | "nullable">("safe", "widened", "nullable"),
   nullFirst: fc.boolean(),
-});
+};
+const caseArb: fc.Arbitrary<Case> = fc.record(caseFields);
+
+/**
+ * The corners the declared reach needs, each drawn once a seed beside its 64 histories (#70 round
+ * 13 review, P2: in 64 draws of 26 shapes a seed may never draw a shape, or the one value of a
+ * dimension a state needs, and such states were reached only by pinned examples). Every shape at
+ * least once, and each shape's reach-bearing values: deletes just past half of each memtable or
+ * stored group, a NULL before a value just past an arena growth point, a 36 MiB transaction torn
+ * past half its frames and one whole, a thousand BIGINT columns in each representation, one
+ * value or several in one step, one of 32 columns indexed, a delete with no index, groups of one
+ * row and of eight. A corner fixes those dimensions; the rest (cap, competition, outcome, size)
+ * are drawn as in `caseArb`.
+ */
+const CORNERS: ReadonlyArray<Partial<Case> & { readonly shape: Shape }> = [
+  ...SHAPES.filter(
+    (shape) =>
+      ![
+        "wide",
+        "groups",
+        "projection",
+        "deleteIndexes",
+        "memtableDeletes",
+        "markGroups",
+        "nullText",
+        "tornTail",
+        "intColumns",
+      ].includes(shape),
+  ).map((shape) => ({ shape })),
+  { shape: "index", values: "identical" },
+  { shape: "indexRows", large: true, values: "duplicate" },
+  { shape: "keys", keyType: "nul", keyColumns: 2, nullKeys: true },
+  // An open that waits beside a temporary holder, and completes once it leaves, is cancelled, or
+  // dies; and one beside a timed holder.
+  ...(["complete", "cancel", "crash"] as const).map((outcome) => ({
+    shape: "huge" as const,
+    large: true,
+    capMiB: 256,
+    pressure: "holder" as const,
+    outcome,
+  })),
+  {
+    shape: "huge",
+    large: true,
+    capMiB: 256,
+    pressure: "timed",
+    outcome: "complete",
+    holderMs: 1500,
+  },
+  // A replay of more than 4,096 steps (about 10,000), its heap sampled to the end.
+  { shape: "groups", large: true, groupRows: 1 },
+  { shape: "wide", projected: 1 },
+  { shape: "wide", projected: 4 },
+  { shape: "groups", groupRows: 1 },
+  { shape: "groups", groupRows: 8 },
+  { shape: "projection", width: 32, projected: 1 },
+  { shape: "deleteIndexes", keyColumns: 1 },
+  { shape: "deleteIndexes", keyColumns: 8 },
+  { shape: "memtableDeletes", deleteFraction: 0.5 },
+  { shape: "markGroups", deleteFraction: 0.5 },
+  { shape: "nullText", textBytes: 8 * MiB + 16, nullFirst: true },
+  { shape: "tornTail", tornMiB: 36, tornFraction: 0.75 },
+  { shape: "tornTail", tornFraction: null },
+  { shape: "intColumns", intColumns: 1024, intRepr: "safe" },
+  { shape: "intColumns", intRepr: "widened" },
+  { shape: "intColumns", intRepr: "nullable" },
+];
+
+/** A corner's case: its fixed dimensions, the rest drawn. */
+const cornerArb = (corner: (typeof CORNERS)[number]): fc.Arbitrary<Case> =>
+  fc.record({
+    ...caseFields,
+    ...Object.fromEntries(Object.entries(corner).map(([key, value]) => [key, fc.constant(value)])),
+  });
 
 /**
  * The last seed's property, until it ends. A test that times out fails, but its property keeps
@@ -1684,7 +1982,6 @@ const caseArb: fc.Arbitrary<Case> = fc.record({
  * is one case at most.
  */
 let running: Promise<unknown> = Promise.resolve();
-beforeEach(() => running, 1_800_000);
 
 /**
  * The settle of the last case's open (its holder, timer and queued grant), run when the next case
@@ -1696,413 +1993,483 @@ const unsettled: Array<() => Promise<void>> = [];
 async function settlePrevious(): Promise<void> {
   for (const settle of unsettled.splice(0)) await settle();
 }
-afterEach(settlePrevious);
-
-for (const seed of seedsFor("next-replay-admission", [0x70, 0x71]))
-  it(`replays generated crash tails through the native open (seed ${String(seed)})`, async ({
-    signal,
-  }) => {
-    const reach = createReach("replay admission", REPLAY_ADMISSION_REACH);
-    const property = fc.assert(
-      fc.asyncProperty(caseArb, async (c) => {
-        // A test that timed out stops at its next case (`running`).
-        signal.throwIfAborted();
-        await settlePrevious();
-        reach.beginHistory();
-        const fallbacks = ReplayMemoryError.fallbacks;
-        // Steps that took their exact charge, as the decision counts them (`#replayStepBounded`).
-        const exactSteps = REPLAY_ACTIVITY.fallbacks;
-        const { h, model, written } = await writeTail(c, reach);
-        const measured = await exactPeak(h);
-        const exact = measured.peak;
-        // The allocation oracle (testing/replay-allocations.ts): every byte the write owner's
-        // accounts allocate while replaying was admitted. A step allocates within its charge in
-        // the row account, steps charged 0 and read attempts too (#70 round 7: a backfill's key
-        // delta was made in a step charged 0, refused untyped beside a queued admission), and
-        // within its prepaid state pin in the metadata account; nothing else allocates outside an
-        // admission (the boot minimum's log-scan buffer, a metadata retry).
-        for (const step of measured.steps) {
-          expect(
-            step.used,
-            `${c.shape}: a replay ${step.read ? "read" : "step"} allocates within its charge`,
-          ).toBeLessThanOrEqual(step.charged);
-          expect(step.metadata, `${c.shape}: a step's metadata within its pin`).toBeLessThanOrEqual(
-            REPLAY_PIN,
-          );
-          expect(step.others, `${c.shape}: no commit or merge credit in a step`).toBe(0);
-          if (step.charged === 0) reach.reach("a step charged 0");
-          if (step.read) reach.reach("a read attempt");
-        }
-        reach.reach("every step within its charge");
-        expect(measured.unadmitted, `${c.shape}: allocated without an admission`).toEqual([]);
-        // The heap side (round 8): what replay holds that no account charges, live after a full
-        // collection against everything the governor holds, at sampled steps. The round-7 review
-        // found a logged commit's body held about 3.3 times over, uncharged (46 MiB for one
-        // 15 MiB value), and an index build's every live row id.
-        const { heap } = measured;
-        // Sampled to the end, whatever stride the oracle reports: its stride doubles after each 16
-        // samples from 64, so one of s is reached after 16(s - 64) steps, and the last sample is
-        // within steps / 16 + 64 of the last step (#70 round 8 review: 64 samples, the last at
-        // step 4,032 of 17,094).
-        const steps = measured.steps.length;
-        if (steps > 0)
-          expect(heap.lastSampled, `${c.shape}: heap sampled near the end`).toBeGreaterThanOrEqual(
-            steps - Math.floor(steps / 16) - 64,
-          );
-        if (measured.steps.length > 4096) reach.reach("heap sampled near the end");
-        if (heap.decodes > 0) reach.reach("a heap sample at a decoder's return");
-        if (process.env.MINNOW_HEAP_SUMMARY !== undefined)
-          (await import("node:fs")).appendFileSync(
-            process.env.MINNOW_HEAP_SUMMARY,
-            `${String(heap.uncharged)}\t${heap.at}\t${String(measured.steps.length)}\t${JSON.stringify(c)}\n`,
-          );
-        expect(
-          heap.uncharged,
-          `${c.shape}: live memory beyond the governor's holdings (${String(heap.live)} live, ${String(heap.charged)} held, at ${heap.at})`,
-        ).toBeLessThanOrEqual(c.shape === "groups" ? GROUP_WALK_ALLOWANCE : HEAP_ALLOWANCE);
-        if (c.shape === "groups") reach.reach("an index build's heap independent of its groups");
-        // Inside a read (round 9 review): what it builds uncharged stays within its unspent
-        // admission, but for the collector's noise (its workspace is charged before it exists).
-        expect(
-          measured.readHeap.excess,
-          `${c.shape}: live memory inside a read beyond its charges (at ${measured.readHeap.at})`,
-        ).toBeLessThanOrEqual(READ_ALLOWANCE);
-        if (measured.readHeap.reads > 0) reach.reach("heap sampled inside reads");
-        reach.reach("heap within the governor's holdings");
-        reach.reach("nothing unadmitted");
-        // A step's charge is the sum of its parts' peaks, which need not coincide; the parts
-        // that are not exact are bounded (docs/engine/memory.mdx "Opening after a crash"): the
-        // key batch, at most its 1 MiB target and the replaced half, and the ordered-entry
-        // leaves, sized for a split of every leaf a step's entries may reach (step-charge.ts
-        // `leafBytes`). So N is the exact peak plus at most one step's slack, and the open fits
-        // at the smallest cap that holds that (below). A read is charged an estimate (the last
-        // read's peak), cut to what fits when it does not, so its slack never raises N. A step
-        // charged its cheap upper bound fit at once (write/engine.ts `#replayStepBounded`); at a
-        // cap where it must wait, or is refused, it is charged exactly: its slack is its exact
-        // charge's (`step.exact`).
-        const slack = measured.steps.reduce(
-          (most, step) => (step.read ? most : Math.max(most, step.exact - step.used)),
-          0,
-        );
-        // A bound covers what the step stores, as an exact charge does.
-        for (const step of measured.steps)
-          if (step.bounded)
-            expect(
-              step.charged,
-              `${c.shape}: a bound at least the exact charge`,
-            ).toBeGreaterThanOrEqual(step.exact);
-        if (measured.steps.some((step) => step.bounded)) reach.reach("a step charged its bound");
-        // The exact fallback as its decision recorded it (#70 round 9 review: every step not
-        // charged a bound was credited, and none had taken it).
-        for (const step of measured.steps)
-          if (step.fallback)
-            expect(step.charged, `${c.shape}: a fallback charges its exact need`).toBe(step.exact);
-        if (measured.steps.some((step) => step.fallback)) reach.reach("a step charged exactly");
-        const stated = slackBound(
-          written,
-          c.shape === "staged"
-            ? 1 + (c.large ? 12 : 4)
-            : c.shape === "deleteIndexes"
-              ? deleteIndexTotal(c)
-              : c.shape === "kitchen"
-                ? 8
-                : c.shape === "alter" || c.shape === "padIndex"
-                  ? 3
-                  : c.shape === "index" ||
-                      c.shape === "indexRows" ||
-                      c.shape === "indexWide" ||
-                      c.shape === "keys" ||
-                      c.shape === "sharedDeletes" ||
-                      c.shape === "groups"
-                    ? 2
-                    : 1,
-        );
-        expect(slack, `${c.shape}: one step's slack within the stated bound`).toBeLessThanOrEqual(
-          stated,
-        );
-        // What a step is charged, its cheap bound included, and its exact charge (the one a wait
-        // or a refusal names) are at most a small factor over what it uses, plus the stated slack
-        // (#70 round 11 review, P1: two 4 MiB text rows were quoted 25.2 MB for a step that peaks
-        // at 16.8 MB, refusing caps up to 40 MiB; the lead's ruling: a cheap bound too, as a bound
-        // other work waits behind: a shared-key delete step was bound at 25.5 MB for 334 KB).
-        for (const step of measured.steps)
-          if (!step.read)
-            for (const [name, quote] of [
-              ["charge", step.charged],
-              ["exact charge", step.exact],
-            ] as const)
-              expect(
-                quote,
-                `${c.shape}: a step's ${name} against its use (${String(step.used)} B)`,
-              ).toBeLessThanOrEqual(QUOTE_FACTOR * step.used + stated);
-        const controller = new AbortController();
-        // A holder: the callback's write is invisible to narrowing.
-        const crash = { done: false, backstop: false };
-        const watched = watchRefusals();
-        const opened = await nativeOpen(
-          h,
-          c.capMiB,
-          c.pressure,
-          (release) => {
-            reach.reach("replay waited");
-            if (c.pressure === "timed") reach.reach("a timed holder left while the open ran");
-            if (c.outcome === "cancel") {
-              controller.abort(new Error("open cancelled while replaying"));
-              // Backstop: an open that ignores its signal would wait for this holder forever.
-              // The holder leaves later, and the open must not have completed (checked below).
-              setTimeout(() => {
-                crash.backstop = true;
-                release();
-              }, 2000);
-            } else if (c.outcome === "crash") {
-              crash.done = true;
-              // A dead process's steps are not checked: what it does after the power loss
-              // (an in-flight read failing, a reopen) is not this open's retry.
-              watched.stop();
-              h.disk.powerLoss();
-              release();
-            } else release();
-          },
-          controller.signal,
-          c.holderMs,
-        );
-        unsettled.push(opened.settle);
-        watched.stop();
-        // A read attempt that was denied past its admission (its capped budget refused it:
-        // write/replay-read-budget.ts) is retried with what it had plus its first refused
-        // request (#70 round 7: this watched the last refusal, the engine adds the first); an
-        // attempt whose own admission was refused is retried cut to less than it asked, and
-        // more than the last denied attempt had (it needs more than that: it could allocate no
-        // more). The relation comes from the engine (`ReplayReadBudget.retries`), the numbers
-        // from the steps watched: a read may be refused inside and still succeed (a reader that
-        // retries an allocation), and that is no denial of the attempt.
-        const stepOf = new Map<ReplayReadBudget, WatchedStep>();
-        for (const step of watched.steps) if (step.budget !== null) stepOf.set(step.budget, step);
-        for (const step of watched.steps) {
-          const retry = step.budget?.retries;
-          if (retry === undefined || retry === null) continue;
-          const previous = stepOf.get(retry.attempt);
-          if (previous === undefined) continue;
-          if (retry.after === "denied") {
-            // The request that failed it (round 8: not a refusal the reader tolerated).
-            const fatal = retry.attempt.fatal;
-            expect(fatal, `${c.shape}: a denied read was refused`).toBeGreaterThan(0);
-            expect(
-              step.charged,
-              `${c.shape}: a refused read is retried with its need admitted`,
-            ).toBeGreaterThanOrEqual(previous.charged + fatal);
-            reach.reach("refused read retried");
-          } else {
-            expect(previous.admissionRefused, `${c.shape}: a cut read was not admitted`).toBe(true);
-            expect(step.charged, `${c.shape}: a cut retry asks less`).toBeLessThan(
-              previous.charged,
-            );
-            let floor = -1;
-            for (let link: ReplayRetry | null = retry; link !== null; link = link.attempt.retries)
-              if (link.after === "denied") {
-                floor = Math.max(floor, stepOf.get(link.attempt)?.charged ?? -1);
-              }
-            expect(
-              step.charged,
-              `${c.shape}: a capped retry admits more than was denied`,
-            ).toBeGreaterThan(floor);
-          }
-        }
-        // It waited at a row-growth wait, or (timed) its holder's timer fired while it ran.
-        const waited = (opened.waits?.waits ?? 0) > 0 || opened.timedFired;
-        const { error, owner, governor } = opened;
-        // A refusal is replay's own, never the open's fallback for a budget refusal that
-        // escaped replay (write/engine.ts ReplayMemoryError.fromEscaped): checked here for this
-        // open and after the checks below for theirs.
-        expect(ReplayMemoryError.fallbacks, `${c.shape}: a budget refusal escaped replay`).toBe(
-          fallbacks,
-        );
-        if (crash.done) {
-          // A dead process's open: whatever it did, the store restarts and keeps its log.
-          reach.reach("crashed mid-wait");
-          await opened.settle();
-          if (owner !== null) await owner.close().catch(() => undefined);
-          (h.backend as SimBackend).restart();
-        } else if (owner !== null) {
-          // Opened: with every committed row (checked below), and nothing held after close.
-          if (c.outcome === "cancel")
-            expect(waited, "an open aborted while its replay waited does not complete").toBe(false);
-          if (c.pressure === "holder" && waited) reach.reach("opened beside a temporary holder");
-          if (c.pressure === "timed" && waited) reach.reach("opened beside a timed holder");
-          if (c.pressure === "queued") reach.reach("opened beside a queued admission");
-          await opened.settle();
-          await owner.close();
-          expect(need(governor).usedBytes, "the closed owner holds nothing").toBe(0);
-        } else if (c.outcome === "cancel" && waited) {
-          // With its own reason (round 8: a cancel while it waited on metadata rejected with an
-          // AggregateError of the abort and a MetadataPressure, and leaked 18 MB).
-          expect(error, "the cancelled open rejects with its reason").toBe(
-            controller.signal.reason,
-          );
-          expect(crash.backstop, "it rejects while the holder still holds its room").toBe(false);
-          expect(error).not.toBeInstanceOf(ReplayMemoryError);
-          reach.reach("cancelled mid-wait");
-          await opened.settle();
-          await drained(need(governor));
-          expect(need(governor).usedBytes, "the cancelled open holds nothing").toBe(0);
-        } else if (error instanceof MemoryAdmissionError && !(error instanceof ReplayMemoryError)) {
-          // Below the owner's fixed minimum (a store of many indexes at a small cap): the boot is
-          // refused, typed (53200), before any replay.
-          expect(error).toMatchObject({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" });
-          await opened.settle();
-          // Refused before the owner's governor served its first admission, or with it held.
-          if (governor !== null) {
-            await drained(governor);
-            expect(governor.usedBytes, "the refused boot holds nothing").toBe(0);
-          }
-        } else {
-          // Refused: typed, N above M, and N a lower bound of what the open needs.
-          expect(error, `${c.shape} at ${String(c.capMiB)} MiB`).toBeInstanceOf(ReplayMemoryError);
-          const refused = error as ReplayMemoryError;
-          expect(refused).toMatchObject({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" });
-          expect(refused.bytes, "N exceeds the capacity it was refused at").toBeGreaterThan(
-            refused.capacity,
-          );
-          expect(refused.bytes, "N is within the exact peak of the open").toBeLessThanOrEqual(
-            exact + slack + REPLAY_PIN,
-          );
-          reach.reach("refusal within the exact peak");
-          expect(refused.message).toMatch(
-            /^Opening this database needs at least (?:[\d.]+ MiB|[\d,]+ bytes) to replay its recently written rows, more than its memory cap allows for them \((?:[\d.]+ MiB|[\d,]+ bytes)\)\. The data is intact; open it with a larger memory cap\.$/,
-          );
-          reach.reach("refused 53200");
-          await opened.settle();
-          // As a cancelled open, a refused one may reject before a read it had in flight returns
-          // its buffers (a backfill over wide rows); they come back when that read completes.
-          await drained(need(governor));
-          expect(need(governor).usedBytes, "the refused open holds nothing").toBe(0);
-          // Lower bound: a cap whose ordinary capacity is below N refuses too, without pressure
-          // and beside a temporary holder (#70 round 7, P2: an open refused at 76 MiB opened
-          // there beside a holder, whose loan let the same read need less).
-          let below = Math.floor((refused.bytes - MiB) / MiB) * MiB;
-          while (ordinary(below) >= refused.bytes) below -= MiB;
-          if (ordinary(below) > 16 * MiB)
-            for (const pressure of ["none", "holder"] as const) {
-              const again = await nativeOpen(h, below / MiB, pressure, (release) => {
-                release();
-              });
-              await again.settle();
-              if (again.owner !== null) await again.owner.close();
-              // Refused by replay, or (round 6's caps go that low) by the owner's fixed minimum
-              // before replay: either is the typed 53200.
-              expect(
-                again.error,
-                `a cap below N (${String(below / MiB)} MiB, ${pressure}) refuses too`,
-              ).toBeInstanceOf(MemoryAdmissionError);
-              expect(again.error).toMatchObject({ sqlState: "53200" });
-              if (again.error instanceof ReplayMemoryError) reach.reach("refusal is a lower bound");
-            }
-        }
-        // Reopens when it fits: at the smallest cap whose ordinary capacity holds the exact peak
-        // and at which the owner's fixed minimum is admitted, it opens (a replay refusal there
-        // would ask more than the open needs).
-        // Round 6: beside the case's competition too (a holder leaves, and a queued admission is
-        // served, once the replay waits): the fit holds what the open needs, not what it is lent.
-        // Round 7: unpressured and beside a queued admission whatever the case's competition.
-        for (const pressure of new Set<Pressure>([c.pressure, "none", "queued"]))
-          for (let capMiB = fitCap(exact + slack + REPLAY_PIN); ; capMiB++) {
-            const fit = await nativeOpen(h, capMiB, pressure, (release) => {
-              release();
-            });
-            await fit.settle();
-            if (fit.owner !== null) {
-              await fit.owner.close();
-              reach.reach("opened at the exact fit");
-              if (pressure === "queued")
-                reach.reach("opened at the exact fit beside a queued admission");
-              break;
-            }
-            expect(
-              fit.error,
-              `${c.shape} at ${String(capMiB)} MiB (${pressure}) holds its exact peak (${String(exact)} B)`,
-            ).not.toBeInstanceOf(ReplayMemoryError);
-            // Below the owner's fixed minimum: the boot is refused before any replay.
-            expect(fit.error, "only the owner's fixed minimum").toBeInstanceOf(
-              MemoryAdmissionError,
-            );
-            expect(capMiB, "the owner's minimum is admitted below 64 MiB").toBeLessThan(64);
-          }
-        // The log as it was: a generous open finds every committed row.
-        await checkRows(h, model);
-        reach.reach("every committed row after");
-        if (REPLAY_ACTIVITY.fallbacks > exactSteps) reach.reach("a step charged exactly");
-        // Every refusal above was replay's own: none came from the open's typed fallback for a
-        // budget refusal that escaped replay (write/engine.ts ReplayMemoryError.fromEscaped).
-        expect(ReplayMemoryError.fallbacks, `${c.shape}: a budget refusal escaped replay`).toBe(
-          fallbacks,
-        );
-      }),
-      {
-        seed,
-        numRuns: 64,
-        endOnFailure: true,
-        examples: EXAMPLES,
-      },
-    );
-    running = property.catch(() => undefined);
-    await property;
-    reach.assertReached();
-    // 64 histories and the pinned ones, each opened at several caps: round 12's tails (a delete
-    // of 524,288 durable rows, several wide values a step) took a seed past 900 s at load 45.
-  }, 1_800_000);
 
 /**
- * A replay that fits is not refused (review of #70, P1/P3). One 9 MiB value replays into one
- * 16 MiB arena (a single row resizes its arena once: write/columns.ts `#putBytes`), and recovery
- * keeps only the log appender's header of the commit window. It was refused at 28 MiB, asking
- * 27.9 MiB (a 1-row step charged a doubling overlap it never makes) or 27.8 MiB (the whole 6 MiB
- * commit window held through recovery). Since #70 round 8 replay also charges the value's copies
- * (its logged frames, their concatenation, its decoded vector), which it held uncharged: the
- * decoded value and its arena are live at once, so it needs about 29 MiB (refused at 33 MiB, with
- * 28.9 MiB asked) and opens at 34 MiB.
+ * One crash tail through the native open, checked against every law below: a drawn history of the
+ * generated properties, or a pinned one.
  */
-it("replays one 9 MiB value at a 34 MiB cap", async () => {
-  // writeTail records its shape; this pinned case asserts no reach.
-  const reach = createReach("replay admission (pinned)", REPLAY_ADMISSION_REACH);
+async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<void> {
+  // A test that timed out stops at its next case (`running`).
+  signal.throwIfAborted();
+  await settlePrevious();
   reach.beginHistory();
-  const { h, model } = await writeTail(
-    { shape: "wide", large: true, capMiB: 34, pressure: "none", outcome: "complete" },
-    reach,
+  const fallbacks = ReplayMemoryError.fallbacks;
+  // Steps that took their exact charge, as the decision counts them (`#replayStepBounded`).
+  const exactSteps = REPLAY_ACTIVITY.fallbacks;
+  const { h, model, full, written, reference, torn, tornFrames } = await writeTail(c, reach);
+  const measured = await exactPeak(h);
+  const exact = measured.peak;
+  // The allocation oracle (testing/replay-allocations.ts): every byte the write owner's
+  // accounts allocate while replaying was admitted. A step allocates within its charge in
+  // the row account, steps charged 0 and read attempts too (#70 round 7: a backfill's key
+  // delta was made in a step charged 0, refused untyped beside a queued admission), and
+  // within its prepaid state pin in the metadata account; nothing else allocates outside an
+  // admission (the boot minimum's log-scan buffer, a metadata retry).
+  for (const step of measured.steps) {
+    expect(
+      step.used,
+      `${c.shape}: a replay ${step.read ? "read" : "step"} allocates within its charge`,
+    ).toBeLessThanOrEqual(step.charged);
+    expect(step.metadata, `${c.shape}: a step's metadata within its pin`).toBeLessThanOrEqual(
+      REPLAY_PIN,
+    );
+    expect(step.others, `${c.shape}: no commit or merge credit in a step`).toBe(0);
+    if (step.charged === 0) reach.reach("a step charged 0");
+    if (step.read) reach.reach("a read attempt");
+  }
+  reach.reach("every step within its charge");
+  expect(measured.unadmitted, `${c.shape}: allocated without an admission`).toEqual([]);
+  // The heap side (round 8): what replay holds that no account charges, live after a full
+  // collection against everything the governor holds, at sampled steps. The round-7 review
+  // found a logged commit's body held about 3.3 times over, uncharged (46 MiB for one
+  // 15 MiB value), and an index build's every live row id.
+  const { heap } = measured;
+  // Sampled to the end, whatever stride the oracle reports: its stride doubles after each 16
+  // samples from 64, so one of s is reached after 16(s - 64) steps, and the last sample is
+  // within steps / 16 + 64 of the last step (#70 round 8 review: 64 samples, the last at
+  // step 4,032 of 17,094).
+  const steps = measured.steps.length;
+  if (steps > 0)
+    expect(heap.lastSampled, `${c.shape}: heap sampled near the end`).toBeGreaterThanOrEqual(
+      steps - Math.floor(steps / 16) - 64,
+    );
+  if (measured.steps.length > 4096) reach.reach("heap sampled near the end");
+  if (heap.decodes > 0) reach.reach("a heap sample at a decoder's return");
+  if (process.env.MINNOW_HEAP_SUMMARY !== undefined)
+    (await import("node:fs")).appendFileSync(
+      process.env.MINNOW_HEAP_SUMMARY,
+      `${String(heap.uncharged)}\t${heap.at}\t${String(measured.steps.length)}\t${JSON.stringify(c)}\n`,
+    );
+  expect(
+    heap.uncharged,
+    `${c.shape}: live memory beyond the governor's holdings (${String(heap.live)} live, ${String(heap.charged)} held, at ${heap.at})`,
+  ).toBeLessThanOrEqual(c.shape === "groups" ? GROUP_WALK_ALLOWANCE : HEAP_ALLOWANCE);
+  if (c.shape === "groups") reach.reach("an index build's heap independent of its groups");
+  // Inside a read (round 9 review): what it builds uncharged stays within its unspent
+  // admission, but for the collector's noise (its workspace is charged before it exists).
+  expect(
+    measured.readHeap.excess,
+    `${c.shape}: live memory inside a read beyond its charges (at ${measured.readHeap.at})`,
+  ).toBeLessThanOrEqual(READ_ALLOWANCE);
+  if (measured.readHeap.reads > 0) reach.reach("heap sampled inside reads");
+  reach.reach("heap within the governor's holdings");
+  reach.reach("nothing unadmitted");
+  // A step's charge is the sum of its parts' peaks, which need not coincide; the parts
+  // that are not exact are bounded (docs/engine/memory.mdx "Opening after a crash"): the
+  // key batch, at most its 1 MiB target and the replaced half, and the ordered-entry
+  // leaves, sized for a split of every leaf a step's entries may reach (step-charge.ts
+  // `leafBytes`). So N is the exact peak plus at most one step's slack, and the open fits
+  // at the smallest cap that holds that (below). A read is charged an estimate (the last
+  // read's peak), cut to what fits when it does not, so its slack never raises N. A step
+  // charged its cheap upper bound fit at once (write/engine.ts `#replayStepBounded`); at a
+  // cap where it must wait, or is refused, it is charged exactly: its slack is its exact
+  // charge's (`step.exact`).
+  const slack = measured.steps.reduce(
+    (most, step) => (step.read ? most : Math.max(most, step.exact - step.used)),
+    0,
   );
-  const opened = await nativeOpen(h, 34, "none", (release) => {
-    release();
-  });
-  expect(opened.error, "the open completes").toBeNull();
-  const owner = need(opened.owner);
-  expect(owner.governor.peakBytes).toBeLessThanOrEqual(
-    owner.governor.capBytes - owner.governor.reserveBytes,
+  // A bound covers what the step stores, as an exact charge does.
+  for (const step of measured.steps)
+    if (step.bounded)
+      expect(step.charged, `${c.shape}: a bound at least the exact charge`).toBeGreaterThanOrEqual(
+        step.exact,
+      );
+  if (measured.steps.some((step) => step.bounded)) reach.reach("a step charged its bound");
+  // The exact fallback as its decision recorded it (#70 round 9 review: every step not
+  // charged a bound was credited, and none had taken it).
+  for (const step of measured.steps)
+    if (step.fallback)
+      expect(step.charged, `${c.shape}: a fallback charges its exact need`).toBe(step.exact);
+  if (measured.steps.some((step) => step.fallback)) reach.reach("a step charged exactly");
+  const stated = slackBound(
+    written,
+    c.shape === "staged"
+      ? 1 + (c.large ? 12 : 4)
+      : c.shape === "deleteIndexes"
+        ? deleteIndexTotal(c)
+        : c.shape === "kitchen"
+          ? 8
+          : c.shape === "alter" || c.shape === "padIndex"
+            ? 3
+            : c.shape === "index" ||
+                c.shape === "indexRows" ||
+                c.shape === "indexWide" ||
+                c.shape === "keys" ||
+                c.shape === "sharedDeletes" ||
+                c.shape === "groups"
+              ? 2
+              : 1,
   );
-  await opened.settle();
-  await owner.close();
-  await checkRows(h, model);
-}, 120_000);
+  expect(slack, `${c.shape}: one step's slack within the stated bound`).toBeLessThanOrEqual(stated);
+  // What a step is charged, its cheap bound included, and its exact charge (the one a wait
+  // or a refusal names) are at most a small factor over what it uses, plus the stated slack
+  // (#70 round 11 review, P1: two 4 MiB text rows were quoted 25.2 MB for a step that peaks
+  // at 16.8 MB, refusing caps up to 40 MiB; the lead's ruling: a cheap bound too, as a bound
+  // other work waits behind: a shared-key delete step was bound at 25.5 MB for 334 KB).
+  for (const step of measured.steps)
+    if (!step.read)
+      for (const [name, quote] of [
+        ["charge", step.charged],
+        ["exact charge", step.exact],
+      ] as const)
+        expect(
+          quote,
+          `${c.shape}: a step's ${name} against its use (${String(step.used)} B)`,
+        ).toBeLessThanOrEqual(QUOTE_FACTOR * step.used + stated);
+  const controller = new AbortController();
+  // A holder: the callback's write is invisible to narrowing.
+  const crash = { done: false, backstop: false };
+  const watched = watchRefusals();
+  const opened = await nativeOpen(
+    h,
+    c.capMiB,
+    c.pressure,
+    (release) => {
+      reach.reach("replay waited");
+      if (c.pressure === "timed") reach.reach("a timed holder left while the open ran");
+      if (c.outcome === "cancel") {
+        controller.abort(new Error("open cancelled while replaying"));
+        // Backstop: an open that ignores its signal would wait for this holder forever.
+        // The holder leaves later, and the open must not have completed (checked below).
+        setTimeout(() => {
+          crash.backstop = true;
+          release();
+        }, 2000);
+      } else if (c.outcome === "crash") {
+        crash.done = true;
+        // A dead process's steps are not checked: what it does after the power loss
+        // (an in-flight read failing, a reopen) is not this open's retry.
+        watched.stop();
+        h.disk.powerLoss();
+        release();
+      } else release();
+    },
+    controller.signal,
+    c.holderMs,
+  );
+  unsettled.push(opened.settle);
+  watched.stop();
+  // A read attempt that was denied past its admission (its capped budget refused it:
+  // write/replay-read-budget.ts) is retried with what it had plus its first refused
+  // request (#70 round 7: this watched the last refusal, the engine adds the first); an
+  // attempt whose own admission was refused is retried cut to less than it asked, and
+  // more than the last denied attempt had (it needs more than that: it could allocate no
+  // more). The relation comes from the engine (`ReplayReadBudget.retries`), the numbers
+  // from the steps watched: a read may be refused inside and still succeed (a reader that
+  // retries an allocation), and that is no denial of the attempt.
+  const stepOf = new Map<ReplayReadBudget, WatchedStep>();
+  for (const step of watched.steps) if (step.budget !== null) stepOf.set(step.budget, step);
+  for (const step of watched.steps) {
+    const retry = step.budget?.retries;
+    if (retry === undefined || retry === null) continue;
+    const previous = stepOf.get(retry.attempt);
+    if (previous === undefined) continue;
+    if (retry.after === "denied") {
+      // The request that failed it (round 8: not a refusal the reader tolerated).
+      const fatal = retry.attempt.fatal;
+      expect(fatal, `${c.shape}: a denied read was refused`).toBeGreaterThan(0);
+      expect(
+        step.charged,
+        `${c.shape}: a refused read is retried with its need admitted`,
+      ).toBeGreaterThanOrEqual(previous.charged + fatal);
+      reach.reach("refused read retried");
+    } else {
+      expect(previous.admissionRefused, `${c.shape}: a cut read was not admitted`).toBe(true);
+      expect(step.charged, `${c.shape}: a cut retry asks less`).toBeLessThan(previous.charged);
+      let floor = -1;
+      for (let link: ReplayRetry | null = retry; link !== null; link = link.attempt.retries)
+        if (link.after === "denied") {
+          floor = Math.max(floor, stepOf.get(link.attempt)?.charged ?? -1);
+        }
+      expect(
+        step.charged,
+        `${c.shape}: a capped retry admits more than was denied`,
+      ).toBeGreaterThan(floor);
+    }
+  }
+  // It waited at a row-growth wait, or (timed) its holder's timer fired while it ran.
+  const waited = (opened.waits?.waits ?? 0) > 0 || opened.timedFired;
+  const { error, owner, governor } = opened;
+  // A refusal is replay's own, never the open's fallback for a budget refusal that
+  // escaped replay (write/engine.ts ReplayMemoryError.fromEscaped): checked here for this
+  // open and after the checks below for theirs.
+  expect(ReplayMemoryError.fallbacks, `${c.shape}: a budget refusal escaped replay`).toBe(
+    fallbacks,
+  );
+  if (crash.done) {
+    // A dead process's open: whatever it did, the store restarts and keeps its log.
+    reach.reach("crashed mid-wait");
+    await opened.settle();
+    if (owner !== null) await owner.close().catch(() => undefined);
+    (h.backend as SimBackend).restart();
+  } else if (owner !== null) {
+    // Opened: with every committed row (checked below), and nothing held after close.
+    if (c.outcome === "cancel")
+      expect(waited, "an open aborted while its replay waited does not complete").toBe(false);
+    if (c.pressure === "holder" && waited) reach.reach("opened beside a temporary holder");
+    if (c.pressure === "timed" && waited) reach.reach("opened beside a timed holder");
+    if (c.pressure === "queued") reach.reach("opened beside a queued admission");
+    await opened.settle();
+    // The admitted owner itself, its pressure gone, before it closes: every committed row
+    // once (the generous reopen below checks the log as it was).
+    await checkView(need(opened.path), model, full);
+    reach.reach("the admitted owner reads every committed row");
+    await owner.close();
+    expect(need(governor).usedBytes, "the closed owner holds nothing").toBe(0);
+  } else if (c.outcome === "cancel" && waited) {
+    // With its own reason (round 8: a cancel while it waited on metadata rejected with an
+    // AggregateError of the abort and a MetadataPressure, and leaked 18 MB).
+    expect(error, "the cancelled open rejects with its reason").toBe(controller.signal.reason);
+    expect(crash.backstop, "it rejects while the holder still holds its room").toBe(false);
+    expect(error).not.toBeInstanceOf(ReplayMemoryError);
+    reach.reach("cancelled mid-wait");
+    await opened.settle();
+    await drained(need(governor));
+    expect(need(governor).usedBytes, "the cancelled open holds nothing").toBe(0);
+  } else if (error instanceof MemoryAdmissionError && !(error instanceof ReplayMemoryError)) {
+    // Below the owner's fixed minimum (a store of many indexes at a small cap): the boot is
+    // refused, typed (53200), before any replay.
+    expect(error).toMatchObject({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" });
+    await opened.settle();
+    // Refused before the owner's governor served its first admission, or with it held.
+    if (governor !== null) {
+      await drained(governor);
+      expect(governor.usedBytes, "the refused boot holds nothing").toBe(0);
+    }
+  } else {
+    // Refused: typed, N above M, and N a lower bound of what the open needs.
+    expect(error, `${c.shape} at ${String(c.capMiB)} MiB`).toBeInstanceOf(ReplayMemoryError);
+    const refused = error as ReplayMemoryError;
+    expect(refused).toMatchObject({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" });
+    expect(refused.bytes, "N exceeds the capacity it was refused at").toBeGreaterThan(
+      refused.capacity,
+    );
+    expect(refused.bytes, "N is within the exact peak of the open").toBeLessThanOrEqual(
+      exact + slack + REPLAY_PIN,
+    );
+    reach.reach("refusal within the exact peak");
+    expect(refused.message).toMatch(
+      /^Opening this database needs at least (?:[\d.]+ MiB|[\d,]+ bytes) to replay its recently written rows, more than its memory cap allows for them \((?:[\d.]+ MiB|[\d,]+ bytes)\)\. The data is intact; open it with a larger memory cap\.$/,
+    );
+    reach.reach("refused 53200");
+    await opened.settle();
+    // As a cancelled open, a refused one may reject before a read it had in flight returns
+    // its buffers (a backfill over wide rows); they come back when that read completes.
+    await drained(need(governor));
+    expect(need(governor).usedBytes, "the refused open holds nothing").toBe(0);
+    // Lower bound: a cap whose ordinary capacity is below N refuses too, without pressure
+    // and beside a temporary holder (#70 round 7, P2: an open refused at 76 MiB opened
+    // there beside a holder, whose loan let the same read need less).
+    let below = Math.floor((refused.bytes - MiB) / MiB) * MiB;
+    while (ordinary(below) >= refused.bytes) below -= MiB;
+    if (ordinary(below) > 16 * MiB)
+      for (const pressure of ["none", "holder"] as const) {
+        const again = await nativeOpen(h, below / MiB, pressure, (release) => {
+          release();
+        });
+        await again.settle();
+        if (again.owner !== null) await again.owner.close();
+        // Refused by replay, or (round 6's caps go that low) by the owner's fixed minimum
+        // before replay: either is the typed 53200.
+        expect(
+          again.error,
+          `a cap below N (${String(below / MiB)} MiB, ${pressure}) refuses too`,
+        ).toBeInstanceOf(MemoryAdmissionError);
+        expect(again.error).toMatchObject({ sqlState: "53200" });
+        if (again.error instanceof ReplayMemoryError) reach.reach("refusal is a lower bound");
+      }
+  }
+  // Reopens when it fits: at the smallest cap whose ordinary capacity holds the exact peak
+  // and at which the owner's fixed minimum is admitted, it opens (a replay refusal there
+  // would ask more than the open needs).
+  // Round 6: beside the case's competition too (a holder leaves, and a queued admission is
+  // served, once the replay waits): the fit holds what the open needs, not what it is lent.
+  // Round 7: unpressured and beside a queued admission whatever the case's competition.
+  for (const pressure of new Set<Pressure>([c.pressure, "none", "queued"]))
+    for (let capMiB = fitCap(exact + slack + REPLAY_PIN); ; capMiB++) {
+      const fit = await nativeOpen(h, capMiB, pressure, (release) => {
+        release();
+      });
+      await fit.settle();
+      if (fit.owner !== null) {
+        await fit.owner.close();
+        reach.reach("opened at the exact fit");
+        if (pressure === "queued") reach.reach("opened at the exact fit beside a queued admission");
+        break;
+      }
+      expect(
+        fit.error,
+        `${c.shape} at ${String(capMiB)} MiB (${pressure}) holds its exact peak (${String(exact)} B)`,
+      ).not.toBeInstanceOf(ReplayMemoryError);
+      // Below the owner's fixed minimum: the boot is refused before any replay.
+      expect(fit.error, "only the owner's fixed minimum").toBeInstanceOf(MemoryAdmissionError);
+      expect(capMiB, "the owner's minimum is admitted below 64 MiB").toBeLessThan(64);
+    }
+  if (reference !== null && torn !== null) {
+    // A torn prefix costs nothing to hold (#70 round 13 review, P1a; format/log-frame.ts:
+    // only a complete, validated transaction is committed): wherever the store before the
+    // transaction opens unpressured, the torn store opens. At the case's cap, and at the
+    // smallest cap that store opens at.
+    const before = (await exactPeak(forkStore(reference))).peak;
+    let smallest = fitCap(before + slack + REPLAY_PIN);
+    for (; ; smallest++) {
+      const opened = await nativeOpen(forkStore(reference), smallest, "none", (release) => {
+        release();
+      });
+      await opened.settle();
+      if (opened.owner !== null) {
+        await opened.owner.close();
+        break;
+      }
+      expect(smallest, "the store before the transaction opens below 64 MiB").toBeLessThan(64);
+    }
+    // A prefix of more frames (each up to 1 MiB) than half the smallest cap: held, it would
+    // not fit there beside the owner's minimum (round 13 refused 28 MiB of frames at 24 MiB).
+    if (tornFrames * 2 > smallest) reach.reach("torn prefix past half its smallest cap");
+    for (const capMiB of new Set([c.capMiB, smallest])) {
+      const before = await nativeOpen(forkStore(reference), capMiB, "none", (release) => {
+        release();
+      });
+      await before.settle();
+      if (before.owner === null) continue;
+      await before.owner.close();
+      const after = await nativeOpen(forkStore(torn), capMiB, "none", (release) => {
+        release();
+      });
+      await after.settle();
+      expect(
+        after.error,
+        `a torn prefix at ${String(capMiB)} MiB opens where the store before it does`,
+      ).toBeNull();
+      if (after.owner !== null) await after.owner.close();
+      reach.reach("torn tail opens where its committed state opens");
+    }
+  }
+  // The log as it was: a generous open finds every committed row.
+  await checkRows(h, model, full);
+  reach.reach("every committed row after");
+  if (REPLAY_ACTIVITY.fallbacks > exactSteps) reach.reach("a step charged exactly");
+  // Every refusal above was replay's own: none came from the open's typed fallback for a
+  // budget refusal that escaped replay (write/engine.ts ReplayMemoryError.fromEscaped).
+  expect(ReplayMemoryError.fallbacks, `${c.shape}: a budget refusal escaped replay`).toBe(
+    fallbacks,
+  );
+}
+
+/** The campaign's seeds, drawn once: each seed's histories run in three parts (`replayAdmissionSeed`). */
+const SEEDS = seedsFor("next-replay-admission", [0x70, 0x71]);
+/** How many test files the campaign is split across (replay-admission-generated-1..8.test.ts): three
+ * per seed slot (the first and second halves of its 64 drawn histories, then its corners), then two
+ * of pinned examples. */
+export const PARTS = 8;
+/** The drawn histories of one seed, split across `draws-1` and `draws-2`. */
+const DRAWS = 64;
+
+/** One part of a seed slot's histories: half of its `DRAWS` of every shape, or one of each of `CORNERS`. */
+export type SeedPart = "draws-1" | "draws-2" | "corners";
 
 /**
- * The second review of #70: two tails that fit were refused. One 14 MiB value replays into one
- * 16 MiB arena; it was charged twice the value (28 MiB) for the arena and refused at 32 MiB,
- * asking 31.9 MiB. Since #70 round 8 its decoded vector is charged too (held uncharged before),
- * and it is live beside the arena: it is refused at 38 MiB (33.9 MiB asked) and opens at 39 MiB.
- * A one-byte row after an 8 MiB value (a memtable full by bytes, its arena exactly full) was
- * charged a doubling of that arena, which only a row stored there makes, and refused at 28 MiB,
- * asking 28 MiB. Both open at those caps, within the cap less its reserve.
+ * Defines the pinned part `part` (7 or 8) of the campaign in the calling test file: its slot of the
+ * pinned examples, each a test of its own that asserts no reach; and, in part 8, the named tails.
+ * Parts 1 to 6 are `replayAdmissionSeed`.
  */
-for (const [name, c] of [
-  ["one 14 MiB value at a 39 MiB cap", { shape: "huge", large: true, capMiB: 39, valueMiB: 14 }],
-  [
-    "a one-byte row after a full memtable at a 28 MiB cap",
-    { shape: "afterFull", large: true, capMiB: 28 },
-  ],
-] as const)
-  it(`replays ${name}`, async () => {
+export function replayAdmissionPart(part: 7 | 8): void {
+  beforeEach(() => running, 1_800_000);
+  afterEach(settlePrevious);
+  pinnedTails(part - 6);
+  if (part === PARTS) namedTails();
+}
+
+/**
+ * Defines part `which` of seed slot `slot`'s histories in the calling test file, counted in `reach`:
+ * the test file's record of its split campaign (testing/reach-union.ts), whose `*.reach.test.ts`
+ * file asserts the slot's reach over its three parts' drawn histories alone. A seed's histories were
+ * one test (#70 round 14) until it took 1,877 s on a loaded host against its 1,800 s timeout, and its
+ * 64 draws alone 1,304 s beside two other campaign files; split, the parts are the same histories.
+ * Both halves of the draws run the same property (same seed and run count, so a failure's path
+ * replays as before) and each replays only its own runs: fast-check draws every run's case from the
+ * seed's one stream, so skipping a run's work changes no other run's case.
+ */
+export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach): void {
+  beforeEach(() => running, 1_800_000);
+  afterEach(settlePrevious);
+  for (const seed of SEEDS.filter((_, i) => i % 2 === slot - 1))
+    it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which})`, async ({
+      signal,
+    }) => {
+      // Each corner its own seed, derived from the seed's: the same seed would draw every
+      // corner's other dimensions alike (all, say, a crash at 27 MiB with no competition). A hash,
+      // not `seed + 1 + i`, so no corner shares a stream with another seed's corners or draws.
+      const draws: Array<[fc.Arbitrary<Case>, number, number]> =
+        which === "corners"
+          ? CORNERS.map((corner, i): [fc.Arbitrary<Case>, number, number] => [
+              cornerArb(corner),
+              1,
+              (Math.imul(seed, 0x9e3779b1) + 1 + i) | 0,
+            ])
+          : [[caseArb, DRAWS, seed]];
+      const [from, to] =
+        which === "draws-1" ? [0, DRAWS / 2] : which === "draws-2" ? [DRAWS / 2, DRAWS] : [0, 1];
+      for (const [arbitrary, numRuns, runSeed] of draws) {
+        let run = 0;
+        const property = fc.assert(
+          fc.asyncProperty(arbitrary, async (c) => {
+            const mine = run >= from && run < to;
+            run += 1;
+            if (mine) await replayCase(c, reach, signal);
+          }),
+          { seed: runSeed, numRuns, endOnFailure: true },
+        );
+        running = property.catch(() => undefined);
+        await property;
+      }
+      // 32 histories, or the corners, each opened at several caps: round 12's tails (a delete of
+      // 524,288 durable rows, several wide values a step) took a seed past 900 s at load 45.
+    }, 1_800_000);
+}
+
+/** Slot `slot` (1 or 2) of the pinned examples: the reviews' reproducers, each a test of its own. */
+function pinnedTails(slot: number): void {
+  EXAMPLES.forEach(([c], i) => {
+    if (i % 2 !== slot - 1) return;
+    it(`replays pinned crash tail ${String(i)} (${c.shape})`, async ({ signal }) => {
+      const reach = createReach("replay admission (pinned)", REPLAY_ADMISSION_REACH);
+      await replayCase(c, reach, signal);
+    }, 900_000);
+  });
+}
+
+/** Tails pinned with their own checks (the reviews' reproducers). */
+function namedTails(): void {
+  /**
+   * A replay that fits is not refused (review of #70, P1/P3). One 9 MiB value replays into one
+   * 16 MiB arena (a single row resizes its arena once: write/columns.ts `#putBytes`), and recovery
+   * keeps only the log appender's header of the commit window. It was refused at 28 MiB, asking
+   * 27.9 MiB (a 1-row step charged a doubling overlap it never makes) or 27.8 MiB (the whole 6 MiB
+   * commit window held through recovery). Since #70 round 8 replay also charges the value's copies
+   * (its logged frames, their concatenation, its decoded vector), which it held uncharged: the
+   * decoded value and its arena are live at once, so it needs about 29 MiB (refused at 33 MiB, with
+   * 28.9 MiB asked) and opens at 34 MiB.
+   */
+  it("replays one 9 MiB value at a 34 MiB cap", async () => {
+    // writeTail records its shape; this pinned case asserts no reach.
     const reach = createReach("replay admission (pinned)", REPLAY_ADMISSION_REACH);
     reach.beginHistory();
-    const { h, model } = await writeTail({ ...c, pressure: "none", outcome: "complete" }, reach);
-    const opened = await nativeOpen(h, c.capMiB, "none", (release) => {
+    const { h, model } = await writeTail(
+      { shape: "wide", large: true, capMiB: 34, pressure: "none", outcome: "complete" },
+      reach,
+    );
+    const opened = await nativeOpen(h, 34, "none", (release) => {
       release();
     });
     expect(opened.error, "the open completes").toBeNull();
@@ -2115,183 +2482,218 @@ for (const [name, c] of [
     await checkRows(h, model);
   }, 120_000);
 
-/**
- * The open's signal reaches the open's own metadata waits (#70 round 4 review, P2): the write
- * owner's metadata minimum (`#prepareMinimum`), `#load`'s metadata retries, `#rememberIndex` and
- * the replay's column mappings. Before, they waited on the metadata budget's own growth, which no
- * signal ends: an open aborted while its minimum waited for a temporary reader rejected only when
- * the reader left (1.5 s here). A reader holding every free byte makes the open's minimum wait;
- * the open is aborted at once and must reject before the reader leaves.
- */
-it("cancels an open whose metadata minimum waits, through the open's signal", async () => {
-  const h = new Harness("relaxed", "sim", 2);
-  const path = await h.open();
-  let t = 0;
-  await autocommit(path, async (s) => {
-    t =
-      (
-        await s.changeCatalog({
-          kind: "createTable",
-          table: tableInput("m", [column("id", INT, false)]),
-        })
-      ).id ?? 0;
-  });
-  await autocommit(path, (s) => s.table(t).insert(batch(ints([1])), null));
-  await h.close();
-  let reader: Grant | null = null;
-  const controller = new AbortController();
-  const events: string[] = [];
-  let backstop: ReturnType<typeof setTimeout> | undefined;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
-  const admitGroup = Governor.prototype.admitGroup;
-  const admitting = vi.spyOn(Governor.prototype, "admitGroup").mockImplementation(function (
-    this: Governor,
-    options,
-  ) {
-    if (options.label === `${GROWTH} metadata` && reader !== null) {
-      events.push("metadata growth waits");
-      queueMicrotask(() => {
-        controller.abort(new Error("open cancelled"));
-        // Backstop: an open that ignores its signal waits for this reader to leave.
-        backstop = setTimeout(() => {
-          events.push("reader leaves");
-          reader?.close();
-          reader = null;
-        }, 1500);
+  /**
+   * The second review of #70: two tails that fit were refused. One 14 MiB value replays into one
+   * 16 MiB arena; it was charged twice the value (28 MiB) for the arena and refused at 32 MiB,
+   * asking 31.9 MiB. Since #70 round 8 its decoded vector is charged too (held uncharged before),
+   * and it is live beside the arena: it is refused at 38 MiB (33.9 MiB asked) and opens at 39 MiB.
+   * A one-byte row after an 8 MiB value (a memtable full by bytes, its arena exactly full) was
+   * charged a doubling of that arena, which only a row stored there makes, and refused at 28 MiB,
+   * asking 28 MiB. Both open at those caps, within the cap less its reserve.
+   */
+  for (const [name, c] of [
+    ["one 14 MiB value at a 39 MiB cap", { shape: "huge", large: true, capMiB: 39, valueMiB: 14 }],
+    [
+      "a one-byte row after a full memtable at a 28 MiB cap",
+      { shape: "afterFull", large: true, capMiB: 28 },
+    ],
+  ] as const)
+    it(`replays ${name}`, async () => {
+      const reach = createReach("replay admission (pinned)", REPLAY_ADMISSION_REACH);
+      reach.beginHistory();
+      const { h, model } = await writeTail({ ...c, pressure: "none", outcome: "complete" }, reach);
+      const opened = await nativeOpen(h, c.capMiB, "none", (release) => {
+        release();
       });
-    }
-    return admitGroup.call(this, options);
-  });
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
-  const prepare = WriteCredits.prototype.prepareMetadata;
-  let first = true;
-  const preparing = vi
-    .spyOn(WriteCredits.prototype, "prepareMetadata")
-    .mockImplementation(function (this: WriteCredits, bytes, ...rest) {
-      if (!first) return prepare.call(this, bytes, ...rest);
-      first = false;
-      // The minimum's first preparation: a temporary reader takes every free byte, and the
-      // minimum asks 12 MiB, so its growth must wait for the reader.
-      const governor = this.governor;
-      reader = governor.tryAdmit({
-        label: "temporary reader",
-        minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
-        spillable: false,
-      });
-      return prepare.call(this, 12 * MiB, ...rest);
-    });
-  let error: unknown = null;
-  try {
-    const owner = await openNativeOwner({
-      backend: h.backend,
-      memoryLimitBytes: 64 * MiB,
-      signal: controller.signal,
-    });
-    await owner.close();
-  } catch (caught) {
-    error = caught;
-    events.push("rejected");
-  } finally {
-    admitting.mockRestore();
-    preparing.mockRestore();
-    clearTimeout(backstop);
-    (reader as Grant | null)?.close();
-  }
-  expect(error, "the aborted open rejects").toBeInstanceOf(Error);
-  expect((error as Error).message).toBe("open cancelled");
-  expect(events, "it rejects while the reader still holds its room").toEqual([
-    "metadata growth waits",
-    "rejected",
-  ]);
-}, 60_000);
+      expect(opened.error, "the open completes").toBeNull();
+      const owner = need(opened.owner);
+      expect(owner.governor.peakBytes).toBeLessThanOrEqual(
+        owner.governor.capBytes - owner.governor.reserveBytes,
+      );
+      await opened.settle();
+      await owner.close();
+      await checkRows(h, model);
+    }, 120_000);
 
-/**
- * A metadata wait inside replay ends with the open's signal too (#70 round 5 review, P3): the
- * state pin a replay step prepays (`#replayStep`'s `prepareMetadata`) waits for a temporary
- * reader holding every free byte; the open is aborted at once and must reject before the reader
- * leaves.
- */
-it("cancels an open whose replay step's metadata waits, through the open's signal", async () => {
-  const h = new Harness("relaxed", "sim", 2, undefined, {
-    beforeFlushPublish: () => new Promise<never>(() => undefined),
-    logRecycleBytes: 1 << 30,
-    merges: { mode: "off" },
-  });
-  const path = await h.open();
-  let t = 0;
-  await autocommit(path, async (s) => {
-    t =
-      (
-        await s.changeCatalog({
-          kind: "createTable",
-          table: tableInput("m", [column("id", INT, false)]),
-        })
-      ).id ?? 0;
-  });
-  await autocommit(path, (s) => s.table(t).insert(batch(ints([1])), null));
-  await h.abandon();
-  let reader: Grant | null = null;
-  const controller = new AbortController();
-  const events: string[] = [];
-  let backstop: ReturnType<typeof setTimeout> | undefined;
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
-  const admitGroup = Governor.prototype.admitGroup;
-  const admitting = vi.spyOn(Governor.prototype, "admitGroup").mockImplementation(function (
-    this: Governor,
-    options,
-  ) {
-    if (options.label === `${GROWTH} metadata` && reader !== null) {
-      events.push("metadata growth waits");
-      queueMicrotask(() => {
-        controller.abort(new Error("open cancelled"));
-        backstop = setTimeout(() => {
-          events.push("reader leaves");
-          reader?.close();
-          reader = null;
-        }, 1500);
+  /**
+   * The open's signal reaches the open's own metadata waits (#70 round 4 review, P2): the write
+   * owner's metadata minimum (`#prepareMinimum`), `#load`'s metadata retries, `#rememberIndex` and
+   * the replay's column mappings. Before, they waited on the metadata budget's own growth, which no
+   * signal ends: an open aborted while its minimum waited for a temporary reader rejected only when
+   * the reader left (1.5 s here). A reader holding every free byte makes the open's minimum wait;
+   * the open is aborted at once and must reject before the reader leaves.
+   */
+  it("cancels an open whose metadata minimum waits, through the open's signal", async () => {
+    const h = new Harness("relaxed", "sim", 2);
+    const path = await h.open();
+    let t = 0;
+    await autocommit(path, async (s) => {
+      t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("m", [column("id", INT, false)]),
+          })
+        ).id ?? 0;
+    });
+    await autocommit(path, (s) => s.table(t).insert(batch(ints([1])), null));
+    await h.close();
+    let reader: Grant | null = null;
+    const controller = new AbortController();
+    const events: string[] = [];
+    let backstop: ReturnType<typeof setTimeout> | undefined;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+    const admitGroup = Governor.prototype.admitGroup;
+    const admitting = vi.spyOn(Governor.prototype, "admitGroup").mockImplementation(function (
+      this: Governor,
+      options,
+    ) {
+      if (options.label === `${GROWTH} metadata` && reader !== null) {
+        events.push("metadata growth waits");
+        queueMicrotask(() => {
+          controller.abort(new Error("open cancelled"));
+          // Backstop: an open that ignores its signal waits for this reader to leave.
+          backstop = setTimeout(() => {
+            events.push("reader leaves");
+            reader?.close();
+            reader = null;
+          }, 1500);
+        });
+      }
+      return admitGroup.call(this, options);
+    });
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+    const prepare = WriteCredits.prototype.prepareMetadata;
+    let first = true;
+    const preparing = vi
+      .spyOn(WriteCredits.prototype, "prepareMetadata")
+      .mockImplementation(function (this: WriteCredits, bytes, signal, progress, holdings) {
+        if (!first) return prepare.call(this, bytes, signal, progress, holdings);
+        first = false;
+        // The minimum's first preparation: a temporary reader takes every free byte, and the
+        // minimum asks 12 MiB, so its growth must wait for the reader.
+        const governor = this.governor;
+        reader = governor.tryAdmit({
+          label: "temporary reader",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        return prepare.call(this, 12 * MiB, signal, progress, holdings);
       });
+    let error: unknown = null;
+    try {
+      const owner = await openNativeOwner({
+        backend: h.backend,
+        memoryLimitBytes: 64 * MiB,
+        signal: controller.signal,
+      });
+      await owner.close();
+    } catch (caught) {
+      error = caught;
+      events.push("rejected");
+    } finally {
+      admitting.mockRestore();
+      preparing.mockRestore();
+      clearTimeout(backstop);
+      (reader as Grant | null)?.close();
     }
-    return admitGroup.call(this, options);
-  });
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
-  const prepare = WriteCredits.prototype.prepareMetadata;
-  let armed = true;
-  const preparing = vi
-    .spyOn(WriteCredits.prototype, "prepareMetadata")
-    .mockImplementation(function (this: WriteCredits, bytes, ...rest) {
-      // A replay step's prepaid pin: a reader takes every free byte, and it asks 12 MiB.
-      if (!armed || bytes !== REPLAY_PIN) return prepare.call(this, bytes, ...rest);
-      armed = false;
-      const governor = this.governor;
-      reader = governor.tryAdmit({
-        label: "temporary reader",
-        minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
-        spillable: false,
+    expect(error, "the aborted open rejects").toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("open cancelled");
+    expect(events, "it rejects while the reader still holds its room").toEqual([
+      "metadata growth waits",
+      "rejected",
+    ]);
+  }, 60_000);
+
+  /**
+   * A metadata wait inside replay ends with the open's signal too (#70 round 5 review, P3): the
+   * state pin a replay step prepays (`#replayStep`'s `prepareMetadata`) waits for a temporary
+   * reader holding every free byte; the open is aborted at once and must reject before the reader
+   * leaves.
+   */
+  it("cancels an open whose replay step's metadata waits, through the open's signal", async () => {
+    const h = new Harness("relaxed", "sim", 2, undefined, {
+      beforeFlushPublish: () => new Promise<never>(() => undefined),
+      logRecycleBytes: 1 << 30,
+      merges: { mode: "off" },
+    });
+    const path = await h.open();
+    let t = 0;
+    await autocommit(path, async (s) => {
+      t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("m", [column("id", INT, false)]),
+          })
+        ).id ?? 0;
+    });
+    await autocommit(path, (s) => s.table(t).insert(batch(ints([1])), null));
+    await h.abandon();
+    let reader: Grant | null = null;
+    const controller = new AbortController();
+    const events: string[] = [];
+    let backstop: ReturnType<typeof setTimeout> | undefined;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+    const admitGroup = Governor.prototype.admitGroup;
+    const admitting = vi.spyOn(Governor.prototype, "admitGroup").mockImplementation(function (
+      this: Governor,
+      options,
+    ) {
+      if (options.label === `${GROWTH} metadata` && reader !== null) {
+        events.push("metadata growth waits");
+        queueMicrotask(() => {
+          controller.abort(new Error("open cancelled"));
+          backstop = setTimeout(() => {
+            events.push("reader leaves");
+            reader?.close();
+            reader = null;
+          }, 1500);
+        });
+      }
+      return admitGroup.call(this, options);
+    });
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+    const prepare = WriteCredits.prototype.prepareMetadata;
+    let armed = true;
+    const preparing = vi
+      .spyOn(WriteCredits.prototype, "prepareMetadata")
+      .mockImplementation(function (this: WriteCredits, bytes, signal, progress, holdings) {
+        // A replay step's prepaid pin: a reader takes every free byte, and it asks 12 MiB.
+        if (!armed || bytes !== REPLAY_PIN)
+          return prepare.call(this, bytes, signal, progress, holdings);
+        armed = false;
+        const governor = this.governor;
+        reader = governor.tryAdmit({
+          label: "temporary reader",
+          minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+          spillable: false,
+        });
+        return prepare.call(this, 12 * MiB, signal, progress, holdings);
       });
-      return prepare.call(this, 12 * MiB, ...rest);
-    });
-  let error: unknown = null;
-  try {
-    const owner = await openNativeOwner({
-      backend: h.backend,
-      memoryLimitBytes: 64 * MiB,
-      signal: controller.signal,
-    });
-    await owner.close();
-  } catch (caught) {
-    error = caught;
-    events.push("rejected");
-  } finally {
-    admitting.mockRestore();
-    preparing.mockRestore();
-    clearTimeout(backstop);
-    (reader as Grant | null)?.close();
-  }
-  expect(armed, "a replay step prepared its pin").toBe(false);
-  expect(error, "the aborted open rejects").toBeInstanceOf(Error);
-  expect((error as Error).message).toBe("open cancelled");
-  expect(events, "it rejects while the reader still holds its room").toEqual([
-    "metadata growth waits",
-    "rejected",
-  ]);
-}, 60_000);
+    let error: unknown = null;
+    try {
+      const owner = await openNativeOwner({
+        backend: h.backend,
+        memoryLimitBytes: 64 * MiB,
+        signal: controller.signal,
+      });
+      await owner.close();
+    } catch (caught) {
+      error = caught;
+      events.push("rejected");
+    } finally {
+      admitting.mockRestore();
+      preparing.mockRestore();
+      clearTimeout(backstop);
+      (reader as Grant | null)?.close();
+    }
+    expect(armed, "a replay step prepared its pin").toBe(false);
+    expect(error, "the aborted open rejects").toBeInstanceOf(Error);
+    expect((error as Error).message).toBe("open cancelled");
+    expect(events, "it rejects while the reader still holds its room").toEqual([
+      "metadata growth waits",
+      "rejected",
+    ]);
+  }, 60_000);
+}

@@ -114,6 +114,8 @@ export default tseslint.config(
       // Reads only repository sources (holder sites, the memory README) for the holder
       // inventory. Test only.
       "packages/core/src/next/testing/holder-inventory.test.ts",
+      // Reads the docs pages whose memory sizes it checks against the sizing module.
+      "packages/core/src/next/write/step-charge-docs.test.ts",
       // Exact native byte oracle in a Node-only pool test; no production module imports it.
       "packages/core/src/next/storage/one-pass-pool.test.ts",
       // Node-only source inventory; no browser or production module imports this fixture.

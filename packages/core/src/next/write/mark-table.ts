@@ -13,27 +13,15 @@
  */
 import { MemtableMemoryError, type Charge } from "./bytes.js";
 import { residentChanged } from "./resident-epoch.js";
+import {
+  MARK_TABLE_BYTES,
+  markArrayBytes as arrayBytes,
+  markQuote,
+  markSlotsFor as slotsFor,
+} from "./step-charge.js";
 
-/** Bytes per slot: a position and a seq, both float64. */
-export const MARK_SLOT_BYTES = 16;
-/** One slot array's fixed cost beside its slots: the typed array, its buffer and backing store. */
-export const MARK_ARRAY_BYTES = 256;
-/** The table object while it holds marks, and its entry in a map of tables (`GroupDeletes`). */
-export const MARK_TABLE_BYTES = 128;
-const MIN_SLOTS = 8;
 const EMPTY = -1;
 const GONE = -2;
-
-/** Slots a table of `size` live marks takes at its load limit (three quarters). */
-function slotsFor(size: number): number {
-  let slots = MIN_SLOTS;
-  while (size * 4 > slots * 3) slots *= 2;
-  return slots;
-}
-
-function arrayBytes(slots: number): number {
-  return MARK_ARRAY_BYTES + slots * MARK_SLOT_BYTES;
-}
 
 export class MarkTable {
   readonly #charge: Charge;
@@ -78,29 +66,17 @@ export class MarkTable {
    * grown in one step resize one at a time, so their peak is Σ `net` plus the largest `copied`.
    */
   static quote(table: MarkTable | undefined, added: number): { net: number; copied: number } {
-    if (added <= 0) return { net: 0, copied: 0 };
-    const data = table === undefined ? null : table.#data;
-    let slots = data === null ? 0 : data.length / 2;
-    let size = table === undefined ? 0 : table.#size;
-    let used = size + (table === undefined ? 0 : table.#gone);
-    const start = table === undefined ? 0 : table.#bytes;
-    let bytes = start;
-    let old = 0;
-    while (added > 0) {
-      const room = Math.floor((slots * 3) / 4) - used;
-      if (slots > 0 && room >= added) break;
-      if (slots > 0 && room > 0) {
-        size += room;
-        added -= room;
-      }
-      // The next insert resizes: the new array is charged before the old one goes.
-      const next = slotsFor(size + 1);
-      old = slots === 0 ? 0 : arrayBytes(slots);
-      bytes = bytes - old + arrayBytes(next) + (slots === 0 && size === 0 ? MARK_TABLE_BYTES : 0);
-      slots = next;
-      used = size;
-    }
-    return { net: bytes - start, copied: old };
+    if (table === undefined) return markQuote(undefined, added);
+    const data = table.#data;
+    return markQuote(
+      {
+        slots: data === null ? 0 : data.length / 2,
+        size: table.#size,
+        gone: table.#gone,
+        bytes: table.#bytes,
+      },
+      added,
+    );
   }
 
   /**
