@@ -668,9 +668,14 @@ function writeBits(writer: ByteSink, validity: Uint32Array, from: number, count:
   }
 }
 
-/** Decodes native storage with its existing corruption-error identity. */
-export function decodeColumn(bytes: Uint8Array, type: PhysicalType): FlatVector {
-  return decodeColumnBytes(bytes, type, ByteReader, StoreCorruptionError);
+/** Decodes native storage with its existing corruption-error identity (`shareValues`: a varlen
+ * column's values are a view of `bytes`, `decodeColumnBytes`). */
+export function decodeColumn(
+  bytes: Uint8Array,
+  type: PhysicalType,
+  shareValues = false,
+): FlatVector {
+  return decodeColumnBytes(bytes, type, ByteReader, StoreCorruptionError, shareValues);
 }
 
 /** A NUMERIC whose digits, read as one integer, pass 128 bits (2^127 − 1: 39 digits) has no stored

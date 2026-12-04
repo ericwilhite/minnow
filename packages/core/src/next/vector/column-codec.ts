@@ -35,12 +35,17 @@ function readFlag(reader: ColumnReader, Corruption: FormatErrorType): boolean {
   return value === 1;
 }
 
-/** Decodes an encoded column into a fresh flat vector of `type`. */
+/**
+ * Decodes an encoded column into a fresh flat vector of `type`. With `shareValues`, a varlen
+ * column's value bytes are a view of `bytes` instead of a copy, so the vector keeps `bytes`
+ * alive: only a caller whose consumers copy the values out and keep no view may ask for it.
+ */
 export function decodeColumnBytes(
   bytes: Uint8Array,
   type: PhysicalType,
   Reader: new (bytes: Uint8Array) => ColumnReader,
   Corruption: FormatErrorType,
+  shareValues = false,
 ): FlatVector {
   requireHeader("column", bytes, Corruption);
   const reader = new Reader(bytes);
@@ -108,7 +113,8 @@ export function decodeColumnBytes(
     }
     case "varlen": {
       const relative = new Int32Array(reader.raw((count + 1) * 4).slice().buffer);
-      const values = reader.raw(relative[count] ?? 0).slice();
+      const raw = reader.raw(relative[count] ?? 0);
+      const values = shareValues ? raw : raw.slice();
       data = { layout, bytes: values, offsets: relative };
       break;
     }
