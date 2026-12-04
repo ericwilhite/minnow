@@ -143,6 +143,9 @@ export async function openNext(
     async query(sql) {
       return nextResultView(await db.query(sql));
     },
+    async *exportViews(sql) {
+      for await (const frame of db.cursor(sql)) yield nextResultView(frame);
+    },
     async exportAll(sql, wide) {
       const batches = async function* () {
         for await (const frame of db.cursor(sql)) yield nextResultView(frame);

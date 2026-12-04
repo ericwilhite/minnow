@@ -49,42 +49,37 @@ export interface OpenResult {
 }
 
 export interface QueryRequest {
-  readonly id?: string;
   readonly sql: string;
   readonly ordered: boolean;
   readonly kind?: "export";
-  readonly check?: "generated" | "count";
-  /** For a generated scan or export check: the wide table the rows came from. */
-  readonly wide?: { readonly columns: 200 | 500; readonly rows: number };
+  readonly check?: "count";
   readonly reps: number;
   /** Digest the first run's result (outside its timer). */
   readonly digest: boolean;
-  /** Retain the actual worker reply from every timed sample for the host judge. */
-  readonly sampleEvidence?: "cold" | "warm";
-  /** Capture DuckDB's exact SUM(n04) and COUNT(n04) to verify its floating AVG against NUMERIC. */
-  readonly numericAverageInputs?: boolean;
   readonly timeoutMs: number;
 }
 
 export interface QueryAnswer {
   readonly rows?: number;
   readonly columns?: number;
-  readonly names?: readonly string[];
-  readonly kinds?: import("./page/canonical.ts").ResultDigest["kinds"];
-  readonly types?: import("./page/canonical.ts").ResultDigest["types"];
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
-  /** Large verified results are read in chunks by the driver, not in one DevTools message. */
-  readonly canonicalChunks?: number;
-  readonly verified?: "export" | "generated";
-  readonly numericAverageInputs?: readonly [sum: string, count: string];
 }
 
 export interface QueryResult extends QueryAnswer {
   readonly times: number[];
-  readonly sampleRows?: readonly number[];
-  readonly sampleAnswers?: readonly QueryAnswer[];
 }
+
+/** One measured rebuild reply. Its rows are pulled in bounded chunks after the engine timer. */
+export interface MeasuredSample {
+  readonly timeMs: number;
+  /** Cursor samples report their count only after draining. */
+  readonly rows: number | null;
+  readonly fields: ReadonlyArray<{ readonly name: string; readonly type: string }>;
+}
+
+/** Int64/HUGEINT and exact decimals travel as text, never through Number. */
+export type MeasuredValue = string | number | boolean | null;
 
 export interface LoadResult {
   readonly genMs: number;

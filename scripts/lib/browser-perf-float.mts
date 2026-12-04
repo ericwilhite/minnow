@@ -22,18 +22,36 @@ const reductions: Readonly<Record<string, readonly [keys: string, values: readon
       ],
     ],
     agg_highcard_text: highCardinality,
+    agg_highcard_int: ["i02", [["s", "f01"]]],
     spill_group_1m: highCardinality,
     join_star_3dims: ["a.tier AS tier_a, b.tier AS tier_b, c.label AS label_c", [["s", "e.f00"]]],
     join_fact_fact_int: ["", [["s", "b.f01"]]],
     join_fact_fact_text: ["", joins],
     spill_hash_join_text: ["", joins],
+    S_q3: [
+      "status",
+      [
+        ["revenue", "total"],
+        ["avg_order", "total", "avg"],
+      ],
+    ],
+    S_q4: ["c.customer_id, c.segment", [["revenue", "p.captured_amount"]]],
     S_q5: ["p.category", [["net_revenue", "i.quantity * i.unit_price * (1 - i.discount_pct)"]]],
     S_q7: [
       "p.category AS category, i.product_id AS product_id",
       [["revenue", "i.quantity * i.unit_price"]],
     ],
+    S_q8: ["cohort_month", [["revenue", "revenue"]]],
+    S_q9: ["region, segment", [["revenue", "revenue"]]],
     S_q11: ["j.name", [["tax_collected", "t.tax_amount"]]],
-    S_q15: ["o.status", [["taxes", "COALESCE(t.amount, 0)"]]],
+    S_q14: ["kind, status", [["amount", "amount"]]],
+    S_q15: [
+      "o.status",
+      [
+        ["discounts", "COALESCE(d.amount, 0)"],
+        ["taxes", "COALESCE(t.amount, 0)"],
+      ],
+    ],
     S_fact_fact: ["o.status", [["revenue", "i.quantity * i.unit_price"]]],
   };
 
@@ -48,8 +66,6 @@ export interface FloatCompanion {
 const keyNames = (keys: string) =>
   keys === "" ? [] : keys.split(", ").map((key) => key.replace(/^.*(?: AS |\.)/, ""));
 
-// The rebuild does not yet expose abs(float8). This is the same absolute value for the
-// workload's finite operands (the sign of zero does not affect SUM).
 const abs = (operand: string) =>
   `CASE WHEN (${operand}) < 0 THEN -(${operand}) ELSE (${operand}) END`;
 

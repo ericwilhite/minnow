@@ -11,6 +11,49 @@ import {
 import { calibrate, evaluate, parseBrowserPerfBaseline } from "./lib/browser-perf-baseline.mts";
 import { seedsFor } from "../packages/core/src/testing/seeds.js";
 import { createReach, BROWSER_WORKLOAD_REACH } from "../packages/core/src/testing/reach.js";
+import { openPostgresReference, readPostgresAnswer } from "./browser-perf/postgres-reference.mts";
+
+it("reads PostgreSQL's exact text, typmod and order across cursor batches", async () => {
+  const pg = await openPostgresReference("S01");
+  try {
+    let next = 4100;
+    let batches = 0;
+    await readPostgresAnswer(
+      pg,
+      `SELECT order_id, 9007199254740993::bigint AS large, 1.200::numeric(12,3) AS scaled,
+              1.20000::numeric AS expression, NULL::text AS missing, ''::text AS empty
+       FROM orders WHERE order_id <= 4100 ORDER BY order_id DESC`,
+      (fields) => {
+        expect(fields.map(({ name, type }) => [name, type])).toEqual([
+          ["order_id", "integer"],
+          ["large", "bigint"],
+          ["scaled", "numeric(12,3)"],
+          ["expression", "numeric"],
+          ["missing", "text"],
+          ["empty", "text"],
+        ]);
+      },
+      (rows) => {
+        batches++;
+        expect(rows).toEqual(
+          Array.from({ length: rows.length }, () => [
+            String(next--),
+            "9007199254740993",
+            "1.200",
+            "1.20000",
+            null,
+            "",
+          ]),
+        );
+      },
+    );
+    expect(next).toBe(0);
+    expect(batches).toBeGreaterThan(1);
+  } finally {
+    await pg.close();
+  }
+  await expect(openPostgresReference("W5M")).rejects.toThrow(/not qualified/);
+}, 30_000);
 
 for (const seed of seedsFor("browser-perf-workload", [47140, 47141]))
   it(`refuses changed SQL, dataset and scale before ratio comparison seed ${seed}`, () => {

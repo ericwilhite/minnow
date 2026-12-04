@@ -5,7 +5,7 @@
 # judges ratios against a competitor measured in the same run, confirms a flagged cell in a fresh
 # browser before failing, and never blocks a merge: a shared runner measures itself as much as the
 # code. Unlike the Node gate it also fails at once when a Minnow store will not reopen after a
-# failed cell, or when Minnow's answer differs from the competitor's.
+# failed cell, or when an answer fails the suite's correctness check.
 #
 # Shared ubuntu workers observe R6 and enforce structural invariants, not absolute latency.
 # R6 acceptance remains NOT ACCEPTED (release-blocking for 1.0) until a qualified quiet runner
@@ -28,10 +28,10 @@ on:
         type: choice
         options: [all, legacy, next-opfs, next-idb]
       scale:
-        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), or all"
+        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (W50K, S01), or all"
         default: default
         type: choice
-        options: [default, large, all]
+        options: [default, large, smoke, all]
       recalibrate:
         description: "Hosted calibration only: S_q7 cites the 4e7b6a0c NUMERIC ROUND correction; cells records the cells named below"
         default: none
@@ -50,8 +50,61 @@ permissions:
   contents: read
 
 jobs:
+  reference:
+    name: PostgreSQL reference (${{ matrix.scale }})
+    if: github.event_name == 'schedule' || inputs.minnow != 'legacy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        scale: [S01, W50K]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Measure hosted reference scratch capacity
+        if: matrix.scale == 'W50K'
+        shell: bash
+        run: |
+          df -B1 "$RUNNER_TEMP"
+          # Share the measurement before attempting the still-unqualified W5M generation.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -B1 "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - name: Compute exact reference key
+        id: key
+        env:
+          DATASET: ${{ matrix.scale }}
+        run: |
+          key=$(npx vite-node scripts/browser-perf-reference.mts "$DATASET" --key)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: pg-reference
+          key: browser-perf-reference-${{ runner.os }}-${{ steps.key.outputs.key }}
+      - name: Generate reference with PostgreSQL 18
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          DATASET: ${{ matrix.scale }}
+        run: npx vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference
+      - name: Verify the reference bundle before upload
+        env:
+          DATASET: ${{ matrix.scale }}
+        run: npx vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference --verify
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pg-reference-${{ matrix.scale }}
+          path: pg-reference/
+          if-no-files-found: error
+
   lane:
     name: Browser performance lane (${{ matrix.minnow }}, ${{ matrix.scale }})
+    needs: reference
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
     # Each variant on its own runner, with its own DuckDB and SQLite references measured there.
     strategy:
@@ -81,6 +134,12 @@ jobs:
           dd --version
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
+      - uses: actions/download-artifact@v5
+        if: matrix.minnow != 'legacy'
+        with:
+          pattern: pg-reference-*
+          merge-multiple: true
+          path: pg-reference
       - name: Run the lane
         # An explicit Bash shell enables pipefail, so tee cannot turn a failed lane into a green job.
         shell: bash
@@ -88,6 +147,7 @@ jobs:
           # On the runner's disk, never tmpfs; the lane refuses a memory filesystem. The `runner`
           # context is only available at step level.
           MINNOW_BROWSER_PERF_DIR: ${{ runner.temp }}/minnow-browser-perf
+          MINNOW_BROWSER_PERF_REFERENCE: ${{ github.workspace }}/pg-reference
           # Inputs reach the shell as variables, never as interpolated script text.
           SCALE: ${{ matrix.scale }}
           MINNOW: ${{ matrix.minnow }}
@@ -95,6 +155,7 @@ jobs:
           CELLS: ${{ inputs.cells || '' }}
           MEASURE_MARGIN: ${{ inputs.measure_margin || false }}
         run: |
+          if [[ "$SCALE" == smoke ]]; then SCALE=W50K,S01; fi
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
           if [[ "$MEASURE_MARGIN" == true ]]; then
             args+=(--measure-margin)

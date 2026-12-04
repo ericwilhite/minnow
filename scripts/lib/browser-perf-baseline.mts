@@ -328,7 +328,11 @@ export function evaluate(
   if (minnow.failure === "wrong-result" || isMismatch(minnow.check)) {
     add(
       "wrong-result",
-      `Minnow's result differs from ${observation.reference}'s (${String(minnow.check)})`,
+      observation.requireAnswer === true
+        ? referenceOutcome?.failure === "wrong-result"
+          ? `${observation.reference} failed the PostgreSQL reference check`
+          : "Minnow failed the PostgreSQL reference check"
+        : `Minnow's result differs from ${observation.reference}'s (${String(minnow.check)})`,
       true,
     );
   }

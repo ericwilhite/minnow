@@ -1,13 +1,17 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { GENERATOR_VERSION } from "./browser-perf/catalogue.ts";
 import type { LanePage } from "./lib/browser-perf-session.mts";
+import { referenceManifest, referenceSchema } from "./lib/browser-perf-reference-store.mts";
 
 const replies = vi.hoisted(() => ({
   engine: "",
   fault: "lost-page",
   injected: false,
+  sample: 0,
+  value: "1",
   trace: [] as string[],
 }));
 const s01: Record<string, number> = {
@@ -47,13 +51,13 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
           sql?: string;
           digest?: boolean;
           reps?: number;
-          sampleEvidence?: string;
           typedVerification?: boolean;
         },
       ) => {
         switch (method) {
           case "open":
             replies.engine = input.engine ?? "";
+            replies.sample = 0;
             replies.trace.push(`open:${replies.engine}${input.typedVerification ? ":replay" : ""}`);
             return { ok: true, openMs: 1, config: {} };
           case "close":
@@ -83,25 +87,32 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
             };
           case "settle":
             return { ok: true, observable: true, settledMs: 1 };
-          case "runQuery": {
-            replies.trace.push(`query:${String(input.reps)}:${String(input.digest)}`);
-            let count = input.reps ?? 1;
+          case "startMeasuredSample": {
+            const warm = replies.sample++ > 0;
             let time = 1;
-            let withheld = false;
+            replies.value = "1";
+            if (
+              input.sql?.includes("FROM payments") &&
+              warm &&
+              replies.fault === "shared-warm-drift"
+            ) {
+              replies.injected = true;
+              replies.value = "2";
+            }
             if (input.sql?.includes("FROM payments") && replies.engine === "minnow") {
               if (replies.fault === "lost-page") {
                 replies.injected = true;
                 throw new Error("candidate page closed before dispatch");
               }
-              if (replies.fault === "short-samples" && count > 1) {
+              if (replies.fault === "short-samples" && warm) {
                 replies.injected = true;
-                count = 1;
+                return { ok: true, rows: 0, timeMs: 1, fields: [] };
               }
-              if (replies.fault === "nonfinite-samples" && count > 1) {
+              if (replies.fault === "nonfinite-samples" && warm) {
                 replies.injected = true;
                 time = NaN;
               }
-              if (replies.fault === "lost-reply" && count > 1) {
+              if (replies.fault === "lost-reply" && warm) {
                 replies.injected = true;
                 return {
                   ok: false,
@@ -112,32 +123,27 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
                   },
                 };
               }
-              if (replies.fault === "missing-answer" && count > 1) {
+              if (replies.fault === "missing-answer" && warm) {
                 replies.injected = true;
-                withheld = true;
+                replies.value = "";
               }
             }
-            const answer = {
-              rows: 1,
-              columns: 1,
-              names: ["n"],
-              types: ["bigint"],
-              dump: [["n:1e0"]],
-            };
             return {
               ok: true,
-              times: Array.from({ length: count }, () => time),
-              ...(input.sampleEvidence === undefined
-                ? {}
-                : {
-                    sampleRows: Array.from({ length: count }, () => 1),
-                    sampleAnswers: Array.from({ length: count - Number(withheld) }, () => answer),
-                  }),
-              ...(input.digest === true || input.sampleEvidence !== undefined
-                ? { ...answer, hash: "mock-cold-digest" }
-                : {}),
+              rows: 1,
+              timeMs: time,
+              fields: [{ name: "n", type: "bigint" }],
             };
           }
+          case "takeMeasuredRows":
+            return { ok: true, rows: replies.value === "" ? [] : [[replies.value]] };
+          case "runQuery":
+            replies.trace.push(`query:${String(input.reps)}:${String(input.digest)}`);
+            return {
+              ok: true,
+              times: Array.from({ length: input.reps ?? 1 }, () => 1),
+              hash: "mock-cold-digest",
+            };
           default:
             throw new Error(`Unexpected page call: ${method}`);
         }
@@ -207,6 +213,7 @@ it.each([
   ["lost-reply", "--update"],
   ["lost-reply", "--measure-margin"],
   ["missing-answer", "--update"],
+  ["shared-warm-drift", "--update"],
   ["short-load", "--update"],
   ["short-cache", "--update"],
   ["short-dimension", "--update"],
@@ -222,6 +229,26 @@ it.each([
   const baseline = path.join(scratch, "baseline.json");
   const before = '{"schemaVersion":2,"targets":{},"profiles":{}}\n';
   writeFileSync(baseline, before);
+  const db = new DatabaseSync(path.join(scratch, "S01.sqlite"));
+  try {
+    db.exec(referenceSchema);
+    for (const query of ["S_semi", "S_anti"]) {
+      db.prepare("INSERT INTO queries VALUES (?, ?)").run(
+        query,
+        JSON.stringify({
+          fields: [{ name: "n", type: "bigint", oid: 20 }],
+          rows: 1,
+          storedRows: 1,
+          order: [],
+          identity: [0],
+        }),
+      );
+      db.prepare("INSERT INTO answers VALUES (?, 0, ?, ?)").run(query, '["1"]', '{"values":["1"]}');
+    }
+  } finally {
+    db.close();
+  }
+  writeFileSync(path.join(scratch, "S01.json"), JSON.stringify(referenceManifest(scratch, "S01")));
   if (fault === "short-cache") {
     writeFileSync(
       path.join(scratch, "datasets.json"),
@@ -236,6 +263,7 @@ it.each([
   }
   vi.stubEnv("MINNOW_BROWSER_PERF_BASELINE", baseline);
   vi.stubEnv("MINNOW_BROWSER_PERF_DIR", scratch);
+  vi.stubEnv("MINNOW_BROWSER_PERF_REFERENCE", scratch);
   vi.stubEnv("GITHUB_ACTIONS", "false");
   const oldArgs = process.argv;
   const oldExit = process.exitCode;
@@ -257,6 +285,10 @@ it.each([
     }
     if (fault === "short-cache")
       expect(log).toContain("cached copy failed verification (regions: count 16, expected 160)");
+    if (fault === "shared-warm-drift") {
+      expect(log).toMatch(/minnow\s+S01\/S_anti\s+FAIL wrong-result: warm 1:/);
+      expect(log).toMatch(/duckdb\s+S01\/S_anti\s+FAIL wrong-result: warm 1:/);
+    }
     if (fault === "ok") {
       expect(log).toContain("updated for 2 cell(s)");
       expect(readFileSync(baseline, "utf8")).not.toBe(before);

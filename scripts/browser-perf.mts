@@ -39,7 +39,6 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { PGlite } from "@electric-sql/pglite";
 import {
   NEXT_MEMORY_LIMIT_BYTES,
   SQLITE_ANALYTICS_DATASETS,
@@ -69,7 +68,7 @@ import {
   requireMeasuredCalibration,
 } from "./lib/browser-perf-workload.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
-import { compareAnalytics, type ResultCheck } from "./lib/browser-perf-comparison.mts";
+import { compareLegacyResults, type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import { formatMs, formatRatio, renderTable } from "./lib/browser-perf-results.mts";
 import {
@@ -134,17 +133,7 @@ const log = (line: string): void => {
   appendFileSync(logFile, `${line}\n`);
 };
 const emit = (record: LaneRecord | Record<string, unknown>): void => {
-  // Large canonical rows are comparison evidence, not report payload. Keep the SHA and schema.
-  const {
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
-    canonical: _canonical,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
-    companion: _companion,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
-    sampleAnswers: _samples,
-    ...report
-  } = record as Record<string, unknown>;
-  appendFileSync(jsonl, `${JSON.stringify(report)}\n`);
+  appendFileSync(jsonl, `${JSON.stringify(record)}\n`);
 };
 
 const baseline: BrowserPerfBaseline | undefined = existsSync(BASELINE_PATH)
@@ -282,63 +271,63 @@ function analyticsCellFor(cellId: string) {
   return analyticsCells(dataset).find((c) => c.id === cellId);
 }
 
-async function judge(
+function judge(
   records: readonly CellRecord[],
   profile: string,
   cells: Iterable<string> = selected,
-): Promise<Judged[]> {
+): Judged[] {
   const judged: Judged[] = [];
-  let pg: PGlite | undefined;
-  try {
-    for (const cell of cells) {
-      const minnow = findRecord(records, cell, "minnow");
-      if (
-        minnow === undefined ||
-        records.filter((r) => r.cell === cell && r.engine === "minnow").length !== 1
-      )
-        throw new Error(`${cell}: missing or ambiguous Minnow measurement`);
-      const ref = referenceFor(cell);
-      const reference = findRecord(records, ref.cell, ref.engine);
-      const others = records.filter(
-        (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
-      );
-      if (others.some((record) => record.failure?.stage === "transport"))
-        throw new Error(`${cell}: an optional engine lost its page or worker`);
-      const analytics = analyticsCellFor(cell);
-      let check: ResultCheck | undefined;
-      if (reference?.failure?.class === "wrong-result") check = "mismatch";
-      else if (analytics !== undefined && minnow.ok && reference?.ok === true)
-        check = await compareAnalytics(
-          analytics,
-          reference,
-          minnow,
-          minnowVariant,
-          () => (pg ??= new PGlite()),
-        );
-      const minnowOutcome = outcome(minnow) ?? { ok: false };
-      const referenceOutcome = outcome(reference);
-      const observation: CellObservation = {
-        cell,
-        workload: browserWorkload(cell, minnowVariant),
-        reference: ref.engine,
-        ...(analytics !== undefined && minnowVariant !== "legacy" ? { requireAnswer: true } : {}),
-        minnow: {
-          ...minnowOutcome,
-          ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
-          ...(check === undefined ? {} : { check }),
-        },
-        ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
-      };
-      const verdicts = update
-        ? []
-        : evaluate(
-            observation,
-            measureMargin ? undefined : baseline?.profiles[profile]?.cells[cell],
-          ).filter((verdict) => !measureMargin || verdict.kind !== "uncalibrated");
-      judged.push({ observation, minnow, reference, others, verdicts });
+  for (const cell of cells) {
+    const minnow = findRecord(records, cell, "minnow");
+    if (
+      minnow === undefined ||
+      records.filter((r) => r.cell === cell && r.engine === "minnow").length !== 1
+    )
+      throw new Error(`${cell}: missing or ambiguous Minnow measurement`);
+    const ref = referenceFor(cell);
+    const reference = findRecord(records, ref.cell, ref.engine);
+    const others = records.filter(
+      (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
+    );
+    if (others.some((record) => record.failure?.stage === "transport"))
+      throw new Error(`${cell}: an optional engine lost its page or worker`);
+    const analytics = analyticsCellFor(cell);
+    let check: ResultCheck | undefined;
+    if (reference?.failure?.class === "wrong-result") check = "mismatch";
+    else if (analytics !== undefined && minnow.ok && reference?.ok === true) {
+      if (minnowVariant === "legacy") {
+        check = compareLegacyResults(reference, minnow, analytics.query.ordered === true);
+      } else {
+        check = [minnow, reference].every(
+          ({ referenceDigests }) =>
+            referenceDigests?.length === warm + 1 &&
+            referenceDigests.every((hash) => /^[0-9a-f]{64}$/.test(hash)),
+        )
+          ? "match"
+          : "mismatch-unverifiable";
+      }
     }
-  } finally {
-    await pg?.close();
+    const minnowOutcome = outcome(minnow) ?? { ok: false };
+    const referenceOutcome = outcome(reference);
+    const observation: CellObservation = {
+      cell,
+      workload: browserWorkload(cell, minnowVariant),
+      reference: ref.engine,
+      ...(analytics !== undefined && minnowVariant !== "legacy" ? { requireAnswer: true } : {}),
+      minnow: {
+        ...minnowOutcome,
+        ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
+        ...(check === undefined ? {} : { check }),
+      },
+      ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
+    };
+    const verdicts = update
+      ? []
+      : evaluate(
+          observation,
+          measureMargin ? undefined : baseline?.profiles[profile]?.cells[cell],
+        ).filter((verdict) => !measureMargin || verdict.kind !== "uncalibrated");
+    judged.push({ observation, minnow, reference, others, verdicts });
   }
   return judged;
 }
@@ -555,7 +544,7 @@ async function main(): Promise<number> {
   });
   captured.push(...first);
   const firstMinutes = (Date.now() - started) / 60_000;
-  const judged = await judge(captured, profile);
+  const judged = judge(captured, profile);
   let verdicts = judged.flatMap((j) => j.verdicts);
 
   let confirmed: Verdict[] = verdicts.filter((v) => v.confirmable);
@@ -565,7 +554,7 @@ async function main(): Promise<number> {
       `\nConfirming ${String(flagged.size)} flagged cell(s) in a fresh browser: ${[...flagged].join(", ")}`,
     );
     const second = await withBrowser((browser) => runSuites(browser, "confirm", emit, flagged));
-    const secondJudged = await judge(second, profile, flagged);
+    const secondJudged = judge(second, profile, flagged);
     confirmed = confirmedFlags(
       verdicts,
       secondJudged.flatMap((j) => j.verdicts),

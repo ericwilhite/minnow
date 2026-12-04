@@ -1566,39 +1566,43 @@ npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 r
 - **Analytics**, against DuckDB-Wasm 1.32.0: the wide table (200 columns at 1M rows, 500 columns
   at 250k rows) and the commerce star schema from `apps/site/bench`, at the query families of
   scans, wide aggregation, joins, windows and sorts, plus three spill shapes under a 64 MiB and a
-  256 MiB cap. W5M and S5 (5M rows) are not in the local default; the weekly next-idb job
-  also runs them.
+  256 MiB cap. W5M and S5 (5M rows) are not in the local default. The weekly next-idb job
+  also requests them; it cannot pass without qualified references for them.
 
 Rebuild analytics check the actual worker reply for the cold run and every warm run. The timed
 DuckDB connection keeps its exact value encodings and sets spill caps in bytes. An untimed replay cannot
 replace a missing reply. The requested number of positive, finite timings must all have checked
-answers. Latency excludes answer comparison; exports subtract in-stream validation time so they
-can check the same stream without keeping all its rows. Rebuild renderer CPU and peak RSS include
-verification. The frozen 0.x workload keeps its original cold digest, warm timings and post-close
+answers. Latency excludes answer comparison; for an export, it sums the time spent advancing
+the cursor. Rebuild renderer peak RSS includes verification. Renderer CPU is not measured for
+exports, where pulling and checking one reply alternate. The frozen 0.x workload keeps its original cold digest, warm timings and post-close
 peak RSS measurement; it does not replay the query for verification. Peak renderer RSS is unavailable if the process cannot be identified, reset or read,
 or if Linux no longer reports its high-water mark.
 
-The rebuild comparison checks names, column count and each engine's SQL result types, including
-widths and modifiers. Arrow encodings do not determine SQL types. The frozen 0.x profile keeps its
-original digest and approximate dump comparison instead.
-Values compare exactly unless the query declares a different answer contract. Ordered results
-must be monotone and agree in sequence; unordered results compare as multisets. The policy does not change for large
-results. A matching SHA-256 digest alone cannot pass the check. `lookup_point_pk` checks the full
-row, including its key. `scan_first_page` declares a different answer contract: without an
-`ORDER BY`, any subset of 100 distinct rows (or all rows from a smaller table) is valid. Every
-returned row must match its generated values and schema exactly. The export checks the entire
-stream against the generator and requires every key exactly once.
+Every cold and warm rebuild analytics reply is checked independently against PostgreSQL 18.
+Minnow must match column names, SQL types, modifiers, decimal scale and values. DuckDB is a
+timing competitor, not a PostgreSQL implementation: its listed type pairs compare values in
+each engine's own types. Integers are exact even above 2⁵³; decimals compare exactly without
+requiring the same scale; a DATE can match only an exact UTC midnight; a DOUBLE compared with
+NUMERIC allows one binary64 step from the correctly rounded PostgreSQL value. Unlisted pairs
+fail. The frozen 0.x profile keeps its original digest and approximate dump comparison.
 
-Declared `float8` reductions allow only the difference explained by rounding in a different
-[aggregate input order](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES).
-Untimed companion queries on both engines use the same inputs and must agree on the count and,
-within its own summation bound, on the sum of absolute inputs. The check uses that agreed
-magnitude to bound each returned value against its group's companion scores. An average also
-accounts for its final division; a singleton must be exact. Window reductions account for the
-underlying frame bounds. The companions come from the engines under test: an identical defect in
-both companions may go undetected. Group keys, counts, undeclared values and SQL types still match
-exactly. When a declared float result determines order, only groups with overlapping verified
-intervals can exchange positions, including at a `LIMIT` cutoff.
+Only PostgreSQL supplies the input count and sum of absolute inputs used to bound `float8`
+reductions. The bound accounts for [aggregate input order](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES),
+the final division of an average and inherited window-frame error, where applicable. A singleton
+must be exact. The checker tests every ordered pair for an inversion outside its bounds and
+enforces exact secondary order for equal reference keys. At a `LIMIT` cutoff, it requires the
+rows that cannot exchange places within those bounds, and refuses keys beyond the stored margin.
+Unordered results match as multisets using a disk-backed index. The export and `lookup_point_pk`
+check every returned value, not just counts or keys. Only a parsed, unfiltered `SELECT * FROM
+events_wide LIMIT n` permits any distinct subset of generated rows. Large answers travel in
+chunks, and the report retains only each successful reply's digest, not its rows.
+
+The hosted workflow builds S01 and W50K references from public source in the same run, with an
+exact cache key for the generators, rendered SQL, PostgreSQL version and reference scripts.
+Missing, stale or corrupted evidence fails closed. Other rebuild scales cannot pass or calibrate
+until their references are qualified. For a local smoke run, generate both bundles with
+`npx vite-node scripts/browser-perf-reference.mts S01 <directory>` and the same command with
+`W50K`. Set `MINNOW_BROWSER_PERF_REFERENCE` to that directory and pass `--scale=S01,W50K`.
 
 On reopen, including cache hits, the lane counts every table against a checked-in manifest for
 that scale. Missing setup, reference measurements or worker answers fail the rebuild run.
@@ -1607,16 +1611,9 @@ measurements never update unrequested cells. `--measure-margin` never writes a b
 cannot be combined with `--update`. `--provisional` and `--final` are mutually exclusive and
 require `--update`. Unknown or malformed options, including bare `--only`, are errors.
 
-DuckDB returns DOUBLE for `AVG` of NUMERIC and for the star query's return rate. The rebuild's
-NUMERIC result must equal the PostgreSQL quotient from the exact inputs. DuckDB's NUMERIC AVG
-must be at most one representable binary64 step from that quotient rounded to binary64. The
-return rate checks DuckDB's DOUBLE division exactly.
-`AVG(integer)` in
-`scan_proj3_agg` and `agg_3dims_20aggs` returns DOUBLE on Minnow and DuckDB, unlike PostgreSQL's
-NUMERIC result. Those cells compare the two engines' floating-point results, not PostgreSQL types.
-For `S_q8`, the rebuild must return TIMESTAMP without time zone, as PostgreSQL does when
-`joined_at` is declared TIMESTAMP. DuckDB returns DATE. The two results must represent exactly
-the same month start in UTC.
+The rebuild currently fails the reference check for `AVG(integer)` in `scan_proj3_agg` and
+`agg_3dims_20aggs`, and for the NUMERIC modifiers of grouped `MIN` and `MAX` in
+`agg_numeric_grouped`. Those are engine errors, not differences the benchmark waives.
 
 **Minnow variants.** `--minnow` picks the Minnow the lane measures. The variants run the same SQL
 and use the same reference engines. `legacy` (the default) is the published 0.x
@@ -1926,12 +1923,13 @@ The worker gate uses 100 ms futex sleeps so the VM can process worker terminatio
 Every wake keeps the worker parked; it does not advance the storage call or change the kill point.
 This avoids an indefinite wait retaining WebKit's owner during teardown.
 
-**What each cell records** (one JSON line per engine per cell): the warm median and p95 over the
-requested sample count (at least five for calibration); the cold first run in a fresh worker after reopening the database; renderer RSS
-after open; peak renderer RSS (`/proc/<pid>/status` VmHWM, reset with `clear_refs` before the
-cell); renderer CPU time across all threads (`/proc/<pid>/stat`); available result evidence; and, when the
-cell fails, its failure class and message. Memory and CPU need Linux and are marked unavailable
-elsewhere.
+**What each cell records** (one JSON line per engine per cell): analytics records the warm median
+and p95 over the requested sample count (at least five warm samples to calibrate) and the cold
+first run in a fresh worker after reopening the database. Point loads record one sample. Metrics
+include renderer RSS after open, peak renderer RSS (`/proc/<pid>/status` VmHWM, reset with
+`clear_refs` before the cell), renderer CPU time across all threads (`/proc/<pid>/stat`), and
+available result evidence. Failed cells record a failure class and message. Memory and CPU need
+Linux and are marked unavailable elsewhere.
 
 **Rules the lane enforces.** Each of these was once a wrong measurement:
 
@@ -1954,7 +1952,7 @@ elsewhere.
 - A cell failure is recorded. After any failed Minnow cell the lane reopens the store in a fresh
   page and checks its stored counts; a store that will not reopen fails the run at once.
 
-A whole default run takes about an hour on an 8-thread laptop, most of it the first loads.
+A whole default 0.x run takes about an hour on an 8-thread laptop, most of it the first loads.
 
 **Cached datasets.** Loading W1M takes minutes per engine, so loaded databases stay in the
 profile between runs. `datasets.json` in the lane directory keys each copy by the generator
@@ -1971,7 +1969,8 @@ regression threshold, or `fails` with its failure class. Many analytics cells fa
 options today, and the baseline says so. The lane fails when:
 
 - a Minnow store does not reopen after a failed cell;
-- Minnow's result differs from the reference engine's;
+- a rebuild analytics result fails the PostgreSQL check, or a 0.x analytics result differs from
+  the reference engine's;
 - a cell that used to complete now fails, and fails again in a fresh browser;
 - a ratio's whole sampled range (Minnow's fastest run against the reference's slowest) is past
   its threshold, and is again in a fresh browser;
