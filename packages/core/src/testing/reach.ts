@@ -14653,3 +14653,35 @@ export const NEXT_NUL_LITERAL_REACH = [
   "without a NUL-free statement of the same shape first",
   "after a statement of the same shape",
 ] as const;
+
+/**
+ * Escape strings and parameter text against PostgreSQL, by what each history's literal held and
+ * where it was used (next/testing/escape-strings-pglite.test.ts). A refusal is credited only when
+ * one kind of fault was drawn and PostgreSQL refused with that fault's code; a context only when
+ * its literal was accepted, so the stored text was parsed again.
+ */
+export const NEXT_ESCAPE_STRING_REACH = [
+  "octal bytes forming UTF-8, accepted",
+  "hex bytes forming UTF-8, accepted",
+  "byte escapes forming invalid UTF-8, refused 22021",
+  "a zero byte escape, refused 22021",
+  "an octal escape past \\377, low byte kept",
+  "a \\u escape, accepted",
+  "a \\U escape, accepted",
+  "a surrogate pair, accepted",
+  "a lone surrogate, refused 42601",
+  "a zero or out-of-range code point, refused 42601",
+  "a short \\u or \\U escape, refused 22025",
+  "a U& escape, accepted",
+  "a U& string with UESCAPE, accepted",
+  "a malformed U& escape, refused 42601",
+  "an invalid UESCAPE character, refused 42601",
+  "escapes mixed with plain text, accepted",
+  "a zero byte in a parameter, refused 22021",
+  "in an INSERT",
+  "in a literal DEFAULT",
+  "in an expression DEFAULT",
+  "in a CHECK",
+  "in a generated column",
+  "in a view body",
+] as const;

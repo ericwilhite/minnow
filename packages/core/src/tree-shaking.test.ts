@@ -81,8 +81,11 @@ const SQL_ENGINE_MODULES =
 // #109 one seam for engine-made names (minted-names.js keeps 0.x's spellings in one table; query.js
 // and optimizer.js route through it; next/'s tokenizer refuses NUL): 1,185,026 raw / 355,654 gzip,
 // +2,244 / +717 over main 4b4e6462. Raise raw once by 2.25 KiB and gzip by 768; isolation stays.
-const COMPLETE_ENTRY_RAW_BUDGET = 1157.75 * 1024;
-const COMPLETE_ENTRY_GZIP_BUDGET = 347.5 * 1024;
+// #110 escape strings read as PostgreSQL does under next/ (engine/escape-strings.js, the one
+// decoder, and its tokenizer branches in query.js): 1,189,835 raw / 357,544 gzip, +4,473 / +1,733
+// over main 20db82c5. Raise raw once by 4.25 KiB and gzip by 1.75 KiB; isolation stays.
+const COMPLETE_ENTRY_RAW_BUDGET = 1162 * 1024;
+const COMPLETE_ENTRY_GZIP_BUDGET = 349.25 * 1024;
 // The engine with the larger durable adapter, OPFS.
 // JSON_TABLE metadata: 1,585,069 raw / 458,168 gzip bytes; counterfactual
 // 1,584,618 / 458,049 (+451 / +119). Raw cap +512 once, gzip cap unchanged.
@@ -111,8 +114,10 @@ const COMPLETE_ENTRY_GZIP_BUDGET = 347.5 * 1024;
 // Raise raw once by 512 and gzip by 256; no next/ or test input is reachable.
 // #109 one seam for engine-made names: 1,597,469 raw / 462,558 gzip (+2,244 / +721 over
 // 4b4e6462). Raise raw once by 2.25 KiB and gzip by 768; no next/ or test input is reachable.
-const ENGINE_WITH_OPFS_RAW_BUDGET = 1560.5 * 1024;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 452 * 1024;
+// #110 escape strings: 1,602,278 raw / 464,449 gzip (+4,473 / +1,784 over 20db82c5). Raise raw
+// once by 4.25 KiB and gzip by 1.75 KiB; no next/ or test input is reachable.
+const ENGINE_WITH_OPFS_RAW_BUDGET = 1564.75 * 1024;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 453.75 * 1024;
 // The IndexedDB-only worker entry: the whole engine, the host, and one adapter, bundled without
 // code splitting the way Vite's default iife worker format does.
 // JSON_TABLE metadata: 1,581,102 raw / 455,735 gzip bytes; counterfactual
@@ -139,7 +144,9 @@ const ENGINE_WITH_OPFS_GZIP_BUDGET = 452 * 1024;
 // #99 prefix minus and trailing point: 1,591,226 raw (+383 over 30caa9b6). Raise raw once by 512.
 // #109 one seam for engine-made names: 1,593,478 raw (+2,252 over 4b4e6462). Raise raw once by
 // 2.25 KiB.
-const INDEXEDDB_WORKER_RAW_BUDGET = 1556.5 * 1024;
+// #110 escape strings: 1,598,287 raw (+4,473 over 20db82c5, which had 42 bytes left). Raise raw
+// once by 4.5 KiB.
+const INDEXEDDB_WORKER_RAW_BUDGET = 1561 * 1024;
 // Native trigger-name folding: 1,587,617 raw / 457,994 gzip bytes (+100 / +28).
 // The old gzip cap is exceeded by 10 bytes. Raise once by 128; raw and isolation caps stay.
 // Bounded boolean regex (3dc95943): 1,588,261 raw / 458,253 gzip bytes with the
@@ -148,7 +155,8 @@ const INDEXEDDB_WORKER_RAW_BUDGET = 1556.5 * 1024;
 // Copy-meter hooks and linear typing: 459,029 gzip bytes (the test's own build). Raise gzip once by 896 bytes.
 // #99 prefix minus and trailing point: 459,295 gzip (+113 over 30caa9b6). Raise gzip once by 256.
 // #109 one seam for engine-made names: 460,080 gzip (+785 over 4b4e6462). Raise gzip once by 768.
-const INDEXEDDB_WORKER_GZIP_BUDGET = 449.5 * 1024;
+// #110 escape strings: 461,897 gzip (+1,689 over 20db82c5). Raise gzip once by 1.75 KiB.
+const INDEXEDDB_WORKER_GZIP_BUDGET = 451.25 * 1024;
 // What a page that hosts the engine in a worker ships on the main thread: the client, the schema
 // DSL and error classes, the Kysely dialect and live queries, and the React hooks, with `kysely`
 // and `react` left to the application. 105.9 KiB raw / 31.6 KiB gzip.
