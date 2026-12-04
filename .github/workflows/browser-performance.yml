@@ -15,10 +15,9 @@ name: Browser performance
 
 on:
   schedule:
-    # 08:00 UTC daily, after the Node performance gate: every Minnow variant at the default scale.
+    # 08:00 UTC daily, after the Node performance gate: every Minnow variant.
     - cron: "0 8 * * *"
-    # 09:00 UTC Sundays: next/ on IndexedDB at the default and large scales. IndexedDB is a
-    # supported adapter, and the gates are judged per adapter at every scale the lane runs.
+    # 09:00 UTC Sundays: next/ on IndexedDB.
     - cron: "0 9 * * 0"
   workflow_dispatch:
     inputs:
@@ -109,14 +108,22 @@ jobs:
     # Each variant on its own runner, with its own DuckDB and SQLite references measured there.
     strategy:
       fail-fast: false
-      matrix:
-        minnow: ${{ fromJSON(github.event.schedule == '0 9 * * 0' && '["next-idb"]' || (inputs.minnow || 'all') == 'all' && '["legacy","next-opfs","next-idb"]' || format('["{0}"]', inputs.minnow)) }}
-        scale: ${{ fromJSON(github.event.schedule == '0 9 * * 0' && '["default","large"]' || format('["{0}"]', inputs.scale || 'default')) }}
+      # BROWSER_LANE_LARGE_REFERENCES: restore the scheduled rebuild sizes and their gates
+      # together once the larger PG references qualify. Dispatch and legacy are unchanged.
+      matrix: >-
+        ${{ fromJSON(
+          github.event.schedule == '0 9 * * 0' &&
+            '{"include":[{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
+          github.event_name == 'schedule' &&
+            '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke","margin":true},{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
+          format('{{"minnow":{0},"scale":["{1}"]}}',
+            (inputs.minnow || 'all') == 'all' && '["legacy","next-opfs","next-idb"]' || format('["{0}"]', inputs.minnow),
+            inputs.scale || 'default')
+        ) }}
     # Measured locally (8 threads, busy): a whole default run -- the point suite, then W1M, W500 and
     # S1 including their first loads and one W1M reload after a corrupted store -- took 62 minutes;
     # with the datasets cached, about 45. A 4-vCPU runner is slower and loads every night, so the
-    # default run gets 240 minutes. The large scales take hours and are opt-in, except next-idb's
-    # weekly run.
+    # default run gets 240 minutes. The large scales take hours and are opt-in.
     timeout-minutes: ${{ matrix.scale == 'default' && 240 || 355 }}
     steps:
       - uses: actions/checkout@v5
@@ -153,7 +160,7 @@ jobs:
           MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
-          MEASURE_MARGIN: ${{ inputs.measure_margin || false }}
+          MEASURE_MARGIN: ${{ matrix.margin || inputs.measure_margin || false }}
         run: |
           if [[ "$SCALE" == smoke ]]; then SCALE=W50K,S01; fi
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)

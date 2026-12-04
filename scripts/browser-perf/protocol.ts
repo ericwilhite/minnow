@@ -73,8 +73,7 @@ export interface QueryResult extends QueryAnswer {
 /** One measured rebuild reply. Its rows are pulled in bounded chunks after the engine timer. */
 export interface MeasuredSample {
   readonly timeMs: number;
-  /** Cursor samples report their count only after draining. */
-  readonly rows: number | null;
+  readonly rows: number;
   readonly fields: ReadonlyArray<{ readonly name: string; readonly type: string }>;
 }
 

@@ -16,7 +16,7 @@ import { LaneBrowser } from "./lib/browser-perf-session.mts";
 
 const reference = process.env.MINNOW_BROWSER_PERF_REFERENCE;
 assert(reference, "Set MINNOW_BROWSER_PERF_REFERENCE to the generated bundles");
-const root = path.resolve(".amp/in/orb-backup");
+const root = path.resolve(process.env.MINNOW_BROWSER_PERF_DIR ?? ".amp/in/orb-backup");
 await mkdir(root, { recursive: true });
 const scratch = await mkdtemp(path.join(root, "comparison-chromium-"));
 const timeoutMs = 60_000;
@@ -69,24 +69,28 @@ try {
                   90_000,
                 );
                 assert(sample.ok, JSON.stringify(sample));
+                const metadata = await page.call("describeMeasuredSample", undefined, 90_000);
+                assert(metadata.ok, JSON.stringify(metadata));
                 const total = sample.rows;
                 // Drain even after a host-side rejection; the next negative control uses this owner.
                 let read = 0;
-                let done = false;
                 async function* chunks() {
-                  while (!done && (total === null || read < total)) {
+                  while (read < total) {
                     const batch = await page.call("takeMeasuredRows", undefined, 60_000);
                     assert(batch.ok, JSON.stringify(batch));
-                    done = batch.rows.length === 0 && batch.timeMs !== undefined;
-                    if (!done) {
-                      assert(batch.rows.length > 0 && batch.rows.length <= 512);
-                      read += batch.rows.length;
-                      yield batch.rows;
-                    }
+                    assert(batch.rows.length > 0 && batch.rows.length <= 512);
+                    read += batch.rows.length;
+                    yield batch.rows;
                   }
                 }
                 try {
-                  return await checkReferenceSample(db, cell, engine, sample, chunks());
+                  return await checkReferenceSample(
+                    db,
+                    cell,
+                    engine,
+                    { ...sample, fields: metadata.fields },
+                    chunks(),
+                  );
                 } finally {
                   for await (const batch of chunks()) assert(batch.length > 0);
                 }
@@ -126,7 +130,13 @@ try {
                         "SELECT cohort_month,",
                         "SELECT cohort_month + 1 AS cohort_month,",
                       ),
-                    /differs from ordered/,
+                    /absent from PostgreSQL reference/,
+                  );
+                  await reject(
+                    "S_q4",
+                    (sql) =>
+                      `SELECT customer_id, segment, t.revenue + CASE WHEN customer_id=1196 THEN 4.547473508864641e-13 ELSE 0 END AS revenue FROM (${sql}) t ORDER BY t.revenue DESC, customer_id`,
+                    /PG ORDER BY inversion/,
                   );
                   await reject(
                     "S_m2m",
@@ -150,13 +160,13 @@ try {
                   "scan_first_page",
                   () =>
                     `SELECT ${projection("i00", "CAST(i00 + 1 AS INTEGER)")} FROM events_wide LIMIT 100`,
-                  / i00:/,
+                  /\/i00 differs/,
                 );
                 await reject(
                   "scan_first_page",
                   () =>
                     "SELECT * FROM (SELECT * FROM events_wide WHERE id < 100 UNION ALL SELECT * FROM events_wide WHERE id = 99) t LIMIT 100",
-                  /id 99 twice/,
+                  /repeated generated id 99/,
                 );
                 await measure("agg_highcard_text");
                 await reject(
@@ -178,6 +188,11 @@ try {
                     /PG type numeric\(12,2\)/,
                   );
                 } else {
+                  await measure(
+                    "scan_first_page",
+                    () =>
+                      `SELECT ${projection("n00", "CAST(n00 AS DECIMAL(14,3))")} FROM events_wide LIMIT 100`,
+                  );
                   await reject(
                     "scan_first_page",
                     () =>

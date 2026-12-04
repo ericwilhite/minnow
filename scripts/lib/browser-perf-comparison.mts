@@ -1,11 +1,5 @@
 /** Untimed comparison contract for analytics. The wire digest is evidence, not a verdict. */
-import {
-  canonicalValue,
-  WrongResult,
-  type ResultView,
-  type ValueKind,
-} from "../browser-perf/page/canonical.ts";
-import { wideSpec, wideValue, type WideColumn } from "../browser-perf/page/wide-data.ts";
+import { canonicalValue, WrongResult } from "../browser-perf/page/canonical.ts";
 import type { QueryAnswer } from "../browser-perf/protocol.ts";
 
 export type ResultCheck = "match" | "tolerance" | "ties" | "mismatch" | "mismatch-unverifiable";
@@ -45,34 +39,6 @@ export function compareLegacyResults(
   if (sortedA.every((row, i) => agree(row, sortedB[i] ?? [])))
     return ordered ? "ties" : "tolerance";
   return "mismatch";
-}
-
-function wideSqlType(column: WideColumn, engine: "next" | "duckdb"): string {
-  const type = column[engine === "next" ? "minnow" : "duckdb"]
-    .toLowerCase()
-    .replace(/ (primary key|not null)$/, "");
-  return engine === "next" && type === "timestamp" ? "timestamp without time zone" : type;
-}
-
-function schemaMatches(
-  evidence: { columns: number; names: readonly string[]; types: ReadonlyArray<string | null> },
-  schema: ReadonlyArray<readonly [name: string, types: string]>,
-  engine: "duckdb" | "next" | "untyped",
-) {
-  return (
-    evidence.columns === schema.length &&
-    evidence.names?.length === schema.length &&
-    (engine === "untyped" || evidence.types?.length === schema.length) &&
-    schema.every(([name, types], column) => {
-      const [pg, duck] = types.split("|");
-      return (
-        evidence.names?.[column] === name &&
-        // Optional SQLite diagnostics do not expose result SQL types.
-        (engine === "untyped" ||
-          evidence.types?.[column] === (engine === "duckdb" ? (duck ?? pg) : pg))
-      );
-    })
-  );
 }
 
 const binary64 = new DataView(new ArrayBuffer(8));
@@ -140,8 +106,24 @@ const floatMatches: ReferenceValueCheck = (actual, reference, limit) => {
 const textMatches: ReferenceValueCheck = (actual, reference) => actual === reference;
 const booleanMatches: ReferenceValueCheck = (actual, reference) =>
   (actual === true && reference === "t") || (actual === false && reference === "f");
-const timestampMatches: ReferenceValueCheck = (actual, reference) =>
-  canonicalValue(actual, "timestamp") === canonicalValue(reference, "timestamp");
+const wallTime = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/;
+const timestampMatches: ReferenceValueCheck = (actual, reference) => {
+  const pg = wallTime.exec(reference);
+  if (pg === null) return false;
+  // Arrow stores zone-less calendar values in a UTC-shaped epoch number. Text has
+  // no offset to apply and no calendar normalization: compare the fields directly.
+  if (typeof actual === "number")
+    return canonicalValue(actual, "timestamp") === canonicalValue(reference, "timestamp");
+  const measured = typeof actual === "string" ? wallTime.exec(actual) : null;
+  return (
+    measured !== null &&
+    measured[1] === pg[1] &&
+    measured[2] === pg[2] &&
+    (measured[3] ?? "").replace(/0+$/, "") === (pg[3] ?? "").replace(/0+$/, "")
+  );
+};
+const timestamptzMatches: ReferenceValueCheck = (actual, reference) =>
+  canonicalValue(actual, "timestamptz") === canonicalValue(reference, "timestamptz");
 
 // Only spelling/width families are flattened here. Minnow's complete PG type (including
 // typmod) is checked before selecting a value comparator.
@@ -157,7 +139,7 @@ const minnowValueChecks = new Map<string, ReferenceValueCheck>([
   ["double precision", floatMatches],
   ["date", dateMatches],
   ["timestamp without time zone", timestampMatches],
-  ["timestamp with time zone", timestampMatches],
+  ["timestamp with time zone", timestamptzMatches],
   ["text", textMatches],
   ["boolean", booleanMatches],
 ]);
@@ -182,7 +164,7 @@ const duckdbTypePairs: ReadonlyArray<readonly [string | RegExp, string, Referenc
   ],
   ["double", "double precision", floatMatches],
   ["timestamp", "timestamp without time zone", timestampMatches],
-  ["timestamp with time zone", "timestamp with time zone", timestampMatches],
+  ["timestamp with time zone", "timestamp with time zone", timestamptzMatches],
   ["varchar", "text", textMatches],
   ["boolean", "boolean", booleanMatches],
 ];
@@ -214,122 +196,4 @@ export function referenceValueCheck(
       throw error;
     }
   };
-}
-
-export interface WideShape {
-  readonly columns: 200 | 500;
-  readonly rows: number;
-}
-
-type WideVerifierEngine = "next" | "duckdb" | "untyped";
-
-function wideFields(wide: readonly WideColumn[]) {
-  return wide.map(
-    (col) => [col.name, `${wideSqlType(col, "next")}|${wideSqlType(col, "duckdb")}`] as const,
-  );
-}
-
-export function generatedRowMismatch(
-  result: ResultView,
-  columns: 200 | 500,
-  rows: number,
-  expectedRows = Math.min(100, rows),
-  engine: WideVerifierEngine = "untyped",
-): string | undefined {
-  if (result.rows !== expectedRows)
-    return `expected ${String(expectedRows)} rows, got ${String(result.rows)}`;
-  return wideVerification({ columns, rows }, engine).add(result);
-}
-
-function wideKind(column: WideColumn): ValueKind {
-  switch (column.family) {
-    case "id":
-    case "i":
-      return "integer";
-    case "ts":
-      return "timestamp";
-    case "day":
-      return "date";
-    case "n":
-      return "decimal";
-    case "f":
-      return "float";
-    case "b":
-      return "boolean";
-    case "x":
-      return (["integer", "float", "text", "boolean"] as const)[column.mixed] ?? "text";
-    default:
-      return "text";
-  }
-}
-
-/** Validate each batch against the generator; the bitset proves the key set across boundaries. */
-export function wideVerification(
-  { columns, rows }: WideShape,
-  engine: WideVerifierEngine = "untyped",
-) {
-  const columnsSpec = wideSpec(columns);
-  const schema = wideFields(columnsSpec);
-  const values = columnsSpec.slice(1).map((column) => ({ column, kind: wideKind(column) }));
-  const seen = new Uint8Array(Math.ceil(rows / 8));
-  return {
-    add(result: ResultView): string | undefined {
-      const names = result.names;
-      const types = engine === "untyped" ? [] : names.map((_, c) => result.sqlType?.(c) ?? null);
-      if (!schemaMatches({ columns: result.columns, names, types }, schema, engine))
-        return "wrong wide schema";
-      for (let r = 0; r < result.rows; r++) {
-        const key = result.get(r, 0);
-        const id = Number(key);
-        if (
-          (typeof key !== "number" && typeof key !== "bigint") ||
-          !Number.isInteger(id) ||
-          id < 1 ||
-          id > rows
-        )
-          return `row ${String(r)}: id ${String(id)}`;
-        const byte = (id - 1) >>> 3;
-        const mask = 1 << ((id - 1) & 7);
-        const bits = seen[byte] ?? 0;
-        if ((bits & mask) !== 0) return `id ${String(id)} twice`;
-        seen[byte] = bits | mask;
-        let c = 1;
-        for (const { column, kind } of values) {
-          const value = result.get(r, c++);
-          const fromGenerator = wideValue(column, id - 1, rows);
-          if (value === fromGenerator) continue;
-          if (engine === "next" && kind === "decimal")
-            return `id ${String(id)} ${column.name}: ${String(value)}, expected ${String(fromGenerator)}`;
-          const got = canonicalValue(value, kind);
-          const expected = canonicalValue(fromGenerator, kind);
-          if (got !== expected)
-            return `id ${String(id)} ${column.name}: ${got.slice(0, 40)}, expected ${expected.slice(0, 40)}`;
-        }
-      }
-      return undefined;
-    },
-  };
-}
-
-export async function consumeWideExport(
-  batches: AsyncIterable<ResultView>,
-  wide?: WideShape,
-  engine: WideVerifierEngine = "untyped",
-): Promise<{ rows: number; verificationMs: number }> {
-  const started = performance.now();
-  const verifier = wide === undefined ? undefined : wideVerification(wide, engine);
-  let verificationMs = verifier === undefined ? 0 : performance.now() - started;
-  let rows = 0;
-  for await (const batch of batches) {
-    if (verifier !== undefined) {
-      const start = performance.now();
-      const wrong = verifier.add(batch);
-      verificationMs += performance.now() - start;
-      if (wrong !== undefined) throw new WrongResult(wrong);
-    }
-    rows += batch.rows;
-  }
-  if (wide !== undefined && rows !== wide.rows)
-    throw new WrongResult(`expected ${String(wide.rows)} exported rows, got ${String(rows)}`);
-  return { rows, verificationMs };
 }

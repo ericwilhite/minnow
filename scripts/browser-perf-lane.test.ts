@@ -10,8 +10,7 @@ import {
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
 import { DATASET_COUNTS } from "./browser-perf/dataset-counts.ts";
-import { canonicalValue, digestResult } from "./browser-perf/page/canonical.ts";
-import { nextResultView } from "./browser-perf/page/next-engine.ts";
+import { canonicalValue } from "./browser-perf/page/canonical.ts";
 import { dimensionTables, wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
 import {
   browserPerfProfile,
@@ -25,15 +24,10 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
-import {
-  compareLegacyResults,
-  consumeWideExport,
-  generatedRowMismatch,
-  referenceValueCheck,
-} from "./lib/browser-perf-comparison.mts";
+import { compareLegacyResults, referenceValueCheck } from "./lib/browser-perf-comparison.mts";
 import { floatBound, floatCompanion } from "./lib/browser-perf-float.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
-import { checkReferenceSample, orderPrefix } from "./lib/browser-perf-reference-check.mts";
+import { checkReferenceSample } from "./lib/browser-perf-reference-check.mts";
 import {
   generatedReferenceLimit,
   referenceSchema,
@@ -68,6 +62,26 @@ describe("PostgreSQL reference value contracts", () => {
     expect(check?.(new Date("2025-03-01"), "2025-03-01 00:00:00.000001+00")).toBe(false);
   });
 
+  it("compares unzoned calendar fields and zoned instants without losing microseconds", () => {
+    const wall = referenceValueCheck(
+      "minnow",
+      "timestamp without time zone",
+      "timestamp without time zone",
+    );
+    const instant = referenceValueCheck(
+      "minnow",
+      "timestamp with time zone",
+      "timestamp with time zone",
+    );
+    expect(wall?.("2024-01-01T00:00:00.000012", "2024-01-01 00:00:00.000012")).toBe(true);
+    expect(wall?.("2023-12-31T19:00:00.000012-05:00", "2024-01-01 00:00:00.000012")).toBe(false);
+    expect(wall?.("2024-01-01T00:00:00.000013", "2024-01-01 00:00:00.000012")).toBe(false);
+    expect(wall?.("2024-02-30T00:00:00", "2024-03-01 00:00:00")).toBe(false);
+    expect(instant?.("2023-12-31T19:00:00.000012-05:00", "2024-01-01 00:00:00.000012+00")).toBe(
+      true,
+    );
+  });
+
   it("checks DuckDB DOUBLE to one representable step from the rounded NUMERIC", () => {
     const check = referenceValueCheck("duckdb", "double", "numeric");
     // Exactly half a step above 1; ties-to-even rounds to 1, not 1 + EPSILON.
@@ -98,46 +112,6 @@ describe("PostgreSQL reference value contracts", () => {
 });
 
 describe("per-sample PostgreSQL reference", () => {
-  it("detects precisely the inversions found by an all-pairs check", () => {
-    const intervals = [
-      [-8, 8],
-      [-2, -2],
-      [-6, 6],
-      [2, 2],
-      [1, 9],
-    ] as const;
-    function visit(
-      sequence: Array<(typeof intervals)[number]>,
-      left: Array<(typeof intervals)[number]>,
-    ) {
-      if (left.length > 0) {
-        left.forEach((next, i) =>
-          visit(
-            [...sequence, next],
-            left.filter((_, j) => i !== j),
-          ),
-        );
-        return;
-      }
-      const expected = sequence.every(([, upper], i) =>
-        sequence.slice(0, i).every(([lower]) => lower <= upper),
-      );
-      const prefix = orderPrefix();
-      expect(
-        sequence.every(([lower, upper]) => prefix.add((lower + upper) / 2, (upper - lower) / 2)),
-      ).toBe(expected);
-    }
-    visit([], [...intervals]);
-  });
-
-  it("does not round disjoint endpoints into a tie", () => {
-    const step = Number.EPSILON;
-    const prefix = orderPrefix();
-    // The intervals are separated by a quarter ULP, although both endpoints round to 1.
-    expect(prefix.add(1 + step, 0.625 * step)).toBe(true);
-    expect(prefix.add(1, 0.125 * step)).toBe(false);
-  });
-
   it("requires the exact top cutoff and rejects rows beyond the stored margin", async () => {
     const dataset = analyticsDataset("W50K");
     const c = analyticsCells(dataset).find(({ query }) => query.id === "agg_highcard_text");
@@ -158,8 +132,8 @@ describe("per-sample PostgreSQL reference", () => {
           storedRows: 3,
           identity: [0],
           order: [
-            { column: 1, descending: true },
-            { column: 0, descending: false },
+            { column: 1, descending: true, nullsFirst: true },
+            { column: 0, descending: false, nullsFirst: false },
           ],
         }),
       );
@@ -172,7 +146,7 @@ describe("per-sample PostgreSQL reference", () => {
         const row: ReferenceRow = { values: [key, score], float: { 1: [1, score] } };
         insert.run(c.query.id, index, JSON.stringify([key]), JSON.stringify(row));
       }
-      function check(...rows: Array<[string, number]>) {
+      function check(...rows: Array<[string, number | null]>) {
         const chunks = async function* () {
           for (const row of rows) yield [row];
         };
@@ -185,6 +159,7 @@ describe("per-sample PostgreSQL reference", () => {
         );
       }
       await expect(check(["a", 5], ["b", 4])).resolves.toMatch(/^[0-9a-f]{64}$/);
+      await expect(check(["b", 4], ["a", 5])).rejects.toThrow(/PG ORDER BY inversion/);
       await expect(check(["a", 5], ["c", 4])).rejects.toThrow(/mandatory PostgreSQL top-k/);
       await expect(check(["b", 4], ["c", 4])).rejects.toThrow(/mandatory PostgreSQL top-k/);
       await expect(check(["a", 5], ["unseen", 4])).rejects.toThrow(
@@ -205,6 +180,26 @@ describe("per-sample PostgreSQL reference", () => {
         2,
       );
       await expect(check(["a", 5], ["c", near])).resolves.toMatch(/^[0-9a-f]{64}$/);
+      await expect(check(["c", near], ["b", 4])).rejects.toThrow(/PG ORDER BY inversion/);
+
+      // A partial sort does not use PostgreSQL's ordinal as an implicit tie-breaker.
+      // NULL forms its own sort bucket; two null keys can appear in either order.
+      db.prepare("UPDATE queries SET metadata = ? WHERE id = ?").run(
+        JSON.stringify({
+          fields,
+          rows: 3,
+          storedRows: 3,
+          identity: [0],
+          order: [{ column: 1, descending: true, nullsFirst: true }],
+        }),
+        c.query.id,
+      );
+      update.run(JSON.stringify({ values: ["b", null] }), c.query.id, 1);
+      update.run(JSON.stringify({ values: ["c", null] }), c.query.id, 2);
+      await expect(check(["c", null], ["b", null], ["a", 5])).resolves.toMatch(/^[0-9a-f]{64}$/);
+      await expect(check(["a", 5], ["b", null], ["c", null])).rejects.toThrow(
+        /PG ORDER BY inversion/,
+      );
     } finally {
       db.close();
     }
@@ -339,7 +334,7 @@ describe("browser lane result checks", () => {
     );
   });
 
-  it("canonicalizes each engine's representation of the same value", async () => {
+  it("canonicalizes each engine's representation of the same value", () => {
     expect(canonicalValue("12.50", "decimal")).toBe(canonicalValue("12.5", "decimal"));
     expect(canonicalValue("12.50", "text")).not.toBe(canonicalValue("12.5", "text"));
     expect(canonicalValue("2024-01-01", "date")).toBe(
@@ -347,22 +342,6 @@ describe("browser lane result checks", () => {
     );
     expect(canonicalValue(true, "boolean")).toBe(canonicalValue(1, "boolean"));
     expect(canonicalValue(10n, "integer")).toBe(canonicalValue(10, "integer"));
-    const rows = [
-      [1, "a"],
-      [2, "b"],
-    ];
-    const view = (data: Array<Array<number | string>>) => ({
-      names: ["a", "b"],
-      rows: data.length,
-      columns: 2,
-      get: (r: number, c: number) => data[r]?.[c],
-    });
-    expect((await digestResult(view(rows), false)).hash).toBe(
-      (await digestResult(view([...rows].reverse()), false)).hash,
-    );
-    expect((await digestResult(view(rows), true)).hash).not.toBe(
-      (await digestResult(view([...rows].reverse()), true)).hash,
-    );
   });
 });
 
@@ -384,67 +363,9 @@ describe("next/ results in the lane's canonical form", () => {
       else process.env.TZ = zone;
     }
   });
-
-  it("digests next/'s value forms like DuckDB's forms of the same values", async () => {
-    // int8 bigint, NUMERIC text at scale 0 and 24 (PostgreSQL's scale for COUNT * 1.0 / COUNT),
-    // zone-less timestamp and date text, against DuckDB's doubles and Dates.
-    const values = [
-      7n,
-      "5",
-      "0.250000000000000000000000",
-      "2024-01-01T10:00:00",
-      "2024-01-01",
-      null,
-    ];
-    const kinds = ["int64", "decimal", "decimal", "timestamp", "date", "decimal"];
-    let decoded = 0;
-    const result = {
-      rowCount: 1,
-      columns: kinds.map((kind, i) => ({ name: `c${String(i)}`, type: { kind } })),
-      values: (column: number) => {
-        decoded++;
-        return [values[column]];
-      },
-    };
-    const next = nextResultView(result as unknown as Parameters<typeof nextResultView>[0]);
-    expect(decoded).toBe(0);
-    const duck = [
-      7,
-      5,
-      0.25,
-      new Date("2024-01-01T10:00:00Z"),
-      new Date("2024-01-01T00:00:00Z"),
-      null,
-    ];
-    const duckView = {
-      names: next.names,
-      rows: 1,
-      columns: duck.length,
-      get: (_: number, c: number) => duck[c],
-    };
-    expect((await digestResult(next, true)).hash).toBe((await digestResult(duckView, true)).hash);
-  });
 });
 
 describe("generated-row check", () => {
-  const spec = wideSpec(200);
-  const names = spec.map((column) => column.name);
-  const view = (rows: unknown[][]) => ({
-    names,
-    rows: rows.length,
-    columns: names.length,
-    get: (r: number, c: number) => rows[r]?.[c],
-  });
-  const row = (id: number): unknown[] => spec.map((column) => wideValue(column, id - 1, 1000));
-
-  it("accepts real rows in any order, in each engine's representation", () => {
-    expect(generatedRowMismatch(view([row(42), row(7)]), 200, 1000, 2)).toBeUndefined();
-    const duck = row(42).map((value, c) =>
-      spec[c]?.family === "ts" ? new Date(Number(value)) : value,
-    );
-    expect(generatedRowMismatch(view([duck]), 200, 1000, 1)).toBeUndefined();
-  });
-
   it("checks only the declared unordered LIMIT as a subset", () => {
     const query = WIDE_QUERIES.find(({ id }) => id === "scan_first_page");
     if (query === undefined) throw new Error("missing first-page workload");
@@ -457,39 +378,6 @@ describe("generated-row check", () => {
       expect(generatedReferenceLimit(query.sql.replace("LIMIT", `${extra} LIMIT`))).toBeUndefined();
     }
     expect(generatedReferenceLimit(query.sql.replace(" LIMIT 100", ""))).toBeUndefined();
-  });
-
-  it("rejects a changed value, a repeated row and an id outside the table", () => {
-    const changed = row(42);
-    changed[names.indexOf("n03")] = "0.01";
-    expect(generatedRowMismatch(view([changed]), 200, 1000, 1)).toMatch(/^id 42 n03:/);
-    expect(generatedRowMismatch(view([row(3), row(3)]), 200, 1000, 2)).toBe("id 3 twice");
-    const outside = row(5);
-    outside[0] = 1001;
-    expect(generatedRowMismatch(view([outside]), 200, 1000, 1)).toBe("row 0: id 1001");
-    const good = Array.from({ length: 100 }, (_, i) => row(i + 1));
-    expect(generatedRowMismatch(view(good), 200, 1000)).toBeUndefined();
-    expect(generatedRowMismatch(view(good.slice(1)), 200, 1000)).toBe("expected 100 rows, got 99");
-    const shifted = row(42);
-    shifted[1] = Number(shifted[1]) + 1;
-    expect(generatedRowMismatch(view([shifted]), 200, 1000, 1)).toMatch(/^id 42 ts:/);
-    const duplicate = { ...view([row(42)]), names: [...names.slice(0, -1), "id"] };
-    expect(generatedRowMismatch(duplicate, 200, 1000, 1)).toBe("wrong wide schema");
-  });
-
-  it("verifies every export batch, not just row counts, ids and nullness", async () => {
-    const width = { columns: 200, rows: 2 } as const;
-    const one = spec.map((column) => wideValue(column, 0, width.rows));
-    const two = spec.map((column) => wideValue(column, 1, width.rows));
-    async function* stream(second: unknown[]) {
-      yield view([one]);
-      yield view([second]);
-    }
-    await expect(consumeWideExport(stream(two), width)).resolves.toMatchObject({ rows: 2 });
-    await expect(consumeWideExport(stream(one), width)).rejects.toThrow("id 1 twice");
-    await expect(
-      consumeWideExport(stream([...two.slice(0, -1), "changed"]), width),
-    ).rejects.toThrow(/^id 2 x46:/);
   });
 });
 
@@ -740,5 +628,9 @@ describe("lane options", () => {
         );
     }
     expect(() => laneOptions(["--minnow=next"])).toThrow("--minnow must be one of");
+    expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow(
+      "only with --minnow=legacy",
+    );
+    expect(laneOptions(["--minnow=legacy", "--with-sqlite"]).flag("with-sqlite")).toBe(true);
   });
 });

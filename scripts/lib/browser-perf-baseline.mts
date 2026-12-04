@@ -196,6 +196,8 @@ export interface CellObservation {
 
 export type VerdictKind =
   | "ok"
+  | "expected-failure"
+  | "unexpected-pass"
   | "reopen-failure"
   | "wrong-result"
   | "newly-failing"

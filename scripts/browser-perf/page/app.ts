@@ -34,9 +34,8 @@ import type {
 } from "../protocol.ts";
 import { starTypes } from "../star-types.ts";
 import { boolVector, float64Vector, int32Vector, table, utf8Vector } from "./arrow.ts";
-import { decimalText, WrongResult, type ResultView, type ValueKind } from "./canonical.ts";
+import { decimalText, WrongResult, type ResultView } from "./canonical.ts";
 import { legacyDigestResult } from "./legacy-digest.ts";
-import { consumeWideExport, type WideShape } from "../../lib/browser-perf-comparison.mts";
 import {
   DAY_MS,
   dimensionTables,
@@ -67,10 +66,7 @@ export interface Engine {
   query(sql: string): Promise<ResultView>;
   describe?(sql: string): Promise<readonly string[]>;
   exportViews?(sql: string): AsyncGenerator<ResultView>;
-  exportAll(
-    sql: string,
-    verify?: WideShape,
-  ): Promise<{ rows: number; verificationMs?: number; check?: string }>;
+  exportAll?(sql: string): Promise<{ rows: number; check: string }>;
   /** One parameterized write statement through connection `connection`. */
   write(sql: string, params: Params, connection?: number): Promise<void>;
   /** One parameterized read; returns its row count. */
@@ -89,10 +85,9 @@ let current: Engine | undefined;
 let workerFault: string | undefined;
 let pendingSample:
   | {
-      view: ResultView;
+      views: ResultView[];
       offset: number;
-      stream: AsyncGenerator<ResultView> | undefined;
-      timeMs: number;
+      sql: string;
       timeoutMs: number;
     }
   | undefined;
@@ -221,12 +216,6 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
     names: result.columns,
     rows: result.rows.length,
     columns: result.columns.length,
-    kind(c) {
-      const kind = result.columnDomains[c]?.kind;
-      if (kind === "numeric") return "decimal";
-      if (kind === "date") return "date";
-      return undefined;
-    },
     get: (row, column) => result.rows[row]?.[result.columns[column] ?? ""],
   });
   return {
@@ -246,26 +235,19 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
     async query(sql) {
       return view(await primary.query(sql, { memoize: false }));
     },
-    async exportAll(sql, wide) {
-      if (wide === undefined) {
-        // Keep the 0.x timed consumer under its existing workload identity.
-        let rows = 0;
-        let sumId = 0;
-        let nonNull = 0;
-        for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false })) {
-          for (const row of page.rows) {
-            rows++;
-            sumId += Number(row.id);
-            if (row.x00 !== null) nonNull++;
-          }
+    async exportAll(sql) {
+      // Keep the 0.x timed consumer under its existing workload identity.
+      let rows = 0;
+      let sumId = 0;
+      let nonNull = 0;
+      for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false })) {
+        for (const row of page.rows) {
+          rows++;
+          sumId += Number(row.id);
+          if (row.x00 !== null) nonNull++;
         }
-        return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
       }
-      const batches = async function* () {
-        for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false }))
-          yield view(page);
-      };
-      return consumeWideExport(batches(), wide);
+      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
     },
     async write(sql, params, connection) {
       await pick(connection).execute(sql, params);
@@ -363,11 +345,7 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
     if (actual !== `${(request.duckdbMemoryLimitBytes / 2 ** 20).toFixed(1)} MiB`)
       throw new Error(`Unexpected DuckDB memory_limit: ${String(actual)}`);
   }
-  const view = (
-    result: arrow.Table | arrow.RecordBatch,
-    timedLegacy = false,
-    types?: readonly string[],
-  ): ResultView => {
+  const view = (result: arrow.Table | arrow.RecordBatch, timedLegacy = false): ResultView => {
     const fields = result.schema.fields;
     if (timedLegacy) {
       const vectors = fields.map((_, index) => result.getChildAt(index));
@@ -387,20 +365,6 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       },
       rows: result.numRows,
       columns: fields.length,
-      sqlType: (c) => types?.[c],
-      kind(c): ValueKind | undefined {
-        const type = fields[c]?.type;
-        if (type === undefined) return undefined;
-        const { DataType } = arrow;
-        if (DataType.isDecimal(type)) return type.scale === 0 ? "integer" : "decimal";
-        if (DataType.isInt(type)) return "integer";
-        if (DataType.isFloat(type)) return "float";
-        if (DataType.isBool(type)) return "boolean";
-        if (DataType.isDate(type)) return "date";
-        if (DataType.isTimestamp(type)) return type.timezone ? "timestamptz" : "timestamp";
-        if (DataType.isUtf8(type)) return "text";
-        return undefined;
-      },
       get(row, column) {
         const value: unknown = (vectors[column] ??= result.getChildAt(column))?.get(row);
         const type = fields[column]?.type;
@@ -434,30 +398,20 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
     async *exportViews(sql) {
       for await (const batch of await connection.send(sql)) yield view(batch);
     },
-    async exportAll(sql, wide) {
-      if (legacyTiming && wide === undefined) {
-        let rows = 0;
-        let sumId = 0;
-        let nonNull = 0;
-        for await (const batch of await connection.send(sql)) {
-          const ids = batch.getChild("id");
-          const xs = batch.getChild("x00");
-          for (let i = 0; i < batch.numRows; i++) {
-            sumId += Number(ids?.get(i));
-            if (xs?.get(i) !== null) nonNull++;
-          }
-          rows += batch.numRows;
+    async exportAll(sql) {
+      let rows = 0;
+      let sumId = 0;
+      let nonNull = 0;
+      for await (const batch of await connection.send(sql)) {
+        const ids = batch.getChild("id");
+        const xs = batch.getChild("x00");
+        for (let i = 0; i < batch.numRows; i++) {
+          sumId += Number(ids?.get(i));
+          if (xs?.get(i) !== null) nonNull++;
         }
-        return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+        rows += batch.numRows;
       }
-      const started = performance.now();
-      const types = wide === undefined ? undefined : await describe(sql);
-      const metadataMs = performance.now() - started;
-      const batches = async function* () {
-        for await (const batch of await connection.send(sql)) yield view(batch, false, types);
-      };
-      const checked = await consumeWideExport(batches(), wide, "duckdb");
-      return { ...checked, verificationMs: checked.verificationMs + metadataMs };
+      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
     },
     async write(sql, params) {
       const statement = await connection.prepare(sql);
@@ -555,14 +509,8 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
         get: (row, column) => result.rows[row]?.[column],
       };
     },
-    async exportAll(sql, wide) {
-      const result = (await call("stream", {
-        sql,
-        wide,
-        legacyTiming: MINNOW_VARIANT === "legacy" && wide === undefined,
-      })) as { rows: number; verificationMs?: number; check?: string; wrong?: string };
-      if (result.wrong !== undefined) throw new WrongResult(result.wrong);
-      return result;
+    async exportAll(sql) {
+      return (await call("stream", { sql })) as { rows: number; check: string };
     },
     async write(sql, params) {
       await call("run", { sql, params });
@@ -1133,12 +1081,13 @@ async function runLegacyQuery(request: QueryRequest): Promise<PageResult<QueryRe
     for (let rep = 0; rep < request.reps; rep++) {
       const started = performance.now();
       if (request.kind === "export") {
+        if (target.exportAll === undefined) throw new WrongResult("missing legacy cursor");
         const exported = await deadline(target.exportAll(request.sql), request.timeoutMs, target);
         times.push(performance.now() - started);
         if (rep === 0)
           summary = {
             rows: exported.rows,
-            ...(exported.check === undefined ? {} : { hash: exported.check }),
+            hash: exported.check,
           };
       } else {
         const result = await deadline(target.query(request.sql), request.timeoutMs, target);
@@ -1172,31 +1121,45 @@ async function startMeasuredSample(input: {
   sql: string;
   timeoutMs: number;
   stream?: true;
-}): Promise<MeasuredSample> {
+}): Promise<Omit<MeasuredSample, "fields">> {
   const target = engine();
   if (MINNOW_VARIANT === "legacy" || target.kind === "sqlite")
     throw new WrongResult("PostgreSQL reference samples require a rebuild analytics engine");
   if (pendingSample !== undefined) throw new WrongResult("previous measured sample not drained");
-  // DESCRIBE for DuckDB streams must precede opening the cursor on that connection.
-  const beforeStream =
-    input.stream && target.describe !== undefined
-      ? await deadline(target.describe(input.sql), input.timeoutMs, target)
-      : undefined;
   const stream = input.stream ? target.exportViews?.(input.sql) : undefined;
   if (input.stream && stream === undefined) throw new WrongResult("missing measured cursor");
   const started = performance.now();
-  const view =
+  const views =
     stream === undefined
-      ? await deadline(target.query(input.sql), input.timeoutMs, target)
-      : ((await deadline(stream.next(), input.timeoutMs, target)).value as ResultView | undefined);
+      ? [await deadline(target.query(input.sql), input.timeoutMs, target)]
+      : await deadline(
+          (async () => {
+            // Retain the original batches on the qualified smoke scale. No decoding, host RPC,
+            // metadata query or verification is interleaved with cursor progress.
+            const retained: ResultView[] = [];
+            for await (const view of stream) retained.push(view);
+            return retained;
+          })(),
+          input.timeoutMs,
+          target,
+        );
   const timeMs = performance.now() - started;
+  if (views.length === 0) throw new WrongResult("measured cursor returned no schema");
+  pendingSample = { views: views.reverse(), offset: 0, sql: input.sql, timeoutMs: input.timeoutMs };
+  return { timeMs, rows: views.reduce((rows, view) => rows + view.rows, 0) };
+}
+
+async function describeMeasuredSample(): Promise<Pick<MeasuredSample, "fields">> {
+  const sample = pendingSample;
+  if (sample === undefined) throw new WrongResult("no pending measured sample");
+  const { views, sql, timeoutMs } = sample;
+  const view = views.at(-1);
   if (view === undefined) throw new WrongResult("measured cursor returned no schema");
+  const target = engine();
   const logical =
-    stream !== undefined
-      ? beforeStream
-      : target.describe === undefined
-        ? undefined
-        : await deadline(target.describe(input.sql), input.timeoutMs, target);
+    target.describe === undefined
+      ? undefined
+      : await deadline(target.describe(sql), timeoutMs, target);
   const names = view.names;
   if (names.length !== view.columns || (logical !== undefined && logical.length !== view.columns))
     throw new WrongResult("wrong reference sample SQL metadata width");
@@ -1205,37 +1168,28 @@ async function startMeasuredSample(input: {
     if (type === undefined) throw new WrongResult(`missing SQL result type for ${name}`);
     return { name, type };
   });
-  if (view.rows > 0 || stream !== undefined)
-    pendingSample = { view, offset: 0, stream, timeMs, timeoutMs: input.timeoutMs };
-  return { timeMs, rows: stream === undefined ? view.rows : null, fields };
+  if (
+    views.some(
+      (batch) =>
+        batch.columns !== view.columns ||
+        batch.names.length !== names.length ||
+        batch.names.some(
+          (name, i) => name !== names[i] || batch.sqlType?.(i) !== view.sqlType?.(i),
+        ),
+    )
+  )
+    throw new WrongResult("measured cursor changed its SQL schema");
+  sample.views = views.filter((batch) => batch.rows > 0);
+  if (sample.views.length === 0) pendingSample = undefined;
+  return { fields };
 }
 
-async function takeMeasuredRows(): Promise<{ rows: MeasuredValue[][]; timeMs?: number }> {
+async function takeMeasuredRows(): Promise<{ rows: MeasuredValue[][] }> {
   const sample = pendingSample;
-  if (sample === undefined) throw new WrongResult("no pending measured sample rows");
-  while (sample.offset === sample.view.rows && sample.stream !== undefined) {
-    const started = performance.now();
-    const remaining = sample.timeoutMs - sample.timeMs;
-    if (remaining <= 0) throw new WrongResult("measured cursor exceeded its deadline");
-    const next = await deadline(sample.stream.next(), remaining, engine());
-    sample.timeMs += performance.now() - started;
-    if (next.done) {
-      pendingSample = undefined;
-      return { rows: [], timeMs: sample.timeMs };
-    }
-    if (
-      next.value.columns !== sample.view.columns ||
-      next.value.names.some(
-        (name, i) =>
-          name !== sample.view.names[i] || next.value.sqlType?.(i) !== sample.view.sqlType?.(i),
-      ) ||
-      next.value.names.length !== sample.view.names.length
-    )
-      throw new WrongResult("measured cursor changed its SQL schema");
-    sample.view = next.value;
-    sample.offset = 0;
-  }
-  const { view, offset } = sample;
+  const view = sample?.views.at(-1);
+  if (sample === undefined || view === undefined)
+    throw new WrongResult("no pending measured sample rows");
+  const { offset } = sample;
   const count = Math.min(512, view.rows - offset);
   const rows = Array.from({ length: count }, (_, row) =>
     Array.from({ length: view.columns }, (_, column): MeasuredValue => {
@@ -1253,7 +1207,11 @@ async function takeMeasuredRows(): Promise<{ rows: MeasuredValue[][]; timeMs?: n
     }),
   );
   sample.offset += count;
-  if (sample.offset === view.rows && sample.stream === undefined) pendingSample = undefined;
+  if (sample.offset === view.rows) {
+    sample.views.pop();
+    sample.offset = 0;
+    if (sample.views.length === 0) pendingSample = undefined;
+  }
   return { rows };
 }
 
@@ -1300,6 +1258,7 @@ const api = {
   close,
   runQuery: runLegacyQuery,
   startMeasuredSample: wrap(startMeasuredSample),
+  describeMeasuredSample: wrap(describeMeasuredSample),
   takeMeasuredRows: wrap(takeMeasuredRows),
   count,
   storedBytes,

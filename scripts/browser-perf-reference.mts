@@ -2,7 +2,6 @@
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { parseQuery } from "../packages/core/src/next/lower/frontend.js";
 import {
   openPostgresReference,
   readPostgresAnswer,
@@ -38,6 +37,68 @@ if (mode === "--verify") openReferenceStore(output, id).close();
 else if (output === "--key") console.log(referenceKey(id));
 else await generate(id, output);
 
+interface PgPlan {
+  readonly "Node Type": string;
+  readonly "Sort Key"?: readonly string[];
+  readonly "Group Key"?: readonly string[];
+  readonly Strategy?: string;
+  readonly Output: readonly string[];
+  readonly Plans?: readonly PgPlan[];
+}
+
+async function orderContract(
+  pg: Awaited<ReturnType<typeof openPostgresReference>>,
+  query: string,
+  sql: string,
+  ordered: boolean,
+) {
+  const root = await pg.transaction(async (tx) => {
+    // Expose sorts that a primary-key scan would otherwise supply implicitly. This is
+    // only the untimed plan inspection; the PG answer uses the normal planner settings.
+    await tx.exec("SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off");
+    const result = await tx.query<{ "QUERY PLAN": [{ Plan: PgPlan }] }>(
+      `EXPLAIN (VERBOSE, FORMAT JSON) ${sql}`,
+    );
+    return result.rows[0]?.["QUERY PLAN"][0].Plan;
+  });
+  if (root === undefined) throw new Error(`${query}: missing PostgreSQL plan`);
+  const limit = root["Node Type"] === "Limit";
+  const node = limit ? root.Plans?.[0] : root;
+  if (node === undefined) throw new Error(`${query}: missing PostgreSQL limit input`);
+  const sortKeys =
+    node["Sort Key"] ??
+    (ordered &&
+    node.Strategy === "Sorted" &&
+    node["Group Key"]?.every((name, i) => name === node.Plans?.[0]?.["Sort Key"]?.[i])
+      ? node["Group Key"]
+      : undefined);
+  if (ordered !== Boolean(sortKeys?.length))
+    throw new Error(`${query}: PostgreSQL plan could not confirm the catalogue's order contract`);
+  // VERBOSE can qualify simple column references in Sort Key but omit the qualifier
+  // for those same columns in Output. Never pick a column if that leaves ambiguity.
+  const unqualify = (value: string) => value.replace(/\b\w+\.(?=[a-z_]\w*\b)/g, "");
+  const order = (sortKeys ?? []).map((key): ReferenceOrder => {
+    const tail = /(?: (ASC|DESC))?(?: NULLS (FIRST|LAST))?$/.exec(key);
+    const expression = key.slice(0, tail?.index);
+    const exact = node.Output.indexOf(expression);
+    const byName = node.Output.flatMap((value, c) =>
+      unqualify(value) === unqualify(expression) ? [c] : [],
+    );
+    const column = exact >= 0 ? exact : byName.length === 1 ? byName[0] : undefined;
+    if (column === undefined)
+      throw new Error(
+        `${query}: PostgreSQL sort key is not unambiguously projected: ${key} in ${node.Output.join(", ")}`,
+      );
+    const descending = tail?.[1] === "DESC";
+    return {
+      column,
+      descending,
+      nullsFirst: tail?.[2] === undefined ? descending : tail[2] === "FIRST",
+    };
+  });
+  return { limit, order };
+}
+
 async function generate(dataset: string, directory: string) {
   const queries = referenceQueries(dataset);
   mkdirSync(directory, { recursive: true });
@@ -59,15 +120,17 @@ async function generate(dataset: string, directory: string) {
       const insertQuery = db.prepare("INSERT INTO queries VALUES (?, ?)");
       const insertFloat = db.prepare("INSERT INTO float_inputs VALUES (?, ?)");
       const findFloat = db.prepare("SELECT evidence FROM float_inputs WHERE identity = ?");
-      for (const [query, sql] of queries) {
-        const plan = parseQuery(sql);
-        const subset = generatedReferenceLimit(sql, plan);
-        const limitTail =
-          plan.orderBy.length > 0 && plan.limit !== undefined
-            ? /\bLIMIT (\d+)(?:\s+OFFSET (\d+))?$/i.exec(sql)
-            : null;
-        if (plan.orderBy.length > 0 && plan.limit !== undefined && limitTail === null)
-          throw new Error(`${query}: unsupported PostgreSQL top-k tail`);
+      for (const [query, { sql, ordered }] of queries) {
+        const { limit, order } = await orderContract(pg, query, sql, ordered);
+        const subset = generatedReferenceLimit(sql);
+        const limitTail = limit ? /\bLIMIT (\d+)(?:\s+OFFSET (\d+))?$/i.exec(sql) : null;
+        if (limit && (limitTail === null || (order.length === 0) !== (subset !== undefined)))
+          throw new Error(`${query}: unsupported PostgreSQL LIMIT contract`);
+        const k = Number(limitTail?.[1]);
+        const answerSql =
+          limitTail !== null && subset === undefined
+            ? `${sql.slice(0, limitTail.index)}LIMIT ${k + 256} OFFSET ${Number(limitTail[2] ?? 0)}`
+            : sql;
         const companion = floatCompanion({ id: query, sql });
         db.exec("DELETE FROM float_inputs");
         let windowSum = 0;
@@ -112,7 +175,6 @@ async function generate(dataset: string, directory: string) {
           );
         }
         let fields: readonly PostgresField[] = [];
-        let order: ReferenceOrder[] = [];
         let identity: number[] = [];
         let rows = 0;
         function onFields(schema: readonly PostgresField[]) {
@@ -128,23 +190,14 @@ async function generate(dataset: string, directory: string) {
             )
           )
             throw new Error(`${query}: PostgreSQL companion keys do not match the result schema`);
-          order = plan.orderBy.map(({ expression, direction }) => {
-            if (expression.kind !== "column")
-              throw new Error(`${query}: unsupported order expression`);
-            const name = expression.reference.split(".").at(-1);
-            const column = schema.findIndex((field) => field.name === name);
-            if (column < 0)
-              throw new Error(`${query}: ORDER BY key is not projected: ${String(name)}`);
-            return { column, descending: direction === "desc" };
-          });
-          // Only answers whose order does not define their match need an index. A primary
-          // identifier already distinguishes the wide export without indexing its 200 fields.
-          if (order.length === 0 || order.some(({ column }) => schema[column]?.oid === 701)) {
-            identity =
-              query === "scan_export_all"
-                ? [0]
-                : schema.flatMap((field, c) => ([20, 21, 23, 25].includes(field.oid) ? [c] : []));
-          }
+          if (order.some(({ column }) => schema[column] === undefined))
+            throw new Error(`${query}: PostgreSQL sort key is not in the result schema`);
+          // Stable exact keys narrow the multiset search without changing its law. A
+          // primary identifier already distinguishes the wide export's 200-column rows.
+          identity =
+            query === "scan_export_all"
+              ? [0]
+              : schema.flatMap((field, c) => ([20, 21, 23, 25].includes(field.oid) ? [c] : []));
         }
         function onRows(batch: readonly PostgresRow[]) {
           for (const values of batch) {
@@ -201,22 +254,8 @@ async function generate(dataset: string, directory: string) {
             rows++;
           }
         }
-        await readPostgresAnswer(pg, sql, onFields, onRows);
-        const answerRows = rows;
-        // Keep the exact reply to the timed SQL. Extra candidates are untimed and cannot replace
-        // its first k rows. Only a float primary key can justify a different cutoff member.
-        if (limitTail !== null && order[0] !== undefined && fields[order[0].column]?.oid === 701) {
-          const offset = Number(limitTail[1]) + Number(limitTail[2] ?? 0);
-          await readPostgresAnswer(
-            pg,
-            `${sql.slice(0, limitTail.index)}LIMIT 256 OFFSET ${offset}`,
-            (schema) => {
-              if (JSON.stringify(schema) !== JSON.stringify(fields))
-                throw new Error(`${query}: PostgreSQL margin changed the answer schema`);
-            },
-            onRows,
-          );
-        }
+        await readPostgresAnswer(pg, answerSql, onFields, onRows);
+        const answerRows = limitTail === null ? rows : Math.min(k, rows);
         const metadata: ReferenceQuery = {
           fields,
           order,

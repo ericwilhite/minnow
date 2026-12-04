@@ -6,7 +6,7 @@
  */
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}(:?\d{2})?)?$/;
-export type ValueKind =
+type ValueKind =
   "integer" | "decimal" | "float" | "boolean" | "date" | "timestamp" | "timestamptz" | "text";
 
 export class WrongResult extends Error {
@@ -60,7 +60,7 @@ export function canonicalValue(value: unknown, kind?: ValueKind): string {
 }
 
 /** Only typed floats leave a JS number in the diagnostic dump. */
-export function comparableValue(value: unknown, kind?: ValueKind): number | string {
+function comparableValue(value: unknown, kind?: ValueKind): number | string {
   if (value === null) return "null";
   if (
     kind === "date" ||
@@ -101,70 +101,6 @@ export interface ResultView {
   readonly names: readonly string[];
   readonly rows: number;
   readonly columns: number;
-  kind?(column: number): ValueKind | undefined;
   sqlType?(column: number): string | undefined;
   get(row: number, column: number): unknown;
-}
-
-/** Larger exact answers travel as canonical lines rather than nested DevTools arrays. */
-export const DUMP_ROW_LIMIT = 2_000;
-const CHUNK_ROWS = 8_192;
-
-export interface ResultDigest {
-  readonly hash?: string;
-  readonly rows: number;
-  readonly columns: number;
-  readonly names: readonly string[];
-  readonly kinds: ReadonlyArray<ValueKind | null>;
-  readonly types: ReadonlyArray<string | null>;
-  readonly dump?: Array<Array<number | string>>;
-  readonly canonical?: string[];
-}
-
-/** A common exact representation for typed floats and the frozen untyped 0.x wire. */
-export function exactValue(value: number | string): string {
-  return typeof value === "number" ? `n:${normalizedNumber(String(value))}` : value;
-}
-
-export async function digestResult(result: ResultView, ordered: boolean): Promise<ResultDigest> {
-  const names = result.names;
-  if (names.length !== result.columns || new Set(names).size !== names.length)
-    throw new WrongResult("missing or repeated result column name");
-  const dump: Array<Array<number | string>> | undefined =
-    result.rows > DUMP_ROW_LIMIT ? undefined : [];
-  const kinds = names.map((_, column) => result.kind?.(column) ?? null);
-  const types = names.map((_, column) => result.sqlType?.(column) ?? null);
-  const lines: string[] = [];
-  const canonical: string[] = [];
-  const flush = () => {
-    canonical.push(lines.join(""));
-    lines.length = 0;
-  };
-  for (let r = 0; r < result.rows; r++) {
-    const row = kinds.map((kind, c) => comparableValue(result.get(r, c), kind ?? undefined));
-    dump?.push(row);
-    lines.push(`${JSON.stringify(row.map(exactValue))}\n`);
-    if (ordered && lines.length === CHUNK_ROWS) flush();
-  }
-  if (!ordered) lines.sort();
-  // JSON escapes embedded newlines; row boundaries are unambiguous and duplicates are retained.
-  for (let start = 0; start < lines.length; start += CHUNK_ROWS)
-    canonical.push(lines.slice(start, start + CHUNK_ROWS).join(""));
-  const digest =
-    dump === undefined
-      ? undefined
-      : await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical[0] ?? ""));
-  const hash =
-    digest === undefined
-      ? undefined
-      : [...new Uint8Array(digest)].map((n) => n.toString(16).padStart(2, "0")).join("");
-  return {
-    rows: result.rows,
-    columns: result.columns,
-    names,
-    kinds,
-    types,
-    ...(dump === undefined ? { canonical } : { dump }),
-    ...(hash === undefined ? {} : { hash }),
-  };
 }

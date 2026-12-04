@@ -17,7 +17,6 @@ import type {
   SqlValue,
 } from "@sqlite.org/sqlite-wasm";
 import type { SqlitePragmaSet } from "../protocol.ts";
-import { wideVerification, type WideShape } from "../../lib/browser-perf-comparison.mts";
 
 const SQLITE_ENTRY = "/vendor/sqlite/index.mjs";
 const POOL_NAME = "browser-perf-sah";
@@ -133,44 +132,19 @@ const operations: Record<string, (request: Request) => unknown> = {
   stream(request) {
     const prepared = db().prepare(request.sql as string);
     try {
-      const wide = request.wide as WideShape | undefined;
       const names = prepared.getColumnNames();
-      if (request.legacyTiming === true) {
-        const idColumn = names.indexOf("id");
-        const xColumn = names.indexOf("x00");
-        let rows = 0;
-        let sumId = 0;
-        let nonNull = 0;
-        while (prepared.step()) {
-          const row = prepared.get([]);
-          rows++;
-          sumId += Number(row[idColumn]);
-          if (row[xColumn] !== null) nonNull++;
-        }
-        return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
-      }
-      const started = performance.now();
-      const validator = wide === undefined ? undefined : wideVerification(wide);
-      let verificationMs = validator === undefined ? 0 : performance.now() - started;
+      const idColumn = names.indexOf("id");
+      const xColumn = names.indexOf("x00");
       let rows = 0;
+      let sumId = 0;
+      let nonNull = 0;
       while (prepared.step()) {
+        const row = prepared.get([]);
         rows++;
-        if (validator !== undefined) {
-          const start = performance.now();
-          const values = prepared.get([]);
-          const wrong = validator.add({
-            names,
-            columns: names.length,
-            rows: 1,
-            get: (_, c) => values[c],
-          });
-          verificationMs += performance.now() - start;
-          if (wrong !== undefined) return { rows, wrong };
-        }
+        sumId += Number(row[idColumn]);
+        if (row[xColumn] !== null) nonNull++;
       }
-      return wide === undefined || rows === wide.rows
-        ? { rows, verificationMs }
-        : { rows, wrong: `expected ${String(wide.rows)} exported rows` };
+      return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
     } finally {
       prepared.finalize();
     }

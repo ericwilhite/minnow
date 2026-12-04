@@ -4,7 +4,6 @@ import { closeSync, openSync, readSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { parseQuery } from "../../packages/core/src/next/lower/frontend.js";
 import {
   analyticsCells,
   analyticsDataset,
@@ -17,16 +16,9 @@ export const REFERENCE_DATASETS = ["S01", "W50K"] as const;
 export const REFERENCE_PG_VERSION = "180003";
 
 /** Qualify only the unfiltered full projection whose values the wide generator can prove. */
-export function generatedReferenceLimit(sql: string, plan = parseQuery(sql)): number | undefined {
-  if (
-    /^SELECT \* FROM events_wide LIMIT \d+$/i.test(sql) &&
-    plan.base.table === "events_wide" &&
-    plan.joins.length === 0 &&
-    plan.predicates.length === 0 &&
-    plan.orderBy.length === 0
-  )
-    return plan.limit;
-  return undefined;
+export function generatedReferenceLimit(sql: string): number | undefined {
+  const limit = /^SELECT \* FROM events_wide LIMIT (\d+)$/i.exec(sql)?.[1];
+  return limit === undefined ? undefined : Number(limit);
 }
 
 const fileHash = (file: string): string => {
@@ -47,14 +39,14 @@ const hash = (value: unknown): string =>
 const sourceHash = (paths: readonly string[]): string =>
   hash(paths.map((file) => fileHash(fileURLToPath(new URL(`../../${file}`, import.meta.url)))));
 
-export function referenceQueries(id: string): Map<string, string> {
+export function referenceQueries(id: string): Map<string, { sql: string; ordered: boolean }> {
   if (!REFERENCE_DATASETS.some((name) => name === id))
     throw new Error(`${id}: no qualified PostgreSQL reference`);
   const dataset = analyticsDataset(id);
   return new Map(
     analyticsCells(dataset).map(({ query }) => [
       query.id,
-      sqlFor(query, "minnow", principalRows(dataset)),
+      { sql: sqlFor(query, "minnow", principalRows(dataset)), ordered: query.ordered === true },
     ]),
   );
 }
@@ -70,8 +62,6 @@ export function referenceKey(id: string): string {
   ]);
   const generator = sourceHash([
     "package-lock.json",
-    "packages/core/src/next/lower/frontend.ts",
-    "packages/core/src/engine/query.ts",
     "scripts/browser-perf/postgres-reference.mts",
     "scripts/lib/browser-perf-float.mts",
     "scripts/lib/browser-perf-reference-store.mts",
@@ -89,6 +79,7 @@ interface Manifest {
 export interface ReferenceOrder {
   readonly column: number;
   readonly descending: boolean;
+  readonly nullsFirst: boolean;
 }
 
 export interface ReferenceQuery {

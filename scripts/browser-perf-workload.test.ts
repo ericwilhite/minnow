@@ -188,7 +188,12 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     minnow: { ok: true, timing, check: "match" as const },
     referenceOutcome: { ok: true, timing },
   };
-  expect(() => requireMeasuredCalibration(valid)).not.toThrow();
+  expect(() => requireMeasuredCalibration(valid, "next-idb")).not.toThrow();
+  for (const check of ["tolerance", "ties"] as const) {
+    const legacyAnswer = { ...valid, minnow: { ...valid.minnow, check } };
+    expect(() => requireMeasuredCalibration(legacyAnswer, "legacy")).not.toThrow();
+    expect(() => requireMeasuredCalibration(legacyAnswer, "next-idb")).toThrow("result-verified");
+  }
   for (const broken of [
     { ...valid, minnow: { ok: false } },
     { ...valid, referenceOutcome: { ok: false } },
@@ -196,7 +201,7 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     { ...valid, minnow: { ok: true, check: "match" as const } },
     { ...valid, minnow: { ...valid.minnow, check: "mismatch" as const } },
   ])
-    expect(() => requireMeasuredCalibration(broken)).toThrow("result-verified");
+    expect(() => requireMeasuredCalibration(broken, "legacy")).toThrow("result-verified");
 });
 
 it("separates the next typed lazy reference and byte spill caps from the legacy workload", () => {

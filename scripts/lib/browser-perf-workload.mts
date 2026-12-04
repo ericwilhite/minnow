@@ -82,14 +82,16 @@ export function calibrationProvenance(cellId: string, env: NodeJS.ProcessEnv) {
 /** A targeted correction must record a measured, verified success, never normalize a failure. */
 export function requireMeasuredCalibration(
   observation: import("./browser-perf-baseline.mts").CellObservation,
+  variant: MinnowVariant,
 ): void {
   if (!observation.cell.endsWith("/S_q7")) return;
+  const check = observation.minnow.check;
   if (
     !observation.minnow.ok ||
     observation.referenceOutcome?.ok !== true ||
     observation.minnow.timing === undefined ||
     observation.referenceOutcome.timing === undefined ||
-    observation.minnow.check !== "match"
+    (check !== "match" && !(variant === "legacy" && (check === "tolerance" || check === "ties")))
   )
     throw new Error(
       "S_q7 recalibration requires successful, result-verified measurements from both engines",

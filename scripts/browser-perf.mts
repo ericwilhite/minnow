@@ -15,7 +15,7 @@
  *                                   rebuild on OPFS or IndexedDB; each has its own profile
  *   --scale=default|large|all|<ids> analytics datasets; default W1M,W500,S1; large W5M,S5
  *   --only=<cells>                  comma-separated cell ids, query ids, or point cell names
- *   --with-sqlite                   add SQLite-Wasm to the analytics suite (W1M and S1 only)
+ *   --with-sqlite                   add SQLite-Wasm to legacy analytics (W1M, S1, W50K, S01)
  *   --warm=<n>                      warm runs per cell (default and minimum 5)
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
@@ -70,6 +70,7 @@ import {
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
 import { compareLegacyResults, type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
+import { knownReferenceFailures } from "./lib/browser-perf-reference-check.mts";
 import { formatMs, formatRatio, renderTable } from "./lib/browser-perf-results.mts";
 import {
   DEFAULT_PORT,
@@ -110,6 +111,10 @@ const {
   selected,
 } = laneOptions(process.argv.slice(2));
 const measureMargin = flag("measure-margin");
+
+const checkedSamples = (record: CellRecord): boolean =>
+  record.referenceDigests?.length === warm + 1 &&
+  record.referenceDigests.every((hash) => /^[0-9a-f]{64}$/.test(hash));
 
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
   flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
@@ -298,13 +303,7 @@ function judge(
       if (minnowVariant === "legacy") {
         check = compareLegacyResults(reference, minnow, analytics.query.ordered === true);
       } else {
-        check = [minnow, reference].every(
-          ({ referenceDigests }) =>
-            referenceDigests?.length === warm + 1 &&
-            referenceDigests.every((hash) => /^[0-9a-f]{64}$/.test(hash)),
-        )
-          ? "match"
-          : "mismatch-unverifiable";
+        check = [minnow, reference].every(checkedSamples) ? "match" : "mismatch-unverifiable";
       }
     }
     const minnowOutcome = outcome(minnow) ?? { ok: false };
@@ -321,12 +320,35 @@ function judge(
       },
       ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
     };
-    const verdicts = update
+    let verdicts = update
       ? []
       : evaluate(
           observation,
           measureMargin ? undefined : baseline?.profiles[profile]?.cells[cell],
         ).filter((verdict) => !measureMargin || verdict.kind !== "uncalibrated");
+    const known =
+      !update && minnowVariant !== "legacy" ? knownReferenceFailures.get(cell) : undefined;
+    if (known !== undefined && reference?.ok === true && checkedSamples(reference)) {
+      if (minnow.reopen?.ok === true && minnow.failure?.knownIssue === known.issue) {
+        verdicts = [
+          {
+            cell,
+            kind: "expected-failure",
+            fatal: false,
+            confirmable: false,
+            message: `reproduced the strict PostgreSQL type mismatch in #${known.issue}`,
+          },
+        ];
+      } else if (check === "match") {
+        verdicts.push({
+          cell,
+          kind: "unexpected-pass",
+          fatal: true,
+          confirmable: false,
+          message: `matched PostgreSQL; remove this expected failure with #${known.issue}`,
+        });
+      }
+    }
     judged.push({ observation, minnow, reference, others, verdicts });
   }
   return judged;
@@ -568,11 +590,20 @@ async function main(): Promise<number> {
   const summary = [
     `Browser performance lane — ${profile} — run ${run} — ${firstMinutes.toFixed(1)} min`,
     ...(measureMargin
-      ? ["Margin only: no baseline or target verdicts; correctness and reopen checks still apply."]
+      ? [
+          "Margin only: not a Gate A–D measurement. No baseline or target verdicts; correctness and reopen checks still apply.",
+        ]
       : []),
     `${minnowLabel()}, DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,
     `Columns: warm median / p95 · cold · peak renderer RSS. Ratio = Minnow ÷ reference warm medians (lower is better).`,
     summaryTables(judged, loads, profile),
+    ...judged.flatMap(({ minnow, verdicts }) => {
+      const message =
+        minnow.failure?.knownIssue === undefined
+          ? verdicts.find((v) => v.kind === "unexpected-pass")?.message
+          : minnow.failure.message;
+      return message === undefined ? [] : [`${minnow.cell}: ${message}`];
+    }),
   ].join("\n");
   writeFileSync(summaryFile, `${summary}\n`);
   log(`\n${summary}`);
@@ -588,7 +619,7 @@ async function main(): Promise<number> {
       return 1;
     }
     for (const j of judged) {
-      requireMeasuredCalibration(j.observation);
+      requireMeasuredCalibration(j.observation, minnowVariant);
       const calibration = calibrationProvenance(j.observation.cell, process.env);
       calibrated[j.observation.cell] = {
         ...calibrate(j.observation),

@@ -18,8 +18,7 @@ import { encodeStoreName } from "../../../packages/core/src/next/store-name.ts";
 import { NEXT_MEMORY_LIMIT_BYTES, type MinnowVariant } from "../catalogue.ts";
 import type { OpenRequest } from "../protocol.ts";
 import type { Engine } from "./app.ts";
-import type { ResultView, ValueKind } from "./canonical.ts";
-import { consumeWideExport } from "../../lib/browser-perf-comparison.mts";
+import type { ResultView } from "./canonical.ts";
 
 type NextStore = "opfs" | "indexeddb";
 
@@ -50,21 +49,8 @@ async function deleteStore(store: NextStore, name: string): Promise<void> {
     });
 }
 
-const resultKind: Partial<Record<Result["columns"][number]["type"]["kind"], ValueKind>> = {
-  int32: "integer",
-  int64: "integer",
-  float32: "float",
-  float64: "float",
-  decimal: "decimal",
-  bool: "boolean",
-  date: "date",
-  text: "text",
-};
-
 /** Decode only when an untimed consumer asks for values; preserve exact decimal text. */
-export function nextResultView(
-  result: Pick<Result, "columns" | "values" | "rowCount">,
-): ResultView {
+function nextResultView(result: Pick<Result, "columns" | "values" | "rowCount">): ResultView {
   const columns: Array<ReturnType<Result["values"]> | undefined> = [];
   return {
     get names() {
@@ -73,11 +59,6 @@ export function nextResultView(
     rows: result.rowCount,
     columns: result.columns.length,
     sqlType: (c) => result.columns[c]?.sqlType,
-    kind: (c) => {
-      const type = result.columns[c]?.type;
-      if (type?.kind === "timestamp") return type.zoned ? "timestamptz" : "timestamp";
-      return type === undefined ? undefined : resultKind[type.kind];
-    },
     get: (row, column) => (columns[column] ??= result.values(column))[row],
   };
 }
@@ -145,12 +126,6 @@ export async function openNext(
     },
     async *exportViews(sql) {
       for await (const frame of db.cursor(sql)) yield nextResultView(frame);
-    },
-    async exportAll(sql, wide) {
-      const batches = async function* () {
-        for await (const frame of db.cursor(sql)) yield nextResultView(frame);
-      };
-      return consumeWideExport(batches(), wide, "next");
     },
     async write(sql, params) {
       await db.execute(sql, params);

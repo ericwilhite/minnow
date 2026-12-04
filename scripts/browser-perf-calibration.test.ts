@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { GENERATOR_VERSION } from "./browser-perf/catalogue.ts";
+import { DATASET_COUNTS } from "./browser-perf/dataset-counts.ts";
 import type { LanePage } from "./lib/browser-perf-session.mts";
 import { referenceManifest, referenceSchema } from "./lib/browser-perf-reference-store.mts";
 
@@ -11,7 +12,8 @@ const replies = vi.hoisted(() => ({
   fault: "lost-page",
   injected: false,
   sample: 0,
-  value: "1",
+  value: "1" as string | number,
+  knownMismatchSeen: false,
   trace: [] as string[],
 }));
 const s01: Record<string, number> = {
@@ -44,6 +46,7 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
       return "test-worker";
     }
     override async openPage() {
+      let fields: Array<{ name: string; type: string }> = [];
       const call = async (
         method: string,
         input: {
@@ -65,8 +68,14 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
             return true;
           case "count": {
             const table = input.sql?.split(" ").at(-1) ?? "";
-            const count = s01[table];
+            const count = (replies.fault.startsWith("known-") ? DATASET_COUNTS.W50K : s01)?.[table];
             if (count === undefined) throw new Error(`Unexpected count of ${table}`);
+            if (
+              replies.fault === "known-reopen" &&
+              replies.engine === "minnow" &&
+              replies.knownMismatchSeen
+            )
+              return { ok: true, count: count - 1, ms: 1 };
             if (replies.fault === "short-load" || replies.fault === "short-cache") {
               replies.injected = true;
               return { ok: true, count: count / 10, ms: 1 };
@@ -85,12 +94,38 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
               totalMs: 10,
               engineMs: 9,
             };
+          case "loadWide":
+            return { ok: true, rows: 50_000, totalMs: 10, engineMs: 9 };
           case "settle":
             return { ok: true, observable: true, settledMs: 1 };
           case "startMeasuredSample": {
             const warm = replies.sample++ > 0;
             let time = 1;
             replies.value = "1";
+            if (replies.fault.startsWith("known-")) {
+              const expectedCell = input.sql?.includes("AVG(i05)") === true;
+              const minnow = replies.engine === "minnow";
+              const mismatch = expectedCell && minnow && replies.fault !== "known-pass";
+              replies.knownMismatchSeen ||= mismatch && replies.fault !== "known-different";
+              if (
+                (!expectedCell && minnow && replies.fault === "known-neighbor") ||
+                (expectedCell && !minnow && replies.fault === "known-duckdb")
+              )
+                replies.value = "2";
+              const name = expectedCell ? "a" : "n";
+              if (expectedCell && !minnow) replies.value = Number(replies.value);
+              const type = mismatch
+                ? replies.fault === "known-different"
+                  ? "bigint"
+                  : "double precision"
+                : expectedCell
+                  ? minnow
+                    ? "numeric"
+                    : "double"
+                  : "bigint";
+              fields = [{ name, type }];
+              return { ok: true, rows: 1, timeMs: time };
+            }
             if (
               input.sql?.includes("FROM payments") &&
               warm &&
@@ -106,7 +141,8 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
               }
               if (replies.fault === "short-samples" && warm) {
                 replies.injected = true;
-                return { ok: true, rows: 0, timeMs: 1, fields: [] };
+                fields = [];
+                return { ok: true, rows: 0, timeMs: 1 };
               }
               if (replies.fault === "nonfinite-samples" && warm) {
                 replies.injected = true;
@@ -128,13 +164,15 @@ vi.mock("./lib/browser-perf-session.mts", async (original) => {
                 replies.value = "";
               }
             }
+            fields = [{ name: "n", type: "bigint" }];
             return {
               ok: true,
               rows: 1,
               timeMs: time,
-              fields: [{ name: "n", type: "bigint" }],
             };
           }
+          case "describeMeasuredSample":
+            return { ok: true, fields };
           case "takeMeasuredRows":
             return { ok: true, rows: replies.value === "" ? [] : [[replies.value]] };
           case "runQuery":
@@ -206,6 +244,91 @@ it("keeps #100's cold digest, warm timings and single close for each legacy cell
     rmSync(scratch, { force: true, recursive: true });
   }
 });
+
+it.each([
+  ["known-reproduced", "schedule", "--measure-margin", 0, /expected-failure/],
+  ["known-pass", "schedule", "--measure-margin", 1, /unexpected-pass/],
+  ["known-different", "schedule", "--measure-margin", 1, /wrong-result/],
+  ["known-neighbor", "schedule", "--measure-margin", 1, /scan_selective_30col: wrong-result/],
+  ["known-reopen", "schedule", "--measure-margin", 1, /reopen-failure/],
+  [
+    "known-duckdb",
+    "schedule",
+    "--measure-margin",
+    1,
+    /duckdb failed the PostgreSQL reference check/,
+  ],
+  ["known-reproduced", "workflow_dispatch", "--measure-margin", 0, /expected-failure/],
+  ["known-pass", "workflow_dispatch", "--measure-margin", 1, /unexpected-pass/],
+  ["known-reproduced", "schedule", "--update", 1, /must be fixed, not calibrated/],
+])(
+  "checks strict expected failures: %s on %s (%s)",
+  async (fault, event, mode, status, diagnosis) => {
+    vi.resetModules();
+    replies.fault = fault;
+    replies.knownMismatchSeen = false;
+    const root = path.resolve(".amp/in/orb-backup");
+    mkdirSync(root, { recursive: true });
+    const scratch = mkdtempSync(path.join(root, "expected-failure-"));
+    const baseline = path.join(scratch, "baseline.json");
+    const before = '{"schemaVersion":2,"targets":{},"profiles":{}}\n';
+    writeFileSync(baseline, before);
+    const db = new DatabaseSync(path.join(scratch, "W50K.sqlite"));
+    try {
+      db.exec(referenceSchema);
+      for (const [query, name, type, oid] of [
+        ["scan_proj3_agg", "a", "numeric", 1700],
+        ["scan_selective_30col", "n", "bigint", 20],
+      ] as const) {
+        db.prepare("INSERT INTO queries VALUES (?, ?)").run(
+          query,
+          JSON.stringify({
+            fields: [{ name, type, oid }],
+            rows: 1,
+            storedRows: 1,
+            order: [],
+            identity: [],
+          }),
+        );
+        db.prepare("INSERT INTO answers VALUES (?, 0, '[]', ?)").run(query, '{"values":["1"]}');
+      }
+    } finally {
+      db.close();
+    }
+    writeFileSync(
+      path.join(scratch, "W50K.json"),
+      JSON.stringify(referenceManifest(scratch, "W50K")),
+    );
+    vi.stubEnv("MINNOW_BROWSER_PERF_BASELINE", baseline);
+    vi.stubEnv("MINNOW_BROWSER_PERF_DIR", scratch);
+    vi.stubEnv("MINNOW_BROWSER_PERF_REFERENCE", scratch);
+    vi.stubEnv("GITHUB_ACTIONS", "true");
+    vi.stubEnv("GITHUB_EVENT_NAME", event);
+    const oldArgs = process.argv;
+    const oldExit = process.exitCode;
+    process.argv = [
+      ...oldArgs.slice(0, 2),
+      "--minnow=next-idb",
+      "--scale=W50K",
+      "--only=scan_proj3_agg,scan_selective_30col",
+      mode,
+      `--out=${scratch}`,
+    ];
+    try {
+      await import("./browser-perf.mts");
+      expect(readFileSync(path.join(scratch, "lane.log"), "utf8")).toMatch(diagnosis);
+      const summary = readFileSync(path.join(scratch, "summary.txt"), "utf8");
+      if (mode === "--measure-margin") expect(summary).toContain("not a Gate A–D measurement");
+      if (replies.knownMismatchSeen) expect(summary).toMatch(/scan_proj3_agg.*#105/);
+      expect(readFileSync(baseline, "utf8")).toBe(before);
+      expect(process.exitCode).toBe(status);
+    } finally {
+      process.argv = oldArgs;
+      process.exitCode = oldExit;
+      rmSync(scratch, { force: true, recursive: true });
+    }
+  },
+);
 
 it.each([
   ["ok", "--update"],

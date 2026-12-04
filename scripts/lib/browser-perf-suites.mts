@@ -29,7 +29,7 @@ import type {
   PageResult,
   PointSamples,
 } from "../browser-perf/protocol.ts";
-import { checkReferenceSample } from "./browser-perf-reference-check.mts";
+import { checkReferenceSample, KnownReferenceFailure } from "./browser-perf-reference-check.mts";
 import { openReferenceStore } from "./browser-perf-reference-store.mts";
 import { WrongResult } from "../browser-perf/page/canonical.ts";
 import {
@@ -56,6 +56,7 @@ export interface FailureRecord {
   readonly class: FailureClass;
   readonly name: string;
   readonly message: string;
+  readonly knownIssue?: number;
   /** Where it failed: open, cold, warm, or the point operation. */
   readonly stage: string;
 }
@@ -651,34 +652,35 @@ async function referenceAnalyticsCell(
       if (
         !Number.isFinite(answer.timeMs) ||
         answer.timeMs <= 0 ||
-        (stream
-          ? answer.rows !== null
-          : answer.rows === null || !Number.isSafeInteger(answer.rows) || answer.rows < 0)
+        !Number.isSafeInteger(answer.rows) ||
+        answer.rows < 0
       )
         return fail(invalidSamples(1, stage));
-      let measuredMs = answer.timeMs;
+      const metadata = await attempt(
+        () => page.call("describeMeasuredSample", undefined, ctx.timeoutMs + 60_000),
+        stage,
+      );
+      if (!metadata.ok) return fail(metadata.failure);
       const chunks = async function* () {
-        for (let n = 0; answer.rows === null || n < answer.rows;) {
+        for (let n = 0; n < answer.rows;) {
           const reply = await page.call("takeMeasuredRows", undefined, ctx.timeoutMs);
           if (!reply.ok) throw new Error(reply.failure.message);
-          if (
-            stream &&
-            reply.rows.length === 0 &&
-            reply.timeMs !== undefined &&
-            Number.isFinite(reply.timeMs) &&
-            reply.timeMs >= answer.timeMs
-          ) {
-            measuredMs = reply.timeMs;
-            break;
-          }
-          if (reply.rows.length === 0 || reply.rows.length > 512)
+          if (reply.rows.length === 0 || reply.rows.length > Math.min(512, answer.rows - n))
             throw new Error("invalid measured result chunk");
           n += reply.rows.length;
           yield reply.rows;
         }
       };
       try {
-        digests.push(await checkReferenceSample(db, cell, engine, answer, chunks()));
+        digests.push(
+          await checkReferenceSample(
+            db,
+            cell,
+            engine,
+            { ...answer, fields: metadata.value.fields },
+            chunks(),
+          ),
+        );
       } catch (error) {
         if (!(error instanceof WrongResult)) return fail(thrownFailure("transport", error));
         return fail({
@@ -686,9 +688,10 @@ async function referenceAnalyticsCell(
           name: error.name,
           message: `${stage} ${sample}: ${error.message}`,
           stage: "verify",
+          ...(error instanceof KnownReferenceFailure ? { knownIssue: error.issue } : {}),
         });
       }
-      times.push(measuredMs);
+      times.push(answer.timeMs);
     }
     const [coldMs, ...samples] = times;
     const warmCpu = cpu.slice(1);

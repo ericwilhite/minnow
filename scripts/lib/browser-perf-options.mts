@@ -79,6 +79,8 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
     throw new Error(`--suite must be point, analytics or all`);
   if (minnowVariant !== "legacy" && suite !== "analytics")
     throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
+  if (minnowVariant !== "legacy" && flag("with-sqlite"))
+    throw new Error("--with-sqlite is available only with --minnow=legacy");
   const update = flag("update");
   if (flag("provisional") && flag("final"))
     throw new Error("--provisional and --final cannot be used together");
