@@ -4,29 +4,27 @@
  */
 import {
   ANALYTICS_DATASETS,
+  MINNOW_VARIANTS,
   POINT_CELLS,
   SMOKE_DATASETS,
   analyticsCells,
   analyticsDataset,
   type AnalyticsCell,
   type AnalyticsDataset,
+  type MinnowVariant,
   type PointCellName,
 } from "../browser-perf/catalogue.ts";
 
 export const MIN_WARM = 5;
 
-const KNOWN = new Set([
-  "suite",
-  "scale",
-  "only",
+const OPTIONS = new Set(["suite", "minnow", "scale", "only", "warm", "timeout-ms", "out"]);
+const FLAGS = new Set([
   "with-sqlite",
-  "warm",
-  "timeout-ms",
   "reload",
   "update",
+  "measure-margin",
   "provisional",
   "final",
-  "out",
   "no-confirm",
 ]);
 
@@ -34,6 +32,8 @@ export interface LaneOptions {
   flag(name: string): boolean;
   option(name: string): string | undefined;
   readonly suite: "point" | "analytics" | "all";
+  /** Which Minnow the `minnow` engine is; each variant has its own baseline profile. */
+  readonly minnowVariant: MinnowVariant;
   readonly update: boolean;
   readonly warm: number;
   readonly timeoutMs: number;
@@ -56,27 +56,53 @@ export function matchesOnly(cellId: string, names: readonly string[]): boolean {
 }
 
 export function laneOptions(argv: readonly string[]): LaneOptions {
-  const flag = (name: string): boolean => argv.includes(`--${name}`);
-  const option = (name: string): string | undefined =>
-    argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+  const parsed = new Map<string, string | undefined>();
   for (const argument of argv) {
-    const name = argument.replace(/^--/, "").split("=")[0] ?? "";
-    if (!argument.startsWith("--") || !KNOWN.has(name))
+    const equal = argument.indexOf("=");
+    const name = argument.slice(2, equal < 0 ? undefined : equal);
+    const value = equal < 0 ? undefined : argument.slice(equal + 1);
+    if (!argument.startsWith("--") || (!OPTIONS.has(name) && !FLAGS.has(name)))
       throw new Error(`Unknown argument ${argument}`);
+    if (parsed.has(name) || (value !== undefined) !== OPTIONS.has(name) || value?.trim() === "")
+      throw new Error(`Invalid option form: ${argument}`);
+    parsed.set(name, value);
   }
+  const flag = (name: string): boolean => parsed.has(name);
+  const option = (name: string): string | undefined => parsed.get(name);
 
-  const suite = option("suite") ?? "all";
+  const minnowVariant = (option("minnow") ?? "legacy") as MinnowVariant;
+  if (!MINNOW_VARIANTS.includes(minnowVariant))
+    throw new Error(`--minnow must be one of ${MINNOW_VARIANTS.join(", ")}`);
+  // The point suite is not wired for the rebuild yet: it defaults to analytics, and only that.
+  const suite = option("suite") ?? (minnowVariant === "legacy" ? "all" : "analytics");
   if (suite !== "point" && suite !== "analytics" && suite !== "all")
     throw new Error(`--suite must be point, analytics or all`);
+  if (minnowVariant !== "legacy" && suite !== "analytics")
+    throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
+  if (minnowVariant !== "legacy" && flag("with-sqlite"))
+    throw new Error("--with-sqlite is available only with --minnow=legacy");
   const update = flag("update");
-  const warm = Number(option("warm") ?? MIN_WARM);
-  if (!Number.isInteger(warm) || warm < 1) throw new Error("--warm must be a positive integer");
+  if (flag("provisional") && flag("final"))
+    throw new Error("--provisional and --final cannot be used together");
+  if (flag("measure-margin") && (update || minnowVariant === "legacy"))
+    throw new Error(
+      "--measure-margin requires next-opfs or next-idb and cannot be used with --update",
+    );
+  if (!update && (flag("provisional") || flag("final")))
+    throw new Error("--provisional and --final cannot be used without --update");
+  const positiveInteger = (name: string, fallback: number) => {
+    const value = option(name) ?? String(fallback);
+    const number = Number(value);
+    if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(number))
+      throw new Error(`--${name} must be a positive integer`);
+    return number;
+  };
+  const warm = positiveInteger("warm", MIN_WARM);
   if (warm < MIN_WARM && update)
     throw new Error(`--update needs at least ${String(MIN_WARM)} warm runs per cell`);
-  const timeoutMs = Number(option("timeout-ms") ?? 120_000);
-  const only = (option("only") ?? "").split(",").filter((s) => s.length > 0);
-  // `--only=,` would otherwise select every cell, so `--update` would recalibrate them all.
-  if (option("only") !== undefined && only.length === 0) throw new Error("--only names no cell");
+  const timeoutMs = positiveInteger("timeout-ms", 120_000);
+  const only = option("only")?.split(",") ?? [];
+  if (only.includes("")) throw new Error("--only names no cell");
 
   const scale = option("scale") ?? "default";
   const datasets =
@@ -110,6 +136,7 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
     flag,
     option,
     suite,
+    minnowVariant,
     update,
     warm,
     timeoutMs,

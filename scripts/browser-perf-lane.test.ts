@@ -1,12 +1,17 @@
+import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
+import { commerceEntities } from "../apps/site/bench/benchmark.ts";
 import {
+  ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
   sqlFor,
+  STAR_TABLES,
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
-import { canonicalValue, digestResult } from "./browser-perf/page/canonical.ts";
-import { wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
+import { DATASET_COUNTS } from "./browser-perf/dataset-counts.ts";
+import { canonicalValue } from "./browser-perf/page/canonical.ts";
+import { dimensionTables, wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
 import {
   browserPerfProfile,
   calibrate,
@@ -19,8 +24,16 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
+import { compareLegacyResults, referenceValueCheck } from "./lib/browser-perf-comparison.mts";
+import { floatBound, floatCompanion } from "./lib/browser-perf-float.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
-import { classifyFailure, compareResults, summarize } from "./lib/browser-perf-results.mts";
+import { checkReferenceSample } from "./lib/browser-perf-reference-check.mts";
+import {
+  generatedReferenceLimit,
+  referenceSchema,
+  type ReferenceRow,
+} from "./lib/browser-perf-reference-store.mts";
+import { classifyFailure, summarize } from "./lib/browser-perf-results.mts";
 
 const timing = (
   median: number,
@@ -32,6 +45,165 @@ const timing = (
   best,
   worst,
   count: 5,
+});
+
+describe("PostgreSQL reference value contracts", () => {
+  it("checks DuckDB HUGEINT without rounding away a one-unit mutation", () => {
+    const check = referenceValueCheck("duckdb", "hugeint", "bigint");
+    expect(check?.(9007199254740992n, "9007199254740992")).toBe(true);
+    expect(check?.(9007199254740993n, "9007199254740992")).toBe(false);
+  });
+
+  it("checks DuckDB DATE against the reference's exact UTC midnight", () => {
+    const check = referenceValueCheck("duckdb", "date", "timestamp with time zone");
+    const midnight = "2025-02-28 19:00:00-05";
+    expect(check?.(new Date("2025-03-01"), midnight)).toBe(true);
+    expect(check?.(new Date("2025-03-02"), midnight)).toBe(false);
+    expect(check?.(new Date("2025-03-01"), "2025-03-01 00:00:00.000001+00")).toBe(false);
+  });
+
+  it("compares unzoned calendar fields and zoned instants without losing microseconds", () => {
+    const wall = referenceValueCheck(
+      "minnow",
+      "timestamp without time zone",
+      "timestamp without time zone",
+    );
+    const instant = referenceValueCheck(
+      "minnow",
+      "timestamp with time zone",
+      "timestamp with time zone",
+    );
+    expect(wall?.("2024-01-01T00:00:00.000012", "2024-01-01 00:00:00.000012")).toBe(true);
+    expect(wall?.("2023-12-31T19:00:00.000012-05:00", "2024-01-01 00:00:00.000012")).toBe(false);
+    expect(wall?.("2024-01-01T00:00:00.000013", "2024-01-01 00:00:00.000012")).toBe(false);
+    expect(wall?.("2024-02-30T00:00:00", "2024-03-01 00:00:00")).toBe(false);
+    expect(instant?.("2023-12-31T19:00:00.000012-05:00", "2024-01-01 00:00:00.000012+00")).toBe(
+      true,
+    );
+  });
+
+  it("checks DuckDB DOUBLE to one representable step from the rounded NUMERIC", () => {
+    const check = referenceValueCheck("duckdb", "double", "numeric");
+    // Exactly half a step above 1; ties-to-even rounds to 1, not 1 + EPSILON.
+    const halfway = "1.00000000000000011102230246251565404236316680908203125";
+    expect(check?.(1 + Number.EPSILON, halfway)).toBe(true);
+    expect(check?.(1 + 2 * Number.EPSILON, halfway)).toBe(false);
+  });
+
+  it("refuses unlisted pairs even for equal values encoded the same way", () => {
+    expect(referenceValueCheck("duckdb", "decimal(38,0)", "bigint")).toBeUndefined();
+    expect(referenceValueCheck("duckdb", "uuid", "text")).toBeUndefined();
+    expect(referenceValueCheck("duckdb", "decimal(p,s)", "numeric")).toBeUndefined();
+    expect(
+      referenceValueCheck("duckdb", "decimal(38,2)", "numeric(12,3)")?.("12.50", "12.500"),
+    ).toBe(true);
+    expect(referenceValueCheck("minnow", "numeric(12,2)", "numeric(12,3)")).toBeUndefined();
+    expect(referenceValueCheck("minnow", "double precision", "numeric")).toBeUndefined();
+    expect(referenceValueCheck("minnow", "numeric", "numeric")?.("12.500", "12.50")).toBe(false);
+  });
+
+  it("uses only the PG float8 limit, including zero for exact singletons", () => {
+    const check = referenceValueCheck("duckdb", "double", "double precision");
+    expect(check?.(42, "42")).toBe(false);
+    expect(check?.(42, "42", 0)).toBe(true);
+    expect(check?.(42.125, "42", 0.125)).toBe(true);
+    expect(check?.(42.25, "42", 0.125)).toBe(false);
+  });
+});
+
+describe("per-sample PostgreSQL reference", () => {
+  it("requires the exact top cutoff and rejects rows beyond the stored margin", async () => {
+    const dataset = analyticsDataset("W50K");
+    const c = analyticsCells(dataset).find(({ query }) => query.id === "agg_highcard_text");
+    if (c === undefined) throw new Error("missing top-k workload");
+    const topCell = c;
+    const fields = [
+      { name: "h00", type: "text", oid: 25 },
+      { name: "s", type: "double precision", oid: 701 },
+    ];
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(referenceSchema);
+      db.prepare("INSERT INTO queries VALUES (?, ?)").run(
+        c.query.id,
+        JSON.stringify({
+          fields,
+          rows: 2,
+          storedRows: 3,
+          identity: [0],
+          order: [
+            { column: 1, descending: true, nullsFirst: true },
+            { column: 0, descending: false, nullsFirst: false },
+          ],
+        }),
+      );
+      const insert = db.prepare("INSERT INTO answers VALUES (?, ?, ?, ?)");
+      for (const [index, key, score] of [
+        [0, "a", "5"],
+        [1, "b", "4"],
+        [2, "c", "4"],
+      ] as const) {
+        const row: ReferenceRow = { values: [key, score], float: { 1: [1, score] } };
+        insert.run(c.query.id, index, JSON.stringify([key]), JSON.stringify(row));
+      }
+      function check(...rows: Array<[string, number | null]>) {
+        const chunks = async function* () {
+          for (const row of rows) yield [row];
+        };
+        return checkReferenceSample(
+          db,
+          topCell,
+          "minnow",
+          { rows: rows.length, timeMs: 1, fields },
+          chunks(),
+        );
+      }
+      await expect(check(["a", 5], ["b", 4])).resolves.toMatch(/^[0-9a-f]{64}$/);
+      await expect(check(["b", 4], ["a", 5])).rejects.toThrow(/PG ORDER BY inversion/);
+      await expect(check(["a", 5], ["c", 4])).rejects.toThrow(/mandatory PostgreSQL top-k/);
+      await expect(check(["b", 4], ["c", 4])).rejects.toThrow(/mandatory PostgreSQL top-k/);
+      await expect(check(["a", 5], ["unseen", 4])).rejects.toThrow(
+        /absent from PostgreSQL reference/,
+      );
+      await expect(check(["a", 5], ["b", 4.0000005])).rejects.toThrow(
+        /absent from PostgreSQL reference/,
+      );
+
+      // Unlike equal singleton scores, this strictly lower candidate and rank 2 have
+      // overlapping PG reduction intervals. Both can legally fill the last slot.
+      const near = 4 - 2 * Number.EPSILON;
+      const update = db.prepare("UPDATE answers SET payload = ? WHERE query = ? AND ordinal = ?");
+      update.run(JSON.stringify({ values: ["b", "4"], float: { 1: [3, "8"] } }), c.query.id, 1);
+      update.run(
+        JSON.stringify({ values: ["c", String(near)], float: { 1: [3, "8"] } }),
+        c.query.id,
+        2,
+      );
+      await expect(check(["a", 5], ["c", near])).resolves.toMatch(/^[0-9a-f]{64}$/);
+      await expect(check(["c", near], ["b", 4])).rejects.toThrow(/PG ORDER BY inversion/);
+
+      // A partial sort does not use PostgreSQL's ordinal as an implicit tie-breaker.
+      // NULL forms its own sort bucket; two null keys can appear in either order.
+      db.prepare("UPDATE queries SET metadata = ? WHERE id = ?").run(
+        JSON.stringify({
+          fields,
+          rows: 3,
+          storedRows: 3,
+          identity: [0],
+          order: [{ column: 1, descending: true, nullsFirst: true }],
+        }),
+        c.query.id,
+      );
+      update.run(JSON.stringify({ values: ["b", null] }), c.query.id, 1);
+      update.run(JSON.stringify({ values: ["c", null] }), c.query.id, 2);
+      await expect(check(["c", null], ["b", null], ["a", 5])).resolves.toMatch(/^[0-9a-f]{64}$/);
+      await expect(check(["a", 5], ["b", null], ["c", null])).rejects.toThrow(
+        /PG ORDER BY inversion/,
+      );
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("browser lane host checks", () => {
@@ -92,74 +264,144 @@ describe("browser lane statistics and failures", () => {
 });
 
 describe("browser lane result checks", () => {
-  it("accepts equal hashes and float noise, and rejects different values", () => {
-    expect(compareResults({ hash: "a" }, { hash: "a" }, true)).toBe("match");
-    const reference = { hash: "a", dump: [[1, "x", 0.1 + 0.2]] };
-    expect(compareResults(reference, { hash: "b", dump: [[1, "x", 0.3]] }, true)).toBe("tolerance");
-    expect(compareResults(reference, { hash: "b", dump: [[1, "x", 0.31]] }, true)).toBe("mismatch");
-    expect(compareResults({ hash: "a" }, { hash: "b" }, false)).toBe("mismatch-unverifiable");
+  const cell = (id: string) => {
+    const match = analyticsCells(analyticsDataset(id.split("/")[0] ?? "")).find((c) => c.id === id);
+    if (match === undefined) throw new Error(`Missing ${id}`);
+    return match;
+  };
+  it.each([["--only"], ["--measure-margin=true", "--update"]])(
+    "rejects a malformed CLI selection %j",
+    (...args) => {
+      expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(
+        /Invalid option form/,
+      );
+    },
+  );
+
+  it("applies the float bound only to a declared aggregate and uses zero for a singleton", () => {
+    const q = cell("S01/S_fact_fact").query;
+    expect(floatBound(1, 1, true)).toBe(0);
+    expect(floatBound(1, 1)).toBe(0);
+    expect(floatBound(2, 2)).toBeCloseTo(2 ** -51, 28);
+    for (const sql of [
+      q.sql.replace("i.unit_price)", "i.unit_price ORDER BY i.item_id)"),
+      q.sql.replace("SUM(i.quantity * i.unit_price)", "SUM(i.quantity)"),
+      q.sql.replace("SUM(i.quantity * i.unit_price)", "MAX(i.quantity * i.unit_price)"),
+    ]) {
+      expect(() => floatCompanion({ ...q, sql })).toThrow(
+        /missing declared unordered float8 aggregate/,
+      );
+    }
+    expect(floatCompanion(cell("W50K/win_median_pct").query)).toBeUndefined();
   });
 
-  it("separates tie reordering from a wrong order", () => {
-    const reference = {
-      hash: "a",
-      dump: [
-        ["p", 1.0000000000001],
-        ["q", 1],
-      ],
-    };
-    expect(
-      compareResults(
-        reference,
-        {
-          hash: "b",
-          dump: [
-            ["q", 1],
-            ["p", 1],
-          ],
-        },
-        true,
-      ),
-    ).toBe("ties");
-    expect(
-      compareResults(
-        reference,
-        {
-          hash: "b",
-          dump: [
-            ["q", 1],
-            ["p", 1],
-          ],
-        },
-        false,
-      ),
-    ).toBe("tolerance");
+  it("refuses a constant in place of the declared outer window MAX", () => {
+    const q = cell("W50K/win_running_sum").query;
+    const sql = q.sql.replace("MAX(rs) AS mx", "CAST(123 AS DOUBLE PRECISION) AS mx");
+    expect(sql).not.toBe(q.sql);
+    expect(() => floatCompanion({ ...q, sql })).toThrow(/invalid declared float8 window/);
+  });
+
+  it("traces a declared float through the ranked CTE", () => {
+    const q = cell("S01/S_q7").query;
+    expect(floatCompanion(q)?.columns).toEqual(["revenue"]);
+    const sql = q.sql.replace(
+      "revenue, DENSE_RANK()",
+      "CAST(123 AS DOUBLE PRECISION) AS revenue, DENSE_RANK()",
+    );
+    expect(sql).not.toBe(q.sql);
+    expect(() => floatCompanion({ ...q, sql })).toThrow(
+      /missing declared unordered float8 aggregate/,
+    );
+  });
+
+  it.each([
+    ["--update", "--provisional", "--final"],
+    ["--update", "--measure-margin"],
+    ["--measure-margin", "--provisional"],
+    ["--measure-margin", "--final"],
+  ])("rejects contradictory CLI flags %j %j", (...args) => {
+    expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(/cannot/);
+  });
+
+  it("keeps #100's legacy digest verdict and approximate fallback without a SQL type check", () => {
+    const ref = { hash: "old-ref", dump: [[123, 2679.6300000000265]] };
+    const candidate = { hash: "old-candidate", dump: [[123, 2679.630000000013]] };
+    expect(compareLegacyResults(ref, ref, false)).toBe("match");
+    expect(compareLegacyResults(ref, candidate, false)).toBe("tolerance");
+    expect(compareLegacyResults(ref, { ...candidate, dump: [[124, 2679.63]] }, false)).toBe(
+      "mismatch",
+    );
   });
 
   it("canonicalizes each engine's representation of the same value", () => {
-    expect(canonicalValue("12.50")).toBe(canonicalValue(12.5));
-    expect(canonicalValue("2024-01-01")).toBe(canonicalValue(new Date("2024-01-01T00:00:00Z")));
-    expect(canonicalValue(true)).toBe(canonicalValue(1));
-    expect(canonicalValue(10n)).toBe(canonicalValue(10));
-    const rows = [
-      [1, "a"],
-      [2, "b"],
-    ];
-    const view = (data: Array<Array<number | string>>) => ({
-      rows: data.length,
-      columns: 2,
-      get: (r: number, c: number) => data[r]?.[c],
-    });
-    expect(digestResult(view(rows), false).hash).toBe(
-      digestResult(view([...rows].reverse()), false).hash,
+    expect(canonicalValue("12.50", "decimal")).toBe(canonicalValue("12.5", "decimal"));
+    expect(canonicalValue("12.50", "text")).not.toBe(canonicalValue("12.5", "text"));
+    expect(canonicalValue("2024-01-01", "date")).toBe(
+      canonicalValue(new Date("2024-01-01T00:00:00Z")),
     );
-    expect(digestResult(view(rows), true).hash).not.toBe(
-      digestResult(view([...rows].reverse()), true).hash,
-    );
+    expect(canonicalValue(true, "boolean")).toBe(canonicalValue(1, "boolean"));
+    expect(canonicalValue(10n, "integer")).toBe(canonicalValue(10, "integer"));
+  });
+});
+
+describe("next/ results in the lane's canonical form", () => {
+  it("reads zone-less TIMESTAMP text as UTC whatever the host's zone", () => {
+    const zone = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    try {
+      const utc = new Date("2024-01-01T10:00:00.123Z");
+      expect(canonicalValue("2024-01-01T10:00:00.123456", "timestamp")).not.toBe(
+        canonicalValue(utc),
+      );
+      expect(canonicalValue("2024-01-01 10:00:00.123", "timestamp")).toBe(canonicalValue(utc));
+      expect(canonicalValue("2024-01-01T05:00:00.123-05:00", "timestamp")).toBe(
+        canonicalValue(utc),
+      );
+    } finally {
+      if (zone === undefined) delete process.env.TZ;
+      else process.env.TZ = zone;
+    }
+  });
+});
+
+describe("generated-row check", () => {
+  it("checks only the declared unordered LIMIT as a subset", () => {
+    const query = WIDE_QUERIES.find(({ id }) => id === "scan_first_page");
+    if (query === undefined) throw new Error("missing first-page workload");
+    expect(generatedReferenceLimit(query.sql)).toBe(100);
+    for (const extra of [
+      "ORDER BY id",
+      "WHERE id > 100",
+      "JOIN dim_d03 ON events_wide.d03 = dim_d03.k",
+    ]) {
+      expect(generatedReferenceLimit(query.sql.replace("LIMIT", `${extra} LIMIT`))).toBeUndefined();
+    }
+    expect(generatedReferenceLimit(query.sql.replace(" LIMIT 100", ""))).toBeUndefined();
   });
 });
 
 describe("browser lane datasets", () => {
+  it("covers every table at every configured scale in the independent manifest", () => {
+    expect(Object.keys(DATASET_COUNTS).sort()).toEqual(
+      ANALYTICS_DATASETS.map(({ id }) => id).sort(),
+    );
+    for (const dataset of ANALYTICS_DATASETS) {
+      const population =
+        dataset.kind === "W"
+          ? {
+              events_wide: dataset.rows,
+              ...Object.fromEntries(dimensionTables().map(({ name, rows }) => [name, rows.length])),
+            }
+          : Object.fromEntries(
+              commerceEntities
+                .filter(({ name }) => STAR_TABLES.includes(name))
+                .map(({ name, rows }) => [name, rows(dataset.scale)]),
+            );
+      expect(DATASET_COUNTS[dataset.id], dataset.id).toEqual(population);
+    }
+  });
+
   it("generates the same values on every call", () => {
     const spec = wideSpec(200);
     expect(spec).toHaveLength(200);
@@ -210,6 +452,15 @@ describe("browser lane baseline", () => {
       "linux-x64-chromium151-ci",
     );
     expect(() => browserPerfProfile("nightly")).toThrow();
+  });
+
+  it("cannot calibrate an overflowed ratio or threshold", () => {
+    expect(() => calibrate(observation(Number.MAX_VALUE, 1e-6))).toThrow(
+      /ratio must be a positive finite number/,
+    );
+    expect(() => calibrate(observation(Number.MAX_VALUE * 0.75, 1))).toThrow(
+      /threshold must be a positive finite number/,
+    );
   });
 
   it("calibrates a ratio with bounded headroom, and a known failure with its class", () => {
@@ -334,7 +585,7 @@ describe("lane options", () => {
   it("refuses an --only that names no cell, which would otherwise select every cell", () => {
     // A `cells=","` dispatch reaches the driver as `--update --only=,`.
     for (const only of [",", ",,,", ""])
-      expect(() => laneOptions(["--update", `--only=${only}`])).toThrow("--only names no cell");
+      expect(() => laneOptions(["--update", `--only=${only}`])).toThrow(/--only/);
     expect(laneOptions(["--update"]).only).toEqual([]);
   });
 
@@ -361,5 +612,25 @@ describe("lane options", () => {
       "W5M/lookup_point_pk",
       "W5M/lookup_range_pk",
     ]);
+  });
+
+  it("runs the rebuild on the analytics suite only, and keeps legacy's default", () => {
+    expect(laneOptions([]).minnowVariant).toBe("legacy");
+    expect(laneOptions([]).selected.some((cell) => cell.startsWith("point/"))).toBe(true);
+    for (const variant of ["next-opfs", "next-idb"]) {
+      const options = laneOptions([`--minnow=${variant}`]);
+      expect(options.suite).toBe("analytics");
+      expect(options.selected.length).toBeGreaterThan(0);
+      expect(options.selected.some((cell) => cell.startsWith("point/"))).toBe(false);
+      for (const suite of ["point", "all"])
+        expect(() => laneOptions([`--minnow=${variant}`, `--suite=${suite}`])).toThrow(
+          "runs only --suite=analytics",
+        );
+    }
+    expect(() => laneOptions(["--minnow=next"])).toThrow("--minnow must be one of");
+    expect(() => laneOptions(["--minnow=next-idb", "--with-sqlite"])).toThrow(
+      "only with --minnow=legacy",
+    );
+    expect(laneOptions(["--minnow=legacy", "--with-sqlite"]).flag("with-sqlite")).toBe(true);
   });
 });

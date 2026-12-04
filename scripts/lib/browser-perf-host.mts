@@ -155,9 +155,11 @@ export interface MemoryStatus {
 export function memoryStatus(pid: number): MemoryStatus | undefined {
   const status = readProc(pid, "status");
   if (status === undefined) return undefined;
-  const field = (key: string): number =>
-    Number(new RegExp(`${key}:\\s+(\\d+)`).exec(status)?.[1] ?? 0) / 1024;
-  return { rssMB: field("VmRSS"), peakMB: field("VmHWM") };
+  const rss = /^VmRSS:\s+(\d+)/m.exec(status)?.[1];
+  const peak = /^VmHWM:\s+(\d+)/m.exec(status)?.[1];
+  return rss === undefined || peak === undefined
+    ? undefined
+    : { rssMB: Number(rss) / 1024, peakMB: Number(peak) / 1024 };
 }
 
 /** Resets VmHWM to the current RSS (`clear_refs` 5), so the next peak belongs to one cell. */

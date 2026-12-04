@@ -5,7 +5,7 @@
 # judges ratios against a competitor measured in the same run, confirms a flagged cell in a fresh
 # browser before failing, and never blocks a merge: a shared runner measures itself as much as the
 # code. Unlike the Node gate it also fails at once when a Minnow store will not reopen after a
-# failed cell, or when Minnow's answer differs from the competitor's.
+# failed cell, or when an answer fails the suite's correctness check.
 #
 # Shared ubuntu workers observe R6 and enforce structural invariants, not absolute latency.
 # R6 acceptance remains NOT ACCEPTED (release-blocking for 1.0) until a qualified quiet runner
@@ -15,15 +15,20 @@ name: Browser performance
 
 on:
   schedule:
-    # 08:00 UTC daily, after the Node performance gate.
+    # 08:00 UTC daily, after the Node performance gate: every Minnow variant.
     - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
+      minnow:
+        description: "Which Minnow: legacy (published 0.x), next-opfs or next-idb (the 1.0 rebuild), or all"
+        default: legacy
+        type: choice
+        options: [all, legacy, next-opfs, next-idb]
       scale:
-        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), or all"
+        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (rebuild-only: W50K, S01), or all"
         default: default
         type: choice
-        options: [default, large, all]
+        options: [default, large, smoke, all]
       recalibrate:
         description: "Hosted calibration only: S_q7 cites the 4e7b6a0c NUMERIC ROUND correction; cells records the cells named below"
         default: none
@@ -33,19 +38,92 @@ on:
         description: "With recalibrate=cells: comma-separated cell or query ids, e.g. lookup_point_pk,lookup_range_pk"
         default: ""
         type: string
+      measure_margin:
+        description: "Measure next/ elapsed time and disk before calibration; no baseline comparisons or writes"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
-  lane:
-    name: Browser performance lane
+  reference:
+    name: PostgreSQL reference (${{ matrix.scale }})
+    if: github.event_name == 'schedule' || inputs.minnow != 'legacy'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        scale: [S01, W50K]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Measure hosted reference scratch capacity
+        if: matrix.scale == 'W50K'
+        shell: bash
+        run: |
+          df -B1 "$RUNNER_TEMP"
+          # Share the measurement before attempting the still-unqualified W5M generation.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -B1 "$RUNNER_TEMP" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: bash scripts/ci-install.sh
+      - name: Compute exact reference key
+        id: key
+        env:
+          DATASET: ${{ matrix.scale }}
+        run: |
+          key=$(npx vite-node scripts/browser-perf-reference.mts "$DATASET" --key)
+          test -n "$key"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        id: cache
+        with:
+          path: pg-reference
+          key: browser-perf-reference-${{ runner.os }}-${{ steps.key.outputs.key }}
+      - name: Generate reference with PostgreSQL 18
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          DATASET: ${{ matrix.scale }}
+        run: npx vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference
+      - name: Verify the reference bundle before upload
+        env:
+          DATASET: ${{ matrix.scale }}
+        run: npx vite-node scripts/browser-perf-reference.mts "$DATASET" pg-reference --verify
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pg-reference-${{ matrix.scale }}
+          path: pg-reference/
+          if-no-files-found: error
+
+  lane:
+    name: Browser performance lane (${{ matrix.minnow }}, ${{ matrix.scale }})
+    needs: reference
+    # Legacy has no calibrated smoke cells; an explicit legacy/smoke request skips the lane.
+    if: always() && !cancelled() && !(inputs.scale == 'smoke' && inputs.minnow == 'legacy')
+    runs-on: ubuntu-latest
+    # Each variant on its own runner, with its own DuckDB and SQLite references measured there.
+    strategy:
+      fail-fast: false
+      # BROWSER_LANE_LARGE_REFERENCES: restore the scheduled rebuild sizes and their gates
+      # together once the larger PG references qualify.
+      matrix: >-
+        ${{ fromJSON(
+          github.event_name == 'schedule' &&
+            '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke","margin":true},{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
+          format('{{"minnow":{0},"scale":["{1}"]}}',
+            (inputs.minnow || 'all') == 'all' &&
+              (inputs.scale == 'smoke' && '["next-opfs","next-idb"]' || '["legacy","next-opfs","next-idb"]') ||
+              format('["{0}"]', inputs.minnow),
+            inputs.scale || 'default')
+        ) }}
     # Measured locally (8 threads, busy): a whole default run -- the point suite, then W1M, W500 and
     # S1 including their first loads and one W1M reload after a corrupted store -- took 62 minutes;
     # with the datasets cached, about 45. A 4-vCPU runner is slower and loads every night, so the
     # default run gets 240 minutes. The large scales take hours and are opt-in.
-    timeout-minutes: ${{ (inputs.scale || 'default') == 'default' && 240 || 355 }}
+    timeout-minutes: ${{ matrix.scale == 'default' && 240 || 355 }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -62,6 +140,12 @@ jobs:
           dd --version
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
+      - uses: actions/download-artifact@v5
+        if: matrix.minnow != 'legacy'
+        with:
+          pattern: pg-reference-*
+          merge-multiple: true
+          path: pg-reference
       - name: Run the lane
         # An explicit Bash shell enables pipefail, so tee cannot turn a failed lane into a green job.
         shell: bash
@@ -69,12 +153,19 @@ jobs:
           # On the runner's disk, never tmpfs; the lane refuses a memory filesystem. The `runner`
           # context is only available at step level.
           MINNOW_BROWSER_PERF_DIR: ${{ runner.temp }}/minnow-browser-perf
+          MINNOW_BROWSER_PERF_REFERENCE: ${{ github.workspace }}/pg-reference
           # Inputs reach the shell as variables, never as interpolated script text.
-          SCALE: ${{ inputs.scale || 'default' }}
+          SCALE: ${{ matrix.scale }}
+          MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
+          MEASURE_MARGIN: ${{ matrix.minnow != 'legacy' && (matrix.margin || inputs.measure_margin) || false }}
         run: |
-          args=(--scale="$SCALE" --out=browser-perf-results)
+          if [[ "$SCALE" == smoke ]]; then SCALE=W50K,S01; fi
+          args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
+          if [[ "$MEASURE_MARGIN" == true ]]; then
+            args+=(--measure-margin)
+          fi
           if [[ -n "$CELLS" && "$RECALIBRATE" != cells ]]; then
             echo "cells is read only with recalibrate=cells" >&2
             exit 1
@@ -97,7 +188,8 @@ jobs:
         # The rebuild core's storage in real Chromium on the runner's disk, OPFS and IndexedDB:
         # cache hits, a cold coalesced slab read, publish latency, commit latency with and without
         # a log flush. Recorded nightly next to the lane's results; nothing judges it yet.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -110,7 +202,8 @@ jobs:
         # real Chromium: prebuilt batches, operator cost only, wall time min and median of five.
         # Recorded nightly so layout changes (row layout, partitioning) use the same scheduled
         # runner; nothing judges it or qualifies host quietness.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -125,7 +218,8 @@ jobs:
         # renderer RSS peak, worker heap and pool residency. This bypasses the real scan and
         # result transport; the next step measures those. Both are recorded, not judged.
         # A runner whose disk cannot take the table can lower MINNOW_EXPORT_ROWS.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         env:
           MINNOW_EXPORT_ROWS: "1048576"
@@ -140,7 +234,8 @@ jobs:
         # Five cold exports share one owner; record rows/s, setup-excluded worker CPU and RSS
         # from a fixed post-setup baseline. The generated group is copied to distinct addresses.
         # No throughput or memory threshold is enforced by this recorded-only step.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         env:
           MINNOW_EXPORT_ROWS: "1048576"
@@ -156,7 +251,8 @@ jobs:
         # of a worker running builders, publish, reclaim, log flush and truncate, and spill; after
         # each, a new worker reopens, checks the acknowledged root and log bytes, audits exactly and
         # carries on. Any corruption fails the step; the kill and phase table is recorded.
-        if: always()
+        # Independent of the lane's Minnow variant: once per run, beside the legacy lane.
+        if: always() && matrix.minnow == 'legacy'
         shell: bash
         run: |
           mkdir -p browser-perf-results
@@ -169,7 +265,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: browser-perf
+          name: browser-perf-${{ matrix.minnow }}-${{ matrix.scale }}
           path: |
             browser-perf.txt
             storage-microbench.txt

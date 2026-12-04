@@ -19,8 +19,8 @@
  * fails on one. `--update` rewrites a profile's calibration and leaves the targets alone.
  */
 import type { EngineId } from "../browser-perf/catalogue.ts";
-import type { FailureClass, ResultCheck, TimingSummary } from "./browser-perf-results.mts";
-import { isMismatch } from "./browser-perf-results.mts";
+import { isMismatch, type ResultCheck } from "./browser-perf-comparison.mts";
+import type { FailureClass, TimingSummary } from "./browser-perf-results.mts";
 
 export interface CellBaseline {
   /** SHA-256 of the exact SQL, dataset identity, scale and execution options. */
@@ -32,7 +32,7 @@ export interface CellBaseline {
   readonly failure?: FailureClass;
   /** Minnow ÷ reference warm medians when the baseline was recorded. */
   readonly ratio?: number;
-  /** The ratio regression threshold. Absent when the reference engine itself fails the cell. */
+  /** The ratio regression threshold for a cell that completed. */
   readonly threshold?: number;
 }
 
@@ -173,6 +173,7 @@ export function browserPerfProfile(
 export interface EngineOutcome {
   readonly ok: boolean;
   readonly failure?: FailureClass;
+  readonly failureStage?: string;
   readonly timing?: TimingSummary;
   /** Measured once (a load), so it has no spread to read. */
   readonly onceOnly?: boolean;
@@ -182,6 +183,8 @@ export interface CellObservation {
   readonly workload: string;
   readonly cell: string;
   readonly reference: EngineId;
+  /** Rebuild analytics cannot calibrate an execution that returned no answer. */
+  readonly requireAnswer?: true;
   readonly minnow: EngineOutcome & {
     /** The store would not reopen after this cell failed. */
     readonly reopenFailed?: boolean;
@@ -193,6 +196,8 @@ export interface CellObservation {
 
 export type VerdictKind =
   | "ok"
+  | "expected-failure"
+  | "unexpected-pass"
   | "reopen-failure"
   | "wrong-result"
   | "newly-failing"
@@ -201,7 +206,7 @@ export type VerdictKind =
   | "changed-workload"
   | "newly-completing"
   | "failure-changed"
-  | "reference-failed";
+  | "missing-evidence";
 
 export interface Verdict {
   readonly cell: string;
@@ -248,25 +253,60 @@ export function thresholdFor(
 
 const significant = (value: number): number => Number(value.toPrecision(3));
 
+function missingEvidence({
+  cell,
+  minnow,
+  referenceOutcome,
+  reference,
+  requireAnswer,
+}: CellObservation): string | undefined {
+  if (
+    minnow.failureStage === "transport" ||
+    (cell.startsWith("point/") &&
+      !minnow.ok &&
+      minnow.failureStage !== cell.slice(6) &&
+      !(cell === "point/pk_read_cold_1m" && minnow.failureStage === "cold read")) ||
+    minnow.failureStage === "load" ||
+    minnow.failureStage === "open" ||
+    minnow.failureStage === "verify"
+  )
+    return `Minnow did not complete the required ${minnow.failureStage} step`;
+  if (requireAnswer === true && !minnow.ok)
+    return `Minnow did not supply a worker answer (${minnow.failure ?? "unknown failure"})`;
+  if (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined)
+    return `${reference} did not supply a reference measurement`;
+  if (
+    minnow.ok &&
+    (minnow.timing === undefined || (!cell.startsWith("point/") && minnow.check === undefined))
+  )
+    return "Minnow did not supply a result-verified measurement";
+  return undefined;
+}
+
 /** The baseline entry this observation would record. */
 export function calibrate(observation: CellObservation): CellBaseline {
   const { minnow, referenceOutcome, reference, workload } = observation;
+  const missing = missingEvidence(observation);
+  if (missing !== undefined) throw new Error(`${observation.cell}: missing evidence — ${missing}`);
+  if (minnow.reopenFailed === true || minnow.failure === "wrong-result" || isMismatch(minnow.check))
+    throw new Error(`${observation.cell}: cannot calibrate a wrong result or failed reopen`);
   if (!minnow.ok)
     return { reference, workload, status: "fails", failure: minnow.failure ?? "error" };
-  if (
-    referenceOutcome?.ok !== true ||
-    minnow.timing === undefined ||
-    referenceOutcome.timing === undefined
-  ) {
-    return { reference, workload, status: "completes" };
-  }
+  if (minnow.timing === undefined || referenceOutcome?.timing === undefined)
+    throw new Error(`${observation.cell}: missing timing to calibrate`);
   const onceOnly = minnow.onceOnly === true || referenceOutcome.onceOnly === true;
   return {
     reference,
     workload,
     status: "completes",
-    ratio: significant(ratioRange(minnow.timing, referenceOutcome.timing).typical),
-    threshold: significant(thresholdFor(minnow.timing, referenceOutcome.timing, onceOnly)),
+    ratio: positive(
+      significant(ratioRange(minnow.timing, referenceOutcome.timing).typical),
+      `${observation.cell}.ratio`,
+    ),
+    threshold: positive(
+      significant(thresholdFor(minnow.timing, referenceOutcome.timing, onceOnly)),
+      `${observation.cell}.threshold`,
+    ),
   };
 }
 
@@ -287,13 +327,20 @@ export function evaluate(
       true,
     );
   }
-  if (minnow.ok && isMismatch(minnow.check)) {
+  if (minnow.failure === "wrong-result" || isMismatch(minnow.check)) {
     add(
       "wrong-result",
-      `Minnow's result differs from ${observation.reference}'s (${String(minnow.check)})`,
+      observation.requireAnswer === true
+        ? referenceOutcome?.failure === "wrong-result"
+          ? `${observation.reference} failed the PostgreSQL reference check`
+          : "Minnow failed the PostgreSQL reference check"
+        : `Minnow's result differs from ${observation.reference}'s (${String(minnow.check)})`,
       true,
     );
   }
+  const missing = missingEvidence(observation);
+  if (missing !== undefined) add("missing-evidence", missing, true);
+  if (verdicts.length > 0) return verdicts;
   if (baseline === undefined) {
     add(
       "uncalibrated",
@@ -323,22 +370,20 @@ export function evaluate(
       `still fails, now with ${String(minnow.failure)} instead of ${String(baseline.failure)}`,
     );
   }
-  if (minnow.ok && minnow.timing !== undefined && baseline.threshold !== undefined) {
-    if (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined) {
+  if (
+    minnow.ok &&
+    minnow.timing !== undefined &&
+    referenceOutcome?.timing !== undefined &&
+    baseline.threshold !== undefined
+  ) {
+    const range = ratioRange(minnow.timing, referenceOutcome.timing);
+    if (range.lower > baseline.threshold) {
       add(
-        "reference-failed",
-        `${observation.reference} did not complete, so the ratio was not judged`,
+        "ratio-regression",
+        `ratio ${significant(range.typical)} (sampled lower bound ${significant(range.lower)}) exceeds threshold ${String(baseline.threshold)}`,
+        false,
+        true,
       );
-    } else {
-      const range = ratioRange(minnow.timing, referenceOutcome.timing);
-      if (range.lower > baseline.threshold) {
-        add(
-          "ratio-regression",
-          `ratio ${significant(range.typical)} (sampled lower bound ${significant(range.lower)}) exceeds threshold ${String(baseline.threshold)}`,
-          false,
-          true,
-        );
-      }
     }
   }
   if (verdicts.length === 0) add("ok", "within baseline");

@@ -132,9 +132,9 @@ const operations: Record<string, (request: Request) => unknown> = {
   stream(request) {
     const prepared = db().prepare(request.sql as string);
     try {
-      const columns = prepared.getColumnNames();
-      const idColumn = columns.indexOf("id");
-      const xColumn = columns.indexOf("x00");
+      const names = prepared.getColumnNames();
+      const idColumn = names.indexOf("id");
+      const xColumn = names.indexOf("x00");
       let rows = 0;
       let sumId = 0;
       let nonNull = 0;

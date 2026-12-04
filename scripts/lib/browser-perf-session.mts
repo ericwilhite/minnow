@@ -11,12 +11,14 @@
  *     a reason to pick another.
  */
 import { build } from "esbuild";
+import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium, type BrowserContext, type Page } from "@playwright/test";
+import type { EngineId, MinnowVariant } from "../browser-perf/catalogue.ts";
 import type { BrowserPerfApi } from "../browser-perf/page/app.ts";
 import {
   assertOnRealDisk,
@@ -70,6 +72,8 @@ export async function buildPage(outDirectory: string): Promise<void> {
     entryPoints: {
       app: path.join(pageSources, "app.ts"),
       "minnow-worker": path.join(pageSources, "minnow-worker.ts"),
+      // The 1.0 rebuild's owner worker, bundled from source: next/ has no package export yet.
+      "next-worker": path.join(pageSources, "next-worker.ts"),
       "sqlite-worker": path.join(pageSources, "sqlite-worker.ts"),
     },
     outdir: outDirectory,
@@ -151,12 +155,16 @@ type ApiOutput<K extends ApiName> = Awaited<ReturnType<BrowserPerfApi[K]>>;
 /** A page holding one engine: its own renderer, so its memory and CPU are its own. */
 export class LanePage {
   crashed = false;
+  #pageError: Error | undefined;
   constructor(
     readonly page: Page,
     readonly rendererPid: number | undefined,
   ) {
     page.on("crash", () => {
       this.crashed = true;
+    });
+    page.on("pageerror", (error) => {
+      this.#pageError ??= error;
     });
   }
 
@@ -185,7 +193,9 @@ export class LanePage {
         },
         [name, input] as const,
       );
-      return (await Promise.race([evaluation, expired])) as ApiOutput<K>;
+      const result = await Promise.race([evaluation, expired]);
+      if (this.#pageError !== undefined) throw this.#pageError;
+      return result as ApiOutput<K>;
     } catch (error) {
       if (this.crashed) throw new PageCrashedError("the tab crashed");
       throw error;
@@ -203,6 +213,8 @@ export interface LaneBrowserOptions {
   readonly laneDirectory: string;
   readonly port: number;
   readonly log: (line: string) => void;
+  /** Which Minnow every page opens (`/index.html?minnow=<variant>`). */
+  readonly minnowVariant: MinnowVariant;
 }
 
 export class LaneBrowser {
@@ -227,6 +239,20 @@ export class LaneBrowser {
   /** OPFS lives here inside the profile; its size on disk is what "stored bytes" measures. */
   get opfsDirectory(): string {
     return path.join(this.profileDirectory, "Default", "File System");
+  }
+
+  /** Where `engine` keeps its data in the profile: next-idb's in IndexedDB, the others in OPFS. */
+  storeDirectory(engine: EngineId): string {
+    return engine === "minnow" && this.options.minnowVariant === "next-idb"
+      ? path.join(this.profileDirectory, "Default", "IndexedDB")
+      : this.opfsDirectory;
+  }
+
+  /** SHA-256 of a built page file, such as `next-worker.js`: the exact engine code measured. */
+  bundleHash(file: string): string {
+    return createHash("sha256")
+      .update(readFileSync(path.join(this.buildDirectory, file)))
+      .digest("hex");
   }
 
   async start(): Promise<void> {
@@ -279,7 +305,7 @@ export class LaneBrowser {
     page.on("pageerror", (error) => {
       this.options.log(`  [pageerror] ${String(error).slice(0, 300)}`);
     });
-    await page.goto(`${this.origin}/index.html`);
+    await page.goto(`${this.origin}/index.html?minnow=${this.options.minnowVariant}`);
     await page.waitForFunction(() => window.browserPerfReady, null, { timeout: 60_000 });
     const after = rendererProcesses(this.profileDirectory);
     const fresh = after.filter((pid) => !before.has(pid));

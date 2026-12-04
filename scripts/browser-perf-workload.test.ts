@@ -11,6 +11,49 @@ import {
 import { calibrate, evaluate, parseBrowserPerfBaseline } from "./lib/browser-perf-baseline.mts";
 import { seedsFor } from "../packages/core/src/testing/seeds.js";
 import { createReach, BROWSER_WORKLOAD_REACH } from "../packages/core/src/testing/reach.js";
+import { openPostgresReference, readPostgresAnswer } from "./browser-perf/postgres-reference.mts";
+
+it("reads PostgreSQL's exact text, typmod and order across cursor batches", async () => {
+  const pg = await openPostgresReference("S01");
+  try {
+    let next = 4100;
+    let batches = 0;
+    await readPostgresAnswer(
+      pg,
+      `SELECT order_id, 9007199254740993::bigint AS large, 1.200::numeric(12,3) AS scaled,
+              1.20000::numeric AS expression, NULL::text AS missing, ''::text AS empty
+       FROM orders WHERE order_id <= 4100 ORDER BY order_id DESC`,
+      (fields) => {
+        expect(fields.map(({ name, type }) => [name, type])).toEqual([
+          ["order_id", "integer"],
+          ["large", "bigint"],
+          ["scaled", "numeric(12,3)"],
+          ["expression", "numeric"],
+          ["missing", "text"],
+          ["empty", "text"],
+        ]);
+      },
+      (rows) => {
+        batches++;
+        expect(rows).toEqual(
+          Array.from({ length: rows.length }, () => [
+            String(next--),
+            "9007199254740993",
+            "1.200",
+            "1.20000",
+            null,
+            "",
+          ]),
+        );
+      },
+    );
+    expect(next).toBe(0);
+    expect(batches).toBeGreaterThan(1);
+  } finally {
+    await pg.close();
+  }
+  await expect(openPostgresReference("W5M")).rejects.toThrow(/not qualified/);
+}, 30_000);
 
 for (const seed of seedsFor("browser-perf-workload", [47140, 47141]))
   it(`refuses changed SQL, dataset and scale before ratio comparison seed ${seed}`, () => {
@@ -32,7 +75,11 @@ for (const seed of seedsFor("browser-perf-workload", [47140, 47141]))
             cell: "S1/q",
             reference: "duckdb" as const,
             workload: hash(sql, "S1", scale),
-            minnow: { ok: true, timing: { median: 10, best: 9, worst: 11, p95: 11, count: 5 } },
+            minnow: {
+              ok: true,
+              check: "match" as const,
+              timing: { median: 10, best: 9, worst: 11, p95: 11, count: 5 },
+            },
             referenceOutcome: {
               ok: true,
               timing: { median: 1, best: 1, worst: 1, p95: 1, count: 5 },
@@ -79,15 +126,23 @@ it("identifies all checked-in cells and keeps S_q7's old SQL identity until host
     ),
   );
   for (const [name, profile] of Object.entries(baseline.profiles)) {
+    const variant = name.endsWith("-next-idb")
+      ? "next-idb"
+      : name.endsWith("-next-opfs")
+        ? "next-opfs"
+        : "legacy";
     for (const [cell, entry] of Object.entries(profile.cells)) {
-      if (cell.endsWith("/S_q7") && entry.calibration === undefined) {
+      if (variant === "legacy" && cell.endsWith("/S_q7") && entry.calibration === undefined) {
         // Original Nov5 FLOAT query, before authority4e7b6a0c changed its SQL.
         expect(entry.workload).toBe(
           "5dec4ecac3cf661e391d321e0799cd1b7ac4ea9b65ec377f86d0f0b0f6a1ff48",
         );
         expect(entry.workload).not.toBe(browserWorkload(cell));
         expect(entry.threshold).toBe(name.endsWith("-ci") ? 9.56 : 7.97);
-      } else expect(entry.workload).toBe(browserWorkload(cell));
+      } else {
+        expect(entry.workload).toBe(browserWorkload(cell, variant));
+        if (cell.endsWith("/S_q7")) expect(entry.calibration).toBeDefined();
+      }
     }
   }
 });
@@ -133,7 +188,12 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     minnow: { ok: true, timing, check: "match" as const },
     referenceOutcome: { ok: true, timing },
   };
-  expect(() => requireMeasuredCalibration(valid)).not.toThrow();
+  expect(() => requireMeasuredCalibration(valid, "next-idb")).not.toThrow();
+  for (const check of ["tolerance", "ties"] as const) {
+    const legacyAnswer = { ...valid, minnow: { ...valid.minnow, check } };
+    expect(() => requireMeasuredCalibration(legacyAnswer, "legacy")).not.toThrow();
+    expect(() => requireMeasuredCalibration(legacyAnswer, "next-idb")).toThrow("result-verified");
+  }
   for (const broken of [
     { ...valid, minnow: { ok: false } },
     { ...valid, referenceOutcome: { ok: false } },
@@ -141,5 +201,34 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     { ...valid, minnow: { ok: true, check: "match" as const } },
     { ...valid, minnow: { ...valid.minnow, check: "mismatch" as const } },
   ])
-    expect(() => requireMeasuredCalibration(broken)).toThrow("result-verified");
+    expect(() => requireMeasuredCalibration(broken, "legacy")).toThrow("result-verified");
+});
+
+it("separates the next typed lazy reference and byte spill caps from the legacy workload", () => {
+  const lookup = "W500/lookup_point_pk";
+  const spill = "W1M/spill_group_1m@64MiB";
+  expect(browserWorkload(lookup, "next-idb")).not.toBe(browserWorkload(lookup));
+  expect(browserWorkload(spill, "next-idb")).not.toBe(browserWorkload(spill));
+});
+
+it("does not judge or calibrate an unexecuted or unverified analytics cell", () => {
+  const cell = "W500/lookup_point_pk";
+  const timing = { median: 10, best: 9, worst: 11, p95: 11, count: 5 };
+  const valid = {
+    cell,
+    workload: browserWorkload(cell),
+    reference: "duckdb" as const,
+    minnow: { ok: true, timing, check: "match" as const },
+    referenceOutcome: { ok: true, timing },
+  };
+  for (const observation of [
+    { ...valid, minnow: { ok: false, failure: "error" as const, failureStage: "load" } },
+    { ...valid, referenceOutcome: { ok: false, failure: "timeout" as const } },
+    { ...valid, minnow: { ok: true, timing } },
+  ]) {
+    expect.soft(() => calibrate(observation)).toThrow("missing evidence");
+    expect
+      .soft(evaluate(observation, calibrate(valid)))
+      .toContainEqual(expect.objectContaining({ kind: "missing-evidence", fatal: true }));
+  }
 });

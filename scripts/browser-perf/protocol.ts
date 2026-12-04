@@ -12,6 +12,8 @@ export interface PageFailure {
   readonly message: string;
   /** The page's own per-run deadline fired and the engine worker was terminated. */
   readonly timeout: boolean;
+  /** Worker/connection failure, not a reported SQL, budget or benchmark deadline result. */
+  readonly infrastructure?: true;
 }
 
 export type PageResult<T> =
@@ -57,13 +59,26 @@ export interface QueryRequest {
   readonly timeoutMs: number;
 }
 
-export interface QueryResult {
-  readonly times: number[];
+export interface QueryAnswer {
   readonly rows?: number;
   readonly columns?: number;
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
 }
+
+export interface QueryResult extends QueryAnswer {
+  readonly times: number[];
+}
+
+/** One measured rebuild reply. Its rows are pulled in bounded chunks after the engine timer. */
+export interface MeasuredSample {
+  readonly timeMs: number;
+  readonly rows: number;
+  readonly fields: ReadonlyArray<{ readonly name: string; readonly type: string }>;
+}
+
+/** Int64/HUGEINT and exact decimals travel as text, never through Number. */
+export type MeasuredValue = string | number | boolean | null;
 
 export interface LoadResult {
   readonly genMs: number;

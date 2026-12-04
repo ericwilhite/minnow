@@ -21,6 +21,7 @@ import {
   type EngineId,
   type PointCellName,
 } from "../browser-perf/catalogue.ts";
+import { DATASET_COUNTS } from "../browser-perf/dataset-counts.ts";
 import type {
   LoadResult,
   OpenRequest,
@@ -28,6 +29,9 @@ import type {
   PageResult,
   PointSamples,
 } from "../browser-perf/protocol.ts";
+import { checkReferenceSample, KnownReferenceFailure } from "./browser-perf-reference-check.mts";
+import { openReferenceStore } from "./browser-perf-reference-store.mts";
+import { WrongResult } from "../browser-perf/page/canonical.ts";
 import {
   PROC_AVAILABLE,
   diskBytes,
@@ -52,6 +56,7 @@ export interface FailureRecord {
   readonly class: FailureClass;
   readonly name: string;
   readonly message: string;
+  readonly knownIssue?: number;
   /** Where it failed: open, cold, warm, or the point operation. */
   readonly stage: string;
 }
@@ -96,6 +101,7 @@ export interface CellRecord {
   readonly rows?: number;
   readonly columns?: number;
   readonly hash?: string;
+  readonly referenceDigests?: readonly string[];
   readonly dump?: Array<Array<number | string>>;
   readonly reopen?: ReopenCheck;
   readonly note?: string;
@@ -152,13 +158,14 @@ interface Probe {
 function probe(page: LanePage): Probe {
   const pid = page.rendererPid;
   const usable = PROC_AVAILABLE && pid !== undefined;
+  let reset = false;
   return {
     pid,
     cpu: () => (usable ? (processCpuMs(pid) ?? null) : null),
     rss: () => (usable ? round(memoryStatus(pid)?.rssMB) : null),
-    peak: () => (usable ? round(memoryStatus(pid)?.peakMB) : null),
+    peak: () => (usable && reset ? round(memoryStatus(pid)?.peakMB) : null),
     resetPeak: () => {
-      if (usable) resetPeakMemory(pid);
+      reset = usable && resetPeakMemory(pid);
     },
   };
 }
@@ -169,7 +176,12 @@ const delta = (a: number | null, b: number | null, per = 1): number | null =>
   a === null || b === null ? null : Number(((b - a) / Math.max(1, per)).toFixed(3));
 
 function failureRecord(stage: string, failure: PageFailure): FailureRecord {
-  return { class: classifyFailure(failure), name: failure.name, message: failure.message, stage };
+  return {
+    class: classifyFailure(failure),
+    name: failure.name,
+    message: failure.message,
+    stage: failure.infrastructure === true ? "transport" : stage,
+  };
 }
 
 function thrownFailure(stage: string, error: unknown): FailureRecord {
@@ -184,7 +196,7 @@ function thrownFailure(stage: string, error: unknown): FailureRecord {
   };
 }
 
-/** Calls the page and folds a crash or driver deadline into the same failed-result shape. */
+/** Keep unacknowledged calls distinct from engine-reported failures. */
 async function attempt<T extends object>(
   run: () => Promise<PageResult<T>>,
   stage: string,
@@ -194,7 +206,11 @@ async function attempt<T extends object>(
     if (result.ok) return { ok: true, value: result as T };
     return { ok: false, failure: failureRecord(stage, result.failure) };
   } catch (error) {
-    return { ok: false, failure: thrownFailure(stage, error) };
+    // A rejected call is not an engine-reported query failure. The page might never have run it.
+    return {
+      ok: false,
+      failure: thrownFailure("transport", error),
+    };
   }
 }
 
@@ -233,9 +249,12 @@ async function settleAfterLoad(
     "settle",
   );
   if (!settled.ok) {
+    if (settled.failure.stage === "transport") throw new Error(settled.failure.message);
     ctx.log(`  minnow maintenance did not settle: ${settled.failure.message}`);
     return -1;
   }
+  // next/ cannot be asked about maintenance; its owner worker runs in this renderer.
+  if (!settled.value.observable) return waitIdle(page, maxMs);
   return Math.round(settled.value.settledMs);
 }
 
@@ -245,7 +264,6 @@ async function settleAfterLoad(
 interface CacheEntry {
   readonly generatorVersion: number;
   readonly engineVersion: string;
-  readonly expectedCount: number;
   readonly loadedAt: string;
 }
 
@@ -262,10 +280,12 @@ function writeCacheEntry(file: string, key: string, entry: CacheEntry | undefine
 
 export const datasetDatabase = (dataset: AnalyticsDataset): string => `perf-${dataset.id}`;
 
-function countSql(dataset: AnalyticsDataset): string {
-  return dataset.kind === "W"
-    ? "SELECT COUNT(*) AS n FROM events_wide"
-    : "SELECT COUNT(*) AS n FROM order_items";
+/** Each Minnow variant keeps its own copy of a dataset in the shared profile. */
+function cacheKey(ctx: LaneContext, engine: EngineId, dataset: AnalyticsDataset): string {
+  const variant = ctx.browser.options.minnowVariant;
+  return engine === "minnow" && variant !== "legacy"
+    ? `minnow@${variant}:${dataset.id}`
+    : `${engine}:${dataset.id}`;
 }
 
 const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefined): string => {
@@ -274,39 +294,40 @@ const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefi
   return `sqlite journal_mode=${String(config?.journal_mode)} synchronous=${String(config?.synchronous)} locking_mode=${String(config?.locking_mode)}`;
 };
 
-/** Opens the database in a fresh page and counts its principal table. */
+/** Opens the database in a fresh page and checks every table against the manifest. */
 async function reopenAndCount(
   ctx: LaneContext,
   open: OpenRequest,
-  sql: string,
-  expected: number,
+  dataset: AnalyticsDataset,
 ): Promise<ReopenCheck> {
+  const counts = DATASET_COUNTS[dataset.id];
+  if (counts === undefined) throw new Error(`Missing row count manifest for ${dataset.id}`);
+  const expected = counts[dataset.kind === "W" ? "events_wide" : "order_items"];
+  if (expected === undefined) throw new Error(`Missing principal count for ${dataset.id}`);
   const page = await ctx.browser.openPage();
   try {
     const opened = await attempt(() => page.call("open", open, 600_000), "reopen");
     if (!opened.ok)
       return { ok: false, expected, error: `${opened.failure.name}: ${opened.failure.message}` };
-    const counted = await attempt(
-      () => page.call("count", { sql, timeoutMs: 300_000 }, 360_000),
-      "reopen-count",
-    );
-    await page.call("close", undefined, 60_000).catch(() => undefined);
-    if (!counted.ok)
-      return {
-        ok: false,
-        openMs: opened.value.openMs,
-        expected,
-        error: `${counted.failure.name}: ${counted.failure.message}`,
-      };
-    return {
-      ok: counted.value.count === expected,
-      openMs: Math.round(opened.value.openMs),
-      count: counted.value.count,
-      expected,
-      ...(counted.value.count === expected
-        ? {}
-        : { error: `count ${String(counted.value.count)}, expected ${String(expected)}` }),
-    };
+    const openMs = Math.round(opened.value.openMs);
+    for (const [table, count] of Object.entries(counts)) {
+      const sql = `SELECT COUNT(*) AS n FROM ${table}`;
+      const counted = await attempt(
+        () => page.call("count", { sql, timeoutMs: 300_000 }, 360_000),
+        "reopen-count",
+      );
+      if (!counted.ok) return { ok: false, openMs, error: `${table}: ${counted.failure.message}` };
+      if (counted.value.count !== count)
+        return {
+          ok: false,
+          openMs,
+          count: counted.value.count,
+          expected: count,
+          error: `${table}: count ${String(counted.value.count)}, expected ${String(count)}`,
+        };
+    }
+    await page.call("close", undefined, 60_000);
+    return { ok: true, openMs, count: expected, expected };
   } finally {
     await page.close();
   }
@@ -317,8 +338,8 @@ async function ensureLoaded(
   ctx: LaneContext,
   engine: EngineId,
   dataset: AnalyticsDataset,
-): Promise<number | undefined> {
-  const key = `${engine}:${dataset.id}`;
+): Promise<boolean> {
+  const key = cacheKey(ctx, engine, dataset);
   const db = datasetDatabase(dataset);
   const cached = readCache(ctx.cacheFile)[key];
   const open: OpenRequest = { engine, db };
@@ -327,7 +348,7 @@ async function ensureLoaded(
     cached?.generatorVersion === GENERATOR_VERSION &&
     cached.engineVersion === ctx.versions[engine]
   ) {
-    const check = await reopenAndCount(ctx, open, countSql(dataset), cached.expectedCount);
+    const check = await reopenAndCount(ctx, open, dataset);
     if (check.ok) {
       ctx.log(
         `${engine} ${dataset.id}: cached copy verified (${String(check.count)} rows, reopen ${String(check.openMs)} ms)`,
@@ -343,7 +364,7 @@ async function ensureLoaded(
         reopen: check,
         at: now(),
       });
-      return cached.expectedCount;
+      return true;
     }
     ctx.log(
       `${engine} ${dataset.id}: cached copy failed verification (${String(check.error)}); reloading`,
@@ -371,9 +392,9 @@ async function ensureLoaded(
         durability: "strict",
         at: now(),
       });
-      return undefined;
+      return false;
     }
-    const before = diskBytes(ctx.browser.opfsDirectory);
+    const before = diskBytes(ctx.browser.storeDirectory(engine));
     p.resetPeak();
     const cpu0 = p.cpu();
     const loadTimeout =
@@ -391,8 +412,8 @@ async function ensureLoaded(
     const idle = loaded.ok
       ? await settleAfterLoad(ctx, page, engine, dataset.large ? 600_000 : 180_000)
       : null;
-    await page.call("close", undefined, 300_000).catch(() => undefined);
-    const stored = diskBytes(ctx.browser.opfsDirectory) - before;
+    if (loaded.ok) await page.call("close", undefined, 300_000);
+    const stored = diskBytes(ctx.browser.storeDirectory(engine)) - before;
     if (!loaded.ok) {
       record = {
         type: "load",
@@ -408,10 +429,9 @@ async function ensureLoaded(
         at: now(),
       };
       ctx.emit(record);
-      return undefined;
+      return false;
     }
-    const expected = dataset.kind === "W" ? dataset.rows : (loaded.value.rows.order_items ?? 0);
-    const reopen = await reopenAndCount(ctx, open, countSql(dataset), expected);
+    const reopen = await reopenAndCount(ctx, open, dataset);
     record = {
       type: "load",
       run: ctx.run,
@@ -444,14 +464,13 @@ async function ensureLoaded(
       `${engine} ${dataset.id}: loaded in ${(loaded.value.totalMs / 1000).toFixed(1)} s (engine ${(loaded.value.engineMs / 1000).toFixed(1)} s), ` +
         `${String(Math.round(stored / 1048576))} MB on disk, reopen ${reopen.ok ? `ok in ${String(reopen.openMs)} ms` : `FAILED: ${String(reopen.error)}`}`,
     );
-    if (!reopen.ok) return undefined;
+    if (!reopen.ok) return false;
     writeCacheEntry(ctx.cacheFile, key, {
       generatorVersion: GENERATOR_VERSION,
       engineVersion: ctx.versions[engine],
-      expectedCount: expected,
       loadedAt: now(),
     });
-    return expected;
+    return true;
   } finally {
     await page.close();
   }
@@ -475,7 +494,16 @@ function openFor(engine: EngineId, cell: AnalyticsCell): OpenRequest {
   return { engine, db };
 }
 
-async function analyticsCell(
+function invalidSamples(reps: number, stage: string): FailureRecord {
+  return {
+    class: "error",
+    name: "InvalidSamples",
+    message: `expected ${String(reps)} positive finite ${stage} timings with checked worker answers`,
+    stage: "transport",
+  };
+}
+
+async function legacyAnalyticsCell(
   ctx: LaneContext,
   engine: EngineId,
   cell: AnalyticsCell,
@@ -509,7 +537,9 @@ async function analyticsCell(
       sql: sqlFor(cell.query, engine, principalRows(cell.dataset)),
       ordered: cell.query.ordered === true,
       ...(cell.query.kind === undefined ? {} : { kind: cell.query.kind }),
-      ...(cell.query.check === undefined ? {} : { check: cell.query.check }),
+      ...(cell.query.check === "generated" || cell.query.id === "lookup_point_pk"
+        ? { check: "count" as const }
+        : {}),
     };
     p.resetPeak();
     const cpu0 = p.cpu();
@@ -567,61 +597,199 @@ async function analyticsCell(
   }
 }
 
+async function referenceAnalyticsCell(
+  ctx: LaneContext,
+  engine: "minnow" | "duckdb",
+  cell: AnalyticsCell,
+  db: ReturnType<typeof openReferenceStore>,
+): Promise<CellRecord> {
+  const page = await ctx.browser.openPage();
+  const p = probe(page);
+  const base = {
+    type: "cell" as const,
+    run: ctx.run,
+    attempt: ctx.attempt,
+    suite: "analytics" as const,
+    engine,
+    cell: cell.id,
+    unit: "ms" as const,
+    at: now(),
+  };
+  let rssAfterOpenMB: number | null = null;
+  const fail = (failure: FailureRecord): CellRecord => ({
+    ...base,
+    ok: false,
+    failure,
+    rssAfterOpenMB,
+    peakRssMB: p.peak(),
+    cpuMs: null,
+  });
+  try {
+    const opened = await attempt(() => page.call("open", openFor(engine, cell), 600_000), "open");
+    if (!opened.ok) return fail(opened.failure);
+    rssAfterOpenMB = p.rss();
+    const sql = sqlFor(cell.query, engine, principalRows(cell.dataset));
+    const stream = cell.query.kind === "export";
+    const times: number[] = [];
+    const cpu: Array<number | null> = [];
+    const digests: string[] = [];
+    let known: FailureRecord | undefined;
+    p.resetPeak();
+    for (let sample = 0; sample <= ctx.warm; sample++) {
+      const stage = sample === 0 ? "cold" : "warm";
+      const before = p.cpu();
+      const measured = await attempt(
+        () =>
+          page.call(
+            "startMeasuredSample",
+            { sql, timeoutMs: ctx.timeoutMs, ...(stream ? { stream: true } : {}) },
+            ctx.timeoutMs + 60_000,
+          ),
+        stage,
+      );
+      cpu.push(stream ? null : delta(before, p.cpu()));
+      if (!measured.ok) return fail(measured.failure);
+      const answer = measured.value;
+      if (
+        !Number.isFinite(answer.timeMs) ||
+        answer.timeMs <= 0 ||
+        !Number.isSafeInteger(answer.rows) ||
+        answer.rows < 0
+      )
+        return fail(invalidSamples(1, stage));
+      const metadata = await attempt(
+        () => page.call("describeMeasuredSample", undefined, ctx.timeoutMs + 60_000),
+        stage,
+      );
+      if (!metadata.ok) return fail(metadata.failure);
+      const chunks = async function* () {
+        for (let n = 0; n < answer.rows;) {
+          const reply = await page.call("takeMeasuredRows", undefined, ctx.timeoutMs);
+          if (!reply.ok) throw new Error(reply.failure.message);
+          if (reply.rows.length === 0 || reply.rows.length > Math.min(512, answer.rows - n))
+            throw new Error("invalid measured result chunk");
+          n += reply.rows.length;
+          yield reply.rows;
+        }
+      };
+      try {
+        digests.push(
+          await checkReferenceSample(
+            db,
+            cell,
+            engine,
+            { ...answer, fields: metadata.value.fields },
+            chunks(),
+          ),
+        );
+      } catch (error) {
+        if (!(error instanceof WrongResult)) return fail(thrownFailure("transport", error));
+        const failure: FailureRecord = {
+          class: "wrong-result",
+          name: error.name,
+          message: `${stage} ${sample}: ${error.message}`,
+          stage: "verify",
+          ...(error instanceof KnownReferenceFailure ? { knownIssue: error.issue } : {}),
+        };
+        // A known type defect is reported only after every sample's values were verified.
+        if (!(error instanceof KnownReferenceFailure)) return fail(failure);
+        known ??= failure;
+      }
+      times.push(answer.timeMs);
+    }
+    if (known !== undefined) return fail(known);
+    const [coldMs, ...samples] = times;
+    const warmCpu = cpu.slice(1);
+    const peakRssMB = p.peak();
+    await page.call("close", undefined, 60_000);
+    return {
+      ...base,
+      ok: true,
+      rssAfterOpenMB,
+      peakRssMB,
+      ...(coldMs === undefined ? {} : { coldMs }),
+      coldCpuMs: cpu[0] ?? null,
+      cpuMs: warmCpu.some((ms) => ms === null)
+        ? null
+        : warmCpu.reduce<number>((sum, ms) => sum + (ms ?? 0), 0) / ctx.warm,
+      samples,
+      timing: summarize(samples),
+      config: opened.value.config,
+      openMs: Math.round(opened.value.openMs),
+      referenceDigests: digests,
+    };
+  } finally {
+    await page.close();
+  }
+}
+
 export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promise<CellRecord[]> {
   const records: CellRecord[] = [];
   for (const dataset of plan.datasets) {
     const cells = analyticsCells(dataset).filter(plan.include);
     if (cells.length === 0) continue;
-    for (const engine of plan.engines(dataset)) {
-      let expected = await ensureLoaded(ctx, engine, dataset);
-      for (const cell of cells) {
-        if (expected === undefined) {
-          const record: CellRecord = {
-            type: "cell",
-            run: ctx.run,
-            attempt: ctx.attempt,
-            suite: "analytics",
-            cell: cell.id,
-            engine,
-            unit: "ms",
-            ok: false,
-            failure: {
-              class: "error",
-              name: "LoadFailed",
-              message: `${dataset.id} could not be loaded for ${engine}`,
-              stage: "load",
-            },
-            rssAfterOpenMB: null,
-            peakRssMB: null,
-            cpuMs: null,
-            at: now(),
-          };
+    const legacy = ctx.browser.options.minnowVariant === "legacy";
+    const db = legacy
+      ? undefined
+      : openReferenceStore(process.env.MINNOW_BROWSER_PERF_REFERENCE ?? "", dataset.id);
+    try {
+      for (const engine of plan.engines(dataset)) {
+        if (db !== undefined && engine === "sqlite")
+          throw new Error("SQLite is not qualified as a rebuild analytics competitor");
+        let loaded = await ensureLoaded(ctx, engine, dataset);
+        for (const cell of cells) {
+          if (!loaded) {
+            const record: CellRecord = {
+              type: "cell",
+              run: ctx.run,
+              attempt: ctx.attempt,
+              suite: "analytics",
+              cell: cell.id,
+              engine,
+              unit: "ms",
+              ok: false,
+              failure: {
+                class: "error",
+                name: "LoadFailed",
+                message: `${dataset.id} could not be loaded for ${engine}`,
+                stage: "load",
+              },
+              rssAfterOpenMB: null,
+              peakRssMB: null,
+              cpuMs: null,
+              at: now(),
+            };
+            ctx.emit(record);
+            records.push(record);
+            continue;
+          }
+          let record =
+            db === undefined || engine === "sqlite"
+              ? await legacyAnalyticsCell(ctx, engine, cell)
+              : await referenceAnalyticsCell(ctx, engine, cell, db);
+          if (!record.ok && engine === "minnow") {
+            const reopen = await reopenAndCount(
+              ctx,
+              { engine, db: datasetDatabase(dataset) },
+              dataset,
+            );
+            record = { ...record, reopen };
+            if (!reopen.ok) {
+              ctx.log(
+                `!! ${cell.id}: the Minnow store did not reopen after the failure: ${String(reopen.error)}`,
+              );
+              writeCacheEntry(ctx.cacheFile, cacheKey(ctx, engine, dataset), undefined);
+              // Later cells need an intact copy: reload now rather than measure a broken store.
+              loaded = await ensureLoaded(ctx, engine, dataset);
+            }
+          }
           ctx.emit(record);
           records.push(record);
-          continue;
+          ctx.log(describe(record));
         }
-        let record = await analyticsCell(ctx, engine, cell);
-        if (!record.ok && engine === "minnow") {
-          const reopen = await reopenAndCount(
-            ctx,
-            { engine, db: datasetDatabase(dataset) },
-            countSql(dataset),
-            expected,
-          );
-          record = { ...record, reopen };
-          if (!reopen.ok) {
-            ctx.log(
-              `!! ${cell.id}: the Minnow store did not reopen after the failure: ${String(reopen.error)}`,
-            );
-            writeCacheEntry(ctx.cacheFile, `${engine}:${dataset.id}`, undefined);
-            // Later cells need an intact copy: reload now rather than measure a broken store.
-            expected = await ensureLoaded(ctx, engine, dataset);
-          }
-        }
-        ctx.emit(record);
-        records.push(record);
-        ctx.log(describe(record));
       }
+    } finally {
+      db?.close();
     }
   }
   return records;
@@ -805,7 +973,16 @@ export async function runPoint(
 ): Promise<CellRecord[]> {
   const records: CellRecord[] = [];
   for (const engine of engines) {
-    const run: PointRun = { ctx, engine, include, records };
+    const run: PointRun = {
+      ctx,
+      engine,
+      records,
+      include: (cell) =>
+        include(cell) ||
+        (engine === "sqlite" &&
+          cell === POINT_REFERENCE_CELL.pk_read_cross_tab &&
+          include("pk_read_cross_tab")),
+    };
     await pointEngine(run);
   }
   return records;
@@ -1027,7 +1204,7 @@ async function pointEngine(run: PointRun): Promise<void> {
   if (include("pk_read_cold_1m")) {
     const samples: number[] = [];
     let first: { openMs: number; config: Record<string, unknown>; rss: number | null } | undefined;
-    let peak = 0;
+    let peak: number | null = 0;
     let cpuTotal: number | null = 0;
     let failure: FailureRecord | undefined;
     for (let sample = 0; sample < Math.max(ctx.warm, 5) && failure === undefined; sample++) {
@@ -1046,7 +1223,8 @@ async function pointEngine(run: PointRun): Promise<void> {
           "cold read",
         );
         const c1 = p.cpu();
-        peak = Math.max(peak, p.peak() ?? 0);
+        const samplePeak = p.peak();
+        peak = peak === null || samplePeak === null ? null : Math.max(peak, samplePeak);
         const used = delta(c0, c1);
         cpuTotal = cpuTotal === null || used === null ? null : cpuTotal + used;
         if (!read.ok) return read.failure;
@@ -1083,7 +1261,7 @@ async function pointEngine(run: PointRun): Promise<void> {
         samples,
         timing: summarize(samples),
         rssAfterOpenMB: first.rss,
-        peakRssMB: PROC_AVAILABLE ? peak : null,
+        peakRssMB: peak,
         cpuMs: cpuTotal === null ? null : Number((cpuTotal / samples.length).toFixed(3)),
         note: "each sample: a fresh page and worker, open, then the first read",
         at: now(),

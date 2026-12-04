@@ -13,6 +13,21 @@ export const GENERATOR_VERSION = 1;
 export type EngineId = "minnow" | "duckdb" | "sqlite";
 export const ENGINE_IDS: readonly EngineId[] = ["minnow", "duckdb", "sqlite"];
 
+/**
+ * Which Minnow the `minnow` engine is: the published 0.x client and OPFS worker (`legacy`, the
+ * default), or the 1.0 rebuild (`packages/core/src/next`) booted through its cutover worker entry
+ * on OPFS or on IndexedDB. Each variant is calibrated in its own baseline profile.
+ */
+export type MinnowVariant = "legacy" | "next-opfs" | "next-idb";
+export const MINNOW_VARIANTS: readonly MinnowVariant[] = ["legacy", "next-opfs", "next-idb"];
+
+/**
+ * next/'s owner governor limit for cells that name none. PROVISIONAL until the default is
+ * reviewed. It does not cap whole-owner memory (e.g. IndexedDB can copy up to 4 MiB of log data
+ * outside the governor), or renderer RSS. Spill cells set their own cap.
+ */
+export const NEXT_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
+
 export interface WideDataset {
   readonly id: string;
   readonly kind: "W";
@@ -69,12 +84,15 @@ export interface AnalyticsQuery {
   readonly sql: string;
   /** SQLite dialect override. */
   readonly sqlite?: string;
-  /** The ORDER BY is total, so results are compared order-sensitively. */
+  /** Results have a top-level ORDER BY. The rebuild checks row multiplicity and each reply's order. */
   readonly ordered?: boolean;
-  /** `export` streams every row through a cursor and checks (count, sum of id, non-null x00). */
+  /** `export` drains the cursor and verifies every streamed value. */
   readonly kind?: "export";
-  /** `count`: compare only the result's shape (row count × column count). */
-  readonly check?: "count";
+  /**
+   * `generated`: the unordered first page can contain any distinct 100 rows. Check the exact
+   * schema and each returned row against the generator for its `id`. Wide datasets only.
+   */
+  readonly check?: "generated";
 }
 
 const C30 =
@@ -87,7 +105,7 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
   {
     id: "scan_first_page",
     family: "scan",
-    check: "count",
+    check: "generated",
     sql: "SELECT * FROM events_wide LIMIT 100",
   },
   {
@@ -235,7 +253,6 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
   {
     id: "lookup_point_pk",
     family: "scan",
-    check: "count",
     sql: "SELECT * FROM events_wide WHERE id = ${R50}",
   },
   {

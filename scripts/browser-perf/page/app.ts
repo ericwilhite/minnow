@@ -16,15 +16,13 @@ import {
 import * as duckdb from "@duckdb/duckdb-wasm";
 import { MinnowDatabaseClient } from "@minnowdb/core/client";
 import { deleteOpfsDatabase } from "@minnowdb/core/storage/opfs";
-import type * as arrow from "apache-arrow";
-import {
-  commerceEntities,
-  generateEntityBatch,
-  type EntityDefinition,
-} from "../../../apps/site/bench/benchmark.ts";
-import { STAR_TABLES, type EngineId } from "../catalogue.ts";
+import * as arrow from "apache-arrow";
+import { commerceEntities, generateEntityBatch } from "../../../apps/site/bench/benchmark.ts";
+import { STAR_TABLES, type EngineId, type MinnowVariant } from "../catalogue.ts";
 import type {
   LoadResult,
+  MeasuredSample,
+  MeasuredValue,
   OpenRequest,
   OpenResult,
   PageFailure,
@@ -34,8 +32,10 @@ import type {
   QueryResult,
   SqlitePragmaSet,
 } from "../protocol.ts";
+import { starTypes } from "../star-types.ts";
 import { boolVector, float64Vector, int32Vector, table, utf8Vector } from "./arrow.ts";
-import { digestResult, type ResultView } from "./canonical.ts";
+import { decimalText, WrongResult, type ResultView } from "./canonical.ts";
+import { legacyDigestResult } from "./legacy-digest.ts";
 import {
   DAY_MS,
   dimensionTables,
@@ -44,6 +44,7 @@ import {
   type WideColumn,
   type WideValue,
 } from "./wide-data.ts";
+import { openNext } from "./next-engine.ts";
 
 const DUCKDB_PACKAGE = "1.32.0";
 const DUCKDB_ASSETS = "/vendor/duckdb/";
@@ -51,23 +52,58 @@ const LOAD_BATCH_ROWS = 50_000;
 
 type Params = ReadonlyArray<string | number | boolean | null>;
 
-interface Engine {
+/** A column of a table Minnow creates: its 0.x logical type and its SQL type for next/. */
+export interface MinnowColumn {
+  readonly name: string;
+  readonly logical: string;
+  readonly sql: string;
+}
+
+export interface Engine {
   readonly kind: EngineId;
   readonly config: Record<string, unknown>;
   exec(sql: string): Promise<void>;
   query(sql: string): Promise<ResultView>;
-  exportAll(sql: string): Promise<{ rows: number; check: string }>;
+  describe?(sql: string): Promise<readonly string[]>;
+  exportViews?(sql: string): AsyncGenerator<ResultView>;
+  exportAll?(sql: string): Promise<{ rows: number; check: string }>;
   /** One parameterized write statement through connection `connection`. */
   write(sql: string, params: Params, connection?: number): Promise<void>;
   /** One parameterized read; returns its row count. */
   read(sql: string, params: Params, connection?: number): Promise<number>;
   readonly connections: number;
+  /** Minnow only: load one columnar batch (0.x: `insertBatch`; next/: multi-row INSERTs). */
+  insertColumns?(table: string, columns: Record<string, unknown[]>): Promise<void>;
+  /** Minnow only: a table from logical (0.x) or SQL (next/) column types. */
+  createTable?(name: string, columns: readonly MinnowColumn[], primaryKey?: string): Promise<void>;
   close(): Promise<void>;
   /** Stops the engine's workers at once; used when a deadline fires. */
   kill(): void;
 }
 
 let current: Engine | undefined;
+let workerFault: string | undefined;
+let pendingSample:
+  | {
+      views: ResultView[];
+      offset: number;
+      sql: string;
+      timeoutMs: number;
+    }
+  | undefined;
+
+function watchWorker(worker: Worker): void {
+  worker.addEventListener("error", (event) => {
+    workerFault ??= event.message || "uncaught worker error";
+  });
+  worker.addEventListener("messageerror", () => {
+    workerFault ??= "worker reply could not be deserialized";
+  });
+}
+
+/** Fixed for the page's lifetime: the driver opens every page as `/index.html?minnow=<variant>`. */
+const MINNOW_VARIANT = (new URLSearchParams(location.search).get("minnow") ??
+  "legacy") as MinnowVariant;
 
 function failureOf(error: unknown): PageFailure {
   if (error instanceof Error) {
@@ -75,6 +111,9 @@ function failureOf(error: unknown): PageFailure {
       name: error.name === "Error" ? error.constructor.name : error.name,
       message: error.message.slice(0, 2000),
       timeout: error instanceof DeadlineError,
+      ...(MINNOW_VARIANT !== "legacy" && error instanceof DeadlineError
+        ? ({ infrastructure: true } as const)
+        : {}),
     };
   }
   return { name: typeof error, message: String(error).slice(0, 2000), timeout: false };
@@ -105,10 +144,22 @@ async function deadline<T>(
 }
 
 async function guarded<T extends object>(action: () => Promise<T>): Promise<PageResult<T>> {
+  const checked = (reply: PageResult<T>): PageResult<T> =>
+    workerFault === undefined
+      ? reply
+      : {
+          ok: false,
+          failure: {
+            name: "WorkerFailure",
+            message: workerFault,
+            timeout: false,
+            infrastructure: true,
+          },
+        };
   try {
-    return { ok: true, ...(await action()) };
+    return checked({ ok: true, ...(await action()) });
   } catch (error) {
-    return { ok: false, failure: failureOf(error) };
+    return checked({ ok: false, failure: failureOf(error) });
   }
 }
 
@@ -121,6 +172,15 @@ function engine(): Engine {
 // Minnow
 
 async function openMinnow(request: OpenRequest): Promise<Engine> {
+  if (MINNOW_VARIANT !== "legacy")
+    return openNext(
+      MINNOW_VARIANT,
+      request,
+      (message) => {
+        workerFault ??= message;
+      },
+      watchWorker,
+    );
   if (request.fresh === true) await deleteOpfsDatabase({ name: request.db });
   const durability = request.durability ?? "strict";
   const workers: Worker[] = [];
@@ -130,6 +190,7 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
   // One at a time: the first connection becomes the leader, and later ones find it.
   for (let index = 0; index < connections; index++) {
     const worker = new Worker("/minnow-worker.js", { type: "module" });
+    watchWorker(worker);
     workers.push(worker);
     const client = new MinnowDatabaseClient(worker, {
       store: { kind: "opfs", name: request.db, durability },
@@ -138,6 +199,7 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
       ...(request.minnowOptions === undefined ? {} : { databaseOptions: request.minnowOptions }),
       onWorkerError: (event) => {
         const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
+        workerFault ??= message;
         workerErrors.push(message.slice(0, 500));
         console.log(`minnow-worker-error ${message.slice(0, 300)}`);
       },
@@ -150,6 +212,12 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
   minnowPrimary = primary;
   const pick = (connection = 0): MinnowDatabaseClient =>
     clients[connection % clients.length] ?? primary;
+  const view = (result: Awaited<ReturnType<MinnowDatabaseClient["query"]>>): ResultView => ({
+    names: result.columns,
+    rows: result.rows.length,
+    columns: result.columns.length,
+    get: (row, column) => result.rows[row]?.[result.columns[column] ?? ""],
+  });
   return {
     kind: "minnow",
     connections,
@@ -165,15 +233,10 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
       await primary.execute(sql);
     },
     async query(sql) {
-      const result = await primary.query(sql, { memoize: false });
-      const names = result.columns;
-      return {
-        rows: result.rows.length,
-        columns: names.length,
-        get: (row, column) => result.rows[row]?.[names[column] ?? ""],
-      };
+      return view(await primary.query(sql, { memoize: false }));
     },
     async exportAll(sql) {
+      // Keep the 0.x timed consumer under its existing workload identity.
       let rows = 0;
       let sumId = 0;
       let nonNull = 0;
@@ -192,6 +255,16 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
     async read(sql, params, connection) {
       const options = params.length === 0 ? { memoize: false } : { params, memoize: false };
       return (await pick(connection).query(sql, options)).rows.length;
+    },
+    async insertColumns(table, columns) {
+      await primary.insertBatch(table, { columns } as never);
+    },
+    async createTable(name, columns, primaryKey) {
+      await primary.createTable({
+        name,
+        ...(primaryKey === undefined ? {} : { uniqueKey: primaryKey }),
+        columns: columns.map((column) => ({ name: column.name, type: column.logical })),
+      } as never);
     },
     async close() {
       for (const client of clients.slice().reverse()) {
@@ -240,32 +313,70 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
     await removeOpfsFile(`${file}.wal`);
   }
   const worker = new Worker(`${DUCKDB_ASSETS}duckdb-browser-eh.worker.js`);
+  watchWorker(worker);
   const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
   await database.instantiate(`${DUCKDB_ASSETS}duckdb-eh.wasm`);
+  const legacyTiming = MINNOW_VARIANT === "legacy";
   await database.open({
     path: `opfs://${file}`,
     accessMode: duckdb.DuckDBAccessMode.READ_WRITE,
-    query: { castBigIntToDouble: true, castDecimalToDouble: true, castTimestampToDate: true },
+    query: {
+      castBigIntToDouble: legacyTiming,
+      castDecimalToDouble: legacyTiming,
+      castTimestampToDate: legacyTiming,
+    },
   });
   const connection = await database.connect();
   duckdbPrimary = connection;
   if (request.duckdbMemoryLimitBytes !== undefined) {
     await connection.query(
-      `SET memory_limit='${String(Math.round(request.duckdbMemoryLimitBytes / 1048576))}MB'`,
+      MINNOW_VARIANT === "legacy"
+        ? `SET memory_limit='${String(Math.round(request.duckdbMemoryLimitBytes / 1048576))}MB'`
+        : `SET memory_limit='${String(request.duckdbMemoryLimitBytes)}B'`,
     );
   }
   const settings = (
     await connection.query(
-      "SELECT current_setting('threads') AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
+      "SELECT CAST(current_setting('threads') AS INTEGER) AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
     )
   ).toArray()[0] as { toJSON(): Record<string, unknown> } | undefined;
-  const view = (result: arrow.Table): ResultView => {
-    const vectors = result.schema.fields.map((_, index) => result.getChildAt(index));
+  if (MINNOW_VARIANT !== "legacy" && request.duckdbMemoryLimitBytes !== undefined) {
+    const actual = settings?.toJSON().memory_limit;
+    if (actual !== `${(request.duckdbMemoryLimitBytes / 2 ** 20).toFixed(1)} MiB`)
+      throw new Error(`Unexpected DuckDB memory_limit: ${String(actual)}`);
+  }
+  const view = (result: arrow.Table | arrow.RecordBatch, timedLegacy = false): ResultView => {
+    const fields = result.schema.fields;
+    if (timedLegacy) {
+      const vectors = fields.map((_, index) => result.getChildAt(index));
+      return {
+        get names() {
+          return fields.map((field) => field.name);
+        },
+        rows: result.numRows,
+        columns: vectors.length,
+        get: (row, column) => vectors[column]?.get(row) as unknown,
+      };
+    }
+    const vectors: Array<arrow.Vector | null | undefined> = [];
     return {
+      get names() {
+        return fields.map((field) => field.name);
+      },
       rows: result.numRows,
-      columns: vectors.length,
-      get: (row, column) => vectors[column]?.get(row) as unknown,
+      columns: fields.length,
+      get(row, column) {
+        const value: unknown = (vectors[column] ??= result.getChildAt(column))?.get(row);
+        const type = fields[column]?.type;
+        if (value != null && type !== undefined && arrow.DataType.isDecimal(type))
+          return type.scale === 0 ? BigInt(String(value)) : decimalText(String(value), type.scale);
+        return value;
+      },
     };
+  };
+  const describe = async (sql: string): Promise<readonly string[]> => {
+    const types = (await connection.query(`DESCRIBE ${sql}`)).getChild("column_type");
+    return Array.from(types ?? [], (type: unknown) => String(type).toLowerCase());
   };
   return {
     kind: "duckdb",
@@ -281,14 +392,17 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       await connection.query(sql);
     },
     async query(sql) {
-      return view(await connection.query(sql));
+      return view(await connection.query(sql), legacyTiming);
+    },
+    describe,
+    async *exportViews(sql) {
+      for await (const batch of await connection.send(sql)) yield view(batch);
     },
     async exportAll(sql) {
       let rows = 0;
       let sumId = 0;
       let nonNull = 0;
-      const reader = await connection.send(sql);
-      for await (const batch of reader) {
+      for await (const batch of await connection.send(sql)) {
         const ids = batch.getChild("id");
         const xs = batch.getChild("x00");
         for (let i = 0; i < batch.numRows; i++) {
@@ -340,6 +454,7 @@ interface SqliteCall {
 
 async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
   const worker = new Worker("/sqlite-worker.js", { type: "module" });
+  watchWorker(worker);
   let sequence = 0;
   const pending = new Map<
     number,
@@ -388,6 +503,7 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
     async query(sql) {
       const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
       return {
+        names: result.columns,
         rows: result.rows.length,
         columns: result.columns.length,
         get: (row, column) => result.rows[row]?.[column],
@@ -494,7 +610,7 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
       };
       timings.convertMs += performance.now() - t0;
       t0 = performance.now();
-      await minnowClient().insertBatch("events_wide", { columns: batch } as never);
+      await minnowLoader(target).insertColumns("events_wide", batch);
       timings.engineMs += performance.now() - t0;
     } else if (target.kind === "duckdb") {
       t0 = performance.now();
@@ -553,28 +669,6 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
 // ------------------------------------------------------------------------------------------------
 // Loading the star schema (the site bench's commerce generator)
 
-function starTypes(
-  entity: EntityDefinition,
-  scale: number,
-): Array<{ duckdb: string; sqlite: string }> {
-  return entity.columns.map((column) => {
-    if (column.type === "string") return { duckdb: "VARCHAR", sqlite: "TEXT" };
-    if (column.type === "boolean") return { duckdb: "BOOLEAN", sqlite: "INTEGER" };
-    if (column.type === "datetime") return { duckdb: "TIMESTAMP", sqlite: "TEXT" };
-    // Numbers are DOUBLE in Minnow's logical model; the others get INTEGER where every sampled
-    // value is integral, as measurements.md did.
-    const rows = entity.rows(scale);
-    let integral = true;
-    for (let i = 0; i < Math.min(rows, 5000) && integral; i++) {
-      const value = column.valueAt(i, rows, scale);
-      if (value !== null && !Number.isInteger(value)) integral = false;
-    }
-    return integral
-      ? { duckdb: "INTEGER", sqlite: "INTEGER" }
-      : { duckdb: "DOUBLE", sqlite: "REAL" };
-  });
-}
-
 async function loadStar(input: { scale: number }): Promise<LoadResult> {
   const target = engine();
   const entities = commerceEntities.filter((entity) => STAR_TABLES.includes(entity.name));
@@ -586,11 +680,15 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
     rowsByTable[entity.name] = rows;
     const types = starTypes(entity, input.scale);
     if (target.kind === "minnow") {
-      await minnowClient().createTable({
-        name: entity.name,
-        ...(entity.primaryKey === undefined ? {} : { uniqueKey: entity.primaryKey }),
-        columns: entity.columns.map((column) => ({ name: column.name, type: column.type })),
-      } as never);
+      await minnowLoader(target).createTable(
+        entity.name,
+        entity.columns.map((column, j) => ({
+          name: column.name,
+          logical: column.type,
+          sql: types[j]?.next ?? "TEXT",
+        })),
+        entity.primaryKey,
+      );
     } else {
       const columns = entity.columns.map((column, j) => {
         const type = types[j]?.[target.kind === "duckdb" ? "duckdb" : "sqlite"] ?? "TEXT";
@@ -605,7 +703,7 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
       timings.genMs += performance.now() - t0;
       if (target.kind === "minnow") {
         t0 = performance.now();
-        await minnowClient().insertBatch(entity.name, { columns } as never);
+        await minnowLoader(target).insertColumns(entity.name, columns);
         timings.engineMs += performance.now() - t0;
       } else if (target.kind === "duckdb") {
         t0 = performance.now();
@@ -670,6 +768,12 @@ function duckdbConnection(): duckdb.AsyncDuckDBConnection {
   if (duckdbPrimary === undefined) throw new Error("DuckDB is not open");
   return duckdbPrimary;
 }
+function minnowLoader(target: Engine): Required<Pick<Engine, "insertColumns" | "createTable">> {
+  const { insertColumns, createTable } = target;
+  if (insertColumns === undefined || createTable === undefined)
+    throw new Error(`${target.kind} has no Minnow load path`);
+  return { insertColumns, createTable };
+}
 function sqliteCall(): SqliteCall {
   const target = engine() as Partial<SqliteCall>;
   if (target.call === undefined) throw new Error("SQLite is not open");
@@ -733,9 +837,12 @@ async function pointLoad(input: { table: PointTable; rows: number }): Promise<Lo
     timings.genMs += performance.now() - t0;
     t0 = performance.now();
     if (target.kind === "minnow") {
-      await minnowClient().insertBatch(input.table, {
-        columns: { id: columns[0], a: columns[1], b: columns[2], c: columns[3] },
-      } as never);
+      await minnowLoader(target).insertColumns(input.table, {
+        id: columns[0] ?? [],
+        a: columns[1] ?? [],
+        b: columns[2] ?? [],
+        c: columns[3] ?? [],
+      });
     } else {
       await sqliteCall().call("insertColumns", { table: input.table, columns });
     }
@@ -882,6 +989,8 @@ async function pointCompact(input: {
   table: PointTable;
 }): Promise<{ ms: number; result: unknown }> {
   const started = performance.now();
+  if (engine().kind === "minnow" && MINNOW_VARIANT !== "legacy")
+    throw new Error("Unsupported: next/ has no explicit table compaction");
   const result =
     engine().kind === "minnow" ? await minnowClient().compactTable(input.table) : "not applicable";
   return { ms: performance.now() - started, result: JSON.parse(JSON.stringify(result)) as unknown };
@@ -895,9 +1004,11 @@ async function pointCompact(input: {
  */
 async function settle(input: {
   timeoutMs: number;
-}): Promise<{ settledMs: number; footprint: string }> {
+}): Promise<{ settledMs: number; footprint: string; observable: boolean }> {
   const started = performance.now();
-  if (engine().kind !== "minnow") return { settledMs: 0, footprint: "" };
+  if (engine().kind !== "minnow") return { settledMs: 0, footprint: "", observable: true };
+  // next/ exposes no maintenance status: the driver waits for a quiet renderer instead.
+  if (MINNOW_VARIANT !== "legacy") return { settledMs: 0, footprint: "", observable: false };
   const client = minnowClient();
   let previous = "";
   let quiet = 0;
@@ -928,7 +1039,8 @@ async function settle(input: {
     ]);
     quiet = footprint === previous ? quiet + 1 : 0;
     previous = footprint;
-    if (quiet >= 10) return { settledMs: performance.now() - started - 2500, footprint };
+    if (quiet >= 10)
+      return { settledMs: performance.now() - started - 2500, footprint, observable: true };
   }
 }
 
@@ -953,13 +1065,15 @@ async function open(request: OpenRequest): Promise<PageResult<OpenResult>> {
 async function close(): Promise<boolean> {
   const engineToClose = current;
   current = undefined;
+  pendingSample = undefined;
   minnowPrimary = undefined;
   duckdbPrimary = undefined;
   if (engineToClose !== undefined) await engineToClose.close();
+  if (workerFault !== undefined) throw new Error(`WorkerFailure: ${workerFault}`);
   return true;
 }
 
-async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>> {
+async function runLegacyQuery(request: QueryRequest): Promise<PageResult<QueryResult>> {
   return guarded(async () => {
     const target = engine();
     const times: number[] = [];
@@ -967,9 +1081,14 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
     for (let rep = 0; rep < request.reps; rep++) {
       const started = performance.now();
       if (request.kind === "export") {
+        if (target.exportAll === undefined) throw new WrongResult("missing legacy cursor");
         const exported = await deadline(target.exportAll(request.sql), request.timeoutMs, target);
         times.push(performance.now() - started);
-        if (rep === 0) summary = { rows: exported.rows, hash: exported.check };
+        if (rep === 0)
+          summary = {
+            rows: exported.rows,
+            hash: exported.check,
+          };
       } else {
         const result = await deadline(target.query(request.sql), request.timeoutMs, target);
         times.push(performance.now() - started);
@@ -981,7 +1100,7 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
               hash: `${String(result.rows)}x${String(result.columns)}`,
             };
           } else if (request.digest) {
-            const digest = digestResult(result, request.ordered);
+            const digest = legacyDigestResult(result, request.ordered);
             summary = {
               rows: digest.rows,
               columns: digest.columns,
@@ -996,6 +1115,104 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
     }
     return { times, ...summary };
   });
+}
+
+async function startMeasuredSample(input: {
+  sql: string;
+  timeoutMs: number;
+  stream?: true;
+}): Promise<Omit<MeasuredSample, "fields">> {
+  const target = engine();
+  if (MINNOW_VARIANT === "legacy" || target.kind === "sqlite")
+    throw new WrongResult("PostgreSQL reference samples require a rebuild analytics engine");
+  if (pendingSample !== undefined) throw new WrongResult("previous measured sample not drained");
+  const stream = input.stream ? target.exportViews?.(input.sql) : undefined;
+  if (input.stream && stream === undefined) throw new WrongResult("missing measured cursor");
+  const started = performance.now();
+  const views =
+    stream === undefined
+      ? [await deadline(target.query(input.sql), input.timeoutMs, target)]
+      : await deadline(
+          (async () => {
+            // Retain the original batches on the qualified smoke scale. No decoding, host RPC,
+            // metadata query or verification is interleaved with cursor progress.
+            const retained: ResultView[] = [];
+            for await (const view of stream) retained.push(view);
+            return retained;
+          })(),
+          input.timeoutMs,
+          target,
+        );
+  const timeMs = performance.now() - started;
+  if (views.length === 0) throw new WrongResult("measured cursor returned no schema");
+  pendingSample = { views: views.reverse(), offset: 0, sql: input.sql, timeoutMs: input.timeoutMs };
+  return { timeMs, rows: views.reduce((rows, view) => rows + view.rows, 0) };
+}
+
+async function describeMeasuredSample(): Promise<Pick<MeasuredSample, "fields">> {
+  const sample = pendingSample;
+  if (sample === undefined) throw new WrongResult("no pending measured sample");
+  const { views, sql, timeoutMs } = sample;
+  const view = views.at(-1);
+  if (view === undefined) throw new WrongResult("measured cursor returned no schema");
+  const target = engine();
+  const logical =
+    target.describe === undefined
+      ? undefined
+      : await deadline(target.describe(sql), timeoutMs, target);
+  const names = view.names;
+  if (names.length !== view.columns || (logical !== undefined && logical.length !== view.columns))
+    throw new WrongResult("wrong reference sample SQL metadata width");
+  const fields = names.map((name, i) => {
+    const type = logical?.[i] ?? view.sqlType?.(i);
+    if (type === undefined) throw new WrongResult(`missing SQL result type for ${name}`);
+    return { name, type };
+  });
+  if (
+    views.some(
+      (batch) =>
+        batch.columns !== view.columns ||
+        batch.names.length !== names.length ||
+        batch.names.some(
+          (name, i) => name !== names[i] || batch.sqlType?.(i) !== view.sqlType?.(i),
+        ),
+    )
+  )
+    throw new WrongResult("measured cursor changed its SQL schema");
+  sample.views = views.filter((batch) => batch.rows > 0);
+  if (sample.views.length === 0) pendingSample = undefined;
+  return { fields };
+}
+
+async function takeMeasuredRows(): Promise<{ rows: MeasuredValue[][] }> {
+  const sample = pendingSample;
+  const view = sample?.views.at(-1);
+  if (sample === undefined || view === undefined)
+    throw new WrongResult("no pending measured sample rows");
+  const { offset } = sample;
+  const count = Math.min(512, view.rows - offset);
+  const rows = Array.from({ length: count }, (_, row) =>
+    Array.from({ length: view.columns }, (_, column): MeasuredValue => {
+      const raw = view.get(offset + row, column);
+      const value = raw instanceof Date ? raw.getTime() : raw;
+      if (typeof value === "bigint") return String(value);
+      if (
+        value === null ||
+        (typeof value === "number" && Number.isFinite(value)) ||
+        typeof value === "string" ||
+        typeof value === "boolean"
+      )
+        return value;
+      throw new WrongResult("unsupported measured result value");
+    }),
+  );
+  sample.offset += count;
+  if (sample.offset === view.rows) {
+    sample.views.pop();
+    sample.offset = 0;
+    if (sample.views.length === 0) pendingSample = undefined;
+  }
+  return { rows };
 }
 
 async function count(input: {
@@ -1039,7 +1256,10 @@ function wrap<I, O extends object>(
 const api = {
   open,
   close,
-  runQuery,
+  runQuery: runLegacyQuery,
+  startMeasuredSample: wrap(startMeasuredSample),
+  describeMeasuredSample: wrap(describeMeasuredSample),
+  takeMeasuredRows: wrap(takeMeasuredRows),
   count,
   storedBytes,
   opfsProbe,
