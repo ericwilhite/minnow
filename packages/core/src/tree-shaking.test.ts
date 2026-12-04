@@ -84,8 +84,10 @@ const SQL_ENGINE_MODULES =
 // raw once by 512 and gzip by 256.
 // #87 r18's shared expression-identity and grouping-set hooks: 1,184,041 raw / 355,430 gzip.
 // For the exceeded caps, allow one 512-byte raw and one 128-byte gzip step over the measurement.
-const COMPLETE_ENTRY_RAW_BUDGET = 1_184_553;
-const COMPLETE_ENTRY_GZIP_BUDGET = 355_558;
+// #87 r19: native DISTINCT and window target provenance in the shared front end:
+// 1,185,973 raw / 356,161 gzip, with the same one-step allowance.
+const COMPLETE_ENTRY_RAW_BUDGET = 1_186_485;
+const COMPLETE_ENTRY_GZIP_BUDGET = 356_289;
 // The engine with the larger durable adapter, OPFS.
 // JSON_TABLE metadata: 1,585,069 raw / 458,168 gzip bytes; counterfactual
 // 1,584,618 / 458,049 (+451 / +119). Raw cap +512 once, gzip cap unchanged.
@@ -115,8 +117,9 @@ const COMPLETE_ENTRY_GZIP_BUDGET = 355_558;
 // #87 r15 on main e84e25aa: 1,595,997 raw / 462,097 gzip, 349 and 145 over. Raise raw once by
 // 512 and gzip to the next 128-byte step above the measurement (+256).
 // #87 r18: 1,596,460 raw / 462,315 gzip. Allow 512 raw / 128 gzip bytes above the measurement.
-const ENGINE_WITH_OPFS_RAW_BUDGET = 1_596_972;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 462_443;
+// #87 r19: 1,598,393 raw / 462,995 gzip (shared front end). Same allowance.
+const ENGINE_WITH_OPFS_RAW_BUDGET = 1_598_905;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 463_123;
 // The IndexedDB-only worker entry: the whole engine, the host, and one adapter, bundled without
 // code splitting the way Vite's default iife worker format does.
 // JSON_TABLE metadata: 1,581,102 raw / 455,735 gzip bytes; counterfactual
@@ -144,7 +147,8 @@ const ENGINE_WITH_OPFS_GZIP_BUDGET = 462_443;
 // the standalone client is unchanged.
 // #87 r15 on main e84e25aa: 1,592,023 raw, 471 over. Raise raw once by 512.
 // #87 r17 on main bc7b3b7c: 1,592,106 raw, 42 over. Raise raw once by 512; gzip stays.
-const INDEXEDDB_WORKER_RAW_BUDGET = 1555.25 * 1024;
+// #87 r19: 1,594,433 raw (shared front end), plus one 512-byte step.
+const INDEXEDDB_WORKER_RAW_BUDGET = 1_594_945;
 // Native trigger-name folding: 1,587,617 raw / 457,994 gzip bytes (+100 / +28).
 // The old gzip cap is exceeded by 10 bytes. Raise once by 128; raw and isolation caps stay.
 // Bounded boolean regex (3dc95943): 1,588,261 raw / 458,253 gzip bytes with the
@@ -155,7 +159,8 @@ const INDEXEDDB_WORKER_RAW_BUDGET = 1555.25 * 1024;
 // #87 r15 on main e84e25aa: 459,580 gzip, 188 over. Raise gzip to the next 128-byte step
 // above the measurement (+256).
 // #87 r18: 1,592,486 raw / 459,828 gzip. Allow 128 gzip bytes over the measurement; raw fits.
-const INDEXEDDB_WORKER_GZIP_BUDGET = 459_956;
+// #87 r19: 460,556 gzip (shared front end), plus one 128-byte step.
+const INDEXEDDB_WORKER_GZIP_BUDGET = 460_684;
 // What a page that hosts the engine in a worker ships on the main thread: the client, the schema
 // DSL and error classes, the Kysely dialect and live queries, and the React hooks, with `kysely`
 // and `react` left to the application. 105.9 KiB raw / 31.6 KiB gzip.

@@ -5,9 +5,11 @@
  *
  * The FROM clause (sources, joins and their order, subqueries) is lower/from.ts.
  */
+import { identifierSource } from "../../engine/identifier-sources.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
 import {
   copyJsonCall,
+  expressionProvenance,
   rowOutputName,
   jsonCallSource,
   mergedSides,
@@ -16,11 +18,16 @@ import {
 } from "../../engine/json-call-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { AGGREGATES, aggregateArgument, aggregateResult } from "../ir/functions.js";
-import type { PhysicalType } from "../types.js";
-import { isAggregateCall } from "../../engine/query.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
+import {
+  childExpressions,
+  isAggregateCall,
+  volatileScalarFunctionNames,
+} from "../../engine/query.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import {
+  ParameterTypes,
   canImplicitlyCast,
   coerce,
   pgTypesOf,
@@ -112,53 +119,120 @@ function aggregateListed(draft: AggregateDraft): boolean {
  * Var, or a cast with a different type/modifier; only the former matches a qualified read. A
  * nested query has its own bindings, so its identity here is structural, not resolved here. */
 function expressionIdentity(scope: Scope, state: ExpressionState): (value: Expression) => string {
-  const leaves = new WeakMap<object, string>();
+  const leaves = new WeakMap<Expression, { key: string; read: Collated; coerced: boolean }>();
+  const compoundCasts = new WeakMap<Expression, boolean>();
   const readKey = (read: Collated, plus: boolean) =>
-    encodeQueryIdentity([
-      read.expr,
-      pgTypesOf(read),
-      listed(read.expr),
-      read.collation,
-      read.record,
-      plus,
-    ]);
-  const varKey = (expression: Expression): string => {
-    let key = leaves.get(expression);
-    if (key === undefined) {
+    encodeQueryIdentity([read.expr, read.analysed, read.collation, read.record, plus]);
+  function boundRead(
+    expression: Expression,
+  ): { key: string; read: Collated; coerced: boolean } | undefined {
+    const cached = leaves.get(expression);
+    if (cached !== undefined) return cached;
+    let bound: { key: string; read: Collated; coerced: boolean };
+    if (expression.kind === "column") {
       // Binding a key must not refuse a record that its JSON consumer can read.
-      key = readKey(lowerJsonValue(expression, scope, state), unaryPlusSource(expression));
-      leaves.set(expression, key);
+      const read = lowerJsonValue(expression, scope, state);
+      bound = { key: readKey(read, unaryPlusSource(expression)), read, coerced: false };
+    } else if (
+      expression.kind === "call" &&
+      expression.name === "CAST" &&
+      !unaryPlusSource(expression)
+    ) {
+      const operand = expression.arguments[0];
+      const input = operand && boundRead(operand);
+      if (input === undefined) return undefined;
+      const read = lowerExpression(expression, scope, state);
+      if (
+        read.analysed === input.read.analysed &&
+        samePhysicalType(read.expr.type, input.read.expr.type)
+      ) {
+        bound = input;
+      } else {
+        // A single explicit coercion can be the same tree as a coerced USING Var. Further
+        // coercions retain their input tree, even when varchar ↔ text is free in the executor.
+        const key =
+          input.coerced || (operand && unaryPlusSource(operand))
+            ? `cast${encodeQueryIdentity([input.key, read.analysed ?? read.expr.type])}`
+            : readKey(read, false);
+        bound = { key, read, coerced: true };
+      }
+    } else {
+      return undefined;
     }
-    return key;
-  };
+    leaves.set(expression, bound);
+    return bound;
+  }
+  function compoundNoopCast(cast: Expression, operand: Expression): boolean {
+    const known = compoundCasts.get(cast);
+    if (known !== undefined) return known;
+    // Type-check without allocating plan slots or contributing constraints to the statement.
+    // Expressions that need aggregate or subquery planning keep their explicit casts here.
+    const bindingScope: Scope = { ...scope };
+    delete bindingScope.subquery;
+    delete bindingScope.fts;
+    delete bindingScope.match;
+    const bindingState: ExpressionState = {
+      catalog: state.catalog,
+      parameters: new ParameterTypes(state.parameters.count, state.parameters.snapshot()),
+      clock: () => 0,
+      volatile: false,
+      sequences: false,
+    };
+    let same = false;
+    try {
+      const before = lowerExpression(operand, bindingScope, bindingState);
+      const after = lowerExpression(cast, bindingScope, bindingState);
+      same =
+        before.pending === undefined &&
+        before.analysed === after.analysed &&
+        samePhysicalType(before.expr.type, after.expr.type);
+    } catch (error) {
+      if (!(error instanceof PlanningError)) throw error;
+    }
+    compoundCasts.set(cast, same);
+    return same;
+  }
   return (value) =>
     encodeQueryIdentity(
       value,
-      (node) => unaryPlusSource(node) || mergedSides(node),
+      (node) => {
+        const { plus, rewrite, merged, window } = expressionProvenance(node) ?? {};
+        if (plus || rewrite !== undefined || merged !== undefined || window !== undefined)
+          return [plus, rewrite, merged, window];
+        return undefined;
+      },
       (node) => {
         const expression = node as Expression;
         if (expression.kind === "subquery" || expression.kind === "exists")
           return encodeQueryIdentity(expression, mergedSides);
-        if (expression.kind === "column") return varKey(expression);
+        // Legacy JSON rendering annotates an ARRAY_AGG argument but not its sort target.
+        // Native lowering already drops that annotation; it is not a SQL coercion.
+        if (expression.kind === "call" && expression.name === "MINNOW_TIMESTAMP_TEXT")
+          return expression.arguments[0];
+        const bound = boundRead(expression);
+        if (bound !== undefined) return bound.key;
         if (
           expression.kind === "call" &&
           expression.name === "CAST" &&
           !unaryPlusSource(expression)
         ) {
           const operand = expression.arguments[0];
-          if (operand?.kind === "column") {
-            const key = varKey(operand);
-            // PostgreSQL drops a cast to the Var's own type and modifier, but not a relabel or
-            // coercion that changes them. Compare the same resolved type metadata as the Var.
-            if (
-              key === readKey(lowerExpression(expression, scope, state), unaryPlusSource(operand))
-            )
-              return key;
-          }
+          if (operand !== undefined && compoundNoopCast(expression, operand)) return operand;
         }
         return undefined;
       },
     );
+}
+
+/** Target identity can match a volatile expression; an independent computation cannot share it. */
+function repeatableAggregate(expression: Expression): boolean {
+  if (expression.kind === "subquery" || expression.kind === "exists") return false;
+  if (
+    expression.kind === "call" &&
+    (volatileScalarFunctionNames.has(expression.name) || expression.name === "NEXTVAL")
+  )
+    return false;
+  return childExpressions(expression).every(repeatableAggregate);
 }
 
 function aggregateDraft(
@@ -526,12 +600,9 @@ class Grouping {
       const position = this.keys.length;
       this.keys.push(typed);
       this.#keyIdentities.set(identity, position);
-      if (
-        typed.expr.op === "column" &&
-        !unaryPlusSource(expression) &&
-        !this.#keyColumns.has(typed.expr.index)
-      )
-        this.#keyColumns.set(typed.expr.index, position);
+      const plain = this.#plainKeyColumn(expression, typed, identity);
+      if (plain !== undefined && !this.#keyColumns.has(plain))
+        this.#keyColumns.set(plain, position);
     }
     if (universe !== undefined) {
       const absent = new Map<string, Typed>();
@@ -552,12 +623,36 @@ class Grouping {
           big: typed.big,
         };
         absent.set(identity, value);
-        if (typed.expr.op === "column" && !unaryPlusSource(expression))
-          columns.set(typed.expr.index, value);
+        const plain = this.#plainKeyColumn(expression, typed, identity);
+        if (plain !== undefined) columns.set(plain, value);
       }
       this.#absentKeys = absent;
       this.#absentColumns = columns;
     }
+  }
+
+  #plainKeyColumn(expression: Expression, typed: Typed, key: string): number | undefined {
+    if (typed.expr.op !== "column") return undefined;
+    // The executor can erase a relabel (text → varchar), but that does not make the input
+    // Var a grouping key. Only aliases and casts that preserve the bound Var count here.
+    while (
+      expression.kind === "call" &&
+      expression.name === "CAST" &&
+      !unaryPlusSource(expression)
+    ) {
+      const operand = expression.arguments[0];
+      if (operand === undefined) return undefined;
+      expression = operand;
+    }
+    if (expression.kind !== "column" || unaryPlusSource(expression)) return undefined;
+    const sides = mergedSides(expression)?.sides as readonly Expression[] | undefined;
+    if (
+      sides === undefined
+        ? this.identify(expression) === key
+        : sides.some((side) => this.identify(side) === key)
+    )
+      return typed.expr.index;
+    return undefined;
   }
 
   #aggregateColumn(position: number): Typed {
@@ -675,8 +770,8 @@ class Grouping {
         }
         const array = arrayAggregate(expression);
         if (!isAggregateCall(expression) && array === null) return undefined;
-        const identity = this.identify(expression);
-        let position = this.#aggregateIdentities.get(identity);
+        const identity = repeatableAggregate(expression) ? this.identify(expression) : undefined;
+        let position = identity === undefined ? undefined : this.#aggregateIdentities.get(identity);
         if (position === undefined) {
           position = this.aggregates.length;
           this.aggregates.push(
@@ -689,7 +784,7 @@ class Grouping {
                   this.identify,
                 ),
           );
-          this.#aggregateIdentities.set(identity, position);
+          if (identity !== undefined) this.#aggregateIdentities.set(identity, position);
         }
         return this.#aggregateColumn(position);
       },
@@ -839,6 +934,29 @@ function expandWildcards(
   });
 }
 
+function checkDistinctPrefix<T>(keys: readonly T[], order: readonly T[]): void {
+  const unmatched = new Set(keys);
+  const seen = new Set<T>();
+  for (const key of order) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!unmatched.delete(key) && unmatched.size > 0)
+      throw new PlanningError(
+        "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+        "42P10",
+      );
+  }
+}
+
+function targetName(expression: Expression): string | undefined {
+  const source = identifierSource(expression);
+  return expression.kind === "column" &&
+    !unaryPlusSource(expression) &&
+    (source === undefined || source.parts.length === 1)
+    ? expression.reference
+    : undefined;
+}
+
 /** One query block as a relation with named output columns. */
 export function lowerBlock(
   block: CompiledQuery,
@@ -873,13 +991,55 @@ export function lowerBlock(
       return rewritten;
     });
   }
-  const conjuncts = block.predicates.map((predicate) =>
-    asBool(lowerPredicate(predicate, source, state), state),
-  );
+  let distinct: Expression[] | undefined;
+  const conjuncts = block.predicates.flatMap((predicate) => {
+    const check = predicate.left;
+    if (check.kind === "call" && rewriteSource(check) === 10) {
+      distinct = check.arguments;
+      return [];
+    }
+    if (check.kind === "call" && rewriteSource(check) === 9) {
+      const [keys, order] = check.arguments;
+      if (keys?.kind !== "list" || order?.kind !== "list")
+        throw new PlanningError("malformed DISTINCT ON prefix", "XX000");
+      checkDistinctPrefix(keys.items.map(identity), order.items.map(identity));
+      return [];
+    }
+    if (check.kind === "call" && rewriteSource(check) === 11) {
+      const [selected, names, order] = check.arguments;
+      if (selected?.kind !== "list" || names?.kind !== "list" || order?.kind !== "list")
+        throw new PlanningError("malformed window sort targets", "XX000");
+      builder.windowOrderTargets.set(
+        block,
+        order.items.map((expression) => {
+          const name = targetName(expression);
+          const alias =
+            name === undefined
+              ? -1
+              : names.items.findIndex((n) => n.kind === "literal" && n.value === name);
+          if (alias !== -1) return alias;
+          const key = identity(expression);
+          const slot = selected.items.findIndex((item) => identity(item) === key);
+          if (slot === -1)
+            throw new PlanningError(
+              "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+              "42P10",
+            );
+          return slot;
+        }),
+      );
+      return [];
+    }
+    return [asBool(lowerPredicate(predicate, source, state), state)];
+  });
+  const distinctOn = distinct !== undefined && distinct.length > 0 ? distinct : undefined;
+  const distinctAll = distinct?.length === 0;
   const grouped =
     universe !== undefined ||
     block.groupBy.length > 0 ||
     select.some((item) => hasAggregateCall(item.expression)) ||
+    distinctOn?.some(hasAggregateCall) === true ||
+    block.orderBy.some(({ expression }) => hasAggregateCall(expression)) ||
     block.having.length > 0;
   const grouping = grouped
     ? new Grouping(block.groupBy, source, builder, identity, universe)
@@ -912,31 +1072,45 @@ export function lowerBlock(
   const names = select.map((item) => item.alias);
   // ORDER BY: an output column by name, else an expression over the block's rows (hidden).
   const hidden: Collated[] = [];
-  const order = block.orderBy.map((entry) => {
-    const expression = entry.expression;
-    let position = expression.kind === "column" ? names.indexOf(expression.reference) : -1;
-    let collation: string | null;
-    if (position === -1) {
-      const typed = settle(
-        lowerExpression(expression, outputScope, state),
-        builder.parameters,
-      ) as Collated;
-      collation = typed.collation ?? null;
-      const orderIdentity = identity(expression);
-      const existing = select.findIndex((item) => identity(item.expression) === orderIdentity);
-      if (existing !== -1) position = existing;
-      else {
-        position = items.length + hidden.length;
-        hidden.push(typed);
-      }
-    } else collation = items[position]?.collation ?? null;
+  const hiddenTargets = new Map<string, number>();
+  const target = (expression: Expression): number => {
+    const name = targetName(expression);
+    const position = name === undefined ? -1 : names.indexOf(name);
+    if (position !== -1) return position;
+    const key = identity(expression);
+    const selected = select.findIndex((item) => identity(item.expression) === key);
+    if (selected !== -1) return selected;
+    if (distinctAll)
+      throw new PlanningError(
+        "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+        "42P10",
+      );
+    const computed = hiddenTargets.get(key);
+    if (computed !== undefined) return computed;
+    const slot = items.length + hidden.length;
+    hidden.push(settle(lowerExpression(expression, outputScope, state), builder.parameters));
+    hiddenTargets.set(key, slot);
+    return slot;
+  };
+  const windowTargets =
+    block.base.windowed === undefined
+      ? undefined
+      : builder.windowOrderTargets.get(block.base.windowed.block);
+  const order = block.orderBy.map((entry, index) => {
+    const position = windowTargets?.[index] ?? target(entry.expression);
     return {
       position,
       direction: entry.direction,
       nulls: entry.nulls ?? (entry.direction === "desc" ? ("first" as const) : ("last" as const)),
-      collation,
+      collation: (items[position] ?? hidden[position - items.length])?.collation ?? null,
     };
   });
+  const partitions = distinctOn === undefined ? undefined : [...new Set(distinctOn.map(target))];
+  if (partitions !== undefined)
+    checkDistinctPrefix(
+      partitions,
+      order.map(({ position }) => position),
+    );
 
   // Assemble bottom-up: every expression is typed, so the FROM clause can be built and its
   // virtual columns mapped to positions.
@@ -1003,15 +1177,68 @@ export function lowerBlock(
     },
     columns,
   };
+  if (distinctAll) {
+    current = {
+      rel: {
+        op: "distinct",
+        id: builder.id(),
+        input: current.rel,
+        output: current.rel.output,
+      },
+      columns,
+    };
+  }
+  const keys: SortKey[] = order.map((key) => ({
+    expr: column(key.position, columns[key.position]?.type ?? { kind: "text" }),
+    direction: key.direction,
+    nulls: key.nulls,
+    collation: key.collation,
+  }));
+  if (partitions !== undefined) {
+    const output = [
+      ...current.rel.output,
+      { name: "(distinct row number)", type: INT8, nullable: false },
+    ];
+    const ranked: Rel = {
+      op: "window",
+      id: builder.id(),
+      input: current.rel,
+      partitionBy: partitions,
+      orderBy: keys,
+      functions: [{ fn: "row_number", args: [], frame: null, type: INT8 }],
+      output,
+    };
+    current = {
+      rel: {
+        op: "filter",
+        id: builder.id(),
+        input: ranked,
+        predicate: {
+          op: "compare",
+          cmp: "=",
+          left: column(columns.length, INT8),
+          right: {
+            op: "literal",
+            type: INT8,
+            value: {
+              form: "flat",
+              type: INT8,
+              length: 1,
+              validity: null,
+              data: { layout: "int64", values: { repr: "safe", values: Float64Array.of(1) } },
+            },
+          },
+          type: { kind: "bool" },
+          collation: null,
+        },
+        output,
+      },
+      columns,
+    };
+  }
   const limit = boundOf(block.limit, block.limitParameter, builder);
   const offset = boundOf(block.offset, block.offsetParameter, builder);
   if (order.length > 0) {
-    const keys: SortKey[] = order.map((key) => ({
-      expr: column(key.position, columns[key.position]?.type ?? { kind: "text" }),
-      direction: key.direction,
-      nulls: key.nulls,
-      collation: key.collation,
-    }));
     current = {
       rel: {
         op: "sort",
@@ -1040,7 +1267,7 @@ export function lowerBlock(
       columns,
     };
   }
-  if (hidden.length > 0) {
+  if (hidden.length > 0 || partitions !== undefined) {
     const visible = columns.slice(0, items.length);
     current = {
       rel: {
@@ -1059,7 +1286,12 @@ export function lowerBlock(
   return {
     ...current,
     rows: limited,
-    pointRead: base.pointRead && grouping === null && order.length === 0,
+    pointRead:
+      base.pointRead &&
+      grouping === null &&
+      !distinctAll &&
+      partitions === undefined &&
+      order.length === 0,
     ...(pending.some((typed) => typed !== undefined) ? { pending } : {}),
   };
 }

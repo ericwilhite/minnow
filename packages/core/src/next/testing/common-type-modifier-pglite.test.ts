@@ -38,6 +38,7 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import {
+  BOUND_EXPRESSION_IDENTITY_REACH,
   COMMON_TYPE_MODIFIER_REACH,
   COMMON_TYPE_MODIFIER_TREE_REACH,
   EMPTY_GROUPING_SET_REACH,
@@ -45,11 +46,14 @@ import {
   createReach,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { EXECUTOR_COSTS } from "../exec/executor.js";
+import { createLowerer } from "../lower/create.js";
 import { ProtocolClient } from "../owner/client.js";
 import {
   BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT,
   CHAR_BESIDE_A_VALUE_IS_REFUSED,
   CTAS_TYPE_NEXT_CANNOT_CREATE,
+  NOOP_CAST_AGG_WINDOW_TARGET_MATCH,
   NUMERIC_WINDOW_MAX_IS_REFUSED,
 } from "./divergences.js";
 import { droppingLink, setup, until } from "./live-runtime.test-support.js";
@@ -921,6 +925,354 @@ for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
       await oracle.close();
     }
   });
+
+const identityForms = [
+  [
+    "grouped projection, qualified",
+    "int",
+    "SELECT l.k+N AS x FROM l GROUP BY k+N",
+    "SELECT k+N AS x FROM l GROUP BY l.k+N",
+  ],
+  [
+    "grouped projection, compound no-op cast",
+    "int",
+    "SELECT k+N AS x FROM l GROUP BY (l.k+N)::int",
+    "SELECT (k+N)::int AS x FROM l GROUP BY l.k+N",
+  ],
+  [
+    "HAVING, distinct cast targets",
+    "int",
+    "SELECT count(*)::int AS x FROM l GROUP BY v::varchar HAVING v::text IS NULL",
+    "SELECT count(*)::int AS x FROM l GROUP BY v::text HAVING v::varchar IS NULL",
+  ],
+  [
+    "grouped projection, relabelled Var",
+    "text",
+    "SELECT v AS x FROM (SELECT id::text AS v FROM l) s GROUP BY v::varchar",
+  ],
+  [
+    "DISTINCT ON, merged kept Var",
+    "int",
+    "SELECT DISTINCT ON(k+N) id AS x FROM l JOIN r USING(k) ORDER BY l.k+N,id",
+    "SELECT DISTINCT ON(l.k+N) id AS x FROM l NATURAL JOIN r ORDER BY k+N,id",
+  ],
+  [
+    "DISTINCT ON, merged coerced Var versus operand",
+    "int",
+    "SELECT DISTINCT ON(k+N) id AS x FROM l LEFT JOIN rn USING(k) ORDER BY l.k+N,id",
+    "SELECT DISTINCT ON(l.k+N) id AS x FROM l LEFT JOIN rn USING(k) ORDER BY k+N,id",
+  ],
+  ["ORDER BY, selected compound key", "int", "SELECT DISTINCT k+N AS x FROM l ORDER BY l.k+N"],
+  [
+    "ORDER BY, compound no-op cast",
+    "int",
+    "SELECT DISTINCT (k+N)::int AS x FROM l ORDER BY l.k+N",
+    "SELECT DISTINCT k+N AS x FROM l ORDER BY (l.k+N)::int",
+  ],
+  [
+    "ORDER BY, grouped DISTINCT target",
+    "int",
+    "SELECT DISTINCT k+N AS x FROM l GROUP BY k+N ORDER BY l.k+N",
+    "SELECT DISTINCT l.k+N AS x FROM l GROUP BY l.k+N ORDER BY k+N",
+  ],
+  [
+    "ORDER BY, aggregate DISTINCT target",
+    "int",
+    "SELECT DISTINCT max(k+N) AS x FROM l GROUP BY id ORDER BY max(l.k+N)",
+    "SELECT DISTINCT max(l.k+N) AS x FROM l GROUP BY id ORDER BY max(k+N)",
+  ],
+  [
+    "ORDER BY, unselected aggregate DISTINCT target",
+    "int",
+    "SELECT DISTINCT min(k+N) AS x FROM l GROUP BY id ORDER BY max(l.k+N)",
+  ],
+  [
+    "ORDER BY, window over aggregate DISTINCT target",
+    "int",
+    "SELECT DISTINCT (max(k+N)+100*rank() OVER(ORDER BY max(k+N)))::int AS x FROM l GROUP BY id ORDER BY (max(l.k+N)+100*rank() OVER(ORDER BY max(k+N)))::int",
+  ],
+  [
+    "ORDER BY, distinct window definitions",
+    "int",
+    "SELECT DISTINCT row_number() OVER(ORDER BY k+N)::int AS x FROM l ORDER BY row_number() OVER(ORDER BY l.k+N)::int",
+    "SELECT DISTINCT row_number() OVER(ORDER BY k+N ASC)::int AS x FROM l ORDER BY row_number() OVER(ORDER BY k+N)::int",
+  ],
+  [
+    "ORDER BY, distinct named window definitions",
+    "int",
+    "SELECT DISTINCT row_number() OVER w::int AS x FROM l WINDOW w AS (ORDER BY k+N), z AS (ORDER BY k+N) ORDER BY row_number() OVER z::int",
+    "SELECT DISTINCT row_number() OVER z::int AS x FROM l WINDOW w AS (ORDER BY k+N), z AS (ORDER BY k+N) ORDER BY row_number() OVER (ORDER BY k+N)::int",
+  ],
+  [
+    "ORDER BY, shared named window definition",
+    "int",
+    "SELECT DISTINCT row_number() OVER w::int AS x FROM l WINDOW w AS (ORDER BY k+N), z AS (ORDER BY k+N) ORDER BY row_number() OVER (ORDER BY k+N)::int",
+    "SELECT DISTINCT row_number() OVER (ORDER BY (k+N))::int AS x FROM l WINDOW w AS (ORDER BY k+N), z AS (ORDER BY k+N) ORDER BY row_number() OVER w::int",
+  ],
+  [
+    "window ORDER BY, qualified",
+    "int",
+    "SELECT row_number() OVER(ORDER BY l.k+N)::int AS x FROM l GROUP BY k+N",
+  ],
+  [
+    "window PARTITION BY, unary plus",
+    "int",
+    "SELECT row_number() OVER(PARTITION BY +l.k)::int AS x FROM l GROUP BY +k",
+  ],
+  [
+    "window PARTITION BY, different operator",
+    "int",
+    "SELECT row_number() OVER(PARTITION BY l.k)::int AS x FROM l GROUP BY +k",
+  ],
+  [
+    "GROUPING, coerced kept Var",
+    "int",
+    "SELECT GROUPING(l.k::numeric) AS x FROM l LEFT JOIN rn USING(k) WHERE id<N GROUP BY ROLLUP(k)",
+    "SELECT GROUPING(k) AS x FROM l LEFT JOIN rn USING(k) WHERE id<N GROUP BY ROLLUP(l.k::numeric)",
+  ],
+  [
+    "GROUPING, mirrored coerced kept Var",
+    "int",
+    "SELECT GROUPING(k) AS x FROM rn RIGHT JOIN l USING(k) WHERE id<N GROUP BY ROLLUP(l.k::numeric)",
+  ],
+  [
+    "GROUPING, asymmetric mask",
+    "int",
+    "SELECT GROUPING(k)*100+GROUPING(k,id)*10+GROUPING(id,k) AS x FROM l WHERE id>=N GROUP BY GROUPING SETS((k),(id),())",
+  ],
+  [
+    "GROUPING, quoted dotted column",
+    "int",
+    'SELECT GROUPING(l.k,"l.k") AS x FROM l WHERE id>=N GROUP BY ROLLUP(l.k,"l.k")',
+  ],
+  [
+    "single grouping set, SELECT tail",
+    "int",
+    "SELECT k AS x FROM l GROUP BY GROUPING SETS((k)) ORDER BY 1 DESC LIMIT 1 OFFSET N",
+  ],
+  [
+    "DISTINCT aggregate, nested no-op cast",
+    "text",
+    "SELECT string_agg(DISTINCT v::text, ',' ORDER BY (v::text)::text) AS x FROM l WHERE id>=N",
+    "SELECT string_agg(DISTINCT (v::text)::text, ',' ORDER BY v::text) AS x FROM l WHERE id>=N",
+  ],
+  [
+    "DISTINCT aggregate, distinct cast targets",
+    "text",
+    "SELECT array_agg(DISTINCT v::varchar ORDER BY v::text)::text AS x FROM l WHERE id>=N",
+  ],
+  [
+    "DISTINCT aggregate, nested relabel",
+    "text",
+    "SELECT array_agg(DISTINCT v::text ORDER BY v::varchar::text)::text AS x FROM l WHERE id>=N",
+  ],
+  [
+    "DISTINCT aggregate, timestamp CASE",
+    "text",
+    "SELECT array_agg(DISTINCT CASE WHEN id<=N THEN NULL ELSE $1::timestamp END ORDER BY CASE WHEN id<=N THEN NULL ELSE $1::timestamp END)::text AS x FROM l",
+  ],
+] as const;
+const identityWrappers = ["query", "INSERT SELECT", CTAS] as const;
+
+// PostgreSQL REL_18_STABLE parse_clause.c (findTargetlistEntrySQL99 / transformDistinctOnClause)
+// and parse_agg.c (substitute_grouped_columns): equality is over analysed expressions.
+for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
+  it(`matches PostgreSQL bound-expression identity and write outcomes (seed ${String(seed)})`, async () => {
+    const oracle = new PGlite();
+    const reach = createReach("bound expression identity", BOUND_EXPRESSION_IDENTITY_REACH);
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.shuffledSubarray([...identityForms], { minLength: identityForms.length }),
+          fc.shuffledSubarray([...identityWrappers], { minLength: identityWrappers.length }),
+          fc.integer({ min: 0, max: 2 }),
+          fc.array(fc.boolean(), {
+            minLength: identityForms.length,
+            maxLength: identityForms.length,
+          }),
+          async (forms, wrappers, n, flipped) => {
+            reach.beginHistory();
+            const pg = await emptied(oracle);
+            const db = await setup();
+            const sorted = (rows: unknown[]) => rows.map((row) => JSON.stringify(row)).sort();
+            try {
+              for (const sql of [
+                'CREATE TABLE l(k int,id int,"l.k" int,v varchar(5))',
+                "CREATE TABLE r(k int)",
+                "CREATE TABLE rn(k numeric)",
+                'INSERT INTO l(k,id,"l.k") VALUES(2,1,8),(2,2,9),(3,3,8),(4,4,7)',
+                "INSERT INTO r VALUES(2),(3),(4)",
+                "INSERT INTO rn VALUES(2),(3),(4)",
+              ]) {
+                await pg.exec(sql);
+                await accepted(db.client, sql);
+              }
+              for (const [index, [form, type, statement, reverse = statement]] of forms.entries()) {
+                const wrapper = wrappers[index % wrappers.length];
+                const relation = `w${String(index)}`;
+                const query = (flipped[index] ? reverse : statement).replace(/\bN\b/gu, String(n));
+                const params =
+                  form === "DISTINCT aggregate, timestamp CASE" ? ["2001-01-01 12:34:56.123"] : [];
+                const ordered =
+                  wrapper === "query" &&
+                  (form.startsWith("ORDER BY,") ||
+                    form.startsWith("DISTINCT ON,") ||
+                    form.startsWith("single grouping set"));
+                const values = (rows: unknown[]) =>
+                  ordered ? rows.map((row) => JSON.stringify(row)) : sorted(rows);
+                let sql = query;
+                if (wrapper === CTAS) sql = `CREATE TABLE ${relation} AS ${query}`;
+                if (wrapper === "INSERT SELECT") {
+                  const create = `CREATE TABLE ${relation}(x ${type})`;
+                  await pg.exec(create);
+                  await accepted(db.client, create);
+                  sql = `INSERT INTO ${relation} ${query}`;
+                }
+                const want = await pg.query<{ x: unknown }>(sql, params).then(
+                  ({ rows }) => values(rows.map(({ x }) => x)),
+                  (error: unknown) => {
+                    const { code } = error as { code?: string };
+                    if (code !== "42803" && code !== "42P10") throw error;
+                    return code;
+                  },
+                );
+                const got = await db.client
+                  .query(sql, params)
+                  .then((result) => values(result.rows().map(([x]) => x)), codeOf);
+                expect(got, sql).toEqual(want);
+                const read = `SELECT x FROM ${relation}`;
+                if (wrapper === CTAS && typeof want === "string") {
+                  await expect(db.client.query(read), read).rejects.toMatchObject({
+                    sqlState: "42P01",
+                  });
+                } else if (wrapper !== "query") {
+                  const { rows } = await pg.query<{ x: unknown }>(read);
+                  expect(
+                    sorted((await accepted(db.client, read)).rows().map(([x]) => x)),
+                    sql,
+                  ).toEqual(sorted(rows.map(({ x }) => x)));
+                }
+                reach.reach(form);
+                if (wrapper !== undefined) reach.reach(wrapper);
+              }
+              // PostgreSQL's prepagg.c find_compatible_agg must not share a volatile call.
+              // Count effects with a sequence instead of comparing random samples. The native
+              // executor still refuses this aggregate, so check its lowering before admission.
+              const sequence = "CREATE SEQUENCE identity_turn START WITH 100";
+              await pg.exec(sequence);
+              const volatile = `SELECT max(random()+k+${String(n)}),max(random()+l.k+${String(n)}) FROM l JOIN r USING(k)`;
+              await pg.query(volatile.replaceAll("random()", "nextval('identity_turn')"));
+              const { rows } = await pg.query("SELECT last_value::int AS x FROM identity_turn");
+              expect(rows, "two sequence calls for each of four source rows").toEqual([{ x: 107 }]);
+              const lowered = createLowerer().lower(volatile, {
+                catalog: db.h.path.catalog,
+                statistics: { table: () => null },
+                costs: EXECUTOR_COSTS,
+              });
+              if (lowered.kind !== "query") expect.fail("expected a volatile query plan");
+              let node = lowered.plan.root;
+              while (node.op === "project") node = node.input;
+              if (node.op !== "aggregate") expect.fail("expected a volatile aggregate");
+              expect(
+                node.aggregates.map(({ fn }) => fn),
+                volatile,
+              ).toEqual(["max", "max"]);
+              await expect(db.client.query(volatile), volatile).rejects.toMatchObject({
+                sqlState: "0A000",
+              });
+              reach.reach("aggregate, separate volatile occurrences");
+              const target = flipped[0] ? "1" : "x";
+              const shared = `SELECT DISTINCT ON(${target}) nextval('identity_turn') AS x, id FROM l ORDER BY ${target}, id`;
+              const { rows: sharedRows } = await pg.query<{ x: string }>(shared);
+              expect(sharedRows.map(({ x }) => Number(x))).toEqual([108, 109, 110, 111]);
+              // The prefix accepts the output reference. Actual volatile execution is still refused.
+              await expect(
+                db.client.query(shared.replace("nextval('identity_turn')", "random()")),
+              ).rejects.toMatchObject({
+                sqlState: "0A000",
+              });
+              reach.reach("DISTINCT ON, referenced volatile output");
+              const direct = `SELECT DISTINCT ON(nextval('identity_turn')) nextval('identity_turn') AS x, id FROM l ORDER BY nextval('identity_turn'), id`;
+              const { rows: directRows } = await pg.query<{ x: string }>(direct);
+              expect(directRows.map(({ x }) => Number(x))).toEqual([112, 113, 114, 115]);
+              const native = direct.replaceAll("nextval('identity_turn')", "random()");
+              await expect(db.client.query(native)).rejects.toMatchObject({ sqlState: "0A000" });
+              const targets = createLowerer().lower(native, {
+                catalog: db.h.path.catalog,
+                statistics: { table: () => null },
+                costs: EXECUTOR_COSTS,
+              });
+              if (targets.kind !== "query") expect.fail("expected a DISTINCT ON query plan");
+              let rank = targets.plan.root;
+              while (rank.op !== "window" && "input" in rank) rank = rank.input;
+              if (rank.op !== "window" || rank.input.op !== "project")
+                expect.fail("expected one shared projection beneath DISTINCT ON ranking");
+              expect(rank.partitionBy).toEqual([0]);
+              expect(rank.orderBy[0]?.expr).toMatchObject({ op: "column", index: 0 });
+              expect(
+                rank.input.exprs.filter((expr) => expr.op === "call" && expr.fn === "random"),
+              ).toHaveLength(1);
+              reach.reach("DISTINCT ON, matched volatile expression");
+              const ordered = `SELECT array_agg(DISTINCT nextval('identity_turn') ORDER BY nextval('identity_turn'))::text AS x FROM l`;
+              const result = await pg.query<{ x: string }>(ordered);
+              expect(result.rows).toEqual([{ x: "{116,117,118,119}" }]);
+              await expect(
+                db.client.query(ordered.replaceAll("nextval('identity_turn')", "random()")),
+              ).rejects.toMatchObject({ sqlState: "0A000" });
+              reach.reach("DISTINCT aggregate, matched volatile argument");
+            } finally {
+              await db.close();
+            }
+          },
+        ),
+        { seed, numRuns: 3, endOnFailure: true },
+      );
+      reach.assertReached();
+    } finally {
+      await oracle.close();
+    }
+  });
+
+it(`fails closed for ${NOOP_CAST_AGG_WINDOW_TARGET_MATCH.id}`, async () => {
+  const pg = new PGlite();
+  const db = await setup();
+  try {
+    for (const sql of [
+      "CREATE TABLE l(k int,id int)",
+      "INSERT INTO l VALUES (1,1),(2,1),(2,2)",
+      "CREATE TABLE dest(x bigint)",
+      "INSERT INTO dest VALUES (99)",
+    ]) {
+      await pg.exec(sql);
+      await accepted(db.client, sql);
+    }
+    const cases = [
+      ["SELECT DISTINCT sum(k)::bigint AS x FROM l GROUP BY id ORDER BY sum(l.k)", [2, 3]],
+      [
+        "SELECT DISTINCT row_number() OVER (ORDER BY k)::bigint AS x FROM l ORDER BY row_number() OVER (ORDER BY k)",
+        [1, 2, 3],
+      ],
+    ] as const;
+    for (const [query, rows] of cases) {
+      expect(
+        (await pg.query<{ x: number }>(query)).rows.map(({ x }) => x),
+        query,
+      ).toEqual(rows);
+      for (const sql of [query, `INSERT INTO dest ${query}`, `CREATE TABLE copied AS ${query}`]) {
+        await expect(db.client.query(sql), sql).rejects.toMatchObject({
+          sqlState: NOOP_CAST_AGG_WINDOW_TARGET_MATCH.sqlState,
+        });
+      }
+      expect((await accepted(db.client, "SELECT x::text FROM dest")).rows()).toEqual([["99"]]);
+      await expect(db.client.query("SELECT x FROM copied")).rejects.toMatchObject({
+        sqlState: "42P01",
+      });
+    }
+  } finally {
+    await db.close();
+    await pg.close();
+  }
+});
 
 const emptySources = (["empty table", "empty join", "filter to empty"] as const).flatMap((input) =>
   [false, true].map((merged) => ({ input, merged })),

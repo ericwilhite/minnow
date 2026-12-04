@@ -65,6 +65,8 @@ export interface LoweredRel {
 export class PlanBuilder {
   /** Bound source references, before access/optimizer pruning; stable catalog identities. */
   readonly columnDependencies = new Map<number, Set<number>>();
+  /** DISTINCT's original window input binds ORDER BY to the outer projection's positions. */
+  readonly windowOrderTargets = new WeakMap<CompiledQuery, readonly number[]>();
   /** Definition-only binding; returned relations are discarded, never execution inputs. */
   catalogDeclarations?: (query: CompiledQuery, outer?: OuterResolver) => void;
   depend(table: TableDef, columnId: number): void {

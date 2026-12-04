@@ -1167,7 +1167,11 @@ export function lowerJsonValue(
   scope: Scope,
   state: ExpressionState,
 ): Collated {
-  if (expression.kind === "column" && mergedSides(expression) === undefined) {
+  if (
+    expression.kind === "column" &&
+    !unaryPlusSource(expression) &&
+    mergedSides(expression) === undefined
+  ) {
     const field = rowFieldSource(expression);
     if (field !== undefined) {
       const value = scope.rowField?.(field.qualifier, field.ordinal);
@@ -1347,11 +1351,11 @@ function lowerCall(
         cast.expr,
         !samePhysicalType(input.expr.type, type) || listed(input.expr) || (toText && !varchar),
       );
-      if (!varchar) return cast;
-      // Character varying without a length, which next/ stores as text (#87 r10 review).
-      const { planned: _planned, ...unbounded } = cast;
-      void _planned;
-      return { ...unbounded, analysed: "varchar" };
+      if (!varchar && !(toText && cast.analysed === "varchar")) return cast;
+      // Unbounded varchar and text share storage, not their analysed types.
+      const { planned: _planned, analysed: _analysed, ...unbounded } = cast;
+      void [_planned, _analysed];
+      return varchar ? { ...unbounded, analysed: "varchar" } : unbounded;
     }
     case "MINNOW_JSON_GET":
     case "MINNOW_JSON_GET_TEXT": {

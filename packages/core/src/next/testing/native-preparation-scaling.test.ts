@@ -108,6 +108,10 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
     `DELETE FROM t WHERE id IN (SELECT u0.k FROM u u0${Array.from({ length: n }, (_, i) => ` JOIN u u${String(i + 1)} USING (k)`).join("")})`,
   "grouping sets": (n) =>
     `DELETE FROM t WHERE id IN (SELECT k FROM u GROUP BY GROUPING SETS (${Array.from({ length: n }, () => "(k)").join(", ")}))`,
+  "grouping sets, compound key": (n) =>
+    `DELETE FROM t WHERE id IN (SELECT k+0 FROM u GROUP BY GROUPING SETS (${Array.from({ length: n }, () => "(k+0)").join(", ")}))`,
+  "grouping sets, marked and quoted keys": (n) =>
+    `DELETE FROM t WHERE id IN (SELECT GROUPING(+u.k,"u.k") FROM u GROUP BY GROUPING SETS (${Array.from({ length: n }, () => '(+u.k,"u.k")').join(", ")}))`,
   "DEFAULT rows": (n) =>
     `INSERT INTO log(n, note) VALUES ${Array.from({ length: n }, (_, i) => `(${String(i)}, DEFAULT)`).join(", ")}`,
   "correlated select items": (n) =>
@@ -262,7 +266,7 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
     try {
       for (const sql of [
         "CREATE TABLE t(id INT PRIMARY KEY, v INT)",
-        "CREATE TABLE u(k INT PRIMARY KEY, w INT)",
+        'CREATE TABLE u(k INT PRIMARY KEY, w INT, "u.k" INT)',
         "CREATE TABLE log(n INT, note TEXT DEFAULT 'x', x NUMERIC, s TEXT, b BOOLEAN, d DATE, ts TIMESTAMP, iv INTERVAL)",
       ])
         await core.execute(sql);
@@ -281,7 +285,7 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
             const meteredRatio = small.metered > 0 ? large.metered / small.metered : 0;
             // Adding copies of the same grouping set adds member blocks, not new keys that
             // all the other members must bind. A quadratic charge would hide that redundancy.
-            if (shape === "grouping sets")
+            if (shape.startsWith("grouping sets"))
               expect(meteredRatio, "repeated grouping sets: copy charge").toBeLessThanOrEqual(
                 SLACK * FACTOR,
               );

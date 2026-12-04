@@ -29,10 +29,18 @@ carry the source column's precision, scale, or length into a new table or view: 
 `numeric(12,2)` creates `numeric` and `MAX` over `varchar(5)` creates `text`. An unbounded `bpchar`
 result is refused rather than saved as a fixed-width column. If a merged column is now correctly
 typed as `numeric` where it was previously typed as `integer`, `max(k) OVER ()` now refuses it
-with `0A000`, like other numeric inputs to window `max`. A `ROLLUP` that casts a numeric merged column to text is
-still refused with 0A000. `CREATE TABLE … AS` and views refuse an expression that reads a merge with
-an unbounded `varchar` column when the rebuild cannot establish the result type, even if the join
-takes its value from the other side. Released 0.x behavior and the stored format are unchanged.
+with `0A000`, like other numeric inputs to window `max`. Projecting `k::text` after
+`ROLLUP(l.k)` on a left join that coerces `l.k` to a numeric merged column still fails with
+`42803`: the rebuild cannot yet project that coercion over the grouped column, including
+when the key is absent from the grouping set. `CREATE TABLE … AS` and views refuse an expression
+that reads a merge with an unbounded `varchar` column when the rebuild cannot establish the result
+type, even if the join takes its value from the other side. Matching a sort or grouping target uses
+the resolved column and type, not the spelling. For example, `SELECT DISTINCT max(k) FROM t ORDER BY
+max(t.k)` sorts by the selected aggregate, and an aggregate's `DISTINCT` argument can match its
+`ORDER BY` expression even when only one spells out the table name. A single-member `GROUPING SETS`
+keeps its `ORDER BY`, `LIMIT` and `OFFSET`. An `ORDER BY` in `SELECT DISTINCT` still refuses to
+match an aggregate or window target when only one occurrence casts the result to its own type.
+Released 0.x behavior and the stored format are unchanged.
 
 The unexported 1.0 rebuild ends a `--` comment at a carriage return as well as at a line feed, as PostgreSQL does. It ended one at a line feed only, so in text with old Mac line endings the comment swallowed the rest of the line: `SELECT 1 AS x WHERE 1 = 1 -- note` followed by a carriage return and `AND 1 = 2` returned a row, where PostgreSQL returns none. The same holds for the view, CHECK, generated-column and default texts the rebuild stores, for the client's check of whether a statement begins or ends a transaction, and for the memory the rebuild sets aside to prepare a trigger or a table's rules, which now counts the text after such a comment. The client's check also nests bracketed comments as the engine does: `/* a /* b */ COMMIT */ SELECT 1` was taken for a `COMMIT`, and so was the memory bound's count. Released 0.x behavior is unchanged: 0.x still ends a `--` comment at a line feed only, so the views, constraints, generated columns and triggers a 0.x database stored read as they did. No stored-format change or migration is required.
 

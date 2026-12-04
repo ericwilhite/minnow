@@ -10,7 +10,7 @@ import { dateMilliseconds, timestampLiteralSources } from "../date-value.js";
 export function encodeQueryIdentity(
   value: unknown,
   metadata?: (node: object) => unknown,
-  resolve?: (node: object) => string | undefined,
+  resolve?: (node: object) => string | object | undefined,
 ): string {
   const ancestors = new Set<object>();
   function encode(value: unknown): string {
@@ -32,7 +32,9 @@ export function encodeQueryIdentity(
       throw new TypeError(`Unsupported query identity value: ${typeof value}`);
     }
     const resolved = resolve?.(value);
-    if (resolved !== undefined) return `r${encode(resolved)}`;
+    if (typeof resolved === "string") return `r${encode(resolved)}`;
+    // An object replaces an execution-only wrapper with its analysed operand.
+    if (resolved !== undefined) return encode(resolved);
     if (ancestors.has(value)) throw new TypeError("Query identity contains a cycle");
     ancestors.add(value);
     let encoded: string;

@@ -886,6 +886,14 @@ export const NUMERIC_WINDOW_MAX_IS_REFUSED = {
     "PostgreSQL 18 window functions: an ordinary aggregate can be used as a window function; observed in PGlite",
 } as const;
 
+export const NOOP_CAST_AGG_WINDOW_TARGET_MATCH = {
+  id: "noop-cast-agg-window-target-match",
+  ruling: "#87 r19: declare the inherited refusal; do not match these targets until typed",
+  authority:
+    "PostgreSQL REL_18_STABLE parse_coerce.c skips a same-type cast; parse_clause.c compares analysed targets. Observed in PGlite.",
+  sqlState: "42P10",
+} as const;
+
 /**
  * Main's, kept by #87 r10: PostgreSQL refuses DROP INDEX of a UNIQUE constraint's index (2BP01,
  * "cannot drop index t_v_key because constraint t_v_key on table t requires it") and drops a

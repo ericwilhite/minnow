@@ -61,9 +61,10 @@ describe("compressed download budgets", () => {
     // the same three front-end modules grow (the merged USING column's mark and its reads).
     // #87 r18: 575,264 combined gzip bytes (32 over). Allow 256 bytes above the measurement;
     // the shared parser carries the native grouping projection. The client stays unchanged.
+    // #87 r19: 575,946 bytes (shared DISTINCT/window parser); same 256-byte step.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(575_520);
+    ).toBeLessThanOrEqual(576_202);
   });
 });

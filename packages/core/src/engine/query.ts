@@ -32,7 +32,10 @@ import {
   rememberRowObject,
   rememberRewrite,
   rememberMerged,
-  mergedSides,
+  expressionProvenance,
+  rememberWindowTarget,
+  rememberNamedWindow,
+  rememberWindowSyntax,
   rewriteSource,
   rememberUnaryPlus,
   unaryPlusSource,
@@ -6495,8 +6498,10 @@ function mapWindowExpression(
         orderBy: expression.orderBy.map((order) => ({ ...order })),
       };
   target.partitionBy = expression.partitionBy.map(visit);
+  copyJsonCall(expression.partitionBy, target.partitionBy);
   for (const order of target.orderBy) order.expression = visit(order.expression);
   if (expression.argument !== undefined) target.argument = visit(expression.argument);
+  if (target !== expression) copyJsonCall(expression, target);
   return mapWindowInputs(expression, target, visit);
 }
 
@@ -10474,13 +10479,14 @@ class Parser {
     return { block: this.#selectBlock(sql), parenthesized: false };
   }
 
-  #orderByClause(): CompiledQuery["orderBy"] {
+  #orderByClause(explicitAscending?: boolean[]): CompiledQuery["orderBy"] {
     const orderBy: CompiledQuery["orderBy"] = [];
     if (this.#isKeyword("ORDER")) {
       this.#keyword("ORDER");
       this.#keyword("BY");
       for (;;) {
         const expression = this.#expression();
+        explicitAscending?.push(this.#isKeyword("ASC"));
         let direction: "asc" | "desc" = "asc";
         if (this.#isKeyword("DESC")) {
           this.#keyword("DESC");
@@ -10771,6 +10777,40 @@ class Parser {
     const orderBy = compoundMember ? [] : this.#orderByClause();
     const tail = compoundMember ? {} : this.#tailClauses();
     const locking = compoundMember ? undefined : this.#lockingClause([base, ...joins]);
+    if (
+      recordDeclaredTypes &&
+      distinct &&
+      orderBy.length > 0 &&
+      select.some(({ expression }) => containsWindow(expression))
+    ) {
+      // parse_agg.c assigns WindowFunc.winref before analysing partition and sort expressions.
+      // Named definitions occupy their declaration slots before an anonymous OVER is resolved.
+      const definitions = new Map<string, number>();
+      const resume = this.#index;
+      try {
+        for (const { start } of this.#namedWindows.values()) {
+          this.#index = start;
+          const key = expressionProvenance(this.#overClause().partitionBy)?.windowSyntax;
+          if (key !== undefined && !definitions.has(key)) definitions.set(key, start);
+        }
+      } finally {
+        this.#index = resume;
+      }
+      const bindWindow = (expression: Expression): void => {
+        if (expression.kind === "window") {
+          const spec = expressionProvenance(expression.partitionBy);
+          if (spec?.windowSyntax !== undefined) {
+            const key = spec.windowSyntax;
+            let slot = spec.namedWindow ?? definitions.get(key);
+            if (slot === undefined) definitions.set(key, (slot = -1 - definitions.size));
+            rememberWindowTarget(expression, slot);
+          }
+        }
+        childExpressions(expression).forEach(bindWindow);
+      };
+      select.forEach(({ expression }) => bindWindow(expression));
+      orderBy.forEach(({ expression }) => bindWindow(expression));
+    }
     if (distinctOn !== undefined) {
       return withRowLock(
         this.#distinctOnBlock(
@@ -10852,6 +10892,28 @@ class Parser {
         expression: position(order.expression, "ORDER BY"),
       })),
     };
+    if (
+      recordDeclaredTypes &&
+      parts.groupingSets === undefined &&
+      !parts.select.some((item) => containsWindow(item.expression))
+    ) {
+      // Bind these SQL targets before a row-number rewrite can make independent copies.
+      return assembleSelectBlock(
+        {
+          sql,
+          base: parts.base,
+          joins: parts.joins,
+          select: parts.select,
+          distinct: false,
+          predicates: [...parts.predicates, nativeTargetCheck(10, distinctOn)],
+          groupBy: parts.groupBy,
+          having: parts.having,
+          orderBy: parts.orderBy,
+          ...tail,
+        },
+        this.nextDerivedSequence,
+      );
+    }
     const rowNumberAlias = "\0distinct_on";
     const innerSelect: SelectItem[] = [...parts.select];
     const aliased = new Map(
@@ -10859,28 +10921,59 @@ class Parser {
         .filter((item) => item.expression.kind !== "wildcard")
         .map((item) => [item.alias, item.expression] as const),
     );
+    const outputAlias = (expression: Expression): string | undefined => {
+      return expression.kind === "column" &&
+        !expression.reference.includes(".") &&
+        (!recordDeclaredTypes || !unaryPlusSource(expression))
+        ? expression.reference
+        : undefined;
+    };
     // The window sees the block's own columns and expressions, not the output aliases. An alias
     // that labels a column is replaced too: `a AS b … ORDER BY b` orders by `a`, even when the
     // block has a column called `b`.
     const windowExpression = (expression: Expression): Expression => {
-      if (expression.kind === "column" && !expression.reference.includes(".")) {
-        const labelled = aliased.get(expression.reference);
-        if (labelled !== undefined) return labelled;
-      }
-      return expression;
+      const alias = outputAlias(expression);
+      return (alias === undefined ? undefined : aliased.get(alias)) ?? expression;
     };
-    assertDistinctOnLeadsOrder(distinctOn, parts.orderBy, parts.select, windowExpression);
+    const partitionBy = distinctOn.map(windowExpression);
+    const windowOrder = parts.orderBy.map((order) => ({
+      ...order,
+      expression: windowExpression(order.expression),
+    }));
+    if (recordDeclaredTypes && windowOrder.length > 0) {
+      // Carry both lists through schema binding and USING rewrites, in the original source
+      // block. Native lowering consumes the marked check before building any row predicates.
+      const check: Expression = {
+        kind: "call",
+        name: "__distinct_prefix" as ScalarFunctionName,
+        arguments: [
+          { kind: "list", items: partitionBy },
+          { kind: "list", items: windowOrder.map(({ expression }) => expression) },
+        ],
+      };
+      rememberRewrite(9 /* distinct prefix */, check);
+      parts.predicates.push({
+        left: check,
+        operator: "=",
+        right: { kind: "literal", value: true },
+      });
+    } else if (!recordDeclaredTypes) {
+      assertDistinctOnLeadsOrder(distinctOn, parts.orderBy, parts.select, windowExpression);
+    }
     const outerOrderBy: CompiledQuery["orderBy"] = [];
     parts.orderBy.forEach((order, index) => {
       const expression = order.expression;
+      const outputName = outputAlias(expression);
       const output =
-        expression.kind === "column" && !expression.reference.includes(".")
-          ? parts.select.find((item) => item.alias === expression.reference)
-          : parts.select.find(
-              (item) =>
-                item.expression.kind !== "wildcard" &&
-                encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
-            );
+        outputName !== undefined
+          ? parts.select.find((item) => item.alias === outputName)
+          : recordDeclaredTypes
+            ? undefined
+            : parts.select.find(
+                (item) =>
+                  item.expression.kind !== "wildcard" &&
+                  encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
+              );
       let alias = output?.alias;
       if (alias === undefined) {
         alias = `\0distinct_on_order_${String(index)}`;
@@ -10892,11 +10985,8 @@ class Parser {
       expression: {
         kind: "window",
         name: "ROW_NUMBER",
-        partitionBy: distinctOn.map(windowExpression),
-        orderBy: parts.orderBy.map((order) => ({
-          ...order,
-          expression: windowExpression(order.expression),
-        })),
+        partitionBy,
+        orderBy: windowOrder,
       },
       alias: rowNumberAlias,
     });
@@ -13373,7 +13463,9 @@ class Parser {
       const resume = this.#index;
       this.#index = definition.start;
       try {
-        return this.#overClause();
+        const window = this.#overClause();
+        if (recordDeclaredTypes) rememberNamedWindow(window.partitionBy, definition.start);
+        return window;
       } finally {
         this.#index = resume;
       }
@@ -13385,14 +13477,17 @@ class Parser {
       this.#keyword("BY");
       partitionBy.push(...this.#expressionList());
     }
-    const orderBy = this.#orderByClause();
+    const explicitAscending = recordDeclaredTypes ? ([] as boolean[]) : undefined;
+    const orderBy = this.#orderByClause(explicitAscending);
     let frame: WindowFrame | undefined;
+    let between = false;
     if (this.#isKeyword("ROWS") || this.#isKeyword("RANGE") || this.#isKeyword("GROUPS")) {
       const unit = this.#isKeyword("ROWS") ? "rows" : this.#isKeyword("RANGE") ? "range" : "groups";
       this.#keyword(unit.toUpperCase());
       let start: WindowFrameBound;
       let end: WindowFrameBound;
       if (this.#isKeyword("BETWEEN")) {
+        between = true;
         this.#keyword("BETWEEN");
         start = this.#frameBound(unit, "starting");
         this.#keyword("AND");
@@ -13446,6 +13541,13 @@ class Parser {
       };
     }
     this.#expectPunctuation(")");
+    if (explicitAscending !== undefined) {
+      // These raw SortBy/frame flags are lost from the executable window specification.
+      rememberWindowSyntax(
+        partitionBy,
+        nativeSyntaxIdentity([partitionBy, orderBy, frame, explicitAscending, between]),
+      );
+    }
     return { partitionBy, orderBy, ...(frame === undefined ? {} : { frame }) };
   }
 
@@ -13662,13 +13764,21 @@ interface SelectBlockParts {
   groupByResolved?: true;
 }
 
+/** Cache only exact parser inputs, including marked operators and segmented identifiers. */
+function nativeSyntaxIdentity(expression: unknown): string {
+  return encodeQueryIdentity(expression, (node) =>
+    "kind" in node ? [identifierSource(node), expressionProvenance(node)] : undefined,
+  );
+}
+
 /**
  * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. Each block projects
  * missing keys as typed NULLs and gives GROUPING() the bitmask for its set. In next/ these values
  * are bound after resolving the keys; the 0.x path still uses its expression rewrite.
  */
 function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
-  const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
+  const { groupingSets, ...withTail } = parts;
+  const { limit, offset, limitParameter, offsetParameter, ...blockParts } = withTail;
   const sets = groupingSets ?? [];
   if (parts.distinct) {
     throw new TypeError("GROUPING SETS cannot be combined with SELECT DISTINCT");
@@ -13693,23 +13803,16 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
   const defer = recordDeclaredTypes;
   const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
   const universe = defer ? undefined : new Set(sets.flat().map(signatureOf));
-  const names = new Set<string>();
-  // Prefixes/subsets share key nodes. Explicit GROUPING SETS lists can also repeat a plain Var
-  // using different nodes: bind the name once, without changing member counts or order.
+  // Intern identical parser inputs only. Distinct spellings still reach the native binder,
+  // and duplicate members still produce duplicate rows.
   const keys = defer
-    ? [...new Set(sets.flat())].filter((key) => {
-        if (
-          key.kind !== "column" ||
-          unaryPlusSource(key) ||
-          rowFieldSource(key) !== undefined ||
-          mergedSides(key) !== undefined
-        )
-          return true;
-        if (names.has(key.reference)) return false;
-        names.add(key.reference);
-        return true;
-      })
+    ? [
+        ...new Map(
+          [...new Set(sets.flat())].map((key) => [nativeSyntaxIdentity(key), key]),
+        ).values(),
+      ]
     : [];
+  const keepTail = defer && sets.length === 1;
   const members = sets.map((set) => {
     if (defer && copyMeterActive()) chargeSubtree(keys);
     const setSignatures = universe === undefined ? undefined : new Set(set.map(signatureOf));
@@ -13729,11 +13832,11 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     });
     return assembleSelectBlock(
       {
-        ...blockParts,
+        ...(keepTail ? withTail : blockParts),
         sql: "(grouping set)",
         select,
         groupBy: copyLowered(set),
-        orderBy: [],
+        orderBy: keepTail ? parts.orderBy : [],
       },
       nextSequence,
     );
@@ -14459,6 +14562,17 @@ export function assembleSelectBlock(
  * assembleSelectBlock with the source schemas, when they are known: schema binding passes them so
  * a GROUP BY name that is both an alias and an input column can resolve.
  */
+/** These carry original SQL targets through catalog binding, not into WHERE. */
+function nativeTargetCheck(mark: 9 | 10 | 11, arguments_: Expression[]): Predicate {
+  const left: Expression = {
+    kind: "call",
+    name: "__native_target" as ScalarFunctionName,
+    arguments: arguments_,
+  };
+  rememberRewrite(mark, left);
+  return { left, operator: "=", right: { kind: "literal", value: true } };
+}
+
 function lowerSelectBlock(
   parts: SelectBlockParts,
   nextSequence: () => number,
@@ -14493,16 +14607,16 @@ function lowerSelectBlock(
       groupByResolved: true,
     };
   }
+  const windowed = parts.select.some((item) => containsWindow(item.expression));
+  const nativeBlock = recordDeclaredTypes && (!windowed || parts.distinct);
+  const order = resolveOrderByOrdinals(parts.orderBy, parts.select);
   parts = {
     ...parts,
-    orderBy: resolveOrderQualifiers(
-      resolveOrderByOrdinals(parts.orderBy, parts.select),
-      parts.select,
-      parts.base,
-      parts.joins,
-    ),
+    orderBy: nativeBlock
+      ? order
+      : resolveOrderQualifiers(order, parts.select, parts.base, parts.joins),
   };
-  parts = unifyBlockGroupedReferences(parts);
+  if (!recordDeclaredTypes) parts = unifyBlockGroupedReferences(parts);
   // Typed lowering has a native FULL join; only the shipped execution path needs its UNION desugar.
   if (!recordDeclaredTypes && parts.joins.some((join) => join.full === true)) {
     return desugarFullJoin(parts, nextSequence);
@@ -14514,7 +14628,10 @@ function lowerSelectBlock(
     // Only the grouping-sets desugar can answer GROUPING, and it has already run above.
     throw new TypeError("GROUPING requires GROUP BY ROLLUP, CUBE, or GROUPING SETS");
   }
-  if (parts.orderBy.some((order) => orderNeedsHiddenColumn(order.expression, parts))) {
+  if (
+    !nativeBlock &&
+    parts.orderBy.some((order) => orderNeedsHiddenColumn(order.expression, parts))
+  ) {
     return assembleOrderByExpressionBlock(parts, nextSequence);
   }
   const { sql, base, joins, select, distinct, predicates, having, orderBy, limit, offset } = parts;
@@ -14522,6 +14639,7 @@ function lowerSelectBlock(
   const groupBy = [...parts.groupBy];
   let distinctWildcard = false;
   if (
+    !nativeBlock &&
     distinct &&
     (groupBy.length > 0 ||
       having.length > 0 ||
@@ -14561,7 +14679,7 @@ function lowerSelectBlock(
       nextSequence,
     );
   }
-  if (distinct) {
+  if (distinct && !nativeBlock) {
     if (select.some((item) => item.expression.kind === "wildcard")) {
       // The wildcard's columns are unknown until input schemas exist; executor entries
       // expand the flag into a concrete select list plus GROUP BY (expandDistinctWildcard).
@@ -14584,7 +14702,7 @@ function lowerSelectBlock(
     ...predicates.flatMap((predicate) => [predicate.left, predicate.right]),
     ...groupBy,
     ...having.flatMap((predicate) => [predicate.left, predicate.right]),
-    ...orderBy.map((order) => order.expression),
+    ...(nativeBlock && windowed ? [] : orderBy.map((order) => order.expression)),
   ];
   if (clauseExpressions.some(containsWindow)) {
     throw new TypeError("Window functions are only allowed in the select list");
@@ -14607,7 +14725,7 @@ function lowerSelectBlock(
     ...(offsetParameter === undefined ? {} : { offsetParameter }),
     ...(parts.limitWithTies === true ? { limitWithTies: true } : {}),
   };
-  if (select.some((item) => containsWindow(item.expression))) {
+  if (windowed) {
     // Window desugaring moves every operand — a CAST's target type included — into an inner
     // block, where a text rendering can no longer be recognized: mark timestamp text first.
     const datetimeResolver = sourcesDatetimeResolver([base, ...joins], undefined);
@@ -14624,8 +14742,10 @@ function lowerSelectBlock(
       having,
       tail,
       nextSequence,
+      nativeBlock && distinct,
     );
   }
+  if (nativeBlock && distinct) predicates.push(nativeTargetCheck(10, []));
   return {
     sql,
     base,
@@ -15785,9 +15905,14 @@ function desugarWindows(
   having: Predicate[],
   tail: SelectTail,
   nextSequence: () => number,
+  nativeDistinct: boolean,
 ): CompiledQuery {
-  const grouped = groupBy.length > 0 || select.some((item) => hasAggregate(item.expression));
-  const groupExpressions = new Set(groupBy.map((expression) => encodeQueryIdentity(expression)));
+  const grouped =
+    !recordDeclaredTypes &&
+    (groupBy.length > 0 || select.some((item) => hasAggregate(item.expression)));
+  const groupExpressions = grouped
+    ? new Set(groupBy.map((expression) => encodeQueryIdentity(expression)))
+    : undefined;
   /**
    * What a window may read once the rows it sees are groups: an aggregate over the group, a
    * GROUP BY expression, or a constant — the same rule the select list itself follows.
@@ -15795,7 +15920,7 @@ function desugarWindows(
   const readableWhenGrouped = (expression: Expression): boolean =>
     hasAggregate(expression) ||
     expressionColumns(expression).length === 0 ||
-    groupExpressions.has(encodeQueryIdentity(expression));
+    groupExpressions?.has(encodeQueryIdentity(expression)) === true;
   const internalAliases = select.map((item, index) =>
     item.alias.includes(".") ? `(window visible ${String(index + 1)})` : item.alias,
   );
@@ -15808,12 +15933,21 @@ function desugarWindows(
   let hidden = 0;
   const hiddenExpressions = new Map<string, string>();
   const repeatable = (expression: Expression): boolean =>
-    !(expression.kind === "call" && volatileScalarFunctionNames.has(expression.name)) &&
+    !(
+      expression.kind === "call" &&
+      (volatileScalarFunctionNames.has(expression.name) ||
+        (recordDeclaredTypes && expression.name === "NEXTVAL"))
+    ) &&
+    (!recordDeclaredTypes || (expression.kind !== "subquery" && expression.kind !== "exists")) &&
     childExpressions(expression).every(repeatable);
 
   /** A name for one more column the inner block computes for the wrapper to read back. */
   const hide = (expression: Expression): string => {
-    const key = repeatable(expression) ? encodeQueryIdentity(expression) : undefined;
+    const key = repeatable(expression)
+      ? recordDeclaredTypes
+        ? nativeSyntaxIdentity(expression)
+        : encodeQueryIdentity(expression)
+      : undefined;
     const existing = key === undefined ? undefined : hiddenExpressions.get(key);
     if (existing !== undefined) return existing;
     hidden += 1;
@@ -15921,6 +16055,7 @@ function desugarWindows(
   const windowTail: SelectTail = {
     ...tail,
     orderBy: tail.orderBy.map((order) => {
+      if (nativeDistinct) return { ...order, expression: { kind: "literal", value: null } };
       if (order.expression.kind !== "column") return order;
       const reference = order.expression.reference;
       const bare = reference.split(".").at(-1) ?? reference;
@@ -15942,12 +16077,20 @@ function desugarWindows(
           };
     }),
   };
+  const windowOrder =
+    nativeDistinct && tail.orderBy.length > 0
+      ? nativeTargetCheck(11, [
+          { kind: "list", items: select.map(({ expression }) => expression) },
+          { kind: "list", items: select.map(({ alias }) => ({ kind: "literal", value: alias })) },
+          { kind: "list", items: tail.orderBy.map(({ expression }) => expression) },
+        ])
+      : undefined;
   const inner: CompiledQuery = {
     sql: "(window input)",
     base,
     joins,
     select: innerSelect,
-    predicates,
+    predicates: windowOrder === undefined ? predicates : [...predicates, windowOrder],
     groupBy,
     having,
     orderBy: [],
@@ -15961,7 +16104,7 @@ function desugarWindows(
     },
     joins: [],
     select: projections,
-    predicates: [],
+    predicates: nativeDistinct ? [nativeTargetCheck(10, [])] : [],
     groupBy: [],
     having: [],
     ...windowTail,

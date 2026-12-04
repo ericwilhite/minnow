@@ -12,6 +12,9 @@ interface Provenance {
   readonly view?: true;
   readonly plus?: true;
   readonly merged?: Merged;
+  readonly window?: number;
+  readonly namedWindow?: number;
+  readonly windowSyntax?: string;
 }
 /**
  * A JOIN … USING / NATURAL merged column's read (mergeJoinColumns): its join's two sides in
@@ -33,19 +36,21 @@ export interface Merged {
  * - 4, subplan: a CASE the decorrelation wraps a correlated scalar subquery's value in
  *   (engine/optimizer.ts, "correlated scalar result"). PostgreSQL plans a SubPlan there, typed as
  *   the subquery's column, never a CASE;
- * - 5, grouping: the MIN a GROUPING SETS member wraps a grouping column it aggregated away in
- *   (its NULL), which keeps the column's type;
  * - 6, varchar: a CAST target written as `varchar` or `character varying` without a length;
  * - 7, right: a RIGHT JOIN's join, which the parser mirrors as a LEFT one (its sides swapped);
  * - 8, grouping projection: a grouping set's select item and all candidate keys, still to be
  *   matched after the native binder can resolve its joined Vars.
+ * - 9, distinct prefix: the original DISTINCT ON keys and sort targets for native validation.
+ * - 10, native distinct: partition targets of DISTINCT ON, or an empty list for SELECT DISTINCT.
+ * - 11, window sort targets: match DISTINCT's ORDER BY before the window wrapper hides the scope.
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+export type RewriteForm = 1 | 2 | 3 | 4 | 6 | 7 | 8 | 9 | 10 | 11;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);
+export { get as expressionProvenance };
 function remember(value: object, data: Provenance): void {
   present = true;
   // Clones share immutable provenance; a later rename never mutates the cached source plan.
@@ -86,6 +91,16 @@ export function mergedSides(value: object): Merged | undefined {
 }
 export function rememberMerged(value: object, merged: Merged): void {
   remember(value, { merged });
+}
+/** PostgreSQL assigns a definition slot before analysing its partition and sort expressions. */
+export function rememberWindowTarget(value: object, window: number): void {
+  remember(value, { window });
+}
+export function rememberNamedWindow(value: object, namedWindow: number): void {
+  remember(value, { namedWindow });
+}
+export function rememberWindowSyntax(value: object, windowSyntax: string): void {
+  remember(value, { windowSyntax });
 }
 /** A view's body as next/ expands it: its whole row has the view's named composite type. */
 export function rememberViewBody(value: object): void {
