@@ -569,8 +569,22 @@ export class Catalog implements CatalogView {
         if (prior.missing !== column.missing && (prior.missing !== null || column.missing !== null))
           throw new CatalogChangeError("ALTER cannot replace a frozen missing value");
       }
+    // PG's DROP COLUMN takes the table's own indexes and constraints on the column with it
+    // (their dependencies on it are automatic); anything else that needs it refuses with 2BP01.
+    const removed = (ids: readonly number[]) => ids.some((id) => !seen.has(id));
+    const dropped = before.indexes.filter((index) => removed(index.columnIds));
+    const droppedIds = new Set(dropped.map((index) => index.id));
+    for (const table of this.tables)
+      for (const key of table.foreignKeys)
+        if (droppedIds.has(key.parentIndexId) && !(table.id === tableId && removed(key.columnIds)))
+          throw new CatalogChangeError(
+            `Constraint ${key.name} depends on a dropped column`,
+            "2BP01",
+          );
     const currentPrimary =
-      before.indexes.find((index) => index.id === before.primaryKey)?.columnIds ?? [];
+      before.primaryKey === null || droppedIds.has(before.primaryKey)
+        ? []
+        : (before.indexes.find((index) => index.id === before.primaryKey)?.columnIds ?? []);
     const nextPrimary = input.primaryKey?.map((position) => input.columns[position]?.id) ?? [];
     if (
       currentPrimary.length !== nextPrimary.length ||
@@ -580,9 +594,6 @@ export class Catalog implements CatalogView {
     for (const column of before.columns)
       if (!seen.has(column.id)) {
         if (
-          before.indexes.some((index) => index.columnIds.includes(column.id)) ||
-          before.checks.some((check) => check.columnIds.includes(column.id)) ||
-          before.foreignKeys.some((key) => key.columnIds.includes(column.id)) ||
           before.columns.some((other) =>
             other.generatedDependencies?.columnIds.includes(column.id),
           ) ||
@@ -599,7 +610,9 @@ export class Catalog implements CatalogView {
       }
     // Existing constraints are stable; adding/changing row constraints needs data validation.
     if (
-      input.unique.length !== before.indexes.filter((index) => index.role === "unique").length ||
+      input.unique.length !==
+        before.indexes.filter((index) => index.role === "unique" && !droppedIds.has(index.id))
+          .length ||
       input.unique.some(
         (key) =>
           !before.indexes.some(
@@ -613,7 +626,7 @@ export class Catalog implements CatalogView {
     )
       throw new CatalogChangeError("Changing UNIQUE constraints requires an index build");
     if (
-      input.checks.length !== before.checks.length ||
+      input.checks.length !== before.checks.filter((check) => !removed(check.columnIds)).length ||
       input.checks.some(
         (check) =>
           !before.checks.some(
@@ -640,7 +653,10 @@ export class Catalog implements CatalogView {
       )
     )
       throw new CatalogChangeError("Changing enforced foreign keys requires data validation");
-    const operations = this.#planCreateTable(input, before);
+    const operations = this.#planCreateTable(input, {
+      ...before,
+      indexes: before.indexes.filter((index) => !droppedIds.has(index.id)),
+    });
     for (const op of operations)
       if (op.op === "createTable") {
         try {
@@ -661,9 +677,22 @@ export class Catalog implements CatalogView {
           throw error;
         }
       }
-    return operations.map((operation) =>
-      operation.op === "createTable" ? { ...operation, op: "alterTable" as const } : operation,
+    // A kept foreign key whose supporting index went with the column moves to another index on
+    // its columns, or gets a new one (`#planCreateTable`), built from the rows like CREATE INDEX.
+    const built = operations.flatMap((operation) =>
+      operation.op === "createTable"
+        ? operation.table.indexes
+            .filter((index) => !before.indexes.some((prior) => prior.id === index.id))
+            .map((index) => ({ op: "createIndex" as const, index }))
+        : [],
     );
+    return [
+      ...dropped.map((index) => ({ op: "dropIndex" as const, tableId, indexId: index.id })),
+      ...built,
+      ...operations.map((operation) =>
+        operation.op === "createTable" ? { ...operation, op: "alterTable" as const } : operation,
+      ),
+    ];
   }
 
   #planCreateTable(input: TableInput, previous?: TableDef): CatalogOperation[] {

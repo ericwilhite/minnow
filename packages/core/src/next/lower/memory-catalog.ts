@@ -117,7 +117,10 @@ export class MemoryCatalog {
     const indexes: IndexDef[] = [];
     const keep =
       previous?.indexes.filter(
-        (index) => index.role === "secondary" || index.role === "foreignKey",
+        (index) =>
+          (index.role === "secondary" || index.role === "foreignKey") &&
+          // DROP COLUMN takes the indexes on the column with it.
+          index.columnIds.every((columnId) => columns.some((column) => column.id === columnId)),
       ) ?? [];
     let primaryKey: number | null = null;
     if (input.primaryKey !== null) {

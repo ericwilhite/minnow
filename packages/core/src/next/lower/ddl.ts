@@ -743,7 +743,13 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
           "42703",
         );
       }
-      if (dependsOn(table, def, catalog))
+      // PG drops the table's own indexes and constraints on the column with it; any other
+      // object that needs the column refuses (2BP01; the catalog enforces the same rule).
+      const covers = (ids: readonly number[]) => ids.includes(def.id);
+      const dropped = new Set(
+        table.indexes.filter((index) => covers(index.columnIds)).map((index) => index.id),
+      );
+      if (dependsOn(table, def, dropped, catalog))
         throw new PlanningError(
           `cannot drop column ${def.name} of table ${table.name} because other objects depend on it`,
           "2BP01",
@@ -751,7 +757,12 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       // Resolve every constraint and nested rule reference from its stable ID against
       // the FINAL live column order. Never shift one layer while reusing old positions.
       const { columns, input } = currentInput(
-        table,
+        {
+          ...table,
+          indexes: table.indexes.filter((index) => !dropped.has(index.id)),
+          foreignKeys: table.foreignKeys.filter((key) => !covers(key.columnIds)),
+          checks: table.checks.filter((check) => !covers(check.columnIds)),
+        },
         table.columns.filter((c) => c.id !== def.id),
       );
       return {
@@ -903,11 +914,22 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
   }
 }
 
-function dependsOn(table: TableDef, def: ColumnDef, catalog: CatalogView): boolean {
+/** Whether an object outside the table's own indexes and constraints on `def` needs it. */
+function dependsOn(
+  table: TableDef,
+  def: ColumnDef,
+  dropped: ReadonlySet<number>,
+  catalog: CatalogView,
+): boolean {
   return (
-    table.indexes.some((index) => index.columnIds.includes(def.id)) ||
-    table.foreignKeys.some((key) => key.columnIds.includes(def.id)) ||
-    table.checks.some((check) => check.columnIds.includes(def.id)) ||
+    // A foreign key that references a dropped key, unless it is the table's own on the column.
+    catalog.tables.some((other) =>
+      other.foreignKeys.some(
+        (key) =>
+          dropped.has(key.parentIndexId) &&
+          !(other.id === table.id && key.columnIds.includes(def.id)),
+      ),
+    ) ||
     table.columns.some(
       (column) =>
         (column.defaultDependencies?.columnIds.includes(def.id) ?? false) ||
