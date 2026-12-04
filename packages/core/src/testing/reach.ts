@@ -385,6 +385,27 @@ export const OVERSIZED_INVALIDATION_REPLAY_STATES = [
   "CREATE TABLE listing a dropped id refused",
 ] as const;
 
+/** next/write/engine.ts `#replayCatalog`: a build that a later truncate in its commit replaces. */
+export const TRUNCATE_REPLACES_BUILD_STATES = [
+  "oversized row deleted before the build",
+  "oversized row kept before the build",
+  "unique build",
+  "index dropped before the truncate",
+  "index survives valid",
+  "index survives invalid",
+  "short row after the truncate",
+  "oversized row after the truncate",
+  "no row after the truncate",
+  "build before the truncate",
+  "build after the truncate",
+  "another table truncated after the build",
+  "another table's build invalidated",
+  "another table's unlogged build refused",
+  "another table's unlogged build replaced by its truncate",
+  "WAL reopen",
+  "power-loss image",
+] as const;
+
 export const OVERFLOW_PUBLICATION_STATES = [
   "hundreds of retained summaries",
   "maximum text pieces",

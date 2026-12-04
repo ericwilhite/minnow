@@ -1567,6 +1567,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // Validate the entire atomic catalog chain before applying any row/sequence/catalog effect.
     let predecessor = this.#catalog.version;
     let firstCatalog = true;
+    /** Each table this body truncates: the position of its last replayed truncate. */
+    const truncated = new Map<number, number>();
     for (let i = 0; i < body.effects.length; i++) {
       const effect = need(body.effects[i]);
       if (
@@ -1584,6 +1586,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           throw new LogCorruptionError("A logged catalog change has the wrong predecessor");
         predecessor = change.version;
         firstCatalog = false;
+        if (change.op === "truncateTable") truncated.set(change.tableId, i);
       }
     }
     let ftsClaimed = false;
@@ -1656,7 +1659,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         case "alterTable":
         case "catalog":
         case "dropTable":
-          await this.#replayCatalog(effect, lsn);
+          await this.#replayCatalog(effect, lsn, (tableId) => (truncated.get(tableId) ?? -1) > k);
           break;
         case "sequence":
           this.sequences.restore(effect.sequenceId, effect.reservedThrough, lsn);
@@ -1691,7 +1694,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
       });
   }
 
-  async #replayCatalog(effect: BodyEffect, lsn: number): Promise<void> {
+  /**
+   * `truncatedLater`: whether a later effect of this body truncates the table. Such a truncate
+   * replaces the storage a build in this body backfilled, and the writer elides the inserts and
+   * deletes it discards (transaction.ts body encoding), so the rows replay holds then are not the
+   * rows the build saw: replay skips that obsolete backfill, and rows after the truncate get the
+   * index's entries as they replay.
+   */
+  async #replayCatalog(
+    effect: BodyEffect,
+    lsn: number,
+    truncatedLater: (tableId: number) => boolean,
+  ): Promise<void> {
     const change = decodeCatalogEffect(effect);
     if (change === null) return;
     // The two facts `#replayInvalidationsOwed` rests on, checked as each change applies. An index
@@ -1732,7 +1746,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const state = this.#tables.get(change.index.tableId);
       // A root whose table checkpoint covers the build has its entries in the runs already.
       if (state !== undefined && state.flushedThroughLsn < lsn) {
-        await this.#backfill(change.index.tableId, change.index.id, lsn);
+        if (!truncatedLater(change.index.tableId))
+          await this.#backfill(change.index.tableId, change.index.id, lsn);
         await this.#metadataRetry(() =>
           this.#rememberIndex(change.index.tableId, change.index.id, lsn),
         );

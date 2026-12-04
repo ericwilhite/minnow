@@ -13,6 +13,7 @@ import {
   createReach,
   LONG_KEY_LIMIT_STATES,
   OVERSIZED_INVALIDATION_REPLAY_STATES,
+  TRUNCATE_REPLACES_BUILD_STATES,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { normalizeSqlDomainValue } from "../../engine/sql-domains.js";
@@ -55,6 +56,11 @@ const replayReach = createReach(
   OVERSIZED_INVALIDATION_REPLAY_STATES,
 );
 afterAll(() => replayReach.assertReached());
+const truncateReach = createReach(
+  "build replaced by a later truncate",
+  TRUNCATE_REPLACES_BUILD_STATES,
+);
+afterAll(() => truncateReach.assertReached());
 function text(units: number, glyph: string) {
   return glyph.repeat(Math.floor(units / glyph.length)) + "x".repeat(units % glyph.length);
 }
@@ -1074,5 +1080,216 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
         },
       ),
       { seed, numRuns: 96 },
+    );
+  }, 300_000);
+
+type IndexState = "absent" | "valid" | "invalid";
+function indexState(core: StorageCore, table = "t", name = "iw"): IndexState {
+  const index = core.harness.path.catalog.tableByName(table)?.indexes.find((i) => i.name === name);
+  return index === undefined ? "absent" : index.invalid === true ? "invalid" : "valid";
+}
+
+/**
+ * Law: an acknowledged commit survives a reopen and a power loss (PostgreSQL: COMMIT is durable),
+ * with the state its writer acknowledged. One native transaction deletes (or keeps) a row whose
+ * key is too long for a nonunique index, builds an index, maybe drops it, truncates the table and
+ * maybe inserts a row. The body leaves out the delete the truncate discards, so replay cannot
+ * rebuild the rows the build saw; recovery must open, with the index present or absent, and valid
+ * or invalid, as the writer left it, and the rows after the truncate must answer by index.
+ * The truncate replaces only its own table's storage: a build on another table earlier in the
+ * same body that met an oversized key without logging its invalidation is still refused
+ * (RULINGS #112 r2: do not clear debts on truncate), unless that table is truncated later too.
+ */
+for (const seed of seedsFor("next-truncate-replaces-build", [0xb520, 0xb521]))
+  it(`replays a build that a later truncate replaces (seed ${String(seed)})`, async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("none" as const, "short" as const, "oversized" as const),
+        fc.constantFrom("x", "\u0800"),
+        fc.constantFrom("WAL reopen" as const, "power-loss image" as const),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("none" as const, "logged" as const, "unlogged" as const),
+        async (kept, unique, drop, after, glyph, recovery, truncateFirst, other, otherBuild) => {
+          // The writer refuses an oversized key a unique index meets; nothing commits.
+          fc.pre(
+            !unique ||
+              !(truncateFirst ? after === "oversized" : kept || (after === "oversized" && !drop)),
+          );
+          truncateReach.beginHistory();
+          const long = text(13107, glyph),
+            later = after === "oversized" ? text(16384, glyph) : "b";
+          // Independent of the engine: the index goes invalid when its build or a later insert
+          // meets an oversized key while it exists.
+          const expected: IndexState = drop
+            ? "absent"
+            : (kept && !truncateFirst) || after === "oversized"
+              ? "invalid"
+              : "valid";
+          const rows = after === "none" ? [] : [[2]];
+          // Another table's build over its oversized row, first in the body: invalid when the
+          // writer logs it; with the invalidation unlogged (a writer fault) replay must refuse,
+          // unless u's own later truncate replaces that build (then it stays valid, as written).
+          const otherIndex: IndexState =
+            otherBuild === "none" ? "absent" : otherBuild === "logged" ? "invalid" : "valid";
+          const refusal = otherBuild === "unlogged" && !other;
+          const core = await simCore();
+          let image: Harness["disk"] | null = null,
+            active = await connection(core);
+          try {
+            await active.client.query("CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT)");
+            await active.client.query("CREATE TABLE u(id INTEGER PRIMARY KEY,k TEXT)");
+            await active.client.query("INSERT INTO u VALUES (7,'u7')");
+            if (otherBuild !== "none")
+              await active.client.query("INSERT INTO u VALUES (8,$1)", [long]);
+            await active.client.query("INSERT INTO t VALUES (1,$1)", [long]);
+            // The SQL executor does not lower TRUNCATE yet: the native path.
+            const tx = await core.harness.path.begin(),
+              t = need(tx.catalog.tableByName("t"));
+            const step = async (work: (s: ReturnType<typeof tx.statement>) => unknown) => {
+              const s = tx.statement({ rules });
+              await work(s);
+              await s.end();
+            };
+            try {
+              if (otherBuild !== "none") {
+                const u = need(tx.catalog.tableByName("u"));
+                const fault =
+                  otherBuild === "unlogged"
+                    ? vi
+                        .spyOn(StatementImpl.prototype, "invalidateIndexes")
+                        .mockImplementation(() => undefined)
+                    : null;
+                await step((s) =>
+                  s.changeCatalog({
+                    kind: "createIndex",
+                    index: {
+                      name: "iu",
+                      role: "secondary",
+                      tableId: u.id,
+                      columnIds: [need(u.columns[1]).id],
+                      unique: false,
+                    },
+                  }),
+                );
+                fault?.mockRestore();
+              }
+              if (!kept) await step((s) => s.table(t.id).delete(batch(locators([0], t.id)), null));
+              const truncate = async () => {
+                await step((s) => s.changeCatalog({ kind: "truncateTable", tableId: t.id }));
+                if (after !== "none")
+                  await step((s) => s.table(t.id).insert(batch(ints([2]), texts([later])), null));
+              };
+              // Truncated first, the build sees the rows after the truncate and must keep them.
+              if (truncateFirst) await truncate();
+              let id = 0;
+              await step(async (s) => {
+                id = need(
+                  (
+                    await s.changeCatalog({
+                      kind: "createIndex",
+                      index: {
+                        name: "iw",
+                        role: unique ? "unique" : "secondary",
+                        tableId: t.id,
+                        columnIds: [need(t.columns[1]).id],
+                        unique,
+                      },
+                    })
+                  ).id,
+                );
+              });
+              if (drop) await step((s) => s.changeCatalog({ kind: "dropIndex", indexId: id }));
+              if (!truncateFirst) await truncate();
+              // Another table truncated after the build: it must not decide this table's build.
+              const u = need(tx.catalog.tableByName("u")).id;
+              if (other) await step((s) => s.changeCatalog({ kind: "truncateTable", tableId: u }));
+              const receipt = await tx.commit(null);
+              await receipt.durable;
+            } catch (error) {
+              tx.rollback();
+              throw error;
+            }
+            expect(indexState(core), "the writer's index").toBe(expected);
+            expect(indexState(core, "u", "iu"), "the writer's other index").toBe(otherIndex);
+            expect((await active.client.query("SELECT id FROM t ORDER BY id")).rows()).toEqual(
+              rows,
+            );
+            if (recovery === "power-loss image") image = powerLossImage(core.harness.disk);
+          } finally {
+            vi.restoreAllMocks();
+            await active.close();
+            await core.close();
+          }
+          if (refusal) {
+            const failure: unknown = await simCore(image ?? core.harness.disk).then(
+              async (opened) => {
+                await opened.close();
+                return null;
+              },
+              (error: unknown) => error,
+            );
+            expect(failure).toBeInstanceOf(LogCorruptionError);
+            expect((failure as Error).message).toBe(
+              "Oversized nonunique key lacks logged invalidation",
+            );
+            truncateReach.reach("another table's unlogged build refused");
+            truncateReach.reach(recovery);
+            return;
+          }
+          const recovered = await simCore(image ?? core.harness.disk);
+          active = await connection(recovered);
+          try {
+            const c = active.client;
+            expect(indexState(recovered), "the recovered index").toBe(expected);
+            expect(indexState(recovered, "u", "iu"), "the recovered other index").toBe(otherIndex);
+            expect((await c.query("SELECT id FROM u ORDER BY id")).rows()).toEqual(
+              other ? [] : otherBuild === "none" ? [[7]] : [[7], [8]],
+            );
+            expect((await c.query("SELECT id FROM u WHERE k='u7'")).rows()).toEqual(
+              other ? [] : [[7]],
+            );
+            expect((await c.query("SELECT id FROM t ORDER BY id")).rows()).toEqual(rows);
+            expect((await c.query("SELECT id FROM t WHERE k=$1", [later])).rows()).toEqual(rows);
+            expect((await c.query("SELECT id FROM t WHERE k=$1", [long])).rows()).toEqual([]);
+            await c.query("INSERT INTO t VALUES (3,'c')");
+            expect((await c.query("SELECT id FROM t WHERE k='c'")).rows()).toEqual([[3]]);
+          } finally {
+            await active.close();
+            await recovered.close();
+          }
+          truncateReach.reach(
+            kept ? "oversized row kept before the build" : "oversized row deleted before the build",
+          );
+          if (unique) truncateReach.reach("unique build");
+          truncateReach.reach(
+            expected === "absent"
+              ? "index dropped before the truncate"
+              : expected === "valid"
+                ? "index survives valid"
+                : "index survives invalid",
+          );
+          truncateReach.reach(
+            after === "none"
+              ? "no row after the truncate"
+              : after === "short"
+                ? "short row after the truncate"
+                : "oversized row after the truncate",
+          );
+          truncateReach.reach(recovery);
+          truncateReach.reach(
+            truncateFirst ? "build after the truncate" : "build before the truncate",
+          );
+          if (other) truncateReach.reach("another table truncated after the build");
+          if (otherBuild === "logged") truncateReach.reach("another table's build invalidated");
+          if (otherBuild === "unlogged")
+            truncateReach.reach("another table's unlogged build replaced by its truncate");
+          expect(recovered.harness.governor.usedBytes).toBe(0);
+        },
+      ),
+      { seed, numRuns: 72 },
     );
   }, 300_000);
