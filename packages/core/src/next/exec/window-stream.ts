@@ -12,13 +12,14 @@
  * offsets, peers, lead offsets) or the partition is over.
  *
  * Results equal the resident evaluator's (window-frames.ts) exactly:
- * - Exact sums and counts are differences of cumulative values (bigints past 2^53).
+ * - Exact integer sums and counts are differences of cumulative values (bigints past 2^53).
+ * - Numeric aggregates combine exact summaries from the partition's spill pages.
  * - Float sums add the frame's members in order. A frame that starts at the partition's head
  *   uses the cumulative sum (itself a left-to-right sum), then adds the rest of the members in
  *   order. A moving frame re-adds its members from the ring.
  * - MIN / MAX take a running extreme for a head-anchored prefix, else scan the frame's members.
  *
- * Not streamed: a moving-head frame ending at UNBOUNDED FOLLOWING for float sums or MIN/MAX,
+ * Not streamed: a moving-head frame ending at UNBOUNDED FOLLOWING for float sums or non-numeric MIN/MAX,
  * the same with EXCLUDE (both would re-read the rest of the partition per row, as PostgreSQL
  * re-aggregates), lag/lead/ntile/nth_value amounts from a column, and nth_value past
  * `NTH_LIMIT`. `streamable` names them; the operator refuses such a partition past its
@@ -26,6 +27,14 @@
  */
 import { NumericOutOfRangeError } from "./errors.js";
 import { WindowFloat } from "./window-float.js";
+import { bigintBytes } from "../memory/governor.js";
+import type { DecimalResult } from "./kernels/decimal-div.js";
+import {
+  DecimalFrame,
+  decimalWindowVector,
+  isDecimalWindow,
+  type DecimalWindowKind,
+} from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import { BATCH_ROWS, type Batch } from "../vector/vector.js";
@@ -37,6 +46,7 @@ import type { Charge, Pool, SpillIo } from "./spill-pool.js";
 import {
   WINDOW_STEP_ROWS,
   floatRangeContains,
+  membersOf,
   WindowError,
   type Frame,
   type FrameBound,
@@ -100,6 +110,7 @@ export function streamable(spec: StreamSpec, call: StreamFunction): string | nul
   const exact =
     call.fn === "count" ||
     call.fn === "count_star" ||
+    isDecimalWindow(call.fn, type?.kind) ||
     ((call.fn === "sum" || call.fn === "avg") && integral(type));
   if (frame.end.kind === "unbounded-following" && !exact)
     if (frame.start.kind !== "unbounded-preceding" || frame.exclude !== "no-others")
@@ -124,6 +135,7 @@ function needsCount(call: StreamFunction, ordered: boolean): boolean {
 /** Per-call state over the ring. */
 interface CallState {
   readonly call: StreamFunction;
+  readonly decimal: DecimalWindowKind | null;
   /** A one-row NULL of the call's type (made once, for the gathers of NULL results). */
   nullValue?: Vector;
   readonly frame: Frame;
@@ -251,6 +263,11 @@ export class PartitionStream {
   #ringBytes = 0;
   #resultBytes = 0;
   #resultBig: Array<bigint[] | null> = [];
+  #decimalResultBytes = 0;
+  #decimalFrames: Array<DecimalFrame | null> = [];
+  #decimalPage: Page | null = null;
+  #decimalRows = 0;
+  #closed = false;
   // Peer groups: each row's group, each group's first row (from `#groupBase`).
   #group = new Int32Array(0);
   #groupStarts: number[] = [];
@@ -289,9 +306,12 @@ export class PartitionStream {
     this.#calls = spec.functions.map((call) => {
       const type = call.arg === null ? undefined : spec.types[call.arg];
       const value = VALUE.has(call.fn) && call.arg !== null;
-      const floating = (call.fn === "sum" || call.fn === "avg") && !integral(type);
+      const decimal = isDecimalWindow(call.fn, type?.kind) ? call.fn : null;
+      const floating =
+        (call.fn === "sum" || call.fn === "avg") && !integral(type) && decimal === null;
       return {
         call,
+        decimal,
         frame: effective(call, this.#ordered),
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
         sums: call.fn === "sum" || call.fn === "avg",
@@ -343,11 +363,18 @@ export class PartitionStream {
 
   /** Frees everything it holds. */
   close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
     const defaultBytes = this.#defaultRow.byteLength;
     this.#defaultRow = new Uint16Array(0);
     this.host.charge.free(defaultBytes);
     for (const page of this.#pages) this.host.io.releasePage(page.held);
     this.#pages = [];
+    for (const frame of this.#decimalFrames) frame?.close();
+    this.#decimalFrames = [];
+    this.#releaseDecimalPage();
+    if (this.#decimalResultBytes > 0) this.host.pool.free(this.#decimalResultBytes);
+    this.#decimalResultBytes = 0;
     this.#resultBig.fill(null);
     if (this.#resultBytes > 0) this.host.charge.free(this.#resultBytes);
     this.#resultBytes = 0;
@@ -376,7 +403,15 @@ export class PartitionStream {
   }
 
   *run(run: SpilledRun): SlicedJob<void> {
-    if (this.#calls.some((state) => needsCount(state.call, this.#ordered))) yield* this.#count(run);
+    this.#decimalRows = run.rows;
+    if (
+      this.#calls.some(
+        (state) =>
+          !(state.decimal !== null && state.frame.unit === "rows") &&
+          needsCount(state.call, this.#ordered),
+      )
+    )
+      yield* this.#count(run);
     yield* this.#main(run);
   }
 
@@ -398,6 +433,48 @@ export class PartitionStream {
     return { start: 0, rows, columns, held: page };
   }
 
+  #releaseDecimalPage(): void {
+    if (this.#decimalPage !== null) this.host.io.releasePage(this.#decimalPage.held);
+    this.#decimalPage = null;
+  }
+
+  async #loadDecimalPage(run: SpilledRun, page: number, start: number): Promise<void> {
+    const held = await this.host.io.readPage(run, page);
+    try {
+      const { rows, columns } = await this.host.io.decode(held, this.spec.types);
+      if (!this.#closed) this.#decimalPage = { start, rows, columns, held };
+    } finally {
+      if (this.#decimalPage?.held !== held) this.host.io.releasePage(held);
+    }
+  }
+
+  /** A boundary may address an old prefix or a future suffix, independent of ring retention. */
+  *#decimalChunk(
+    run: SpilledRun,
+    arg: number,
+    row: number,
+  ): SlicedJob<{ vector: FlatVector; start: number }> {
+    let page = this.#pageOf(row) ?? this.#decimalPage;
+    if (page === null || row < page.start || row >= page.start + page.rows) {
+      const starts = run.pageStarts;
+      if (starts === null) throw new RangeError("A numeric window needs indexed spill pages");
+      let lo = 0;
+      let hi = starts.length;
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        if ((starts[mid] ?? 0) <= row) lo = mid;
+        else hi = mid;
+      }
+      this.#releaseDecimalPage();
+      yield this.#loadDecimalPage(run, lo, starts[lo] ?? 0);
+      page = this.#decimalPage;
+      if (page === null) throw new RangeError("A numeric window page was not read");
+    }
+    const vector = page.columns[arg];
+    if (vector === undefined) throw new RangeError("Missing numeric window argument");
+    return { vector, start: page.start };
+  }
+
   *#count(run: SpilledRun): SlicedJob<void> {
     let n = 0;
     let groups = 0;
@@ -412,7 +489,7 @@ export class PartitionStream {
       try {
         for (const state of this.#calls) {
           const arg = state.call.arg;
-          if (arg !== null && !VALUE.has(state.call.fn)) {
+          if (arg !== null && state.decimal === null && !VALUE.has(state.call.fn)) {
             const vector = page.columns[arg];
             if (vector === undefined) continue;
             for (let r = 0; r < page.rows; r++) {
@@ -686,6 +763,7 @@ export class PartitionStream {
     }
     for (const s of this.#calls) {
       const arg = s.call.arg;
+      if (s.decimal !== null) continue;
       if (arg === null) {
         s.ok[at] = 1;
         s.count[at] = ++s.runCount;
@@ -776,6 +854,7 @@ export class PartitionStream {
         case "unbounded-preceding":
           return 0;
         case "unbounded-following":
+          if (s.decimal !== null) return this.#decimalRows - 1;
           return this.#n >= 0 ? this.#n - 1 : this.#ended ? this.#read - 1 : null;
         case "current-row":
           if (frame.unit === "rows") return i;
@@ -791,6 +870,10 @@ export class PartitionStream {
       const sign = b.kind === "preceding" ? -1 : 1;
       if (frame.unit === "rows") {
         const at = i + sign * offset;
+        if (s.decimal !== null)
+          return end
+            ? Math.min(at, this.#decimalRows - 1)
+            : Math.min(Math.max(0, at), this.#decimalRows);
         if (end) {
           if (at < this.#read) return at;
           return this.#ended ? this.#read - 1 : null;
@@ -907,34 +990,8 @@ export class PartitionStream {
   /** Members of row i's frame [s, e] after EXCLUDE: up to three ranges. */
   #members(s: CallState, i: number, a: number, b: number, out: number[]): number {
     const g = this.#groupOf(i);
-    const ps = this.#groupStart(g);
-    const pe = this.#groupEnd(g);
-    let k = 0;
-    const push = (x: number, y: number) => {
-      if (x <= y) {
-        out[k++] = x;
-        out[k++] = y;
-      }
-    };
-    switch (s.frame.exclude) {
-      case "no-others":
-        push(a, b);
-        break;
-      case "current-row":
-        push(a, Math.min(b, i - 1));
-        push(Math.max(a, i + 1), b);
-        break;
-      case "group":
-        push(a, Math.min(b, ps - 1));
-        push(Math.max(a, pe + 1), b);
-        break;
-      case "ties":
-        push(a, Math.min(b, ps - 1));
-        if (i >= a && i <= b) push(i, i);
-        push(Math.max(a, pe + 1), b);
-        break;
-    }
-    return k >>> 1;
+    const end = s.decimal !== null && !this.#ordered ? this.#decimalRows - 1 : this.#groupEnd(g);
+    return membersOf(s.frame.exclude, i, a, b, this.#groupStart(g), end, out);
   }
 
   /** Whether row i can be computed now (every frame end and peer end known). */
@@ -962,6 +1019,15 @@ export class PartitionStream {
       }
       const bounds = this.#bounds(s, i);
       if (bounds === null) return false;
+      if (s.decimal !== null) {
+        if (
+          this.#ordered &&
+          (s.frame.exclude === "group" || s.frame.exclude === "ties") &&
+          this.#groupEnd(this.#groupOf(i)) < 0
+        )
+          return false;
+        continue;
+      }
       if (s.frame.exclude !== "no-others" && this.#groupEnd(this.#groupOf(i)) < 0) return false;
       // A value function needs its member row itself (read, or the partition's last row).
       if (VALUE.has(fn) && !this.#ended) {
@@ -1001,6 +1067,9 @@ export class PartitionStream {
         fn === "cume_dist"
       )
         continue;
+      // Indexed numeric input is not kept in the ring. ROWS bounds need only row addresses;
+      // the current peer metadata remains live for EXCLUDE GROUP/TIES.
+      if (s.decimal !== null && s.frame.unit === "rows") continue;
       if (s.frame.exclude !== "no-others") keep = Math.min(keep, ps - 1);
       // An end behind the row (… PRECEDING): its row holds the cumulative values read for it.
       if (s.frame.end.kind === "preceding") {
@@ -1031,6 +1100,23 @@ export class PartitionStream {
     const values = this.#calls.map(() => new Float64Array(BATCH_ROWS));
     const valid = this.#calls.map(() => new Uint8Array(BATCH_ROWS));
     const bigs: Array<bigint[] | null> = (this.#resultBig = this.#calls.map(() => null));
+    // Use prepaid room at the admission floor, leaving half a MiB for spill pages and output.
+    const decimalCharge = {
+      allocate: (bytes: number) =>
+        !this.host.pool.owes && this.host.pool.allocate(bytes, 512 * 1024),
+      free: (bytes: number) => this.host.pool.free(bytes),
+    };
+    const decimalFrames = (this.#decimalFrames = this.#calls.map((s) => {
+      const arg = s.call.arg;
+      return s.decimal === null || arg === null
+        ? null
+        : new DecimalFrame(s.decimal, run.rows, decimalCharge, this.host.slice, (row) =>
+            this.#decimalChunk(run, arg, row),
+          );
+    }));
+    const decimalResults = decimalFrames.map((frame) =>
+      frame === null ? null : new Array<DecimalResult | null>(),
+    );
     const hasLazyDefault = this.#calls.some((s) => s.call.defaultValue !== undefined);
     const usesDefault = (row: number): boolean =>
       hasLazyDefault &&
@@ -1046,10 +1132,17 @@ export class PartitionStream {
     const ranges: number[] = [0, 0, 0, 0, 0, 0];
     const flush = function* (this: PartitionStream): SlicedJob<void> {
       if (outRows === 0) return;
+      // A variable-width result may end the batch before all staged input rows were evaluated.
+      if (this.#out.rows > outRows) this.#out.truncate(outRows);
       const columns: Vector[] = this.#out.vectors();
       for (let f = 0; f < this.#calls.length; f++) {
         const s = this.#calls[f];
         if (s === undefined) continue;
+        const decimal = decimalResults[f];
+        if (decimal != null) {
+          columns.push(decimalWindowVector(s.call.type, decimal, outRows));
+          continue;
+        }
         const gather = this.#gathers[f];
         if (gather !== null && gather !== undefined) {
           const vector = gather.vectors()[0];
@@ -1071,6 +1164,9 @@ export class PartitionStream {
       this.#out.reset(true);
       for (const gather of this.#gathers) gather?.reset(true);
       for (let f = 0; f < bigs.length; f++) bigs[f] = null;
+      for (const decimal of decimalResults) if (decimal !== null) decimal.length = 0;
+      if (this.#decimalResultBytes > 0) this.host.pool.free(this.#decimalResultBytes);
+      this.#decimalResultBytes = 0;
       outRows = 0;
     }.bind(this);
     for (;;) {
@@ -1122,11 +1218,32 @@ export class PartitionStream {
           else yield this.host.io.need(this.#out.appendNeed(page.columns, next - page.start));
           continue;
         }
-        for (let j = next; j < next + taken; j++) {
+        let j = next;
+        const past = next + taken;
+        for (; j < past; j++) {
           try {
             for (let f = 0; f < this.#calls.length; f++) {
               const s = this.#calls[f];
               if (s === undefined) continue;
+              const frame = decimalFrames[f];
+              const output = decimalResults[f];
+              if (frame != null && output != null) {
+                const bounds = this.#bounds(s, j);
+                if (bounds === null) throw new RangeError("A numeric frame is not ready");
+                const value = yield* frame.evaluate(
+                  ranges,
+                  this.#members(s, j, bounds[0], bounds[1], ranges),
+                );
+                const bytes = 48 + (value === null ? 0 : 64 + bigintBytes(value.coefficient));
+                if (!this.host.pool.allocate(bytes)) {
+                  yield this.host.io.need(bytes);
+                  if (!this.host.pool.allocate(bytes))
+                    throw new RangeError("A numeric frame result does not fit");
+                }
+                this.#decimalResultBytes += bytes;
+                output[outRows] = value;
+                continue;
+              }
               const computation = this.#compute(
                 s,
                 f,
@@ -1147,10 +1264,16 @@ export class PartitionStream {
           }
           outRows++;
           if (this.host.slice.due()) yield;
+          // Retire a chunk before its variable-width coefficients come to dominate the pool.
+          if (this.#decimalResultBytes >= 128 * 1024) {
+            j++;
+            break;
+          }
         }
         const usedDefault = usesDefault(next);
-        next += taken;
-        if (outRows === BATCH_ROWS || usedDefault) yield* flush();
+        next = j;
+        if (outRows === BATCH_ROWS || usedDefault || this.#decimalResultBytes >= 128 * 1024)
+          yield* flush();
         if (this.host.slice.due()) yield;
       }
       // Release what no future row needs.

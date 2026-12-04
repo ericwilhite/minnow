@@ -295,14 +295,14 @@ export interface NumberResult {
  * The members of row i's frame as up to three ordered ranges (EXCLUDE applied): writes
  * [from, to] pairs into `ranges` and returns how many.
  */
-function membersOf(
+export function membersOf(
   exclude: Frame["exclude"],
   i: number,
   s: number,
   e: number,
   ps: number,
   pe: number,
-  ranges: Int32Array,
+  ranges: Int32Array | number[],
 ): number {
   let k = 0;
   const push = (a: number, b: number) => {

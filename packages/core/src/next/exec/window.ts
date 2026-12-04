@@ -24,8 +24,8 @@
  * constant, a column or a lazy scalar kernel; default a constant or a lazy scalar kernel),
  * first_value, last_value and nth_value over any type;
  * count, count_star, and sum / avg / min / max of integers and floats (min / max also dates and
- * timestamps). RANGE offsets need one numeric ORDER BY key. Decimal and interval arguments are
- * refused (TypeError) for aggregate arguments; value functions gather any supported type.
+ * timestamps), and sum / avg / min / max of NUMERIC. RANGE offsets need one supported numeric
+ * ORDER BY key. Interval aggregate arguments are refused; value functions gather any supported type.
  */
 import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
@@ -33,6 +33,9 @@ import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
 import { WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
+import { bigintBytes } from "../memory/governor.js";
+import type { DecimalResult } from "./kernels/decimal-div.js";
+import { DecimalFrame, decimalWindowVector, isDecimalWindow } from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
@@ -66,6 +69,7 @@ import {
   aggregate,
   fillPeers,
   frameBounds,
+  membersOf,
   ranking,
   values as valueRows,
   type AggregateKind,
@@ -221,6 +225,7 @@ export function validateWindowSpec(spec: WindowSpec): void {
         arg !== undefined &&
         arg !== null &&
         (numeric(arg) ||
+          isDecimalWindow(call.fn, arg.kind) ||
           ((call.fn === "min" || call.fn === "max") &&
             (arg.kind === "date" || arg.kind === "timestamp" || arg.kind === "time")));
       if (!ok)
@@ -818,6 +823,11 @@ class Evaluator implements Operator {
   /** A shifted input segment when a lazy default requires a row-level delivery boundary. */
   #defaultBatch: ColumnStore | null = null;
   #scratch: Scratch | null = null;
+  readonly #hasDecimal: boolean;
+  #decimalFrame: DecimalFrame | null = null;
+  #decimalStream: PartitionStream | null = null;
+  readonly #decimalResults: Array<Array<DecimalResult | null> | undefined> = [];
+  #decimalBytes = 0;
   /** Bytes charged for the partition's bigint arrays (exact int64 past 2^53). */
   #bigBytes = 0;
   #scratchBytes = 0;
@@ -891,6 +901,9 @@ class Evaluator implements Operator {
     const skip = partitionRead(spec) ? -1 : this.#partitionColumn;
     this.#heldColumns = this.#allColumns.map((c) => (c === skip && c >= 0 ? -1 : c));
     this.#canStream = spec.functions.every((call) => streamable(spec, call) === null);
+    this.#hasDecimal = spec.functions.some((call) =>
+      isDecimalWindow(call.fn, call.arg === null ? undefined : spec.types[call.arg]?.kind),
+    );
     const columns = new Set<number>();
     for (const call of spec.functions) {
       if (call.arg !== null && !VALUE.has(call.fn)) columns.add(call.arg);
@@ -1378,7 +1391,7 @@ class Evaluator implements Operator {
   /** Rows of a streaming partition go straight to its run. */
   *#stage(columns: readonly Vector[], from: number, count: number): SlicedJob<void> {
     const staged = (this.#staged ??= this.#staging());
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const header = { run: 0, partition: this.profile.partitions };
     yield this.io.stage(staged, run, header, columns, null, from, count);
     this.#rows += count;
@@ -1413,7 +1426,7 @@ class Evaluator implements Operator {
 
   /** Writes the held rows to the partition's run and empties the store. */
   async #spillHeld(): Promise<void> {
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const staging = this.#staging();
     const header = { run: 0, partition: this.profile.partitions };
     const held = this.#held;
@@ -1432,7 +1445,7 @@ class Evaluator implements Operator {
   }
 
   async #stageRow(columns: readonly Vector[], row: number): Promise<void> {
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const staging = this.#staging();
     const header = { run: 0, partition: this.profile.partitions };
     try {
@@ -1498,19 +1511,29 @@ class Evaluator implements Operator {
       this.#bigBytes = bytes;
     }
     const args = this.#extract(scratch, n);
+    let fit: boolean;
     try {
-      yield* this.#compute(scratch, args, n);
+      fit = yield* this.#compute(scratch, args, n);
     } finally {
       args.length = 0;
+    }
+    if (!fit) {
+      if (!this.#canStream) throw new RangeError("A window partition's numeric results do not fit");
+      yield* this.#streamResident();
+      return;
     }
     yield* this.#emit(scratch, n);
     yield* this.#reset();
   }
 
+  #spilledRun(): SpilledRun {
+    return (this.#run ??= new SpilledRun(this.#hasDecimal ? this.charge : null));
+  }
+
   /** Evaluates a streaming partition from its run (window-stream.ts). */
   *#streamPartition(): SlicedJob<void> {
     this.profile.streamedPartitions++;
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const staged = this.#staged;
     if (staged !== null) {
       yield this.io.flush(staged, run, { run: 0, partition: this.profile.partitions });
@@ -1531,10 +1554,12 @@ class Evaluator implements Operator {
       },
     };
     const stream = new PartitionStream(this.spec, host);
+    if (this.#hasDecimal) this.#decimalStream = stream;
     try {
       yield* stream.run(run);
     } finally {
       stream.close();
+      this.#decimalStream = null;
     }
   }
 
@@ -1631,7 +1656,10 @@ class Evaluator implements Operator {
 
   /** Charge refusal switches the entire resident partition to bounded streamed evaluation. */
   *#streamResident(): SlicedJob<void> {
+    this.#dropDecimalResults();
     this.#dropScratch();
+    if (this.#bigBytes > 0) this.charge.free(this.#bigBytes);
+    this.#bigBytes = 0;
     if (this.#held.rows > 0) yield this.#spillHeld();
     this.#args.truncate(0);
     for (const source of this.#sources) source?.truncate(0);
@@ -1715,7 +1743,7 @@ class Evaluator implements Operator {
     return { values, valid, big: null };
   }
 
-  *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<void> {
+  *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<boolean> {
     const spec = this.spec;
     const peers = scratch.peers;
     const ordered = spec.orderBy.length > 0;
@@ -1773,6 +1801,54 @@ class Evaluator implements Operator {
       }
       const arg = call.arg === null ? null : this.#argOf(args, call.arg);
       const type = call.arg === null ? null : spec.types[call.arg];
+      if (call.arg !== null && isDecimalWindow(call.fn, type?.kind)) {
+        const initial = 8 * n + 32 * Math.min(n, BATCH_ROWS);
+        if (!this.charge.allocate(initial)) return false;
+        this.#decimalBytes += initial;
+        const a = this.#argColumns.indexOf(call.arg);
+        const store = this.#args;
+        const frame = (this.#decimalFrame = new DecimalFrame(
+          call.fn,
+          n,
+          this.charge,
+          this.slice,
+          (row) => {
+            const chunk = Math.floor(row / store.chunkRows);
+            return { vector: store.chunk(a, chunk), start: chunk * store.chunkRows };
+          },
+        ));
+        const results = (this.#decimalResults[f] = new Array<DecimalResult | null>(n));
+        const ranges = [0, 0, 0, 0, 0, 0];
+        try {
+          for (let i = 0; i < n; i++) {
+            const k = membersOf(
+              exclude,
+              i,
+              starts[i] ?? 0,
+              ends[i] ?? -1,
+              peers.start[i] ?? i,
+              peers.end[i] ?? i,
+              ranges,
+            );
+            try {
+              const value = yield* frame.evaluate(ranges, k);
+              const bytes = value === null ? 0 : 64 + bigintBytes(value.coefficient);
+              if (bytes > 0 && !this.charge.allocate(bytes)) return false;
+              this.#decimalBytes += bytes;
+              results[i] = value;
+            } catch (error) {
+              if (!(error instanceof NumericOutOfRangeError)) throw error;
+              errorFlags[i] = 1;
+              break;
+            }
+            if (this.slice.due()) yield;
+          }
+        } finally {
+          frame.close();
+          this.#decimalFrame = null;
+        }
+        continue;
+      }
       const exact = type !== null && type !== undefined && integral(type);
       yield* aggregate(
         call.fn as AggregateKind,
@@ -1789,6 +1865,7 @@ class Evaluator implements Operator {
       );
       scratch.big[f] = out.big;
     }
+    return true;
   }
 
   // --- emission ---------------------------------------------------------------------------
@@ -1982,6 +2059,8 @@ class Evaluator implements Operator {
     at: number,
     count: number,
   ): FlatVector {
+    const decimal = this.#decimalResults[f];
+    if (decimal !== undefined) return decimalWindowVector(call.type, decimal, count, at);
     return this.#vectorOf(
       call,
       output,
@@ -2105,6 +2184,7 @@ class Evaluator implements Operator {
 
   /** Empties the partition (held rows, run, arguments, sources) and repays a loan. */
   *#reset(): SlicedJob<void> {
+    this.#dropDecimalResults();
     this.#scratch?.big.fill(null);
     if (this.#bigBytes > 0) this.charge.free(this.#bigBytes);
     this.#bigBytes = 0;
@@ -2126,6 +2206,12 @@ class Evaluator implements Operator {
       this.#loan.repay();
       this.#loan = null;
     }
+  }
+
+  #dropDecimalResults(): void {
+    this.#decimalResults.length = 0;
+    if (this.#decimalBytes > 0) this.charge.free(this.#decimalBytes);
+    this.#decimalBytes = 0;
   }
 
   #dropPeerFlags(): void {
@@ -2164,6 +2250,12 @@ class Evaluator implements Operator {
     this.#last.close();
     this.#staged?.close();
     this.#staged = null;
+    this.#decimalFrame?.close();
+    this.#decimalFrame = null;
+    this.#decimalStream?.close();
+    this.#decimalStream = null;
+    this.#dropDecimalResults();
+    this.#run?.closeRowIndex();
     if (this.#scratchBytes > 0) this.charge.free(this.#scratchBytes);
     this.#dropPeerFlags();
     this.#scratch?.big.fill(null);
