@@ -33,11 +33,13 @@ import {
   IMPORT_DRAIN_RESEND_REACH,
   STRICT_OUTCOME_PUBLICATION_REACH,
   LOST_CANCELLATION_REPLY_REACH,
+  RECOVERED_ACK_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
 import { FileStoreSession } from "../storage/file-store.js";
 import { SimDisk } from "../storage/sim-disk.js";
+import { MAX_OUTSTANDING_REQUESTS } from "../format/ledger.js";
 import { chunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
 import { Governor, type Grant } from "../memory/governor.js";
@@ -928,6 +930,103 @@ async function settled(promise: Promise<unknown>): Promise<boolean> {
 }
 /** Rows enough that a result read one frame at a time holds its session for several frames. */
 const LONG = "INSERT INTO long SELECT g FROM generate_series(1, 20000) AS s(g)";
+
+// format/ledger.ts: recovery keeps the protocol window, not all outcomes since the root.
+// A lower sequence can publish after a higher one; its older ACK must not undo the newer one.
+for (const seed of seedsFor("next-recovered-ack", [0xd211, 0xd212]))
+  it(`recovery preserves the acknowledged request prefix (seed ${String(seed)})`, async () => {
+    const reach = createReach("recovered ACK", RECOVERED_ACK_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...RECOVERED_ACK_REACH),
+        fc.integer({ min: 1, max: 44 }),
+        async (kind, extra) => {
+          reach.beginHistory();
+          const db = await setup(undefined, undefined, "strict", new SimDisk());
+          const id = "c".repeat(32);
+          const lastAck = MAX_OUTSTANDING_REQUESTS + extra;
+          const readSeq = lastAck + 1;
+          const lateSeq = lastAck + 2;
+          const firstSeq = lastAck + 3;
+          const noOp = "UPDATE t SET id = 1 WHERE id = 0";
+          const sql =
+            kind === "refusal"
+              ? "UPDATE t SET missing = 1"
+              : kind === "commit"
+                ? "INSERT INTO t VALUES (2)"
+                : noOp;
+          const conn = raw(db.server, id);
+          const late = conn.statement(lateSeq, noOp, [], { resolvedThrough: lastAck - 2 });
+          const first = conn.statement(firstSeq, sql, [], { resolvedThrough: lastAck, session: 1 });
+          let cut: SimDisk;
+          let firstAnswer: string;
+          try {
+            await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+            await db.client.query("CREATE TABLE long (id INT)");
+            await db.client.query(LONG);
+            for (let seq = 1; seq <= lastAck; seq++) {
+              conn.acknowledge(seq - 1);
+              conn.deliver(conn.statement(seq, noOp));
+              expect((await conn.reply(seq)).t).toBe("done");
+            }
+            conn.deliver(
+              conn.statement(readSeq, "SELECT * FROM long", [], {
+                result: { windowBytes: 16 * 1024, frameRows: null, wantRows: true },
+              }),
+            );
+            conn.deliver(late);
+            conn.deliver(first);
+            const original = await conn.reply(firstSeq);
+            firstAnswer = answer(original);
+            if (kind === "refusal") expect(firstAnswer).toBe("error 42703");
+            else
+              expect(original).toMatchObject({
+                t: "done",
+                summary: {
+                  command: kind === "commit" ? "INSERT" : "UPDATE",
+                  rowCount: kind === "commit" ? 1 : 0,
+                },
+              });
+            expect(conn.replies.some((m) => "seq" in m && m.seq === lateSeq)).toBe(false);
+            conn.deliver({ t: "cancel", target: readSeq, close: true });
+            expect((await conn.reply(lateSeq)).t).toBe("done");
+            cut = powerLossImage(db.h.disk);
+          } finally {
+            await db.close();
+          }
+          const reopened = await setup(undefined, undefined, "strict", cut);
+          try {
+            const restored = reopened.h.path.ledger
+              .checkpoint()
+              .find((entry) => entry.clientId === id);
+            expect(restored?.outcomes.length).toBeLessThanOrEqual(MAX_OUTSTANDING_REQUESTS);
+            expect(restored?.resolvedThrough).toBe(lastAck);
+            expect(
+              restored?.outcomes.map((outcome) => outcome.sequence).sort((a, b) => a - b),
+            ).toEqual([lateSeq, firstSeq]);
+            const retry = raw(reopened.server, id, 2);
+            retry.deliver({ ...first, generation: 2, retry: true });
+            const replay = await retry.reply(firstSeq);
+            expect(answer(replay)).toBe(firstAnswer);
+            if (replay.t === "done") expect(replay.summary.replayed).toBe(true);
+            else
+              expect(replay).toMatchObject({ t: "error", error: { name: "RecordedFailureError" } });
+            retry.deliver({ ...late, generation: 2, retry: true });
+            expect(await retry.reply(lateSeq)).toMatchObject({
+              t: "done",
+              summary: { replayed: true },
+            });
+            reach.reach(kind);
+          } finally {
+            await reopened.close();
+          }
+        },
+      ),
+      { seed, numRuns: 12 },
+    );
+    reach.assertReached();
+  });
+
 const COMMENTED = {
   none: (sql: string) => sql,
   block: (sql: string) => `/* c */ ${sql}`,

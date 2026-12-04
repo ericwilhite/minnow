@@ -30,6 +30,7 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
           failed: fc.boolean(),
           /** The catalog version its statement was planned at (format/log-frame.ts). */
           catalogVersion: fc.option(fc.constantFrom(0, 1, 300, 2 ** 40), { nil: undefined }),
+          resolvedThrough: fc.option(fc.constantFrom(1, 300, 2 ** 40), { nil: undefined }),
         }),
         async (s) => {
           reach.beginHistory();
@@ -94,7 +95,8 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
             const counts = { [`A${text}`]: 1, [`B${text}`]: 2 };
             const request = {
               clientId: new Uint8Array(16).fill(5),
-              sequence: 1,
+              sequence: (s.resolvedThrough ?? 0) + 1,
+              ...(s.resolvedThrough === undefined ? {} : { resolvedThrough: s.resolvedThrough }),
               sentAtMs: 1234,
               counts,
               ...(s.failed
@@ -108,6 +110,8 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
             expect(decodeBody(expected).request, "the request decodes as encoded").toEqual(request);
             const large = expected.length > SMALL_COMMIT_BYTES;
             reach.reach(large ? "streamed metadata" : "single-buffer metadata");
+            if (s.resolvedThrough !== undefined)
+              reach.reach(large ? "streamed ACK" : "single-buffer ACK");
             const stringify = JSON.stringify;
             const jsonSpy = vi
               .spyOn(JSON, "stringify")
@@ -146,15 +150,46 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
       {
         seed,
         numRuns: 8,
-        // A recorded refusal, and a recorded catalog version, through each encoder (the small one
-        // and the streamed one).
+        // A recorded refusal, catalog version and ACK through both encoders.
         examples: [
-          [{ size: 1, token: "x", failed: true, catalogVersion: undefined }],
-          [{ size: 300000, token: "😀", failed: true, catalogVersion: undefined }],
-          [{ size: 1, token: "x", failed: false, catalogVersion: 300 }],
-          [{ size: 300000, token: "😀", failed: false, catalogVersion: 2 ** 40 }],
+          [
+            {
+              size: 1,
+              token: "x",
+              failed: true,
+              catalogVersion: undefined,
+              resolvedThrough: undefined,
+            },
+          ],
+          [
+            {
+              size: 300000,
+              token: "😀",
+              failed: true,
+              catalogVersion: undefined,
+              resolvedThrough: undefined,
+            },
+          ],
+          [{ size: 1, token: "x", failed: false, catalogVersion: 300, resolvedThrough: 300 }],
+          [
+            {
+              size: 300000,
+              token: "😀",
+              failed: false,
+              catalogVersion: 2 ** 40,
+              resolvedThrough: 2 ** 40,
+            },
+          ],
         ],
       },
     );
   }, 120_000);
 it("reaches both request encoders", () => reach.assertReached());
+
+it("refuses a commit-body ACK that includes the request itself or a later one", () => {
+  const request = { clientId: new Uint8Array(16).fill(5), sequence: 8, sentAtMs: 1234, counts: {} };
+  for (const resolvedThrough of [8, 9]) {
+    const bytes = encodeBody({ request: { ...request, resolvedThrough }, effects: [] });
+    expect(() => decodeBody(bytes)).toThrow("Request ACK reaches its own sequence");
+  }
+});

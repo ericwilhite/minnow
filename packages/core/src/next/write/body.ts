@@ -4,8 +4,8 @@
  *   u8 registered commitBody version; catalog effects contain MCHG1
  *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson,
  *                   u8 hasFailure; [string failureJson],   (body10: a refusal's code and SQLSTATE)
- *                   u8 hasCatalogVersion; [varuint catalogVersion]]   (body10: the version its
- *                                                                      answer's columns are of)
+ *                   u8 hasCatalogVersion; [varuint catalogVersion],   (body10: answer's catalog)
+ *                   varuint resolvedThrough]                         (body11: 0 if absent)
  *   varuint effectCount; effects, each `u8 kind` then:
  *     1 createTable   varuint tableId, blob definition
  *     2 alterTable    varuint tableId, varuint schemaVersion, blob definition
@@ -66,6 +66,7 @@ export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array
       writer.u8(1);
       writer.varuint(request.catalogVersion);
     }
+    writer.varuint(request.resolvedThrough ?? 0);
   }
   writer.varuint(body.effects.length);
   for (const effect of body.effects) {
@@ -154,11 +155,15 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
       const counts = JSON.parse(reader.string()) as Record<string, number>;
       const failure = readFlag(reader) ? readFailure(reader.string()) : undefined;
       const catalogVersion = readFlag(reader) ? reader.varuint() : undefined;
+      const resolvedThrough = reader.varuint();
+      if (resolvedThrough !== 0 && resolvedThrough >= sequence)
+        throw new LogCorruptionError("Request ACK reaches its own sequence");
       request = {
         clientId,
         sequence,
         sentAtMs,
         counts,
+        ...(resolvedThrough === 0 ? {} : { resolvedThrough }),
         ...(failure === undefined ? {} : { failure }),
         ...(catalogVersion === undefined ? {} : { catalogVersion }),
       };

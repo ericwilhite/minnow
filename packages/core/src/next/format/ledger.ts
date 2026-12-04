@@ -90,7 +90,8 @@
  *   accepts was sent within the window before now, and its original was recorded after it was
  *   sent, so its outcome is still present. A client with no outcome and no request for a window
  *   is forgotten. So the ledger holds at most `MAX_OUTSTANDING_REQUESTS` outcomes per active
- *   client.
+ *   client. Each durable protocol outcome carries its request's ACK. Recovery advances the
+ *   checkpoint's watermark with those ACKs, never moving it back if requests finish out of order.
  * - The clock is the device clock shared by the client's tab and the owner's worker. Setting the
  *   clock back by more than the window can make an expired retry look fresh: documented, not
  *   defended.
@@ -292,9 +293,11 @@ export class RequestLedger {
    * strict mode a log-backed outcome is recorded only once it is durable. A completion no
    * longer in flight is kept only if it has a log record (including during replay); otherwise
    * it belongs to an ended generation (or was never admitted) and is ignored ("Sessions").
+   * During replay apply the frame's ACK before recording; live admission already applied it.
    */
-  record(clientId: string, sequence: number, outcome: Outcome): boolean {
+  record(clientId: string, sequence: number, outcome: Outcome, resolvedThrough?: number): boolean {
     const client = this.#client(clientId, outcome.recordedAtMs);
+    if (resolvedThrough !== undefined) this.#acknowledge(client, resolvedThrough);
     const owner = client.inFlight.get(sequence) ?? null;
     // Without an admission only a durable outcome (a replayed frame) is recorded.
     const durable =

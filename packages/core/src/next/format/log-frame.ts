@@ -475,6 +475,8 @@ export interface CommitFrameBody {
   readonly request: {
     readonly clientId: Uint8Array;
     readonly sequence: number;
+    /** Contiguous ACK carried by owner requests; absent for writes without protocol admission. */
+    readonly resolvedThrough?: number;
     /** The client's send time (same device clock); the ledger refuses expired retries. */
     readonly sentAtMs: number;
     /** Affected-row counts reported to the client, replayed for a duplicate. */

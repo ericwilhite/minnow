@@ -327,6 +327,7 @@ export async function streamBody(
       writer.u8(1);
       writer.varuint(request.catalogVersion);
     }
+    writer.varuint(request.resolvedThrough ?? 0);
   }
   let count = 0;
   for await (const effect of effects(tx, staged, check)) {
