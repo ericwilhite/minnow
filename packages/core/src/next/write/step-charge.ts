@@ -1,9 +1,12 @@
 /**
- * What a step of rows charges the write path's row account when it is stored in memtables: the
- * chunks and memtables it opens, the arenas it grows and the key deltas it extends. An insert
- * (write/transaction.ts `TableWriterImpl`) and log replay (write/engine.ts `#replayRows`) admit
- * this before they append, so a memtable append never meets a refused charge it could have
- * waited for. A step is at most `MEMORY_CHUNK_ROWS` rows.
+ * The write path's sizing: what a step of rows charges the row account when it is stored in
+ * memtables (the chunks and memtables it opens, the arenas it grows and the key deltas it
+ * extends), what deletion marks cost (`markQuote`, which `MarkTable` charges by), and what a
+ * staged group's memtable is admitted for (`stagedGroupBytes`). An insert (write/transaction.ts
+ * `TableWriterImpl`) and log replay (write/engine.ts `#replayRows`) admit a step before they
+ * append, so a memtable append never meets a refused charge it could have waited for. A step is
+ * at most `MEMORY_CHUNK_ROWS` rows. The sizes docs/engine/memory.mdx states are these
+ * (step-charge-docs.test.ts).
  */
 /* eslint-disable @typescript-eslint/prefer-for-of -- Replay charges every step of every commit
    here: a `for...of` iterator per loop was 4.8 MB of allocation per 25 opens of 2,048 wide rows
@@ -186,6 +189,35 @@ function arenaGrowthPeak(vector: Vector, plan: RowPlan, initial: number, filled 
 }
 
 /**
+ * What a replayed step's input of an int64 column can make a chunk allocate beyond its value array,
+ * priced by the representation the input holds (#70 round 13 review, P1b). `bitmap`: a NULL bitmap,
+ * kept, only when the input has a validity bitmap and the chunk none. `widens`: the input holds
+ * BigInts and the chunk is still safe, so a value past 2^53 may widen it (`ColumnChunk`
+ * `#widenToInt64`: the int64 array is charged beside the safe one, then the safe one is freed). A
+ * widening leaves the chunk's bytes as they were, and the columns of a step widen one at a time, so
+ * a step holds one widened array beside the rest at most (`WIDEN_BYTES`, once per step). Null for
+ * any other column, any other vector form, and a live insert, which keep `newChunkBytes` /
+ * `lazyBytes` (a live step's rows can arrive in any representation before it stores them).
+ */
+function int64Lazy(
+  t: StepTable,
+  vector: Vector | undefined,
+  chunk?: { readonly validity: unknown; readonly safe: unknown; readonly big: unknown },
+): { readonly bitmap: number; readonly widens: boolean } | null {
+  if (t.replay !== true || vector?.form !== "flat" || vector.data.layout !== "int64") return null;
+  const bitmap = vector.validity !== null && (chunk === undefined || chunk.validity === null);
+  return {
+    bitmap: bitmap ? Math.ceil(MEMORY_CHUNK_ROWS / 32) * 4 : 0,
+    widens:
+      vector.data.values.repr === "int64" &&
+      (chunk === undefined || (chunk.safe !== null && chunk.big === null)),
+  };
+}
+
+/** The widened int64 array a step may hold beside the safe one while one chunk widens. */
+const WIDEN_BYTES = MEMORY_CHUNK_ROWS * 8;
+
+/**
  * What the step's rows open before they are stored: each new chunk's fixed arrays for every
  * column (`newChunkBytes`), and for a new memtable its key deltas and summary arrays. A step
  * takes at most `MEMORY_CHUNK_ROWS` rows; the live memtable (when it can take rows, as
@@ -195,10 +227,16 @@ function arenaGrowthPeak(vector: Vector, plan: RowPlan, initial: number, filled 
 export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): number {
   const columns = t.def.columns;
   let chunkSet = 0,
-    varlen = 0;
+    varlen = 0,
+    widen = 0;
   for (let c = 0; c < columns.length; c++) {
     const column = need(columns[c]);
-    chunkSet += newChunkBytes(column.type);
+    const lazy = int64Lazy(t, input[c]);
+    if (lazy === null) chunkSet += newChunkBytes(column.type);
+    else {
+      chunkSet += MEMORY_CHUNK_ROWS * 8 + lazy.bitmap;
+      if (lazy.widens) widen = WIDEN_BYTES;
+    }
     if (layoutOf(column.type) !== "varlen") continue;
     varlen++;
     // The chunk's 256-byte arena may double several times within the step: its final size
@@ -262,7 +300,8 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
     bytes +=
       memtable(t.memtableRows ?? live?.limit ?? MEMORY_CHUNK_ROWS) +
       chunkSet * Math.ceil(rest / MEMORY_CHUNK_ROWS);
-  return bytes;
+  // A new chunk may widen as its rows arrive: one widened array beside the step's chunks at most.
+  return bytes > 0 ? bytes + widen : bytes;
 }
 
 /**
@@ -284,7 +323,18 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
   const live = t.live();
   if (live !== undefined && intoLiveChunks(t, live, plan)) {
     let lazy = 0;
-    for (let c = 0; c < live.chunks.length; c++) lazy += live.chunks[c]?.at(-1)?.lazyBytes ?? 0;
+    let widen = 0;
+    for (let c = 0; c < live.chunks.length; c++) {
+      const chunk = live.chunks[c]?.at(-1);
+      if (chunk === undefined) continue;
+      const priced = int64Lazy(t, columns[c], chunk);
+      if (priced === null) lazy += chunk.lazyBytes;
+      else {
+        lazy += priced.bitmap;
+        if (priced.widens) widen = WIDEN_BYTES;
+      }
+    }
+    lazy += widen;
     return growth(t, columns, plan) + lazy + deltaGrowth(t, columns, plan);
   }
   let fresh = 0;
@@ -737,6 +787,108 @@ export function emptyMemtableBytes(t: Pick<StepTable, "def" | "memtableRows" | "
     t.def.columns.length * 4 +
     2 * 8 * varlen * Math.ceil((t.memtableRows ?? MEMORY_CHUNK_ROWS) / MEMORY_CHUNK_ROWS)
   );
+}
+
+/** Bytes per deletion-mark slot (write/mark-table.ts): a position and a seq, both float64. */
+export const MARK_SLOT_BYTES = 16;
+/** One mark slot array's fixed cost beside its slots: the typed array, its buffer and backing
+ * store. */
+export const MARK_ARRAY_BYTES = 256;
+/** A mark table object while it holds marks, and its entry in a map of tables (`GroupDeletes`). */
+export const MARK_TABLE_BYTES = 128;
+/** The fewest slots a mark table has. */
+export const MARK_MIN_SLOTS = 8;
+/** What a table's first mark costs: the table, and an array of the fewest slots. */
+export const MARK_FIRST_BYTES = MARK_TABLE_BYTES + markArrayBytes(MARK_MIN_SLOTS);
+
+/** Slots a mark table of `size` live marks takes at its load limit (three quarters). */
+export function markSlotsFor(size: number): number {
+  let slots = MARK_MIN_SLOTS;
+  while (size * 4 > slots * 3) slots *= 2;
+  return slots;
+}
+
+/** What a mark slot array of `slots` slots allocates. */
+export function markArrayBytes(slots: number): number {
+  return MARK_ARRAY_BYTES + slots * MARK_SLOT_BYTES;
+}
+
+/** A mark table as its quote sees it: its slots (0 before its first mark), live and dead marks,
+ * and the bytes it charges. */
+export interface MarkTableState {
+  readonly slots: number;
+  readonly size: number;
+  readonly gone: number;
+  readonly bytes: number;
+}
+
+/**
+ * At most what adding `added` positions a mark table does not hold yet charges at its peak, in two
+ * parts: `net`, what the table holds more once the marks are in, and `copied`, the old array its
+ * last resize frees after the new one is charged (`MarkTable.#resize`). `table` undefined: a table
+ * not made yet. Tombstones an insert could reuse are counted as unusable, so this never quotes too
+ * little; and an assumed shrink is never counted as headroom (#70 round 13 review, P2: 768 marks
+ * pruned to one then 32 new ones were quoted −14,592 B and grew 384 B).
+ */
+export function markQuote(
+  table: MarkTableState | undefined,
+  added: number,
+): { net: number; copied: number } {
+  if (added <= 0) return { net: 0, copied: 0 };
+  let slots = table?.slots ?? 0;
+  let size = table?.size ?? 0;
+  let used = size + (table?.gone ?? 0);
+  // A tombstone can be reused before the first rehash. Don't count an assumed shrink as headroom
+  // for another table, or lose the peak at the first resize.
+  if (used > size) {
+    if (used + added <= (slots * 3) / 4) return { net: 0, copied: 0 };
+    const target = markSlotsFor(size + added);
+    const net = Math.max(0, markArrayBytes(target) - markArrayBytes(slots));
+    const copied = markArrayBytes(Math.min(target, Math.max(slots, target / 2)));
+    return { net, copied };
+  }
+  const start = table?.bytes ?? 0;
+  let bytes = start;
+  let old = 0;
+  while (added > 0) {
+    const room = Math.floor((slots * 3) / 4) - used;
+    if (slots > 0 && room >= added) break;
+    if (slots > 0 && room > 0) {
+      size += room;
+      added -= room;
+    }
+    // The next insert resizes: the new array is charged before the old one goes.
+    const next = markSlotsFor(size + 1);
+    old = slots === 0 ? 0 : markArrayBytes(slots);
+    bytes = bytes - old + markArrayBytes(next) + (slots === 0 && size === 0 ? MARK_TABLE_BYTES : 0);
+    slots = next;
+    used = size;
+  }
+  return { net: bytes - start, copied: old };
+}
+
+/** Several mark tables' quotes for one step: they resize one at a time, so their peak is Σ `net`
+ * plus the largest `copied`. */
+export function markTablesPeak(quotes: Iterable<{ net: number; copied: number }>): number {
+  let net = 0,
+    copied = 0;
+  for (const quote of quotes) {
+    net += quote.net;
+    copied = Math.max(copied, quote.copied);
+  }
+  return net + copied;
+}
+
+/**
+ * What a staged group's memtable is admitted for when replay makes it (write/engine.ts): its empty
+ * memtable, its key deltas' objects included (`freshDeltaBytes`, once: #70 round 13 review, P2,
+ * asked them twice), and the marks of its `deleted` rows in a table it makes.
+ */
+export function stagedGroupBytes(
+  t: Pick<StepTable, "def" | "memtableRows" | "replay">,
+  deleted: number,
+): number {
+  return emptyMemtableBytes(t) + markTablesPeak([markQuote(undefined, deleted)]);
 }
 
 /** Tombstones for `entries` rows whose keys total `keyBytes`, added to `delta` (or to a new

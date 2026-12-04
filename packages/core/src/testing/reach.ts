@@ -14697,6 +14697,8 @@ export const MARK_TABLE_REACH = [
   "a mark restamped",
   "a resize refused",
   "a quoted batch",
+  // #70 round 13 review (P2): a batch beside the tombstones of a partial prune.
+  "a quoted batch after a partial prune",
   "a prune",
   "emptied",
   "a table of 1,024 slots or more",
@@ -14725,7 +14727,8 @@ export const LIVE_REFUSAL_RETRY_REACH = [
   "every table written after a refusal",
 ] as const;
 
-/** next/testing/replay-admission-generated.test.ts: crash tails replayed through the native open. */
+/** next/testing/replay-admission.test-support.ts: crash tails replayed through the native open, each
+ * seed's reach counted over its drawn histories alone (pinned examples assert none). */
 export const REPLAY_ADMISSION_REACH = [
   "multi-row tail",
   "large value tail",
@@ -14745,6 +14748,7 @@ export const REPLAY_ADMISSION_REACH = [
   "cancelled mid-wait",
   "crashed mid-wait",
   "every committed row after",
+  "the admitted owner reads every committed row",
   "opened at the exact fit",
   "refusal within the exact peak",
   // #70 round 4: an index build composed with later rows, its backfill filling an empty memtable
@@ -14805,4 +14809,15 @@ export const REPLAY_ADMISSION_REACH = [
   "groups deleted just past half",
   "mixed-validity text tail",
   "NULL before a value past an arena growth point",
+  // #70 round 13 review (P1a, P1b): a multipart transaction cut inside by a power loss, or whole;
+  // BIGINT columns stored safe, widened or with NULLs, their count apart from the rows.
+  "torn multipart tail",
+  "torn past half its frames",
+  "torn prefix past half its smallest cap",
+  "whole multipart transaction tail",
+  "torn tail opens where its committed state opens",
+  "safe bigint columns tail",
+  "widened bigint columns tail",
+  "nullable bigint columns tail",
+  "a thousand bigint columns",
 ] as const;

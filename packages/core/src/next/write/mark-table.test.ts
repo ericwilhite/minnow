@@ -8,14 +8,18 @@
  * batch of new marks charges, and a refused resize changes nothing.
  *
  * Generated: sequences of marks (new and restamped), unmarks, prunes and clears over a position
- * range that makes tables resize up and down, with a budget that refuses past a random limit.
+ * range that makes tables resize up and down, with a budget that refuses past a random limit; and
+ * a table filled past a growth point, pruned of all but a few marks, then given a quoted batch
+ * (#70 round 13 review, P2: tombstones a batch may reuse before its first resize, where the quote
+ * had counted an assumed shrink as headroom and quoted −14,592 B for a batch that grew 384 B).
  */
 import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
 import { createReach, MARK_TABLE_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MemtableMemoryError } from "./bytes.js";
-import { MARK_ARRAY_BYTES, MARK_SLOT_BYTES, MARK_TABLE_BYTES, MarkTable } from "./mark-table.js";
+import { MarkTable } from "./mark-table.js";
+import { MARK_ARRAY_BYTES, MARK_SLOT_BYTES, MARK_TABLE_BYTES } from "./step-charge.js";
 
 const reach = createReach("mark table", MARK_TABLE_REACH);
 afterAll(() => {
@@ -27,7 +31,14 @@ type Op =
   | { readonly kind: "batch"; readonly from: number; readonly count: number; readonly seq: number }
   | { readonly kind: "delete"; readonly position: number }
   | { readonly kind: "prune"; readonly through: number }
-  | { readonly kind: "clear" };
+  | { readonly kind: "clear" }
+  | {
+      readonly kind: "refill";
+      readonly from: number;
+      readonly count: number;
+      readonly keep: number;
+      readonly batch: number;
+    };
 
 const opArb = (range: number): fc.Arbitrary<Op> =>
   fc.oneof(
@@ -60,6 +71,16 @@ const opArb = (range: number): fc.Arbitrary<Op> =>
       }),
     },
     { weight: 1, arbitrary: fc.constant({ kind: "clear" as const }) },
+    {
+      weight: 1,
+      arbitrary: fc.record({
+        kind: fc.constant("refill" as const),
+        from: fc.nat(range),
+        count: fc.integer({ min: 7, max: 1200 }),
+        keep: fc.integer({ min: 0, max: 8 }),
+        batch: fc.integer({ min: 1, max: 64 }),
+      }),
+    },
   );
 
 for (const seed of seedsFor("next-mark-table", [0x70d1, 0x70d2]))
@@ -100,25 +121,40 @@ for (const seed of seedsFor("next-mark-table", [0x70d1, 0x70d2]))
               return false;
             }
           };
+          /** A batch of `count` marks from `from`: the quote covers its peak, every one counted new. */
+          const quoted = (from: number, count: number, seq: number): boolean => {
+            peak = held;
+            const quote = MarkTable.growth(table, count);
+            const start = held;
+            let all = true;
+            for (let k = 0; k < count && all; k++) all = mark(from + k, seq);
+            if (all) {
+              expect(peak - start, "the quote covers the batch's peak").toBeLessThanOrEqual(quote);
+              reach.reach("a quoted batch");
+            }
+            return all;
+          };
           for (const op of ops) {
             switch (op.kind) {
               case "set":
                 if (model.has(op.position % (range + 1))) reach.reach("a mark restamped");
                 mark(op.position, op.seq);
                 break;
-              case "batch": {
-                // The quote covers the batch's peak: every position counted new.
-                peak = held;
-                const quote = MarkTable.growth(table, op.count);
-                const start = held;
-                let all = true;
-                for (let k = 0; k < op.count && all; k++) all = mark(op.from + k, op.seq);
-                if (all) {
-                  expect(peak - start, "the quote covers the batch's peak").toBeLessThanOrEqual(
-                    quote,
-                  );
-                  reach.reach("a quoted batch");
-                }
+              case "batch":
+                quoted(op.from, op.count, op.seq);
+                break;
+              case "refill": {
+                // Marks with rising seqs past the others', all but the last `keep` pruned, then a
+                // quoted batch of new positions beside the tombstones the prune left.
+                const base = 1000;
+                let filled = 0;
+                for (let k = 0; k < op.count; k++) if (mark(op.from + k, base + k)) filled++;
+                const through = base + op.count - 1 - op.keep;
+                for (const [position, seq] of model) if (seq <= through) model.delete(position);
+                table.prune(through);
+                const left = model.size;
+                if (quoted(op.from + op.count, op.batch, base + op.count) && filled > 6 && left > 0)
+                  reach.reach("a quoted batch after a partial prune");
                 break;
               }
               case "delete":

@@ -14,7 +14,7 @@
  * offsets (freed before the writer's peak). A longer key may jump several doublings at once,
  * beside a smaller buffer than the charge's half: then it is a bound.
  *
- * The bound the replay suite allows (testing/replay-admission-generated.test.ts) is too wide to
+ * The bound the replay suite allows (testing/replay-admission.test-support.ts) is too wide to
  * see a key batch charged at twice its keys (round 3's: 0.5 MiB over a 1 MiB batch, and under
  * for keys just past a power of two); this checks it alone.
  */

@@ -1,0 +1,16 @@
+/** Part 3 of 8 of the replay admission campaign: seed slot 1, one drawn history of each corner. Its cases and laws are in
+ * replay-admission.test-support.ts; the slot's reach is asserted over its parts 1 to 3 in
+ * replay-admission-seed-1.reach.test.ts. */
+import { createReach, REPLAY_ADMISSION_REACH } from "../../testing/reach.js";
+import { recordReach } from "../../testing/reach-union.js";
+import { replayAdmissionSeed } from "./replay-admission.test-support.js";
+
+replayAdmissionSeed(
+  1,
+  "corners",
+  recordReach(
+    "next-replay-admission-seed-1",
+    createReach("replay admission", REPLAY_ADMISSION_REACH),
+    import.meta.url,
+  ),
+);
