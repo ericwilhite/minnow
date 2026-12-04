@@ -27,7 +27,7 @@
  * Validity rules (each one was a real mistake once) are enforced, not documented only:
  * persistent context on a disk-backed profile, one fixed origin, DuckDB-Wasm pinned to 1.32.0
  * (EH single-thread bundle, `opfs://`), named durability with SQLite pragmas read back, result
- * hashes checked across engines, and a reopen check after every failed Minnow cell.
+ * answers checked across engines, and a reopen check after every failed Minnow cell.
  */
 import {
   appendFileSync,
@@ -135,8 +135,15 @@ const log = (line: string): void => {
 };
 const emit = (record: LaneRecord | Record<string, unknown>): void => {
   // Large canonical rows are comparison evidence, not report payload. Keep the SHA and schema.
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
-  const { canonical: _canonical, ...report } = record as Record<string, unknown>;
+  const {
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
+    canonical: _canonical,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
+    companion: _companion,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
+    sampleDumps: _samples,
+    ...report
+  } = record as Record<string, unknown>;
   appendFileSync(jsonl, `${JSON.stringify(report)}\n`);
 };
 
@@ -314,6 +321,7 @@ async function judge(
         cell,
         workload: browserWorkload(cell, minnowVariant),
         reference: ref.engine,
+        ...(analytics !== undefined && minnowVariant !== "legacy" ? { requireAnswer: true } : {}),
         minnow: {
           ...minnowOutcome,
           ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),

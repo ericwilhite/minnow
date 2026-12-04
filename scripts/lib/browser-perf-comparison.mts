@@ -1,6 +1,11 @@
 /** Untimed comparison contract for analytics. The wire digest is evidence, not a verdict. */
 import type { PGlite } from "@electric-sql/pglite";
-import type { AnalyticsCell, MinnowVariant } from "../browser-perf/catalogue.ts";
+import {
+  WIDE_QUERIES,
+  type AnalyticsCell,
+  type AnalyticsQuery,
+  type MinnowVariant,
+} from "../browser-perf/catalogue.ts";
 import {
   canonicalValue,
   exactValue,
@@ -10,9 +15,11 @@ import {
 } from "../browser-perf/page/canonical.ts";
 import { wideSpec, wideValue, type WideColumn } from "../browser-perf/page/wide-data.ts";
 import type { QueryResult } from "../browser-perf/protocol.ts";
+import { floatBound, floatCompanion, type FloatCompanion } from "./browser-perf-float.mts";
 
-type Evidence = Omit<QueryResult, "times"> & { readonly canonical?: readonly string[] };
-export type ResultCheck = "match" | "tolerance" | "ties" | "mismatch" | "mismatch-unverifiable";
+type Answer = Omit<QueryResult, "times"> & { readonly canonical?: readonly string[] };
+type Evidence = Answer & { readonly companion?: Answer };
+export type ResultCheck = "match" | "mismatch" | "mismatch-unverifiable";
 type Row = ReadonlyArray<number | string>;
 
 export function isMismatch(check: ResultCheck | undefined): boolean {
@@ -25,7 +32,7 @@ export function isMismatch(check: ResultCheck | undefined): boolean {
 const t = "text|varchar";
 const i = "integer";
 const b = "bigint";
-const h = "bigint|decimal(38,0)";
+const h = "bigint|hugeint";
 const f = "double precision|double";
 const ts = "timestamp without time zone|timestamp";
 const sum = "numeric|decimal(38,2)";
@@ -306,18 +313,49 @@ function keyOrder(a: number | string, b: number | string): number {
     : compare(x, y);
 }
 
-function sorted(rows: readonly Row[]): readonly Row[] {
-  return rows
-    .map((row) => ({ row, line: JSON.stringify(row.map(exactValue)) }))
-    .sort((a, b) => compare(a.line, b.line))
-    .map(({ row }) => row);
+function* answerRows(evidence: Evidence, ordered: boolean): Generator<string[]> {
+  if (evidence.dump !== undefined && evidence.canonical === undefined) {
+    const rows = evidence.dump.map((row) => row.map(exactValue));
+    if (ordered) yield* rows;
+    else
+      yield* rows
+        .map((row) => ({ row, line: JSON.stringify(row) }))
+        .sort((a, b) => compare(a.line, b.line))
+        .map(({ row }) => row);
+    return;
+  }
+  if (evidence.canonical === undefined || evidence.dump !== undefined)
+    throw new WrongResult("missing or ambiguous result rows");
+  // The page sorts unordered frames before chunking them. Check that invariant below, not
+  // chunk equality: the transport is free to pack different numbers of rows per chunk.
+  for (const chunk of evidence.canonical) {
+    if (!chunk.endsWith("\n")) throw new WrongResult("incomplete canonical result frame");
+    for (const line of chunk.slice(0, -1).split("\n")) {
+      const row: unknown = JSON.parse(line);
+      if (!Array.isArray(row) || !row.every((value: unknown) => typeof value === "string"))
+        throw new WrongResult("invalid canonical result row");
+      yield row as string[];
+    }
+  }
+}
+
+const binary64 = new DataView(new ArrayBuffer(8));
+const abs = (n: bigint) => (n < 0n ? -n : n);
+
+function withinOneUlp(actual: number, expected: number): boolean {
+  if (!Number.isFinite(actual) || !Number.isFinite(expected)) return false;
+  const rank = (v: number) => {
+    binary64.setFloat64(0, Math.abs(v));
+    const bits = binary64.getBigUint64(0);
+    return v < 0 ? -bits : bits;
+  };
+  return abs(rank(actual) - rank(expected)) <= 1n;
 }
 
 async function numericReference(pg: PGlite, query: string, reference: Evidence, legacy: boolean) {
   const rate = query === "S_q10";
   const ratio = rate ? 3 : 4;
-  const rows = reference.dump;
-  if (rows === undefined) return undefined;
+  const rows = [...answerRows(reference, rate)];
   const inputs = rate
     ? rows.map((row) =>
         [row[2], row[1]].map((v) =>
@@ -336,20 +374,224 @@ async function numericReference(pg: PGlite, query: string, reference: Evidence, 
       ORDER BY position`,
     [JSON.stringify(inputs)],
   );
-  const exact: Row[] = [];
+  const exact: string[][] = [];
   for (const [index, row] of rows.entries()) {
     const actual = row[ratio];
     const value = expected.rows[index]?.value;
-    if (value === undefined || typeof actual !== "number") return undefined;
+    const inputsForRow = inputs[index];
+    if (value === undefined || inputsForRow == null) return undefined;
     const rounded = Number(value);
-    // DuckDB's double quotient is only evidence of its own documented arithmetic. The
-    // expected next/ NUMERIC is the PostgreSQL quotient of the exact numerator/denominator.
-    if (!(Math.abs(actual - rounded) <= 8 * Number.EPSILON * Math.abs(rounded))) return undefined;
+    if (rate) {
+      const duck = Number(inputsForRow[0]) / Number(inputsForRow[1]);
+      if (!Number.isFinite(duck) || actual !== exactValue(duck)) return undefined;
+    } else if (!withinOneUlp(finiteNumber(actual), rounded)) return undefined;
     const copy = [...row];
-    copy[ratio] = rate && legacy ? rounded : canonicalValue(value, "decimal");
+    copy[ratio] = rate && legacy ? exactValue(rounded) : canonicalValue(value, "decimal");
     exact.push(copy);
   }
   return exact;
+}
+
+function finiteNumber(value: string | undefined): number {
+  return value?.startsWith("n:") ? Number(value.slice(2)) : NaN;
+}
+
+function companionBounds(reference: Answer, candidate: Answer, spec: FloatCompanion) {
+  const width = spec.window ? 3 : spec.keys.length + 2 * spec.columns.length;
+  if (
+    reference.rows !== candidate.rows ||
+    reference.columns !== width ||
+    candidate.columns !== width
+  )
+    return undefined;
+  const names = spec.window
+    ? ["id", "n", "s"]
+    : [...spec.keys, ...spec.columns.flatMap((_, i) => [`n${i}`, `s${i}`])];
+  if (
+    ![reference, candidate].every((answer) => names.every((name, i) => answer.names?.[i] === name))
+  )
+    return undefined;
+  const bounds = new Map<string, { counts: number[]; limits: number[] }>();
+  const other = answerRows(candidate, spec.window === true);
+  let seen = 0;
+  let frameSum = 0;
+  let frameMax = 0;
+  let outer: { n: number; sum: number } | undefined;
+  for (const row of answerRows(reference, spec.window === true)) {
+    const right = other.next();
+    if (right.done || row.length !== width || right.value.length !== width) return undefined;
+    const keys = row.slice(0, spec.keys.length);
+    if (!keys.every((key, i) => key === right.value[i])) return undefined;
+    const counts: number[] = [];
+    const limits: number[] = [];
+    for (let i = spec.keys.length; i < width; i += 2) {
+      const n = finiteNumber(row[i]);
+      const a = finiteNumber(row[i + 1]);
+      const b = finiteNumber(right.value[i + 1]);
+      if (
+        row[i] !== right.value[i] ||
+        !Number.isSafeInteger(n) ||
+        n < 1 ||
+        !Number.isFinite(a) ||
+        a < 0 ||
+        !Number.isFinite(b) ||
+        b < 0
+      )
+        return undefined;
+      const sum = Math.max(a, b);
+      if (spec.window) {
+        // The summary row comes first; all other rows identify the actual frame by primary key.
+        if (seen === 0) {
+          if (finiteNumber(keys[0]) !== -1) return undefined;
+          outer = { n, sum };
+        } else {
+          if (finiteNumber(keys[0]) !== seen) return undefined;
+          const frame = floatBound(n, sum, spec.averages[0]);
+          frameSum += frame;
+          frameMax = Math.max(frameMax, frame);
+        }
+      } else {
+        counts.push(n);
+        limits.push(floatBound(n, sum, spec.averages[counts.length - 1]));
+      }
+    }
+    if (!spec.window) {
+      const key = JSON.stringify(keys);
+      if (bounds.has(key)) return undefined;
+      bounds.set(key, { counts, limits });
+    }
+    seen++;
+  }
+  if (seen !== reference.rows || !other.next().done) return undefined;
+  if (spec.window) {
+    if (outer === undefined || outer.n !== seen - 1) return undefined;
+    // Outer SUM has both the rounding of the outer reduction and the inherited input error.
+    // MAX is nonexpansive: it needs only the largest of the frame bounds.
+    bounds.set("[]", {
+      counts: [outer.n],
+      limits: [floatBound(outer.n, outer.sum) + frameSum, frameMax],
+    });
+  }
+  return bounds;
+}
+
+function compareFloat(
+  reference: Evidence,
+  candidate: Evidence,
+  cell: AnalyticsCell,
+  schema: readonly Field[],
+  spec: FloatCompanion,
+  keyCompare: (a: Row, b: Row) => number,
+  primaryOrder: number | undefined,
+): ResultCheck {
+  if (!reference.companion || !candidate.companion) return "mismatch-unverifiable";
+  const counts = companionBounds(reference.companion, candidate.companion, spec);
+  if (counts === undefined) return "mismatch-unverifiable";
+  const keyColumns = spec.window
+    ? []
+    : spec.keys.map((key) => schema.findIndex(([name]) => name === key));
+  const floats = spec.columns.map((key) =>
+    schema.findIndex(([name, type]) => name === key && type === f),
+  );
+  const nColumn = schema.findIndex(([name]) => name === "n");
+  if ([...keyColumns, ...floats].some((i) => i < 0)) return "mismatch-unverifiable";
+  const samples = (answer: Evidence) => answer.sampleDumps ?? (answer.dump ? [answer.dump] : []);
+  const left = samples(reference),
+    right = samples(candidate);
+  if (left.length === 0 || left.length !== right.length) return "mismatch-unverifiable";
+  const ordered = cell.query.ordered === true;
+  const limit = Number(/\bLIMIT (\d+)$/.exec(cell.query.sql)?.[1]);
+  const partial = Number.isFinite(limit) || /WHERE rank <=/.test(cell.query.sql);
+  const sortFloat = primaryOrder === undefined ? -1 : floats.indexOf(primaryOrder);
+  const expected = Number.isFinite(limit)
+    ? Math.min(limit, counts.size)
+    : partial
+      ? reference.rows
+      : counts.size;
+  const keyOf = (row: Row) => JSON.stringify(keyColumns.map((column) => row[column]));
+  const tied = (a: Row, b: Row) => {
+    if (primaryOrder === undefined || sortFloat < 0) return false;
+    const x = counts.get(keyOf(a))?.limits[sortFloat];
+    const y = counts.get(keyOf(b))?.limits[sortFloat];
+    return (
+      x !== undefined &&
+      y !== undefined &&
+      Math.abs(
+        finiteNumber(exactValue(a[primaryOrder] ?? "null")) -
+          finiteNumber(exactValue(b[primaryOrder] ?? "null")),
+      ) <= Math.min(x, y)
+    );
+  };
+  const rows = (dump: NonNullable<Answer["dump"]>) => {
+    if (dump.length !== expected || dump.length !== reference.rows) return undefined;
+    const result = new Map<string, string[]>();
+    let previous: string[] | undefined;
+    for (const row of dump) {
+      const decoded = row.map(exactValue);
+      const key = keyOf(decoded);
+      const proof = counts.get(key);
+      if (
+        row.length !== schema.length ||
+        proof === undefined ||
+        result.has(key) ||
+        (nColumn >= 0 && decoded[nColumn] !== exactValue(proof.counts[0] ?? NaN)) ||
+        (ordered && previous && keyCompare(previous, decoded) > 0 && !tied(previous, decoded))
+      )
+        return undefined;
+      if (floats.some((column) => !Number.isFinite(finiteNumber(decoded[column]))))
+        return undefined;
+      result.set(key, decoded);
+      previous = decoded;
+    }
+    return result;
+  };
+  for (const a of left)
+    for (const b of right) {
+      const xs = rows(a),
+        ys = rows(b);
+      if (!xs || !ys) return "mismatch";
+      const orderedRight = ys.entries();
+      const cutoff = Array.from(ys.values()).at(-1);
+      for (const [key, x] of xs) {
+        const y = ys.get(key);
+        if (ordered) {
+          const atRank = orderedRight.next().value;
+          if (atRank === undefined || (key !== atRank[0] && !tied(x, atRank[1]))) return "mismatch";
+        }
+        if (y === undefined) {
+          // A different group at a tied top-k cut is allowed only when all its other columns
+          // were checked against the companion (group keys and count).
+          if (
+            sortFloat < 0 ||
+            !Number.isFinite(limit) ||
+            !cutoff ||
+            !tied(x, cutoff) ||
+            schema.some(
+              (_, column) =>
+                column !== primaryOrder && column !== nColumn && !keyColumns.includes(column),
+            )
+          )
+            return "mismatch";
+          continue;
+        }
+        const limits = counts.get(key)?.limits;
+        for (let c = 0; c < schema.length; c++) {
+          const j = floats.indexOf(c);
+          if (
+            j < 0
+              ? x[c] !== y[c]
+              : !(Math.abs(finiteNumber(x[c]) - finiteNumber(y[c])) <= (limits?.[j] ?? NaN))
+          )
+            return "mismatch";
+        }
+      }
+      if (Number.isFinite(limit)) {
+        const cutoff = Array.from(xs.values()).at(-1);
+        if (cutoff && [...ys].some(([key, row]) => !xs.has(key) && !tied(row, cutoff)))
+          return "mismatch";
+      }
+    }
+  return "match";
 }
 
 export async function compareAnalytics(
@@ -365,7 +607,8 @@ export async function compareAnalytics(
   if (verified !== undefined) {
     if (dataset.kind !== "W" || reference.verified !== verified || candidate.verified !== verified)
       return "mismatch-unverifiable";
-    const rows = verified === "export" ? dataset.rows : Math.min(100, dataset.rows);
+    const rows =
+      verified === "export" ? dataset.rows : Math.min(generatedSubsetLimit(query), dataset.rows);
     return reference.rows === rows &&
       candidate.rows === rows &&
       reference.columns === dataset.columns &&
@@ -381,71 +624,13 @@ export async function compareAnalytics(
   )
     return "mismatch";
 
-  if (reference.canonical !== undefined || candidate.canonical !== undefined) {
-    if (
-      reference.canonical === undefined ||
-      candidate.canonical === undefined ||
-      reference.hash === undefined ||
-      candidate.hash === undefined ||
-      query.tieKey !== undefined ||
-      (query.approximate?.length ?? 0) !== 0
-    )
-      return "mismatch-unverifiable";
-    // Full-sort keys are total. For unordered results each side has sorted the exact framed
-    // rows. A matching SHA-256 is only a filter; still compare the complete serializations.
-    return reference.hash === candidate.hash &&
-      reference.canonical.length === candidate.canonical.length &&
-      reference.canonical.every((chunk, index) => chunk === candidate.canonical?.[index])
-      ? "match"
-      : "mismatch";
-  }
-  let a: readonly Row[] | undefined = reference.dump;
-  const b = candidate.dump;
-  if (query.id === "agg_numeric_sum" || query.id === "S_q10")
-    a = await numericReference(postgres(), query.id, reference, variant === "legacy");
-  if (
-    a === undefined ||
-    b === undefined ||
-    a.length !== reference.rows ||
-    b.length !== candidate.rows
-  )
-    return "mismatch-unverifiable";
-
-  // The catalogue contains only nonnegative reductions/interpolations except the two joins
-  // over signed f01/f02 and running/moving windows. Keep tolerance out of exact-input cells.
-  const floats = schema.map(
-    ([name, type]) => type === f && query.approximate?.includes(name) === true,
-  );
-  let approximate = false;
-  const aligned = (left: readonly Row[], right: readonly Row[]) =>
-    left.every((row, r) => {
-      const other = right[r];
-      return (
-        row.length === schema.length &&
-        other?.length === schema.length &&
-        row.every((v, c) => {
-          const w = other[c];
-          if (w === undefined) return false;
-          if (exactValue(v) === exactValue(w)) return true;
-          if (!floats[c]) return false;
-          const x = typeof v === "number" ? v : Number(exactValue(v).replace(/^n:/, ""));
-          const y = typeof w === "number" ? w : Number(exactValue(w).replace(/^n:/, ""));
-          const agree =
-            Number.isFinite(x) &&
-            Number.isFinite(y) &&
-            Math.abs(x - y) <= Math.max(1e-6, 1e-9 * Math.max(Math.abs(x), Math.abs(y)));
-          approximate ||= agree;
-          return agree;
-        })
-      );
-    });
-  if (!query.ordered)
-    return aligned(sorted(a), sorted(b)) ? (approximate ? "tolerance" : "match") : "mismatch";
-  const order =
-    query.sql
-      .slice(query.sql.lastIndexOf(" ORDER BY ") + 10)
-      .split(" LIMIT ")[0]
-      ?.split(",") ?? [];
+  const ordered = query.ordered === true;
+  const order = ordered
+    ? (query.sql
+        .slice(query.sql.lastIndexOf(" ORDER BY ") + 10)
+        .split(" LIMIT ")[0]
+        ?.split(",") ?? [])
+    : [];
   const keys = order.map((term) => {
     const [name, direction, extra] = term.trim().split(/\s+/);
     const field = name?.split(".").at(-1);
@@ -456,7 +641,8 @@ export async function compareAnalytics(
         : -1;
     return { column, desc: direction === "DESC" };
   });
-  if (keys.length === 0 || keys.some((key) => key.column < 0)) return "mismatch-unverifiable";
+  if (ordered && (keys.length === 0 || keys.some((key) => key.column < 0)))
+    return "mismatch-unverifiable";
   const keyCompare = (x: Row, y: Row) => {
     for (const { column, desc } of keys) {
       const left = x[column],
@@ -467,34 +653,42 @@ export async function compareAnalytics(
     }
     return 0;
   };
-  const monotone = (rows: readonly Row[]) =>
-    rows.every((row, index) => {
-      const previous = rows[index - 1];
-      return previous === undefined || keyCompare(previous, row) <= 0;
-    });
-  if (!monotone(a) || !monotone(b)) return "mismatch";
-  if (query.tieKey === undefined)
-    return aligned(a, b) ? (approximate ? "tolerance" : "match") : "mismatch";
-  let permuted = false;
-  for (let start = 0; start < a.length;) {
-    const leftKey = a[start],
-      rightKey = b[start];
-    if (leftKey === undefined || rightKey === undefined) return "mismatch";
-    let end = start + 1;
-    while (end < a.length && keyCompare(leftKey, a[end] ?? []) === 0) {
-      if (keyCompare(rightKey, b[end] ?? []) !== 0) return "mismatch";
-      end++;
+  try {
+    const float = variant === "legacy" ? undefined : floatCompanion(query);
+    if (float !== undefined)
+      return compareFloat(reference, candidate, cell, schema, float, keyCompare, keys[0]?.column);
+    let left = answerRows(reference, ordered);
+    const right = answerRows(candidate, ordered);
+    if (query.id === "agg_numeric_sum" || query.id === "S_q10") {
+      const dump = await numericReference(postgres(), query.id, reference, variant === "legacy");
+      if (dump === undefined) return "mismatch-unverifiable";
+      left = answerRows({ dump }, ordered);
     }
-    if (end < b.length && keyCompare(rightKey, b[end] ?? []) === 0) return "mismatch";
-    const left = a.slice(start, end),
-      right = b.slice(start, end);
-    if (!aligned(left, right)) {
-      if (!aligned(sorted(left), sorted(right))) return "mismatch";
-      permuted = true;
+    let count = 0;
+    let previous: string[] | undefined;
+    let previousFrame: string | undefined;
+    for (const row of left) {
+      const other = right.next();
+      if (row.length !== schema.length || (!other.done && other.value.length !== schema.length))
+        return "mismatch-unverifiable";
+      if (other.done || row.some((value, column) => value !== other.value[column]))
+        return "mismatch";
+      if (ordered) {
+        if (previous !== undefined && keyCompare(previous, row) > 0) return "mismatch";
+        previous = row;
+      } else {
+        const frame = JSON.stringify(row);
+        if (previousFrame !== undefined && previousFrame > frame) return "mismatch-unverifiable";
+        previousFrame = frame;
+      }
+      count++;
     }
-    start = end;
+    return count === reference.rows && right.next().done ? "match" : "mismatch-unverifiable";
+  } catch (error) {
+    if (error instanceof WrongResult || error instanceof SyntaxError)
+      return "mismatch-unverifiable";
+    throw error;
   }
-  return permuted ? "ties" : approximate ? "tolerance" : "match";
 }
 
 export interface WideShape {
@@ -503,6 +697,23 @@ export interface WideShape {
 }
 
 type WideVerifierEngine = "next" | "duckdb" | "untyped";
+
+/** An unordered LIMIT asks for any distinct subset, not necessarily the same subset twice. */
+export function generatedSubsetLimit(query: Pick<AnalyticsQuery, "id" | "sql" | "check">): number {
+  const declared = WIDE_QUERIES.find(({ id }) => id === query.id);
+  const limit = Number(/\bLIMIT\s+(\d+)\s*$/i.exec(query.sql)?.[1]);
+  const expected = Number(/\bLIMIT\s+(\d+)\s*$/i.exec(declared?.sql ?? "")?.[1]);
+  if (
+    query.check !== "generated" ||
+    declared?.check !== query.check ||
+    /\bORDER\s+BY\b/i.test(query.sql) ||
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    limit !== expected
+  )
+    throw new WrongResult(`${query.id}: generated subset requires its declared unordered LIMIT`);
+  return limit;
+}
 
 export function generatedRowMismatch(
   result: ResultView,
@@ -588,15 +799,21 @@ export async function consumeWideExport(
   batches: AsyncIterable<ResultView>,
   wide?: WideShape,
   engine: WideVerifierEngine = "untyped",
-): Promise<number> {
+): Promise<{ rows: number; verificationMs: number }> {
+  const started = performance.now();
   const verifier = wide === undefined ? undefined : wideVerification(wide, engine);
+  let verificationMs = verifier === undefined ? 0 : performance.now() - started;
   let rows = 0;
   for await (const batch of batches) {
-    const wrong = verifier?.add(batch);
-    if (wrong !== undefined) throw new WrongResult(wrong);
+    if (verifier !== undefined) {
+      const start = performance.now();
+      const wrong = verifier.add(batch);
+      verificationMs += performance.now() - start;
+      if (wrong !== undefined) throw new WrongResult(wrong);
+    }
     rows += batch.rows;
   }
   if (wide !== undefined && rows !== wide.rows)
     throw new WrongResult(`expected ${String(wide.rows)} exported rows, got ${String(rows)}`);
-  return rows;
+  return { rows, verificationMs };
 }

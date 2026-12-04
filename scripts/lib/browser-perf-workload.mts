@@ -89,7 +89,7 @@ export function requireMeasuredCalibration(
     observation.referenceOutcome?.ok !== true ||
     observation.minnow.timing === undefined ||
     observation.referenceOutcome.timing === undefined ||
-    !["match", "tolerance", "ties"].includes(observation.minnow.check ?? "")
+    observation.minnow.check !== "match"
   )
     throw new Error(
       "S_q7 recalibration requires successful, result-verified measurements from both engines",

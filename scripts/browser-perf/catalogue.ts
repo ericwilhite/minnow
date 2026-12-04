@@ -84,17 +84,16 @@ export interface AnalyticsQuery {
   readonly sql: string;
   /** SQLite dialect override. */
   readonly sqlite?: string;
-  /** Results have an ORDER BY. Only an explicitly named key can admit tied permutations. */
+  /** Results have a top-level ORDER BY and compare as a sequence. */
   readonly ordered?: boolean;
-  readonly tieKey?: string;
-  /** `export` drains the cursor, then independently verifies every streamed value. */
+  /** `export` drains the cursor and verifies every streamed value. */
   readonly kind?: "export";
   /**
    * `generated`: the unordered first page can contain any distinct 100 rows. Check the exact
    * schema and each returned row against the generator for its `id`. Wide datasets only.
    */
   readonly check?: "generated";
-  /** Float reductions and interpolations whose evaluation order may change rounding. */
+  /** DOUBLE columns in the frozen 0.x reply, which has limited type metadata. */
   readonly approximate?: readonly string[];
 }
 
@@ -322,7 +321,6 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     id: "S_q3",
     family: "star",
     ordered: true,
-    tieKey: "revenue",
     sql: "SELECT status, COUNT(*) AS orders, SUM(total) AS revenue, AVG(total) AS avg_order FROM orders GROUP BY status ORDER BY revenue DESC",
   },
   {
@@ -335,7 +333,6 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     id: "S_q5",
     family: "star",
     ordered: true,
-    tieKey: "net_revenue",
     approximate: ["net_revenue"], // Price times discount is not necessarily a binary fraction.
     sql: "SELECT p.category, SUM(i.quantity * i.unit_price * (1 - i.discount_pct)) AS net_revenue FROM order_items i JOIN products p ON p.product_id = i.product_id GROUP BY p.category ORDER BY net_revenue DESC",
   },

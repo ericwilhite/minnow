@@ -1,15 +1,19 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
+import { commerceEntities } from "../apps/site/bench/benchmark.ts";
 import {
+  ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
   sqlFor,
+  STAR_TABLES,
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
+import { DATASET_COUNTS } from "./browser-perf/dataset-counts.ts";
 import { canonicalValue, digestResult } from "./browser-perf/page/canonical.ts";
 import { nextResultView } from "./browser-perf/page/next-engine.ts";
-import { wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
+import { dimensionTables, wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
 import {
   browserPerfProfile,
   calibrate,
@@ -26,7 +30,9 @@ import {
   compareAnalytics,
   consumeWideExport,
   generatedRowMismatch,
+  generatedSubsetLimit,
 } from "./lib/browser-perf-comparison.mts";
+import { floatBound, floatCompanion } from "./lib/browser-perf-float.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import { classifyFailure, summarize } from "./lib/browser-perf-results.mts";
 
@@ -116,6 +122,175 @@ describe("browser lane result checks", () => {
     dump,
   });
 
+  it.each([["--only"], ["--measure-margin=true", "--update"]])(
+    "rejects a malformed CLI selection %j",
+    (...args) => {
+      expect(() => laneOptions(["--minnow=next-idb", "--scale=W50K", ...args])).toThrow(
+        /Invalid option form/,
+      );
+    },
+  );
+
+  it("rejects a change to the singleton SUM rather than budgeting a rounding error", async () => {
+    const q = cell("W50K/agg_highcard_text");
+    const key = "s:row-36522";
+    const row = [key, "n:1e0", 999.99];
+    const reference = {
+      ...evidence(["h00", "n", "s"], ["varchar", "bigint", "double"], [row]),
+      companion: evidence(
+        ["h00", "n0", "s0"],
+        ["varchar", "bigint", "double"],
+        [[key, "n:1e0", 999.99]],
+      ),
+    };
+    const candidate = { ...reference, types: ["text", "bigint", "double precision"] };
+    await expect(compareAnalytics(q, reference, candidate, "next-idb", noPg)).resolves.toBe(
+      "match",
+    );
+    await expect(
+      compareAnalytics(
+        q,
+        reference,
+        { ...candidate, dump: [[...row.slice(0, 2), 999.9900005000001]] },
+        "next-idb",
+        noPg,
+      ),
+    ).resolves.toBe("mismatch");
+  });
+
+  it("checks all float samples and rejects a dropped join row or off-by-one companion", async () => {
+    const q = cell("W50K/join_fact_fact_text");
+    const row = ["n:5e4", 25133604022.985897];
+    const companion = evidence(["n0", "s0"], ["bigint", "double"], [["n:5e4", 25133604023]]);
+    const duck = {
+      ...evidence(["n", "s"], ["bigint", "double"], [row]),
+      companion,
+      sampleDumps: [[row], [row]],
+    };
+    const got = ["n:5e4", 25133604022.986126];
+    const minnow = { ...duck, types: ["bigint", "double precision"], sampleDumps: [[got], [got]] };
+    const check = (answer: typeof minnow) => compareAnalytics(q, duck, answer, "next-idb", noPg);
+    await expect(check(minnow)).resolves.toBe("match");
+    await expect(
+      check({ ...minnow, sampleDumps: [[got], [["n:49999e0", 25133603522.986126]]] }),
+    ).resolves.toBe("mismatch");
+    await expect(
+      check({ ...minnow, companion: { ...companion, dump: [["n:50001e0", 25133604023]] } }),
+    ).resolves.toBe("mismatch-unverifiable");
+  });
+
+  it("rejects a running sum shifted by one row", async () => {
+    const q = cell("W50K/win_running_sum");
+    // One partition, operands 2, 5, 11. Prefixes are 2, 7, 18, not 0, 2, 7.
+    const companion = evidence(
+      ["id", "n", "s"],
+      ["bigint", "bigint", "double"],
+      [
+        ["n:-1e0", "n:3e0", 27],
+        ["n:1e0", "n:1e0", 2],
+        ["n:2e0", "n:2e0", 7],
+        ["n:3e0", "n:3e0", 18],
+      ],
+    );
+    const duck = {
+      ...evidence(["n", "total", "mx"], ["bigint", "double", "double"], [["n:3e0", 27, 18]]),
+      companion,
+    };
+    const minnow = { ...duck, types: ["bigint", "double precision", "double precision"] };
+    await expect(compareAnalytics(q, duck, minnow, "next-idb", noPg)).resolves.toBe("match");
+    await expect(
+      compareAnalytics(q, duck, { ...minnow, dump: [["n:3e0", 9, 7]] }, "next-idb", noPg),
+    ).resolves.toBe("mismatch");
+  });
+
+  it("applies the float bound only to a declared aggregate and uses zero for a singleton", () => {
+    const q = cell("S01/S_fact_fact").query;
+    expect(floatBound(1, 1, true)).toBe(0);
+    expect(floatBound(1, 1)).toBe(0);
+    expect(floatBound(2, 2)).toBeCloseTo(2 ** -51, 28);
+    for (const sql of [
+      q.sql.replace("i.unit_price)", "i.unit_price ORDER BY i.item_id)"),
+      q.sql.replace("SUM(i.quantity * i.unit_price)", "SUM(i.quantity)"),
+      q.sql.replace("SUM(i.quantity * i.unit_price)", "MAX(i.quantity * i.unit_price)"),
+    ]) {
+      expect(() => floatCompanion({ ...q, sql })).toThrow(
+        /missing declared unordered float8 aggregate/,
+      );
+    }
+    expect(floatCompanion(cell("W50K/win_median_pct").query)).toBeUndefined();
+  });
+
+  it.each([2_000, 2_001])(
+    "rejects matching descending results for ASC at %i rows",
+    async (rows) => {
+      const q = cell("W50K/sort_full_text");
+      const digest = await digestResult(
+        {
+          rows,
+          columns: 2,
+          names: ["id", "h01"],
+          sqlType: (c) => (c === 0 ? "bigint" : "varchar"),
+          get: (r, c) => (c === 0 ? rows - r : "same"),
+        },
+        true,
+      );
+      const reference = {
+        ...digest,
+        hash:
+          digest.hash ??
+          createHash("sha256")
+            .update(digest.canonical?.join("") ?? "")
+            .digest("hex"),
+      };
+      await expect(
+        compareAnalytics(
+          q,
+          reference,
+          { ...reference, types: ["bigint", "text"] },
+          "next-idb",
+          noPg,
+        ),
+      ).resolves.toBe("mismatch");
+    },
+  );
+
+  it("rejects identical large arrays with missing columns", async () => {
+    const q = cell("W50K/sort_full_text");
+    const chunk = "[]\n".repeat(2_001);
+    const reference = {
+      rows: 2_001,
+      columns: 2,
+      names: ["id", "h01"],
+      types: ["bigint", "varchar"],
+      canonical: [chunk],
+      hash: createHash("sha256").update(chunk).digest("hex"),
+    };
+    await expect(
+      compareAnalytics(q, reference, { ...reference, types: ["bigint", "text"] }, "next-idb", noPg),
+    ).resolves.toBe("mismatch-unverifiable");
+  });
+
+  it("distinguishes DuckDB HUGEINT from a DECIMAL carried by identical Arrow metadata", async () => {
+    const q = cell("S01/S_m2m");
+    const reference = evidence(
+      ["supplier_id", "n", "units"],
+      ["integer", "bigint", "hugeint"],
+      [["n:7e0", "n:3e0", "n:12e0"]],
+    );
+    const candidate = { ...reference, types: ["integer", "bigint", "bigint"] };
+    const actual = await Promise.all([
+      compareAnalytics(q, reference, candidate, "next-idb", noPg),
+      compareAnalytics(
+        q,
+        { ...reference, types: ["integer", "bigint", "decimal(38,0)"] },
+        candidate,
+        "next-idb",
+        noPg,
+      ),
+    ]);
+    expect(actual).toEqual(["match", "mismatch"]);
+  });
+
   it("rejects a narrower SQL integer even when every value fits", async () => {
     const q = cell("S01/S_q6");
     const ref = evidence(["customer_id", "orders"], ["integer", "bigint"], [["n:14e0", "n:5e0"]]);
@@ -178,7 +353,7 @@ describe("browser lane result checks", () => {
     const duck =
       "varchar varchar varchar bigint h h h h h double double double double double double double integer integer double double double bigint varchar timestamp"
         .split(" ")
-        .map((type) => (type === "h" ? "decimal(38,0)" : type));
+        .map((type) => (type === "h" ? "hugeint" : type));
     const row = [
       "s:a",
       "s:b",
@@ -207,11 +382,10 @@ describe("browser lane result checks", () => {
     ];
     const reference = evidence(names, duck, [row]);
     const legacy = [...row];
-    legacy[9] = 100.0000000001;
     legacy[14] = "n:1151e-2";
     await expect(
       compareAnalytics(q, reference, evidence(names, [], [legacy]), "legacy", noPg),
-    ).resolves.toBe("tolerance");
+    ).resolves.toBe("match");
     legacy[14] = "n:1152e-2";
     await expect(
       compareAnalytics(q, reference, evidence(names, [], [legacy]), "legacy", noPg),
@@ -296,7 +470,7 @@ describe("browser lane result checks", () => {
           ["varchar", "bigint", "bigint", "double"],
           [["s:Hardware", items, "n:1e3", rate]],
         );
-      const reference = result(adjacent);
+      const reference = result(nearest);
       await expect(
         compareAnalytics(q, reference, result(nearest), "legacy", () => pg),
       ).resolves.toBe("match");
@@ -306,20 +480,52 @@ describe("browser lane result checks", () => {
       await expect(
         compareAnalytics(q, reference, result(nearest, "n:6001e0"), "legacy", () => pg),
       ).resolves.toBe("mismatch");
+      await expect(
+        compareAnalytics(q, result(adjacent), result(nearest), "legacy", () => pg),
+      ).resolves.toBe("mismatch-unverifiable");
     } finally {
       await pg.close();
     }
   });
 
-  it("allows float reduction noise, but not a one-unit change in the W5M integer numerator", async () => {
+  it("checks the exact NUMERIC AVG and rejects a DuckDB AVG two binary64 steps away", async () => {
+    const pg = new PGlite();
+    try {
+      const q = cell("W50K/agg_numeric_sum");
+      const exact = "n:-78313042e-7";
+      const sums = [
+        "n:24875978632e-2",
+        "n:2498242488105e-2",
+        "n:25027912668e-2",
+        "n:2504482626967e-2",
+      ];
+      const names = ["s0", "s1", "s2", "s3", "a4"];
+      const minnow = evidence(names, Array<string>(5).fill("numeric"), [[...sums, exact]]);
+      const duck = (avg: number) => ({
+        ...evidence(names, [...Array<string>(4).fill("decimal(38,2)"), "double"], [[...sums, avg]]),
+        numericAverageInputs: ["-391565.21", "50000"] as const,
+      });
+      const check = (avg: number) => compareAnalytics(q, duck(avg), minnow, "next-idb", () => pg);
+      await expect(check(-7.8313042)).resolves.toBe("match");
+      await expect(check(-7.831304200000001)).resolves.toBe("match");
+      await expect(check(-7.831304200000002)).resolves.toBe("mismatch-unverifiable");
+    } finally {
+      await pg.close();
+    }
+  });
+
+  it("bounds the declared W5M float SUM but still rejects a one-unit change in the integer numerator", async () => {
     const q = cell("W5M/scan_proj3_agg");
     const count = 2_500_364;
     const sum = 11_252_440;
-    const reference = evidence(
-      ["n", "s", "a"],
-      ["bigint", "double", "double"],
-      [["n:2500364e0", 15.11, sum / count]],
-    );
+    const reference = {
+      ...evidence(
+        ["n", "s", "a"],
+        ["bigint", "double", "double"],
+        [["n:2500364e0", 15.11, sum / count]],
+      ),
+      companion: evidence(["n0", "s0"], ["bigint", "double"], [["n:2500364e0", 20]]),
+    };
     const check = (s: number, a: number) =>
       compareAnalytics(
         q,
@@ -332,21 +538,34 @@ describe("browser lane result checks", () => {
         "next-opfs",
         noPg,
       );
-    await expect(check(15.1100000001, sum / count)).resolves.toBe("tolerance");
-    await expect(check(15.1100000001, (sum + 1) / count)).resolves.toBe("mismatch");
+    await expect(check(15.11, sum / count)).resolves.toBe("match");
+    await expect(check(15.1100000001, sum / count)).resolves.toBe("match");
+    await expect(check(15.110001, sum / count)).resolves.toBe("mismatch");
+    await expect(check(15.11, (sum + 1) / count)).resolves.toBe("mismatch");
   });
 
-  it("requires monotone DESC keys even with approximate outputs and allows exact ties only", async () => {
+  it("requires comparable floating results in descending order", async () => {
     const q = cell("S01/S_q5");
-    const reference = evidence(
-      ["category", "net_revenue"],
-      ["varchar", "double"],
-      [
-        ["s:p", 4],
-        ["s:q", 4],
-        ["s:z", 3],
-      ],
-    );
+    const reference = {
+      ...evidence(
+        ["category", "net_revenue"],
+        ["varchar", "double"],
+        [
+          ["s:p", 4],
+          ["s:q", 4],
+          ["s:z", 3],
+        ],
+      ),
+      companion: evidence(
+        ["category", "n0", "s0"],
+        ["varchar", "bigint", "double"],
+        [
+          ["s:p", "n:1e0", 4],
+          ["s:q", "n:1e0", 4],
+          ["s:z", "n:1e0", 3],
+        ],
+      ),
+    };
     const check = (dump: typeof reference.dump) =>
       compareAnalytics(
         q,
@@ -361,18 +580,11 @@ describe("browser lane result checks", () => {
       );
     await expect(
       check([
-        ["s:q", 4],
-        ["s:p", 4],
-        ["s:z", 3],
-      ]),
-    ).resolves.toBe("ties");
-    await expect(
-      check([
         ["s:p", 4.000000001],
         ["s:q", 4.000000001],
         ["s:z", 3],
       ]),
-    ).resolves.toBe("tolerance");
+    ).resolves.toBe("mismatch");
     await expect(
       check([
         ["s:p", 4.000000001],
@@ -394,6 +606,41 @@ describe("browser lane result checks", () => {
         ["s:p", 4],
       ]),
     ).resolves.toBe("mismatch");
+  });
+
+  it("lets equal-bound groups exchange places at a float top-k cut but not a lower group", async () => {
+    const original = cell("W50K/agg_highcard_text");
+    const q = {
+      ...original,
+      query: { ...original.query, sql: original.query.sql.replace("LIMIT 100", "LIMIT 1") },
+    };
+    const companion = evidence(
+      ["h00", "n0", "s0"],
+      ["varchar", "bigint", "double"],
+      [
+        ["s:a", "n:2e0", 2],
+        ["s:b", "n:2e0", 2],
+        ["s:c", "n:2e0", 1],
+      ],
+    );
+    const duck = {
+      ...evidence(["h00", "n", "s"], ["varchar", "bigint", "double"], [["s:a", "n:2e0", 2]]),
+      companion,
+    };
+    const check = (key: string, value: number) =>
+      compareAnalytics(
+        q,
+        duck,
+        {
+          ...duck,
+          types: ["text", "bigint", "double precision"],
+          dump: [[key, "n:2e0", value]],
+        },
+        "next-idb",
+        noPg,
+      );
+    await expect(check("s:b", 2 - 2 ** -52)).resolves.toBe("match");
+    await expect(check("s:c", 1)).resolves.toBe("mismatch");
   });
 
   it("canonicalizes each engine's representation of the same value", async () => {
@@ -502,6 +749,21 @@ describe("generated-row check", () => {
     expect(generatedRowMismatch(view([duck]), 200, 1000, 1)).toBeUndefined();
   });
 
+  it("checks only the declared unordered LIMIT as a subset", () => {
+    const query = WIDE_QUERIES.find(({ id }) => id === "scan_first_page");
+    if (query === undefined) throw new Error("missing first-page workload");
+    expect(generatedSubsetLimit(query)).toBe(100);
+    expect(() =>
+      generatedSubsetLimit({ ...query, sql: query.sql.replace("LIMIT", "ORDER BY id LIMIT") }),
+    ).toThrow(/declared unordered LIMIT/);
+    expect(() =>
+      generatedSubsetLimit({ ...query, sql: query.sql.replace(" LIMIT 100", "") }),
+    ).toThrow(/declared unordered LIMIT/);
+    expect(() => generatedSubsetLimit({ ...query, id: "sort_full_text" })).toThrow(
+      /declared unordered LIMIT/,
+    );
+  });
+
   it("rejects a changed value, a repeated row and an id outside the table", () => {
     const changed = row(42);
     changed[names.indexOf("n03")] = "0.01";
@@ -510,7 +772,9 @@ describe("generated-row check", () => {
     const outside = row(5);
     outside[0] = 1001;
     expect(generatedRowMismatch(view([outside]), 200, 1000, 1)).toBe("row 0: id 1001");
-    expect(generatedRowMismatch(view([row(3)]), 200, 1000)).toBe("expected 100 rows, got 1");
+    const good = Array.from({ length: 100 }, (_, i) => row(i + 1));
+    expect(generatedRowMismatch(view(good), 200, 1000)).toBeUndefined();
+    expect(generatedRowMismatch(view(good.slice(1)), 200, 1000)).toBe("expected 100 rows, got 99");
     const shifted = row(42);
     shifted[1] = Number(shifted[1]) + 1;
     expect(generatedRowMismatch(view([shifted]), 200, 1000, 1)).toMatch(/^id 42 ts:/);
@@ -526,7 +790,7 @@ describe("generated-row check", () => {
       yield view([one]);
       yield view([second]);
     }
-    await expect(consumeWideExport(stream(two), width)).resolves.toBe(2);
+    await expect(consumeWideExport(stream(two), width)).resolves.toMatchObject({ rows: 2 });
     await expect(consumeWideExport(stream(one), width)).rejects.toThrow("id 1 twice");
     await expect(
       consumeWideExport(stream([...two.slice(0, -1), "changed"]), width),
@@ -535,6 +799,26 @@ describe("generated-row check", () => {
 });
 
 describe("browser lane datasets", () => {
+  it("covers every table at every configured scale in the independent manifest", () => {
+    expect(Object.keys(DATASET_COUNTS).sort()).toEqual(
+      ANALYTICS_DATASETS.map(({ id }) => id).sort(),
+    );
+    for (const dataset of ANALYTICS_DATASETS) {
+      const population =
+        dataset.kind === "W"
+          ? {
+              events_wide: dataset.rows,
+              ...Object.fromEntries(dimensionTables().map(({ name, rows }) => [name, rows.length])),
+            }
+          : Object.fromEntries(
+              commerceEntities
+                .filter(({ name }) => STAR_TABLES.includes(name))
+                .map(({ name, rows }) => [name, rows(dataset.scale)]),
+            );
+      expect(DATASET_COUNTS[dataset.id], dataset.id).toEqual(population);
+    }
+  });
+
   it("generates the same values on every call", () => {
     const spec = wideSpec(200);
     expect(spec).toHaveLength(200);
@@ -585,6 +869,15 @@ describe("browser lane baseline", () => {
       "linux-x64-chromium151-ci",
     );
     expect(() => browserPerfProfile("nightly")).toThrow();
+  });
+
+  it("cannot calibrate an overflowed ratio or threshold", () => {
+    expect(() => calibrate(observation(Number.MAX_VALUE, 1e-6))).toThrow(
+      /ratio must be a positive finite number/,
+    );
+    expect(() => calibrate(observation(Number.MAX_VALUE * 0.75, 1))).toThrow(
+      /threshold must be a positive finite number/,
+    );
   });
 
   it("calibrates a ratio with bounded headroom, and a known failure with its class", () => {
@@ -709,7 +1002,7 @@ describe("lane options", () => {
   it("refuses an --only that names no cell, which would otherwise select every cell", () => {
     // A `cells=","` dispatch reaches the driver as `--update --only=,`.
     for (const only of [",", ",,,", ""])
-      expect(() => laneOptions(["--update", `--only=${only}`])).toThrow("--only names no cell");
+      expect(() => laneOptions(["--update", `--only=${only}`])).toThrow(/--only/);
     expect(laneOptions(["--update"]).only).toEqual([]);
   });
 

@@ -59,7 +59,7 @@ export function canonicalValue(value: unknown, kind?: ValueKind): string {
   return String(comparableValue(value, kind));
 }
 
-/** Only typed floats leave a JS number in the dump, so no exact value can take the tolerance path. */
+/** Only typed floats leave a JS number in the diagnostic dump. */
 export function comparableValue(value: unknown, kind?: ValueKind): number | string {
   if (value === null) return "null";
   if (

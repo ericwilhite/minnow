@@ -149,11 +149,14 @@ const operations: Record<string, (request: Request) => unknown> = {
         }
         return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
       }
+      const started = performance.now();
       const validator = wide === undefined ? undefined : wideVerification(wide);
+      let verificationMs = validator === undefined ? 0 : performance.now() - started;
       let rows = 0;
       while (prepared.step()) {
         rows++;
         if (validator !== undefined) {
+          const start = performance.now();
           const values = prepared.get([]);
           const wrong = validator.add({
             names,
@@ -161,11 +164,12 @@ const operations: Record<string, (request: Request) => unknown> = {
             rows: 1,
             get: (_, c) => values[c],
           });
+          verificationMs += performance.now() - start;
           if (wrong !== undefined) return { rows, wrong };
         }
       }
       return wide === undefined || rows === wide.rows
-        ? { rows }
+        ? { rows, verificationMs }
         : { rows, wrong: `expected ${String(wide.rows)} exported rows` };
     } finally {
       prepared.finalize();

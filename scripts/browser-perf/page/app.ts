@@ -38,6 +38,7 @@ import { boolVector, float64Vector, int32Vector, table, utf8Vector } from "./arr
 import {
   decimalText,
   digestResult,
+  exactValue,
   WrongResult,
   type ResultView,
   type ValueKind,
@@ -45,6 +46,7 @@ import {
 import {
   consumeWideExport,
   generatedRowMismatch,
+  generatedSubsetLimit,
   type WideShape,
 } from "../../lib/browser-perf-comparison.mts";
 import {
@@ -75,7 +77,8 @@ export interface Engine {
   readonly config: Record<string, unknown>;
   exec(sql: string): Promise<void>;
   query(sql: string): Promise<ResultView>;
-  exportAll(sql: string, verify?: WideShape): Promise<{ rows: number; check?: string }>;
+  describe?(sql: string): Promise<readonly string[]>;
+  exportAll(sql: string, verify?: WideShape): Promise<{ rows: number; verificationMs?: number }>;
   /** One parameterized write statement through connection `connection`. */
   write(sql: string, params: Params, connection?: number): Promise<void>;
   /** One parameterized read; returns its row count. */
@@ -93,6 +96,7 @@ export interface Engine {
 let current: Engine | undefined;
 let workerFault: string | undefined;
 let canonicalChunks: string[] = [];
+let coldAnswer: { sql: string; frames: readonly string[]; shape: string } | undefined;
 
 function watchWorker(worker: Worker): void {
   worker.addEventListener("error", (event) => {
@@ -113,6 +117,9 @@ function failureOf(error: unknown): PageFailure {
       name: error.name === "Error" ? error.constructor.name : error.name,
       message: error.message.slice(0, 2000),
       timeout: error instanceof DeadlineError,
+      ...(MINNOW_VARIANT !== "legacy" && error instanceof DeadlineError
+        ? ({ infrastructure: true } as const)
+        : {}),
     };
   }
   return { name: typeof error, message: String(error).slice(0, 2000), timeout: false };
@@ -259,7 +266,7 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
         for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false }))
           yield view(page);
       };
-      return { rows: await consumeWideExport(batches(), wide) };
+      return consumeWideExport(batches(), wide);
     },
     async write(sql, params, connection) {
       await pick(connection).execute(sql, params);
@@ -428,6 +435,11 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
     async query(sql) {
       return view(await connection.query(sql), legacyTiming);
     },
+    async describe(sql) {
+      // Arrow Decimal128(38,0) represents two different DuckDB SQL types.
+      const types = (await connection.query(`DESCRIBE ${sql}`)).getChild("column_type");
+      return Array.from(types ?? [], (type: unknown) => String(type).toLowerCase());
+    },
     async exportAll(sql, wide) {
       if (legacyTiming && wide === undefined) {
         let rows = 0;
@@ -447,7 +459,7 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       const batches = async function* () {
         for await (const batch of await connection.send(sql)) yield view(batch);
       };
-      return { rows: await consumeWideExport(batches(), wide, "duckdb") };
+      return consumeWideExport(batches(), wide, "duckdb");
     },
     async write(sql, params) {
       const statement = await connection.prepare(sql);
@@ -550,7 +562,7 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
         sql,
         wide,
         legacyTiming: MINNOW_VARIANT === "legacy" && wide === undefined,
-      })) as { rows: number; check?: string; wrong?: string };
+      })) as { rows: number; verificationMs?: number; wrong?: string };
       if (result.wrong !== undefined) throw new WrongResult(result.wrong);
       return result;
     },
@@ -1131,6 +1143,7 @@ async function close(): Promise<boolean> {
   const engineToClose = current;
   current = undefined;
   canonicalChunks = [];
+  coldAnswer = undefined;
   minnowPrimary = undefined;
   duckdbPrimary = undefined;
   if (engineToClose !== undefined) await engineToClose.close();
@@ -1142,26 +1155,34 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
   return guarded(async () => {
     const target = engine();
     const times: number[] = [];
+    const sampleRows: number[] = [];
+    const sampleDumps: NonNullable<QueryResult["sampleDumps"]> = [];
+    const all = request.sampleEvidence !== undefined;
+    const subset = request.check === "generated" ? generatedSubsetLimit(request) : undefined;
+    if (request.sampleEvidence === "cold") coldAnswer = undefined;
+    if (request.sampleEvidence === "warm" && coldAnswer?.sql !== request.sql)
+      throw new WrongResult("missing cold worker answer");
     let summary: Omit<QueryResult, "times"> = {};
     for (let rep = 0; rep < request.reps; rep++) {
+      const check = all || (rep === 0 && request.digest);
+      let frames: readonly string[] | undefined;
+      let answer: Omit<QueryResult, "times"> = {};
       const started = performance.now();
       if (request.kind === "export") {
-        const wide = request.digest ? request.wide : undefined;
-        if (request.digest && wide === undefined)
-          throw new Error("An export check needs its table");
-        const { rows } = await deadline(
+        const wide = check ? request.wide : undefined;
+        if (check && wide === undefined) throw new Error("An export check needs its table");
+        const { rows, verificationMs = 0 } = await deadline(
           target.exportAll(request.sql, wide),
           request.timeoutMs,
           target,
         );
-        times.push(performance.now() - started);
-        if (rep === 0 && wide !== undefined)
-          summary = { rows, columns: wide.columns, verified: "export" };
+        times.push(performance.now() - started - verificationMs);
+        if (wide !== undefined) answer = { rows, columns: wide.columns, verified: "export" };
       } else {
         const result = await deadline(target.query(request.sql), request.timeoutMs, target);
         times.push(performance.now() - started);
-        if (rep === 0 && request.digest) {
-          if (request.check === "generated") {
+        if (check) {
+          if (subset !== undefined) {
             if (request.wide === undefined) throw new Error("A generated check needs its table");
             const engine =
               target.kind === "duckdb"
@@ -1173,21 +1194,30 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
               result,
               request.wide.columns,
               request.wide.rows,
-              undefined,
+              Math.min(subset, request.wide.rows),
               engine,
             );
             if (wrong !== undefined) throw new WrongResult(wrong);
-            summary = {
+            answer = {
               rows: result.rows,
               columns: result.columns,
               verified: "generated",
             };
           } else {
             const names = result.names;
+            const logical =
+              target.describe !== undefined &&
+              names.some((_, column) => result.sqlType?.(column) === "decimal(38,0)")
+                ? await deadline(target.describe(request.sql), request.timeoutMs, target)
+                : undefined;
             const { canonical, ...digest } = await digestResult(
               {
                 ...result,
                 names,
+                sqlType: (c) => {
+                  const type = result.sqlType?.(c);
+                  return type === "decimal(38,0)" && logical !== undefined ? logical[c] : type;
+                },
                 kind: (c) =>
                   result.kind?.(c) ??
                   (target.kind === "minnow" &&
@@ -1199,10 +1229,20 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
               },
               request.ordered,
             );
-            canonicalChunks = canonical ?? [];
-            summary =
+            if (rep === 0 && !all) canonicalChunks = canonical ?? [];
+            answer =
               canonical === undefined ? digest : { ...digest, canonicalChunks: canonical.length };
-            if (request.numericAverageInputs === true) {
+            if (all) {
+              if (request.keepSamples) {
+                if (digest.dump === undefined)
+                  throw new WrongResult("too many rows for per-sample float comparison");
+                sampleDumps.push(digest.dump);
+              } else {
+                const lines = digest.dump?.map((row) => JSON.stringify(row.map(exactValue)));
+                frames = canonical ?? (request.ordered ? lines : lines?.sort());
+              }
+            }
+            if (rep === 0 && request.numericAverageInputs === true) {
               const inputs = await deadline(
                 target.query("SELECT SUM(n04), COUNT(n04) FROM events_wide"),
                 request.timeoutMs,
@@ -1217,13 +1257,43 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
                 count <= 0n
               )
                 throw new WrongResult("missing exact DuckDB inputs for AVG(n04)");
-              summary = { ...summary, numericAverageInputs: [sum, String(count)] };
+              answer = { ...answer, numericAverageInputs: [sum, String(count)] };
             }
           }
         }
       }
+      if (rep === 0) summary = answer;
+      if (all) {
+        const { rows, columns, names, types, verified } = answer;
+        if (
+          rows === undefined ||
+          (verified === undefined && frames === undefined && !request.keepSamples)
+        )
+          throw new WrongResult(`missing worker answer for sample ${String(rep + 1)}`);
+        // Generated and streamed cells already checked all their values against the independent
+        // answer above. For ordinary queries, compare every decoded frame, never a digest.
+        const shape = JSON.stringify([rows, columns, names, types, verified]);
+        frames ??= [];
+        const expected = (coldAnswer ??= { sql: request.sql, shape, frames });
+        if (
+          shape !== expected.shape ||
+          frames.length !== expected.frames.length ||
+          frames.some((frame, i) => frame !== expected.frames[i])
+        )
+          throw new WrongResult(
+            `worker answer changed at ${request.sampleEvidence} sample ${String(rep + 1)}`,
+          );
+        if (rep === 0 && !request.keepSamples)
+          canonicalChunks = answer.canonicalChunks === undefined ? [] : [...expected.frames];
+        sampleRows.push(rows);
+      }
     }
-    return { times, ...summary };
+    return {
+      times,
+      ...summary,
+      ...(all ? { sampleRows } : {}),
+      ...(request.keepSamples ? { sampleDumps } : {}),
+    };
   });
 }
 

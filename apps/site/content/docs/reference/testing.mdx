@@ -1568,29 +1568,47 @@ npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 r
   scans, wide aggregation, joins, windows and sorts, plus three spill shapes under a 64 MiB and a
   256 MiB cap. W5M and S5 (5M rows) are opt-in.
 
-Analytics latency, renderer CPU and peak RSS exclude result verification. After the samples,
-one additional execution is checked; the timed results are not individually compared. The 0.x
-DuckDB reference keeps its original timed transport and reopens with exact Arrow types for the
-check. The rebuild reference sets spill caps in bytes. Peak renderer RSS is unavailable if the
-process cannot be identified, reset or read, or if Linux no longer reports its high-water mark.
+Rebuild analytics check the actual worker reply for the cold run and every warm run. The timed
+DuckDB connection uses exact Arrow types and sets spill caps in bytes. An untimed replay cannot
+replace a missing reply. The requested number of positive, finite timings must all have checked
+answers. Latency excludes answer comparison; exports subtract in-stream validation time so they
+can check the same stream without keeping all its rows. Rebuild renderer CPU and peak RSS include
+verification. The frozen 0.x workload keeps its original timed transport and checks a separate
+execution. Peak renderer RSS is unavailable if the process cannot be identified, reset or read,
+or if Linux no longer reports its high-water mark.
 
-Checks preserve exact integers, NUMERIC values, timestamps and text. They check the column names,
-order and SQL types (including widths and modifiers) against the expected schema. The frozen 0.x
-client does not expose result SQL types; its names and values are still checked. Only designated
-floating-point output columns allow tolerance for reduction or interpolation rounding. Ordered
-results must agree in order except within groups whose sort keys are exactly equal in both
-results. Large results are compared in full; a matching SHA-256 digest alone cannot pass the
-check. `lookup_point_pk` checks the returned row against the
-reference, including its key. `scan_first_page` has no ORDER BY: it must contain 100 distinct
-valid rows (or the whole table if smaller), each checked against its generated values. The export
-check validates each streamed column and row against the generator and requires every key exactly
-once, without retaining all rows. Missing required setup, reference, or verification evidence
-fails the run. `--update` writes nothing unless every requested cell has the required evidence;
-helper measurements for prerequisites never update unrequested cells.
+The comparison checks names, column count and declared SQL types, including widths and modifiers.
+The frozen 0.x client does not expose result SQL types; its names and values are still checked.
+Values compare exactly unless the query declares a different answer contract. Ordered results
+must be monotone and agree in sequence; unordered results compare as multisets. The policy does not change for large
+results. A matching SHA-256 digest alone cannot pass the check. `lookup_point_pk` checks the full
+row, including its key. `scan_first_page` declares a different answer contract: without an
+`ORDER BY`, any subset of 100 distinct rows (or all rows from a smaller table) is valid. Every
+returned row must match its generated values and schema exactly. The export checks the entire
+stream against the generator and requires every key exactly once.
 
-DuckDB returns DOUBLE for `AVG` of NUMERIC and for the star query's return rate. For these cells
-the untimed check also uses PostgreSQL to compute the exact NUMERIC quotient from the reference's
-exact inputs; the rebuild's NUMERIC result must equal that quotient. `AVG(integer)` in
+Declared `float8` reductions allow only the difference explained by rounding in a different
+[aggregate input order](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES).
+Untimed companion queries on both engines use the same inputs and agree on the count. The check
+uses the larger sum of absolute inputs to set the two-sided recursive-summation bound. An average
+also accounts for its final division; a singleton always has zero allowance. Window reductions
+account for the underlying frame bounds. The companions come from the engines under test and only
+size the bound; they are not independent answer oracles. Group keys, counts, undeclared values and
+SQL types still match exactly. When a declared float result is the primary sort key, groups whose
+keys are within both bounds may occur in either order or exchange places at a tied `LIMIT` cutoff.
+
+On reopen, including cache hits, the lane counts every table against a checked-in manifest for
+that scale. Missing setup, reference measurements or worker answers fail the rebuild run.
+`--update` writes nothing unless every selected cell has the required evidence; prerequisite
+measurements never update unrequested cells. `--measure-margin` never writes a baseline and
+cannot be combined with `--update`. Unknown or malformed options, including bare `--only`, are
+errors.
+
+DuckDB returns DOUBLE for `AVG` of NUMERIC and for the star query's return rate. The rebuild's
+NUMERIC result must equal the PostgreSQL quotient from the exact inputs. DuckDB's NUMERIC AVG
+must be at most one representable binary64 step from that quotient rounded to binary64. The
+return rate checks DuckDB's DOUBLE division exactly.
+`AVG(integer)` in
 `scan_proj3_agg` and `agg_3dims_20aggs` returns DOUBLE on Minnow and DuckDB, unlike PostgreSQL's
 NUMERIC result. Those cells compare the two engines' floating-point results, not PostgreSQL types.
 For `S_q8`, the rebuild must return TIMESTAMP without time zone, as PostgreSQL does when
@@ -1931,19 +1949,20 @@ elsewhere.
 - DuckDB-Wasm is pinned to exactly 1.32.0, the EH single-thread bundle, on an `opfs://`
   database. The 1.33 development builds keep `opfs://` databases in memory without an error, and
   the threaded build cannot open OPFS at all, so neither is used.
-- Analytics results are checked as described above. Up to 2,000 result rows are retained for
-  comparison if hashes differ; a difference that cannot be verified fails the check.
+- Analytics results are checked as described above. Large answers travel in chunks but receive
+  the same complete comparison as small answers.
 - A cell failure is recorded. After any failed Minnow cell the lane reopens the store in a fresh
-  page and counts the table; a store that will not reopen fails the run at once.
+  page and checks its stored counts; a store that will not reopen fails the run at once.
 
 A whole default run takes about an hour on an 8-thread laptop, most of it the first loads.
 
 **Cached datasets.** Loading W1M takes minutes per engine, so loaded databases stay in the
 profile between runs. `datasets.json` in the lane directory keys each copy by the generator
-version (`GENERATOR_VERSION` in `scripts/browser-perf/catalogue.ts`) and the engine's package
-version, and every reuse first reopens the copy and checks its row count. Bump the generator version
-when a generator, schema or load path changes. Delete the lane directory to reclaim the disk
-space; the default scales take several gigabytes, the large ones tens.
+version (`GENERATOR_VERSION` in `scripts/browser-perf/catalogue.ts`) and the engine version.
+Every reuse first reopens the copy and checks every table against the scale's row counts in
+`scripts/browser-perf/dataset-counts.ts`. Bump the generator version when a generator, schema or
+load path changes. Delete the lane directory to reclaim the disk space; the default scales take
+several gigabytes, the large ones tens.
 
 **The baseline.** `packages/core/browser-perf-baseline.json` holds, per runtime profile (OS,
 architecture, Chromium major, and a `-ci` suffix on a CI runner, so a shared runner and a

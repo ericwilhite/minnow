@@ -51,6 +51,7 @@ export interface OpenResult {
 }
 
 export interface QueryRequest {
+  readonly id: string;
   readonly sql: string;
   readonly ordered: boolean;
   readonly kind?: "export";
@@ -62,6 +63,10 @@ export interface QueryRequest {
   readonly reps: number;
   /** Digest the first run's result (outside its timer). */
   readonly digest: boolean;
+  /** Validate all worker replies and retain one full answer. Warm calls also check the cold answer. */
+  readonly sampleEvidence?: "cold" | "warm";
+  /** Keep each full answer for comparison after the two untimed float companions run. */
+  readonly keepSamples?: true;
   /** Capture DuckDB's exact SUM(n04) and COUNT(n04) to verify its floating AVG against NUMERIC. */
   readonly numericAverageInputs?: boolean;
   /** A frozen 0.x result without type metadata that is checked as an exact DOUBLE. */
@@ -71,6 +76,8 @@ export interface QueryRequest {
 
 export interface QueryResult {
   readonly times: number[];
+  /** One row count per fully checked worker reply. The full representative answer accompanies it. */
+  readonly sampleRows?: readonly number[];
   readonly rows?: number;
   readonly columns?: number;
   readonly names?: readonly string[];
@@ -78,6 +85,7 @@ export interface QueryResult {
   readonly types?: import("./page/canonical.ts").ResultDigest["types"];
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
+  readonly sampleDumps?: Array<NonNullable<QueryResult["dump"]>>;
   /** Large verified results are read in chunks by the driver, not in one DevTools message. */
   readonly canonicalChunks?: number;
   readonly verified?: "export" | "generated";

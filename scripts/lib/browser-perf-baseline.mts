@@ -183,6 +183,8 @@ export interface CellObservation {
   readonly workload: string;
   readonly cell: string;
   readonly reference: EngineId;
+  /** Rebuild analytics cannot calibrate an execution that returned no answer. */
+  readonly requireAnswer?: true;
   readonly minnow: EngineOutcome & {
     /** The store would not reopen after this cell failed. */
     readonly reopenFailed?: boolean;
@@ -254,6 +256,7 @@ function missingEvidence({
   minnow,
   referenceOutcome,
   reference,
+  requireAnswer,
 }: CellObservation): string | undefined {
   if (
     minnow.failureStage === "transport" ||
@@ -266,6 +269,8 @@ function missingEvidence({
     minnow.failureStage === "verify"
   )
     return `Minnow did not complete the required ${minnow.failureStage} step`;
+  if (requireAnswer === true && !minnow.ok)
+    return `Minnow did not supply a worker answer (${minnow.failure ?? "unknown failure"})`;
   if (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined)
     return `${reference} did not supply a reference measurement`;
   if (
@@ -292,8 +297,14 @@ export function calibrate(observation: CellObservation): CellBaseline {
     reference,
     workload,
     status: "completes",
-    ratio: significant(ratioRange(minnow.timing, referenceOutcome.timing).typical),
-    threshold: significant(thresholdFor(minnow.timing, referenceOutcome.timing, onceOnly)),
+    ratio: positive(
+      significant(ratioRange(minnow.timing, referenceOutcome.timing).typical),
+      `${observation.cell}.ratio`,
+    ),
+    threshold: positive(
+      significant(thresholdFor(minnow.timing, referenceOutcome.timing, onceOnly)),
+      `${observation.cell}.threshold`,
+    ),
   };
 }
 

@@ -6,7 +6,7 @@ import path from "node:path";
 import { PGlite } from "@electric-sql/pglite";
 import { analyticsCells, analyticsDataset, type AnalyticsCell } from "./browser-perf/catalogue.ts";
 import { wideSpec } from "./browser-perf/page/wide-data.ts";
-import type { QueryRequest } from "./browser-perf/protocol.ts";
+import type { PageFailure, QueryRequest } from "./browser-perf/protocol.ts";
 import { compareAnalytics } from "./lib/browser-perf-comparison.mts";
 import { LaneBrowser } from "./lib/browser-perf-session.mts";
 
@@ -71,7 +71,12 @@ try {
                 : await page.call("loadStar", { scale: 10 }, 120_000);
             assert(load.ok, JSON.stringify(load));
           }
-          const probe = (page: typeof reference, c: AnalyticsCell, sql: string) => {
+          const probe = (
+            page: typeof reference,
+            c: AnalyticsCell,
+            sql: string,
+            options: Partial<QueryRequest> = {},
+          ) => {
             const request: QueryRequest = {
               ...c.query,
               sql,
@@ -80,6 +85,7 @@ try {
               reps: 1,
               digest: true,
               timeoutMs: 60_000,
+              ...options,
             };
             return page.call("runQuery", request, 90_000);
           };
@@ -134,6 +140,47 @@ try {
             );
           };
           if (kind === "W") {
+            const subset = cell("scan_first_page");
+            const timed = { digest: false, sampleEvidence: "cold" } as const;
+            const first = await probe(reference, subset, subset.query.sql, timed);
+            const otherSql = "SELECT * FROM events_wide WHERE id > 1 LIMIT 100";
+            const other = await probe(candidate, subset, otherSql, timed);
+            assert(first.ok && other.ok, JSON.stringify({ first, other }));
+            assert.deepEqual(first.sampleRows, [100]);
+            assert.deepEqual(other.sampleRows, [100]);
+            assert.equal(await compareAnalytics(subset, first, other, variant, () => pg), "match");
+            const warm = await probe(candidate, subset, otherSql, {
+              ...timed,
+              sampleEvidence: "warm",
+              reps: 2,
+            });
+            assert(warm.ok, JSON.stringify(warm));
+            assert.deepEqual(warm.sampleRows, [100, 100]);
+            const badSubsets: ReadonlyArray<readonly [string, RegExp]> = [
+              [
+                "SELECT * FROM (SELECT * FROM events_wide WHERE id < 100 UNION ALL SELECT * FROM events_wide WHERE id = 99) t LIMIT 100",
+                /id 99 twice/,
+              ],
+              [
+                `SELECT ${projection("id", "CASE WHEN id = 1 THEN CAST(102 AS BIGINT) ELSE id END")} FROM events_wide WHERE id <= 100 LIMIT 100`,
+                /id 102/,
+              ],
+              [
+                `SELECT ${projection("id", "id").replace(/\bi00\b/, "CAST(i00 + 1 AS INTEGER) AS i00")} FROM events_wide WHERE id <= 100 LIMIT 100`,
+                / i00:/,
+              ],
+              ["SELECT * FROM events_wide WHERE id < 100 LIMIT 100", /expected 100 rows, got 99/],
+            ];
+            for (const [sql, message] of badSubsets) {
+              for (const page of [reference, candidate]) {
+                const bad = await probe(page, subset, sql, timed);
+                assert(!bad.ok, `accepted malformed subset: ${sql}`);
+                assert.equal(bad.failure.name, "WrongResult");
+                assert.match(bad.failure.message, message);
+              }
+            }
+            console.log(`${variant}: both engines rejected all four timed subset mutants`);
+
             const where = " FROM events_wide WHERE id=50";
             await wrong(
               "lookup_point_pk",
@@ -162,6 +209,74 @@ try {
               "S_q6",
               groups,
               `SELECT customer_id, CASE WHEN customer_id IN (14,16) THEN CAST(3 AS BIGINT) ELSE orders END AS orders FROM (${groups}) t`,
+            );
+
+            const sums = cell("S_m2m");
+            const minnow = await probe(candidate, sums, sums.query.sql);
+            const duck = await probe(reference, sums, sums.query.sql);
+            const cast = await probe(
+              reference,
+              sums,
+              sums.query.sql.replace("SUM(i.quantity)", "CAST(SUM(i.quantity) AS DECIMAL(38,0))"),
+            );
+            assert(minnow.ok && duck.ok && cast.ok, JSON.stringify({ minnow, duck, cast }));
+            assert.equal(await compareAnalytics(sums, duck, minnow, variant, () => pg), "match");
+            assert.equal(await compareAnalytics(sums, cast, minnow, variant, () => pg), "mismatch");
+
+            const repeated = cell("S_semi");
+            const sequence = await probe(reference, repeated, "CREATE SEQUENCE perf_samples", {
+              digest: false,
+            });
+            assert(sequence.ok, JSON.stringify(sequence));
+            const changesOnThird =
+              "SELECT CAST(CASE WHEN nextval('perf_samples') = 3 THEN 1 ELSE 0 END AS BIGINT) AS n";
+            const cold = await probe(reference, repeated, changesOnThird, {
+              digest: false,
+              sampleEvidence: "cold",
+            });
+            assert(cold.ok, JSON.stringify(cold));
+            assert.deepEqual(cold.sampleRows, [1]);
+            const changed = await probe(reference, repeated, changesOnThird, {
+              digest: false,
+              sampleEvidence: "warm",
+              reps: 2,
+            });
+            assert(
+              !changed.ok,
+              "accepted a run that returned the wrong answer with the right row count",
+            );
+            assert.equal(changed.failure.name, "WrongResult");
+            assert.match(changed.failure.message, /worker answer changed at warm sample 2/);
+
+            // The page itself receives the request. Drop the real native owner message before
+            // dispatch, then prove that the page's deadline reply is not an engine answer.
+            await candidate.page.evaluate(() => {
+              document.documentElement.dataset.dropped = "0";
+              MessagePort.prototype.postMessage = function () {
+                const { dataset } = document.documentElement;
+                dataset.dropped = String(Number(dataset.dropped) + 1);
+              };
+            });
+            const dropped = await probe(candidate, sums, sums.query.sql, {
+              digest: false,
+              sampleEvidence: "cold",
+              timeoutMs: 1500,
+            });
+            const reached = await candidate.page.evaluate(() =>
+              Number(document.documentElement.dataset.dropped),
+            );
+            assert(reached > 0, "page never attempted to send the worker query");
+            assert(!dropped.ok, "a dropped owner request is not a sample");
+            assert.deepEqual(
+              [dropped.failure.name, dropped.failure.timeout, dropped.failure.infrastructure],
+              ["DeadlineError", true, true] satisfies [
+                string,
+                boolean,
+                PageFailure["infrastructure"],
+              ],
+            );
+            console.log(
+              `${variant}: observed ${String(reached)} dropped native request(s); no sample`,
             );
           }
         } finally {
