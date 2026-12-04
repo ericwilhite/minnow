@@ -3057,7 +3057,7 @@ the target dataset and the separate 1M-row component runs.
   - aggregates: count, and sum, avg, min, max of integers, floats and NUMERIC.
     NUMERIC results are exact on both routes, with PostgreSQL's display scales and no typmod.
 - Frames follow PostgreSQL:
-  - ROWS, RANGE (one numeric ORDER BY key) and GROUPS, with offsets;
+  - ROWS, RANGE and GROUPS, with offsets. RANGE offsets require one supported ORDER BY key; a NUMERIC ordering key with an offset is not yet supported, independently of the aggregate argument;
   - EXCLUDE CURRENT ROW, GROUP and TIES;
   - for a non-NULL row, RANGE offsets treat NULL keys as below every value (NULLS FIRST) or
     above every value (NULLS LAST).
@@ -3095,14 +3095,14 @@ the target dataset and the separate 1M-row component runs.
   AVG(integer) intentionally returns float64 (A1/C11), rather than PostgreSQL NUMERIC.
 - A partition is held in memory and evaluated over typed arrays while the grant holds it, up
   to `streamRows` (4,194,304) rows.
-- A larger partition, or one the grant cannot hold, streams from its spilled pages. Memory is
-  then bounded by the frame, not by the partition:
+- A larger streamable partition, or one the grant cannot hold, streams from its spilled pages.
+  NUMERIC aggregates keep a charged start-row index per spill page and read frame members by row address. A ROWS suffix of NUMERIC values does not need the whole suffix in memory or a counting pass. On the other paths:
   - ROWS frames and running aggregates keep the frame's rows;
   - RANGE and GROUPS frames keep the peers plus the frame's extent;
   - frames that need the whole partition (UNBOUNDED FOLLOWING, ntile, percent_rank,
     cume_dist) read it twice, counting first.
 - A few combinations cannot stream: a column-valued lag, lead, ntile or nth_value amount;
-  nth_value past 4,096; and float sums or MIN/MAX over a moving frame that ends at UNBOUNDED
+  nth_value past 4,096; and float sums or non-NUMERIC MIN/MAX over a moving frame that ends at UNBOUNDED
   FOLLOWING. Such a partition must fit the grant.
 - Partition and peer boundaries are found a batch at a time, column by column. Integer sums
   and counts use prefix arrays reused across partitions; float frames follow the transition

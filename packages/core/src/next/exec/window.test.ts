@@ -8,13 +8,19 @@
  * function, ROWS / RANGE / GROUPS with offsets, every EXCLUDE, NULL keys, resident and spilled
  * (tight grants spill the sort and big partitions), with and without backpressure.
  */
-import { afterAll, describe, expect, it } from "vitest";
+/* eslint-disable no-restricted-imports -- The Node-only test forces collection at the spill boundary. */
+import v8 from "node:v8";
+import vm from "node:vm";
+/* eslint-enable no-restricted-imports */
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach, WINDOW_RING_GROWTH_CASES } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor, type Grant } from "../memory/governor.js";
+import { bigintBytes } from "../memory-values.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import {
+  ANYNUM,
   ArraySource,
   BIG,
   CollectSink,
@@ -30,6 +36,7 @@ import {
 import { drive, type Operator } from "./pipeline.js";
 import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound } from "./window-frames.js";
+import * as windowFrames from "./window-frames.js";
 import { streamable } from "./window-stream.js";
 import {
   WindowOperator,
@@ -1078,6 +1085,74 @@ describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 
     expect(sizes).toContain(scratch(3000));
     expect(sizes).toContain(scratch(10_000));
   }, 120_000);
+
+  it("drops resident peer buffers before spilling after a numeric result charge refusal", async () => {
+    v8.setFlagsFromString("--expose-gc");
+    const gc = vm.runInNewContext("gc") as () => void;
+    const governor = new Governor(64 << 20);
+    const grant = await governor.admit({
+      label: "resident numeric fallback",
+      minimumBytes: windowMinimumBytes([INT, ANYNUM]),
+      spillable: true,
+    });
+    const refs: Array<WeakRef<ArrayBufferLike>> = [];
+    const { fillPeers } = windowFrames;
+    const peersSpy = vi.spyOn(windowFrames, "fillPeers").mockImplementation((peers, flags, n) => {
+      fillPeers(peers, flags, n);
+      for (const value of Object.values(peers) as Array<number | Int32Array>)
+        if (typeof value !== "number") refs.push(new WeakRef(value.buffer));
+    });
+    const allocate = grant.allocate.bind(grant);
+    let refused = false;
+    const allocation = vi.spyOn(grant, "allocate").mockImplementation((bytes) => {
+      if (refs.length > 0 && !refused && bytes === 64 + bigintBytes(7n)) {
+        refused = true;
+        return false;
+      }
+      return allocate(bytes);
+    });
+    let retained: number | undefined;
+    const spill = new MemorySpillService();
+    const create = spill.create.bind(spill);
+    const file = vi.spyOn(spill, "create").mockImplementation(async (queryId) => {
+      if (refused && retained === undefined) {
+        peersSpy.mockClear(); // The observer must not keep its own strong reference.
+        // Cross a task boundary so the WeakRef targets are no longer kept by their creation job.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        gc();
+        retained = refs.reduce((bytes, ref) => bytes + (ref.deref()?.byteLength ?? 0), 0);
+      }
+      return create(queryId);
+    });
+    try {
+      const sink = new CollectSink();
+      const spec: WindowSpec = {
+        types: [INT, ANYNUM],
+        partitionBy: [],
+        orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+        functions: [{ fn: "sum", arg: 1, frame: null, type: ANYNUM }],
+      };
+      const window = new WindowOperator(spec, { grant, spill, queryId: 1 }, sink);
+      await drive(
+        new ArraySource(
+          batchesOf(spec.types, [
+            [0, 7n],
+            [1, 3n],
+          ]),
+        ),
+        window,
+      );
+      await window.closed;
+      expect(refused).toBe(true);
+      expect(window.profile.streamedPartitions).toBe(1);
+      expect(window.profile.rowsOut).toBe(2);
+      expect(retained).toBe(0);
+    } finally {
+      file.mockRestore();
+      allocation.mockRestore();
+      peersSpy.mockRestore();
+    }
+  });
 });
 
 describe("window: streamed partitions against the oracle", () => {

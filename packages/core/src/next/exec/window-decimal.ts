@@ -85,6 +85,12 @@ function finishDecimalWindow(
   summary: DecimalSummary,
 ): DecimalResult | null {
   if (summary?.special !== 0) return summary;
+  // numeric_avg materializes its finite numerator as NUMERIC before numeric_div.
+  if (
+    (kind === "sum" || kind === "avg") &&
+    BigInt.asIntN(128, summary.coefficient) !== summary.coefficient
+  )
+    checkNumericRange(summary.coefficient, summary.scale);
   if (kind === "avg") {
     const result = numericDivide(
       0,
@@ -98,8 +104,6 @@ function finishDecimalWindow(
       checkNumericRange(result.coefficient, result.scale);
     return result;
   }
-  if (kind === "sum" && BigInt.asIntN(128, summary.coefficient) !== summary.coefficient)
-    checkNumericRange(summary.coefficient, summary.scale);
   return summary;
 }
 

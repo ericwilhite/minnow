@@ -1,7 +1,12 @@
 /** REL_18_STABLE numeric.c: numeric_sum, numeric_avg, numeric_larger and numeric_smaller. */
-import { PGlite } from "@electric-sql/pglite";
+import { PGlite, protocol } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createReach, WINDOW_DECIMAL_SQL_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  WINDOW_DECIMAL_BOUNDARY_REACH,
+  WINDOW_DECIMAL_SQL_REACH,
+  WINDOW_POSITION_OFFSETS,
+} from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -42,6 +47,10 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
     const random = mulberry32(seed);
     const n = 1 + Math.floor(random() * 3);
     const tail = String(1 + Math.floor(random() * 8));
+    const extra = Array.from({ length: 8 }, () => {
+      const value = `${random() < 0.5 ? "-" : ""}1.${"0".repeat(Math.floor(random() * 30))}${tail}`;
+      return [value, ...Array<null>(Math.floor(random() * 5)).fill(null)];
+    }).flat();
     const datasets = {
       "scale zero": ["9007199254740993", "-9007199254740992", null, "-19", "11", "-98"],
       "mixed scales": [
@@ -68,7 +77,7 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
       for (const kind of kinds) {
         const data =
           kind === "mixed scales"
-            ? Array.from({ length: 61 }, () => datasets[kind]).flat()
+            ? [...Array.from({ length: 61 }, () => datasets[kind]).flat(), ...extra]
             : datasets[kind];
         const values = data.flatMap((value, peer) =>
           [0, 1].map((row) => {
@@ -106,13 +115,14 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
         ] as const;
         for (const [unit, frame] of cases) {
           const calls = ["sum", "avg", "min", "max"].map((fn) => `${fn}(x) OVER(${frame}) ${fn}_x`);
-          calls.push(`min(fixed) OVER(${frame}) min_fixed`);
+          for (const fn of ["sum", "avg", "min", "max"])
+            calls.push(`${fn}(fixed) OVER(${frame}) ${fn}_fixed`);
           const sql = `SELECT id,${calls.join(",")} FROM decimal_windows ORDER BY id`;
           const expected = await pg.query(sql);
           expect(
             expected.fields.slice(1).map((field) => field.dataTypeID),
             sql,
-          ).toEqual([1700, 1700, 1700, 1700, 1700]);
+          ).toEqual(calls.map(() => 1700));
           for (const path of ["resident", "streamed"] as const) {
             route.operators.length = 0;
             route.threshold = path === "streamed" ? 1 : 10000;
@@ -143,3 +153,100 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
       await pg.exec("DROP TABLE decimal_windows");
     }
   }, 60000);
+
+for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
+  for (const boundary of ["frame numerator", "ROWS and GROUPS index"] as const)
+    it(`checks ${boundary} against PostgreSQL (${String(seed)})`, async () => {
+      const random = mulberry32(seed);
+      const reach = createReach(boundary, WINDOW_DECIMAL_BOUNDARY_REACH[boundary]);
+      const core = await new StorageCore().open();
+      try {
+        const check = async (sql: string, pgSql = sql) => {
+          const expected = await pg.query(pgSql).catch((cause: unknown) => {
+            if (cause instanceof protocol.messages.DatabaseError) return cause;
+            throw new Error(`PGlite failed to run ${pgSql}`, { cause });
+          });
+          for (const threshold of [1, 10000]) {
+            route.threshold = threshold;
+            route.operators.length = 0;
+            if (expected instanceof protocol.messages.DatabaseError) {
+              expect(expected.code, `${sql}: ${expected.message}`).toBe("22003");
+              await expect(core.execute(sql)).rejects.toMatchObject({
+                sqlState: expected.code,
+                message: expected.message,
+              });
+            } else {
+              const r = await core.execute(sql).catch((cause: unknown) => {
+                throw new Error(`${threshold === 1 ? "streamed" : "resident"}: ${sql}`, { cause });
+              });
+              if (!("batches" in r)) throw new Error("Expected SELECT");
+              const used = route.operators.filter((op) => op.profile.rowsOut > 0);
+              expect(used.length, sql).toBeGreaterThan(0);
+              for (const operator of used)
+                expect(operator.profile.streamedPartitions > 0, sql).toBe(threshold === 1);
+              expect(oracleRows(r), sql).toEqual(expected.rows);
+            }
+          }
+        };
+        if (boundary === "frame numerator") {
+          const digit = 5 + Math.floor(random() * 5);
+          const sign = seed % 2 === 0 ? 1 : -1;
+          const values = (coeffs: readonly number[]) =>
+            `(VALUES ${coeffs.map((c, i) => `(${String(i)},'${String(sign * c)}e131071'::numeric)`).join(",")}) t(i,x)`;
+          for (const [kind, coeffs] of [
+            ["fits", [1, 1]],
+            ["overflow", [digit, digit]],
+            ["cancelled", [digit, digit, -digit]],
+          ] as const) {
+            for (const fn of ["sum", "avg"])
+              await check(`SELECT ${fn}(x) OVER () > 0 AS v FROM ${values(coeffs)}`);
+            reach.beginHistory();
+            reach.reach(kind);
+          }
+          const moving = values([digit, digit, -digit, 0]);
+          for (const fn of ["sum", "avg"]) {
+            const prefix = `SELECT i, ${fn}(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0 AS v FROM ${moving}`;
+            await check(`${prefix} LIMIT 1`);
+            reach.reach("moving prefix");
+            await check(`${prefix} LIMIT 2`);
+            reach.reach("moving overflow");
+            await check(
+              `SELECT i, ${fn}(x) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING) > 0 AS v FROM ${moving} ORDER BY i`,
+            );
+            reach.reach("moving cancelled");
+          }
+        } else {
+          const integer = String(2 + Math.floor(random() * 19));
+          const inputs = `(VALUES (1,0,1.5,${integer}),(2,0,2.0,-3),(3,1,NULL,NULL),(4,2,-3.25,5)) t(id,peer,x,i)`;
+          for (const unit of ["ROWS", "GROUPS"] as const)
+            for (const offset of WINDOW_POSITION_OFFSETS)
+              for (const direction of ["PRECEDING", "FOLLOWING"] as const) {
+                const edge = `${offset} ${direction}`;
+                // REL_18_STABLE nodeWindowAgg.c saturates positive ROWS tail overflow at the
+                // partition end. PGlite 18.3 precedes that fix; use its equivalent unbounded tail.
+                const saturatingTail =
+                  unit === "ROWS" && offset === "9223372036854775807" && direction === "FOLLOWING";
+                const start = saturatingTail ? "CURRENT ROW" : edge;
+                const frame = `ORDER BY ${unit === "ROWS" ? "id" : "peer"} ${unit} BETWEEN ${start} AND ${edge}`;
+                const calls = ["x", "i"].flatMap((arg) =>
+                  ["sum", "avg", "min", "max", "count"].map(
+                    // Integer AVG still returns float in Minnow. Compare frame membership,
+                    // not that separate result type; these tiny frames have exact float means.
+                    (fn) =>
+                      `(${fn}(${arg}) OVER (${frame}))${fn === "avg" && arg === "i" ? "::float8" : ""} AS ${fn}_${arg}`,
+                  ),
+                );
+                const sql = `SELECT id, ${calls.join(", ")} FROM ${inputs} ORDER BY id`;
+                await check(
+                  sql,
+                  saturatingTail ? sql.replaceAll(edge, "UNBOUNDED FOLLOWING") : sql,
+                );
+                reach.beginHistory();
+                reach.reach(`${unit} ${offset} ${direction}`);
+              }
+        }
+        reach.assertReached();
+      } finally {
+        await core.close();
+      }
+    }, 60000);

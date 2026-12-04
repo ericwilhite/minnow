@@ -164,7 +164,7 @@ export function* frameBounds(
     if (frame.unit === "rows") {
       for (let i = 0; i < n; i++) {
         const at = i + sign * offset;
-        out[i] = end ? Math.min(n - 1, at) : Math.max(0, Math.min(n, at));
+        out[i] = end ? Math.max(-1, Math.min(n - 1, at)) : Math.max(0, Math.min(n, at));
       }
       continue;
     }

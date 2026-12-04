@@ -1486,8 +1486,7 @@ class Evaluator implements Operator {
       yield* this.#reset();
       return;
     }
-    const peers = scratch.peers;
-    fillPeers(peers, this.#newGroup, n);
+    fillPeers(scratch.peers, this.#newGroup, n);
     // Exact arguments and potentially unsafe sums keep charged bigint arrays before they exist.
     const bytes = yield* this.#bigReservation(n);
     if (bytes > 0) {
@@ -1519,6 +1518,9 @@ class Evaluator implements Operator {
     }
     if (!fit) {
       if (!this.#canStream) throw new RangeError("A window partition's numeric results do not fit");
+      // The suspended generator must not retain buffers refunded by streamResident.
+      // eslint-disable-next-line no-useless-assignment
+      scratch = null;
       yield* this.#streamResident();
       return;
     }
@@ -1838,7 +1840,7 @@ class Evaluator implements Operator {
               results[i] = value;
             } catch (error) {
               if (!(error instanceof NumericOutOfRangeError)) throw error;
-              errorFlags[i] = 1;
+              errorFlags[i] = 2;
               break;
             }
             if (this.slice.due()) yield;
@@ -1927,16 +1929,21 @@ class Evaluator implements Operator {
     // Deliver the valid prefix before inspecting a later frame. LIMIT may finish, or a
     // cursor may cancel while this prefix is borrowed, without ever requesting that row.
     let prefix = count;
+    let message = "value out of range: overflow";
     for (const errors of scratch.resultErrors)
       for (let i = 0; i < prefix; i++)
-        if (errors[at + i] === 1) {
+        if (errors[at + i]) {
           prefix = i;
+          message =
+            errors[at + i] === 2
+              ? "value overflows numeric format"
+              : "value out of range: overflow";
           break;
         }
     if (prefix < count) {
       if (prefix > 0) yield* this.#push(held, scratch, at, prefix, n);
       if (this.context.stopped?.()) return;
-      throw new NumericOutOfRangeError("value out of range: overflow");
+      throw new NumericOutOfRangeError(message);
     }
     // Offsets and defaults can throw or be volatile. Split scalar-offset rows and rows
     // needing a lazy default, evaluating each after its preceding output is consumed.
@@ -2224,12 +2231,11 @@ class Evaluator implements Operator {
 
   /** Frees the partition scratch and the peer flags (grown again by the next partition). */
   #dropScratch(): void {
-    if (this.#scratchBytes > 0) this.charge.free(this.#scratchBytes);
+    const bytes = this.#scratchBytes;
     this.#scratchBytes = 0;
     this.#scratch = null;
+    if (bytes > 0) this.charge.free(bytes);
     this.#dropPeerFlags();
-    this.#newGroupBytes = 0;
-    this.#newGroup = new Uint8Array(0);
   }
 
   // --- lifecycle -------------------------------------------------------------------------
