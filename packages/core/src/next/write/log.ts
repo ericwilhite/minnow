@@ -74,6 +74,12 @@ interface Boundary {
   readonly lsn: number;
 }
 
+interface DeferredFrame {
+  readonly body: Uint8Array;
+  readonly first: number;
+  readonly effects: boolean;
+}
+
 /**
  * The log has used every committed LSN (`MAX_LSN`, 2^52 − 1): the transaction was not appended and
  * nothing changed. Unreachable in practice (a million commits a second for 142 years).
@@ -107,13 +113,15 @@ export class LogAppender {
   /** LSN of the last frame encoded (`lastLsn` unless frames are deferred by a recycle). */
   #encodedLsn: number;
   /** Bodies appended since `beginRecycle` (copied), with their first LSNs; null when none is running. */
-  #deferred: Array<{ readonly body: Uint8Array; readonly first: number }> | null = null;
+  #deferred: DeferredFrame[] | null = null;
   #recycled: Promise<void> | null = null;
   #recycledResolve: (() => void) | null = null;
   /** Frames appended and not yet written to the log file (written by the next flush). */
   #queued: Uint8Array[] = [];
   #queuedBytes = 0;
   #queuedCost = 0;
+  /** The next flush contains at least one frame other than a request record. */
+  #queuedEffects = false;
   #inFlightBytes = 0;
   #deferredBytes = 0;
   #streaming: Promise<number> | null = null;
@@ -141,7 +149,8 @@ export class LogAppender {
     onFailure: (error: Error) => void,
     readonly buffers?: BufferAllocator,
     readonly checkAppend?: () => void,
-    readonly afterBuffersSettled?: () => void,
+    /** Retire warm metadata headroom only after an effect flushed or the log went idle. */
+    readonly afterBuffersSettled?: (retireHeadroom: boolean) => void,
   ) {
     this.#header = buffers?.create(LOG_HEADER_BYTES) ?? null;
     this.#session = session;
@@ -232,7 +241,7 @@ export class LogAppender {
       try {
         copy.set(body);
         seal?.(copy);
-        this.#deferred.push({ body: copy, first });
+        this.#deferred.push({ body: copy, first, effects: !lazy });
       } catch (error) {
         this.buffers?.release(copy);
         throw error;
@@ -242,6 +251,7 @@ export class LogAppender {
       return this.#lastLsn;
     }
     this.#encode(body, first, parts, seal);
+    this.#queuedEffects ||= !lazy;
     if (!lazy || this.#strict) this.#schedule();
     return this.#lastLsn;
   }
@@ -375,6 +385,7 @@ export class LogAppender {
         this.#encodedLsn = first + parts - 1;
         this.#lastLsn = this.#encodedLsn;
         this.#lastAppendAt = performance.now();
+        this.#queuedEffects = true;
         this.#schedule();
         return this.#lastLsn;
       } catch (error) {
@@ -474,15 +485,16 @@ export class LogAppender {
     this.#recycledResolve = null;
   }
 
-  #release(deferred: ReadonlyArray<{ readonly body: Uint8Array; readonly first: number }>): void {
+  #release(deferred: readonly DeferredFrame[]): void {
     const last = this.#lastLsn;
     this.#deferred = null;
     let released = 0;
     try {
-      for (const { body, first } of deferred) {
+      for (const { body, first, effects } of deferred) {
         const parts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
         try {
           this.#encode(body, first, parts);
+          this.#queuedEffects ||= effects;
         } finally {
           this.buffers?.release(body);
           released++;
@@ -546,6 +558,8 @@ export class LogAppender {
     if (this.#flushing !== null) return this.#flushing;
     const group: Boundary = { end: this.#end, chain: this.#chain, lsn: this.#encodedLsn };
     if (group.lsn <= this.#durable.lsn) return Promise.resolve();
+    const effects = this.#queuedEffects;
+    this.#queuedEffects = false;
     const run = (async () => {
       try {
         await this.#writeQueued();
@@ -560,7 +574,7 @@ export class LogAppender {
         this.#flushing = null;
       }
       this.#settle();
-      this.afterBuffersSettled?.();
+      this.afterBuffersSettled?.(effects);
       if (this.#encodedLsn > this.#durable.lsn) this.#schedule();
       else this.#armIdle();
     })();
@@ -643,10 +657,12 @@ export class LogAppender {
         await this.#session.flushLog();
       } catch (error) {
         this.#fail(error);
+        return;
       } finally {
         this.#flushing = null;
       }
       if (this.#encodedLsn > this.#durable.lsn) this.#schedule();
+      else this.afterBuffersSettled?.(true);
     })();
     this.#flushing = run;
     await run;

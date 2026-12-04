@@ -1536,8 +1536,12 @@ and the owner import it directly.
   conflict. Readers never take it.
 - **`commit()` is the irreversible boundary.** Before it the owner may cancel; once called, the
   transaction commits unless the write path fails. The write path records committed outcomes in the
-  ledger (when durable under strict, when applied under relaxed); the owner records failures and
-  settles no-effect requests.
+  ledger. A strict log-backed outcome, including a no-op, refusal or loss, becomes visible only
+  after the flush, to both the first delivery and its duplicates. If publication fails the owner
+  reports a write-path error, not the unpublished SQL outcome. Relaxed outcomes can be visible
+  before they are durable. A query's outcome is not logged. Strict request-only flushes keep the
+  writer's existing metadata headroom warm; a flush containing another frame or the log's idle
+  flush returns it to the governor.
 - **Visibility is one comparison.** Every in-memory change has a `seq`: its commit LSN, or
   `PENDING_BASE + statement` while its transaction is open. A view sees `seq ≤ bound`. A read
   snapshot's bound is an LSN; a statement view sees earlier statements of its transaction, never
@@ -3379,6 +3383,12 @@ not require a home cache directory.
 - Every request has a per-client `seq` (the ledger sequence) and exactly one terminal reply.
   Cancellation is acknowledged by that reply; the write path's `commit()` call is the point of no
   return.
+- Direct, bypassed and queued deliveries share one ledger admission. A recorded outcome takes
+  precedence over cancellation or loss of a later delivery. A live duplicate can wait for its
+  original and recheck the ledger. If the waiter is drained, or the original is lost without
+  a recorded outcome, the waiter answers `SessionLostError.effect = unknown` and records nothing.
+  A resend drained from the queue can replay a recorded outcome but cannot start or reserve the
+  request.
 - Only commits are exactly-once. Statements that change an open transaction keep a
   session-scoped outcome, so a duplicate never runs twice; everything else, standalone
   `nextval` included, is at-least-once.

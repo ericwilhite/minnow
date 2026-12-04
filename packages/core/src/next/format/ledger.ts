@@ -23,7 +23,10 @@
  * - `stale`: sequence ≤ the client's `resolvedThrough`: the client already has the outcome; a
  *   late duplicate is dropped, never executed.
  * - `window`: sequence > resolvedThrough + MAX_OUTSTANDING_REQUESTS: a protocol violation.
- * - `inFlight`: the same request is executing: the duplicate waits for that execution's outcome.
+ * - `inFlight`: the same request is executing or a strict outcome still awaits its log flush.
+ *   A live duplicate waits for its answer. A drained duplicate or a waiter whose original is
+ *   lost without a recorded outcome gets `SessionLostError` with effect `unknown` and cannot
+ *   record anything. The first delivery still owns the outcome.
  * - `duplicate`: the outcome is recorded: a committed write answers "already committed" with its
  *   original affected-row counts (RETURNING rows are not replayed: the duplicate gets counts
  *   only); a failure answers with the same error code.
@@ -238,6 +241,11 @@ export class RequestLedger {
     return { kind: "execute" };
   }
 
+  /** A resend drained by a restore may read its first answer, but must not be admitted. */
+  recorded(clientId: string, sequence: number): Outcome | undefined {
+    return this.#clients.get(clientId)?.outcomes.get(sequence)?.outcome;
+  }
+
   /**
    * Ends an admitted request that records nothing (a standalone query: at-least-once, R16.2), so
    * a retry runs it again. Never for a statement inside an open transaction or a commit.
@@ -279,10 +287,10 @@ export class RequestLedger {
   }
 
   /**
-   * Records the terminal outcome of an admitted request (a commit only once it is durable), and
-   * returns whether it was kept. A completion that is no longer in flight is kept only if it is
-   * a durable commit (replay records those too); otherwise it belongs to an ended generation (or
-   * was never admitted) and is ignored ("Sessions").
+   * Records the terminal outcome of an admitted request and returns whether it was kept. In
+   * strict mode a log-backed outcome is recorded only once it is durable. A completion no
+   * longer in flight is kept only if it has a log record (including during replay); otherwise
+   * it belongs to an ended generation (or was never admitted) and is ignored ("Sessions").
    */
   record(clientId: string, sequence: number, outcome: Outcome): boolean {
     const client = this.#client(clientId, outcome.recordedAtMs);

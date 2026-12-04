@@ -29,6 +29,9 @@ import {
   TRANSACTION_END_SEQUENCE_REACH,
   LOST_RUN_RESEND_REACH,
   IMPORT_DRAIN_LOST_REACH,
+  IMPORT_DRAIN_DUPLICATE_REACH,
+  IMPORT_DRAIN_RESEND_REACH,
+  STRICT_OUTCOME_PUBLICATION_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
@@ -36,12 +39,13 @@ import { FileStoreSession } from "../storage/file-store.js";
 import { SimDisk } from "../storage/sim-disk.js";
 import { chunkReads } from "../exec/scan.js";
 import { createLowerer } from "../lower/create.js";
-import { Governor } from "../memory/governor.js";
+import { Governor, type Grant } from "../memory/governor.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerServer } from "../owner/server.js";
 import { ChunkReader } from "../page/reader.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Harness, autocommit, batch, ints, powerLossImage, texts } from "../write/test-support.js";
+import { IDLE_ARM_MS } from "../write/log.js";
 import { raw } from "./owner-harness.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -50,6 +54,208 @@ import { TransactionEndedError } from "../owner/errors.js";
 vi.setConfig({ testTimeout: 600_000 });
 // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its session below
 const flushLog = FileStoreSession.prototype.flushLog;
+
+// The lead's #91 r9 ruling: a strict outcome cannot be observed before the record survives
+// recovery. Drive the duplicate into the real owner and take a power cut at the first answer.
+for (const seed of seedsFor("next-strict-outcome-publication", [0xd201, 0xd202]))
+  it(`a strict outcome is not visible while its flush waits (seed ${String(seed)})`, async () => {
+    const reach = createReach("strict outcome publication", STRICT_OUTCOME_PUBLICATION_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...STRICT_OUTCOME_PUBLICATION_REACH),
+        fc.integer(),
+        async (shape, value) => {
+          reach.beginHistory();
+          const db = await setup(undefined, undefined, "strict", new SimDisk());
+          const planning = shape.startsWith("planning");
+          const execution = shape.startsWith("execution");
+          const noop = shape.startsWith("no-op");
+          const loss = shape.startsWith("loss");
+          const clientId = "c".repeat(32);
+          const first = raw(db.server, clientId);
+          const request = first.statement(
+            1,
+            planning
+              ? "UPDATE t SET missing = $1 WHERE id = 1"
+              : execution
+                ? "INSERT INTO t VALUES (1, $1)"
+                : noop
+                  ? "UPDATE t SET v = $1 WHERE id = 9"
+                  : "INSERT INTO t VALUES (9, $1)",
+            [value],
+          );
+          const terminal = (m: { t: string }) => m.t === "done" || m.t === "error";
+          let image: SimDisk;
+          try {
+            await db.client.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+            await db.client.query("INSERT INTO t VALUES (1, 0)");
+            if (loss) {
+              await db.client.query("BEGIN");
+              await db.client.query("INSERT INTO t VALUES (2, 0)");
+            }
+            const before = db.h.path.appliedLsn;
+            let entered = false;
+            let release!: () => void;
+            const held = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            const spy = vi
+              .spyOn(FileStoreSession.prototype, "flushLog")
+              .mockImplementation(async function (this: FileStoreSession) {
+                if (db.h.path.appliedLsn > before) {
+                  entered = true;
+                  await held;
+                }
+                return flushLog.call(this);
+              });
+            let replacement: Promise<unknown> | undefined;
+            try {
+              first.deliver(request);
+              if (loss) {
+                // A second session can enter the wait before the replacement closes admission.
+                first.deliver({ ...request, session: 1, retry: true });
+                replacement = db.client
+                  .send({ t: "admin", op: "snapshotImportOpen", args: [] })
+                  .promise.catch(() => undefined);
+              }
+              await until(() => entered || first.replies.some(terminal));
+              expect(entered, "the request's flush is held before its first answer").toBe(true);
+              // Send through a fresh session, not beside the original's own session queue.
+              if (!loss) first.deliver({ ...request, session: 1, retry: true });
+              expect(
+                first.replies.filter(terminal),
+                "neither delivery can answer before the flush",
+              ).toEqual([]);
+              expect(
+                db.h.path.ledger.recorded(clientId, 1),
+                "an unfinished flush has no published outcome",
+              ).toBeUndefined();
+              release();
+              const answer = await first.reply(1);
+              image = powerLossImage(db.h.disk);
+              await until(() => first.replies.filter(terminal).length === 2);
+              const [, duplicate] = first.replies.filter(terminal);
+              if (loss) {
+                expect(lossAnswer(answer)).toBe(
+                  "error SessionLostError MINNOW_SESSION_LOST effect none",
+                );
+                expect(lossAnswer(duplicate)).toBe(
+                  "error SessionLostError MINNOW_SESSION_LOST effect unknown",
+                );
+              } else if (noop) {
+                expect(plainAnswer(answer)).toBe("done UPDATE 0");
+                expect(duplicate).toMatchObject({ t: "done", summary: { replayed: true } });
+              } else {
+                const sqlState = planning ? "42703" : "23505";
+                expect(answer).toMatchObject({ t: "error", error: { props: { sqlState } } });
+                expect(duplicate).toMatchObject({
+                  t: "error",
+                  error: { name: "RecordedFailureError", props: { sqlState } },
+                });
+              }
+            } finally {
+              release();
+              spy.mockRestore();
+              await replacement;
+            }
+          } finally {
+            await db.close();
+          }
+
+          const reopened = await setup(undefined, undefined, "strict", image);
+          try {
+            // Each request could take effect now, were its first outcome not durable.
+            if (planning) await reopened.client.query("ALTER TABLE t ADD COLUMN missing INT");
+            if (execution) await reopened.client.query("DELETE FROM t WHERE id = 1");
+            if (noop) await reopened.client.query("INSERT INTO t VALUES (9, 0)");
+            if (loss) await reopened.client.query("UPDATE t SET v = 3 WHERE id = 1");
+            const retry = raw(reopened.server, clientId, 2);
+            retry.deliver({ ...request, retry: true, generation: 2 });
+            const answer = await retry.reply(1);
+            if (noop)
+              expect(answer).toMatchObject({ t: "done", summary: { rowCount: 0, replayed: true } });
+            else
+              expect(answer).toMatchObject({ t: "error", error: { name: "RecordedFailureError" } });
+            expect(
+              (
+                await reopened.client.query(
+                  planning ? "SELECT missing FROM t" : "SELECT id, v FROM t ORDER BY id",
+                )
+              ).rows(),
+            ).toEqual(
+              planning
+                ? [[null]]
+                : execution
+                  ? []
+                  : noop
+                    ? [
+                        [1, 0],
+                        [9, 0],
+                      ]
+                    : [[1, 3]],
+            );
+            reach.reach(shape);
+          } finally {
+            await reopened.close();
+          }
+        },
+      ),
+      { seed, numRuns: 24 },
+    );
+    reach.assertReached();
+  });
+
+it("strict record-only flushes reuse bounded metadata headroom and then release it", async () => {
+  const before = Governor.observeHoldings;
+  let metadata: Grant | undefined;
+  Governor.observeHoldings = (grant) => {
+    if (grant.label === "write path metadata") metadata = grant;
+  };
+  const metadataGrant = () => {
+    if (metadata === undefined) throw new Error("No write-path metadata grant");
+    return metadata;
+  };
+  const free = () => {
+    const grant = metadataGrant();
+    return grant.held - grant.allocated;
+  };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  try {
+    const opened = await setup();
+    const { client, h } = opened;
+    try {
+      await client.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+      await client.query("INSERT INTO t VALUES (1, 1)");
+      await vi.advanceTimersByTimeAsync(IDLE_ARM_MS);
+      const idle = free();
+      const noop = () => client.query("UPDATE t SET v = 2 WHERE id = -1");
+      await noop();
+      const warm = free();
+      const warmHolding = metadataGrant().held;
+      expect(warm, "record-only flush keeps the writer's headroom warm").toBeGreaterThan(idle);
+      for (let i = 0; i < 128; i++) {
+        await noop();
+        expect(free(), "the same bounded grant is reused, not accumulated").toBe(warm);
+        expect(metadataGrant().held, "the grant never grows to keep more log records").toBe(
+          warmHolding,
+        );
+      }
+      await client.query("UPDATE t SET v = 3 WHERE id = 1");
+      expect(free(), "an effect frame retires the warm headroom").toBeLessThan(warm);
+      await noop();
+      expect(free()).toBeGreaterThan(idle);
+      await vi.advanceTimersByTimeAsync(IDLE_ARM_MS);
+      expect(free(), "the idle log retires the warm headroom").toBeLessThan(warm);
+      expect((await client.query("SELECT v FROM t")).rows()).toEqual([[3]]);
+    } finally {
+      await opened.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    Governor.observeHoldings = before;
+  }
+});
 
 /** One request, and the change that would make running it again do something else. */
 const KINDS = {
@@ -1136,6 +1342,7 @@ const importLostArb = fc.record({
    */
   at: fc.constantFrom("running" as const, "queued behind a lost run" as const),
   resend: fc.constantFrom("on the same owner" as const, "after an owner restart" as const),
+  succeeds: fc.boolean(),
 });
 
 /** An answer for the oracle: its error's name, code and effect, or its command and count. */
@@ -1161,8 +1368,20 @@ function lossAnswer(message: unknown): string {
  * transaction is lost with it).
  */
 for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
-  it(`a request an import's drain loses keeps that answer when the import fails (seed ${String(seed)})`, async () => {
+  it(`a drained request keeps its answer only in the drained database (seed ${String(seed)})`, async () => {
     const reach = createReach("import drain lost", IMPORT_DRAIN_LOST_REACH);
+    const source = await snapshotOwner("OPFS", "import-drain-source");
+    const archive = await (async () => {
+      try {
+        const writer = await source.current.connect();
+        await writer.query("CREATE TABLE t (id INT PRIMARY KEY, v INT)");
+        await writer.query("INSERT INTO t VALUES (100, 100)");
+        await writer.query("CREATE TABLE h (id INT)");
+        return await writer.exportSnapshot();
+      } finally {
+        await source.close();
+      }
+    })();
     await fc.assert(
       fc.asyncProperty(importLostArb, async (c) => {
         reach.beginHistory();
@@ -1197,10 +1416,10 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
           });
           const importing = importer
             .importSnapshotStream(
-              // eslint-disable-next-line require-yield -- the source fails before its first chunk
               (async function* () {
                 await failing;
-                throw new Error("the import's source failed");
+                if (!c.succeeds) throw new Error("the import's source failed");
+                yield archive.slice();
               })(),
             )
             .then(
@@ -1208,11 +1427,27 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
               () => "the import failed",
             );
           const lost = lossAnswer(await first.reply(seq));
+          fail();
           expect(lost, "lost, never cancelled: nobody asked").toBe(
             "error SessionLostError MINNOW_SESSION_LOST effect none",
           );
-          fail();
-          expect(await importing, "the database is kept").toBe("the import failed");
+          expect(await importing).toBe(c.succeeds ? "imported" : "the import failed");
+          reach.reach(c.kind);
+          reach.reach(c.at);
+          if (c.succeeds) {
+            await until(() => first.replies.some((m) => m.t === "databaseReplaced"));
+            const installed = c.resend === "on the same owner" ? cur : await owner.restart();
+            const reader = await installed.connect();
+            expect((await reader.query("SELECT id, v FROM t")).rows()).toEqual([[100, 100]]);
+            expect((await reader.query("SELECT count(*) FROM h")).rows()).toEqual([[0]]);
+            expect(
+              installed.path.writePath.ledger.checkpoint().find((entry) => entry.clientId === id)
+                ?.outcomes ?? [],
+              "the old database's loss records must not reach the snapshot",
+            ).toEqual([]);
+            reach.reach(`successful import ${c.resend}`);
+            return;
+          }
           await until(() => first.replies.some((m) => m.t === "connectionReset"));
           const server =
             c.resend === "on the same owner" ? cur.server : (await owner.restart()).server;
@@ -1239,8 +1474,6 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
             () => "absent",
           );
           expect(u, "never run, so u was never created").toBe("absent");
-          reach.reach(c.kind);
-          reach.reach(c.at);
           reach.reach(`resent ${c.resend}`);
         } finally {
           await owner.close();
@@ -1251,17 +1484,240 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
         numRuns: 40,
         // The #91 r7 review's P-D1 (both resends) and P-D2.
         examples: [
-          [{ kind: "write with an effect", at: "running", resend: "on the same owner" }],
-          [{ kind: "write with an effect", at: "running", resend: "after an owner restart" }],
+          [
+            {
+              kind: "write with an effect",
+              at: "running",
+              resend: "on the same owner",
+              succeeds: false,
+            },
+          ],
+          [
+            {
+              kind: "write with an effect",
+              at: "running",
+              resend: "after an owner restart",
+              succeeds: false,
+            },
+          ],
           [
             {
               kind: "write with an effect",
               at: "queued behind a lost run",
               resend: "on the same owner",
+              succeeds: false,
             },
           ],
         ],
       },
+    );
+    reach.assertReached();
+  });
+
+// An earlier outcome has priority over the scheduling of a later delivery. This also covers
+// bypass: a read that never started because it was cancelled must not start beside a writer.
+for (const seed of seedsFor("next-import-drain-duplicate", [0xd1e1, 0xd1e2]))
+  it(`a stopped delivery cannot change the first answer (seed ${String(seed)})`, async () => {
+    const reach = createReach("import drain duplicate", IMPORT_DRAIN_DUPLICATE_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...IMPORT_DRAIN_DUPLICATE_REACH),
+        fc.integer({ min: 3, max: 1000 }),
+        fc.boolean(),
+        async (shape, value, restart) => {
+          reach.beginHistory();
+          const owner = await snapshotOwner("OPFS", "import-drain-duplicate");
+          try {
+            const { server } = owner.current;
+            const holder = await owner.current.connect();
+            await holder.query("CREATE TABLE t (v INT PRIMARY KEY)");
+            await holder.query("CREATE TABLE h (v INT)");
+            const id = "c".repeat(32);
+            const first = raw(server, id);
+            const terminal = (client: typeof first) =>
+              client.replies.filter((m) => (m.t === "done" || m.t === "error") && m.seq === 2);
+            const holdTurn = async () => {
+              await holder.query("BEGIN");
+              await holder.query("INSERT INTO h VALUES (0)");
+            };
+            if (shape === "cancelled read delivered beside a writer") {
+              await holdTurn();
+              first.deliver(first.statement(1, "CREATE TABLE x (v INT)"));
+              const read = first.statement(2, "SELECT v FROM t", [], { queryOnly: true });
+              first.deliver(read);
+              first.deliver({ t: "cancel", target: 2, close: false });
+              await holder.query("COMMIT");
+              const cancelled = lossAnswer(await first.reply(2));
+              expect(cancelled).toMatch(/CancelledError/u);
+              await holdTurn();
+              first.deliver(first.statement(3, "INSERT INTO h VALUES (1)"));
+              first.deliver(read);
+              await until(() => terminal(first).length === 2);
+              expect(
+                lossAnswer(terminal(first)[1]),
+                "the read bypass cannot run a cancelled delivery",
+              ).toBe(cancelled);
+              await holder.query("COMMIT");
+              await first.reply(3);
+            } else if (shape === "waiting duplicate whose original is drained") {
+              const read = first.statement(
+                2,
+                "SELECT g FROM generate_series(1, $1) AS s(g)",
+                [20_000 + value],
+                {
+                  result: { windowBytes: 16 * 1024, frameRows: null, wantRows: true },
+                },
+              );
+              first.deliver(read);
+              await until(() => server.inFlight.has(`${id}:2`));
+              const running = server.asynchronous;
+              // A second session can reach admission while the first session's stream is open.
+              first.deliver({ ...read, session: 1 });
+              expect(server.asynchronous, "only the original started").toBe(running);
+              expect(terminal(first), "the live duplicate waits for its original").toEqual([]);
+              const importer = await owner.current.connect();
+              const opened = await importer.send({ t: "admin", op: "snapshotImportOpen", args: [] })
+                .promise;
+              if (typeof opened.value !== "string") throw new Error("No snapshot import handle");
+              const answers = terminal(first).map(lossAnswer);
+              await importer.send({ t: "admin", op: "snapshotImportAbort", args: [opened.value] })
+                .promise;
+              // At open, the old execution has drained. No timeout is needed to detect a waiter
+              // left without an answer, and the drained query must not record a terminal result.
+              expect(answers, "the original and waiter answered by the end of the drain").toEqual([
+                "error SessionLostError MINNOW_SESSION_LOST effect none",
+                "error SessionLostError MINNOW_SESSION_LOST effect unknown",
+              ]);
+              const reopened = restart ? await owner.restart() : owner.current;
+              expect(reopened.path.writePath.ledger.recorded(id, 2)).toBeUndefined();
+              const retry = raw(reopened.server, id, 2);
+              retry.deliver({
+                ...read,
+                retry: true,
+                generation: 2,
+                result: { ...read.result, wantRows: false },
+              });
+              expect(
+                await retry.reply(2),
+                "the waiter wrote no failure to be replayed",
+              ).toMatchObject({
+                t: "done",
+                summary: { replayed: false },
+              });
+            } else {
+              const write = first.statement(2, "INSERT INTO t VALUES ($1)", [value]);
+              first.deliver(write);
+              expect(lossAnswer(await first.reply(2))).toBe("done INSERT 1");
+              const generation = shape === "committed duplicate on a new connection" ? 2 : 1;
+              const queued = generation === 2 ? raw(server, id, 2) : first;
+              await holdTurn();
+              const repliesBefore = terminal(queued).length;
+              queued.deliver(queued.statement(3, "INSERT INTO h VALUES (1)"));
+              queued.deliver({ ...write, generation });
+              if (shape === "committed duplicate cancelled while queued")
+                queued.deliver({ t: "cancel", target: 2, close: false });
+              expect(terminal(queued)).toHaveLength(repliesBefore);
+              const importer = await owner.current.connect();
+              const opened = await importer.send({ t: "admin", op: "snapshotImportOpen", args: [] })
+                .promise;
+              if (typeof opened.value !== "string") throw new Error("No snapshot import handle");
+              await until(() => terminal(queued).length === repliesBefore + 1);
+              const stopped = terminal(queued)[repliesBefore];
+              await importer.send({ t: "admin", op: "snapshotImportAbort", args: [opened.value] })
+                .promise;
+              expect(
+                lossAnswer(stopped),
+                "a committed write's duplicate must replay the first answer",
+              ).toBe("done INSERT 1");
+              expect(stopped).toMatchObject({ t: "done", summary: { replayed: true } });
+              const reopened = restart ? await owner.restart() : owner.current;
+              const retry = raw(reopened.server, id, generation + 1);
+              retry.deliver({ ...write, generation: generation + 1, retry: true });
+              expect(
+                lossAnswer(await retry.reply(2)),
+                "the drain did not overwrite the recorded commit",
+              ).toBe("done INSERT 1");
+              const reader = await reopened.connect();
+              expect((await reader.query("SELECT v FROM t")).rows()).toEqual([[value]]);
+              expect((await reader.query("SELECT v FROM h")).rows()).toEqual([]);
+            }
+            reach.reach(shape);
+          } finally {
+            await owner.close();
+          }
+        },
+      ),
+      { seed, numRuns: 32 },
+    );
+    reach.assertReached();
+  });
+
+// #91 REQUIRED BEFORE MERGE (#93 r8): an import's drain stopped this delivery only. A resend
+// gets the original answer if it was recorded, otherwise effect unknown. It never runs again.
+for (const seed of seedsFor("next-import-drain-resend", [0xd1f1, 0xd1f2]))
+  it(`a queued resend gets the first answer or effect unknown during import (seed ${String(seed)})`, async () => {
+    const reach = createReach("import drain resend", IMPORT_DRAIN_RESEND_REACH);
+    await fc.assert(
+      fc.asyncProperty(fc.boolean(), fc.boolean(), fc.integer(), async (recorded, returning, v) => {
+        reach.beginHistory();
+        const db = await snapshotOwner("OPFS", "import-drain-resend");
+        try {
+          const { server } = db.current;
+          const holder = await db.current.connect();
+          await holder.query("CREATE TABLE t (v INT)");
+          await holder.query("CREATE TABLE h (v INT)");
+          const id = "d".repeat(32);
+          const first = raw(server, id, 1);
+          const request = first.statement(
+            1,
+            `INSERT INTO t VALUES ($1)${returning ? " RETURNING v" : ""}`,
+            [v],
+          );
+          if (recorded) {
+            first.deliver(request);
+            expect(plainAnswer(await first.reply(1)), "first delivery committed").toBe(
+              "done INSERT 1",
+            );
+          }
+          const resend = raw(server, id, 2);
+          await holder.query("BEGIN");
+          await holder.query("INSERT INTO h VALUES (0)");
+          const running = server.asynchronous;
+          // A write waits for the holder's turn; the retry queues behind it on session 0.
+          resend.deliver(resend.statement(2, "INSERT INTO h VALUES (1)"));
+          resend.deliver({ ...request, retry: true, generation: 2 });
+          expect(server.asynchronous, "only the first request started").toBe(running + 1);
+          expect(
+            resend.replies.map((m) => m.t),
+            "no answer before the drain",
+          ).toEqual(["welcome"]);
+
+          const importer = await db.current.connect();
+          const opened = await importer.send({ t: "admin", op: "snapshotImportOpen", args: [] })
+            .promise;
+          if (typeof opened.value !== "string") throw new Error("No snapshot import handle");
+          const answer = await resend.reply(1);
+          expect(lossAnswer(answer)).toBe(
+            !recorded
+              ? "error SessionLostError MINNOW_SESSION_LOST effect unknown"
+              : returning
+                ? "error CommittedWithoutResultError MINNOW_COMMITTED_WITHOUT_RESULT"
+                : "done INSERT 1",
+          );
+          if (answer.t === "done") expect(answer.summary.replayed).toBe(true);
+          await importer.send({ t: "admin", op: "snapshotImportAbort", args: [opened.value] })
+            .promise;
+          const fresh = await db.current.connect();
+          expect((await fresh.query("SELECT v FROM t")).rows()).toEqual(recorded ? [[v]] : []);
+          expect((await fresh.query("SELECT v FROM h")).rows()).toEqual([]);
+          reach.reach(
+            `${recorded ? "recorded" : "unrecorded"} write${returning ? " with RETURNING" : ""}`,
+          );
+        } finally {
+          await db.close();
+        }
+      }),
+      { seed, numRuns: 32 },
     );
     reach.assertReached();
   });

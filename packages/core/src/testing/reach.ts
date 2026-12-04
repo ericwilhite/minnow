@@ -14939,6 +14939,32 @@ export const IMPORT_DRAIN_LOST_REACH = [
   "queued behind a lost run",
   "resent on the same owner",
   "resent after an owner restart",
+  "successful import on the same owner",
+  "successful import after an owner restart",
+] as const;
+
+/** request-outcomes.test.ts: a stopped delivery must not override an earlier answer. */
+export const IMPORT_DRAIN_DUPLICATE_REACH = [
+  "committed duplicate on the same connection",
+  "committed duplicate on a new connection",
+  "committed duplicate cancelled while queued",
+  "cancelled read delivered beside a writer",
+  "waiting duplicate whose original is drained",
+] as const;
+
+/** request-outcomes.test.ts: a queued resend's first answer, or unknown, during an import drain. */
+export const IMPORT_DRAIN_RESEND_REACH = [
+  "recorded write",
+  "recorded write with RETURNING",
+  "unrecorded write",
+  "unrecorded write with RETURNING",
+] as const;
+
+export const STRICT_OUTCOME_PUBLICATION_REACH = [
+  "planning refusal held across duplicate admission",
+  "execution refusal held across duplicate admission",
+  "no-op held across duplicate admission",
+  "loss held across duplicate admission",
 ] as const;
 
 /**

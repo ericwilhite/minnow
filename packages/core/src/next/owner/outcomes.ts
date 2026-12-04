@@ -40,6 +40,8 @@ export type LedgerSession = SessionRef;
  */
 export interface OwnerLedger {
   admit(request: RequestIdentity, nowMs: number): Admission;
+  /** Read a recorded answer without admitting the request or changing the ledger. */
+  recorded(clientId: string, sequence: number): Outcome | undefined;
   /** A request that changed nothing: no outcome, a retry runs again. */
   settle(clientId: string, sequence: number): void;
   /**

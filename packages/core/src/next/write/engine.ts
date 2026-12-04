@@ -1585,8 +1585,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
       },
       this.#commitBuffers,
       () => this.#check(),
-      () => {
-        this.#credits.retireMetadataHeadroom(0);
+      (retireHeadroom) => {
+        // An isolated request-record flush changes no table; let the next statement reuse
+        // the same bounded headroom instead of funding it again (lead's #91 cost ruling).
+        if (retireHeadroom) this.#credits.retireMetadataHeadroom(0);
         // Pending log work has drained: the commit forecasts may now be retirable.
         this.#reclaimable();
       },
