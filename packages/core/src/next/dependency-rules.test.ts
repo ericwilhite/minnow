@@ -72,9 +72,12 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "owner",
   ],
 };
-// Representation-neutral leaves: captured Date intrinsics and shared FTS semantics only.
+// Representation-neutral leaves: captured Date intrinsics, shared FTS semantics and engine-made names.
 const SHARED_LEAVES = new Set([
   join(SRC, "date-value.js"),
+  // The one seam for engine-made names (#109): it imports nothing, so next/'s storage catalog
+  // mints the name of a foreign key's support index without loading the SQL front end (#111).
+  join(SRC, "engine", "minted-names.js"),
   ...["semantics.js", "limits.js"].map((name) => join(SRC, "full-text", name)),
 ]);
 

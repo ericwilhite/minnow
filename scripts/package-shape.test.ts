@@ -322,7 +322,11 @@ describe("published core tarball", () => {
       // over main 20db82c5's 1,033,902), unpacked +7,465 (stripped, as packed):
       // engine/escape-strings.js +5,764 (new; the one decoder), query.js +1,701 (E'…' and U&'…'
       // routed through it). Raise packed once by 2,500; unpacked/isolation limits stay.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_036_500);
+      // #111 foreign-key support and the simulator's dropColumnTakesOwnObjects: 1,036,789 packed
+      // bytes (+386 over main a1068192's 1,036,403), unpacked +1,615: the simulator option's
+      // docs and code, minted-names (setNativeNames, the support-index kind) and query.js.
+      // Raise packed once by 300; unpacked/isolation limits stay.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_036_800);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");

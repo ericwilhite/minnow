@@ -116,7 +116,9 @@ const COMPLETE_ENTRY_GZIP_BUDGET = 349.25 * 1024;
 // 4b4e6462). Raise raw once by 2.25 KiB and gzip by 768; no next/ or test input is reachable.
 // #110 escape strings: 1,602,278 raw / 464,449 gzip (+4,473 / +1,784 over 20db82c5). Raise raw
 // once by 4.25 KiB and gzip by 1.75 KiB; no next/ or test input is reachable.
-const ENGINE_WITH_OPFS_RAW_BUDGET = 1564.75 * 1024;
+// #111 foreign-key support kinds in the shared name leaf: 1,602,312 raw / 464,482 gzip (+34 / +33
+// over a1068192). Raise raw once by 256; gzip stays; no next/ or test input is reachable.
+const ENGINE_WITH_OPFS_RAW_BUDGET = 1565 * 1024;
 const ENGINE_WITH_OPFS_GZIP_BUDGET = 453.75 * 1024;
 // The IndexedDB-only worker entry: the whole engine, the host, and one adapter, bundled without
 // code splitting the way Vite's default iife worker format does.

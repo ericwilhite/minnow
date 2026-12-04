@@ -815,6 +815,18 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
           "2BP01",
         );
       }
+      // An index a foreign key references or is supported by goes only with the key (2BP01).
+      if (
+        catalog.tables.some((table) =>
+          table.foreignKeys.some(
+            (key) => key.parentIndexId === index.id || key.supportIndexId === index.id,
+          ),
+        )
+      )
+        throw new PlanningError(
+          `cannot drop index ${index.name} because other objects depend on it`,
+          "2BP01",
+        );
       return { change: { kind: "dropIndex", indexId: index.id }, followUp: null };
     }
     case "drop-table": {
@@ -936,6 +948,30 @@ function dependsOn(
         (column.generatedDependencies?.columnIds.includes(def.id) ?? false),
     ) ||
     catalog.fts.some((defn) => defn.tableId === table.id && defn.columnId === def.id) ||
+    // A sequence the column owns goes with it; anything else that uses the sequence needs it.
+    catalog.sequences.some(
+      (sequence) =>
+        sequence.ownedBy?.tableId === table.id &&
+        sequence.ownedBy.columnId === def.id &&
+        (catalog.tables.some((other) =>
+          tableUsesObject(
+            other.id !== table.id
+              ? other
+              : {
+                  ...other,
+                  columns: other.columns.filter((column) => column.id !== def.id),
+                  checks: other.checks.filter((check) => !check.columnIds.includes(def.id)),
+                },
+            "sequence",
+            sequence.id,
+          ),
+        ) ||
+          catalog.views.some((view) =>
+            view.dependencies?.some(
+              (dep) => dep.kind === "sequence" && dep.objectId === sequence.id,
+            ),
+          )),
+    ) ||
     catalog.views.some((view) =>
       view.dependencies?.some(
         (dep) =>

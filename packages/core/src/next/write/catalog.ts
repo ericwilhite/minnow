@@ -49,6 +49,7 @@ import {
 } from "../types.js";
 import type { PhysicalType } from "../types.js";
 import { resolveDependencies, tableUsesObject } from "../access/catalog-dependencies.js";
+import { mint } from "../../engine/minted-names.js";
 import { ownedSequenceName } from "../access/catalog-names.js";
 import {
   decodeCatalogStream,
@@ -907,17 +908,37 @@ export class Catalog implements CatalogView {
       });
       let supportIndexId: number | null = null;
       if (input_.enforced) {
+        // A support index must hold every referencing row. Postings omit a row with any NULL
+        // key component (transaction.ts `#hasNullKey`), and a row with a NULL foreign-key column
+        // references nothing (MATCH SIMPLE), so the key's trailing columns must be NOT NULL.
+        const complete = (index: IndexDef) =>
+          index.columnIds.length >= columnIds.length &&
+          columnIds.every((columnId, k) => index.columnIds[k] === columnId) &&
+          index.columnIds
+            .slice(columnIds.length)
+            .every((id) => columns.find((column) => column.id === id)?.nullable === false);
+        // Only an index no DROP INDEX can remove on its own may support the key: the primary
+        // key's, or one next/ built. PostgreSQL lets a user drop any other index, a UNIQUE one
+        // included, whatever foreign keys the table has (#111 r2 ruling).
+        const reusable = (index: IndexDef) =>
+          index.role === "primary" || index.role === "foreignKey";
+        // The first valid one: the primary key's, then the built supports in build order. So an
+        // ALTER keeps a prior support that still serves: no supported ALTER reorders indexes,
+        // makes a column NOT NULL or adds a primary key (#111 r2; a PR that adds one of those
+        // needs a statement that tells the prior support apart, and a test of it).
         const covering = indexes.find(
-          (index) =>
-            index.columnIds.length >= columnIds.length &&
-            columnIds.every((columnId, k) => index.columnIds[k] === columnId),
+          (index) => index.invalid !== true && reusable(index) && complete(index),
         );
         if (covering !== undefined) supportIndexId = covering.id;
         else {
+          // PostgreSQL builds no index for a foreign key, so this one takes no name a user can
+          // write or collide with (#109 S3): CREATE INDEX of any name succeeds beside it, and
+          // DROP INDEX cannot reach it. Its id is never reused, so neither is its name.
+          const id = counters.nextIndexId++;
           const index = this.#indexDef(
             shape,
-            counters.nextIndexId++,
-            `${input.name}_${input_.name}_fkey_idx`,
+            id,
+            mint("foreign key index", id),
             columnIds,
             false,
             "foreignKey",

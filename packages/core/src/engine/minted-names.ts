@@ -3,14 +3,26 @@
  * FROM, a recursive CTE's work table, derived, set-operation and window sources, hidden sort and
  * window columns, and the optimizer's rewrite columns (#109 r2 ruling).
  *
- * Under next/ (`declaredTypesActive`) a minted name is NUL, a label, NUL. No SQL text can spell
+ * Under next/ (`compileWithDeclaredTypes`) a minted name is NUL, a label, NUL. No SQL text can spell
  * it: next/'s tokenizer refuses NUL anywhere in a statement, and PostgreSQL has no identifier
  * that contains NUL. So no table, view, CTE, alias or column a user names can equal or resolve
  * to one. The 0.x engine keeps the spellings it always had, which exist only in `LEGACY`.
  *
  * A0 replaces these names with structural ids; until then this function is the single seam.
  */
-import { declaredTypesActive } from "./query.js";
+/**
+ * Whether next/'s spellings are on: query.ts `compileWithDeclaredTypes` sets it, so this module
+ * imports nothing and next/'s storage catalog can mint without loading the SQL front end.
+ */
+let nativeNames = false;
+
+export function setNativeNames(on: boolean): void {
+  nativeNames = on;
+}
+
+function declaredTypesActive(): boolean {
+  return nativeNames;
+}
 
 /** The character no SQL text next/ accepts holds. */
 export const NUL = "\u0000";
@@ -89,7 +101,9 @@ type NativeKind =
   | "argument"
   | "aggregate"
   | "sort"
-  | "returning parameter";
+  | "returning parameter"
+  /** An index next/ builds to check a foreign key (write/catalog.ts); PostgreSQL makes none. */
+  | "foreign key index";
 
 export type MintKind = keyof typeof LEGACY | NativeKind;
 

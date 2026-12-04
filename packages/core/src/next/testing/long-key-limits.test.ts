@@ -35,6 +35,7 @@ import {
 import { StatementImpl } from "../write/transaction.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { indexLimitViolation, indexMaximumKeyBytes } from "../write/index-limits.js";
+import type { TableDef } from "../access/catalog.js";
 import type { PhysicalType } from "../types.js";
 import {
   encodeEqualityKey,
@@ -765,13 +766,24 @@ type Fault =
   | "retired id reused"
   | "ALTER of another table lists a live id"
   | "CREATE TABLE lists a live id"
-  | "CREATE TABLE lists a dropped id";
-/** Faults that log an index under an id another index holds or held: refused whatever the key. */
+  | "CREATE TABLE lists a dropped id"
+  | "ALTER adds an index it did not build"
+  | "CREATE TABLE lists one id twice"
+  | "ALTER lists one id twice"
+  | "ALTER leaves out an index";
+/**
+ * Faults that log an index under an id another index holds or held, or one no build made: refused
+ * whatever the key.
+ */
 const REUSE: readonly Fault[] = [
   "retired id reused",
   "ALTER of another table lists a live id",
   "CREATE TABLE lists a live id",
   "CREATE TABLE lists a dropped id",
+  "ALTER adds an index it did not build",
+  "CREATE TABLE lists one id twice",
+  "ALTER lists one id twice",
+  "ALTER leaves out an index",
 ];
 const REFUSAL: Record<Fault, string> = {
   none: "",
@@ -782,6 +794,10 @@ const REFUSAL: Record<Fault, string> = {
   "ALTER of another table lists a live id": "A logged index reuses a retired index id",
   "CREATE TABLE lists a live id": "A logged index reuses a retired index id",
   "CREATE TABLE lists a dropped id": "A logged index reuses a retired index id",
+  "ALTER adds an index it did not build": "A logged ALTER adds an index it did not build",
+  "CREATE TABLE lists one id twice": "A logged index reuses a retired index id",
+  "ALTER lists one id twice": "A logged index reuses a retired index id",
+  "ALTER leaves out an index": "A logged ALTER leaves out an index it did not drop",
 };
 
 /**
@@ -794,7 +810,10 @@ const REFUSAL: Record<Fault, string> = {
  * valid (an invalid index serves no reads, next/access/catalog.ts `IndexDef.invalid`), or an
  * index id reused after it was retired, or listed by another table's definition while its index
  * lives (catalog.ts: ids are never reused, and a table's definition names its own indexes or
- * fresh ones). The writer faults are made where the writer decides, never by editing a frame.
+ * fresh ones, each once), or a fresh index in an ALTER that no logged build made, or an ALTER
+ * that leaves out an index no logged dropIndex removed (an ALTER logs each index it adds as a
+ * createIndex first, and each it removes as a dropIndex, `#planAlterTable`). The writer faults are made where the writer
+ * decides, never by editing a frame.
  */
 for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51f]))
   it(`replays each index's invalidation from the log (seed ${String(seed)})`, async () => {
@@ -816,6 +835,10 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
               "ALTER of another table lists a live id",
               "CREATE TABLE lists a live id",
               "CREATE TABLE lists a dropped id",
+              "ALTER adds an index it did not build",
+              "CREATE TABLE lists one id twice",
+              "ALTER lists one id twice",
+              "ALTER leaves out an index",
             ),
             weight: 1,
           },
@@ -845,7 +868,11 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
           // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver.
           const original = Catalog.prototype.change;
           /** The logged definition of `table` (never the live one) lists `id` as a valid index. */
-          const ghost = (op: "alterTable" | "createTable", table: string, id: number) =>
+          const ghost = (
+            op: "alterTable" | "createTable",
+            table: string,
+            id: number | ((logged: TableDef) => number),
+          ) =>
             vi.spyOn(Catalog.prototype, "change").mockImplementation(function (
               this: Catalog,
               change,
@@ -864,7 +891,7 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
                           indexes: [
                             ...entry.table.indexes,
                             {
-                              id,
+                              id: typeof id === "number" ? id : id(entry.table),
                               name: "ghost",
                               tableId: entry.table.id,
                               columnIds: [need(entry.table.columns[0]).id],
@@ -905,6 +932,8 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
               ).id;
               await c.query("DROP INDEX gone");
             }
+            // Another table's own valid index, which a faulty ALTER of that table leaves out.
+            if (fault === "ALTER leaves out an index") await c.query("CREATE INDEX ui ON u(id)");
             if (route === "backfill") await c.query("INSERT INTO t VALUES (1,$1)", [value]);
             else await c.query("CREATE INDEX iw ON t(k)");
             // The first index's id: allocated next by the build, or the one written under.
@@ -926,6 +955,50 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
             // logged definition lists its id, or a dropped index's, as its own valid index.
             if (fault === "ALTER of another table lists a live id") {
               ghost("alterTable", "u", firstId);
+              await c.query("ALTER TABLE u ADD COLUMN n INTEGER");
+              vi.restoreAllMocks();
+            }
+            // Another table's logged ALTER lists a fresh id, one no build was logged for: the id
+            // after the first index's (the committed counter has not seen an uncommitted build).
+            // A logged definition lists one of its own index ids twice, the second on another
+            // index; or a logged ALTER leaves out the table's own index without a dropIndex.
+            if (fault === "CREATE TABLE lists one id twice") {
+              ghost("createTable", "v", (logged) => need(logged.indexes[0]).id);
+              await c.query("CREATE TABLE v(id INTEGER PRIMARY KEY)");
+              vi.restoreAllMocks();
+            }
+            if (fault === "ALTER lists one id twice") {
+              ghost("alterTable", "u", (logged) => need(logged.indexes[0]).id);
+              await c.query("ALTER TABLE u ADD COLUMN n INTEGER");
+              vi.restoreAllMocks();
+            }
+            if (fault === "ALTER leaves out an index") {
+              vi.spyOn(Catalog.prototype, "change").mockImplementation(function (
+                this: Catalog,
+                change,
+                version,
+              ) {
+                const result = original.call(this, change, version);
+                return {
+                  ...result,
+                  logged: result.logged.map((entry) =>
+                    entry.op !== "alterTable" || entry.table.name !== "u"
+                      ? entry
+                      : {
+                          ...entry,
+                          table: {
+                            ...entry.table,
+                            indexes: entry.table.indexes.filter((index) => index.name !== "ui"),
+                          },
+                        },
+                  ),
+                };
+              });
+              await c.query("ALTER TABLE u ADD COLUMN n INTEGER");
+              vi.restoreAllMocks();
+            }
+            if (fault === "ALTER adds an index it did not build") {
+              ghost("alterTable", "u", firstId + 1);
               await c.query("ALTER TABLE u ADD COLUMN n INTEGER");
               vi.restoreAllMocks();
             }
@@ -1040,7 +1113,15 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
                         ? "another table's ALTER listing a live id refused"
                         : fault === "CREATE TABLE lists a live id"
                           ? "CREATE TABLE listing a live id refused"
-                          : "CREATE TABLE listing a dropped id refused",
+                          : fault === "CREATE TABLE lists a dropped id"
+                            ? "CREATE TABLE listing a dropped id refused"
+                            : fault === "ALTER adds an index it did not build"
+                              ? "ALTER adding an index it did not build refused"
+                              : fault === "CREATE TABLE lists one id twice"
+                                ? "CREATE TABLE listing one id twice refused"
+                                : fault === "ALTER lists one id twice"
+                                  ? "ALTER listing one id twice refused"
+                                  : "ALTER leaving out an index refused",
             );
             return;
           }
@@ -1079,7 +1160,7 @@ for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51
           expect(recovered.harness.governor.usedBytes).toBe(0);
         },
       ),
-      { seed, numRuns: 96 },
+      { seed, numRuns: 160 },
     );
   }, 300_000);
 

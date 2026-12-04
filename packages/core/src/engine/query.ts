@@ -103,7 +103,7 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL, numbered, qualifiedOutput } from "./minted-names.js";
+import { isMinted, mint, NUL, numbered, qualifiedOutput, setNativeNames } from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -1194,10 +1194,12 @@ let recordDeclaredTypes = false;
 export function compileWithDeclaredTypes<T>(compile: () => T): T {
   const outer = recordDeclaredTypes;
   recordDeclaredTypes = true;
+  setNativeNames(true);
   try {
     return compile();
   } finally {
     recordDeclaredTypes = outer;
+    setNativeNames(outer);
   }
 }
 

@@ -404,6 +404,12 @@ export interface InteractionPlanOptions {
    * column existed and updates left holding only their key.
    */
   readonly schemaChanges?: boolean;
+  /**
+   * With `schemaChanges`: whether `DROP COLUMN` takes the column's own indexes, `UNIQUE`
+   * constraint and foreign key with it, as PostgreSQL does (the 1.0 rebuild), instead of being
+   * refused (the 0.x engine). Pair it with the driver's `dropColumnTakesOwnObjects`. Default false.
+   */
+  readonly dropColumnTakesOwnObjects?: boolean;
   /** Adds full-text `MATCH` queries, over keyed tables and over append-only tables it indexes. */
   readonly fullText?: boolean;
   /**
@@ -468,6 +474,12 @@ export interface SimulationDriver {
    * D14): the old key names nothing at once and may be inserted again. Default true.
    */
   readonly keyForwarding?: boolean;
+  /**
+   * Whether `DROP COLUMN` takes the column's own indexes, `UNIQUE` constraint and foreign key
+   * with it (PostgreSQL's rule and the 1.0 rebuild's) rather than being refused (the 0.x engine).
+   * Plans must be generated with the same `dropColumnTakesOwnObjects`. Default false.
+   */
+  readonly dropColumnTakesOwnObjects?: boolean;
   /** Whether errors the driver reports carry `name`; a driver over a text channel may not. */
   close?(): Promise<void>;
 }
@@ -955,9 +967,17 @@ export function generateInteractionPlan(
       if (candidates.length === 0) return;
       const column = stream.pick(candidates);
       const refused =
-        column.unique === true || column.references !== undefined || indexed.has(column.name);
+        options.dropColumnTakesOwnObjects !== true &&
+        (column.unique === true || column.references !== undefined || indexed.has(column.name));
       alter({ kind: "dropColumn", column: column.name }, refused);
       if (!refused) {
+        // Under PostgreSQL's rule the column's own indexes and foreign key go with it.
+        indexes.set(
+          table.name,
+          tableIndexes.filter((index) => !index.columns.includes(column.name)),
+        );
+        if (typeof column.references === "object")
+          children.get(column.references.table)?.delete(table.name);
         live.set(table.name, {
           ...table,
           columns: table.columns.filter((candidate) => candidate !== column),
@@ -2316,10 +2336,14 @@ class ShadowModel {
   readonly tables = new Map<string, ModelTable>();
   readonly indexes = new Map<string, ModelIndex>();
   /** Whether a rekey forwards each key it retires (`SimulationDriver.keyForwarding`). */
-  constructor(readonly keyForwarding = true) {}
+  constructor(
+    readonly keyForwarding = true,
+    /** Whether DROP COLUMN takes its own objects (`SimulationDriver.dropColumnTakesOwnObjects`). */
+    readonly dropColumnTakesOwnObjects = false,
+  ) {}
 
   clone(): ShadowModel {
-    const copy = new ShadowModel(this.keyForwarding);
+    const copy = new ShadowModel(this.keyForwarding, this.dropColumnTakesOwnObjects);
     for (const [name, table] of this.tables) {
       copy.tables.set(name, {
         definition: table.definition,
@@ -2818,7 +2842,11 @@ class ShadowModel {
       const indexed = [...this.indexes.values()].some(
         (index) => index.table === name && index.columns.includes(column.name),
       );
-      if (column.unique === true || column.references !== undefined || indexed) return true;
+      if (this.dropColumnTakesOwnObjects) {
+        for (const [index, model] of this.indexes)
+          if (model.table === name && model.columns.includes(column.name))
+            this.indexes.delete(index);
+      } else if (column.unique === true || column.references !== undefined || indexed) return true;
       replace(
         definition.columns.filter((candidate) => candidate !== column),
         (row) => Object.fromEntries(Object.entries(row).filter(([key]) => key !== column.name)),
@@ -3224,7 +3252,10 @@ class PlanRunner {
     this.#plan = plan;
     this.#driver = driver;
     this.#traceLength = traceLength;
-    this.#model = new ShadowModel(driver.keyForwarding ?? true);
+    this.#model = new ShadowModel(
+      driver.keyForwarding ?? true,
+      driver.dropColumnTakesOwnObjects ?? false,
+    );
   }
 
   async run(): Promise<InteractionRunResult> {

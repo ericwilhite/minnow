@@ -862,7 +862,10 @@ column) DO UPDATE | DO NOTHING` (the row holding the value is updated under its 
 - **`schemaChanges`** (`--schema-changes true`) interleaves `ALTER TABLE` with the writes:
   `ADD COLUMN` with a constant `DEFAULT` (sometimes reusing a dropped column's name), `DROP
 COLUMN`, `RENAME COLUMN`, and `CREATE`/`DROP INDEX`, including drops and renames the engine must
-  refuse because an index or foreign key uses the column. Some inserts then leave the defaulted
+  refuse because an index or foreign key uses the column. With `dropColumnTakesOwnObjects` on
+  the plan and on the driver (both false by default), `DROP COLUMN` instead takes the column's
+  own indexes, `UNIQUE` constraint and foreign key with it, as PostgreSQL does, and the model
+  forgets them. Some inserts then leave the defaulted
   columns out. Columns are added to and dropped from tables that already hold rows, so folds meet
   segments written before a column existed and updates whose only changed column was dropped,
   and reads meet them through every path, the secondary-index selections among them.
@@ -917,7 +920,8 @@ still block some plan, and every other plan must run to the end. A fixed finding
 and its seeds join the regression seeds. Rekeying plans run there too, judged by PostgreSQL's behaviour: the
 1.0 rebuild keeps no key forwards (decision D14), so the driver declares `keyForwarding: false`
 and the model frees a retired key at once: it reads nothing on another connection and may be
-inserted again.
+inserted again. Schema-change plans there set `dropColumnTakesOwnObjects` on both, for the same
+reason.
 
 The browser driver recovers a crash by reloading the document. A new worker in the same document
 is enough on Chromium and Firefox, but WebKit can keep a transaction the dead worker still had
