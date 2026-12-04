@@ -54,7 +54,7 @@ export const NEXT_PARITY_GAPS: readonly ParityGap[] = [
     message:
       /^The executor does not support an expression evaluated in producer phases \(text concatenation, JSON expansion or a JSON aggregate\) inside a UNION ALL arm/u,
     reason:
-      "text concatenation or JSON work inside a UNION ALL arm, or in the input of ROLLUP, CUBE or GROUPING SETS",
+      "producer-phase work (such as numeric-to-text rendering) in a UNION ALL arm, including ROLLUP, CUBE or GROUPING SETS",
   },
 ];
 

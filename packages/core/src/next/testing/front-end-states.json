@@ -181,6 +181,11 @@
   },
   {
     "file": "query.ts",
+    "message": "CREATE TABLE AS with a column name list is not supported",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "Conflicting identity declarations for column X",
     "state": "42601"
   },
@@ -268,6 +273,11 @@
     "file": "query.ts",
     "message": "RIGHT JOIN is only supported as the sole join",
     "state": "0A000"
+  },
+  {
+    "file": "query.ts",
+    "message": "column \"X\" has pseudo-type record",
+    "state": "42P16"
   },
   {
     "file": "query.ts",

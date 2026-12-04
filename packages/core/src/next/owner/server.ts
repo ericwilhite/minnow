@@ -1,4 +1,5 @@
 import { ownedController, ownedSignal } from "../signals.js";
+import { replaySummary } from "../lower/create.js";
 import type { LiveHandle } from "../live/runtime.js";
 import {
   SnapshotConnection,
@@ -82,10 +83,12 @@ import {
   type Hello,
   type OwnerMessage,
   type Request,
+  type StatementRequest,
   type StatementSummary,
   type StepDown,
   type WireColumnMeta,
 } from "./protocol.js";
+import type { PhysicalType } from "../types.js";
 
 /** The slice of a MessagePort the server needs (a Worker's own scope works too). */
 export interface ServerPort {
@@ -964,7 +967,7 @@ class Connection {
       return "other";
     let planned: PlannedStatement;
     try {
-      planned = this.#planStatement(this.#engineSession(slot), request.text, request.prepared);
+      planned = this.#planStatement(this.#engineSession(slot), request);
     } catch {
       return "other";
     }
@@ -1069,7 +1072,7 @@ class Connection {
     const lowering: { text: string | null } = { text: null };
     if (request.t === "statement" && session !== null) {
       try {
-        planned = this.#planStatement(session, request.text, request.prepared, lowering);
+        planned = this.#planStatement(session, request, lowering);
         if (
           request.scopedTransaction === true &&
           (planned.control === "begin" ||
@@ -1128,7 +1131,16 @@ class Connection {
       // PostgreSQL before failing; an unadmitted, expired or refused retry above took none.
       if (lowering.text !== null) session?.statementFailed(lowering.text);
       session?.fail();
-      this.#finishLedger(request, planned, before, session, null, true, planError);
+      if (scope === "standalone")
+        // Refused before it ran, as an execution failure is refused: a resend gets the same
+        // refusal, never a run against a schema changed since (#87 r2 review: a resend after
+        // ADD COLUMN committed the copy the original refused with 42703).
+        engine.ledger.record(this.clientId, request.seq, {
+          kind: "failed",
+          code: errorCode(planError),
+          recordedAtMs: now,
+        });
+      else this.#finishLedger(request, planned, before, session, null, true, planError);
       this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
       return;
     }
@@ -1138,30 +1150,38 @@ class Connection {
   /** Plans against the session's catalog (a transaction's own DDL included). */
   #planStatement(
     session: EngineSession,
-    text: string | null,
-    prepared: number | null,
+    request: StatementRequest,
     lowering: { text: string | null } = { text: null },
   ): PlannedStatement {
-    // Records the text being lowered: when lowering throws, it stays (`statementFailed`).
-    const plan = (sql: string): PlannedStatement => {
+    const { text, prepared } = request;
+    // Records the text being lowered: when lowering throws, it stays (`statementFailed`). The
+    // lowerer fixes parameter types without their modifiers, as PostgreSQL fixes `param_types`
+    // (lower/coerce.ts `ParameterTypes`): a re-plan after the target column's precision or length
+    // changed assigns to the new column (#87 r5 review), and so does the first plan (r6 review).
+    const plan = (sql: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement => {
       lowering.text = sql;
-      const planned = session.plan(sql);
+      const planned = session.plan(sql, parameterTypes);
       lowering.text = null;
       return planned;
     };
     if (prepared !== null) {
       const entry = this.#prepared.get(String(prepared));
       if (entry === undefined) {
-        if (text !== null) return plan(text);
+        // A resend on a new connection: the handle's SQL with the types it was prepared with,
+        // never types inferred again (#87 r5 review).
+        if (text !== null) return plan(text, request.parameterTypes);
         throw new ProtocolError(`Prepared statement ${String(prepared)} does not exist`);
       }
       if (text !== null && text !== entry.text)
         throw new ProtocolError("Prepared fallback SQL does not match its handle");
       // Re-planned against the session's catalog when it differs (the planned entry stays the
-      // shared one, so a transaction's private plan never outlives it).
+      // shared one, so a transaction's private plan never outlives it), with the types it was
+      // prepared with: PostgreSQL's re-analysis keeps a prepared statement's parameter types, and
+      // refuses with the planner's SQLSTATE a plan they no longer fit (#87 r4 review: a handle run
+      // after a committed column swap inferred them again and committed another row).
       return entry.planned.catalogVersion === session.catalogVersion
         ? entry.planned
-        : plan(entry.text);
+        : plan(entry.text, entry.planned.parameters);
     }
     if (text === null) throw new ProtocolError("A statement needs text or a prepared id");
     return plan(text);
@@ -1238,13 +1258,33 @@ class Connection {
       return;
     }
     const counts = outcome.counts;
-    // Rows the caller asked for are not kept by the ledger: say so, never answer with none.
+    // A replay answers from the statement's text and its recorded counts, not from a plan of it
+    // today (#87 review: a CREATE TABLE AS's target exists now; #87 r6 review: a renamed column
+    // leaves a committed INSERT or UPDATE unplannable). A request by prepared handle carries no
+    // text: the handle's own SQL (#87 r2 review).
+    const text =
+      request.t === "statement"
+        ? (request.text ??
+          (request.prepared === null
+            ? null
+            : (this.#prepared.get(String(request.prepared))?.text ?? null)) ??
+          planned?.text ??
+          null)
+        : null;
+    const summary = text === null ? null : replaySummary(text, counts);
+    // Rows the caller asked for are not kept by the ledger: say so, never answer with none. Whether
+    // the statement returned rows comes from the statement (a query, SHOW, or RETURNING: a plan
+    // with columns), whatever the caller asked for; a statement whose text is unknown cannot say,
+    // and unknown is not none (#87 r5 and r6 reviews: a replayed INSERT ... RETURNING answered zero
+    // rows, and a prepared CREATE TABLE answered that its rows were lost; r7 review: a SHOW
+    // replayed inside its transaction answered `SHOW 0`).
+    const returnsRows =
+      request.t === "statement" &&
+      (planned !== null && !(summary?.createTableAs ?? false)
+        ? planned.kind === "query" || planned.columns.length > 0
+        : (summary?.returnsRows ?? true));
     const wantedRows =
-      (request.t === "statement" &&
-        request.result.wantRows &&
-        planned !== null &&
-        planned.kind === "modify" &&
-        planned.columns.length > 0) ||
+      (request.t === "statement" && request.result.wantRows && returnsRows) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
     if (wantedRows) {
       this.post({
@@ -1263,8 +1303,11 @@ class Connection {
       frames: [],
       summary: {
         command:
-          planned?.lowered.command ?? (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
-        rowCount: rows,
+          (summary?.createTableAs === true ? summary.command : null) ??
+          planned?.lowered.command ??
+          summary?.command ??
+          (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
+        rowCount: summary?.createTableAs === true ? summary.rowCount : rows,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
         replayed: true,
@@ -1284,6 +1327,9 @@ class Connection {
         : null,
       windowBytes: result?.windowBytes ?? 2 * BATCH_TARGET_BYTES,
       frameRows: result?.frameRows ?? null,
+      ...(request.t === "statement" && request.prepared !== null
+        ? { preparedParameters: true }
+        : {}),
       ...(result?.recycle === true ? { outputBuffers: this.#returnPool() } : {}),
     };
   }

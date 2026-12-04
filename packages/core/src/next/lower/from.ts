@@ -1,4 +1,4 @@
-import { rememberRowOutputName } from "../../engine/json-call-sources.js";
+import { isViewBody, rememberRowOutputName } from "../../engine/json-call-sources.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
 import { viewSources } from "./view-sources.js";
 /**
@@ -40,12 +40,30 @@ import { constantRows } from "./constant-rows.js";
 import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
-import type { PhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
 import { DUAL_TABLE } from "../../engine/query.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
-import { baseType, coerce, commonType, comparisonType, settle, type Typed } from "./coerce.js";
+import { list, listed, vary, varying } from "./allow-list.js";
+import {
+  baseType,
+  coerce,
+  commonType,
+  comparisonType,
+  listedAll,
+  opaque,
+  pgTypes,
+  pgTypesOf,
+  plannedOf,
+  samePlanned,
+  settle,
+  type Analysed,
+  type PgTypes,
+  type Planned,
+  type Typed,
+} from "./coerce.js";
+import { VARCHAR } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
 import {
   asBool,
@@ -118,7 +136,14 @@ type EntryKind = "base" | "inner" | "left" | "semi" | "anti" | "full";
 
 interface Resolved {
   readonly label?: string;
+  /** lower/allow-list.ts: a read of the column is listed, and never folded to a constant. */
+  readonly listed?: true;
+  readonly varying?: true;
   readonly record?: true;
+  readonly composite?: true;
+  readonly analysed?: Analysed;
+  readonly planned?: Planned;
+  readonly nonNull?: readonly number[];
   readonly local: number;
   readonly type: PhysicalType;
   readonly nullable: boolean;
@@ -140,6 +165,8 @@ interface Entry {
   build(pushed: readonly Typed[], locator: boolean): Unit;
   /** A table read, for its row locator (DML targets). */
   readonly read?: TableRead;
+  /** A table's or view's entry: its whole row has that relation's named composite type. */
+  readonly named?: true;
   /** Distinct estimate of a local column, for join estimates. */
   distinct(local: number): number | null;
 }
@@ -193,6 +220,10 @@ function relationEntry(
           nullable: found.nullable,
           big: found.big,
           ...(found.record ? { record: true as const } : {}),
+          ...(found.composite ? { composite: true as const } : {}),
+          ...(found.listed ? { listed: true as const } : {}),
+          ...(found.varying ? { varying: true as const } : {}),
+          ...pgTypesOf(found),
           ...(found.collation === undefined ? {} : { collation: found.collation }),
         };
   };
@@ -248,6 +279,7 @@ function tableEntry(
     qualifiers: [alias, table.name],
     nullSupplied,
     read,
+    named: true,
     resolve: (name) => {
       const def = read.columnByName(name);
       if (def === undefined) return undefined;
@@ -257,6 +289,8 @@ function tableEntry(
         type: def.type,
         nullable: def.nullable,
         big: def.type.kind === "int64",
+        ...(def.declared.declaredTypeName === VARCHAR ? {} : { listed: true as const }),
+        varying: true,
       };
     },
     field: (ordinal) => {
@@ -269,6 +303,8 @@ function tableEntry(
             type: def.type,
             nullable: def.nullable,
             big: def.type.kind === "int64",
+            ...(def.declared.declaredTypeName === VARCHAR ? {} : { listed: true as const }),
+            varying: true,
           };
     },
     names: () => table.columns.map((def) => def.name),
@@ -354,7 +390,19 @@ export function lowerFrom(
     const id = builder.source();
     const qualifiers = [source.alias];
     if (source.lateral === true) throw unsupported("lateral", "LATERAL");
-    const derived = (inner: LoweredRel) => {
+    // A subquery's planned type is one its reader's plan may or may not keep (`opaque`); the
+    // front end's own windowed and set operation sources are the query they were written in.
+    const derived = (lowered: LoweredRel, named = false, flattened = false): Entry => {
+      const inner = flattened
+        ? lowered
+        : {
+            ...lowered,
+            columns: lowered.columns.map((col) => {
+              const { analysed: _analysed, planned: _planned, ...rest } = col;
+              void [_analysed, _planned];
+              return { ...rest, ...opaque(col) };
+            }),
+          };
       const aliases = source.columnAliases;
       const renamed =
         aliases === undefined
@@ -367,16 +415,30 @@ export function lowerFrom(
                 label: aliases[index] ?? col.label ?? col.name,
               })),
             };
-      return relationEntry(id, kind, nullSupplied, qualifiers, renamed, builder);
+      const entry = relationEntry(id, kind, nullSupplied, qualifiers, renamed, builder);
+      return named ? { ...entry, named: true } : entry;
     };
     if (source.derived !== undefined)
-      return derived(lowerInner(source.derived, builder, options.outer));
+      return derived(
+        lowerInner(source.derived, builder, options.outer),
+        isViewBody(source.derived),
+      );
+    // A set operation source is the front end's form of a query that is one (a written subquery
+    // of it is a derived source around it).
     if (source.union !== undefined)
-      return derived(lowerSetOperation(source.union, builder, lowerInner, options.outer));
+      return derived(
+        lowerSetOperation(source.union, builder, lowerInner, options.outer),
+        false,
+        true,
+      );
     if (source.recursive !== undefined)
       return derived(lowerRecursive(source.recursive, builder, lowerInner));
     if (source.windowed !== undefined)
-      return derived(lowerWindowed(source.windowed, builder, lowerInner, options.outer));
+      return derived(
+        lowerWindowed(source.windowed, builder, lowerInner, options.outer),
+        false,
+        true,
+      );
     const work = builder.workTables.get(source.table);
     if (work !== undefined)
       return derived({
@@ -404,10 +466,15 @@ export function lowerFrom(
   const byQualifier = (qualifier: string) =>
     entries.filter((entry) => entry.qualifiers.includes(qualifier));
   const typedOf = (entry: Entry, found: Resolved): Typed => ({
-    expr: column(virtual(entry.source, found.local), found.type),
+    expr: list(
+      vary(column(virtual(entry.source, found.local), found.type), found.varying),
+      found.listed,
+    ),
     nullable: found.nullable || entry.nullSupplied,
     big: found.big,
     ...(found.record ? { record: true as const } : {}),
+    ...(found.composite ? { composite: true as const } : {}),
+    ...pgTypesOf(found),
     ...(found.collation === undefined ? {} : { collation: found.collation }),
   });
   const attachments: Attachment[] = [];
@@ -436,6 +503,7 @@ export function lowerFrom(
       const found = entry?.field(ordinal);
       return entry && found ? typedOf(entry, found) : undefined;
     },
+    namedRow: (qualifier) => byQualifier(qualifier)[0]?.named === true,
     rowPresence: (qualifier) => {
       const entry = byQualifier(qualifier)[0];
       if (!entry?.nullSupplied) return { expr: boolLiteral(true), nullable: false, big: false };
@@ -493,8 +561,12 @@ export function lowerFrom(
         if (outer === undefined) return undefined;
         const slot = builder.slot(outer.expr.type);
         bindings.push({ slot, typed: outer });
+        // The outer row's value, as PostgreSQL's PARAM_EXEC: listed and varying as it is.
         return {
-          expr: { op: "param", slot, type: outer.expr.type },
+          expr: list(
+            vary({ op: "param", slot, type: outer.expr.type }, varying(outer.expr)),
+            listed(outer.expr),
+          ),
           nullable: outer.nullable,
           big: outer.big,
         };
@@ -555,6 +627,9 @@ export function lowerFrom(
             type: innerColumn?.type ?? { kind: "text" },
             nullable: true,
             big: innerColumn?.big ?? false,
+            // The planned subquery's types, as a SubPlan's (subselect.c build_subplan).
+            ...(innerColumn === undefined ? {} : pgTypesOf(innerColumn)),
+            ...(innerColumn?.listed ? { listed: true as const } : {}),
           }
         : {
             name: "(subquery)",
@@ -641,9 +716,10 @@ export function lowerFrom(
       expr:
         directIn && request.quantifier === "all"
           ? { op: "not", arg: column(virtual(id, 0), result.type), type: { kind: "bool" } }
-          : column(virtual(id, 0), result.type),
+          : list(column(virtual(id, 0), result.type), result.listed),
       nullable: result.nullable,
       big: result.big,
+      ...pgTypesOf(result),
     };
   }
 
@@ -1491,9 +1567,10 @@ export function lowerSetOperation(
       const col = at(rel.columns, position);
       return (
         rel.pending?.[position] ?? {
-          expr: column(position, col.type),
+          expr: list(column(position, col.type), col.listed),
           nullable: col.nullable,
           big: col.big,
+          ...pgTypesOf(col),
         }
       );
     };
@@ -1512,10 +1589,18 @@ export function lowerSetOperation(
       const casts = input.columns.map((_, position) =>
         coerce(side(input, position), at(types, position), "implicit", builder.parameters),
       );
-      if (casts.every((cast) => cast.expr.op === "column")) return input;
+      // Each column takes the common type: dropping a modifier is no cast, so a cast's own type
+      // can keep a numeric(4,2) that the other side's values do not have.
+      if (
+        casts.every(
+          (cast, position) =>
+            cast.expr.op === "column" && samePhysicalType(cast.expr.type, at(types, position)),
+        )
+      )
+        return input;
       const columns = input.columns.map((col, position) => ({
         ...col,
-        type: casts[position]?.expr.type ?? col.type,
+        type: at(types, position),
       }));
       return {
         rel: {
@@ -1531,12 +1616,32 @@ export function lowerSetOperation(
     };
     const left = conform(acc);
     const right = conform(next);
-    const columns = left.columns.map((col, position) => ({
-      ...col,
-      nullable: col.nullable || (right.columns[position]?.nullable ?? true),
-      big: col.big || (right.columns[position]?.big ?? false),
-    }));
     const [kind, all] = op.split(" ") as ["union" | "intersect" | "except", string | undefined];
+    const columns = left.columns.map((col, position) => {
+      const {
+        analysed: _analysed,
+        planned: _planned,
+        listed: _listed,
+        varying: _varying,
+        ...rest
+      } = col;
+      void [_analysed, _planned, _listed, _varying];
+      return {
+        ...rest,
+        nullable: col.nullable || (right.columns[position]?.nullable ?? true),
+        big: col.big || (right.columns[position]?.big ?? false),
+        // Listed when both sides are; never a constant: the planner pulls no member's constant up
+        // through a set operation (a multi-row VALUES list is one).
+        ...(listedAll([side(acc, position), side(next, position)])
+          ? { listed: true as const }
+          : {}),
+        varying: true as const,
+        ...setOperationTypes(kind, at(types, position), [
+          side(acc, position),
+          side(next, position),
+        ]),
+      };
+    });
     // Every set operation but UNION ALL compares rows, and json has no equality operator.
     if (
       !(kind === "union" && all === "all") &&
@@ -1562,6 +1667,31 @@ export function lowerSetOperation(
   return rows === null
     ? acc
     : { ...acc, rel: { op: "values", id: builder.id(), rows, output: outputColumns(acc.columns) } };
+}
+
+/**
+ * A set operation column's PostgreSQL types (`pgTypes`). Observed in PGlite, CREATE TABLE AS of
+ * `n42 UNION SELECT NULL` is numeric, as analysed, while `n42 EXCEPT SELECT NULL` is numeric(4,2)
+ * and `NULL EXCEPT SELECT n42` numeric: EXCEPT and INTERSECT plan as their left input (the SetOp
+ * node's target list is its left child's), an untyped one as the analysis's type. A UNION whose
+ * inputs plan as they are analysed has the analysis's type; one whose input's plan differs is a
+ * planned type next/ does not follow.
+ */
+function setOperationTypes(
+  kind: "union" | "intersect" | "except",
+  type: PhysicalType,
+  sides: readonly [Typed, Typed],
+): PgTypes {
+  // A side's parameter that changes its planned type when NULL changes the column's too.
+  const { analysed, nonNull } = pgTypes(type, sides);
+  const own = { ...(analysed === undefined ? {} : { analysed }), ...(nonNull ? { nonNull } : {}) };
+  const analysis = analysed ?? type;
+  const [left] = sides;
+  if (kind !== "union") {
+    const planned = left.pending === undefined ? plannedOf(left) : analysis;
+    return samePlanned(planned, analysis) ? own : { ...own, planned };
+  }
+  return sides.every((side) => side.planned === undefined) ? own : { ...own, planned: "unknown" };
 }
 
 /** WITH RECURSIVE (and GENERATE_SERIES): base, then the step over the work table, to a fixpoint. */

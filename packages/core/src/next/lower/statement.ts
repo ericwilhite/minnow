@@ -4,6 +4,7 @@
  * end's `CompiledStatement` alone, before any catalog lookup, so the owner can classify a request
  * (protocol "standalone" rules, owner/sequence.ts) without lowering it.
  */
+import type { CompiledStatement } from "../../engine/query.js";
 import type { NativeStatement } from "./statements.js";
 
 export type StatementKind = "query" | "modify" | "ddl" | "transactionControl" | "utility";
@@ -53,7 +54,7 @@ const TRANSACTION_COMMANDS = {
  * `compileWithDeclaredTypes` (lowering always is); compiled without it, the front end makes it an
  * unfiltered DELETE and keeps no trace of the spelling, so it reports `DELETE`.
  */
-export function classifyStatement(statement: NativeStatement): StatementClass {
+export function classifyStatement(statement: NativeStatement | CompiledStatement): StatementClass {
   switch (statement.kind) {
     case "select":
       return { kind: "query", command: "SELECT", controlsTransaction: false };

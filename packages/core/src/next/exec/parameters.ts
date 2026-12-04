@@ -190,8 +190,17 @@ export interface ParameterBinding {
 
 /** Each private FTS text copy participates in the same sizing, ownership and checkpoint
  * path as every ordinary slot. Numeric uses never rewrite its original query spelling. */
+/**
+ * What binding reads of a plan: its parameter types and placeholders. A statement that binds
+ * without running a physical plan (a CREATE TABLE AS that copies nothing) passes just these.
+ */
+export type ParameterShape = Pick<
+  PhysicalPlan,
+  "parameters" | "placeholderCount" | "ftsParameters" | "clockSlot"
+>;
+
 function inputValue(
-  plan: PhysicalPlan,
+  plan: ParameterShape,
   values: readonly ParameterValue[],
   slot: number,
 ): ParameterValue | undefined {
@@ -202,7 +211,7 @@ function inputValue(
   return source === undefined ? null : values[source];
 }
 export function validateParameterCount(
-  plan: PhysicalPlan,
+  plan: ParameterShape,
   values: readonly ParameterValue[],
 ): void {
   if (values.length !== plan.placeholderCount)
@@ -214,7 +223,7 @@ export function validateParameterCount(
 
 /** Only scans caller-owned inputs; does not create encoded copies or numeric scratch. */
 export function prepareParameters(
-  plan: PhysicalPlan,
+  plan: ParameterShape,
   values: readonly ParameterValue[],
   signal?: AbortSignal,
   capacity = Infinity,

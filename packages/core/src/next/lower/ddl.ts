@@ -24,6 +24,7 @@ import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-so
 import {
   ENUM_LABEL_LIMIT,
   ENUM_LABEL_BYTES,
+  samePhysicalType,
   type PhysicalType,
   type SqlTypeDescriptor,
 } from "../types.js";
@@ -36,7 +37,7 @@ import { integerLiteralValue } from "./literals.js";
 import type { FlatVector } from "../vector/vector.js";
 import { INT128_MAX, INT128_MIN } from "../vector/int128.js";
 import { UnsupportedPlanError } from "../errors.js";
-import { coerce, ParameterTypes } from "./coerce.js";
+import { canImplicitlyCast, coerce, ParameterTypes } from "./coerce.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
@@ -110,10 +111,43 @@ function checkColumns(
   return positionsOf(names, columns, `CHECK ${name}`);
 }
 
+/** PostgreSQL's btree families with cross-type equality (integer_ops, float_ops, datetime_ops). */
+function equalityFamily(type: PhysicalType): string | null {
+  if (type.kind === "int32" || type.kind === "int64") return "integer";
+  if (type.kind === "float32" || type.kind === "float64") return "float";
+  if (type.kind === "date" || type.kind === "timestamp") return "datetime";
+  return null;
+}
+
+/**
+ * A foreign key's column types against its key's, as PostgreSQL's ATAddForeignKeyConstraint: it
+ * needs the key opclass's equality to take the referencing type, directly (same family) or by an
+ * implicit cast, else 42804. A pair PostgreSQL accepts but next/ cannot compare (its catalog keeps
+ * one physical type per key column) is 0A000 (divergences.ts FOREIGN_KEY_TYPE_NEXT_CANNOT_COMPARE),
+ * never the catalog's own check.
+ */
+export function checkForeignKeyTypes(
+  name: string,
+  child: ReadonlyArray<PhysicalType | undefined>,
+  parent: ReadonlyArray<PhysicalType | undefined>,
+): void {
+  child.forEach((from, i) => {
+    const to = parent[i];
+    if (from === undefined || to === undefined || samePhysicalType(from, to)) return;
+    const family = equalityFamily(from);
+    if (!canImplicitlyCast(from, to) && (family === null || family !== equalityFamily(to)))
+      throw new PlanningError(`foreign key constraint "${name}" cannot be implemented`, "42804");
+    throw new PlanningError(
+      `foreign key constraint "${name}" between columns of different types is not supported`,
+      "0A000",
+    );
+  });
+}
+
 function foreignKeyInput(
   key: ForeignKeyDefinition,
   definition: TableDefinition,
-  columns: ReadonlyArray<{ readonly name: string }>,
+  columns: ReadonlyArray<{ readonly name: string; readonly type: PhysicalType }>,
   catalog: CatalogView,
 ): TableInput["foreignKeys"][number] {
   if (key.parentTable === definition.name) {
@@ -138,13 +172,25 @@ function foreignKeyInput(
         "number of referencing and referenced columns for foreign key disagree",
         "42830",
       );
+    const childPositions = positionsOf(
+      key.columns ?? [key.column],
+      columns,
+      `foreign key ${key.name}`,
+    );
+    checkForeignKeyTypes(
+      key.name,
+      childPositions.map((position) => columns[position]?.type),
+      positionsOf(names, columns, `foreign key ${key.name}`).map(
+        (position) => columns[position]?.type,
+      ),
+    );
     return {
       name: key.name,
       parentTableId: "self",
       parentIndexId: same(primary) ? "primary" : { unique: unique?.name ?? "" },
       ...referenceActions(key),
       enforced: key.enforced !== false,
-      columns: positionsOf(key.columns ?? [key.column], columns, `foreign key ${key.name}`),
+      columns: childPositions,
     };
   }
   const parent = catalog.tableByName(key.parentTable);
@@ -170,13 +216,19 @@ function foreignKeyInput(
       `there is no unique constraint matching given keys for referenced table "${parent.name}"`,
       "42830",
     );
+  const childPositions = positionsOf(childNames, columns, `foreign key ${key.name}`);
+  checkForeignKeyTypes(
+    key.name,
+    childPositions.map((position) => columns[position]?.type),
+    parentIndex.columnIds.map((id) => parent.columns.find((column) => column.id === id)?.type),
+  );
   return {
     name: key.name,
     parentTableId: parent.id,
     parentIndexId: parentIndex.id,
     ...referenceActions(key),
     enforced: key.enforced !== false,
-    columns: positionsOf(childNames, columns, `foreign key ${key.name}`),
+    columns: childPositions,
   };
 }
 
@@ -592,7 +644,7 @@ function existingTable(catalog: CatalogView, name: string): TableDef {
   return table;
 }
 
-function relationExists(catalog: CatalogView, name: string): boolean {
+export function relationExists(catalog: CatalogView, name: string): boolean {
   return (
     catalog.tableByName(name) !== undefined ||
     catalog.views.some((view) => view.name === name) ||

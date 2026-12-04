@@ -346,6 +346,12 @@ export interface StatementRequest extends RequestHeader {
    * reconnect. Null requires a live connection-owned cache entry. */
   readonly text: string | null;
   readonly prepared: number | null;
+  /**
+   * With `text` as a prepared handle's fallback: the parameter types the owner prepared it with
+   * (`Prepared.parameters`), so a new connection plans the fallback with them, never with types
+   * inferred again (#87 r5 review). Absent: inferred from `text`.
+   */
+  readonly parameterTypes?: readonly PhysicalType[];
   /** Familiar public query/cursor API: owner refuses non-query plans before any execution. */
   readonly queryOnly?: boolean;
   /** A callback transaction owns BEGIN/COMMIT/ROLLBACK; SQL savepoints remain allowed. */
@@ -853,6 +859,20 @@ export function parseClientMessage(value: unknown): ClientMessage {
     typeof value.scopedTransaction !== "boolean"
   )
     throw new ProtocolError("Statement scopedTransaction must be a boolean");
+  if (
+    kind === "statement" &&
+    "parameterTypes" in value &&
+    (!Array.isArray(value.parameterTypes) ||
+      (value as { prepared?: unknown }).prepared === null ||
+      (value as { text?: unknown }).text === null ||
+      value.parameterTypes.some(
+        (type: unknown) =>
+          typeof type !== "object" ||
+          type === null ||
+          typeof (type as { kind?: unknown }).kind !== "string",
+      ))
+  )
+    throw new ProtocolError("Statement parameterTypes must be a prepared fallback's types");
   if (kind === "hello" && (value as Partial<Hello>).protocol === undefined)
     throw new ProtocolError("Hello without a protocol version");
   if (kind === "returnBuffers") {

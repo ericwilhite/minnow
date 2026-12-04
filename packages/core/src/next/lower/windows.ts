@@ -23,7 +23,7 @@ import type {
   WindowFrame,
   WindowSpec,
 } from "../../plan/model.js";
-import { baseType, coerce, type Typed } from "./coerce.js";
+import { baseType, coerce, unmodified, type Typed } from "./coerce.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { lowerExpression } from "./expressions.js";
 import type { BlockLowerer, OuterResolver } from "./from.js";
@@ -60,6 +60,19 @@ const RANKING: Readonly<Record<string, string>> = {
   MAX: "max",
 };
 
+/** Window functions with one result type (`signature`): the others take their argument's. */
+const FIXED_RESULT: ReadonlySet<string> = new Set([
+  "row_number",
+  "rank",
+  "dense_rank",
+  "percent_rank",
+  "cume_dist",
+  "ntile",
+  "count",
+  "sum",
+  "avg",
+]);
+
 function int(value: number | bigint, type: PhysicalType): ScalarExpr {
   const literal = integerLiteral(
     typeof value === "bigint" ? value : BigInt(Math.trunc(value)),
@@ -74,7 +87,13 @@ function int(value: number | bigint, type: PhysicalType): ScalarExpr {
 function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
-): { fn: string; type: PhysicalType; nullable: boolean; big: boolean } {
+): {
+  fn: string;
+  type: PhysicalType;
+  analysed?: "bpchar" | "varchar";
+  nullable: boolean;
+  big: boolean;
+} {
   const name = RANKING[spec.name];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;
@@ -113,7 +132,14 @@ function signature(
     if (aggregateResult(name, [arg]) === null)
       throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
   }
-  return { fn: name, type: arg, nullable: true, big: argument?.big ?? false };
+  // The result has no modifier, as in PostgreSQL (#87 r9 ruling 4): lag over numeric(4,2) is
+  // numeric, over varchar(3) character varying; max over varchar(3) is text.
+  return {
+    fn: name,
+    ...unmodified({ ...argument, type: arg }, name !== "min" && name !== "max"),
+    nullable: true,
+    big: argument?.big ?? false,
+  };
 }
 
 function fallbackOf(
@@ -308,7 +334,10 @@ export function lowerWindowed(
             : coerce(
                 lowerExpression(
                   inputs.fallbackExpression.kind === "case"
-                    ? (inputs.fallbackExpression.otherwise ?? { kind: "literal", value: null })
+                    ? (inputs.fallbackExpression.branches[0]?.then ?? {
+                        kind: "literal",
+                        value: null,
+                      })
                     : inputs.fallbackExpression,
                   {
                     column: (reference) => {
@@ -349,11 +378,17 @@ export function lowerWindowed(
         type: result.type,
       });
       results.set(spec, columns.length + added.length);
+      // Never folded to a constant; listed (lower/allow-list.ts) when its function has one result
+      // type, or when its argument is listed (lag, first_value, min, … typed by `unmodified`).
+      const fixed = FIXED_RESULT.has(RANKING[spec.name] ?? "");
       added.push({
         name: spec.alias,
         type: result.type,
         nullable: result.nullable,
         big: result.big,
+        ...(result.analysed === undefined ? {} : { analysed: result.analysed }),
+        ...(fixed || argument?.listed === true ? { listed: true as const } : {}),
+        varying: true as const,
       });
     }
     columns = [...columns, ...added];

@@ -8,7 +8,14 @@ import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import type { ParameterTypes, Typed } from "./coerce.js";
+import {
+  pgTypesOf,
+  type Analysed,
+  type ParameterTypes,
+  type Planned,
+  type Typed,
+} from "./coerce.js";
+import { list } from "./allow-list.js";
 import { PlanningError } from "./errors.js";
 import type { ExpressionState, Scope } from "./expressions.js";
 import type { PlanningStatistics } from "./statistics.js";
@@ -17,6 +24,16 @@ import type { OuterResolver } from "./from.js";
 /** An output column of a lowered relation, with what result descriptors need. */
 export interface RelColumn {
   readonly record?: true;
+  /** With `record`: a named composite (coerce.ts `Typed.composite`). */
+  readonly composite?: true;
+  /** PostgreSQL's analysis and planned types where they are not `type` (coerce.ts `Typed`). */
+  readonly analysed?: Analysed;
+  readonly planned?: Planned;
+  readonly nonNull?: readonly number[];
+  /** On CREATE TABLE AS's allow-list (lower/allow-list.ts `listed`); a read of it is too. */
+  readonly listed?: true;
+  /** Never folded to a constant (lower/allow-list.ts `varying`); a read of it is not either. */
+  readonly varying?: true;
   readonly name: string;
   /** SQL display label; name remains the unique internal binding identity. */
   readonly label?: string;
@@ -48,6 +65,8 @@ export interface LoweredRel {
 export class PlanBuilder {
   /** Bound source references, before access/optimizer pruning; stable catalog identities. */
   readonly columnDependencies = new Map<number, Set<number>>();
+  /** DISTINCT's original window input binds ORDER BY to the outer projection's positions. */
+  readonly windowOrderTargets = new WeakMap<CompiledQuery, readonly number[]>();
   /** Definition-only binding; returned relations are discarded, never execution inputs. */
   catalogDeclarations?: (query: CompiledQuery, outer?: OuterResolver) => void;
   depend(table: TableDef, columnId: number): void {
@@ -136,7 +155,14 @@ export class PlanBuilder {
         output: [{ name: only.name, type: only.type, nullable: true }],
       },
     });
-    return { expr: { op: "param", slot, type: only.type }, nullable: true, big: only.big };
+    // PostgreSQL's types are the planned subquery's, as an InitPlan's are (subselect.c
+    // build_subplan: get_first_col_type; #87 r12).
+    return {
+      expr: list({ op: "param", slot, type: only.type }, only.listed),
+      nullable: true,
+      big: only.big,
+      ...pgTypesOf(only),
+    };
   }
   /** An uncorrelated EXISTS as an init plan: `count(*) > 0` over one row of the subquery. */
   existsInitPlan(inner: LoweredRel): Typed {
@@ -313,6 +339,8 @@ export function relationScope(columns: readonly RelColumn[], qualifiers: readonl
         nullable: found.nullable,
         big: found.big,
         ...(found.record ? { record: true as const } : {}),
+        ...(found.composite ? { composite: true as const } : {}),
+        ...pgTypesOf(found),
         ...(found.collation === undefined ? {} : { collation: found.collation }),
       };
     },

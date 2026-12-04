@@ -13,7 +13,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { compileQuery } from "../../engine/query.js";
+import { compileQuery, createPreparedQuery } from "../../engine/query.js";
 import {
   FRONT_END_STATES,
   frontEndError,
@@ -80,6 +80,8 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "CREATE TABLE dup_fk(n INT REFERENCES a(id) ON DELETE CASCADE ON DELETE SET NULL)",
     "Multiple ON DELETE clauses are not allowed",
   ],
+  // #87 r12: an implicit row constructor in CREATE TABLE AS's select list, as ROW(…).
+  ["CREATE TABLE r AS SELECT (id, v) AS r FROM a", 'column "r" has pseudo-type record'],
   ["SELECT '[]'::json -> 1.5", "-> array positions are integers"],
   ["SELECT '{}'::json ->> true", "->> keys are member names or array positions"],
   ["SELECT * FROM missing", "SELECT * requires known columns for: "],
@@ -125,10 +127,11 @@ const CASES: ReadonlyArray<readonly [sql: string, message: string, source?: "pub
     "Conflicting identity declarations for column ",
   ],
   ["CREATE TABLE t (c integer, c integer)", "CREATE TABLE column names must be unique"],
-  ["SELECT id FROM a GROUP BY v", "Selected column must appear in GROUP BY"],
+  ["SELECT id FROM a GROUP BY v", "Selected column must appear in GROUP BY", "published"],
   [
     "SELECT id FROM a GROUP BY id HAVING v > 0",
     "HAVING conditions must use aggregates, literals, or GROUP BY expressions",
+    "published",
   ],
   [
     "SELECT count(*) OVER (ORDER BY id, v RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM a",
@@ -207,13 +210,17 @@ describe("every pattern's code against PostgreSQL", () => {
       next.execute(sql);
       await pg.exec(sql);
     }
+    const tables = new Map([
+      ["a", [{ id: 1, v: 2 }]],
+      ["b", [{ id: 1, v: 2 }]],
+    ]);
     const reached = new Set<string>();
     for (const [sql, message, source] of CASES) {
       let failure: PlanningError | null = null;
       try {
-        // The published compiler retains these refusals; typed lowering defers offset
-        // validation to execution and supports the formerly refused FULL join shape.
-        if (source === "published") compileQuery(sql);
+        // Binding can raise a published error the native path no longer uses. Native lowering
+        // checks grouping on the resolved expressions, defers offsets, and supports FULL joins.
+        if (source === "published") createPreparedQuery(compileQuery(sql), tables).close();
         else next.lower(sql);
       } catch (error) {
         const mapped = source === "published" ? frontEndError(error) : error;

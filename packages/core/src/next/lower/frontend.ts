@@ -1,10 +1,11 @@
 import { installWindowInputs } from "./window-inputs.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
-import { rememberRowField } from "../../engine/json-call-sources.js";
+import { rememberRowField, rememberViewBody } from "../../engine/json-call-sources.js";
 import { PlanningError } from "./errors.js";
 import { catalogDrop } from "../../engine/catalog-ddl-sources.js";
 import type { NativeStatement } from "./statements.js";
+import { createTableAsKeyword, statementTokens } from "./snapshot-rule.js";
 /**
  * The front end's passes, run over the new catalog (lower/lowerer.ts steps 1–3): what
  * `MinnowDatabase.#applyCatalogRewrites` and `createPreparedColumnarQuery` run today, with each
@@ -85,7 +86,27 @@ export function frontEndCatalog(catalog: CatalogView): FrontEndCatalog {
 /** Parses one statement with declared widths (C5, R17.4). */
 export function parseStatement(text: string): NativeStatement {
   installWindowInputs();
-  const parsed = compileWithDeclaredTypes(() => compileStatement(text));
+  const ctas = createTableAsParts(text);
+  const parsed = compileWithDeclaredTypes(() => compileStatement(ctas?.compiled ?? text));
+  if (parsed.kind === "create-table-as") {
+    // PostgreSQL's lexer takes only six characters as whitespace; any other byte at or above 0x80
+    // (a no-break space, U+00A0) belongs to an identifier (scan.l `ident_cont`), where the
+    // shipped tokenizer splits words on any Unicode space. When the two disagree on a word the
+    // statement is not the one PostgreSQL reads: refused as PostgreSQL refuses a keyword it
+    // cannot find (`CREATE\u00a0TABLE`, `AS\u00a0SELECT`), never as an internal error (#87 r6
+    // review). Quoted names and strings keep their characters.
+    const split = statementTokens(text, Infinity).find(
+      (token) => token.kind === "word" && /\s/u.test(token.text),
+    );
+    if (ctas === undefined || split !== undefined)
+      throw new PlanningError(
+        split === undefined
+          ? "syntax error"
+          : `syntax error at or near "${text.slice(split.start, split.end)}"`,
+        "42601",
+      );
+    return { ...parsed, querySql: ctas.querySql, ...(ctas.noData ? { noData: true } : {}) };
+  }
   const drop = catalogDrop(parsed);
   return parsed.kind === "drop-table" && drop
     ? {
@@ -94,6 +115,46 @@ export function parseStatement(text: string): NativeStatement {
         ...(parsed.ifExists ? { ifExists: true } : {}),
       }
     : parsed;
+}
+
+/**
+ * CREATE TABLE name AS query [WITH [NO] DATA] (gram.y CreateAsStmt, `opt_with_data`), read from
+ * PostgreSQL's tokens (`statementTokens`) because the shipped parser reads no trailing clause: a
+ * comment or a string that spells the clause is no token of it, and a comment inside the clause
+ * does not break it. `compiled` is the text without the clause's tokens (everything else, a
+ * following statement included, is the shipped parser's to accept or refuse); `querySql` is the
+ * query from its first token to its last, which the follow-up INSERT copies. Undefined when the
+ * tokens start no CREATE TABLE AS.
+ */
+function createTableAsParts(
+  text: string,
+): { readonly compiled: string; readonly querySql: string; readonly noData: boolean } | undefined {
+  const tokens = statementTokens(text, Infinity);
+  const as = createTableAsKeyword(tokens);
+  if (as < 0) return undefined;
+  const word = (index: number): string | undefined => {
+    const token = tokens[index];
+    return token?.kind === "word" && token.depth === 0 ? token.text : undefined;
+  };
+  const last = tokens.length - 1;
+  let clause = tokens.length;
+  if (word(last) === "DATA" && word(last - 1) === "WITH") clause = last - 1;
+  else if (word(last) === "DATA" && word(last - 1) === "NO" && word(last - 2) === "WITH")
+    clause = last - 2;
+  // The query needs a token of its own: `AS WITH DATA` is the shipped parser's to refuse.
+  if (clause <= as + 1) clause = tokens.length;
+  const first = tokens[as + 1];
+  const end = tokens[clause - 1];
+  if (first === undefined || end === undefined) return undefined;
+  const opening = tokens[clause];
+  return {
+    compiled:
+      opening === undefined
+        ? text
+        : text.slice(0, opening.start) + " " + text.slice(tokens[last]?.end ?? text.length),
+    querySql: text.slice(first.start, end.end),
+    noData: clause === last - 2,
+  };
 }
 
 /** Text that plainly starts a query: `compileStatement` would compile it with `compileQuery`. */
@@ -207,6 +268,7 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
         });
         body = wrapper;
       }
+      rememberViewBody(body);
       bodies.set(name, body);
     }
     return body;

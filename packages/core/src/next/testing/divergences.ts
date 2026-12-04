@@ -648,6 +648,100 @@ export const TRUNCATE_KEEPS_OLDER_SNAPSHOTS = {
 } as const;
 
 /**
+ * Found by the CREATE TABLE AS differential (ctas-pglite.test.ts, 2026-12-01), not changed by it:
+ * inside a transaction that a failed statement aborted, a later statement that fails to plan (an
+ * unknown table, 42P01) answers its own planning error. PostgreSQL refuses every statement there
+ * with 25P02 before parse analysis (exec_simple_query, IsAbortedTransactionBlockState). Both
+ * refuse the statement and the transaction stays aborted until ROLLBACK; only the code differs.
+ */
+export const PLANNING_ERROR_IN_ABORTED_TRANSACTION = {
+  id: "planning-error-in-aborted-transaction",
+  ruling: "found by the CTAS differential 2026-12-01; reported to the lead, not changed here",
+  authority:
+    "PostgreSQL exec_simple_query: a statement in an aborted transaction block is refused with 25P02 before analysis; observed in PGlite",
+} as const;
+
+/**
+ * R21's "REAL as float32", an intended divergence (found by the CREATE TABLE AS writer-turn
+ * generator at seed 1001, #87 r7 review): a REAL value reaches the client as the float32 it
+ * stores, as a JavaScript number, so 12345.67 reads back as 12345.669921875. PostgreSQL's float4
+ * output prints the shortest text that reads back as the same float4 ("12345.67"). Both hold the
+ * same float4; main is the same.
+ */
+export const REAL_AS_FLOAT32 = {
+  id: "real-as-float32",
+  ruling: "R21: REAL values are float32 on the wire (intended divergence)",
+  authority:
+    "PostgreSQL float4out prints the shortest text that reads back as the same float4 (docs: datatype-numeric, extra_float_digits); observed in PGlite",
+} as const;
+
+/**
+ * Found by the CREATE TABLE AS writer-turn generator (#87 r3, 2026-12-01; the #87 r2 review noted
+ * it), not changed by it: a statement is planned when it arrives, against the committed catalog,
+ * before it waits for the writer turn. A copy whose plan fails there (a column the holder is
+ * renaming into existence, or an operator over the column's old type) is refused at once with that
+ * plan's code. PostgreSQL analyses it after taking its locks, behind the holder, and runs it on the
+ * holder's catalog. The writer-turn rule (#69 r9) covers a write once it waits. Under #69 r10's
+ * rule a waiting statement decides its answers on its turn, so such a copy should wait and plan
+ * again (lead, 2026-12-02): registered until #69 merges, then CTAS aligns with it.
+ */
+export const COPY_PLANNED_BEFORE_THE_TURN = {
+  id: "copy-planned-before-the-turn",
+  ruling:
+    "registered until #69 merges (r10: a waiting statement decides on its turn); then CTAS waits and re-plans (lead 2026-12-02)",
+  authority:
+    "PostgreSQL: parse analysis takes AccessShareLock on the source, which waits for the holder's AccessExclusiveLock; observed in PGlite serial order",
+} as const;
+
+/**
+ * KNOWN BUG, on main too, the comparison twin of the real + integer arithmetic bug #94 fixed
+ * (found by the CREATE TABLE AS writer-turn generator, #87 r6; reported to the lead): `int = real` (and
+ * `bigint = real`) compares in real here, so `16777217::int = 16777216::real` is true. PostgreSQL
+ * resolves it to `float84eq` (the integer takes its preferred float type, double precision) and
+ * finds them unequal. A prepared handle whose `$1` stays real while its column becomes an integer
+ * (as PostgreSQL keeps it) reaches it; main reached it through plain SQL (`WHERE intcol = realcol`).
+ */
+export const REAL_INTEGER_COMPARISON_IS_REAL = {
+  id: "real-integer-comparison-is-real",
+  ruling:
+    "known bug, on main too (#87 r6, 2026-12-02): reported to the lead with its arithmetic twin",
+  authority:
+    "PostgreSQL operator resolution: int4 = float4 is float84eq (int4 cast to float8), so 16777217 <> 16777216::real; observed in PGlite",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (found by the CREATE TABLE AS writer-turn generator's assignment forms,
+ * #87 r6; reported to the lead): an autocommit INSERT, UPDATE or DELETE that arrives while another
+ * transaction changes the schema keeps the plan it was lowered with on arrival, waits for the
+ * writer turn, and is refused when it runs after the holder committed: 0A000 "The plan was lowered
+ * at catalog version N, the snapshot is at M". PostgreSQL analyses it after the holder's locks are
+ * released and runs it on the holder's catalog. CREATE TABLE AS re-plans on its turn (#87 r2);
+ * other writes wait for #69 (r10: a waiting statement decides its answers on its turn).
+ */
+export const DML_PLANNED_BEFORE_THE_TURN = {
+  id: "dml-planned-before-the-turn",
+  ruling:
+    "known bug, on main too (#87 r6, 2026-12-02): reported to the lead; #69's writer-turn rule",
+  authority:
+    "PostgreSQL: parse analysis takes RowExclusiveLock on the target, which waits for the holder's AccessExclusiveLock; observed in PGlite serial order",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (found by the CREATE TABLE AS writer-turn generator, #87 r7; reported to
+ * the lead): a SELECT with an error in both its select list and its WHERE reports the WHERE's
+ * (`SELECT a + 1 FROM t WHERE missing = 1` over a text `a` answers 42703 for `missing`).
+ * PostgreSQL analyses the select list first (transformSelectStmt: transformTargetList before
+ * transformWhereClause) and reports its error (42883, text + integer). Both refuse the
+ * statement; only which error is reported differs.
+ */
+export const WHERE_BEFORE_SELECT_LIST = {
+  id: "where-before-select-list",
+  ruling: "known bug, on main too (#87 r7, 2026-12-02): reported to the lead",
+  authority:
+    "PostgreSQL transformSelectStmt: the target list is transformed before the WHERE clause, so its error is reported first; observed in PGlite",
+} as const;
+
+/**
  * Found by #63's generator (Neon's review), not changed by it: a simple CASE whose test is an
  * untyped literal (`CASE '1' WHEN i THEN 1 END`, `CASE NULL WHEN 1 ...`) is typed text by
  * PostgreSQL's transformCaseExpr, so a non-text WHEN is "operator does not exist: text =
@@ -696,4 +790,182 @@ export const IN_LIST_OVER_COLUMNS = {
     "lead 2026-11-29 (#63 round 10): keep main's common-type IN list; scope analysis follow-up",
   authority:
     "PostgreSQL transformAExprIn: contain_vars_of_level(item, 0) items compared on their own (PGlite)",
+} as const;
+
+/**
+ * #87 r9 (lead's ruling 1 on the r8 review): next/ has no blank-padded (bpchar) semantics, so a
+ * char(n) column beside a `$n` or an untyped literal in CASE, COALESCE or UNION keeps char(n) as
+ * the common type, and the value's cast to it is refused 0A000 on every plan of the statement
+ * (lower/coerce.ts `commonType`). PostgreSQL types the result bpchar and compares it without
+ * trailing blanks; r8 typed it as text and answered `COALESCE(c3, 'ab ') = 'ab'` false. Beside
+ * NULL alone the result is character(n) where PostgreSQL says bpchar, with the same rows, and so is
+ * min, max, lag or first_value of a char(n) column (#87 r10). A typed text or varchar value after a
+ * char(n) one (`COALESCE(c3, tx)`, `CASE … THEN tx ELSE c3 END`) is cast to char(n) and refused
+ * the same way, since select_common_type keeps the first of two string types (#87 r12 review
+ * P1-2: r13 typed it text); before it (`COALESCE(tx, c3)`) the common type is text in both. A
+ * view over such a CASE is created, and reading its column is the same refusal; CREATE TABLE AS
+ * of a bpchar column is refused (CTAS_TYPE_NEXT_CANNOT_CREATE).
+ */
+export const CHAR_BESIDE_A_VALUE_IS_REFUSED = {
+  id: "char-beside-a-value-is-refused",
+  ruling:
+    "lead 2026-12-03 (#87 r9 ruling 1): refuse 0A000 until next/ has bpchar; never answer with text semantics",
+  authority:
+    "PostgreSQL datatype-character: trailing blanks of character(n) are insignificant and removed on conversion to text; observed in PGlite",
+} as const;
+
+/**
+ * #87 r15 (lead's ruling 8 on the r14 review, P3-5): `CREATE TABLE t (a, b) AS …` names the
+ * created columns in PostgreSQL (the list may be shorter than the query's columns). next/'s
+ * front end recognizes the simple list followed immediately by AS and refuses it with 0A000
+ * without checking its length, duplicates, or reserved words (PostgreSQL: 42601, 42701, 42601).
+ * A list followed by storage options is not recognized and gets 42601 even if valid. Filed.
+ */
+export const CTAS_COLUMN_NAME_LIST = {
+  id: "ctas-column-name-list",
+  ruling:
+    "lead 2026-12-03 (#87 r16 ruling 5): simple lists refused 0A000; validation and storage options filed",
+  authority: "PostgreSQL sql-createtableas: column_name list",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (#87 r8 review P3; filed unowned by the lead's #87 r9 ruling 6): the
+ * common type of varchar(n) beside a value, or of two bounded text types, is named `text`
+ * (lower/coerce.ts `matchTypes` takes the base type) where PostgreSQL says `character varying`;
+ * so is lag or first_value of a varchar(n) column (#87 r10). The values are the same.
+ * CREATE TABLE AS and a view of such a column are refused (CTAS_TYPE_NEXT_CANNOT_CREATE; #87 r15
+ * ruling 8). Two CHAR lengths are bpchar to PostgreSQL and refused, not named text
+ * (CHAR_BESIDE_A_VALUE_IS_REFUSED; #87 r14 review P1-C).
+ */
+export const BOUNDED_TEXT_COMMON_TYPE_RENDERS_TEXT = {
+  id: "bounded-text-common-type-renders-text",
+  ruling: "known bug, on main too: filed unowned (lead 2026-12-03, #87 r9 ruling 6)",
+  authority:
+    "PostgreSQL select_common_type: varchar beside an unknown is varchar (character varying); observed in PGlite",
+} as const;
+
+/**
+ * #87 r10 (lead's #87 r9 rulings 3 and 4): a CREATE TABLE AS column has PostgreSQL's type, the
+ * type of the planned query (createas.c, after eval_const_expressions: `COALESCE(n42, NULL)` is
+ * numeric(4,2); WITH NO DATA, numeric). Where next/ cannot create that type it refuses 0A000,
+ * never a different type: a column PostgreSQL types as unbounded bpchar (`max(c3)`, `lag(c3)`,
+ * `COALESCE(c3, NULL) WITH NO DATA`) or unbounded character varying (`lag(v3)`,
+ * `COALESCE(v3, NULL) WITH NO DATA`), which next/ has no column for; and one whose planned type
+ * depends on a fold next/ does not follow: a subquery's or CTE's column whose own plan keeps a
+ * modifier its analysis drops (PostgreSQL may or may not flatten it: `WITH s AS MATERIALIZED` is
+ * numeric, `WITH s AS` numeric(4,2)), a CASE or COALESCE over a constant expression next/ does
+ * not evaluate (`WHEN 1 = 1`, `WHEN $1`), or a UNION of such a column; and a COALESCE of a `$n`
+ * bound to NULL, which PostgreSQL's plan drops (`COALESCE(n42, $1)` is numeric(4,2) for NULL,
+ * numeric for 1.005: next/ creates numeric and refuses the NULL at execution). A folded varchar(n)
+ * column (`COALESCE(v3, NULL)`) is refused too: its rows are text, which next/ cannot write into
+ * a bounded text column yet. A query, a view and WITH NO DATA are typed by the analysis, as in
+ * PostgreSQL.
+ *
+ * #87 r14 (lead's r14 ruling 1): this is an allow-list, closed by construction
+ * (lower/allow-list.ts). A CREATE TABLE AS, WITH NO DATA or view column of a numeric or string
+ * type is created only for a listed form (a column, a CAST, a constant or `$n`, a function with one
+ * result type, and COALESCE, CASE, NULLIF, GREATEST, LEAST, a set operation, a scalar subquery and
+ * the aggregates and window functions that take their argument's type, over listed values); and
+ * next/ follows a fold only of a NULL, true or false literal, a `$n`, or a value it shows the
+ * planner never folds. Any other form, and any other fold (`id = 1 OR 1 = 1`, `NULLIF(1, 1)`, a
+ * boolean or constant pulled up from a subquery), is this refusal (#87 r12 review P1-1).
+ */
+export const CTAS_TYPE_NEXT_CANNOT_CREATE = {
+  id: "ctas-type-next-cannot-create",
+  ruling:
+    "lead 2026-12-03 (#87 r9 rulings 3-4): a CTAS column's type equals PostgreSQL's; where next/ cannot match, 0A000",
+  authority:
+    "PostgreSQL createas.c builds the table from the planned target list (exprTypmod after eval_const_expressions); observed in PGlite",
+} as const;
+
+export const NUMERIC_WINDOW_MAX_IS_REFUSED = {
+  id: "numeric-window-max-is-refused",
+  ruling:
+    "lead 2026-12-03 (#87 r17 ruling 2): numeric window max is a declared 0A000, including a mixed-type merged column",
+  authority:
+    "PostgreSQL 18 window functions: an ordinary aggregate can be used as a window function; observed in PGlite",
+} as const;
+
+export const NOOP_CAST_AGG_WINDOW_TARGET_MATCH = {
+  id: "noop-cast-agg-window-target-match",
+  ruling: "#87 r19: declare the inherited refusal; do not match these targets until typed",
+  authority:
+    "PostgreSQL REL_18_STABLE parse_coerce.c skips a same-type cast; parse_clause.c compares analysed targets. Observed in PGlite.",
+  sqlState: "42P10",
+} as const;
+
+/**
+ * Main's, kept by #87 r10: PostgreSQL refuses DROP INDEX of a UNIQUE constraint's index (2BP01,
+ * "cannot drop index t_v_key because constraint t_v_key on table t requires it") and drops a
+ * CREATE UNIQUE INDEX's. next/ stores both as a unique index (role "unique") and cannot tell them
+ * apart without a catalog field, so it drops either, with its uniqueness rule, as main does. A
+ * primary key's and a foreign key's index are refused with 2BP01.
+ */
+export const UNIQUE_CONSTRAINT_INDEX_IS_DROPPED = {
+  id: "unique-constraint-index-is-dropped",
+  ruling: "#87 r10: kept from main; telling them apart needs a stored catalog field (follow-up)",
+  authority:
+    "PostgreSQL index_drop / dependency.c: a constraint's index is an internal dependency (2BP01); observed in PGlite",
+} as const;
+
+/**
+ * #87 r12 (ruling 4): PostgreSQL creates a foreign key between columns of different types when
+ * the key's equality operator takes the referencing type (bigint → int, numeric → numeric(4,2),
+ * varchar(5) → varchar(3), varchar → text). next/'s catalog compares one physical type per key
+ * column, so it refuses those pairs with 0A000 (lower/ddl.ts `checkForeignKeyTypes`); pairs
+ * PostgreSQL refuses answer its 42804. Neither reaches the catalog's own check (XX000).
+ */
+export const FOREIGN_KEY_TYPE_NEXT_CANNOT_COMPARE = {
+  id: "foreign-key-type-next-cannot-compare",
+  ruling:
+    "lead 2026-12-03 (#87 r12 ruling 4): 42804 where PostgreSQL refuses; else create it if next/ compares the pair, else a declared 0A000",
+  authority:
+    'PostgreSQL tablecmds.c ATAddForeignKeyConstraint (42804 "cannot be implemented" without a usable equality operator); observed in PostgreSQL 18.7',
+} as const;
+
+/**
+ * #87 r12 (ruling 6): a DDL statement that waits for another connection's transaction is planned
+ * again under its turn only when its first plan succeeded. One whose first plan fails (the holder
+ * is adding the column it names: `ALTER TABLE t DROP COLUMN y`, `CREATE INDEX i ON t (y)`) answers
+ * 42703 at once. PostgreSQL waits on the lock and then
+ * succeeds. next/'s answer is still a serial order, the waiter before the holder, and loses
+ * nothing; it is the same on main.
+ */
+export const FAILED_FIRST_PLAN_DDL_IS_SERIAL = {
+  id: "failed-first-plan-ddl-is-serial",
+  ruling:
+    "lead 2026-12-03 (#87 r12 ruling 6): declared; the waiter's refusal is the serial order waiter-before-holder",
+  authority:
+    "PostgreSQL: ALTER TABLE and CREATE INDEX take their lock before resolving column names, so they wait for the holder (tablecmds.c, indexcmds.c); observed in PostgreSQL 18.7",
+} as const;
+
+/**
+ * #87 r14 (lead's r14 ruling 5; r12 review P3-3; on main too): a row constructor `(a, b)` in the
+ * select list of a CTE, a derived table, a later UNION member or a scalar subquery under CREATE
+ * TABLE AS answers 42601 ("A row constructor is only allowed in a comparison or IN list"), the
+ * shared parser's answer for a row constructor outside a comparison. PostgreSQL answers 42P16
+ * ("column … has pseudo-type record") when the record reaches a created column, and creates the
+ * table when it does not; the parser cannot tell the two apart. Both refuse with no table; the
+ * statement's own select list answers 42P16, as in PostgreSQL.
+ */
+export const CTAS_NESTED_ROW_CONSTRUCTOR_IS_42601 = {
+  id: "ctas-nested-row-constructor-is-42601",
+  ruling: "lead 2026-12-03 (#87 r14 ruling 5): 42P16 if small, else declared; declared",
+  authority:
+    "PostgreSQL createas.c / heap.c CheckAttributeType: a created column of type record is 42P16; observed in PostgreSQL 18.7 (r12 review cases-record2)",
+} as const;
+
+/**
+ * KNOWN BUG, on main too (filed as TRIGGER_BODY_DEPENDENCY_BLOCKS_DROP; owner L-D, later):
+ * `DROP TABLE audit`, where a trigger body on another table writes `audit`, answers 2BP01 here in
+ * every mode. next/ records the tables a trigger body writes as dependencies. PostgreSQL does not
+ * track what a PL/pgSQL body reads or writes: it drops `audit`, and the next write that fires the
+ * trigger fails inside it with 42P01.
+ */
+export const TRIGGER_BODY_DEPENDENCY_BLOCKS_DROP = {
+  id: "trigger-body-dependency-blocks-drop",
+  ruling:
+    "lead 2026-12-03 (#87 r12 ruling 6): declared; filed main bug TRIGGER_BODY_DEPENDENCY_BLOCKS_DROP, L-D later",
+  authority:
+    "PostgreSQL: a PL/pgSQL function body records no pg_depend entries for the relations it uses (only the trigger's own table); observed in PostgreSQL 18.7",
 } as const;

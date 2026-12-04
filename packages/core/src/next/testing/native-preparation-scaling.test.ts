@@ -97,6 +97,9 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
     `DELETE FROM t WHERE (id, v) NOT IN (${Array.from({ length: n }, (_, i) => `(${String(i)}, 1)`).join(", ")})`,
   "function nesting": (n) =>
     `UPDATE t SET v = ${"coalesce(".repeat(n)}1${", 0)".repeat(n)} WHERE id = 1`,
+  // Each COALESCE names the parameters its arguments read (lower/expressions.ts `typesOf`).
+  "parameter nesting": (n) =>
+    `UPDATE t SET v = ${"coalesce(".repeat(n)}$1${", 0)".repeat(n)} WHERE id = 1`,
   "subquery nesting": (n) =>
     `DELETE FROM t WHERE id IN ${"(SELECT k FROM u WHERE k IN ".repeat(n)}(1)${")".repeat(n)}`,
   "join chain": (n) =>
@@ -105,6 +108,10 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
     `DELETE FROM t WHERE id IN (SELECT u0.k FROM u u0${Array.from({ length: n }, (_, i) => ` JOIN u u${String(i + 1)} USING (k)`).join("")})`,
   "grouping sets": (n) =>
     `DELETE FROM t WHERE id IN (SELECT k FROM u GROUP BY GROUPING SETS (${Array.from({ length: n }, () => "(k)").join(", ")}))`,
+  "grouping sets, compound key": (n) =>
+    `DELETE FROM t WHERE id IN (SELECT k+0 FROM u GROUP BY GROUPING SETS (${Array.from({ length: n }, () => "(k+0)").join(", ")}))`,
+  "grouping sets, marked and quoted keys": (n) =>
+    `DELETE FROM t WHERE id IN (SELECT GROUPING(+u.k,"u.k") FROM u GROUP BY GROUPING SETS (${Array.from({ length: n }, () => '(+u.k,"u.k")').join(", ")}))`,
   "DEFAULT rows": (n) =>
     `INSERT INTO log(n, note) VALUES ${Array.from({ length: n }, (_, i) => `(${String(i)}, DEFAULT)`).join(", ")}`,
   "correlated select items": (n) =>
@@ -112,7 +119,12 @@ const SHAPES: Readonly<Record<string, (n: number) => string>> = {
 };
 
 /** Nesting stays under the parser's 128-level limit at 8N. */
-const NESTED = new Set(["nested parentheses", "function nesting", "subquery nesting"]);
+const NESTED = new Set([
+  "nested parentheses",
+  "function nesting",
+  "parameter nesting",
+  "subquery nesting",
+]);
 /** Shapes whose plan grows with joins x columns run at quarter size, to keep the 8N run short. */
 const JOINED = new Set(["join chain", "USING join chain", "correlated select items"]);
 const sizeOf = (shape: string, n: number): number =>
@@ -254,7 +266,7 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
     try {
       for (const sql of [
         "CREATE TABLE t(id INT PRIMARY KEY, v INT)",
-        "CREATE TABLE u(k INT PRIMARY KEY, w INT)",
+        'CREATE TABLE u(k INT PRIMARY KEY, w INT, "u.k" INT)',
         "CREATE TABLE log(n INT, note TEXT DEFAULT 'x', x NUMERIC, s TEXT, b BOOLEAN, d DATE, ts TIMESTAMP, iv INTERVAL)",
       ])
         await core.execute(sql);
@@ -271,6 +283,12 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
             const [small, large] = measurePair(core, [text(size), text(FACTOR * size)]);
             // The faster-growing part of the charge: the base share or the metered copies.
             const meteredRatio = small.metered > 0 ? large.metered / small.metered : 0;
+            // Adding copies of the same grouping set adds member blocks, not new keys that
+            // all the other members must bind. A quadratic charge would hide that redundancy.
+            if (shape.startsWith("grouping sets"))
+              expect(meteredRatio, "repeated grouping sets: copy charge").toBeLessThanOrEqual(
+                SLACK * FACTOR,
+              );
             const chargeRatio = Math.max(large.base / small.base, meteredRatio);
             // A superlinear metered charge holds a per-join term quadratic in the joins. Blended
             // with linear copies its ratio at these sizes understates that term's own growth, so

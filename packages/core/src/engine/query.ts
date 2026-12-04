@@ -31,6 +31,14 @@ import {
   rowFieldSource,
   rememberRowObject,
   rememberRewrite,
+  rememberMerged,
+  expressionProvenance,
+  rememberWindowTarget,
+  rememberNamedWindow,
+  rememberWindowSyntax,
+  rewriteSource,
+  rememberUnaryPlus,
+  unaryPlusSource,
 } from "./json-call-sources.js";
 import { rememberDatePart, copyDatePart, isDatePart } from "./date-part-sources.js";
 import {
@@ -4178,8 +4186,9 @@ export function createPreparedQuery(
 /**
  * The shape passes `createPreparedColumnarQuery` runs before binding, in the same order, for the
  * new core's lowering, which binds against its own catalog: pending wildcard shapes, source
- * column aliases, NATURAL joins, qualified and DISTINCT wildcards, grouped references, then the
- * grouping check. WITH TIES and the statement clock stay in the plan (the IR has both).
+ * column aliases, NATURAL joins, qualified and DISTINCT wildcards, and grouped references.
+ * The native binder checks grouped expressions after resolving merged column types. WITH TIES
+ * and the statement clock stay in the plan (the IR has both).
  */
 export function prepareColumnarShape(
   plan: CompiledQuery,
@@ -4192,7 +4201,7 @@ export function prepareColumnarShape(
   plan = expandDistinctWildcard(plan, columnsOf);
   plan = unifyPlanGroupedReferences(plan, columnsOf);
   if (plan.base.table !== DUAL_TABLE) assertTopLevelNamesResolve(plan, columnsOf);
-  validateGrouping(plan);
+  validateGrouping(plan, false);
   return plan;
 }
 
@@ -4628,7 +4637,7 @@ export function mapChildExpressions(
     return mapped;
   }
   if (expression.kind === "case") {
-    return {
+    const mapped: Expression = {
       ...expression,
       branches: expression.branches.map((branch) => ({
         when: map(branch.when),
@@ -4636,6 +4645,10 @@ export function mapChildExpressions(
       })),
       ...(expression.otherwise === undefined ? {} : { otherwise: map(expression.otherwise) }),
     };
+    // A decorrelated subquery's CASE keeps its mark (json-call-sources.ts `subplan`) through a
+    // view's expansion (#87 r10 review).
+    copyJsonCall(expression, mapped);
+    return mapped;
   }
   return expression;
 }
@@ -6485,8 +6498,10 @@ function mapWindowExpression(
         orderBy: expression.orderBy.map((order) => ({ ...order })),
       };
   target.partitionBy = expression.partitionBy.map(visit);
+  copyJsonCall(expression.partitionBy, target.partitionBy);
   for (const order of target.orderBy) order.expression = visit(order.expression);
   if (expression.argument !== undefined) target.argument = visit(expression.argument);
+  if (target !== expression) copyJsonCall(expression, target);
   return mapWindowInputs(expression, target, visit);
 }
 
@@ -6643,6 +6658,7 @@ function containsWindow(expression: Expression): boolean {
 
 /** Whether an expression still contains an unresolved GROUPING call (T433). */
 function containsGrouping(expression: Expression): boolean {
+  if (rewriteSource(expression) === 8 /* grouping projection */) return false;
   if (expression.kind === "call" && expression.name === "GROUPING") return true;
   return childExpressions(expression).some(containsGrouping);
 }
@@ -8310,10 +8326,25 @@ function groupedExpression(expression: Expression, grouped: ReadonlySet<string>)
   );
 }
 
-function validateGrouping(plan: CompiledQuery): void {
+function validateGrouping(plan: CompiledQuery, checkReferences = true): void {
   const grouped =
     plan.groupBy.length > 0 || plan.select.some((item) => hasAggregate(item.expression));
   if (!grouped) return;
+  if (checkReferences) validateGroupedReferences(plan);
+  const forbiddenAggregates = [
+    ...plan.joins.flatMap((join) => [
+      join.left,
+      join.right,
+      ...(join.on === undefined ? [] : [join.on]),
+    ]),
+    ...plan.predicates.flatMap((predicate) => [predicate.left, predicate.right]),
+    ...plan.groupBy,
+  ];
+  if (forbiddenAggregates.some(hasAggregate))
+    throw new TypeError("Aggregate functions are not allowed in JOIN, WHERE, or GROUP BY");
+}
+
+function validateGroupedReferences(plan: CompiledQuery): void {
   const groupExpressions = new Set(
     plan.groupBy.map((expression) => encodeQueryIdentity(expression)),
   );
@@ -8342,17 +8373,6 @@ function validateGrouping(plan: CompiledQuery): void {
       }
     }
   }
-  const forbiddenAggregates = [
-    ...plan.joins.flatMap((join) => [
-      join.left,
-      join.right,
-      ...(join.on === undefined ? [] : [join.on]),
-    ]),
-    ...plan.predicates.flatMap((predicate) => [predicate.left, predicate.right]),
-    ...plan.groupBy,
-  ];
-  if (forbiddenAggregates.some(hasAggregate))
-    throw new TypeError("Aggregate functions are not allowed in JOIN, WHERE, or GROUP BY");
 }
 
 /** The column references inside one expression; a subquery contributes none (its own scope). */
@@ -8564,6 +8584,11 @@ class Parser {
    * member that swallowed it would resolve the ordering against its own select list instead.
    */
   #compoundMember = false;
+  /**
+   * Set from CREATE TABLE … AS until its query's own select list parses (a CTE's list does not
+   * take it): a row constructor there is a column of pseudo-type record, PostgreSQL's 42P16.
+   */
+  #ctasOutputs = false;
 
   /** Set when the statement names CURRENT_DATE, CURRENT_TIMESTAMP, or LOCALTIME. */
   usesStatementDatetime = false;
@@ -8610,6 +8635,8 @@ class Parser {
     if (!this.#isKeyword("WITH")) return [];
     const declarations: CompiledQuery[] = [];
     this.#keyword("WITH");
+    const ctasOutputs = this.#ctasOutputs;
+    this.#ctasOutputs = false;
     let recursive = false;
     if (this.#isKeyword("RECURSIVE")) {
       this.#keyword("RECURSIVE");
@@ -8664,6 +8691,7 @@ class Parser {
       this.rowLockingCtes = outerCtes;
       if (!this.#punctuation(",")) break;
     }
+    this.#ctasOutputs = ctasOutputs;
     return declarations;
   }
 
@@ -8903,6 +8931,7 @@ class Parser {
     if (this.#isKeyword("AS")) {
       // T172: CREATE TABLE name AS SELECT ... takes its columns from the query's own schema.
       this.#keyword("AS");
+      this.#ctasOutputs = true;
       const query = this.#queryExpression("(create table as)");
       this.#take("eof");
       return {
@@ -8912,6 +8941,17 @@ class Parser {
         ...(ifNotExists ? { ifNotExists: true } : {}),
       };
     }
+    // `CREATE TABLE t (a, b) AS …` renames the query's columns in PostgreSQL; not here yet.
+    let at = this.#index + 1;
+    while (this.tokens[at]?.kind === "identifier" && this.tokens[at + 1]?.text === ",") at += 2;
+    if (
+      recordDeclaredTypes &&
+      this.#peek().text === "(" &&
+      this.tokens[at]?.kind === "identifier" &&
+      this.tokens[at + 1]?.text === ")" &&
+      this.tokens[at + 2]?.text.toUpperCase() === "AS"
+    )
+      throw new TypeError("CREATE TABLE AS with a column name list is not supported");
     this.#expectPunctuation("(");
     const columns: Array<{
       name: string;
@@ -8991,7 +9031,8 @@ class Parser {
         continue;
       }
       const name = this.#identifier();
-      const { serial, ...columnType } = this.#columnType();
+      const typed = this.#columnType();
+      const { serial, ...columnType } = typed;
       let nullable = serial !== true;
       let defaultValue: ColumnDefault | undefined =
         serial === true ? { kind: "autoincrement" } : undefined;
@@ -9110,13 +9151,15 @@ class Parser {
         }
         break;
       }
-      columns.push({
+      const column = {
         name,
         ...columnType,
         ...(nullable ? { nullable: true } : {}),
         ...(defaultValue === undefined ? {} : { defaultValue }),
         ...(generatedValue === undefined ? {} : { generatedValue }),
-      });
+      };
+      copyJsonCall(typed, column);
+      columns.push(column);
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -9563,16 +9606,18 @@ class Parser {
     // also what lets the column be NOT NULL. An expression default (NOW(), nextval) is evaluated
     // per write, so it fills only the rows written afterwards.
     const backfill = defaultValue?.kind === "literal" ? defaultValue.value : undefined;
+    const column = {
+      name,
+      ...columnType,
+      ...(nullable ? { nullable: true } : {}),
+      ...(defaultValue === undefined ? {} : { defaultValue }),
+      ...(backfill === undefined ? {} : { backfill }),
+    };
+    copyJsonCall(columnType, column);
     return {
       kind: "add-column",
       table,
-      column: {
-        name,
-        ...columnType,
-        ...(nullable ? { nullable: true } : {}),
-        ...(defaultValue === undefined ? {} : { defaultValue }),
-        ...(backfill === undefined ? {} : { backfill }),
-      },
+      column,
       ...(backfill === undefined ? {} : { allowNonNullableWithBackfill: true }),
       ...(ifNotExists ? { ifNotExists: true } : {}),
     };
@@ -9601,6 +9646,17 @@ class Parser {
     const { value, ...declared } = this.#castTarget();
     if (declared.declaredTypeName !== undefined || declared.declaredLength !== undefined)
       return { kind: "literal", value, ...declared };
+    if (recordDeclaredTypes && value === "string") {
+      // `varchar` without a length is character varying to PostgreSQL, not text (#87 r10 review).
+      const first = this.tokens[start]?.text.toUpperCase();
+      const literal: Extract<Expression, { kind: "literal" }> = { kind: "literal", value };
+      if (
+        first === "VARCHAR" ||
+        (first === "CHARACTER" && this.tokens[start + 1]?.text.toUpperCase() === "VARYING")
+      )
+        rememberRewrite(6 /* varchar */, literal);
+      return literal;
+    }
     if (value !== "datetime") return { kind: "literal", value };
     const words = this.tokens
       .slice(start, this.#index)
@@ -9798,11 +9854,16 @@ class Parser {
       const zoned = word === "TIMESTAMPTZ" || zone === "with";
       return zoned ? { type: mapped } : { type: mapped, withoutTimeZone: true };
     }
-    return {
+    const column = {
       type: mapped,
-      ...(integerTypeNames.has(word) ? { integer: true } : {}),
+      ...(integerTypeNames.has(word) ? { integer: true as const } : {}),
       ...declaredType(word, width, multiWord),
     };
+    // A `varchar` column without a length is character varying to PostgreSQL, not text.
+    if (recordDeclaredTypes && mapped === "string" && width === undefined)
+      if (word === "VARCHAR" || (word === "CHARACTER" && multiWord))
+        rememberRewrite(6 /* varchar */, column);
+    return column;
   }
 
   parseMutation(keyword: "INSERT" | "UPDATE" | "DELETE"): CompiledStatement {
@@ -10418,13 +10479,14 @@ class Parser {
     return { block: this.#selectBlock(sql), parenthesized: false };
   }
 
-  #orderByClause(): CompiledQuery["orderBy"] {
+  #orderByClause(explicitAscending?: boolean[]): CompiledQuery["orderBy"] {
     const orderBy: CompiledQuery["orderBy"] = [];
     if (this.#isKeyword("ORDER")) {
       this.#keyword("ORDER");
       this.#keyword("BY");
       for (;;) {
         const expression = this.#expression();
+        explicitAscending?.push(this.#isKeyword("ASC"));
         let direction: "asc" | "desc" = "asc";
         if (this.#isKeyword("DESC")) {
           this.#keyword("DESC");
@@ -10715,6 +10777,40 @@ class Parser {
     const orderBy = compoundMember ? [] : this.#orderByClause();
     const tail = compoundMember ? {} : this.#tailClauses();
     const locking = compoundMember ? undefined : this.#lockingClause([base, ...joins]);
+    if (
+      recordDeclaredTypes &&
+      distinct &&
+      orderBy.length > 0 &&
+      select.some(({ expression }) => containsWindow(expression))
+    ) {
+      // parse_agg.c assigns WindowFunc.winref before analysing partition and sort expressions.
+      // Named definitions occupy their declaration slots before an anonymous OVER is resolved.
+      const definitions = new Map<string, number>();
+      const resume = this.#index;
+      try {
+        for (const { start } of this.#namedWindows.values()) {
+          this.#index = start;
+          const key = expressionProvenance(this.#overClause().partitionBy)?.windowSyntax;
+          if (key !== undefined && !definitions.has(key)) definitions.set(key, start);
+        }
+      } finally {
+        this.#index = resume;
+      }
+      const bindWindow = (expression: Expression): void => {
+        if (expression.kind === "window") {
+          const spec = expressionProvenance(expression.partitionBy);
+          if (spec?.windowSyntax !== undefined) {
+            const key = spec.windowSyntax;
+            let slot = spec.namedWindow ?? definitions.get(key);
+            if (slot === undefined) definitions.set(key, (slot = -1 - definitions.size));
+            rememberWindowTarget(expression, slot);
+          }
+        }
+        childExpressions(expression).forEach(bindWindow);
+      };
+      select.forEach(({ expression }) => bindWindow(expression));
+      orderBy.forEach(({ expression }) => bindWindow(expression));
+    }
     if (distinctOn !== undefined) {
       return withRowLock(
         this.#distinctOnBlock(
@@ -10796,6 +10892,28 @@ class Parser {
         expression: position(order.expression, "ORDER BY"),
       })),
     };
+    if (
+      recordDeclaredTypes &&
+      parts.groupingSets === undefined &&
+      !parts.select.some((item) => containsWindow(item.expression))
+    ) {
+      // Bind these SQL targets before a row-number rewrite can make independent copies.
+      return assembleSelectBlock(
+        {
+          sql,
+          base: parts.base,
+          joins: parts.joins,
+          select: parts.select,
+          distinct: false,
+          predicates: [...parts.predicates, nativeTargetCheck(10, distinctOn)],
+          groupBy: parts.groupBy,
+          having: parts.having,
+          orderBy: parts.orderBy,
+          ...tail,
+        },
+        this.nextDerivedSequence,
+      );
+    }
     const rowNumberAlias = "\0distinct_on";
     const innerSelect: SelectItem[] = [...parts.select];
     const aliased = new Map(
@@ -10803,28 +10921,59 @@ class Parser {
         .filter((item) => item.expression.kind !== "wildcard")
         .map((item) => [item.alias, item.expression] as const),
     );
+    const outputAlias = (expression: Expression): string | undefined => {
+      return expression.kind === "column" &&
+        !expression.reference.includes(".") &&
+        (!recordDeclaredTypes || !unaryPlusSource(expression))
+        ? expression.reference
+        : undefined;
+    };
     // The window sees the block's own columns and expressions, not the output aliases. An alias
     // that labels a column is replaced too: `a AS b … ORDER BY b` orders by `a`, even when the
     // block has a column called `b`.
     const windowExpression = (expression: Expression): Expression => {
-      if (expression.kind === "column" && !expression.reference.includes(".")) {
-        const labelled = aliased.get(expression.reference);
-        if (labelled !== undefined) return labelled;
-      }
-      return expression;
+      const alias = outputAlias(expression);
+      return (alias === undefined ? undefined : aliased.get(alias)) ?? expression;
     };
-    assertDistinctOnLeadsOrder(distinctOn, parts.orderBy, parts.select, windowExpression);
+    const partitionBy = distinctOn.map(windowExpression);
+    const windowOrder = parts.orderBy.map((order) => ({
+      ...order,
+      expression: windowExpression(order.expression),
+    }));
+    if (recordDeclaredTypes && windowOrder.length > 0) {
+      // Carry both lists through schema binding and USING rewrites, in the original source
+      // block. Native lowering consumes the marked check before building any row predicates.
+      const check: Expression = {
+        kind: "call",
+        name: "__distinct_prefix" as ScalarFunctionName,
+        arguments: [
+          { kind: "list", items: partitionBy },
+          { kind: "list", items: windowOrder.map(({ expression }) => expression) },
+        ],
+      };
+      rememberRewrite(9 /* distinct prefix */, check);
+      parts.predicates.push({
+        left: check,
+        operator: "=",
+        right: { kind: "literal", value: true },
+      });
+    } else if (!recordDeclaredTypes) {
+      assertDistinctOnLeadsOrder(distinctOn, parts.orderBy, parts.select, windowExpression);
+    }
     const outerOrderBy: CompiledQuery["orderBy"] = [];
     parts.orderBy.forEach((order, index) => {
       const expression = order.expression;
+      const outputName = outputAlias(expression);
       const output =
-        expression.kind === "column" && !expression.reference.includes(".")
-          ? parts.select.find((item) => item.alias === expression.reference)
-          : parts.select.find(
-              (item) =>
-                item.expression.kind !== "wildcard" &&
-                encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
-            );
+        outputName !== undefined
+          ? parts.select.find((item) => item.alias === outputName)
+          : recordDeclaredTypes
+            ? undefined
+            : parts.select.find(
+                (item) =>
+                  item.expression.kind !== "wildcard" &&
+                  encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
+              );
       let alias = output?.alias;
       if (alias === undefined) {
         alias = `\0distinct_on_order_${String(index)}`;
@@ -10836,11 +10985,8 @@ class Parser {
       expression: {
         kind: "window",
         name: "ROW_NUMBER",
-        partitionBy: distinctOn.map(windowExpression),
-        orderBy: parts.orderBy.map((order) => ({
-          ...order,
-          expression: windowExpression(order.expression),
-        })),
+        partitionBy,
+        orderBy: windowOrder,
       },
       alias: rowNumberAlias,
     });
@@ -11098,6 +11244,7 @@ class Parser {
             ...(only.on === undefined ? {} : { on: only.on }),
             ...(using === undefined ? {} : { using }),
           };
+          if (recordDeclaredTypes) rememberRewrite(7 /* right */, joins[0]);
         }
       }
     }
@@ -11166,6 +11313,8 @@ class Parser {
   }
 
   #selectList(): SelectItem[] {
+    const ctasOutputs = this.#ctasOutputs;
+    this.#ctasOutputs = false;
     const items: SelectItem[] = [];
     for (;;) {
       const start = this.#index;
@@ -11195,6 +11344,8 @@ class Parser {
     }
     for (const item of items) {
       if (item.expression.kind === "list") {
+        if (ctasOutputs && recordDeclaredTypes)
+          throw new TypeError(`column "${item.alias}" has pseudo-type record`);
         throw new TypeError("A row constructor is only allowed in a comparison or IN list");
       }
     }
@@ -12334,7 +12485,9 @@ class Parser {
     if (token.kind === "operator" && token.text === "+") {
       // Unary plus is the identity the standard allows in front of any numeric operand.
       this.#index += 1;
-      return this.#primary();
+      const operand = this.#primary();
+      if (recordDeclaredTypes) rememberUnaryPlus(operand);
+      return operand;
     }
     if (token.kind === "operator" && token.text === "*") {
       this.#index += 1;
@@ -13310,7 +13463,9 @@ class Parser {
       const resume = this.#index;
       this.#index = definition.start;
       try {
-        return this.#overClause();
+        const window = this.#overClause();
+        if (recordDeclaredTypes) rememberNamedWindow(window.partitionBy, definition.start);
+        return window;
       } finally {
         this.#index = resume;
       }
@@ -13322,14 +13477,17 @@ class Parser {
       this.#keyword("BY");
       partitionBy.push(...this.#expressionList());
     }
-    const orderBy = this.#orderByClause();
+    const explicitAscending = recordDeclaredTypes ? ([] as boolean[]) : undefined;
+    const orderBy = this.#orderByClause(explicitAscending);
     let frame: WindowFrame | undefined;
+    let between = false;
     if (this.#isKeyword("ROWS") || this.#isKeyword("RANGE") || this.#isKeyword("GROUPS")) {
       const unit = this.#isKeyword("ROWS") ? "rows" : this.#isKeyword("RANGE") ? "range" : "groups";
       this.#keyword(unit.toUpperCase());
       let start: WindowFrameBound;
       let end: WindowFrameBound;
       if (this.#isKeyword("BETWEEN")) {
+        between = true;
         this.#keyword("BETWEEN");
         start = this.#frameBound(unit, "starting");
         this.#keyword("AND");
@@ -13383,6 +13541,13 @@ class Parser {
       };
     }
     this.#expectPunctuation(")");
+    if (explicitAscending !== undefined) {
+      // These raw SortBy/frame flags are lost from the executable window specification.
+      rememberWindowSyntax(
+        partitionBy,
+        nativeSyntaxIdentity([partitionBy, orderBy, frame, explicitAscending, between]),
+      );
+    }
     return { partitionBy, orderBy, ...(frame === undefined ? {} : { frame }) };
   }
 
@@ -13599,14 +13764,21 @@ interface SelectBlockParts {
   groupByResolved?: true;
 }
 
+/** Cache only exact parser inputs, including marked operators and segmented identifiers. */
+function nativeSyntaxIdentity(expression: unknown): string {
+  return encodeQueryIdentity(expression, (node) =>
+    "kind" in node ? [identifierSource(node), expressionProvenance(node)] : undefined,
+  );
+}
+
 /**
- * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. A grouped column
- * absent from a member's set projects as NULLIF(expr, expr) — always NULL, but carrying the
- * expression's type through schema inference. GROUPING() becomes one constant bitmask per member
- * block, distinguishing columns aggregated away by the set from data NULLs.
+ * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. Each block projects
+ * missing keys as typed NULLs and gives GROUPING() the bitmask for its set. In next/ these values
+ * are bound after resolving the keys; the 0.x path still uses its expression rewrite.
  */
 function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
-  const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
+  const { groupingSets, ...withTail } = parts;
+  const { limit, offset, limitParameter, offsetParameter, ...blockParts } = withTail;
   const sets = groupingSets ?? [];
   if (parts.distinct) {
     throw new TypeError("GROUPING SETS cannot be combined with SELECT DISTINCT");
@@ -13620,88 +13792,51 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
       }
     }
   }
-  const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
   if (copyMeterActive()) {
     chargeSlotArrays([2 * groupingSetSlots(sets)]);
     // Every member block shares the source, joins, filters and unchanged select items by
     // reference, and each member lowers them again into its own IR.
     if (sets.length > 1) chargeSubtree(blockParts, sets.length - 1);
   }
-  const universe = new Set(sets.flat().map(signatureOf));
+  // next/ projects over the grouping set itself, not over its member rows. Carry the universe
+  // through the usual expression walks so that it is bound in exactly the same scope as the keys.
+  const defer = recordDeclaredTypes;
+  const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
+  const universe = defer ? undefined : new Set(sets.flat().map(signatureOf));
+  // Intern identical parser inputs only. Distinct spellings still reach the native binder,
+  // and duplicate members still produce duplicate rows.
+  const keys = defer
+    ? [
+        ...new Map(
+          [...new Set(sets.flat())].map((key) => [nativeSyntaxIdentity(key), key]),
+        ).values(),
+      ]
+    : [];
+  const keepTail = defer && sets.length === 1;
   const members = sets.map((set) => {
-    const setSignatures = new Set(set.map(signatureOf));
-    /**
-     * T433: GROUPING(a, b, ...) is a bitmask saying which of its arguments this grouping set
-     * aggregated away — constant per member block, so it folds to a literal here rather than
-     * needing an executor of its own. The most significant bit is the first argument.
-     */
-    const resolveGrouping = (expression: Expression): Expression => {
-      if (expression.kind === "call" && expression.name === "GROUPING") {
-        if (expression.arguments.length === 0) {
-          throw new TypeError("GROUPING requires at least one grouping column");
-        }
-        let mask = 0;
-        for (const argument of expression.arguments) {
-          const signature = signatureOf(argument);
-          if (!universe.has(signature)) {
-            throw new TypeError("GROUPING arguments must appear in the GROUP BY clause");
-          }
-          mask = mask * 2 + (setSignatures.has(signature) ? 0 : 1);
-        }
-        // MIN over the constant, not the bare constant: the mask is the same either way, and
-        // being an aggregate keeps the member block grouped. A literal-only select list over
-        // the empty grouping set would otherwise degenerate into one row per input row.
+    if (defer && copyMeterActive()) chargeSubtree(keys);
+    const setSignatures = universe === undefined ? undefined : new Set(set.map(signatureOf));
+    const select = blockParts.select.map(({ alias, expression }, index) => {
+      if (universe !== undefined && setSignatures !== undefined)
         return {
-          kind: "call",
-          name: "MIN",
-          arguments: [{ kind: "literal", value: mask }],
+          alias,
+          expression: groupingSetProjection(expression, universe, setSignatures, signatureOf),
         };
-      }
-      return mapChildExpressions(expression, resolveGrouping);
-    };
-    const select = blockParts.select
-      .map((item) => ({
-        alias: item.alias,
-        expression: resolveGrouping(item.expression),
-      }))
-      .map((item) => {
-        if (hasAggregate(item.expression)) return item;
-        const signature = signatureOf(item.expression);
-        if (setSignatures.has(signature) || expressionColumns(item.expression).length === 0) {
-          return item;
-        }
-        // A grouping expression this set aggregated away is NULL in every one of its groups.
-        // NULLIF(e, e) is that NULL typed like e, and it substitutes for the expression wherever
-        // it appears: bare (`region`) or inside a wider select expression
-        // (`COALESCE(region, 'all')`, the usual rollup label). MIN over the result keeps the
-        // member block grouped; the value is the same for every row of the group.
-        const away = { count: 0 };
-        const nullify = (expression: Expression): Expression => {
-          const inner = signatureOf(expression);
-          if (universe.has(inner) && !setSignatures.has(inner)) {
-            away.count += 1;
-            return {
-              kind: "call",
-              name: "NULLIF",
-              arguments: [copyLowered(expression), copyLowered(expression)],
-            };
-          }
-          return mapChildExpressions(expression, nullify);
-        };
-        const nullified = nullify(copyLowered(item.expression));
-        if (away.count === 0) return item;
-        return {
-          alias: item.alias,
-          expression: { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression,
-        };
-      });
+      const projection: Expression = {
+        kind: "call",
+        name: "__grouping_set" as ScalarFunctionName, // Private marked node, never a SQL function.
+        arguments: index === 0 ? [expression, ...keys] : [expression],
+      };
+      rememberRewrite(8 /* grouping projection */, projection);
+      return { alias, expression: projection };
+    });
     return assembleSelectBlock(
       {
-        ...blockParts,
+        ...(keepTail ? withTail : blockParts),
         sql: "(grouping set)",
         select,
         groupBy: copyLowered(set),
-        orderBy: [],
+        orderBy: keepTail ? parts.orderBy : [],
       },
       nextSequence,
     );
@@ -13721,6 +13856,49 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     },
     nextSequence,
   );
+}
+
+/** The shipped 0.x executor's grouping-set projection; next/ binds one after grouping. */
+function groupingSetProjection(
+  expression: Expression,
+  universe: ReadonlySet<string>,
+  set: ReadonlySet<string>,
+  signatureOf: (expression: Expression) => string,
+): Expression {
+  // GROUPING's mask is the same for every row of the member. MIN keeps the empty set grouped.
+  const resolveGrouping = (value: Expression): Expression => {
+    if (value.kind !== "call" || value.name !== "GROUPING")
+      return mapChildExpressions(value, resolveGrouping);
+    if (value.arguments.length === 0)
+      throw new TypeError("GROUPING requires at least one grouping column");
+    let mask = 0;
+    for (const arg of value.arguments) {
+      const key = signatureOf(arg);
+      if (!universe.has(key))
+        throw new TypeError("GROUPING arguments must appear in the GROUP BY clause");
+      mask = mask * 2 + (set.has(key) ? 0 : 1);
+    }
+    return { kind: "call", name: "MIN", arguments: [{ kind: "literal", value: mask }] };
+  };
+  const resolved = resolveGrouping(expression);
+  if (
+    hasAggregate(resolved) ||
+    set.has(signatureOf(resolved)) ||
+    expressionColumns(resolved).length === 0
+  )
+    return resolved;
+  // A grouping expression aggregated away is NULL, with its original type, even when it occurs
+  // in a larger expression (`COALESCE(region, 'all')`). MIN keeps the member block grouped.
+  const away = { count: 0 };
+  const nullify = (value: Expression): Expression => {
+    const key = signatureOf(value);
+    if (!universe.has(key) || set.has(key)) return mapChildExpressions(value, nullify);
+    away.count += 1;
+    return { kind: "call", name: "NULLIF", arguments: [copyLowered(value), copyLowered(value)] };
+  };
+  const nullified = nullify(copyLowered(resolved));
+  if (away.count === 0) return resolved;
+  return { kind: "call", name: "MIN", arguments: [nullified] };
 }
 
 /** Validates and assembles one select block, applying every parser desugar. */
@@ -14384,6 +14562,17 @@ export function assembleSelectBlock(
  * assembleSelectBlock with the source schemas, when they are known: schema binding passes them so
  * a GROUP BY name that is both an alias and an input column can resolve.
  */
+/** These carry original SQL targets through catalog binding, not into WHERE. */
+function nativeTargetCheck(mark: 9 | 10 | 11, arguments_: Expression[]): Predicate {
+  const left: Expression = {
+    kind: "call",
+    name: "__native_target" as ScalarFunctionName,
+    arguments: arguments_,
+  };
+  rememberRewrite(mark, left);
+  return { left, operator: "=", right: { kind: "literal", value: true } };
+}
+
 function lowerSelectBlock(
   parts: SelectBlockParts,
   nextSequence: () => number,
@@ -14418,16 +14607,16 @@ function lowerSelectBlock(
       groupByResolved: true,
     };
   }
+  const windowed = parts.select.some((item) => containsWindow(item.expression));
+  const nativeBlock = recordDeclaredTypes && (!windowed || parts.distinct);
+  const order = resolveOrderByOrdinals(parts.orderBy, parts.select);
   parts = {
     ...parts,
-    orderBy: resolveOrderQualifiers(
-      resolveOrderByOrdinals(parts.orderBy, parts.select),
-      parts.select,
-      parts.base,
-      parts.joins,
-    ),
+    orderBy: nativeBlock
+      ? order
+      : resolveOrderQualifiers(order, parts.select, parts.base, parts.joins),
   };
-  parts = unifyBlockGroupedReferences(parts);
+  if (!recordDeclaredTypes) parts = unifyBlockGroupedReferences(parts);
   // Typed lowering has a native FULL join; only the shipped execution path needs its UNION desugar.
   if (!recordDeclaredTypes && parts.joins.some((join) => join.full === true)) {
     return desugarFullJoin(parts, nextSequence);
@@ -14439,7 +14628,10 @@ function lowerSelectBlock(
     // Only the grouping-sets desugar can answer GROUPING, and it has already run above.
     throw new TypeError("GROUPING requires GROUP BY ROLLUP, CUBE, or GROUPING SETS");
   }
-  if (parts.orderBy.some((order) => orderNeedsHiddenColumn(order.expression, parts))) {
+  if (
+    !nativeBlock &&
+    parts.orderBy.some((order) => orderNeedsHiddenColumn(order.expression, parts))
+  ) {
     return assembleOrderByExpressionBlock(parts, nextSequence);
   }
   const { sql, base, joins, select, distinct, predicates, having, orderBy, limit, offset } = parts;
@@ -14447,6 +14639,7 @@ function lowerSelectBlock(
   const groupBy = [...parts.groupBy];
   let distinctWildcard = false;
   if (
+    !nativeBlock &&
     distinct &&
     (groupBy.length > 0 ||
       having.length > 0 ||
@@ -14486,7 +14679,7 @@ function lowerSelectBlock(
       nextSequence,
     );
   }
-  if (distinct) {
+  if (distinct && !nativeBlock) {
     if (select.some((item) => item.expression.kind === "wildcard")) {
       // The wildcard's columns are unknown until input schemas exist; executor entries
       // expand the flag into a concrete select list plus GROUP BY (expandDistinctWildcard).
@@ -14509,7 +14702,7 @@ function lowerSelectBlock(
     ...predicates.flatMap((predicate) => [predicate.left, predicate.right]),
     ...groupBy,
     ...having.flatMap((predicate) => [predicate.left, predicate.right]),
-    ...orderBy.map((order) => order.expression),
+    ...(nativeBlock && windowed ? [] : orderBy.map((order) => order.expression)),
   ];
   if (clauseExpressions.some(containsWindow)) {
     throw new TypeError("Window functions are only allowed in the select list");
@@ -14532,7 +14725,7 @@ function lowerSelectBlock(
     ...(offsetParameter === undefined ? {} : { offsetParameter }),
     ...(parts.limitWithTies === true ? { limitWithTies: true } : {}),
   };
-  if (select.some((item) => containsWindow(item.expression))) {
+  if (windowed) {
     // Window desugaring moves every operand — a CAST's target type included — into an inner
     // block, where a text rendering can no longer be recognized: mark timestamp text first.
     const datetimeResolver = sourcesDatetimeResolver([base, ...joins], undefined);
@@ -14549,8 +14742,10 @@ function lowerSelectBlock(
       having,
       tail,
       nextSequence,
+      nativeBlock && distinct,
     );
   }
+  if (nativeBlock && distinct) predicates.push(nativeTargetCheck(10, []));
   return {
     sql,
     base,
@@ -15710,9 +15905,14 @@ function desugarWindows(
   having: Predicate[],
   tail: SelectTail,
   nextSequence: () => number,
+  nativeDistinct: boolean,
 ): CompiledQuery {
-  const grouped = groupBy.length > 0 || select.some((item) => hasAggregate(item.expression));
-  const groupExpressions = new Set(groupBy.map((expression) => encodeQueryIdentity(expression)));
+  const grouped =
+    !recordDeclaredTypes &&
+    (groupBy.length > 0 || select.some((item) => hasAggregate(item.expression)));
+  const groupExpressions = grouped
+    ? new Set(groupBy.map((expression) => encodeQueryIdentity(expression)))
+    : undefined;
   /**
    * What a window may read once the rows it sees are groups: an aggregate over the group, a
    * GROUP BY expression, or a constant — the same rule the select list itself follows.
@@ -15720,7 +15920,7 @@ function desugarWindows(
   const readableWhenGrouped = (expression: Expression): boolean =>
     hasAggregate(expression) ||
     expressionColumns(expression).length === 0 ||
-    groupExpressions.has(encodeQueryIdentity(expression));
+    groupExpressions?.has(encodeQueryIdentity(expression)) === true;
   const internalAliases = select.map((item, index) =>
     item.alias.includes(".") ? `(window visible ${String(index + 1)})` : item.alias,
   );
@@ -15733,12 +15933,21 @@ function desugarWindows(
   let hidden = 0;
   const hiddenExpressions = new Map<string, string>();
   const repeatable = (expression: Expression): boolean =>
-    !(expression.kind === "call" && volatileScalarFunctionNames.has(expression.name)) &&
+    !(
+      expression.kind === "call" &&
+      (volatileScalarFunctionNames.has(expression.name) ||
+        (recordDeclaredTypes && expression.name === "NEXTVAL"))
+    ) &&
+    (!recordDeclaredTypes || (expression.kind !== "subquery" && expression.kind !== "exists")) &&
     childExpressions(expression).every(repeatable);
 
   /** A name for one more column the inner block computes for the wrapper to read back. */
   const hide = (expression: Expression): string => {
-    const key = repeatable(expression) ? encodeQueryIdentity(expression) : undefined;
+    const key = repeatable(expression)
+      ? recordDeclaredTypes
+        ? nativeSyntaxIdentity(expression)
+        : encodeQueryIdentity(expression)
+      : undefined;
     const existing = key === undefined ? undefined : hiddenExpressions.get(key);
     if (existing !== undefined) return existing;
     hidden += 1;
@@ -15846,6 +16055,7 @@ function desugarWindows(
   const windowTail: SelectTail = {
     ...tail,
     orderBy: tail.orderBy.map((order) => {
+      if (nativeDistinct) return { ...order, expression: { kind: "literal", value: null } };
       if (order.expression.kind !== "column") return order;
       const reference = order.expression.reference;
       const bare = reference.split(".").at(-1) ?? reference;
@@ -15867,12 +16077,20 @@ function desugarWindows(
           };
     }),
   };
+  const windowOrder =
+    nativeDistinct && tail.orderBy.length > 0
+      ? nativeTargetCheck(11, [
+          { kind: "list", items: select.map(({ expression }) => expression) },
+          { kind: "list", items: select.map(({ alias }) => ({ kind: "literal", value: alias })) },
+          { kind: "list", items: tail.orderBy.map(({ expression }) => expression) },
+        ])
+      : undefined;
   const inner: CompiledQuery = {
     sql: "(window input)",
     base,
     joins,
     select: innerSelect,
-    predicates,
+    predicates: windowOrder === undefined ? predicates : [...predicates, windowOrder],
     groupBy,
     having,
     orderBy: [],
@@ -15886,7 +16104,7 @@ function desugarWindows(
     },
     joins: [],
     select: projections,
-    predicates: [],
+    predicates: nativeDistinct ? [nativeTargetCheck(10, [])] : [],
     groupBy: [],
     having: [],
     ...windowTail,
@@ -15929,7 +16147,11 @@ function rewriteMergedReferences(
       const replacement = expression.reference.includes(".")
         ? undefined
         : replacements.get(expression.reference);
-      return replacement === undefined ? expression : copyLowered(replacement);
+      if (replacement === undefined) return expression;
+      const copy = copyLowered(replacement);
+      // `+k`: the parser marked the reference it replaces (numeric_uplus drops a modifier).
+      if (recordDeclaredTypes && unaryPlusSource(expression)) rememberUnaryPlus(copy);
+      return copy;
     }
     if (expression.kind === "subquery" || expression.kind === "exists") return expression;
     return mapChildExpressions(expression, rewrite);
@@ -16045,9 +16267,8 @@ function mergedWildcardColumns(
       return column === undefined
         ? []
         : [
-            recordDeclaredTypes && block.joins.some((item) => item.full === true)
-              ? { name, reference: name }
-              : column,
+            // next/ types the merged column (mergeJoinColumns), so `*` reads it by its name.
+            recordDeclaredTypes ? { name, reference: name } : column,
           ];
     });
     columns = [
@@ -16107,11 +16328,24 @@ export function mergeJoinColumns(
           left = { kind: "column", reference: `${owner.alias}.${name}` };
           replacements.set(name, left);
         }
+        const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
         if (conditions !== null) {
-          const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
           if (join.full === true)
             replacements.set(name, { kind: "call", name: "COALESCE", arguments: [left, right] });
           conditions.push({ kind: "condition", operator: "=", left, right });
+        }
+        if (recordDeclaredTypes && join.full !== true) {
+          // PostgreSQL's merged column (buildMergedJoinVar): the kept side, coerced to the
+          // common type and modifier of the two sides, which next/'s lowering reads off this
+          // mark. A RIGHT join reaches here mirrored, its PostgreSQL right side the owner.
+          const read = { ...left };
+          const mirrored = rewriteSource(join) === 7;
+          rememberMerged(read, {
+            sides: mirrored ? [right, left] : [left, right],
+            kept: +mirrored,
+            ...(join.kind === "inner" ? { inner: true as const } : {}),
+          });
+          replacements.set(name, read);
         }
         return owner;
       });

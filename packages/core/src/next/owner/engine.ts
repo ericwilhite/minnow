@@ -110,6 +110,12 @@ export interface RunContext {
   readonly windowBytes: number;
   /** Upper bound on rows per frame, or null. */
   readonly frameRows: number | null;
+  /**
+   * The statement runs from a prepared handle: its parameter types were fixed when it was
+   * prepared (and told to the client), as PostgreSQL fixes a prepared statement's. A statement
+   * sent as text has its parameter types inferred whenever it is planned.
+   */
+  readonly preparedParameters?: boolean;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */
@@ -170,9 +176,11 @@ export interface EngineSession {
   /**
    * Plans `text` against that catalog. Plans of committed catalogs are shared across sessions;
    * plans against a transaction's uncommitted schema stay private to the session and are dropped
-   * when the transaction ends or rolls back to a savepoint.
+   * when the transaction ends or rolls back to a savepoint. `parameterTypes` fixes the
+   * parameters' types, as a prepared statement's re-analysis keeps them (PostgreSQL
+   * `plancache.c`); without it they are inferred.
    */
-  plan(text: string): PlannedStatement;
+  plan(text: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement;
   /**
    * An admitted statement failed to plan (`text`'s lowering threw): it takes the open
    * transaction's snapshot as PostgreSQL's would once the text raw-parsed, by its first words

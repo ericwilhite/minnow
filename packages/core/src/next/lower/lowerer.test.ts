@@ -130,6 +130,47 @@ describe("DDL", () => {
     });
   });
 
+  it("refuses a foreign key whose column type differs from its key's as PostgreSQL, never XX000", () => {
+    const { run } = database(
+      "CREATE TABLE p (id INT PRIMARY KEY, n42 NUMERIC(4,2) UNIQUE, v3 VARCHAR(3) UNIQUE, tx TEXT UNIQUE, b BIGINT UNIQUE)",
+    );
+    const code = (sql: string) => {
+      try {
+        run(sql);
+        return "ok";
+      } catch (error) {
+        return error instanceof PlanningError ? error.sqlState : String(error);
+      }
+    };
+    // PostgreSQL 18 (ATAddForeignKeyConstraint): no equality between the types is 42804.
+    for (const [child, key] of [
+      ["TEXT", "id"],
+      ["NUMERIC", "id"],
+      ["INT", "tx"],
+    ] as const)
+      expect(code(`CREATE TABLE ch (x ${child} REFERENCES p (${key}))`), `${child} → ${key}`).toBe(
+        "42804",
+      );
+    // PostgreSQL creates these; next/ compares one physical type per key column: 0A000
+    // (divergences.ts FOREIGN_KEY_TYPE_NEXT_CANNOT_COMPARE).
+    for (const [child, key] of [
+      ["BIGINT", "id"],
+      ["SMALLINT", "id"],
+      ["INT", "b"],
+      ["NUMERIC", "n42"],
+      ["NUMERIC(6,2)", "n42"],
+      ["TEXT", "v3"],
+      ["VARCHAR(5)", "v3"],
+      ["VARCHAR(3)", "tx"],
+    ] as const)
+      expect(code(`CREATE TABLE ch (x ${child} REFERENCES p (${key}))`), `${child} → ${key}`).toBe(
+        "0A000",
+      );
+    expect(code("CREATE TABLE ch (x INT REFERENCES p (id))")).toBe("ok");
+    expect(code("CREATE TABLE s (id INT PRIMARY KEY, up TEXT REFERENCES s (id))")).toBe("42804");
+    expect(code("CREATE TABLE s (id INT PRIMARY KEY, up BIGINT REFERENCES s (id))")).toBe("0A000");
+  });
+
   it("lowers owned identity and named enum declarations (R17.7)", () => {
     const { catalog } = database(
       "CREATE TYPE mood AS ENUM ('sad', 'ok')",
@@ -460,6 +501,47 @@ describe("other statements", () => {
       ["amount", "decimal"],
     ]);
     expect(lowered.followUp).toMatch(/^INSERT INTO "big" \("id", "amount"\) SELECT/u);
+  });
+
+  // CTAS_NESTED_ROW_CONSTRUCTOR_IS_42601 (declared): a row constructor below the statement's own
+  // select list is the parser's 42601, where PostgreSQL answers 42P16 if it reaches a column.
+  it("refuses a CREATE TABLE AS row constructor with 42P16 at the top, 42601 below it", () => {
+    const { run } = database("CREATE TABLE t (id INT, x INT)");
+    const code = (sql: string) => {
+      try {
+        run(sql);
+        return "ok";
+      } catch (error) {
+        return error instanceof PlanningError ? error.sqlState : String(error);
+      }
+    };
+    expect(code("CREATE TABLE a AS SELECT (id, x) AS r FROM t")).toBe("42P16");
+    for (const sql of [
+      "CREATE TABLE b AS WITH c AS (SELECT (id, x) AS r FROM t) SELECT r FROM c",
+      "CREATE TABLE b AS SELECT r FROM (SELECT (id, x) AS r FROM t) s",
+      "CREATE TABLE b AS SELECT ROW(id, x) AS r FROM t UNION ALL SELECT (id, x) FROM t",
+      "CREATE TABLE b AS SELECT (SELECT (id, x) FROM t LIMIT 1) AS r",
+    ])
+      expect(code(sql), sql).toBe("42601");
+  });
+
+  // PostgreSQL (PGlite 18): a CTAS placeholder its text never names is 42P18; one it names that
+  // nothing types is text.
+  it("refuses a CREATE TABLE AS placeholder its text skips, and types a named one text", () => {
+    const { run } = database();
+    expect(() => run("CREATE TABLE x AS SELECT $2::int AS a")).toThrow(
+      expect.objectContaining({
+        sqlState: "42P18",
+        message: "could not determine data type of parameter $1",
+      }),
+    );
+    const lowered = run("CREATE TABLE y AS SELECT $1::int AS a, $2 AS b");
+    if (lowered.kind !== "ddl" || lowered.change?.kind !== "createTable")
+      throw new Error("Expected CTAS");
+    expect(lowered.change.table.columns.map((column) => column.type.kind)).toEqual([
+      "int32",
+      "text",
+    ]);
   });
 
   it("classifies transaction control and answers SHOW", () => {

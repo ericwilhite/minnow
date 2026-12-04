@@ -232,6 +232,8 @@ class StandinStatement {
 class StandinTransaction {
   working: State;
   wrote = false;
+  /** `WriteTransaction.recordRequest`: the commit records its request even with no effect. */
+  recordsRequest = false;
   state: WriteTransaction["state"] = "open";
   #statements = 0;
   readonly #savepoints: State[] = [];
@@ -279,6 +281,11 @@ class StandinTransaction {
       return Promise.reject(new TransactionStateError("The transaction is not open"));
     this.state = "committing";
     return Promise.resolve(this.path.commit(this, request));
+  }
+
+  recordRequest(): void {
+    if (this.state !== "open") throw new TransactionStateError("The transaction is not open");
+    this.recordsRequest = true;
   }
 
   rollback(): void {
@@ -483,7 +490,7 @@ export class StandinWritePath implements WritePath {
   }
 
   commit(tx: StandinTransaction, request: CommitRequest | null): CommitReceipt {
-    const wrote = tx.wrote || (request !== null && tx.wrote);
+    const wrote = tx.wrote || (request !== null && tx.recordsRequest);
     let lsn = tx.baseLsn;
     if (wrote) {
       lsn = ++this.appliedLsn;

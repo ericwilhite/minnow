@@ -16,9 +16,10 @@ import {
 } from "../../engine/query.js";
 import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TableRuleExpressions } from "../ir/rules.js";
-import { samePhysicalType } from "../types.js";
+import { samePhysicalType, type PhysicalType } from "../types.js";
+import { mayCarry } from "./allow-list.js";
 import { ParameterTypes } from "./coerce.js";
-import { descriptorOf, lowerDdl, tableInput } from "./ddl.js";
+import { descriptorOf, lowerDdl, relationExists, tableInput } from "./ddl.js";
 import { frontEndError, PlanningError, unsupported } from "./errors.js";
 import type { ExpressionState } from "./expressions.js";
 import type { RowLocking, CompiledQuery } from "../../plan/model.js";
@@ -63,10 +64,9 @@ import {
   type ParameterizedPlan,
   type ParameterizedText,
 } from "./parameterize.js";
-import { resultColumn } from "./result.js";
+import { resultColumn, sqlTypeName } from "./result.js";
 import { lowerTableRules } from "./rules.js";
 import { classifyStatement } from "./statement.js";
-import { ctasDataClause } from "./ctas.js";
 import { integerLiteralValue } from "./literals.js";
 import { createTriggerChange, protectTriggerChange } from "./triggers.js";
 import { rowOutputName } from "../../engine/json-call-sources.js";
@@ -90,18 +90,6 @@ const SETTINGS: Readonly<Record<string, string>> = {
   is_superuser: "on",
   max_identifier_length: "63",
 };
-
-/**
- * The query of `CREATE TABLE [IF NOT EXISTS] name AS query`, as written: the compiled statement
- * keeps no text of it, and its follow-up INSERT must lower it again at the new catalog version.
- */
-
-function ctasQueryText(text: string): string {
-  const match =
-    /^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"(?:[^"]|"")+"|[^\s(]+)\s+AS\s+/iu.exec(text);
-  if (match === null) throw new PlanningError("Malformed CREATE TABLE AS", "42601");
-  return text.slice(match[0].length).replace(/;\s*$/u, "");
-}
 
 interface Planning {
   readonly builder: PlanBuilder;
@@ -265,16 +253,7 @@ const TRANSACTION_ACTIONS = {
 
 /** `Lowerer.lower` before its errors are translated (lower/errors.ts `frontEndError`). */
 function lowerStatement(text: string, context: LoweringContext): LoweredStatement {
-  // CREATE TABLE … AS … WITH [NO] DATA: the front end does not parse the clause (and keeps
-  // refusing it); lowering strips it and decides whether the follow-up INSERT runs.
-  const ctasData = ctasDataClause(text);
-  const source = ctasData === null ? text : text.slice(0, ctasData.index);
-  const noData = ctasData?.noData ?? false;
-  const parsed = parseAny(source);
-  // Candidate matching deliberately preserves the legacy header grammar. Only the
-  // parsed statement kind distinguishes CTAS from AS inside ordinary DDL names/defaults.
-  if (ctasData !== null && ("query" in parsed || parsed.statement.kind !== "create-table-as"))
-    throw new PlanningError("WITH [NO] DATA requires CREATE TABLE AS", "42601");
+  const parsed = parseAny(text);
   if ("query" in parsed) return lowerSelect(text, parsed.query, context);
   const statement = parsed.statement;
   const statementClass = classifyStatement(statement);
@@ -482,6 +461,11 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
             if (dep.kind === "view") pending.push(dep.objectId);
         }
       }
+      for (const column of block.columns) {
+        unlisted(column, "CREATE VIEW");
+        // A view's column has the analysis's type (#87 r15 ruling 8: as ruling 1 for CTAS).
+        if (column.analysed !== undefined) throw unbounded("CREATE VIEW", column.analysed);
+      }
       const outputs = block.columns.map((column) => ({
         name: column.name,
         type: column.type,
@@ -562,28 +546,61 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
     }
     case "create-table-as": {
-      if (context.catalog.tableByName(statement.table) !== undefined) {
+      // PostgreSQL's tag: `SELECT n` when the query runs, `CREATE TABLE AS` when it does not
+      // (WITH NO DATA, or IF NOT EXISTS over an existing table).
+      const skipped = { ...base, command: "CREATE TABLE AS" };
+      // The query is analysed first, as PostgreSQL analyses it before it looks for the target:
+      // an invalid query is refused even when IF NOT EXISTS would skip.
+      // The parser counts the statement's placeholders on the statement, not its nested query.
+      const plan = planning(
+        Math.max(placeholderCount(statement), placeholderCount(statement.query)),
+        context,
+        text,
+      );
+      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
+      // A record column is PostgreSQL's 42P16 when its type is the anonymous `record` (`ROW(…)`,
+      // a subquery's whole row); a table's or view's whole row has that relation's named
+      // composite type, which next/ has no column for: refused, never stored as JSON (#87 r9
+      // review P1; next/'s SELECT of either refuses too, `planned`).
+      for (const column of block.columns)
+        if (column.record) {
+          if (column.composite) throw unsupported("function", "a composite-typed column");
+          throw new PlanningError(
+            `column "${column.label ?? column.name}" has pseudo-type record`,
+            "42P16",
+          );
+        }
+      const parameters = plan.state.parameters.settled();
+      // Any relation of that name (a table, view, index or sequence) is the target PostgreSQL
+      // finds: IF NOT EXISTS skips, otherwise 42P07.
+      if (relationExists(context.catalog, statement.table)) {
         if (statement.ifNotExists === true)
-          return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };
+          return { ...skipped, kind: "ddl", parameters, change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
-      const plan = planning(placeholderCount(statement.query), context, text);
-      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
-      const columns = block.columns.map((column) => ({
-        name: column.name,
-        type: column.type,
-        declared: descriptorOf(column.type),
-        nullable: true,
-        defaultSql: null,
-        generatedSql: null,
-        identitySequence: null,
-        missing: null,
-      }));
-      if (new Set(columns.map((column) => column.name)).size !== columns.length)
-        throw new PlanningError(
-          `column specified more than once in table "${statement.table}"`,
-          "42701",
-        );
+      // The query's output names, as a SELECT reports them: repeated names keep their spelling
+      // (the parser numbers them `a_2` internally), so a repeat is refused below, as in PostgreSQL.
+      // WITH NO DATA, from the statement's tokens only (#87 r2 review: a comment that read like
+      // the clause emptied the copy).
+      const noData = statement.noData === true;
+      const columns = block.columns.map((column) => {
+        const type = ctasType(column, noData);
+        return {
+          name: column.label ?? column.name,
+          type,
+          declared: descriptorOf(type),
+          nullable: true,
+          defaultSql: null,
+          generatedSql: null,
+          identitySequence: null,
+          missing: null,
+        };
+      });
+      const repeated = columns.find(
+        (column, index) => columns.findIndex((other) => other.name === column.name) !== index,
+      );
+      if (repeated !== undefined)
+        throw new PlanningError(`column "${repeated.name}" specified more than once`, "42701");
       const change: CatalogChange = {
         kind: "createTable",
         table: {
@@ -595,18 +612,24 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           checks: [],
         },
       };
+      const nonNull = noData
+        ? []
+        : [...new Set(block.columns.flatMap((column) => column.nonNull ?? []))].sort(
+            (a, b) => a - b,
+          );
       return {
-        ...base,
+        ...(noData ? skipped : base),
         kind: "ddl",
-        parameters: [],
+        parameters,
         change,
+        ...(nonNull.length === 0 ? {} : { nonNullParameters: nonNull }),
         rowLocking: noData ? "none" : rowLockIntent(plan.builder.rowLocking),
         followUp: noData
           ? null
           : insertSelectText(
               statement.table,
               columns.map((column) => column.name),
-              ctasQueryText(source),
+              statement.querySql,
             ),
       };
     }
@@ -622,6 +645,62 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
     }
   }
+}
+
+/**
+ * What a replayed statement answers (owner/server.ts `#replay`), from its text and the counts its
+ * commit recorded, never from today's catalog (where a CREATE TABLE AS's target now exists, or a
+ * column the statement named may be gone). Null when the text does not parse.
+ *
+ * - `returnsRows`: the statement returns rows (a query, SHOW, or a modify with RETURNING). The
+ *   ledger keeps no rows, so such a replay answers that its rows were lost; any other statement
+ *   answers its tag (#87 r6 review: a prepared CREATE TABLE replayed as \"its returned rows were
+ *   lost\"; #87 r8 review: a SHOW that no longer planned replayed `SHOW 0` with no rows).
+ * - A CREATE TABLE AS answers `SELECT n` when it copied n rows into its target, `CREATE TABLE AS`
+ *   when it copied none (WITH NO DATA, or IF NOT EXISTS over an existing relation).
+ */
+export function replaySummary(
+  text: string,
+  counts: Readonly<Record<string, number>>,
+): {
+  readonly command: string;
+  /** Null: the statement's own counts. */
+  readonly rowCount: number | null;
+  readonly returnsRows: boolean;
+  readonly createTableAs: boolean;
+} | null {
+  let parsed: ReturnType<typeof parseAny>;
+  try {
+    parsed = parseAny(text);
+  } catch {
+    return null;
+  }
+  if ("query" in parsed)
+    return { command: "SELECT", rowCount: null, returnsRows: true, createTableAs: false };
+  const statement = parsed.statement;
+  if (statement.kind === "create-table-as") {
+    const copied = counts[statement.table];
+    return statement.noData !== true && copied !== undefined
+      ? { command: "SELECT", rowCount: copied, returnsRows: false, createTableAs: true }
+      : { command: "CREATE TABLE AS", rowCount: null, returnsRows: false, createTableAs: true };
+  }
+  const statementClass = classifyStatement(statement);
+  // An INSERT, UPDATE or DELETE carries `returning` or `returningItems` (engine/query.ts) when
+  // it has a RETURNING clause; other statements have neither.
+  const { returning: list, returningItems } = statement as {
+    readonly returning?: unknown;
+    readonly returningItems?: readonly unknown[];
+  };
+  const returning = list !== undefined || (returningItems?.length ?? 0) > 0;
+  return {
+    command: statementClass.command,
+    rowCount: null,
+    returnsRows:
+      statementClass.kind === "query" ||
+      statementClass.command === "SHOW" ||
+      (statementClass.kind === "modify" && returning),
+    createTableAs: false,
+  };
 }
 
 export function createLowerer(): Lowerer {
@@ -714,4 +793,58 @@ export function createLowerer(): Lowerer {
       };
     },
   };
+}
+
+/**
+ * A CREATE TABLE AS column's type, which is PostgreSQL's (#87 r9 ruling 3): the type of the
+ * query's plan (createas.c), whose constant folding can keep a modifier the analysis drops
+ * (`COALESCE(n42, NULL)` is numeric(4,2)); WITH NO DATA plans nothing and has the analysis's
+ * (numeric). Where next/ has no such type (an unbounded bpchar or character varying) or does not
+ * follow the planner's folding, the column is refused 0A000, never created with another type.
+ */
+function ctasType(column: RelColumn, noData: boolean): PhysicalType {
+  unlisted(column, "CREATE TABLE AS");
+  const type = noData
+    ? (column.analysed ?? column.type)
+    : (column.planned ?? column.analysed ?? column.type);
+  if (type === "unknown")
+    throw unsupported(
+      "columnType",
+      `CREATE TABLE AS of a column whose type PostgreSQL's planner folds ("${column.label ?? column.name}")`,
+    );
+  if (typeof type === "string") throw unbounded("CREATE TABLE AS", type);
+  // A folded varchar(n) (`COALESCE(v3, NULL)`): its rows are text values, which next/ cannot
+  // write into a bounded text column yet (exec/kernels/cast.ts, the bounded text casts).
+  if (
+    !noData &&
+    type.kind === "text" &&
+    type.maxLength !== undefined &&
+    !samePhysicalType(type, column.type)
+  )
+    throw unsupported(
+      "columnType",
+      `CREATE TABLE AS of text values into a ${sqlTypeName(type)} column`,
+    );
+  return type;
+}
+
+/** A column PostgreSQL types as bpchar or character varying without a length: next/ has neither. */
+function unbounded(statement: string, type: "bpchar" | "varchar"): Error {
+  return unsupported(
+    "columnType",
+    `${statement} with a ${type === "bpchar" ? "bpchar" : "character varying"} column without a length`,
+  );
+}
+
+/**
+ * Refuses a column whose PostgreSQL type could carry a modifier or a char or varchar name unless
+ * its form is on the allow-list (lower/allow-list.ts; lead's #87 r14 ruling 1): CREATE TABLE AS,
+ * WITH NO DATA and a view take that type, and next/ claims it only for a listed form.
+ */
+function unlisted(column: RelColumn, statement: string): void {
+  if (column.listed !== true && mayCarry(column.type))
+    throw unsupported(
+      "columnType",
+      `${statement} of a column whose type next/ cannot show is PostgreSQL's ("${column.label ?? column.name}")`,
+    );
 }

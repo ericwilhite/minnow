@@ -85,3 +85,45 @@ export async function setup(
     },
   };
 }
+
+/**
+ * A client port to `server` that loses the first statement request once `dropStatement` is set:
+ * it leaves the client and no owner sees it.
+ */
+export function droppingLink(server: OwnerServer): {
+  readonly port: MessagePort;
+  dropStatement: boolean;
+  dropped: boolean;
+  close(): void;
+} {
+  const channel = new MessageChannel();
+  server.accept(channel.port1);
+  const inner = channel.port2;
+  const link = {
+    dropStatement: false,
+    dropped: false,
+    port: {
+      postMessage(message: { t?: unknown }, transfer: Transferable[] = []) {
+        if (link.dropStatement && !link.dropped && message.t === "statement") {
+          link.dropped = true;
+          return;
+        }
+        inner.postMessage(message, transfer);
+      },
+      get onmessage() {
+        return inner.onmessage;
+      },
+      set onmessage(handler) {
+        inner.onmessage = handler;
+      },
+      close() {
+        inner.close();
+      },
+    } as unknown as MessagePort,
+    close() {
+      channel.port1.close();
+      inner.close();
+    },
+  };
+  return link;
+}

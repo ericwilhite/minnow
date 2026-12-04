@@ -1,3 +1,5 @@
+import type { PhysicalType } from "../types.js";
+import { prepareParameters, type ParameterShape } from "../exec/parameters.js";
 import { LiveRuntime } from "../live/runtime.js";
 import type { OwnerSnapshotOperations } from "./snapshot-connection.js";
 import { statementRuleReach } from "../exec/statement-reach.js";
@@ -82,6 +84,7 @@ import {
   failedStatementTakesSnapshot,
 } from "../lower/snapshot-rule.js";
 import { statisticsDrifted, type PlanningStatistics } from "../lower/statistics.js";
+import { unsupported } from "../lower/errors.js";
 import type { LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import { ReturnPool } from "../exec/return-pool.js";
 import type { SpillService } from "../spill/contract.js";
@@ -439,8 +442,18 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Lowers without caching: plans against uncommitted schema state (session-private). */
-  lower(text: string, catalog: CatalogView): PlannedStatement {
-    return toPlanned(this.#options.planner.lower(text, this.#context(catalog)));
+  lower(
+    text: string,
+    catalog: CatalogView,
+    parameterTypes?: ReadonlyArray<PhysicalType | null>,
+  ): PlannedStatement {
+    const context = this.#context(catalog);
+    return toPlanned(
+      this.#options.planner.lower(
+        text,
+        parameterTypes === undefined ? context : { ...context, parameterTypes },
+      ),
+    );
   }
 
   #drifted(statement: LoweredStatement): boolean {
@@ -452,8 +465,15 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   /** Public lowering results/markers use normalized keys; raw constants use full text only. */
-  plan(text: string, catalog: CatalogView = this.#options.writePath.catalog): PlannedStatement {
-    const context = this.#context(catalog);
+  plan(
+    text: string,
+    catalog: CatalogView = this.#options.writePath.catalog,
+    parameterTypes?: readonly PhysicalType[],
+  ): PlannedStatement {
+    const context =
+      parameterTypes === undefined
+        ? this.#context(catalog)
+        : { ...this.#context(catalog), parameterTypes };
     const prefix = `${String(catalog.version)}\u0000${JSON.stringify(context.parameterTypes ?? [])}\u0000`;
     const parameterized = this.#options.planner.parameterize(text);
     if (parameterized !== null) {
@@ -801,18 +821,20 @@ class ComposedSession implements EngineSession {
   }
 
   /** Plans only: a statement takes the snapshot when it runs (`#guard`, `statementFailed`). */
-  plan(text: string): PlannedStatement {
+  plan(text: string, parameterTypes?: readonly PhysicalType[]): PlannedStatement {
     const catalog = this.#catalog();
     // A transaction whose DDL moved its catalog past the committed one plans privately: another
     // transaction could reach the same version number with different contents.
     if (this.#tx === null || catalog.version === this.#writePath().catalog.version)
-      return this.#engine.plan(text, catalog);
+      return this.#engine.plan(text, catalog, parameterTypes);
     const cache = (this.#privatePlans ??= this.#engine.privatePlans());
-    const cached = cache.get(text);
+    const key =
+      parameterTypes === undefined ? text : `${JSON.stringify(parameterTypes)}\u0000${text}`;
+    const cached = cache.get(key);
     if (cached?.catalogVersion === catalog.version) return cached;
-    if (cached !== undefined) cache.delete(text);
-    const planned = this.#engine.lower(text, catalog);
-    cache.set(text, planned);
+    if (cached !== undefined) cache.delete(key);
+    const planned = this.#engine.lower(text, catalog, parameterTypes);
+    cache.set(key, planned);
     return planned;
   }
 
@@ -861,15 +883,16 @@ class ComposedSession implements EngineSession {
   prepared(text: string, planned: PlannedStatement | null): void {
     // An extended-protocol Parse takes the snapshot for what it analyses (`analyze_requires_
     // snapshot`), parsed or failing analysis (PGlite): a query, a data change but TRUNCATE (a
-    // utility statement), and CREATE TABLE AS in every form (its command tag is SELECT's, with or
-    // without data, whether or not IF NOT EXISTS finds the table).
+    // utility statement), and CREATE TABLE AS in every form: with data (tag `SELECT n`), WITH NO
+    // DATA, or IF NOT EXISTS over an existing table (tag `CREATE TABLE AS`).
     const lowered = planned?.lowered;
     const takes =
       lowered === undefined
         ? failedPrepareTakesSnapshot(text)
         : lowered.kind === "query" ||
           (lowered.kind === "modify" && lowered.command !== "TRUNCATE") ||
-          (lowered.kind === "ddl" && lowered.command === "SELECT");
+          (lowered.kind === "ddl" &&
+            (lowered.command === "SELECT" || lowered.command === "CREATE TABLE AS"));
     if (takes) this.#takeSnapshot();
   }
 
@@ -1094,7 +1117,7 @@ class ComposedSession implements EngineSession {
       case "modify":
         return this.#modify(lowered, boundParameters(statement, params), context);
       case "ddl":
-        return this.#ddl(lowered, context);
+        return this.#ddl(lowered, params, context);
       case "transactionControl":
         return this.#control(lowered, context);
       case "utility":
@@ -1436,8 +1459,59 @@ class ComposedSession implements EngineSession {
     return run;
   }
 
-  #ddl(lowered: Extract<LoweredStatement, { kind: "ddl" }>, context: RunContext): Run {
-    const apply = async (tx: WriteTransaction): Promise<void> => {
+  #ddl(
+    planned: Extract<LoweredStatement, { kind: "ddl" }>,
+    params: readonly WireValue[],
+    context: RunContext,
+  ): Run {
+    /**
+     * DDL resolves whole under the writer turn (#69 r9: a waiting write runs by name after the
+     * holder). Planned before the turn (autocommit), against a catalog the holder has since
+     * changed, it is planned again against the turn's catalog, as PostgreSQL checks again after
+     * its lock wait: an ALTER TABLE computed from the old definition overwrote the holder's
+     * committed columns and their values, and a duplicate CREATE or a second DROP reached the
+     * catalog's internal refusal (#87 r9 review). CREATE TABLE AS's columns, rows and tag come
+     * from one plan of its query, made against the catalog it creates the table in (#87 review: a
+     * queued copy kept the old column names and copied the renamed columns' values).
+     */
+    const ctas = planned.command === "SELECT" || planned.command === "CREATE TABLE AS";
+    const apply = async (
+      tx: WriteTransaction,
+    ): Promise<{
+      command: string;
+      rowCount: number | null;
+      target: string | null;
+      skipped: boolean;
+    }> => {
+      let lowered = planned;
+      if (tx.catalog.version !== planned.catalogVersion) {
+        // Its parameters are typed against this catalog too, as PostgreSQL types them when it
+        // analyses the statement (after the holder, in the serial order): a type inferred from
+        // the old catalog bound a value the new column no longer compares equal to (#87 r2
+        // review). A prepared handle keeps the types it was prepared with (PostgreSQL fixes a
+        // prepared statement's parameter types); a re-plan they no longer fit is refused with
+        // the planner's SQLSTATE, as PostgreSQL's re-analysis refuses it.
+        const again = this.#engine.lower(
+          planned.text,
+          tx.catalog,
+          context.preparedParameters === true ? planned.parameters : undefined,
+        ).lowered;
+        if (again.kind !== "ddl") throw new TypeError("DDL planned again as another kind");
+        lowered = again;
+      }
+      // WITH NO DATA, or IF NOT EXISTS over an existing relation: no query runs, but its
+      // parameters are bound as PostgreSQL's Bind binds them, before anything is created (#87 r2
+      // review: a wrong count or an unparsable value created the table).
+      if (ctas && lowered.followUp === null)
+        await this.#bindOnly(lowered.parameters, params, context.signal);
+      // A column whose PostgreSQL type depends on whether a parameter is NULL (CREATE TABLE AS
+      // plans with the bound values): next/ types it for a non-NULL value and refuses a NULL,
+      // never creating another type (testing/divergences.ts CTAS_TYPE_NEXT_CANNOT_CREATE).
+      if (lowered.nonNullParameters?.some((slot) => params[slot] === null) === true)
+        throw unsupported(
+          "columnType",
+          "CREATE TABLE AS of a column whose type PostgreSQL's planner takes from a NULL parameter",
+        );
       const statement = tx.statement({
         rules: this.#rules(() => statement.catalog),
         signal: context.signal,
@@ -1449,48 +1523,123 @@ class ComposedSession implements EngineSession {
         statement.rollback();
         throw error;
       }
-      if (lowered.followUp !== null) {
-        const plannedFollowUp = this.plan(lowered.followUp);
-        const followUp = plannedFollowUp.lowered;
-        if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
-        if (followUp.plan.root.op !== "modify")
-          throw new TypeError("Missing follow-up modification");
-        const rowRules = new StatementRules(
-          tx.catalog,
-          followUp.plan.root.tableId,
-          this.#rules(() => tx.catalog),
-          followUp.plan.root,
-        );
-        const next = tx.statement({
-          rules: (id) => rowRules.table(id),
-          targets: rowRules.targets,
-          signal: context.signal,
-        });
-        const execution = this.#execute(
+      const target = lowered.change?.kind === "createTable" ? lowered.change.table.name : null;
+      // IF NOT EXISTS over an existing relation: nothing to create or copy.
+      const skipped = ctas && lowered.change === null;
+      if (lowered.followUp === null)
+        return { command: lowered.command, rowCount: null, target, skipped };
+      // CREATE TABLE AS fills the table it just created: the follow-up is planned against this
+      // transaction's catalog, which has it (the committed one does not, in autocommit), with the
+      // statement's own parameters.
+      const plannedFollowUp = this.#engine.lower(lowered.followUp, tx.catalog, lowered.parameters);
+      const followUp = plannedFollowUp.lowered;
+      if (followUp.kind !== "modify") throw new TypeError("A DDL follow-up must be a write");
+      if (followUp.plan.root.op !== "modify") throw new TypeError("Missing follow-up modification");
+      const rowRules = new StatementRules(
+        tx.catalog,
+        followUp.plan.root.tableId,
+        this.#rules(() => tx.catalog),
+        followUp.plan.root,
+      );
+      const next = tx.statement({
+        rules: (id) => rowRules.table(id),
+        targets: rowRules.targets,
+        signal: context.signal,
+      });
+      let execution: Execution;
+      try {
+        execution = this.#execute(
           followUp.plan,
-          boundParameters(plannedFollowUp, []),
+          boundParameters(plannedFollowUp, params),
           context,
           { snapshot: null, statement: next, rowRules },
           "atExecuted",
         );
-        execution.results.cancel();
-        await execution.executed;
+      } catch (error) {
+        next.rollback();
+        throw error;
       }
+      // The follow-up returns no rows. Its stream is read to the end, not cancelled: cancelling
+      // it cancels the execution (exec/result.ts `ResultStream.cancel`).
+      const drained = (async () => {
+        for (;;) {
+          const frame = await execution.results.next();
+          if (frame === null) return;
+          frame.release();
+        }
+      })();
+      drained.catch(() => undefined);
+      const summary = await execution.executed;
+      await drained;
+      return { command: lowered.command, rowCount: summary.rowCount, target, skipped: false };
     };
-    const outcome = { command: lowered.command, rowCount: null, counts: null, lsn: null };
+    /** A copy records its rows by target, so a replay reports `SELECT n` (server.ts `#replay`). */
+    const countsOfCopy = (done: { rowCount: number | null; target: string | null }) =>
+      done.rowCount === null || done.target === null ? null : { [done.target]: done.rowCount };
     if (this.#state === "open" && this.#tx !== null) {
-      const done = this.#abortOnFailure(apply(this.#tx).then(() => outcome));
+      const done = this.#abortOnFailure(
+        apply(this.#tx).then((result) => {
+          const counts = countsOfCopy(result);
+          for (const [table, rows] of Object.entries(counts ?? {}))
+            this.#txCounts[table] = (this.#txCounts[table] ?? 0) + rows;
+          // The statement's own count, recorded with its outcome: a resend inside the
+          // transaction replays `SELECT n`, not a skip (#87 r2 review).
+          return { command: result.command, rowCount: result.rowCount, counts, lsn: null };
+        }),
+      );
       return { results: emptyStream(), done, reachedCommit: false, commits: false };
     }
     return this.#autocommit(
       [],
       (tx) => ({
-        executed: apply(tx).then(() => ({ ...outcome, tables: [] })),
+        executed: apply(tx).then((result) => {
+          // A skip's answer depends on what it found: run again after the relation is dropped,
+          // it would create the table. Its commit records the request (a frame with no effect),
+          // so a resend replays the skip (owner/protocol.ts: a resent request is answered, never
+          // run again; #87 r2 ruling).
+          if (result.skipped) tx.recordRequest();
+          return {
+            command: result.command,
+            rowCount: result.rowCount,
+            counts: countsOfCopy(result),
+            tables: [],
+          };
+        }),
         acknowledge: () => undefined,
         abort: () => undefined,
       }),
       context,
     );
+  }
+
+  /**
+   * Binds `params` to a statement's parameter types and discards them: the count (08P01) and
+   * each value (22P02, 22003, ...) are checked exactly as an executed plan binds them, under a
+   * charged grant.
+   */
+  async #bindOnly(
+    types: readonly PhysicalType[],
+    params: readonly WireValue[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const shape: ParameterShape = {
+      parameters: types,
+      placeholderCount: types.length,
+      clockSlot: null,
+    };
+    const governor = this.#engine.options.governor;
+    const binding = await prepareParameters(shape, params, signal, governor.capBytes);
+    const grant = await governor.admit({
+      label: "CREATE TABLE AS parameters",
+      minimumBytes: binding.bytes,
+      spillable: false,
+      signal,
+    });
+    try {
+      await binding.bind(grant);
+    } finally {
+      grant.close();
+    }
   }
 
   #control(
