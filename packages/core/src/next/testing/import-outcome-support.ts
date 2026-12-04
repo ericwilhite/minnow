@@ -72,7 +72,11 @@ export interface OpenOwner {
 }
 
 /** A native owner of `backend` under a `capMiB` cap, reached over the owner protocol. */
-export async function openOwner(backend: StorageBackend, capMiB: number): Promise<OpenOwner> {
+export async function openOwner(
+  backend: StorageBackend,
+  capMiB: number,
+  now = Date.now,
+): Promise<OpenOwner> {
   const g = new Governor(capMiB * MIB);
   const lease = await backend.acquire();
   const engine = await openNativeOwnerEngine({
@@ -86,6 +90,7 @@ export async function openOwner(backend: StorageBackend, capMiB: number): Promis
     epoch: lease.epoch,
     build: "test",
     abandonedStreamMs: 150_000,
+    now,
   });
   const pair = new MessageChannel();
   const client = new ProtocolClient();
