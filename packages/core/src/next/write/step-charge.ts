@@ -762,6 +762,58 @@ export function replayEntryBytes(t: StepTable, columns: readonly Vector[], plan:
 }
 
 /**
+ * A replayed step's cheap bound (`StepTable.bound`) when its rows land in the live memtable's last
+ * chunk (`intoLiveChunks`): `stepCharge(t)` plus `replayEntryBytes(t)`, computed in one pass. Each
+ * index's key bytes are summed once (both terms count them), and the live memtable is looked up
+ * once. Null for any other step, which the two functions price. Test builds check it equals them
+ * (write/engine.ts `#replayRows`).
+ *
+ * #70 round 15: pricing a small commit's step through the general functions was the whole of a
+ * wide-row replay's regression against main (wide8: +5.1% with it, −3.8% with the bound stubbed).
+ */
+export function liveStepBound(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+): number | null {
+  if (t.replay !== true || t.bound !== true) return null;
+  const live = t.live();
+  if (live === undefined || !intoLiveChunks(t, live, plan)) return null;
+  // `stepCharge`'s lazy arrays.
+  let lazy = 0;
+  let widen = 0;
+  for (let c = 0; c < live.chunks.length; c++) {
+    const chunk = live.chunks[c]?.at(-1);
+    if (chunk === undefined) continue;
+    const priced = int64Lazy(t, columns[c], chunk);
+    if (priced === null) lazy += chunk.lazyBytes;
+    else {
+      lazy += priced.bitmap;
+      if (priced.widens) widen = WIDEN_BYTES;
+    }
+  }
+  // `intoLiveChunks` implies `takesRows` (the live memtable takes the step), so `growth`,
+  // `deltaGrowth` and `replayEntryBytes` all size by `live`.
+  let bytes = lazy + widen + growth(t, columns, plan);
+  let batch = 0;
+  for (let i = 0; i < t.def.indexes.length; i++) {
+    const index = need(t.def.indexes[i]);
+    if (t.invalid(index.id)) continue;
+    const keys = keyBytes(t, columns, plan, index.columnIds);
+    const delta = live.deltas.get(index.id);
+    // `deltaGrowth`'s bound: every row a new key.
+    if (delta !== undefined) bytes += delta.appendBytes(plan.count, plan.count, keys);
+    // `replayEntryBytes`: the key batch and the ordered-entry leaves.
+    batch = Math.max(
+      batch,
+      keyWriterBytes(keys, keys <= BATCH_TARGET_BYTES ? keys : indexMaximumKeyBytes(index, t.def)),
+    );
+    bytes += leafBytes(plan.count, delta?.entryCount ?? 0);
+  }
+  return bytes + KEY_BATCH_BYTES + batch + 4 * (plan.count + 1) + 64 + 8 * t.def.columns.length;
+}
+
+/**
  * The most a key batch's writer holds beyond its first 4 KiB (`KEY_BATCH_BYTES`) while it
  * encodes `keyBytes` of keys of at most `largestKey` bytes each (keys/key-encoding.ts
  * `KeyWriter.#ensure`). The buffer doubles from 4 KiB, a resize holding the replaced buffer beside

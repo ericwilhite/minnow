@@ -255,6 +255,7 @@ import {
   markTablesPeak,
   memtableTakes,
   replayEntryBytes,
+  liveStepBound,
   stagedGroupBytes,
   stepCharge,
   tombstoneBytes,
@@ -2562,7 +2563,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // and bound delta growth within a quarter of it cannot; wide values with small keys keep
           // the cheap bound (a key-only test made every wide row's step compute both, +8% replay
           // time).
-          const cheap = charge(boundStep, boundFresh);
+          // A step into the live memtable's last chunk is priced in one pass (`liveStepBound`);
+          // test builds check it is the same number as the general charge.
+          const fused = continues ? liveStepBound(boundStep, columns, plan) : null;
+          if (VERIFY_CACHED_BYTES && fused !== null && fused !== charge(boundStep, boundFresh))
+            throw new Error(
+              `A replay step's live bound (${String(fused)} B) differs from its charge (${String(charge(boundStep, boundFresh))} B)`,
+            );
+          const cheap = fused ?? charge(boundStep, boundFresh);
           let keyed = false;
           if (cheap > CHEAP_BOUND_BYTES) {
             const keys = keyBytesBound(boundStep, columns, plan, CHEAP_BOUND_BYTES);
