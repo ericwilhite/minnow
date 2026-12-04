@@ -59,20 +59,29 @@ describe("engine-made names", () => {
     // made a name SQL text could spell. The only joins left are names PostgreSQL itself makes
     // in the user's namespace (constraint, key and sequence names, the RI trigger sort name),
     // the FK support index (#111 mints it), and benchmark data.
-    const joined = /`[^`]*(?:\$\{[^}]+\}_|_\$\{)/u;
-    const postgres = [
-      "_fkey`",
-      "_key`",
-      "_check`",
-      "_pkey`",
-      "`${table}_check_${",
+    // Each template is matched whole against the exact list: a suffix such as `_key` or a second
+    // template on the line must not let another join through (#109 r4 gate). A join written with
+    // `+`, `.join`, another separator or over several lines is the properties' to catch.
+    const joined = /(?:\$\{[^}]+\}_|_\$\{)/u;
+    const postgres = new Set([
+      '`${table}_${names.join("_")}_fkey`',
+      '`${table}_${names.join("_")}_key`',
+      "`${table}_check_${String(checks.length + 1)}`",
+      "`${table}_${name}_check`",
+      "`${table}_${name}_fkey`",
+      "`${table}_${name}_key`",
+      "`${input.name}_pkey`",
       "`${clip(table, a)}_${clip(column, b)}_${suffix}`",
-      "`RI_ConstraintTrigger_${",
-      "_fkey_idx`",
+      '`RI_ConstraintTrigger_${kind.startsWith("child") ? "c" : "a"}_${String(id).padStart(16, "0")}`',
+      "`${input.name}_${input_.name}_fkey_idx`",
       "`d${String(k)}_${String(v)}`",
-    ];
+    ]);
     expect(
-      lines(files, (line) => joined.test(line) && !postgres.some((p) => line.includes(p))),
+      lines(files, (line) =>
+        (line.match(/`[^`]*(?:`|$)/gu) ?? []).some(
+          (template) => joined.test(template) && !postgres.has(template),
+        ),
+      ),
     ).toEqual([]);
   });
 
@@ -102,5 +111,16 @@ describe("engine-made names", () => {
       "Unsupported SQL character: U+0000",
     );
     expect(compileQuery(`SELECT 1 AS "a\u0000b"`).select[0]?.alias).toBe("a\u0000b");
+  });
+
+  it("number a repeated output so SQL cannot spell it, and keep 0.x's c_2", () => {
+    // #109 r4 gate: the property draws only c_2 and c_3, so `c2` or `c-2` would pass it.
+    const aliases = (sql: string) => compileQuery(sql).select.map((item) => item.alias);
+    const sql = "SELECT 1 AS c, 2 AS c, 3 AS c";
+    const native = compileWithDeclaredTypes(() => aliases(sql));
+    expect(native[0]).toBe("c");
+    expect(new Set(native).size).toBe(3);
+    for (const alias of native.slice(1)) expect(alias).toContain("\u0000");
+    expect(aliases(sql)).toEqual(["c", "c_2", "c_3"]);
   });
 });

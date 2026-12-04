@@ -14634,6 +14634,7 @@ export const NEXT_NAME_ROLE_REACH = [
   "view, DROP with a dependent view",
   "qualifier and column, correlated subquery",
   "column, a derived table with a repeated output name",
+  "qualifier and column, a derived table over a join's wildcard",
 ] as const;
 
 /** Schema-DSL names that would equal a name the engine mints (#109 r2 gate): each refused. */

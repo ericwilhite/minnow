@@ -314,9 +314,10 @@ describe("published core tarball", () => {
       // #99 shared prefix-minus predicate and cast-postfix probe metadata: 1,031,146 packed bytes.
       // Raise the packed cap by 250; the unpublished engine and all tests remain excluded.
       // #109 one seam for engine-made names (engine/minted-names.js; query.js and optimizer.js
-      // route through it): 1,033,378 packed bytes (+2,232 over main 1,031,146). Raise packed
-      // once by 2,500; unpacked/isolation limits stay unchanged and next/ does not ship.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_033_750);
+      // route through it), with numbered and wildcard-key names: 1,033,804 packed bytes (+2,658
+      // over main 1,031,146). Raise packed once by 2,750; unpacked/isolation limits stay
+      // unchanged and next/ does not ship.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_034_000);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");

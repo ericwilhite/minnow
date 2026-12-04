@@ -103,7 +103,7 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL, numbered } from "./minted-names.js";
+import { isMinted, mint, NUL, numbered, qualifiedOutput } from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -15042,7 +15042,7 @@ export function bindPendingSelectShapes(
             source,
             name,
             ordinal,
-            (contributed.get(name) ?? 0) > 1 ? `${source.alias}.${name}` : name,
+            (contributed.get(name) ?? 0) > 1 ? qualifiedOutput(source.alias, name) : name,
             columnsOf,
           ),
         ),
@@ -15306,7 +15306,7 @@ function expandQualifiedWildcards(
  */
 function mergedWildcardSelect(
   block: CompiledQuery,
-  merged: ReadonlyArray<{ name: string; reference: string }>,
+  merged: ReadonlyArray<{ name: string; reference: string; qualifier?: string }>,
   shaped: ReadonlyArray<{ source: TableSource; columns: readonly string[] | undefined }>,
 ): SelectItem[] {
   const expanded = block.select.map((item) => {
@@ -15317,7 +15317,7 @@ function mergedWildcardSelect(
     if (selected.length === 0) throw new TypeError(`Unknown table for ${table}.*: ${table}`);
     return selected.flatMap(({ source, columns }) =>
       (columns ?? []).map((name) => ({
-        column: { name, reference: `${source.alias}.${name}` },
+        column: { name, reference: `${source.alias}.${name}`, qualifier: source.alias },
       })),
     );
   });
@@ -15329,10 +15329,15 @@ function mergedWildcardSelect(
   }
   const items = expanded.flat().map((entry): SelectItem => {
     if ("item" in entry) return entry.item;
-    const { name, reference } = entry.column;
+    const { name, reference, qualifier } = entry.column;
     const item: SelectItem = {
       expression: { kind: "column", reference },
-      alias: (contributed.get(name) ?? 0) > 1 ? reference : name,
+      alias:
+        (contributed.get(name) ?? 0) > 1
+          ? qualifier === undefined
+            ? reference
+            : qualifiedOutput(qualifier, name)
+          : name,
     };
     if (recordDeclaredTypes) rememberRowOutputName(item, name);
     return item;
@@ -16093,13 +16098,19 @@ function joinMergedNames(
 function mergedWildcardColumns(
   block: Pick<CompiledQuery, "base" | "joins">,
   columnsFor: (source: TableSource) => readonly string[] | undefined,
-): Array<{ name: string; reference: string }> | undefined {
+): Array<{ name: string; reference: string; qualifier?: string }> | undefined {
   if (!block.joins.some((join) => join.using !== undefined || join.natural === true)) {
     return undefined;
   }
   const sources = [block.base, ...block.joins];
-  const own = (source: TableSource): Array<{ name: string; reference: string }> =>
-    (columnsFor(source) ?? []).map((name) => ({ name, reference: `${source.alias}.${name}` }));
+  const own = (
+    source: TableSource,
+  ): Array<{ name: string; reference: string; qualifier?: string }> =>
+    (columnsFor(source) ?? []).map((name) => ({
+      name,
+      reference: `${source.alias}.${name}`,
+      qualifier: source.alias,
+    }));
   let columns = own(block.base);
   block.joins.forEach((join, index) => {
     const right = own(join);

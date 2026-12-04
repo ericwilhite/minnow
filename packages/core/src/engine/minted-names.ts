@@ -115,6 +115,15 @@ export function numbered(name: string, n: number): string {
   return `${name}${declaredTypesActive() ? NUL : "_"}${String(n)}`;
 }
 
+/**
+ * The name of a wildcard column that two sources both contribute (`SELECT * FROM t x, t y`): the
+ * result row keeps both, and the label stays the column's own name. Visible, so not NUL-prefixed;
+ * under next/ the NUL inside keeps it out of SQL text; 0.x keeps `x.a`.
+ */
+export function qualifiedOutput(alias: string, name: string): string {
+  return declaredTypesActive() ? `${name}${NUL}${alias}` : `${alias}.${name}`;
+}
+
 /** Whether `name` is one the engine made (any NUL-prefixed name, the 0.x hidden ones too). */
 export function isMinted(name: string): boolean {
   return name.startsWith(NUL);

@@ -481,6 +481,21 @@ const ROLES: Record<(typeof NEXT_NAME_ROLE_REACH)[number], (n: string, x: number
     "CREATE TABLE ct AS SELECT z AS c, y AS c FROM t WITH NO DATA",
     `SELECT ${n} FROM ct`,
   ],
+  // A column two sources of a wildcard both contribute (`SELECT * FROM t x, t y`) is keyed by
+  // the engine; outside that block no qualified reference may reach the key (PostgreSQL: 42P01).
+  // Only an unquoted qualifier reached it, so a plain name that is not a reserved word is bare.
+  "qualifier and column, a derived table over a join's wildcard": (n) => {
+    const q = /^"(?!union"|window")[a-z_][a-z0-9_]*"$/u.test(n) ? n.slice(1, -1) : n;
+    return [
+      `SELECT count(*) AS c FROM (SELECT * FROM t AS ${n}, t y) s WHERE ${q}.z > 0`,
+      `SELECT count(*) AS c FROM (SELECT DISTINCT * FROM t AS ${n}, t y) s JOIN t u ON ${q}.z = u.z`,
+      `WITH s AS (SELECT ${n}.*, y.* FROM t AS ${n}, t y) SELECT count(*) AS c FROM s WHERE ${q}.z > 0`,
+      `SELECT count(*) AS c FROM (SELECT ${n}.*, y.* FROM t AS ${n} JOIN t y USING (y)) s WHERE ${q}.z > 0`,
+      `SELECT * FROM (SELECT * FROM t AS ${n}, t y) s ORDER BY 1, 3`,
+      `CREATE VIEW kv AS SELECT count(*) AS c FROM (SELECT * FROM t AS ${n}, t y) s WHERE ${q}.z > 0`,
+      "SELECT c FROM kv",
+    ];
+  },
   "view, DROP with a dependent view": (n) => [
     `CREATE VIEW ${n} AS SELECT 1 AS v`,
     `CREATE VIEW dv AS SELECT v FROM ${n}`,
@@ -532,6 +547,7 @@ const TARGETS: Record<keyof typeof ROLES, readonly string[]> = {
   "view, DROP with a dependent view": ["(dual)"],
   "qualifier and column, correlated subquery": ["corr_1", "corr_2", "correlation_value"],
   "column, a derived table with a repeated output name": ["c_2", "c_3"],
+  "qualifier and column, a derived table over a join's wildcard": ["x", "q", "(dual)"],
 };
 const ROLE_NAMES = Object.keys(ROLES) as Array<keyof typeof ROLES>;
 const quoteName = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -540,6 +556,7 @@ const CLEANUP = (n: string) => [
   "DROP VIEW IF EXISTS dv",
   "DROP VIEW IF EXISTS rv",
   "DROP VIEW IF EXISTS cv",
+  "DROP VIEW IF EXISTS kv",
   `DROP VIEW IF EXISTS ${n}`,
   `DROP TABLE IF EXISTS ${n}`,
   "DROP TABLE IF EXISTS g",
