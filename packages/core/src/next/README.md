@@ -1537,11 +1537,12 @@ and the owner import it directly.
 - **`commit()` is the irreversible boundary.** Before it the owner may cancel; once called, the
   transaction commits unless the write path fails. The write path records committed outcomes in the
   ledger. A strict log-backed outcome, including a no-op, refusal or loss, becomes visible only
-  after the flush, to both the first delivery and its duplicates. If publication fails the owner
-  reports a write-path error, not the unpublished SQL outcome. Relaxed outcomes can be visible
-  before they are durable. A query's outcome is not logged. Strict request-only flushes keep the
-  writer's existing metadata headroom warm; a flush containing another frame or the log's idle
-  flush returns it to the governor.
+  after the flush, to both the first delivery and its duplicates. This includes a standalone write
+  that the caller cancels while it is queued. If publication fails the owner reports a write-path
+  error, not the unpublished SQL outcome. Relaxed outcomes can be visible before they are durable.
+  A standalone query's outcome is not recorded, even if it fails to plan. Strict request-only
+  flushes keep the writer's existing metadata headroom warm; a flush containing another frame or
+  the log's idle flush returns it to the governor.
 - **Visibility is one comparison.** Every in-memory change has a `seq`: its commit LSN, or
   `PENDING_BASE + statement` while its transaction is open. A view sees `seq ≤ bound`. A read
   snapshot's bound is an LSN; a statement view sees earlier statements of its transaction, never

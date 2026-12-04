@@ -43,8 +43,8 @@
  *   `DROP ... IF EXISTS` after the table was created again would drop the new one). It keeps the
  *   catalog version its statement was planned at (`CommitFrameBody.request.catalogVersion`): a
  *   replay answers columns only from a plan at that version, else that its rows were lost.
- * - **A refused standalone request** (refused while it was planned, or while it ran before its
- *   commit), except a query: its refusal is a durable `failed` outcome, recorded by a frame
+ * - **A refused standalone write** (cancelled before start, refused while planning, or refused
+ *   while running before commit): its refusal is a durable `failed` outcome, recorded by a frame
  *   carrying only the request and its failure (`CommitFrameBody.request.failure`), so a resend is
  *   refused the same way, also after an owner change; never run against a schema changed since.
  * - **Statement inside an open transaction** (`transaction` scope): it changed the transaction's
@@ -54,7 +54,8 @@
  * - **Standalone queries** (reads, including `SELECT nextval(...)`, and anything else that is not
  *   a commit) are **at-least-once** (ruling R16.2): they are `settle`d, which records nothing, so a
  *   retry runs them again. A `nextval` whose answer was lost is a sequence gap, which PostgreSQL
- *   allows. A standalone query refused while it ran is settled the same way.
+ *   allows. A standalone query refused while planning or running is settled the same way,
+ *   including a `queryOnly` request that did not parse.
  * - **Failure** inside a transaction: a `statement` or `failed` outcome, in memory only.
  *
  * ## Sessions (`endSession`, review A1-5 finding 2)
@@ -81,9 +82,9 @@
  * ## Durability and bounds
  * - Committed outcomes and recorded refusals are durable: the log frame carries the request
  *   (log-frame.ts `CommitFrameBody.request`, with `failure` for a refusal), and the root's ledger
- *   checkpoints them (`globalLsn`, replay.ts). A refusal inside a transaction, and one whose
- *   record could not be written (the write path failed), live in memory only: after an owner
- *   restart such a retry re-executes. Re-executing it may succeed where the original did not.
+ *   checkpoints them (`globalLsn`, replay.ts). Refusals inside a transaction live in memory only.
+ *   If a strict refusal record cannot be published, the owner answers the write-path error,
+ *   settles the admission and does not record the unpublished refusal, even in memory.
  * - An outcome is kept until the client acknowledges it (`resolvedThrough`) or
  *   `CLIENT_RETRY_WINDOW_MS` after it was recorded, whichever is first. Any retry the receiver
  *   accepts was sent within the window before now, and its original was recorded after it was

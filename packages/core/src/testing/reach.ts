@@ -14845,6 +14845,12 @@ export const REQUEST_OUTCOME_REACH = [
   "by prepared handle, refused",
   "update returning, matching no row",
   "query refused while planned",
+  "invalidated prepared query resent on the same owner",
+  "invalidated prepared query resent after a power cut",
+  "query-only syntax refusal",
+  "unclassified syntax refusal",
+  "query-only syntax refusal resent on the same owner",
+  "query-only syntax refusal resent after a power cut",
   "resent after a power cut",
   "update returning, a column added",
   "delete returning, a column renamed",
@@ -14937,6 +14943,8 @@ export const IMPORT_DRAIN_LOST_REACH = [
   "create table",
   "running",
   "queued behind a lost run",
+  "12 or more queued losses before abort",
+  "six losses before install",
   "resent on the same owner",
   "resent after an owner restart",
   "successful import on the same owner",
@@ -14958,6 +14966,7 @@ export const IMPORT_DRAIN_RESEND_REACH = [
   "recorded write with RETURNING",
   "unrecorded write",
   "unrecorded write with RETURNING",
+  "running resend can run again after abort and restart",
 ] as const;
 
 export const STRICT_OUTCOME_PUBLICATION_REACH = [
@@ -14965,6 +14974,14 @@ export const STRICT_OUTCOME_PUBLICATION_REACH = [
   "execution refusal held across duplicate admission",
   "no-op held across duplicate admission",
   "loss held across duplicate admission",
+] as const;
+
+/** Queued standalone cancellation with a lost reply, in memory and after power loss. */
+export const LOST_CANCELLATION_REPLY_REACH = [
+  "reconnect",
+  "restart",
+  "reconnect with held flush",
+  "restart with held flush",
 ] as const;
 
 /**

@@ -32,6 +32,7 @@ import {
   IMPORT_DRAIN_DUPLICATE_REACH,
   IMPORT_DRAIN_RESEND_REACH,
   STRICT_OUTCOME_PUBLICATION_REACH,
+  LOST_CANCELLATION_REPLY_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { setup, until } from "./live-runtime.test-support.js";
@@ -50,6 +51,7 @@ import { raw } from "./owner-harness.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 import { ProtocolClient } from "../owner/client.js";
 import { TransactionEndedError } from "../owner/errors.js";
+import type { ClientMessage, OwnerMessage } from "../owner/protocol.js";
 
 vi.setConfig({ testTimeout: 600_000 });
 // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its session below
@@ -205,6 +207,129 @@ for (const seed of seedsFor("next-strict-outcome-publication", [0xd201, 0xd202])
     reach.assertReached();
   });
 
+for (const seed of seedsFor("next-lost-cancellation-reply", [0xd221, 0xd222]))
+  it(`a lost cancellation reply cannot revive a queued write (seed ${String(seed)})`, async () => {
+    const reach = createReach("lost cancellation reply", LOST_CANCELLATION_REPLY_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...LOST_CANCELLATION_REPLY_REACH),
+        fc.integer({ min: 2, max: 2147483647 }),
+        async (shape, id) => {
+          reach.beginHistory();
+          const db = await setup(undefined, undefined, "strict", new SimDisk());
+          const writer = new ProtocolClient();
+          const first = new MessageChannel();
+          const second = new MessageChannel();
+          let blockerAnswered = false;
+          let cancelled = false;
+          let dropped: OwnerMessage | undefined;
+          let target: number | undefined;
+          let held = false;
+          let reopened: Awaited<ReturnType<typeof setup>> | undefined;
+          let releaseFlush!: () => void;
+          const flush = new Promise<void>((resolve) => {
+            releaseFlush = resolve;
+          });
+          try {
+            db.server.accept({
+              get onmessage() {
+                return first.port1.onmessage;
+              },
+              set onmessage(fn) {
+                first.port1.onmessage = fn;
+              },
+              postMessage(message, transfer) {
+                const m = message as OwnerMessage;
+                if (m.t === "error" || m.t === "done") {
+                  if (m.seq === target) {
+                    dropped = m;
+                    return;
+                  }
+                  blockerAnswered = true;
+                }
+                first.port1.postMessage(message, transfer);
+              },
+            });
+            first.port1.addEventListener("message", (event) => {
+              if ((event.data as ClientMessage).t === "cancel") cancelled = true;
+            });
+            await writer.connect(first.port2);
+            await db.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+            await db.client.query("BEGIN");
+            await db.client.query("INSERT INTO t VALUES (1)");
+            // Keep the writer busy until the cancel has reached the owner's session queue.
+            const blocker = writer.query("CREATE TABLE h (x INT)");
+            const request = writer.send({
+              t: "statement",
+              session: 0,
+              text: "INSERT INTO t VALUES ($1)",
+              prepared: null,
+              params: [id],
+              knownColumnsVersion: -1,
+              result: { windowBytes: 65536, frameRows: null, wantRows: false },
+            });
+            target = request.seq;
+            const answer = request.promise.then(
+              (result) => result.summary.command,
+              (error: unknown) => (error instanceof Error ? error.name : error),
+            );
+            writer.cancel(request.seq);
+            await until(() => cancelled);
+            expect(blockerAnswered).toBe(false);
+            const spy = shape.endsWith("held flush")
+              ? vi.spyOn(FileStoreSession.prototype, "flushLog").mockImplementation(async function (
+                  this: FileStoreSession,
+                ) {
+                  if (blockerAnswered) {
+                    held = true;
+                    await flush;
+                  }
+                  return flushLog.call(this);
+                })
+              : undefined;
+            try {
+              await db.client.query("COMMIT");
+              await blocker;
+              if (spy !== undefined) {
+                await until(() => held || dropped !== undefined);
+                expect(held, "cancellation must have a flush before its reply").toBe(true);
+                expect(dropped, "no cancellation may be observed before the flush").toBeUndefined();
+                releaseFlush();
+              }
+              await until(() => dropped !== undefined);
+            } finally {
+              releaseFlush();
+              spy?.mockRestore();
+            }
+            expect(dropped).toMatchObject({
+              t: "error",
+              error: { name: "CancelledError", props: { sqlState: "57014" } },
+            });
+            if (shape.startsWith("restart"))
+              reopened = await setup(undefined, undefined, "strict", powerLossImage(db.h.disk));
+            const current = reopened ?? db;
+            current.server.accept(second.port1);
+            await writer.reconnect(second.port2);
+            expect(await answer, "reconnect must not revive the cancelled write").toBe(
+              "CancelledError",
+            );
+            expect((await current.client.query("SELECT id FROM t ORDER BY id")).rows()).toEqual([
+              [1],
+            ]);
+            reach.reach(shape);
+          } finally {
+            writer.close();
+            for (const port of [first.port1, first.port2, second.port1, second.port2]) port.close();
+            await reopened?.close();
+            await db.close();
+          }
+        },
+      ),
+      { seed, numRuns: 24 },
+    );
+    reach.assertReached();
+  });
+
 it("strict record-only flushes reuse bounded metadata headroom and then release it", async () => {
   const before = Governor.observeHoldings;
   let metadata: Grant | undefined;
@@ -317,11 +442,18 @@ const KINDS = {
     sql: "DELETE FROM t WHERE id = 9 RETURNING v",
     change: "DROP INDEX tv; ALTER TABLE t DROP COLUMN v",
   },
-  // A query is at-least-once (format/ledger.ts "Outcomes by kind"): no durable record of its
-  // refusal, so after an owner change its resend runs again (#91 r4 review: it was recorded, and
-  // a strict refusal waited for a flush).
+  // A standalone query is at-least-once (R16.2; format/ledger.ts "Outcomes by kind"): no record
+  // of its refusal, so its resend runs again on any owner, including after a schema change.
   "query refused while planned": {
     sql: "SELECT w FROM t",
+    change: "ALTER TABLE t ADD COLUMN w INT",
+  },
+  "query-only syntax refusal": {
+    sql: "SELECT 1 +",
+    change: "ALTER TABLE t ADD COLUMN w INT",
+  },
+  "unclassified syntax refusal": {
+    sql: "SELECT 1 +",
     change: "ALTER TABLE t ADD COLUMN w INT",
   },
 } as const;
@@ -341,7 +473,8 @@ const caseArb = fc.record({
    * Sent as text, or by a prepared handle (#87 r5 review, owed to #91: a handle's refusal was kept
    * in memory only and replayed without its SQLSTATE). After an owner change the new connection
    * has no handle: the resend carries its SQL and prepared types, as ProtocolClient's does. A
-   * statement refused while planned has no handle (its Prepare fails), so it is sent as text.
+   * write refused while planned has no handle (its Prepare fails), so it is sent as text. A
+   * prepared SELECT is first valid, then invalidated before executing it by handle alone.
    */
   via: fc.constantFrom("text" as const, "prepared" as const),
 });
@@ -360,12 +493,6 @@ const CATALOG_CHANGES: ReadonlySet<Kind> = new Set([
   "delete returning, a column renamed",
   "delete returning, its column dropped",
 ]);
-/** Refused while planned: it has no handle (its Prepare fails), so it is sent as text. */
-const UNPREPARABLE: ReadonlySet<Kind> = new Set([
-  "refused while planned",
-  "query refused while planned",
-]);
-
 type Db = Awaited<ReturnType<typeof setup>>;
 
 /** What the database holds: its tables, its indexes, and every row of t and u. */
@@ -428,16 +555,21 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           await db.client.query("CREATE INDEX tv ON t (v)");
           const { sql, change } = KINDS[c.kind];
           let client = raw(db.server);
-          const prepared = c.via === "prepared" && !UNPREPARABLE.has(c.kind);
+          const invalidSyntax = c.kind.endsWith("syntax refusal");
+          const queryOnly = c.kind === "query-only syntax refusal";
+          const prepared =
+            c.via === "prepared" && !invalidSyntax && c.kind !== "refused while planned";
           const query = c.kind === "query refused while planned";
           const seq = prepared ? 2 : 1;
           if (prepared) {
+            if (query) await db.client.query(change);
             client.deliver({ ...client.statement(1, ""), t: "prepare", id: 1, text: sql });
             expect((await client.reply(1)).t, `${sql}: prepared`).toBe("prepared");
+            if (query) await db.client.query("ALTER TABLE t DROP COLUMN w");
           }
           const request = prepared
             ? client.statement(seq, null as unknown as string, [], { prepared: 1, text: null })
-            : client.statement(seq, sql);
+            : client.statement(seq, sql, [], queryOnly ? { queryOnly: true } : {});
           const kept = () =>
             db.h.path.ledger.checkpoint().flatMap((entry) => entry.outcomes).length;
           const keptBefore = kept();
@@ -456,8 +588,12 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           // The disk as a power cut now would leave it, taken as the answer arrives.
           const image = powerCut ? powerLossImage(db.h.disk) : null;
           slow?.mockRestore();
-          if (query)
+          if (query || queryOnly) {
+            expect(answer(first), `${sql}: first execution fails to plan`).toBe(
+              queryOnly ? "error 42601" : "error 42703",
+            );
             expect(kept(), `${sql}: a query's refusal leaves no durable record`).toBe(keptBefore);
+          }
           expect(first.t, `${sql}: answered`).toMatch(/^(done|error)$/);
           if (first.t === "error")
             expect(
@@ -502,8 +638,8 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           const expected = c.resend === "same owner" ? 2 : 1;
           await until(() => replies().length === expected);
           const resent = replies()[expected - 1];
-          // On a new owner a query runs again: as it would now.
-          const rerun = query && c.resend !== "same owner";
+          // An at-least-once standalone SELECT reruns on any owner (R16.2).
+          const rerun = query || queryOnly;
           if (CATALOG_CHANGES.has(c.kind) && c.change) {
             // Planned again at another catalog version: its first columns are not known, so
             // its rows are answered as lost, never as other columns.
@@ -514,12 +650,18 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
             reach.reach("catalog changed: rows answered as lost");
           } else {
             expect(answer(resent), `${sql}: the resend's answer`).toBe(
-              rerun ? (c.change ? "done SELECT 1 @null" : "error 42703") : answer(first),
+              query ? (c.change ? "done SELECT 1 @null" : "error 42703") : answer(first),
             );
             if (resent?.t === "done" && !rerun)
               expect(columnsOf(resent), `${sql}: the first answer's columns`).toBe(
                 columnsOf(first),
               );
+          }
+          if (invalidSyntax) {
+            expect(answer(resent)).toBe("error 42601");
+            expect(resent?.t === "error" && resent.error.name === "RecordedFailureError").toBe(
+              !queryOnly,
+            );
           }
           if (
             c.kind === "update returning, matching no row" ||
@@ -541,6 +683,14 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
           reach.reach(first.t === "done" ? "first answer done" : "first answer refused");
           if (prepared)
             reach.reach(first.t === "done" ? "by prepared handle" : "by prepared handle, refused");
+          if (query && prepared && c.change && c.resend === "same owner")
+            reach.reach("invalidated prepared query resent on the same owner");
+          if (query && prepared && c.change && powerCut)
+            reach.reach("invalidated prepared query resent after a power cut");
+          if (queryOnly && c.resend === "same owner")
+            reach.reach("query-only syntax refusal resent on the same owner");
+          if (queryOnly && powerCut)
+            reach.reach("query-only syntax refusal resent after a power cut");
         } finally {
           await db.close();
         }
@@ -549,23 +699,43 @@ for (const seed of seedsFor("next-request-outcomes", [0xd1a1, 0xd1a2]))
         seed,
         numRuns: 80,
         // Every kind with its change, each resend mode in turn.
-        examples: (Object.keys(KINDS) as Kind[]).map((kind, k) => [
-          powerCutStrict({
-            kind,
-            change: true,
-            resend:
-              (
-                [
-                  "same owner",
-                  "after an owner change",
-                  "after a log recycle and an owner change",
-                  "after a power cut",
-                ] as const
-              )[k % 4] ?? "same owner",
-            durability: k % 2 === 0 ? ("strict" as const) : ("relaxed" as const),
-            via: k % 2 === 0 ? ("text" as const) : ("prepared" as const),
-          }),
-        ]),
+        examples: [
+          ...(Object.keys(KINDS) as Kind[]).map((kind, k): [Case] => [
+            powerCutStrict({
+              kind,
+              change: true,
+              resend:
+                (
+                  [
+                    "same owner",
+                    "after an owner change",
+                    "after a log recycle and an owner change",
+                    "after a power cut",
+                  ] as const
+                )[k % 4] ?? "same owner",
+              durability: k % 2 === 0 ? ("strict" as const) : ("relaxed" as const),
+              via: k % 2 === 0 ? ("text" as const) : ("prepared" as const),
+            }),
+          ]),
+          ...(["same owner", "after a power cut"] as const).map((resend): [Case] => [
+            {
+              kind: "query refused while planned",
+              change: true,
+              resend,
+              durability: "strict",
+              via: "prepared",
+            },
+          ]),
+          ...(["same owner", "after a power cut"] as const).map((resend): [Case] => [
+            {
+              kind: "query-only syntax refusal",
+              change: true,
+              resend,
+              durability: "strict",
+              via: "text",
+            },
+          ]),
+        ],
       },
     );
     reach.assertReached();
@@ -1343,6 +1513,7 @@ const importLostArb = fc.record({
   at: fc.constantFrom("running" as const, "queued behind a lost run" as const),
   resend: fc.constantFrom("on the same owner" as const, "after an owner restart" as const),
   succeeds: fc.boolean(),
+  queued: fc.constantFrom(1, 5, 12, 15),
 });
 
 /** An answer for the oracle: its error's name, code and effect, or its command and count. */
@@ -1397,18 +1568,15 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
           await holder.query("INSERT INTO h VALUES (1)");
           const id = "e".repeat(32);
           const first = raw(cur.server, id, 1);
-          const seq = c.at === "running" ? 1 : 2;
-          if (c.at === "queued behind a lost run")
-            first.deliver(first.statement(1, "INSERT INTO h VALUES (2)"));
+          const seq = c.at === "running" ? 1 : c.queued + 1;
+          for (let n = 1; n < seq; n++)
+            first.deliver(first.statement(n, "INSERT INTO h VALUES ($1)", [n + 1]));
           const request = first.statement(seq, LOST_KINDS[c.kind].sql);
           first.deliver(request);
           await new Promise((resolve) => setTimeout(resolve, 20));
-          const final = (m: { t: string }, n = seq): boolean =>
-            (m.t === "done" || m.t === "error") && "seq" in m && m.seq === n;
-          expect(
-            first.replies.filter((m) => final(m, 1) || final(m, 2)),
-            "waiting when the import starts",
-          ).toEqual([]);
+          const terminal = (m: OwnerMessage) => m.t === "done" || m.t === "error";
+          const final = (m: OwnerMessage): boolean => terminal(m) && m.seq === seq;
+          expect(first.replies.filter(terminal), "waiting when the import starts").toEqual([]);
           const importer = await cur.connect();
           let fail = (): void => undefined;
           const failing = new Promise<void>((resolve) => {
@@ -1426,12 +1594,23 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
               () => "imported",
               () => "the import failed",
             );
-          const lost = lossAnswer(await first.reply(seq));
-          fail();
-          expect(lost, "lost, never cancelled: nobody asked").toBe(
-            "error SessionLostError MINNOW_SESSION_LOST effect none",
-          );
+          try {
+            await first.reply(seq);
+          } finally {
+            fail();
+          }
           expect(await importing).toBe(c.succeeds ? "imported" : "the import failed");
+          expect(
+            first.replies.filter(terminal).map((m) => [m.seq, lossAnswer(m)]),
+            "every stopped request must be answered as a loss, never cancelled",
+          ).toEqual(
+            Array.from({ length: seq }, (_, n) => [
+              n + 1,
+              "error SessionLostError MINNOW_SESSION_LOST effect none",
+            ]),
+          );
+          if (!c.succeeds && seq >= 13) reach.reach("12 or more queued losses before abort");
+          if (c.succeeds && seq === 6) reach.reach("six losses before install");
           reach.reach(c.kind);
           reach.reach(c.at);
           if (c.succeeds) {
@@ -1490,6 +1669,7 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
               at: "running",
               resend: "on the same owner",
               succeeds: false,
+              queued: 1,
             },
           ],
           [
@@ -1498,6 +1678,7 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
               at: "running",
               resend: "after an owner restart",
               succeeds: false,
+              queued: 1,
             },
           ],
           [
@@ -1506,6 +1687,16 @@ for (const seed of seedsFor("next-import-drain-lost", [0xd1e1, 0xd1e2]))
               at: "queued behind a lost run",
               resend: "on the same owner",
               succeeds: false,
+              queued: 12,
+            },
+          ],
+          [
+            {
+              kind: "write with an effect",
+              at: "queued behind a lost run",
+              resend: "after an owner restart",
+              succeeds: true,
+              queued: 5,
             },
           ],
         ],
@@ -1652,71 +1843,91 @@ for (const seed of seedsFor("next-import-drain-duplicate", [0xd1e1, 0xd1e2]))
     reach.assertReached();
   });
 
-// #91 REQUIRED BEFORE MERGE (#93 r8): an import's drain stopped this delivery only. A resend
-// gets the original answer if it was recorded, otherwise effect unknown. It never runs again.
+// #91 REQUIRED BEFORE MERGE (#93 r8 and #91 r10): an import's drain stopped this delivery only.
+// A resend gets the original answer if it was recorded, otherwise effect unknown and no record.
 for (const seed of seedsFor("next-import-drain-resend", [0xd1f1, 0xd1f2]))
-  it(`a queued resend gets the first answer or effect unknown during import (seed ${String(seed)})`, async () => {
+  it(`a drained resend gets the first answer or effect unknown during import (seed ${String(seed)})`, async () => {
     const reach = createReach("import drain resend", IMPORT_DRAIN_RESEND_REACH);
     await fc.assert(
-      fc.asyncProperty(fc.boolean(), fc.boolean(), fc.integer(), async (recorded, returning, v) => {
-        reach.beginHistory();
-        const db = await snapshotOwner("OPFS", "import-drain-resend");
-        try {
-          const { server } = db.current;
-          const holder = await db.current.connect();
-          await holder.query("CREATE TABLE t (v INT)");
-          await holder.query("CREATE TABLE h (v INT)");
-          const id = "d".repeat(32);
-          const first = raw(server, id, 1);
-          const request = first.statement(
-            1,
-            `INSERT INTO t VALUES ($1)${returning ? " RETURNING v" : ""}`,
-            [v],
-          );
-          if (recorded) {
-            first.deliver(request);
-            expect(plainAnswer(await first.reply(1)), "first delivery committed").toBe(
-              "done INSERT 1",
+      fc.asyncProperty(
+        fc.tuple(fc.boolean(), fc.boolean(), fc.boolean()),
+        fc.integer(),
+        async ([recorded, returning, queue], v) => {
+          reach.beginHistory();
+          // A recorded resend has no execution to interrupt; hold it in the queue until drain.
+          const queued = recorded || queue;
+          const db = await snapshotOwner("OPFS", "import-drain-resend");
+          try {
+            const { server } = db.current;
+            const holder = await db.current.connect();
+            await holder.query("CREATE TABLE t (v INT)");
+            await holder.query("CREATE TABLE h (v INT)");
+            const id = "d".repeat(32);
+            const first = raw(server, id, 1);
+            const request = first.statement(
+              1,
+              `INSERT INTO t VALUES ($1)${returning ? " RETURNING v" : ""}`,
+              [v],
             );
-          }
-          const resend = raw(server, id, 2);
-          await holder.query("BEGIN");
-          await holder.query("INSERT INTO h VALUES (0)");
-          const running = server.asynchronous;
-          // A write waits for the holder's turn; the retry queues behind it on session 0.
-          resend.deliver(resend.statement(2, "INSERT INTO h VALUES (1)"));
-          resend.deliver({ ...request, retry: true, generation: 2 });
-          expect(server.asynchronous, "only the first request started").toBe(running + 1);
-          expect(
-            resend.replies.map((m) => m.t),
-            "no answer before the drain",
-          ).toEqual(["welcome"]);
+            if (recorded) {
+              first.deliver(request);
+              expect(plainAnswer(await first.reply(1)), "first delivery committed").toBe(
+                "done INSERT 1",
+              );
+            }
+            const resend = raw(server, id, 2);
+            await holder.query("BEGIN");
+            await holder.query("INSERT INTO h VALUES (0)");
+            const running = server.asynchronous;
+            // The retry waits either behind this write in session 0 or on the holder's turn itself.
+            if (queued) resend.deliver(resend.statement(2, "INSERT INTO h VALUES (1)"));
+            resend.deliver({ ...request, retry: true, generation: 2 });
+            expect(server.asynchronous, "only the first request started").toBe(running + 1);
+            expect(
+              resend.replies.map((m) => m.t),
+              "no answer before the drain",
+            ).toEqual(["welcome"]);
 
-          const importer = await db.current.connect();
-          const opened = await importer.send({ t: "admin", op: "snapshotImportOpen", args: [] })
-            .promise;
-          if (typeof opened.value !== "string") throw new Error("No snapshot import handle");
-          const answer = await resend.reply(1);
-          expect(lossAnswer(answer)).toBe(
-            !recorded
-              ? "error SessionLostError MINNOW_SESSION_LOST effect unknown"
-              : returning
-                ? "error CommittedWithoutResultError MINNOW_COMMITTED_WITHOUT_RESULT"
-                : "done INSERT 1",
-          );
-          if (answer.t === "done") expect(answer.summary.replayed).toBe(true);
-          await importer.send({ t: "admin", op: "snapshotImportAbort", args: [opened.value] })
-            .promise;
-          const fresh = await db.current.connect();
-          expect((await fresh.query("SELECT v FROM t")).rows()).toEqual(recorded ? [[v]] : []);
-          expect((await fresh.query("SELECT v FROM h")).rows()).toEqual([]);
-          reach.reach(
-            `${recorded ? "recorded" : "unrecorded"} write${returning ? " with RETURNING" : ""}`,
-          );
-        } finally {
-          await db.close();
-        }
-      }),
+            const importer = await db.current.connect();
+            const opened = await importer.send({ t: "admin", op: "snapshotImportOpen", args: [] })
+              .promise;
+            if (typeof opened.value !== "string") throw new Error("No snapshot import handle");
+            const answer = await resend.reply(1);
+            expect(lossAnswer(answer)).toBe(
+              !recorded
+                ? "error SessionLostError MINNOW_SESSION_LOST effect unknown"
+                : returning
+                  ? "error CommittedWithoutResultError MINNOW_COMMITTED_WITHOUT_RESULT"
+                  : "done INSERT 1",
+            );
+            if (answer.t === "done") expect(answer.summary.replayed).toBe(true);
+            await importer.send({ t: "admin", op: "snapshotImportAbort", args: [opened.value] })
+              .promise;
+            const fresh = await db.current.connect();
+            expect((await fresh.query("SELECT v FROM t")).rows()).toEqual(recorded ? [[v]] : []);
+            expect((await fresh.query("SELECT v FROM h")).rows()).toEqual([]);
+            if (!queued) {
+              const reopened = await db.restart();
+              expect(reopened.path.writePath.ledger.recorded(id, 1)).toBeUndefined();
+              const retry = raw(reopened.server, id, 3);
+              retry.deliver({ ...request, retry: true, generation: 3 });
+              expect(await retry.reply(1)).toMatchObject({
+                t: "done",
+                summary: { replayed: false },
+              });
+              const reader = await reopened.connect();
+              expect((await reader.query("SELECT v FROM t")).rows()).toEqual([[v]]);
+              reach.reach("running resend can run again after abort and restart");
+            } else {
+              reach.reach(
+                `${recorded ? "recorded" : "unrecorded"} write${returning ? " with RETURNING" : ""}`,
+              );
+            }
+          } finally {
+            await db.close();
+          }
+        },
+      ),
       { seed, numRuns: 32 },
     );
     reach.assertReached();
