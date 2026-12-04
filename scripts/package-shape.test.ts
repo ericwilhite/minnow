@@ -311,7 +311,9 @@ describe("published core tarball", () => {
       // Interaction simulator's listed-gap hook and SQLSTATE judging for the next/ driver
       // (testing/interaction-simulator.ts): 1,030,160 packed bytes (+517 over main
       // 1,029,643). Raise packed once by 1,000; unpacked/isolation limits stay unchanged.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_031_000);
+      // #99 shared prefix-minus predicate and cast-postfix probe metadata: 1,031,146 packed bytes.
+      // Raise the packed cap by 250; the unpublished engine and all tests remain excluded.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_031_250);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");

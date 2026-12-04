@@ -8286,6 +8286,22 @@ function hasWindow(expression: Expression): boolean {
   return childExpressions(expression).some(hasWindow);
 }
 
+/**
+ * The parser's prefix minus: `-x` is read as `-1 * x` with a bare -1 leaf that no SQL spelling
+ * makes (an explicit `-1` has its own prefix node, so its left leaf is never this one).
+ */
+export function isUnaryMinus(expression: Expression): boolean {
+  return (
+    expression.kind === "binary" &&
+    expression.operator === "*" &&
+    expression.left.kind === "literal" &&
+    expression.left.value === -1 &&
+    expression.left.decimal !== true &&
+    expression.left.exactText === undefined &&
+    expression.left.internalSqlValue !== true
+  );
+}
+
 /** One root aggregate call, using the same canonical set as parsing and execution. */
 export function isAggregateCall(
   expression: Expression,
@@ -12143,7 +12159,9 @@ class Parser {
   #additive(minimumPrecedence = 0): Expression {
     let left = this.#primary();
     for (;;) {
-      if (this.#isKeyword("COLLATE")) {
+      // COLLATE binds below prefix minus (PostgreSQL's Table 4.2): the operand of `-` (read at
+      // 30, next/ only) leaves it to the caller, so `-x COLLATE c` is (-x) COLLATE c.
+      if (minimumPrecedence < 30 && this.#isKeyword("COLLATE")) {
         this.#keyword("COLLATE");
         left = {
           kind: "call",
@@ -12328,7 +12346,9 @@ class Parser {
         kind: "binary",
         operator: "*",
         left: { kind: "literal", value: -1 },
-        right: this.#primary(),
+        // In PostgreSQL a postfix `::` (and a subscript) binds tighter than unary minus:
+        // `-'1.5'::numeric` is -('1.5'::numeric). next/ reads it so; 0.x keeps (-x)::t.
+        right: recordDeclaredTypes ? this.#additive(30) : this.#primary(),
       };
     }
     if (token.kind === "operator" && token.text === "+") {
@@ -15808,6 +15828,11 @@ function desugarWindows(
     if (!containsWindow(expression)) {
       return { kind: "column", reference: hide(expression) };
     }
+    // next/ lowers the parser's unary minus to `neg`, which keeps x's type; a hidden -1 column
+    // would make it an int4 multiplication.
+    if (recordDeclaredTypes && expression.kind === "binary" && isUnaryMinus(expression)) {
+      return { ...expression, right: split(expression.right) };
+    }
     if (expression.kind === "call" && expression.name === "CAST") {
       // The target type stays a literal beside the window: catalog binding recognizes a text
       // rendering by it, which is how `CAST(LAG(at) OVER (…) AS TEXT)` learns that `at` is a
@@ -16374,13 +16399,19 @@ function tokenize(sql: string): Token[] {
           while (index < sql.length && /\d/.test(sql[index] ?? "")) index += 1;
         }
       }
-      // `5.` and `.5` are PostgreSQL's spellings of 5.0 and 0.5.
+      // `.5` is 0.5. The 0.x engine reads `5.` as 5.0. next/ reads it as PostgreSQL's
+      // numeric_in does: a point with no digits after it adds no fraction digit (`5.` is 5,
+      // `5.e1` is 50, `1_000.` is 1000), and the constant stays numeric (`5e0`). Every literal
+      // takes this path, so one pattern test finds the trailing point for both engines.
       const spelled = sql.slice(start, index);
-      const text = spelled.startsWith(".")
-        ? `0${spelled}`
-        : /^\d+\.(?:[eE][+-]?\d+)?$/.test(spelled)
-          ? spelled.replace(".", ".0")
-          : spelled;
+      let text = spelled;
+      if (spelled.startsWith(".")) text = `0${spelled}`;
+      else if (/^\d[\d_]*\.(?:[eE][+-]?\d+)?$/.test(spelled)) {
+        const point = spelled.indexOf(".");
+        if (recordDeclaredTypes)
+          text = `${spelled.slice(0, point)}e${point + 1 === spelled.length ? "0" : spelled.slice(point + 2)}`;
+        else if (!spelled.includes("_")) text = spelled.replace(".", ".0");
+      }
       if (!validNumericLiteral(text, 10))
         throw new SqlCompileError(`Invalid number: ${spelled}`, start, index - start);
       push({ kind: "number", text: text.replaceAll("_", ""), start, end: index });

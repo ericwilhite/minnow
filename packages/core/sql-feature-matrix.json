@@ -1761,7 +1761,7 @@
       "id": "expression.cast-postfix",
       "status": "supported",
       "example": "SELECT amount::INTEGER AS whole, -amount::INTEGER * 2 AS scaled FROM rows",
-      "notes": "PostgreSQL's postfix cast spelling, the same conversion as CAST(x AS type). It binds tighter than every binary and unary operator, so -amount::INTEGER negates the cast value."
+      "notes": "PostgreSQL's postfix cast spelling, the same conversion as CAST(x AS type). It binds tighter than every binary operator, and the 1.0 rebuild casts before a prefix minus as PostgreSQL does; 0.x negates first, so -'1.5'::NUMERIC is refused there."
     },
     {
       "id": "expression.concat-typed",

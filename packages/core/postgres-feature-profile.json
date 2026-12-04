@@ -39,6 +39,11 @@
       "reason": "Division by zero returns NULL instead of raising PostgreSQL's error. Integer division itself follows PostgreSQL: two integer operands truncate toward zero."
     },
     {
+      "id": "expression.cast-postfix",
+      "classification": "different",
+      "reason": "0.x negates before ::; PostgreSQL casts first."
+    },
+    {
       "id": "expression.round",
       "classification": "different",
       "reason": "Minnow accepts ROUND(double precision, digits); PostgreSQL requires numeric for the two-argument form."

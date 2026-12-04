@@ -10,6 +10,7 @@ import type {
 } from "../access/catalog.js";
 import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import {
+  compileWithDeclaredTypes,
   namedPlaceholders,
   type CompiledStatement,
   type TransactionMode,
@@ -114,7 +115,10 @@ function planning(placeholders: number, context: LoweringContext, text?: string)
   const parameters = new ParameterTypes(
     placeholders,
     context.parameterTypes ?? [],
-    text === undefined || placeholders === 0 ? null : namedPlaceholders(text),
+    // Tokenized as next/ reads constants (`1_000.`), like the statement itself.
+    text === undefined || placeholders === 0
+      ? null
+      : compileWithDeclaredTypes(() => namedPlaceholders(text)),
   );
   let builder: PlanBuilder | null = null;
   const state: ExpressionState = {

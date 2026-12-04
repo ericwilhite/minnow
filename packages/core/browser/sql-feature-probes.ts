@@ -543,6 +543,30 @@ export const featureBehaviorProbes: readonly FeatureBehaviorProbe[] = [
     ],
   },
   {
+    featureId: "expression.cast-postfix",
+    steps: [
+      {
+        kind: "query",
+        sql: "SELECT amount::INTEGER AS whole, -amount::INTEGER * 2 AS scaled FROM rows",
+        expected: {
+          columns: ["whole", "scaled"],
+          rows: [
+            [10, -20],
+            [6, -12],
+            [3, -6],
+            [8, -16],
+          ],
+        },
+        compareWithPglite: true,
+      },
+      {
+        kind: "query",
+        sql: "SELECT -2::TEXT AS v",
+        expected: { columns: ["v"], rows: [["-2"]] },
+      },
+    ],
+  },
+  {
     featureId: "expression.round",
     steps: [
       {
