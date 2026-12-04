@@ -14596,3 +14596,40 @@ export const NEXT_MINUS_POINT_REACH = [
   "real kept",
   "numeric result",
 ] as const;
+
+/**
+ * Relations and columns named like what the parser makes (next/testing/relation-names-pglite.test.ts,
+ * DUAL_SENTINEL_TABLE_NAME): each told from what the parser made by structure, never by name.
+ */
+export const NEXT_RELATION_NAMES_REACH = [
+  "a relation named like the no-FROM source, read",
+  "a relation named like the no-FROM source, written",
+  "a statement with no FROM beside a relation named like its source",
+  "a grouped read of a relation named like a parser source",
+  "a grouped read of a relation named (dual), its column unqualified and plainly spelled",
+  "a view over a relation named like a parser source",
+  "a VALUES list whose types differ",
+  "a VALUES list with a query tail",
+  "a set operation of blocks with no FROM whose types differ",
+  "VALUES lists in a set operation whose types differ",
+  "a name that resolves to nothing, beside a relation named (dual)",
+  "an odd column name, read",
+] as const;
+
+export const NEXT_NAME_ROLE_REACH = [
+  "table, FROM and no FROM beside it",
+  "table, correlated scalar",
+  "table, FOR UPDATE under READ ONLY",
+  "table, recursive step, DROP with a dependent view",
+  "view, a recursive CTE beside it",
+  "CTE, recursive step",
+  "view, no FROM beside it, DROP with a dependent view",
+  "view, window and ORDER BY beside it",
+  "derived alias, FROM and GROUP BY",
+  "table alias, window",
+  "column, GROUP BY and window",
+  "output alias, ORDER BY",
+  "output alias, window",
+  "window name, window",
+  "view, DROP with a dependent view",
+] as const;

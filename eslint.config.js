@@ -108,6 +108,9 @@ export default tseslint.config(
       "packages/core/src/next/exec/call-spreads.test.ts",
       // Reads only repository sources to guard the shared UTF8 encoder. Test only.
       "packages/core/src/next/testing/utf8-source.test.ts",
+      // Reads only repository sources: engine-made names are spelled only in minted-names.ts.
+      // Test only.
+      "packages/core/src/next/testing/minted-names.test.ts",
       // Reads only repository sources (holder sites, the memory README) for the holder
       // inventory. Test only.
       "packages/core/src/next/testing/holder-inventory.test.ts",

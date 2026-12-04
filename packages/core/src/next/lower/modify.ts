@@ -9,6 +9,7 @@
  * UPDATE … FROM and DELETE … USING join the target with their sources (lower/from.ts; a row
  * matched twice is updated once, `onRepeat: "first"`); MERGE is `lowerMerge`.
  */
+import { mint } from "../../engine/minted-names.js";
 import { chargeExactBytes, copyMeterActive, subtreeBytes } from "../../engine/copy-meter.js";
 import type { ColumnDef, IndexDef, TableDef } from "../access/catalog.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
@@ -636,14 +637,14 @@ export function lowerUpdate(statement: Update, builder: PlanBuilder): LoweredWri
         });
   const built = target.build();
   const locatorType = { kind: "locator" as const, tableId: table.id };
-  const locator: OutputColumn = { name: "(locator)", type: locatorType, nullable: false };
+  const locator: OutputColumn = { name: mint("locator"), type: locatorType, nullable: false };
   const assignedOutput = (def: ColumnDef): OutputColumn => ({
     name: def.name,
     type: def.type,
     nullable: true,
   });
   const extra = (typed: Typed, index: number): OutputColumn => ({
-    name: `(passthrough ${String(index + 1)})`,
+    name: mint("passthrough", index + 1),
     type: typed.expr.type,
     nullable: typed.nullable,
   });
@@ -747,14 +748,14 @@ export function lowerDelete(statement: Delete, builder: PlanBuilder): LoweredWri
       ...passthrough.map((typed) => built.place(typed.expr)),
     ],
     output: [
-      { name: "(locator)", type: locatorType, nullable: false },
+      { name: mint("locator"), type: locatorType, nullable: false },
       ...oldRow.map((typed, index) => ({
-        name: `(old ${String(index)})`,
+        name: mint("old", index),
         type: typed.expr.type,
         nullable: typed.nullable,
       })),
       ...passthrough.map((typed, index) => ({
-        name: `(passthrough ${String(index + 1)})`,
+        name: mint("passthrough", index + 1),
         type: typed.expr.type,
         nullable: typed.nullable,
       })),
@@ -800,14 +801,14 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
   const source: TableSource =
     statement.source.sql !== undefined
       ? {
-          table: "(merge source)",
+          table: mint("merge source"),
           alias: statement.source.alias,
           derived: prepareQuery(parseQuery(statement.source.sql), builder.catalog),
         }
       : builder.catalog.tableByName(statement.source.table ?? "") !== undefined
         ? { table: statement.source.table ?? "", alias: statement.source.alias }
         : {
-            table: "(merge source)",
+            table: mint("merge source"),
             alias: statement.source.alias,
             derived: prepareQuery(
               parseQuery(`SELECT * FROM "${(statement.source.table ?? "").replaceAll('"', '""')}"`),
@@ -976,7 +977,7 @@ export function lowerMerge(statement: Merge, builder: PlanBuilder): LoweredWrite
       type: entry.typed.expr.type,
       nullable: entry.typed.nullable,
     })),
-    { name: "(locator)", type: locatorType, nullable: true },
+    { name: mint("locator"), type: locatorType, nullable: true },
     ...table.columns.map((def) => ({ name: def.name, type: def.type, nullable: true })),
   ];
   const input: Rel = {

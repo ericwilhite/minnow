@@ -1,4 +1,5 @@
 /** Definition-time relation schemas for stored views, independent of later catalog growth. */
+import { mint } from "../../engine/minted-names.js";
 import type { CatalogView, TableDef, ViewDef, ViewSourceSchema } from "../access/catalog.js";
 import type { CompiledQuery } from "../../plan/model.js";
 import { catalogDeclarations } from "../../engine/catalog-ddl-sources.js";
@@ -21,14 +22,8 @@ export function viewSources(catalog: CatalogView): Bindings {
     names = new Map<ViewSourceSchema, string>();
   for (const owner of catalog.views)
     for (const schema of owner.sourceSchemas ?? []) {
-      let name = `\u0000view:${String(owner.id)}:${schema.kind}:${String(schema.objectId)}`;
-      while (
-        catalog.tableByName(name) ||
-        catalog.views.some((v) => v.name === name) ||
-        tables.has(name) ||
-        views.has(name)
-      )
-        name += "\u0000";
+      // No catalog name can be minted (next/ refuses NUL in SQL text), so none collides.
+      const name = mint("view binding", owner.id, schema.kind, schema.objectId);
       if (schema.kind === "table") {
         const table = catalog.table(schema.objectId);
         if (!table) throw new PlanningError("Missing stored view source", "42P01");
@@ -73,6 +68,8 @@ export function bindViewSources(body: CompiledQuery, view: ViewDef, catalog: Cat
       !node.derived &&
       !node.union &&
       !node.recursive &&
+      !node.noFrom &&
+      !node.workTable &&
       !node.windowed
     ) {
       const schema = sources.get(node.table),

@@ -1,3 +1,4 @@
+import { displayNames } from "../../engine/minted-names.js";
 import { UnsupportedPlanError } from "../errors.js";
 
 /**
@@ -70,7 +71,10 @@ export class PlanningError extends Error {
       readonly position?: { readonly offset: number; readonly length: number };
     },
   ) {
-    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    super(
+      displayNames(message),
+      options?.cause === undefined ? undefined : { cause: options.cause },
+    );
     this.name = "PlanningError";
     if (options?.position !== undefined) this.position = options.position;
   }

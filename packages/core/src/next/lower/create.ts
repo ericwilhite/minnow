@@ -379,6 +379,9 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           typeof entry.alias === "string" &&
           !entry.derived &&
           !entry.recursive &&
+          !entry.windowed &&
+          !entry.workTable &&
+          !entry.noFrom &&
           !entry.union
         ) {
           const view = context.catalog.views.find((view) => view.name === entry.table);

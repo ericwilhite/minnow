@@ -461,6 +461,11 @@
   },
   {
     "file": "query.ts",
+    "message": "Unsupported SQL character: U+0000",
+    "state": "0A000"
+  },
+  {
+    "file": "query.ts",
     "message": "Unsupported SQL character: X",
     "state": "0A000"
   },

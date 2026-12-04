@@ -103,6 +103,7 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
+import { isMinted, mint, NUL } from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -1107,11 +1108,30 @@ interface Token {
 }
 
 /**
- * The virtual one-row source behind a FROM-less SELECT. The name cannot collide with a real
- * table (parentheses never survive identifier parsing unquoted), and its single hidden column
- * keeps the row alive through columnar conversion, which derives row count from column vectors.
+ * The 0.x one-row source behind a FROM-less SELECT (`mint("dual")` under 0.x). Its hidden column
+ * keeps the row alive through columnar conversion. It is a legal quoted identifier, so only the
+ * 0.x engine, which tells the source by it, uses it; next/ marks the source `noFrom`.
  */
 export { DUAL_TABLE } from "../plan/model.js";
+
+/**
+ * The one-row source of a block with no FROM. Under next/ it is marked `noFrom`, so nothing that
+ * walks a parse mistakes a real relation named like it for it (#69 r19 review P2-2).
+ */
+function noFromSource(): TableSource {
+  const name = mint("dual");
+  return recordDeclaredTypes
+    ? { table: name, alias: name, noFrom: true }
+    : { table: name, alias: name };
+}
+
+/**
+ * Whether `source` is the one-row source of a block with no FROM. next/ tells it by its marker, so
+ * a real relation named like it is a relation; the 0.x engine keeps telling it by name.
+ */
+export function isNoFromSource(source: TableSource): boolean {
+  return recordDeclaredTypes ? source.noFrom === true : source.table === DUAL_TABLE;
+}
 
 /** The dual source's single row, shared by every resolution path. */
 export function dualTableRows(): DatabaseRow[] {
@@ -2063,7 +2083,8 @@ function parseTransactionModes(
  * which execution replaces with the column's catalog default before anything evaluates it. A
  * path that missed the replacement fails on an unknown column rather than writing a value.
  */
-export const UPDATE_DEFAULT_MARKER = "\u0000default";
+export { UPDATE_DEFAULT_MARKER } from "./minted-names.js";
+import { UPDATE_DEFAULT_MARKER } from "./minted-names.js";
 
 /** Whether an UPDATE assignment is SQL `DEFAULT` rather than an expression. */
 export function isUpdateDefaultAssignment(expression: Expression): boolean {
@@ -2122,7 +2143,7 @@ export function validateDefaultExpression(sql: string, target: DefaultExpression
   }
   const plan: CompiledQuery = {
     sql: `(default ${target.name})`,
-    base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+    base: noFromSource(),
     joins: [],
     select: [{ expression, alias: "value" }],
     predicates: [],
@@ -3292,11 +3313,11 @@ export function inferBlockSchema(
   const multipleSources =
     sources.filter((source) => {
       const schema = schemas.get(source.table);
-      return schema === undefined || schema.some((column) => !column.name.startsWith("\0"));
+      return schema === undefined || schema.some((column) => !isMinted(column.name));
     }).length > 1;
   const wildcardSchema = (source: TableSource): SqlColumnSchema[] =>
     (schemas.get(source.table) ?? [])
-      .filter((column) => !column.name.startsWith("\0"))
+      .filter((column) => !isMinted(column.name))
       .map((column) => ({
         name: multipleSources ? `${source.alias}.${column.name}` : column.name,
         type: column.type,
@@ -3968,7 +3989,7 @@ export function referencedColumns(
         for (const column of schemas.get(source.table) ?? []) {
           // Storage may carry unspellable NUL-prefixed locator columns for composite identity.
           // Explicit internal references can request one; SQL wildcards are public schema only.
-          if (column.startsWith("\u0000")) continue;
+          if (isMinted(column)) continue;
           requested.get(source.table)?.add(column);
         }
       }
@@ -4191,7 +4212,7 @@ export function prepareColumnarShape(
   plan = expandQualifiedWildcards(plan, columnsOf);
   plan = expandDistinctWildcard(plan, columnsOf);
   plan = unifyPlanGroupedReferences(plan, columnsOf);
-  if (plan.base.table !== DUAL_TABLE) assertTopLevelNamesResolve(plan, columnsOf);
+  if (!isNoFromSource(plan.base)) assertTopLevelNamesResolve(plan, columnsOf);
   validateGrouping(plan);
   return plan;
 }
@@ -4214,7 +4235,7 @@ export function createPreparedColumnarQuery(
     const table = tables.get(tableName);
     return table === undefined
       ? undefined
-      : [...table.columns.keys()].filter((name) => !name.startsWith("\0"));
+      : [...table.columns.keys()].filter((name) => !isMinted(name));
   };
   plan = bindPendingSelectShapes(plan, columnarColumns);
   const ties = withTiesPlan(plan);
@@ -5968,7 +5989,7 @@ export function expandRowReferences(
       const columns = sourceColumns(source);
       if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
         return undefined;
-      if (columns.length === 0 || columns.some((name) => name.startsWith("\0"))) return undefined;
+      if (columns.length === 0 || columns.some((name) => isMinted(name))) return undefined;
       const call: Expression = {
         kind: "call",
         name: "JSON_OBJECT",
@@ -6831,7 +6852,7 @@ export function executeRowQueryInternal(
       plan.select[0]?.expression.kind === "wildcard"
         ? [plan.base, ...plan.joins].flatMap((source) => {
             const columns = rowTableColumnNames(tables.get(source.table) ?? []).filter(
-              (name) => !name.startsWith("\0"),
+              (name) => !isMinted(name),
             );
             return columns.length === 0 ? [] : [{ alias: source.alias, columns }];
           })
@@ -7057,12 +7078,12 @@ function project(
 ): QueryRow {
   if (select[0]?.expression.kind === "wildcard") {
     const aliases = Object.keys(context).filter((alias) =>
-      Object.keys(context[alias] ?? {}).some((name) => !name.startsWith("\0")),
+      Object.keys(context[alias] ?? {}).some((name) => !isMinted(name)),
     );
     return Object.fromEntries(
       aliases.flatMap((alias) =>
         Object.entries(context[alias] ?? {})
-          .filter(([name]) => !name.startsWith("\0"))
+          .filter(([name]) => !isMinted(name))
           .map(([name, value]) => [aliases.length === 1 ? name : `${alias}.${name}`, value]),
       ),
     );
@@ -7631,8 +7652,8 @@ function datetimeTyped(expression: Expression): boolean {
 }
 
 /** The hidden columns a GENERATE_SERIES recursion carries its bounds in, beside the value. */
-const SERIES_STOP = "(series stop)";
-const SERIES_STEP = "(series step)";
+const seriesStop = (): string => mint("series stop");
+const seriesStep = (): string => mint("series step");
 
 /**
  * GENERATE_SERIES(start, stop[, step]) in FROM. The rows come from a recursive CTE — start, then
@@ -7732,11 +7753,11 @@ function generateSeriesSource(
     right: { kind: "literal", value: true },
   });
   const sequence = nextSequence();
-  const reference = `(recursive generate_series ${String(sequence)})`;
+  const reference = mint("series work table", sequence);
   const first = typed(start);
   const last = typed(stop);
-  const carriedStop: Expression = { kind: "column", reference: SERIES_STOP };
-  const carriedStep: Expression = { kind: "column", reference: SERIES_STEP };
+  const carriedStop: Expression = { kind: "column", reference: seriesStop() };
+  const carriedStep: Expression = { kind: "column", reference: seriesStep() };
   const next: Expression = {
     kind: "binary",
     operator: "+",
@@ -7753,8 +7774,8 @@ function generateSeriesSource(
     joins: [],
     select: [
       { expression: values[0], alias: column },
-      { expression: values[1], alias: SERIES_STOP },
-      { expression: values[2], alias: SERIES_STEP },
+      { expression: values[1], alias: seriesStop() },
+      { expression: values[2], alias: seriesStep() },
     ],
     predicates: [within(values[0], values[1], values[2])],
     groupBy: [],
@@ -7762,20 +7783,20 @@ function generateSeriesSource(
     orderBy: [],
   });
   const recursive: TableSource = {
-    table: `(recursive ${String(sequence)}) generate_series`,
-    alias: "(generate_series)",
+    table: mint("series source", sequence),
+    alias: mint("series alias"),
     recursive: {
       reference,
-      base: block("(generate_series)", { table: DUAL_TABLE, alias: DUAL_TABLE }, [
-        first,
-        last,
-        step,
-      ]),
-      step: block("(generate_series step)", { table: reference, alias: reference }, [
-        next,
-        carriedStop,
-        carriedStep,
-      ]),
+      base: block("(generate_series)", noFromSource(), [first, last, step]),
+      step: block(
+        "(generate_series step)",
+        {
+          table: reference,
+          alias: reference,
+          ...(recordDeclaredTypes ? { workTable: true as const } : {}),
+        },
+        [next, carriedStop, carriedStep],
+      ),
       all: true,
       series: timestamps ? "timestamp" : "integer",
     },
@@ -8695,11 +8716,11 @@ class Parser {
             const recursive = [...this.#recursiveCtes].find(([, value]) => value.base === body);
             return recursive
               ? {
-                  table: `(recursive catalog) ${recursive[0]}`,
-                  alias: "__catalog_cte",
+                  table: mint("catalog recursive", recursive[0]),
+                  alias: mint("catalog alias"),
                   recursive: recursive[1],
                 }
-              : { table: "(subquery catalog)", alias: "__catalog_cte", derived: body };
+              : { table: mint("catalog subquery"), alias: mint("catalog alias"), derived: body };
           }),
       );
   }
@@ -8796,6 +8817,7 @@ class Parser {
           union === undefined
             ? compoundSelectBlock(sql, [plan], [], tail, this.nextDerivedSequence)
             : compoundSelectBlock(sql, union.blocks, union.ops, tail, this.nextDerivedSequence);
+        if (union?.values === true) plan.base.union = union;
       }
     }
     return plan;
@@ -10563,7 +10585,7 @@ class Parser {
         sources.some(
           (source) =>
             (targets.length === 0 || targets.includes(source.alias)) &&
-            sourceLocksRelation(source, this.#cteReferences),
+            sourceLocksRelation(source, this.#cteReferences, isNoFromSource),
         );
       if (locks) {
         local = strongestRowLock([local, strength]);
@@ -10693,7 +10715,7 @@ class Parser {
       if (select.some((item) => item.expression.kind === "wildcard")) {
         throw new TypeError("SELECT * requires a FROM clause");
       }
-      base = { table: DUAL_TABLE, alias: DUAL_TABLE };
+      base = noFromSource();
     }
     const predicates: Predicate[] = groupConditions.flatMap(splitCondition);
     if (this.#isKeyword("WHERE")) {
@@ -10812,7 +10834,7 @@ class Parser {
         expression: position(order.expression, "ORDER BY"),
       })),
     };
-    const rowNumberAlias = "\0distinct_on";
+    const rowNumberAlias = mint("distinct on row");
     const innerSelect: SelectItem[] = [...parts.select];
     const aliased = new Map(
       parts.select
@@ -10843,7 +10865,7 @@ class Parser {
             );
       let alias = output?.alias;
       if (alias === undefined) {
-        alias = `\0distinct_on_order_${String(index)}`;
+        alias = mint("distinct on order", index);
         innerSelect.push({ expression, alias });
       }
       outerOrderBy.push({ ...order, expression: { kind: "column", reference: alias } });
@@ -10875,7 +10897,7 @@ class Parser {
       },
       this.nextDerivedSequence,
     );
-    const outerAlias = "(distinct on)";
+    const outerAlias = mint("distinct on");
     const outerSelect: SelectItem[] = parts.select.map((item) =>
       item.expression.kind === "wildcard"
         ? item
@@ -11288,7 +11310,10 @@ class Parser {
    * the CTE's own name. A body without a self-reference or UNION registers as a plain CTE.
    */
   #recursiveCte(name: string, columns?: readonly string[]): void {
-    const candidate = { name, reference: `(recursive ${name})` };
+    const candidate = {
+      name,
+      reference: mint("cte work table", name),
+    };
     this.#recursiveCandidate = candidate;
     try {
       const base = this.#selectBlock("(cte)");
@@ -11354,7 +11379,7 @@ class Parser {
       else if (row.length !== width) throw new TypeError("VALUES rows must share one width");
       blocks.push({
         sql: "(values)",
-        base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+        base: noFromSource(),
         joins: [],
         select: row.map((expression, index) => ({
           expression,
@@ -11369,13 +11394,15 @@ class Parser {
     }
     const first = blocks[0];
     if (blocks.length === 1 && first !== undefined) return first;
-    return compoundSelectBlock(
+    const list = compoundSelectBlock(
       "(values)",
       blocks,
       blocks.slice(1).map(() => "union all" as const),
       { orderBy: [] },
       this.nextDerivedSequence,
     );
+    if (recordDeclaredTypes && list.base.union !== undefined) list.base.union.values = true;
+    return list;
   }
 
   /** Renames a derived table's output columns from an AS alias(name, ...) list. */
@@ -11455,7 +11482,7 @@ class Parser {
             : array.arguments
         ).map((expression, index): CompiledQuery => ({
           sql: "(unnest row)",
-          base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+          base: noFromSource(),
           joins: [],
           select: [
             { expression, alias },
@@ -11554,7 +11581,7 @@ class Parser {
                 })();
         const blockFor = (member: unknown, empty = false): CompiledQuery => ({
           sql: "(json table row)",
-          base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+          base: noFromSource(),
           joins: [],
           select: columns.map((column) => {
             const selected = jsonAtPath(boundedJsonText(member, false), column.path, "JSON_TABLE");
@@ -11630,7 +11657,7 @@ class Parser {
             : ({
                 sql: "(json table)",
                 base: {
-                  table: `(json table ${String(this.nextDerivedSequence())})`,
+                  table: mint("json table", this.nextDerivedSequence()),
                   alias: "json_table",
                   union: { blocks, ops: blocks.slice(1).map(() => "union all" as const) },
                 },
@@ -11647,7 +11674,11 @@ class Parser {
     const candidate = this.#recursiveCandidate;
     if (candidate?.name === table) {
       this.#recursiveUses.add(table);
-      return { table: candidate.reference, alias: this.#sourceAlias() ?? table };
+      return {
+        table: candidate.reference,
+        alias: this.#sourceAlias() ?? table,
+        ...(recordDeclaredTypes ? { workTable: true as const } : {}),
+      };
     }
     if (this.#ctesInProgress.has(table)) {
       throw new TypeError(`Recursive CTE references require WITH RECURSIVE: ${table}`);
@@ -11674,7 +11705,7 @@ class Parser {
         recursive.step.rowLocking,
       ]);
       return {
-        table: `(recursive ${String(this.nextDerivedSequence())}) ${table}`,
+        table: mint("recursive source", this.nextDerivedSequence(), table),
         alias,
         recursive: clonePlanTree(recursive),
       };
@@ -14001,7 +14032,7 @@ function bareColumnName(reference: string): string {
  * unqualified name belongs to.
  */
 function unifyBlockGroupedReferences(parts: SelectBlockParts): SelectBlockParts {
-  if (parts.joins.length > 0 || parts.base.table === DUAL_TABLE) return parts;
+  if (parts.joins.length > 0 || isNoFromSource(parts.base)) return parts;
   const alias = parts.base.alias;
   return unifyGroupedReferences(parts, (reference) => {
     const separator = reference.indexOf(".");
@@ -14123,7 +14154,7 @@ function desugarComposedFullJoin(
   join: JoinPlan,
   nextSequence: () => number,
 ): CompiledQuery {
-  const marker = `(full marker ${String(nextSequence())})`;
+  const marker = mint("full marker", nextSequence());
   const plain = {
     sql: parts.sql,
     distinct: false,
@@ -14151,7 +14182,7 @@ function desugarComposedFullJoin(
   const columns = new Map<string, string>();
   const gather = (expression: Expression): void => {
     if (expression.kind === "column" && !columns.has(expression.reference))
-      columns.set(expression.reference, `(full column ${String(columns.size)})`);
+      columns.set(expression.reference, mint("full column", columns.size));
     for (const child of childExpressions(expression)) gather(child);
   };
   for (const item of parts.select) gather(item.expression);
@@ -14170,7 +14201,7 @@ function desugarComposedFullJoin(
     alias,
   }));
   if (select.length === 0)
-    select.push({ expression: { kind: "literal", value: 1 }, alias: "(full row)" });
+    select.push({ expression: { kind: "literal", value: 1 }, alias: mint("full row") });
   const { full, kind, left, right, on, ...rightSource } = join;
   void full;
   void kind;
@@ -14206,11 +14237,7 @@ function desugarComposedFullJoin(
     { orderBy: [] },
     nextSequence,
   );
-  const source = derivedTableSource(
-    combined,
-    `(full result ${String(nextSequence())})`,
-    nextSequence,
-  );
+  const source = derivedTableSource(combined, mint("full result", nextSequence()), nextSequence);
   const rewrite = (expression: Expression): Expression => {
     if (expression.kind === "column") {
       const column = columns.get(expression.reference);
@@ -14481,7 +14508,7 @@ function lowerSelectBlock(
     delete inner.limitParameter;
     delete inner.offsetParameter;
     delete inner.limitWithTies;
-    const source = derivedTableSource(inner, "(distinct)", nextSequence);
+    const source = derivedTableSource(inner, mint("distinct"), nextSequence);
     return assembleSelectBlock(
       {
         sql,
@@ -14627,7 +14654,10 @@ function expandDistinctWildcard(
 export function planReadsTable(plan: CompiledQuery, matches: (name: string) => boolean): boolean {
   if (
     [plan.base, ...plan.joins].some(
-      (source) => source.derived === undefined && matches(source.table),
+      (source) =>
+        source.derived === undefined &&
+        (!recordDeclaredTypes || catalogSource(source)) &&
+        matches(source.table),
     )
   )
     return true;
@@ -14636,6 +14666,17 @@ export function planReadsTable(plan: CompiledQuery, matches: (name: string) => b
     nested ||= planReadsTable(inner, matches);
   });
   return nested;
+}
+
+function catalogSource(source: TableSource): boolean {
+  return (
+    !source.noFrom &&
+    !source.workTable &&
+    !source.derived &&
+    !source.union &&
+    !source.windowed &&
+    !source.recursive
+  );
 }
 
 /** Whether any block of the plan reads a table name the catalog answers with a view. */
@@ -14667,6 +14708,7 @@ export function expandViewSources(
     }
     for (const source of [block.base, ...block.joins]) {
       if (source.derived !== undefined || source.union !== undefined) continue;
+      if (recordDeclaredTypes && !catalogSource(source)) continue;
       const body = viewFor(source.table);
       if (body === undefined) continue;
       const expanded = clonePlanTree(body);
@@ -14765,7 +14807,7 @@ function withTiesPlan(plan: CompiledQuery): {
   const sources = [plan.base, ...plan.joins].flatMap((source) => {
     const columns = source.derived?.select
       .map((item) => item.alias)
-      .filter((name) => !name.startsWith("\0"));
+      .filter((name) => !isMinted(name));
     return columns?.length === 0 ? [] : [{ alias: source.alias, columns: columns ?? [] }];
   });
   // orderOutputName throws when a sort key has no output column, which is the same failure the
@@ -14807,27 +14849,25 @@ function sourceWildcardColumns(
   ) {
     return source.derived.base.union.blocks[0]?.select
       .map((item) => item.alias)
-      .filter((name) => !name.startsWith("\0"));
+      .filter((name) => !isMinted(name));
   }
   if (source.derived !== undefined)
-    return source.derived.select.map((item) => item.alias).filter((name) => !name.startsWith("\0"));
+    return source.derived.select.map((item) => item.alias).filter((name) => !isMinted(name));
   if (source.union !== undefined) {
     return source.union.blocks[0]?.select
       .map((item) => item.alias)
-      .filter((name) => !name.startsWith("\0"));
+      .filter((name) => !isMinted(name));
   }
   if (source.windowed !== undefined) {
     return [
       ...source.windowed.block.select.map((item) => item.alias),
       ...source.windowed.windows.map((window) => window.alias),
-    ].filter((name) => !name.startsWith("\0"));
+    ].filter((name) => !isMinted(name));
   }
   if (source.recursive !== undefined) {
-    return source.recursive.base.select
-      .map((item) => item.alias)
-      .filter((name) => !name.startsWith("\0"));
+    return source.recursive.base.select.map((item) => item.alias).filter((name) => !isMinted(name));
   }
-  return columnsOf(source.table)?.filter((name) => !name.startsWith("\0"));
+  return columnsOf(source.table)?.filter((name) => !isMinted(name));
 }
 
 /** A rewritten projection keeps declaration labels independently of its expression ids. */
@@ -14862,7 +14902,7 @@ function sourceRowOutputNames(
       source.recursive?.base);
   if (block === undefined) return sourceWildcardColumns(source, columnsOf);
   const names = block.select
-    .filter((item) => !item.alias.startsWith("\0"))
+    .filter((item) => !isMinted(item.alias))
     .map((item) => rowOutputName(item) ?? rowOutputName(item.expression) ?? item.alias);
   return source.windowed === undefined
     ? names
@@ -15334,8 +15374,8 @@ export function compoundSelectBlock(
   return {
     sql,
     base: {
-      table: `(union ${String(nextSequence())})`,
-      alias: "union",
+      table: mint("union", nextSequence()),
+      alias: mint("union alias"),
       union: { blocks, ops },
     },
     joins: [],
@@ -15415,7 +15455,7 @@ function assembleOrderByExpressionBlock(
         expression: { kind: "column", reference: existingAlias } satisfies Expression,
       };
     }
-    const alias = `(order ${String(hiddenItems.length + 1)})`;
+    const alias = mint("order", hiddenItems.length + 1);
     hiddenItems.push({ expression: order.expression, alias });
     return {
       ...order,
@@ -15432,7 +15472,7 @@ function assembleOrderByExpressionBlock(
   // every visible value through a private dot-free name and restore its public label outside.
   const visibleInner = parts.select.map((item, index) =>
     rowSelectItem(item, {
-      alias: item.alias.includes(".") ? `(order visible ${String(index + 1)})` : item.alias,
+      alias: item.alias.includes(".") ? mint("order visible", index + 1) : item.alias,
     }),
   );
   const visibleAlias = new Map(
@@ -15453,7 +15493,7 @@ function assembleOrderByExpressionBlock(
     { ...parts, select: [...visibleInner, ...hiddenItems], orderBy: innerOrder },
     nextSequence,
   );
-  const source = derivedTableSource(inner, "(ordered)", nextSequence);
+  const source = derivedTableSource(inner, mint("ordered"), nextSequence);
   return {
     sql: parts.sql,
     base: source,
@@ -15557,7 +15597,7 @@ export function derivedTableSource(
   alias: string,
   nextSequence: () => number,
 ): TableSource {
-  return { table: `(derived ${String(nextSequence())}) ${alias}`, alias, derived };
+  return { table: mint("derived", nextSequence(), alias), alias, derived };
 }
 
 /** The parser's LIMIT range contract, shared with the typed builder. */
@@ -15742,7 +15782,7 @@ function desugarWindows(
     expressionColumns(expression).length === 0 ||
     groupExpressions.has(encodeQueryIdentity(expression));
   const internalAliases = select.map((item, index) =>
-    item.alias.includes(".") ? `(window visible ${String(index + 1)})` : item.alias,
+    item.alias.includes(".") ? mint("window visible", index + 1) : item.alias,
   );
   const innerSelect: SelectItem[] = select.flatMap((item, index) =>
     containsWindow(item.expression)
@@ -15762,7 +15802,7 @@ function desugarWindows(
     const existing = key === undefined ? undefined : hiddenExpressions.get(key);
     if (existing !== undefined) return existing;
     hidden += 1;
-    const alias = `(window ${String(hidden)})`;
+    const alias = mint("window", hidden);
     innerSelect.push({ expression, alias });
     if (key !== undefined) hiddenExpressions.set(key, alias);
     return alias;
@@ -15821,7 +15861,7 @@ function desugarWindows(
    */
   const split = (expression: Expression): Expression => {
     if (expression.kind === "window") {
-      const alias = `(window column ${String(windows.length)})`;
+      const alias = mint("window column", windows.length);
       registerWindow(expression, alias);
       return { kind: "column", reference: alias };
     }
@@ -15863,7 +15903,10 @@ function desugarWindows(
     return rowSelectItem(item, { expression: split(item.expression) });
   });
   if (innerSelect.length === 0) {
-    innerSelect.push({ expression: { kind: "literal", value: 1 }, alias: "(window 0)" });
+    innerSelect.push({
+      expression: { kind: "literal", value: 1 },
+      alias: mint("window", 0),
+    });
   }
   // Window evaluation replaces the FROM sources with one synthetic source. A qualified ORDER
   // BY that names a selected column must therefore follow that value through its output alias;
@@ -15905,8 +15948,8 @@ function desugarWindows(
   return {
     sql,
     base: {
-      table: `(window ${String(nextSequence())})`,
-      alias: "window",
+      table: mint("window", nextSequence()),
+      alias: mint("window alias"),
       windowed: { block: inner, windows },
     },
     joins: [],
@@ -16274,6 +16317,12 @@ export function namedPlaceholders(sql: string): ReadonlySet<number> | null {
 }
 
 function tokenize(sql: string): Token[] {
+  // next/ refuses NUL anywhere in a statement, a quoted identifier too, as PostgreSQL has no text
+  // that holds one (#109 r2): so no SQL text can spell a name the engine mints (`mint`).
+  if (recordDeclaredTypes) {
+    const nul = sql.indexOf(NUL);
+    if (nul >= 0) throw new SqlCompileError("Unsupported SQL character: U+0000", nul, 1);
+  }
   const tokens: Token[] = [];
   let nestingDepth = 0;
   const push = (token: Token): void => {

@@ -5,6 +5,7 @@
  *
  * The FROM clause (sources, joins and their order, subqueries) is lower/from.ts.
  */
+import { mint } from "../../engine/minted-names.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
 import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
@@ -545,7 +546,7 @@ class Grouping {
   build(input: Rel, remap: (expr: ScalarExpr) => ScalarExpr): LoweredRel {
     const exprs: ScalarExpr[] = this.keys.map((key) => remap(key.expr));
     const projected: RelColumn[] = this.keys.map((key, index) => ({
-      name: `(group ${String(index + 1)})`,
+      name: mint("group", index + 1),
       type: key.expr.type,
       nullable: key.nullable,
       big: key.big,
@@ -554,7 +555,7 @@ class Grouping {
       const index = exprs.length;
       exprs.push(remap(typed.expr));
       projected.push({
-        name: `(argument ${String(index + 1)})`,
+        name: mint("argument", index + 1),
         type: typed.expr.type,
         nullable: typed.nullable,
         big: typed.big,
@@ -612,7 +613,7 @@ class Grouping {
     const columns: RelColumn[] = [
       ...projected.slice(0, this.keys.length),
       ...this.aggregates.map((draft, index) => ({
-        name: `(aggregate ${String(index + 1)})`,
+        name: mint("aggregate", index + 1),
         type: draft.type,
         nullable: draft.nullable,
         big: draft.big,
@@ -802,7 +803,7 @@ export function lowerBlock(
           };
   }
   const columns: RelColumn[] = projected.map((item, index) => ({
-    name: names[index] ?? `(order ${String(index - names.length + 1)})`,
+    name: names[index] ?? mint("sort", index - names.length + 1),
     ...(select[index] === undefined
       ? {}
       : {

@@ -55,9 +55,13 @@ describe("compressed download budgets", () => {
     // Raise once by 256 bytes; the audit finds no native/test input or new module.
     // Copy-meter hooks and linear typing: 574,475 combined gzip bytes.
     // Raise once by 768 bytes; client/private-input isolation budgets stay unchanged.
+    // #109 one seam for engine-made names (engine/minted-names.js, which keeps 0.x's spellings in
+    // one table; query.js and optimizer.js route through it): 575,478 combined gzip bytes (+760
+    // over main 574,718, which had 2 bytes left). Raise once by 1 KiB; the client is
+    // byte-identical and the private-input isolation stays unchanged.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(561.25 * 1024);
+    ).toBeLessThanOrEqual(562.25 * 1024);
   });
 });
