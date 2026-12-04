@@ -36,11 +36,13 @@ export interface Merged {
  * - 5, grouping: the MIN a GROUPING SETS member wraps a grouping column it aggregated away in
  *   (its NULL), which keeps the column's type;
  * - 6, varchar: a CAST target written as `varchar` or `character varying` without a length;
- * - 7, right: a RIGHT JOIN's join, which the parser mirrors as a LEFT one (its sides swapped).
+ * - 7, right: a RIGHT JOIN's join, which the parser mirrors as a LEFT one (its sides swapped);
+ * - 8, grouping projection: a grouping set's select item and all candidate keys, still to be
+ *   matched after the native binder can resolve its joined Vars.
  * A side table, never a property: the AST's own keys (its query identity, 0.x's plans) stay
  * unchanged.
  */
-export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+export type RewriteForm = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 const sources = new WeakMap<object, Provenance>();
 let present = false;
 const get = (value: object): Provenance | undefined => (present ? sources.get(value) : undefined);

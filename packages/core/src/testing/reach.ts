@@ -12988,6 +12988,35 @@ export const COMMON_TYPE_MODIFIER_REACH = [
   "paired merge materialized in CTAS",
 ] as const;
 
+/** The #87 r18 merge-identity property: equal and unequal expressions in different SQL roles. */
+export const MERGE_EXPRESSION_IDENTITY_REACH = [
+  "compound projection, same Var",
+  "compound projection, different Var",
+  "compound HAVING, same Var",
+  "compound HAVING, different Var",
+  "merged before qualified",
+  "qualified before merged",
+  "uncoerced left",
+  "uncoerced right",
+  "ROLLUP, same Var",
+  "ROLLUP, different Var",
+  "string_agg through INSERT SELECT",
+  "string_agg through CTAS",
+  "array_agg through INSERT SELECT",
+  "array_agg through CTAS",
+  "DISTINCT aggregate orders by the same Var",
+  "DISTINCT aggregate orders by a different Var",
+  "DISTINCT aggregate with a no-op cast",
+] as const;
+
+/** Each source crosses the three grouping-set syntaxes, with and without a merged Var. */
+export const EMPTY_GROUPING_SET_REACH = ["empty table", "empty join", "filter to empty"].flatMap(
+  (input) =>
+    ["plain", "merged"].flatMap((scope) =>
+      ["ROLLUP", "CUBE", "GROUPING SETS"].map((form) => `${input}, ${scope}, ${form}`),
+    ),
+);
+
 /**
  * The common-type generator's expression trees (next/testing/common-type-modifier-pglite.test.ts,
  * #87 r12 ruling 3): every shape, wrapper and node kind; each fold dimension the r10 review found

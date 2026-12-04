@@ -32,6 +32,7 @@ import {
   rememberRowObject,
   rememberRewrite,
   rememberMerged,
+  mergedSides,
   rewriteSource,
   rememberUnaryPlus,
   unaryPlusSource,
@@ -4182,8 +4183,9 @@ export function createPreparedQuery(
 /**
  * The shape passes `createPreparedColumnarQuery` runs before binding, in the same order, for the
  * new core's lowering, which binds against its own catalog: pending wildcard shapes, source
- * column aliases, NATURAL joins, qualified and DISTINCT wildcards, grouped references, then the
- * grouping check. WITH TIES and the statement clock stay in the plan (the IR has both).
+ * column aliases, NATURAL joins, qualified and DISTINCT wildcards, and grouped references.
+ * The native binder checks grouped expressions after resolving merged column types. WITH TIES
+ * and the statement clock stay in the plan (the IR has both).
  */
 export function prepareColumnarShape(
   plan: CompiledQuery,
@@ -4196,7 +4198,7 @@ export function prepareColumnarShape(
   plan = expandDistinctWildcard(plan, columnsOf);
   plan = unifyPlanGroupedReferences(plan, columnsOf);
   if (plan.base.table !== DUAL_TABLE) assertTopLevelNamesResolve(plan, columnsOf);
-  validateGrouping(plan);
+  validateGrouping(plan, false);
   return plan;
 }
 
@@ -6651,6 +6653,7 @@ function containsWindow(expression: Expression): boolean {
 
 /** Whether an expression still contains an unresolved GROUPING call (T433). */
 function containsGrouping(expression: Expression): boolean {
+  if (rewriteSource(expression) === 8 /* grouping projection */) return false;
   if (expression.kind === "call" && expression.name === "GROUPING") return true;
   return childExpressions(expression).some(containsGrouping);
 }
@@ -8318,10 +8321,25 @@ function groupedExpression(expression: Expression, grouped: ReadonlySet<string>)
   );
 }
 
-function validateGrouping(plan: CompiledQuery): void {
+function validateGrouping(plan: CompiledQuery, checkReferences = true): void {
   const grouped =
     plan.groupBy.length > 0 || plan.select.some((item) => hasAggregate(item.expression));
   if (!grouped) return;
+  if (checkReferences) validateGroupedReferences(plan);
+  const forbiddenAggregates = [
+    ...plan.joins.flatMap((join) => [
+      join.left,
+      join.right,
+      ...(join.on === undefined ? [] : [join.on]),
+    ]),
+    ...plan.predicates.flatMap((predicate) => [predicate.left, predicate.right]),
+    ...plan.groupBy,
+  ];
+  if (forbiddenAggregates.some(hasAggregate))
+    throw new TypeError("Aggregate functions are not allowed in JOIN, WHERE, or GROUP BY");
+}
+
+function validateGroupedReferences(plan: CompiledQuery): void {
   const groupExpressions = new Set(
     plan.groupBy.map((expression) => encodeQueryIdentity(expression)),
   );
@@ -8350,17 +8368,6 @@ function validateGrouping(plan: CompiledQuery): void {
       }
     }
   }
-  const forbiddenAggregates = [
-    ...plan.joins.flatMap((join) => [
-      join.left,
-      join.right,
-      ...(join.on === undefined ? [] : [join.on]),
-    ]),
-    ...plan.predicates.flatMap((predicate) => [predicate.left, predicate.right]),
-    ...plan.groupBy,
-  ];
-  if (forbiddenAggregates.some(hasAggregate))
-    throw new TypeError("Aggregate functions are not allowed in JOIN, WHERE, or GROUP BY");
 }
 
 /** The column references inside one expression; a subquery contributes none (its own scope). */
@@ -13656,10 +13663,9 @@ interface SelectBlockParts {
 }
 
 /**
- * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. A grouped column
- * absent from a member's set projects as NULLIF(expr, expr) — always NULL, but carrying the
- * expression's type through schema inference. GROUPING() becomes one constant bitmask per member
- * block, distinguishing columns aggregated away by the set from data NULLs.
+ * GROUPING SETS desugar: one grouped block per set, combined with UNION ALL. Each block projects
+ * missing keys as typed NULLs and gives GROUPING() the bitmask for its set. In next/ these values
+ * are bound after resolving the keys; the 0.x path still uses its expression rewrite.
  */
 function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
@@ -13676,80 +13682,51 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
       }
     }
   }
-  const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
   if (copyMeterActive()) {
     chargeSlotArrays([2 * groupingSetSlots(sets)]);
     // Every member block shares the source, joins, filters and unchanged select items by
     // reference, and each member lowers them again into its own IR.
     if (sets.length > 1) chargeSubtree(blockParts, sets.length - 1);
   }
-  const universe = new Set(sets.flat().map(signatureOf));
+  // next/ projects over the grouping set itself, not over its member rows. Carry the universe
+  // through the usual expression walks so that it is bound in exactly the same scope as the keys.
+  const defer = recordDeclaredTypes;
+  const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
+  const universe = defer ? undefined : new Set(sets.flat().map(signatureOf));
+  const names = new Set<string>();
+  // Prefixes/subsets share key nodes. Explicit GROUPING SETS lists can also repeat a plain Var
+  // using different nodes: bind the name once, without changing member counts or order.
+  const keys = defer
+    ? [...new Set(sets.flat())].filter((key) => {
+        if (
+          key.kind !== "column" ||
+          unaryPlusSource(key) ||
+          rowFieldSource(key) !== undefined ||
+          mergedSides(key) !== undefined
+        )
+          return true;
+        if (names.has(key.reference)) return false;
+        names.add(key.reference);
+        return true;
+      })
+    : [];
   const members = sets.map((set) => {
-    const setSignatures = new Set(set.map(signatureOf));
-    /**
-     * T433: GROUPING(a, b, ...) is a bitmask saying which of its arguments this grouping set
-     * aggregated away — constant per member block, so it folds to a literal here rather than
-     * needing an executor of its own. The most significant bit is the first argument.
-     */
-    const resolveGrouping = (expression: Expression): Expression => {
-      if (expression.kind === "call" && expression.name === "GROUPING") {
-        if (expression.arguments.length === 0) {
-          throw new TypeError("GROUPING requires at least one grouping column");
-        }
-        let mask = 0;
-        for (const argument of expression.arguments) {
-          const signature = signatureOf(argument);
-          if (!universe.has(signature)) {
-            throw new TypeError("GROUPING arguments must appear in the GROUP BY clause");
-          }
-          mask = mask * 2 + (setSignatures.has(signature) ? 0 : 1);
-        }
-        // MIN over the constant, not the bare constant: the mask is the same either way, and
-        // being an aggregate keeps the member block grouped. A literal-only select list over
-        // the empty grouping set would otherwise degenerate into one row per input row.
+    if (defer && copyMeterActive()) chargeSubtree(keys);
+    const setSignatures = universe === undefined ? undefined : new Set(set.map(signatureOf));
+    const select = blockParts.select.map(({ alias, expression }, index) => {
+      if (universe !== undefined && setSignatures !== undefined)
         return {
-          kind: "call",
-          name: "MIN",
-          arguments: [{ kind: "literal", value: mask }],
+          alias,
+          expression: groupingSetProjection(expression, universe, setSignatures, signatureOf),
         };
-      }
-      return mapChildExpressions(expression, resolveGrouping);
-    };
-    const select = blockParts.select
-      .map((item) => ({
-        alias: item.alias,
-        expression: resolveGrouping(item.expression),
-      }))
-      .map((item) => {
-        if (hasAggregate(item.expression)) return item;
-        const signature = signatureOf(item.expression);
-        if (setSignatures.has(signature) || expressionColumns(item.expression).length === 0) {
-          return item;
-        }
-        // A grouping expression this set aggregated away is NULL in every one of its groups.
-        // NULLIF(e, e) is that NULL typed like e, and it substitutes for the expression wherever
-        // it appears: bare (`region`) or inside a wider select expression
-        // (`COALESCE(region, 'all')`, the usual rollup label). MIN over the result keeps the
-        // member block grouped; the value is the same for every row of the group.
-        const away = { count: 0 };
-        const nullify = (expression: Expression): Expression => {
-          const inner = signatureOf(expression);
-          if (universe.has(inner) && !setSignatures.has(inner)) {
-            away.count += 1;
-            return {
-              kind: "call",
-              name: "NULLIF",
-              arguments: [copyLowered(expression), copyLowered(expression)],
-            };
-          }
-          return mapChildExpressions(expression, nullify);
-        };
-        const nullified = nullify(copyLowered(item.expression));
-        if (away.count === 0) return item;
-        const grouped = { kind: "call", name: "MIN", arguments: [nullified] } satisfies Expression;
-        if (recordDeclaredTypes) rememberRewrite(5 /* grouping */, grouped);
-        return { alias: item.alias, expression: grouped };
-      });
+      const projection: Expression = {
+        kind: "call",
+        name: "__grouping_set" as ScalarFunctionName, // Private marked node, never a SQL function.
+        arguments: index === 0 ? [expression, ...keys] : [expression],
+      };
+      rememberRewrite(8 /* grouping projection */, projection);
+      return { alias, expression: projection };
+    });
     return assembleSelectBlock(
       {
         ...blockParts,
@@ -13776,6 +13753,49 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     },
     nextSequence,
   );
+}
+
+/** The shipped 0.x executor's grouping-set projection; next/ binds one after grouping. */
+function groupingSetProjection(
+  expression: Expression,
+  universe: ReadonlySet<string>,
+  set: ReadonlySet<string>,
+  signatureOf: (expression: Expression) => string,
+): Expression {
+  // GROUPING's mask is the same for every row of the member. MIN keeps the empty set grouped.
+  const resolveGrouping = (value: Expression): Expression => {
+    if (value.kind !== "call" || value.name !== "GROUPING")
+      return mapChildExpressions(value, resolveGrouping);
+    if (value.arguments.length === 0)
+      throw new TypeError("GROUPING requires at least one grouping column");
+    let mask = 0;
+    for (const arg of value.arguments) {
+      const key = signatureOf(arg);
+      if (!universe.has(key))
+        throw new TypeError("GROUPING arguments must appear in the GROUP BY clause");
+      mask = mask * 2 + (set.has(key) ? 0 : 1);
+    }
+    return { kind: "call", name: "MIN", arguments: [{ kind: "literal", value: mask }] };
+  };
+  const resolved = resolveGrouping(expression);
+  if (
+    hasAggregate(resolved) ||
+    set.has(signatureOf(resolved)) ||
+    expressionColumns(resolved).length === 0
+  )
+    return resolved;
+  // A grouping expression aggregated away is NULL, with its original type, even when it occurs
+  // in a larger expression (`COALESCE(region, 'all')`). MIN keeps the member block grouped.
+  const away = { count: 0 };
+  const nullify = (value: Expression): Expression => {
+    const key = signatureOf(value);
+    if (!universe.has(key) || set.has(key)) return mapChildExpressions(value, nullify);
+    away.count += 1;
+    return { kind: "call", name: "NULLIF", arguments: [copyLowered(value), copyLowered(value)] };
+  };
+  const nullified = nullify(copyLowered(resolved));
+  if (away.count === 0) return resolved;
+  return { kind: "call", name: "MIN", arguments: [nullified] };
 }
 
 /** Validates and assembles one select block, applying every parser desugar. */

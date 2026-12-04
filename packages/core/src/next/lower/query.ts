@@ -6,12 +6,18 @@
  * The FROM clause (sources, joins and their order, subqueries) is lower/from.ts.
  */
 import { strongestRowLock } from "../../engine/row-locking.js";
-import { rowOutputName, jsonCallSource, mergedSides } from "../../engine/json-call-sources.js";
+import {
+  copyJsonCall,
+  rowOutputName,
+  jsonCallSource,
+  mergedSides,
+  rewriteSource,
+  unaryPlusSource,
+} from "../../engine/json-call-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { AGGREGATES, aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
 import { isAggregateCall } from "../../engine/query.js";
-import { rewriteSource } from "../../engine/json-call-sources.js";
 import { encodeQueryIdentity } from "../../engine/query-identity.js";
 import type { CompiledQuery, Expression } from "../../plan/model.js";
 import {
@@ -32,6 +38,7 @@ import {
   lowerExpression,
   lowerJsonValue,
   type Collated,
+  type ExpressionState,
   type Scope,
 } from "./expressions.js";
 import { lowerFrom, type FromClause, type OuterResolver } from "./from.js";
@@ -81,8 +88,8 @@ const INT8: PhysicalType = { kind: "int64" };
 /**
  * Whether an aggregate's value is on CREATE TABLE AS's allow-list (lower/allow-list.ts): one with
  * a single result type is; min, max, mode, percentile_disc and a decorrelated subquery's
- * single_value over a listed value are, typed by `unmodified` and the grouping-sets rewrite as
- * PostgreSQL types them (#87 r9 to r12); any other polymorphic one (array_agg) is not.
+ * single_value over a listed value are, typed as PostgreSQL types them; any other polymorphic
+ * one (array_agg) is not.
  */
 function aggregateListed(draft: AggregateDraft): boolean {
   switch (draft.fn) {
@@ -100,40 +107,65 @@ function aggregateListed(draft: AggregateDraft): boolean {
   }
 }
 
-/** Exact structural identity after coercion (including privately normalized
- * temporal casts). No evaluation or reassociation: ORDER BY may reuse its
- * argument slot just as PostgreSQL's aggregate target list does. */
-function sameExpression(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
-    if (
-      !ArrayBuffer.isView(a) ||
-      !ArrayBuffer.isView(b) ||
-      a.constructor !== b.constructor ||
-      a.byteLength !== b.byteLength
-    )
-      return false;
-    const x = new Uint8Array(a.buffer, a.byteOffset, a.byteLength),
-      y = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
-    return true;
-  }
-  const x = Object.entries(a),
-    y = Object.entries(b);
-  return (
-    x.length === y.length &&
-    x.every(
-      ([key, value]) =>
-        Object.hasOwn(b, key) && sameExpression(value, (b as Record<string, unknown>)[key]),
-    )
-  );
+/** PostgreSQL compares transformed expressions, not identifier spellings (parse_agg.c and
+ * findTargetlistEntrySQL99). Resolve a Var in this block once. A USING column may be the same
+ * Var, or a cast with a different type/modifier; only the former matches a qualified read. A
+ * nested query has its own bindings, so its identity here is structural, not resolved here. */
+function expressionIdentity(scope: Scope, state: ExpressionState): (value: Expression) => string {
+  const leaves = new WeakMap<object, string>();
+  const readKey = (read: Collated, plus: boolean) =>
+    encodeQueryIdentity([
+      read.expr,
+      pgTypesOf(read),
+      listed(read.expr),
+      read.collation,
+      read.record,
+      plus,
+    ]);
+  const varKey = (expression: Expression): string => {
+    let key = leaves.get(expression);
+    if (key === undefined) {
+      // Binding a key must not refuse a record that its JSON consumer can read.
+      key = readKey(lowerJsonValue(expression, scope, state), unaryPlusSource(expression));
+      leaves.set(expression, key);
+    }
+    return key;
+  };
+  return (value) =>
+    encodeQueryIdentity(
+      value,
+      (node) => unaryPlusSource(node) || mergedSides(node),
+      (node) => {
+        const expression = node as Expression;
+        if (expression.kind === "subquery" || expression.kind === "exists")
+          return encodeQueryIdentity(expression, mergedSides);
+        if (expression.kind === "column") return varKey(expression);
+        if (
+          expression.kind === "call" &&
+          expression.name === "CAST" &&
+          !unaryPlusSource(expression)
+        ) {
+          const operand = expression.arguments[0];
+          if (operand?.kind === "column") {
+            const key = varKey(operand);
+            // PostgreSQL drops a cast to the Var's own type and modifier, but not a relabel or
+            // coercion that changes them. Compare the same resolved type metadata as the Var.
+            if (
+              key === readKey(lowerExpression(expression, scope, state), unaryPlusSource(operand))
+            )
+              return key;
+          }
+        }
+        return undefined;
+      },
+    );
 }
 
 function aggregateDraft(
   expression: Extract<Expression, { kind: "call" }>,
   scope: Scope,
   builder: PlanBuilder,
+  identify: (value: Expression) => string,
 ): AggregateDraft {
   const state = builder.state;
   const name = expression.name;
@@ -167,18 +199,6 @@ function aggregateDraft(
     if (distinct) {
       if (args.some((arg) => arg.expr.type.kind === "json" && !arg.expr.type.binary && !arg.record))
         throw new PlanningError("could not identify an equality operator for type json", "42883");
-      const identities = new Set(
-        expression.arguments.slice(0, arity).map((arg) => encodeQueryIdentity(arg)),
-      );
-      if (
-        expression.aggregateOrderBy?.some(
-          (key) => !identities.has(encodeQueryIdentity(key.expression)),
-        )
-      )
-        throw new PlanningError(
-          "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
-          "42P10",
-        );
       if (args.some((arg) => arg.record ?? arg.expr.type.kind === "json"))
         throw unsupported(
           "aggregate",
@@ -190,11 +210,12 @@ function aggregateDraft(
       fn,
       args,
       distinct,
-      orderBy: (expression.aggregateOrderBy ?? []).map((order) => ({
-        typed: settleArg(order.expression),
-        direction: order.direction,
-        nulls: order.nulls ?? (order.direction === "desc" ? "first" : "last"),
-      })),
+      orderBy: aggregateOrder(
+        expression,
+        expression.arguments.slice(0, arity),
+        settleArg,
+        identify,
+      ),
       type: { kind: "json", binary },
       nullable: true,
       big: false,
@@ -347,11 +368,7 @@ function aggregateDraft(
         args: [arg],
         distinct,
         orderBy: [],
-        // A GROUPING SETS member's NULL for a grouping column keeps the column's type, as
-        // PostgreSQL's grouping column does (#87 r10 review).
-        ...(rewriteSource(expression) === 5 /* grouping */
-          ? { type }
-          : unmodified({ ...arg, type }, false)),
+        ...unmodified({ ...arg, type }, false),
         nullable: true,
         big: arg.big,
       };
@@ -367,14 +384,6 @@ function aggregateDraft(
         "implicit",
         builder.parameters,
       );
-      const orderBy = (expression.aggregateOrderBy ?? []).map((order) => ({
-        typed: settleArg(order.expression),
-        argument: expression.arguments
-          .slice(0, 2)
-          .findIndex((a) => encodeQueryIdentity(a) === encodeQueryIdentity(order.expression)),
-        direction: order.direction,
-        nulls: order.nulls ?? (order.direction === "desc" ? ("first" as const) : ("last" as const)),
-      }));
       return {
         fn: "string_agg",
         args: [value, delimiter],
@@ -382,7 +391,7 @@ function aggregateDraft(
           ? { filter: asBool(lowerExpression(expression.arguments[2], scope, state), state) }
           : {}),
         distinct,
-        orderBy,
+        orderBy: aggregateOrder(expression, [first, separator], settleArg, identify),
         type: text,
         nullable: true,
         big: false,
@@ -407,6 +416,31 @@ function aggregateDraft(
   }
 }
 
+function aggregateOrder(
+  call: Extract<Expression, { kind: "call" }>,
+  args: readonly Expression[],
+  lower: (value: Expression) => Typed,
+  identify: (value: Expression) => string,
+): AggregateDraft["orderBy"] {
+  const order = call.aggregateOrderBy;
+  if (!order?.length) return [];
+  const identities = args.map(identify);
+  return order.map(({ expression, direction, nulls }) => {
+    const argument = identities.indexOf(identify(expression));
+    if (argument < 0 && call.distinct === true)
+      throw new PlanningError(
+        "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
+        "42P10",
+      );
+    return {
+      typed: lower(expression),
+      argument,
+      direction,
+      nulls: nulls ?? (direction === "desc" ? "first" : "last"),
+    };
+  });
+}
+
 /** The shared front end preserves ARRAY_AGG as its legacy JSON adapter. Recover
  * the original typed aggregate here, without changing the shipped parser/engine. */
 function arrayAggregate(expression: Expression): Extract<Expression, { kind: "call" }> | null {
@@ -424,6 +458,7 @@ function arrayDraft(
   call: Extract<Expression, { kind: "call" }>,
   scope: Scope,
   builder: PlanBuilder,
+  identify: (value: Expression) => string,
 ): AggregateDraft {
   const wrapped = call.arguments[0],
     arg = wrapped?.kind === "call" ? wrapped.arguments[0] : undefined;
@@ -442,12 +477,12 @@ function arrayDraft(
     ...(filter
       ? { filter: asBool(lowerExpression(filter, scope, builder.state), builder.state) }
       : {}),
-    orderBy: (call.aggregateOrderBy ?? []).map((k) => ({
-      typed: settle(lowerExpression(k.expression, scope, builder.state), builder.parameters),
-      argument: encodeQueryIdentity(arg) === encodeQueryIdentity(k.expression) ? 0 : -1,
-      direction: k.direction,
-      nulls: k.nulls ?? (k.direction === "desc" ? ("first" as const) : ("last" as const)),
-    })),
+    orderBy: aggregateOrder(
+      call,
+      [arg],
+      (key) => settle(lowerExpression(key, scope, builder.state), builder.parameters),
+      identify,
+    ),
   };
 }
 
@@ -472,6 +507,8 @@ class Grouping {
   readonly #keyIdentities = new Map<string, number>();
   /** Source column positions of keys that are plain columns. */
   readonly #keyColumns = new Map<number, number>();
+  readonly #absentKeys: ReadonlyMap<string, Typed> | undefined;
+  readonly #absentColumns: ReadonlyMap<number, Typed> | undefined;
   readonly aggregates: AggregateDraft[] = [];
   readonly #aggregateIdentities = new Map<string, number>();
 
@@ -479,17 +516,47 @@ class Grouping {
     groupBy: readonly Expression[],
     readonly source: Scope,
     readonly builder: PlanBuilder,
+    readonly identify: (value: Expression) => string,
+    universe?: readonly Expression[],
   ) {
     for (const expression of groupBy) {
-      // The parsed node can look like its qualified input while denoting a coerced input.
-      const identity = encodeQueryIdentity(expression, mergedSides);
+      const identity = identify(expression);
       if (this.#keyIdentities.has(identity)) continue;
       const typed = settle(lowerExpression(expression, source, builder.state), builder.parameters);
       const position = this.keys.length;
       this.keys.push(typed);
       this.#keyIdentities.set(identity, position);
-      if (typed.expr.op === "column" && !this.#keyColumns.has(typed.expr.index))
+      if (
+        typed.expr.op === "column" &&
+        !unaryPlusSource(expression) &&
+        !this.#keyColumns.has(typed.expr.index)
+      )
         this.#keyColumns.set(typed.expr.index, position);
+    }
+    if (universe !== undefined) {
+      const absent = new Map<string, Typed>();
+      const columns = new Map<number, Typed>();
+      for (const expression of universe) {
+        const identity = identify(expression);
+        if (this.#keyIdentities.has(identity) || absent.has(identity)) continue;
+        const typed = settle(
+          lowerExpression(expression, source, builder.state),
+          builder.parameters,
+        );
+        const { nonNull: _nonNull, ...type } = pgTypesOf(typed);
+        void _nonNull;
+        const value = {
+          ...type,
+          expr: list(vary(nullLiteral(typed.expr.type), true), listed(typed.expr)),
+          nullable: true,
+          big: typed.big,
+        };
+        absent.set(identity, value);
+        if (typed.expr.op === "column" && !unaryPlusSource(expression))
+          columns.set(typed.expr.index, value);
+      }
+      this.#absentKeys = absent;
+      this.#absentColumns = columns;
     }
   }
 
@@ -553,18 +620,48 @@ class Grouping {
                 resolved.expr.op === "column"
                   ? this.#keyColumns.get(resolved.expr.index)
                   : undefined;
-              if (key === undefined)
-                throw new PlanningError(
-                  `column "${qualifier}" must appear in the GROUP BY clause or be used in an aggregate function`,
-                  "42803",
-                );
-              return this.#keyColumn(key);
+              if (key !== undefined) return this.#keyColumn(key);
+              if (resolved.expr.op === "column") {
+                const absent = this.#absentColumns?.get(resolved.expr.index);
+                if (absent !== undefined) return absent;
+              }
+              throw new PlanningError(
+                `column "${qualifier}" must appear in the GROUP BY clause or be used in an aggregate function`,
+                "42803",
+              );
             },
           }),
       match: (expression) => {
-        const identity = encodeQueryIdentity(expression, mergedSides);
-        const key = this.#keyIdentities.get(identity);
-        if (key !== undefined) return this.#keyColumn(key);
+        if (
+          this.#absentKeys !== undefined &&
+          expression.kind === "call" &&
+          expression.name === "GROUPING"
+        ) {
+          if (expression.arguments.length === 0)
+            throw new PlanningError("GROUPING requires at least one grouping column", "42601");
+          if (expression.arguments.length > 31)
+            throw new PlanningError("GROUPING must have fewer than 32 arguments", "54023");
+          let mask = 0;
+          for (const arg of expression.arguments) {
+            const key = this.identify(arg);
+            const present = this.#keyIdentities.has(key);
+            if (!present && !this.#absentKeys.has(key))
+              throw new PlanningError(
+                "arguments to GROUPING must be grouping expressions of the associated query level",
+                "42803",
+              );
+            mask = mask * 2 + (present ? 0 : 1);
+          }
+          // The mask belongs to the set, including the one () group with no input rows.
+          return lowerExpression({ kind: "literal", value: mask }, this.source, this.builder.state);
+        }
+        if (this.#keyIdentities.size > 0 || this.#absentKeys?.size) {
+          const identity = this.identify(expression);
+          const key = this.#keyIdentities.get(identity);
+          if (key !== undefined) return this.#keyColumn(key);
+          const absent = this.#absentKeys?.get(identity);
+          if (absent !== undefined) return absent;
+        }
         if (mergedSides(expression) !== undefined) {
           // Resolve the merge against its inputs, then require only the Vars it actually reads.
           const read = lowerExpression(expression, this.source, this.builder.state);
@@ -578,16 +675,18 @@ class Grouping {
         }
         const array = arrayAggregate(expression);
         if (!isAggregateCall(expression) && array === null) return undefined;
+        const identity = this.identify(expression);
         let position = this.#aggregateIdentities.get(identity);
         if (position === undefined) {
           position = this.aggregates.length;
           this.aggregates.push(
             array
-              ? arrayDraft(array, this.source, this.builder)
+              ? arrayDraft(array, this.source, this.builder, this.identify)
               : aggregateDraft(
                   expression as Extract<Expression, { kind: "call" }>,
                   this.source,
                   this.builder,
+                  this.identify,
                 ),
           );
           this.#aggregateIdentities.set(identity, position);
@@ -602,12 +701,15 @@ class Grouping {
         if (resolved === undefined) return undefined;
         const key =
           resolved.expr.op === "column" ? this.#keyColumns.get(resolved.expr.index) : undefined;
-        if (key === undefined)
-          throw new PlanningError(
-            `column "${reference}" must appear in the GROUP BY clause or be used in an aggregate function`,
-            "42803",
-          );
-        return this.#keyColumn(key);
+        if (key !== undefined) return this.#keyColumn(key);
+        if (resolved.expr.op === "column") {
+          const absent = this.#absentColumns?.get(resolved.expr.index);
+          if (absent !== undefined) return absent;
+        }
+        throw new PlanningError(
+          `column "${reference}" must appear in the GROUP BY clause or be used in an aggregate function`,
+          "42803",
+        );
       },
     };
   }
@@ -644,32 +746,14 @@ class Grouping {
         distinct: draft.distinct,
         filter: draft.filter ? argumentColumn(draft.filter) : null,
         ...(draft.json ? { json: draft.json } : {}),
-        orderBy: draft.orderBy.map((order): SortKey => {
-          const index =
-            order.argument !== undefined && order.argument >= 0
-              ? order.argument
-              : draft.fn === "array_agg" || draft.fn === "string_agg"
-                ? draft.args.findIndex((a) => sameExpression(a.expr, order.typed.expr))
-                : -1;
-          if (
-            draft.distinct &&
-            (draft.fn === "array_agg" || draft.fn === "string_agg") &&
-            index < 0
-          )
-            throw new PlanningError(
-              "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list",
-              "42P10",
-            );
-          return {
-            expr:
-              index >= 0
-                ? (args[index] ?? argumentColumn(filteredArgument(order.typed, draft.filter)))
-                : argumentColumn(filteredArgument(order.typed, draft.filter)),
-            direction: order.direction,
-            nulls: order.nulls,
-            collation: null,
-          };
-        }),
+        orderBy: draft.orderBy.map((order): SortKey => ({
+          expr:
+            args[order.argument ?? -1] ??
+            argumentColumn(filteredArgument(order.typed, draft.filter)),
+          direction: order.direction,
+          nulls: order.nulls,
+          collation: null,
+        })),
         type: draft.type,
       };
     });
@@ -772,15 +856,34 @@ export function lowerBlock(
     lowerBlock,
   });
   const source = from.scope;
-  const select = expandWildcards(block.select, from);
+  let identify: ((value: Expression) => string) | undefined;
+  const identity = (value: Expression) => (identify ??= expressionIdentity(source, state))(value);
+  let select = expandWildcards(block.select, from);
+  const first = select[0]?.expression;
+  const universe =
+    first?.kind === "call" && rewriteSource(first) === 8 /* grouping projection */
+      ? first.arguments.slice(1)
+      : undefined;
+  if (universe !== undefined) {
+    select = select.map((item) => {
+      const projection = item.expression as Extract<Expression, { kind: "call" }>;
+      const [expression] = projection.arguments as [Expression, ...Expression[]];
+      const rewritten = { ...item, expression };
+      copyJsonCall(item, rewritten);
+      return rewritten;
+    });
+  }
   const conjuncts = block.predicates.map((predicate) =>
     asBool(lowerPredicate(predicate, source, state), state),
   );
   const grouped =
+    universe !== undefined ||
     block.groupBy.length > 0 ||
     select.some((item) => hasAggregateCall(item.expression)) ||
     block.having.length > 0;
-  const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
+  const grouping = grouped
+    ? new Grouping(block.groupBy, source, builder, identity, universe)
+    : null;
   const outputScope = grouping?.scope() ?? source;
   const having = block.having.map((predicate) =>
     asBool(lowerPredicate(predicate, outputScope, state), state),
@@ -819,10 +922,8 @@ export function lowerBlock(
         builder.parameters,
       ) as Collated;
       collation = typed.collation ?? null;
-      const identity = encodeQueryIdentity(expression);
-      const existing = select.findIndex(
-        (item) => encodeQueryIdentity(item.expression) === identity,
-      );
+      const orderIdentity = identity(expression);
+      const existing = select.findIndex((item) => identity(item.expression) === orderIdentity);
       if (existing !== -1) position = existing;
       else {
         position = items.length + hidden.length;

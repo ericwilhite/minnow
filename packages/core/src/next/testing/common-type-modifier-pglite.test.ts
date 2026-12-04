@@ -40,6 +40,8 @@ import { expect, it, vi } from "vitest";
 import {
   COMMON_TYPE_MODIFIER_REACH,
   COMMON_TYPE_MODIFIER_TREE_REACH,
+  EMPTY_GROUPING_SET_REACH,
+  MERGE_EXPRESSION_IDENTITY_REACH,
   createReach,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
@@ -386,6 +388,15 @@ const codeOf = (error: unknown) => {
     : `no SQLSTATE: ${(error as { name?: string }).name ?? ""} ${String((error as { message?: unknown }).message)}`;
 };
 
+/** A SQL refusal of a statement PostgreSQL accepted is a property failure, not an oracle crash. */
+function accepted(client: ProtocolClient, sql: string) {
+  return client.query(sql).catch((error: unknown) => {
+    const code = codeOf(error);
+    if (!/^[0-9A-Z]{5}$/u.test(code)) throw error;
+    return expect.fail(`${sql}: PostgreSQL accepted the query; next/ refused ${code}`);
+  });
+}
+
 /** Reuse one PGlite per seed, with no user catalog objects or SQL preparations between draws. */
 async function emptied(pg: PGlite): Promise<PGlite> {
   await pg.exec("DROP SCHEMA IF EXISTS s CASCADE; CREATE SCHEMA s; SET search_path = s");
@@ -452,10 +463,10 @@ async function comparePair(
   try {
     for (const sql of ctas ? [...setupSql, `CREATE TABLE w AS ${query}`] : setupSql) {
       await pg.exec(sql);
-      await db.client.query(sql);
+      await accepted(db.client, sql);
     }
     const want = await pg.query<{ xx: string; yy: string }>(read);
-    const got = await db.client.query(read);
+    const got = await accepted(db.client, read);
     expect(
       got.rows().map((row) => row.slice(2)),
       query,
@@ -596,15 +607,26 @@ async function minnow(c: Case, timing: (typeof TIMINGS)[number]): Promise<Outcom
 
 /** PostgreSQL's outcome as next/ declares it (divergences.ts), each mapped narrowly. */
 function expected(c: Case, pg: Outcome, analysed: string | null): Outcome {
+  if (!pg.ok) {
+    // This form deliberately exercises Minnow's earlier refusal of an unsupported char
+    // comparison. PostgreSQL can compare the join columns but rejects its inconsistent $1.
+    if (c.form === "$1 typed by a comparison" && pg.code === "42P08")
+      return { ok: false, code: "0A000" };
+    return pg;
+  }
   // CHAR_BESIDE_A_VALUE_IS_REFUSED: an untyped value beside char(n), or a typed one after it
   // (select_common_type keeps the first of two string types: bpchar).
   const untypedValue = c.beside === "$1" || c.beside === "literal";
   if (c.column === "CHAR(3)" && (untypedValue || (c.beside !== "NULL" && analysed === "bpchar")))
     return { ok: false, code: "0A000" };
-  // char(3) merged with char(5) or text: bpchar (#87 r14 review P1-C), refused on any read.
-  if (c.column === "CHAR(3)" && c.join !== "none" && c.joined !== "same")
+  // WITH NO DATA does not execute the FULL join. If PostgreSQL's target was typed as text
+  // (for example a CASE with a text ELSE), creating the column requires no bpchar comparison.
+  const textWithoutJoin =
+    c.wrapper === NO_DATA &&
+    (c.join === "FULL USING" || c.join === "NATURAL FULL") &&
+    pg.type === "text";
+  if (c.column === "CHAR(3)" && c.join !== "none" && c.joined !== "same" && !textWithoutJoin)
     return { ok: false, code: "0A000" };
-  if (!pg.ok) return pg;
   // A merged column with a bare varchar side is unlisted (lead's #87 r15 ruling 6; the r15
   // review's P2-1): created or viewed, any form over it is refused, whatever PostgreSQL types it.
   if (c.joined === "bare varchar" && c.join !== "none" && c.wrapper !== "query")
@@ -801,6 +823,241 @@ for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
     }
     reach.assertReached();
   });
+
+for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
+  it(`uses resolved merge identity for grouping and stored aggregate order (seed ${String(seed)})`, async () => {
+    const reach = createReach("resolved merge identity", MERGE_EXPRESSION_IDENTITY_REACH);
+    const oracle = new PGlite();
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          mergedPairArb,
+          async ({ qualifiedFirst, integerOnRight, scale, ctas, form }) => {
+            reach.beginHistory();
+            const pg = await emptied(oracle);
+            const db = await setup();
+            const int = integerOnRight ? "r" : "l";
+            const dec = integerOnRight ? "l" : "r";
+            const from = "FROM l JOIN r USING (k)";
+            const [a, b] = qualifiedFirst ? ["l.k", "k"] : ["k", "l.k"];
+            const having = form === "GROUP BY" || form === "DISTINCT";
+            const same = integerOnRight;
+            const grouping = having
+              ? `SELECT count(*)::int AS x ${from} GROUP BY ${b}/2 HAVING ${a}/2 > 0 ORDER BY x`
+              : `SELECT (${a}/2)::text AS x ${from} GROUP BY ${b}/2 ORDER BY x`;
+            const compareRows = async (sql: string, refusal?: string) => {
+              const want = await pg.query<{ x: unknown }>(sql).then(
+                ({ rows }) => rows.map(({ x }) => x),
+                (error: unknown) => {
+                  if (!refusal || (error as { code?: string }).code !== refusal) throw error;
+                  return refusal;
+                },
+              );
+              if (typeof want === "string") {
+                await expect(db.client.query(sql), sql).rejects.toMatchObject({ sqlState: want });
+              } else {
+                expect(
+                  (await accepted(db.client, sql)).rows().map((row) => row[0]),
+                  sql,
+                ).toEqual(want);
+              }
+            };
+            const execute = async (sql: string) => {
+              await pg.exec(sql);
+              await accepted(db.client, sql);
+            };
+            try {
+              for (const sql of [
+                `CREATE TABLE ${int} (k int, id int)`,
+                `CREATE TABLE ${dec} (k numeric)`,
+                `INSERT INTO ${int} VALUES (2,1),(3,2)`,
+                `INSERT INTO ${dec} VALUES (2.00),(3.${"0".repeat(scale)})`,
+              ])
+                await execute(sql);
+              await compareRows(grouping, "42803");
+              reach.reach(
+                `compound ${having ? "HAVING" : "projection"}, ${same ? "same" : "different"} Var`,
+              );
+              reach.reach(qualifiedFirst ? "qualified before merged" : "merged before qualified");
+              reach.reach(integerOnRight ? "uncoerced left" : "uncoerced right");
+              await compareRows(
+                `SELECT GROUPING(${a}/2) AS x ${from} GROUP BY ROLLUP (${b}/2) ORDER BY x`,
+                "42803",
+              );
+              reach.reach(`ROLLUP, ${same ? "same" : "different"} Var`);
+
+              // The qualified integer divisions tie (both are '1'); sorting by the merged value
+              // instead would put '1.5…' first even though the id explicitly breaks the tie.
+              const order = `ORDER BY (${int}.k/2)::text DESC, id`;
+              const fn = having ? "array_agg" : "string_agg";
+              const agg = having
+                ? `array_agg((k/2)::text ${order})`
+                : `string_agg((k/2)::text, ',' ${order})`;
+              const pattern = having ? "{1.5%" : "1.5%";
+              const select = `SELECT CASE WHEN s LIKE '${pattern}' THEN 2 ELSE 1 END AS x FROM (SELECT ${agg}::text AS s ${from}) q`;
+              if (ctas) await execute(`CREATE TABLE w AS ${select}`);
+              else {
+                await execute("CREATE TABLE w (x int)");
+                await execute(`INSERT INTO w ${select}`);
+              }
+              await compareRows("SELECT x FROM w ORDER BY x");
+              reach.reach(`${fn} through ${ctas ? "CTAS" : "INSERT SELECT"}`);
+
+              const distinct = `SELECT array_agg(DISTINCT ${ctas ? "k::numeric" : "k"} ORDER BY ${qualifiedFirst ? int : dec}.k)::text AS x ${from}`;
+              await compareRows(distinct, "42P10");
+              reach.reach(
+                `DISTINCT aggregate orders by ${qualifiedFirst ? "a different" : "the same"} Var`,
+              );
+              if (ctas && !qualifiedFirst) reach.reach("DISTINCT aggregate with a no-op cast");
+            } finally {
+              await db.close();
+            }
+          },
+        ),
+        { seed, numRuns: 48 },
+      );
+      reach.assertReached();
+    } finally {
+      await oracle.close();
+    }
+  });
+
+const emptySources = (["empty table", "empty join", "filter to empty"] as const).flatMap((input) =>
+  [false, true].map((merged) => ({ input, merged })),
+);
+
+for (const seed of seedsFor("next-common-type-modifier", [0xc0de1, 0xc0de2]))
+  it(`projects the empty grouping set without member rows (seed ${String(seed)})`, async () => {
+    const reach = createReach("empty grouping sets", EMPTY_GROUPING_SET_REACH);
+    const oracle = new PGlite();
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.shuffledSubarray(emptySources, {
+            minLength: emptySources.length,
+            maxLength: emptySources.length,
+          }),
+          fc.integer({ min: 2, max: 20 }),
+          fc.integer({ min: 1, max: 100 }),
+          async (sources, divisor, fallback) => {
+            reach.beginHistory();
+            for (const { input, merged } of sources) {
+              const pg = await emptied(oracle);
+              const db = await setup();
+              try {
+                const join = merged || input === "empty join";
+                const other = merged ? "k" : "j";
+                const sqls = ["CREATE TABLE l(k int)"];
+                if (input !== "empty table") sqls.push(`INSERT INTO l VALUES (${String(divisor)})`);
+                if (join) {
+                  sqls.push(`CREATE TABLE r(${other} int)`);
+                  sqls.push(
+                    `INSERT INTO r VALUES (${String(input === "empty join" ? divisor + 1 : divisor)})`,
+                  );
+                }
+                for (const sql of sqls) {
+                  await pg.exec(sql);
+                  await accepted(db.client, sql);
+                }
+                const from = `FROM l${merged ? " JOIN r USING (k)" : join ? " JOIN r ON l.k = r.j" : ""}${input === "filter to empty" ? " WHERE k < 0" : ""}`;
+                for (const form of ["ROLLUP", "CUBE", "GROUPING SETS"]) {
+                  for (const project of ["k", "l.k"]) {
+                    for (const grouped of ["k", "l.k"]) {
+                      // A projected bare column also goes through the scope's column lookup.
+                      const suffix = form === "CUBE" ? "" : `/${String(divisor)}`;
+                      const value = `${project}${suffix}`;
+                      const key = `${grouped}${suffix}`;
+                      const sets = form === "GROUPING SETS" ? `((${key}), ())` : `(${key})`;
+                      // No user aggregate forces the group. The () set itself makes one row,
+                      // and a scalar expression over an absent key sees a typed NULL there.
+                      const sql = `SELECT GROUPING(${value}) AS mask, ${value} AS dropped, COALESCE(${value}, ${String(fallback)}) AS label ${from} GROUP BY ${form} ${sets}`;
+                      const { rows } = await pg.query<{
+                        mask: number;
+                        dropped: null;
+                        label: number;
+                      }>(sql);
+                      expect(rows, sql).toEqual([{ mask: 1, dropped: null, label: fallback }]);
+                      expect((await accepted(db.client, sql)).rows(), sql).toEqual(
+                        rows.map(({ mask, dropped, label }) => [mask, dropped, label]),
+                      );
+                    }
+                  }
+                  reach.reach(`${input}, ${merged ? "merged" : "plain"}, ${form}`);
+                }
+              } finally {
+                await db.close();
+              }
+            }
+          },
+        ),
+        { seed, numRuns: 3 },
+      );
+      reach.assertReached();
+    } finally {
+      await oracle.close();
+    }
+  });
+
+it("MIN/MAX do not carry their argument's typmod into a table or view", async () => {
+  const oracle = new PGlite();
+  const db = await setup();
+  try {
+    for (const [type, input, values] of [
+      ["numeric(12,2)", "(3.00),(7.50),(NULL)", ["1.005", "123456789012345.678"]],
+      ["varchar(5)", "(NULL)", ["'ab'", "'abcdefgh'"]],
+      ["char(3)", "(NULL)", ["'ab'", "'abcdefgh'"]],
+    ] as const) {
+      for (const sql of [`CREATE TABLE t (v ${type})`, `INSERT INTO t VALUES ${input}`]) {
+        await oracle.exec(sql);
+        await accepted(db.client, sql);
+      }
+      for (const fn of ["min", "max"]) {
+        for (const wrapper of [CTAS, NO_DATA, "view"]) {
+          const view = wrapper === "view";
+          const relation = view ? "VIEW" : "TABLE";
+          const sql = `CREATE ${relation} w AS SELECT ${fn}(v) AS x FROM t${wrapper === NO_DATA ? " WITH NO DATA" : ""}`;
+          await oracle.exec(sql);
+          const {
+            rows: [created],
+          } = await oracle.query<{ type: string }>(
+            "SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = 'w'::regclass AND attnum = 1",
+          );
+          if (type === "char(3)") {
+            expect(created?.type, sql).toBe("bpchar");
+            await expect(db.client.query(sql), sql).rejects.toMatchObject({ sqlState: "0A000" });
+            await expect(db.client.query("SELECT * FROM w"), sql).rejects.toMatchObject({
+              sqlState: "42P01",
+            });
+          } else {
+            await accepted(db.client, sql);
+            if (!view) {
+              for (const value of values) {
+                const insert = `INSERT INTO w VALUES (${value})`;
+                await oracle.exec(insert);
+                await accepted(db.client, insert);
+              }
+            }
+            const read = "SELECT x, x::text AS value FROM w ORDER BY x NULLS LAST";
+            const got = await accepted(db.client, read);
+            const { rows } = await oracle.query<{ value: string | null }>(read);
+            expect(got.columns[0]?.sqlType, sql).toBe(created?.type);
+            expect(
+              got.rows().map((row) => row[1]),
+              sql,
+            ).toEqual(rows.map(({ value }) => value));
+            await accepted(db.client, `DROP ${relation} w`);
+          }
+          await oracle.exec(`DROP ${relation} w`);
+        }
+      }
+      await oracle.exec("DROP TABLE t");
+      await accepted(db.client, "DROP TABLE t");
+    }
+  } finally {
+    await db.close();
+    await oracle.close();
+  }
+});
 
 // ---- Expression trees (#87 r12 ruling 3) ----
 //

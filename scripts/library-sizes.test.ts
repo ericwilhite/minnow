@@ -59,9 +59,11 @@ describe("compressed download budgets", () => {
     // Raise once by 256; only engine/query.js, optimizer.js and json-call-sources.js grow.
     // #87 r15 on main e84e25aa: 574,991 combined gzip bytes (15 over). Raise once by 256;
     // the same three front-end modules grow (the merged USING column's mark and its reads).
+    // #87 r18: 575,264 combined gzip bytes (32 over). Allow 256 bytes above the measurement;
+    // the shared parser carries the native grouping projection. The client stays unchanged.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(561.75 * 1024);
+    ).toBeLessThanOrEqual(575_520);
   });
 });

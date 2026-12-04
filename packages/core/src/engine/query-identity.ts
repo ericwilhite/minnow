@@ -7,7 +7,11 @@ import { dateMilliseconds, timestampLiteralSources } from "../date-value.js";
 
 /** Type-tagged, length-delimited structural identity. Unlike JSON, it preserves Date vs string,
  * -0, non-finite numbers, and undefined fields, so deduplication cannot merge distinct plans. */
-export function encodeQueryIdentity(value: unknown, metadata?: (node: object) => unknown): string {
+export function encodeQueryIdentity(
+  value: unknown,
+  metadata?: (node: object) => unknown,
+  resolve?: (node: object) => string | undefined,
+): string {
   const ancestors = new Set<object>();
   function encode(value: unknown): string {
     if (value === null) return "z";
@@ -27,6 +31,8 @@ export function encodeQueryIdentity(value: unknown, metadata?: (node: object) =>
     if (typeof value !== "object") {
       throw new TypeError(`Unsupported query identity value: ${typeof value}`);
     }
+    const resolved = resolve?.(value);
+    if (resolved !== undefined) return `r${encode(resolved)}`;
     if (ancestors.has(value)) throw new TypeError("Query identity contains a cycle");
     ancestors.add(value);
     let encoded: string;
