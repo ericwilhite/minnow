@@ -16,7 +16,7 @@ import { NON_STRICT_FUNCTIONS, VOLATILE_FUNCTIONS, sqlTypeOf } from "../ir/funct
 import type { Collation, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { CompiledQuery, Expression, PredicateOperator } from "../../plan/model.js";
-import { isAggregateCall } from "../../engine/query.js";
+import { isAggregateCall, isUnaryMinus } from "../../engine/query.js";
 import { intervalArithmeticSource } from "../../engine/interval-arithmetic-sources.js";
 import {
   intervalDomainParts,
@@ -284,15 +284,7 @@ function signedNumberLiteral(expression: Expression): Typed | null {
   let operand = expression,
     negative = false,
     prefix = false;
-  while (
-    operand.kind === "binary" &&
-    operand.operator === "*" &&
-    operand.left.kind === "literal" &&
-    operand.left.value === -1 &&
-    operand.left.decimal !== true &&
-    operand.left.exactText === undefined &&
-    operand.left.internalSqlValue !== true
-  ) {
+  while (operand.kind === "binary" && isUnaryMinus(operand)) {
     prefix = true;
     negative = !negative;
     operand = operand.right;
@@ -1245,6 +1237,10 @@ export function lowerExpression(
     case "literal":
       return lowerLiteral(expression);
     case "parameter": {
+      // PostgreSQL refuses a placeholder the context has none of (a DEFAULT) before it resolves
+      // the operator around it: `DEFAULT -$1` is 42P02, not 42725.
+      if (expression.index >= state.parameters.count)
+        throw new PlanningError(`There is no parameter $${String(expression.index + 1)}`, "42P02");
       const fixed = state.parameters.type(expression.index);
       if (fixed === null)
         return {
@@ -1288,6 +1284,10 @@ export function lowerExpression(
     case "binary": {
       const signed = signedNumberLiteral(expression);
       if (signed !== null) return signed;
+      // PostgreSQL's prefix `-` keeps its operand's type (`-c` of a smallint is a smallint, and
+      // 22003 for -32768), where -1 * c would be an integer.
+      if (isUnaryMinus(expression))
+        return callFunction("neg", [lowerExpression(expression.right, scope, state)], state);
       const left = lowerExpression(expression.left, scope, state);
       const right = lowerExpression(expression.right, scope, state);
       if (expression.operator === "||") {

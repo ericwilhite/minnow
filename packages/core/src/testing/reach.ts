@@ -14526,3 +14526,24 @@ export const ROLLBACK_AT_AWAIT_REACH = [
   "delete statement rolled back at its row read",
   "the transaction committed after a statement rollback",
 ] as const;
+
+/** next/'s prefix minus, casts and trailing-point constants against PostgreSQL, per statement
+ * context (next/testing/minus-and-point-pglite.test.ts). */
+export const NEXT_MINUS_POINT_REACH = [
+  "column operand",
+  "window operand",
+  "untyped operand",
+  "constant operand",
+  "trailing point",
+  "cast before minus",
+  "select context",
+  "beside a window",
+  "subquery context",
+  "cte context",
+  "parameter context",
+  "refused 42725",
+  "overflow 22003",
+  "smallint kept",
+  "real kept",
+  "numeric result",
+] as const;

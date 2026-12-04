@@ -1921,7 +1921,9 @@ describe("numeric literals", () => {
     expect(value("SELECT 1_000_000 AS v")).toBe(1_000_000);
     expect(value("SELECT 1_0.5_5 AS v")).toBe(10.55);
     expect(value("SELECT 0xFF_FF AS v")).toBe(65_535);
-    for (const bad of ["0xZZ", "1__0", "1_", "0b2", "0o8"]) {
+    // 0.x keeps refusing a trailing point after digit separators (next/ reads `1_000.` as
+    // PostgreSQL does, 1000).
+    for (const bad of ["0xZZ", "1__0", "1_", "0b2", "0o8", "1_000."]) {
       expect(() => compileQuery(`SELECT ${bad} AS v`)).toThrow();
     }
   });

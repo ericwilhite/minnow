@@ -856,7 +856,7 @@ async function runMatrix(
     }
     const override = postgresOverrides.get(feature.id);
     if (classification(feature) !== "compatible") {
-      const probeFailures = await verifyBehavior(feature, undefined);
+      const probeFailures = await verifyBehavior(feature, pglite);
       if (probeFailures.length === 0) nonportableReadsAccepted++;
       continue;
     }

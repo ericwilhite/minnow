@@ -61,6 +61,7 @@ const expectedFeatureIds = [
   "transaction.session-settings",
   "transaction.show-setting",
   "expression.arithmetic",
+  "expression.cast-postfix",
   "expression.round",
   "select.repeated-output-name",
   "parameter.positional",
@@ -119,12 +120,12 @@ describe("browser SQL feature behavior probes", () => {
   it("keeps the independently authored feature and step populations fixed", () => {
     expect(featureBehaviorProbes.map(({ featureId }) => featureId)).toEqual(expectedFeatureIds);
     expect(new Set(expectedFeatureIds).size).toBe(expectedFeatureIds.length);
-    expect(featureBehaviorProbes.reduce((total, probe) => total + probe.steps.length, 0)).toBe(167);
+    expect(featureBehaviorProbes.reduce((total, probe) => total + probe.steps.length, 0)).toBe(169);
     expect(
       featureBehaviorProbes
         .flatMap(({ steps }) => steps)
         .filter((step) => step.kind === "query" && step.compareWithPglite === true),
-    ).toHaveLength(2);
+    ).toHaveLength(3);
     expect(
       featureBehaviorProbes.flatMap(({ featureId, steps }) =>
         steps.flatMap((step) =>
