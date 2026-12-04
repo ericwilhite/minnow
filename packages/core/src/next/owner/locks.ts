@@ -305,28 +305,35 @@ const tableIdOf = (resolved: readonly Resolved[] | null): number | null => {
 /** The parser's source for a SELECT without FROM. */
 const DUAL = "(dual)";
 
-/** The relations a parsed query reads (FROM, JOIN, subqueries), in the order they appear. */
-function querySources(node: unknown, into: string[], depth = 0): void {
-  if (depth > 64 || node === null || typeof node !== "object") return;
-  if (Array.isArray(node)) {
-    for (const item of node) querySources(item, into, depth + 1);
-    return;
+/**
+ * The relations a parsed query reads (FROM, JOIN, subqueries), in the order they appear, at any
+ * depth: every one takes part in ordering (#69 r18 review P1-2: a walk that stopped at depth 65
+ * dropped a trigger body's source behind 64 nested ORs). Iterative, so no depth meets the stack.
+ */
+function querySources(root: unknown, into: string[]): void {
+  const pending = [root];
+  while (pending.length > 0) {
+    const node = pending.pop();
+    if (node === null || typeof node !== "object") continue;
+    const record = node as Record<string, unknown>;
+    const table = record.table;
+    // The parser's `(dual)` (a SELECT without FROM) is no relation: PostgreSQL looks nothing up
+    // for it, and a later real source is still locked (#69 r7 review P1 3: taken as a missing
+    // relation, it ended the walk, so a competing CREATE OR REPLACE VIEW replaced the holder's view).
+    if (
+      typeof table === "string" &&
+      typeof record.alias === "string" &&
+      record.derived === undefined &&
+      table !== DUAL
+    )
+      into.push(table);
+    // LIFO in reverse property order preserves the arrival walk's order without truncating it.
+    const entries = Object.entries(record);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, value] = entries[i] ?? [];
+      if (key !== "table" && value !== null && typeof value === "object") pending.push(value);
+    }
   }
-  const record = node as Record<string, unknown>;
-  const table = record.table;
-  // The parser's `(dual)` (a SELECT without FROM) is no relation: PostgreSQL looks nothing up for
-  // it, and a later real source is still locked (#69 r7 review P1 3: taken as a missing relation,
-  // it ended the walk, so a competing CREATE OR REPLACE VIEW replaced the holder's view).
-  if (
-    typeof table === "string" &&
-    typeof record.alias === "string" &&
-    record.derived === undefined &&
-    table !== DUAL
-  )
-    into.push(table);
-  for (const [key, value] of Object.entries(record))
-    if (key !== "table" && value !== null && typeof value === "object")
-      querySources(value, into, depth + 1);
 }
 
 const sourcesOf = (node: unknown): Array<Extract<LockStep, { kind: "relation" }>> => {
@@ -379,9 +386,10 @@ interface TextLocks {
  * each relation a text names (#69 r15 review P3: kept whole, the parses of 16 SELECTs of 4,096
  * characters of one-digit columns took 7.6 MB, about 115 bytes a character; what is derived from
  * them, under 0.1 MB). It is bounded by size too: a text is kept only when at most
- * `PARSE_KEPT_CHARS` long, and the kept texts total at most `PARSES_KEPT_CHARS`, about 1.1 MB for
- * texts each naming a thousand distinct relations, the densest measured (#69 r16 review P3;
- * engine/memory.mdx "Outside the budgets"; testing/holder-lock-work.test.ts).
+ * `PARSE_KEPT_CHARS` long, and the kept texts total at most `PARSES_KEPT_CHARS`, about 2 MB for
+ * texts each naming a few hundred distinct relations of one or two letters, the densest measured
+ * (1.9 MB on Node.js 22 and 24, 1.5 MB on 26; #69 r16–r19; engine/memory.mdx "Outside the
+ * budgets"; testing/holder-lock-work.test.ts).
  * A longer text, a bulk INSERT, is parsed again each time it is asked for (#69 r14 review P2: by
  * count alone, 128 INSERTs of 2,000 rows kept 237 MB outside the bound engine/memory.mdx
  * promises).
@@ -1375,19 +1383,19 @@ export function arrivalDecision(
     for (const key of [...shares, ...checks]) mine.shares.add(key);
     for (const key of firedRows) mine.rows.add(key);
     for (const key of firedKeys) mine.keys.add(key);
-    for (const { key, mode } of locks) {
+    for (const [i, { key, mode }] of locks.entries()) {
       mine.tables.set(key, mine.tables.get(key) === true || mode === "RowExclusive");
-      if (holder?.modes.get(key)?.some((held) => conflicts(mode, held)) === true) {
+      if (
+        holder?.modes.get(key)?.some((held) => conflicts(mode, held)) === true ||
+        queued.conflicts(key, mode)
+      ) {
         ranAtOnce = false;
         locked = true;
-        return wait();
-      }
-      // One PostgreSQL ran already changed the relation for it; one still waiting holds its
-      // place in the lock queue ahead of it.
-      if (queued.conflicts(key, mode)) {
-        ranAtOnce = false;
-        locked = true;
-        return wait();
+        if (i < resolved.length) return wait();
+        // A fired action takes this lock while executing. Finish resolving the statement's own
+        // relations: unless that resolution also waits, an analysis error is its answer now.
+        rowWait = true;
+        continue;
       }
       if (queued.ranAltered(key)) pending = true;
       if (queued.heldAltered(key)) held = true;

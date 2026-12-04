@@ -14460,6 +14460,26 @@ export const PLAN_STALE_WAIT_ARMS_REACH = [
 ] as const;
 
 /**
+ * #69 r19 (the r18 review's P1-1, P1-2 and P1-3): `analysisHistory`, in plan-stale-wait PGlite
+ * part 2, where a statement's analysis and its execution need different locks, and trigger reads
+ * nested past r18's walk cutoff. Generated histories only, each state at least three times a seed.
+ */
+export const PLAN_STALE_WAIT_ANALYSIS_REACH = [
+  // #69 r18 review P1-1: an INSERT's own analysis error beside a lock only its trigger needs, and
+  // the controls (its own target locked; a valid INSERT waiting for its trigger's lock).
+  "a planning error reached before a fired action would block",
+  "an INSERT whose target A holds waits, then is served on the column A added",
+  "a valid INSERT waits for its trigger's lock, then is served",
+  // #69 r18 review P1-2: a trigger read nested past r18's walk cutoff, both endings.
+  "a trigger read nested past the old walk cutoff, behind a waiting write, committed",
+  "a trigger read nested past the old walk cutoff, behind a waiting write, rolled back",
+  // #69 r18 review P1-3: a prepared write whose shape is stale, queued behind a cancelled DDL.
+  "a prepared write whose last analysis blocker was cancelled, refused at once",
+  "a prepared write still blocked after a cancellation, served on the shape A restored",
+  "a prepared write still blocked after a cancellation, refused after A",
+] as const;
+
+/**
  * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
  * waits for its rows, with a request queued behind it.
  */

@@ -1713,11 +1713,13 @@ class Connection {
   #columnsFor(
     request: Request,
     columns: readonly WireColumnMeta[],
-    catalogVersion: number,
+    /** Null for a statement planned on its turn: it has no plan whose columns a client knows. */
+    catalogVersion: number | null,
   ): readonly WireColumnMeta[] | null {
     if (
       request.t === "statement" &&
       request.prepared !== null &&
+      catalogVersion !== null &&
       request.knownColumnsVersion === catalogVersion
     )
       return null;
@@ -1820,7 +1822,7 @@ class Connection {
       for (const frame of pending) for (const buffer of frame.transfer) transfer.push(buffer);
       const columns = columnsSent
         ? null
-        : this.#columnsFor(request, columnsOf(), planned?.catalogVersion ?? -1);
+        : this.#columnsFor(request, columnsOf(), planned?.catalogVersion ?? null);
       columnsSent = true;
       this.post(
         {
@@ -1955,7 +1957,7 @@ class Connection {
         seq: request.seq,
         columns: columnsSent
           ? null
-          : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? -1),
+          : this.#columnsFor(request, columnsMeta, planned?.catalogVersion ?? null),
         frames: frames.map((frame) => frame.payload),
         ...this.#frameReturns(request, frames),
         summary: this.#summary(outcome, session, closedEarly),

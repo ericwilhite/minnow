@@ -103,6 +103,13 @@ export interface Change {
   readonly stallable?: true;
   /** Drawn by plan-stale-wait-serial only (its histories add what the PGlite schedule cannot). */
   readonly serialOnly?: true;
+  /**
+   * Committed (on both) after the waiters prepared and before A's transaction: a prepared
+   * statement's shape is then stale before it is first executed (#69 r18 review P1-3).
+   */
+  readonly afterPrepare?: readonly string[];
+  /** Drawn by `analysisHistory` only (its waiters and `after` are fixed by its shape). */
+  readonly analysisOnly?: true;
 }
 export const same = (...sql: string[]) => ({ minnow: sql, postgres: sql });
 
@@ -134,6 +141,16 @@ const READER_BODIES = [
     "trj",
     "UPDATE audit SET n = n + 1 WHERE id = 1 AND EXISTS (SELECT 1 FROM t JOIN audit a2 ON a2.id = t.id WHERE t.id = 1 AND t.v = 'b')",
   ],
+  // tre's predicate inside n left-nested `(… OR id < 0)`, its read of t at the deep end (#69 r18
+  // review P1-2): the same rows, only deeper. t's node is at depth n + 6 of the lock walk, which
+  // r18 cut at 64, so it kept n = 58 and lost the read from n = 59.
+  ...([58, 59, 64] as const).map(
+    (n) =>
+      [
+        `tr${String(n)}`,
+        `UPDATE audit SET n = n + 1 WHERE ${"(".repeat(n)}id = 1 AND EXISTS (SELECT 1 FROM t WHERE id = 1 AND v = 'b')${" OR id < 0)".repeat(n)}`,
+      ] as const,
+  ),
 ] as const;
 const READERS = {
   minnow: READER_BODIES.flatMap(([table, body]) => [
@@ -145,6 +162,25 @@ const READERS = {
     `CREATE OR REPLACE FUNCTION ${table}_read() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$`,
     `CREATE TRIGGER ${table}_read AFTER INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION ${table}_read()`,
   ]),
+};
+
+/**
+ * trv, whose AFTER INSERT trigger counts audit up while t has row 1: an INSERT into trv reads t only
+ * when its trigger fires, after PostgreSQL resolved the INSERT's own target and columns (#69 r18
+ * review P1-1).
+ */
+const TRV_BODY =
+  "UPDATE audit SET n = n + 1 WHERE id = 1 AND EXISTS (SELECT 1 FROM t WHERE id = 1)";
+const TRV = {
+  minnow: [
+    "CREATE TABLE trv (id integer PRIMARY KEY)",
+    `CREATE TRIGGER trv_read AFTER INSERT ON trv FOR EACH ROW BEGIN ${TRV_BODY}; END`,
+  ],
+  postgres: [
+    "CREATE TABLE trv (id integer PRIMARY KEY)",
+    `CREATE OR REPLACE FUNCTION trv_read() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${TRV_BODY}; RETURN NULL; END $$`,
+    "CREATE TRIGGER trv_read AFTER INSERT ON trv FOR EACH ROW EXECUTE FUNCTION trv_read()",
+  ],
 };
 
 /** The holder's change, while the waiters wait. */
@@ -463,6 +499,38 @@ export const CHANGES: Record<string, Change> = {
     locks: { t: ["AX"] },
     stallable: true,
   },
+  // A locks the table trv's trigger reads, or trv itself (#69 r18 review P1-1): an INSERT into trv
+  // whose own column is missing is 42703 at once beside the first, and waits for the second.
+  "alter t beside trv": {
+    ...same("ALTER TABLE t ADD COLUMN z integer"),
+    setup: TRV.minnow,
+    postgresSetup: TRV.postgres,
+    locks: { t: ["AX"] },
+    analysisOnly: true,
+  },
+  "alter trv": {
+    ...same("ALTER TABLE trv ADD COLUMN z integer"),
+    setup: TRV.minnow,
+    postgresSetup: TRV.postgres,
+    locks: { trv: ["AX"] },
+    analysisOnly: true,
+  },
+  // t gains q after a waiter prepared `RETURNING *` on it, so its shape is stale from the start;
+  // then A holds RowExclusive on t (a write of row 4), which a prepared INSERT does not conflict
+  // with, or Share (an index), which it does (#69 r18 review P1-3).
+  "update row 4, t reshaped": {
+    ...same("UPDATE t SET v = 'b' WHERE id = 4"),
+    afterPrepare: ["ALTER TABLE t ADD COLUMN q integer"],
+    locks: { t: ["RX"] },
+    analysisOnly: true,
+  },
+  "index t, t reshaped": {
+    ...same("CREATE INDEX t_q ON t (k)"),
+    afterPrepare: ["ALTER TABLE t ADD COLUMN q integer"],
+    locks: { t: ["S"] },
+    creates: ["t_q"],
+    analysisOnly: true,
+  },
 };
 export const TRIGGERED = new Set(["add trigger", "drop trigger"]);
 
@@ -561,7 +629,19 @@ export interface Waiter {
      */
     | "insert tre"
     | "insert tri"
-    | "insert trj";
+    | "insert trj"
+    /**
+     * tre's predicate nested in 58, 59 or 64 ORs (`READER_BODIES`; beside `analysisHistory`'s
+     * `Change.readers` only; #69 r18 review P1-2).
+     */
+    | "insert tr58"
+    | "insert tr59"
+    | "insert tr64"
+    /**
+     * An INSERT into trv, whose AFTER INSERT trigger reads t (`TRV`): with column c it names a
+     * column trv lacks unless A adds it (beside `analysisHistory` only; #69 r18 review P1-1).
+     */
+    | "insert trv";
   /** The non-key column it names: t's own v, or c (added or renamed by some changes). */
   readonly column: "v" | "c";
   readonly parameters: "none" | "key" | "key and value";
@@ -631,6 +711,11 @@ export const AFTER: Record<
     minnow: ["UPDATE audit SET n = n + 10 WHERE id = 1"],
     postgres: ["UPDATE audit SET n = n + 10 WHERE id = 1"],
   },
+  // A adds the column an INSERT into trv named and missed (#69 r18 review P1-1).
+  "add c to trv": same("ALTER TABLE trv ADD COLUMN c integer"),
+  // A drops t's q again, so a prepared statement's shape is the one it was prepared with (#69 r18
+  // review P1-3).
+  "restore t's shape": same("ALTER TABLE t DROP COLUMN q"),
 };
 
 /**
@@ -782,7 +867,9 @@ export const LOCK_CHANGES = new Set([
   "other table",
   "add trigger",
 ]);
-const drawn = Object.keys(CHANGES).filter((change) => CHANGES[change]?.serialOnly !== true);
+const drawn = Object.keys(CHANGES).filter(
+  (change) => CHANGES[change]?.serialOnly !== true && CHANGES[change]?.analysisOnly !== true,
+);
 /**
  * The row-lock holders (`Change.rowLock`) are drawn as one choice, a locking read of row 1 twice
  * as often as a trigger's or an action's write, so the random histories reach their waiters (#69
@@ -985,6 +1072,103 @@ export const grantedCreatorHistory: fc.Arbitrary<History> = fc
     waiters: [{ ...ddl(alter), cancel }, ddl("create index u", "c"), ddl("create table u")],
   }));
 
+/** P1-1 (`analysisHistory`). */
+const insertTrv: fc.Arbitrary<History> = fc
+  .record({
+    change: fc.constantFrom("alter t beside trv", "alter trv"),
+    supply: fc.constantFrom(true, true, false),
+    end: fc.constantFrom<History["end"]>("COMMIT", "COMMIT", "ROLLBACK"),
+    waiters: fc.array(
+      fc.record({
+        column: fc.constantFrom<Waiter["column"]>("c", "v"),
+        parameters: fc.constantFrom<Waiter["parameters"]>("none", "key"),
+        prepared: fc.constantFrom(false, false, false, true),
+        cancel: fc.constantFrom(false, false, false, true),
+      }),
+      { minLength: 1, maxLength: 2 },
+    ),
+  })
+  .filter(
+    ({ change, supply, waiters }) =>
+      !(change === "alter t beside trv" && supply && waiters.some((w) => w.column === "v")),
+  )
+  .map(({ change, supply, end, waiters }): History => ({
+    holder: "transaction",
+    change,
+    end,
+    waiters: waiters.map((w) => ({ ...w, verb: "insert trv", returning: "none" })),
+    ...(supply ? { after: "add c to trv" } : {}),
+  }));
+
+/** P1-3 (`analysisHistory`). */
+const preparedReshaped: fc.Arbitrary<History> = fc
+  .record({
+    // Index t, the CREATE cancelled and q dropped, each twice as often: the cell where the
+    // cancellation leaves a blocker and A then restores the shape needs all three.
+    change: fc.constantFrom(
+      "update row 4, t reshaped",
+      "index t, t reshaped",
+      "index t, t reshaped",
+    ),
+    cancel: fc.constantFrom(true, true, false),
+    restore: fc.constantFrom(true, true, false),
+    end: fc.constantFrom<History["end"]>("COMMIT", "COMMIT", "ROLLBACK"),
+    parameters: fc.constantFrom<Waiter["parameters"]>("none", "key"),
+  })
+  .map(({ change, cancel, restore, end, parameters }): History => ({
+    holder: "transaction",
+    change,
+    end,
+    waiters: [
+      { ...ddl("create child fk"), cancel },
+      { ...write("insert", "star", "v"), parameters, prepared: true },
+    ],
+    ...(restore ? { after: "restore t's shape" } : {}),
+  }));
+
+/** P1-2 (`analysisHistory`). */
+const deepReader: fc.Arbitrary<History> = fc
+  .record({
+    verb: fc.constantFrom<Waiter["verb"]>(
+      "insert tre",
+      "insert tr58",
+      "insert tr59",
+      "insert tr64",
+    ),
+    end: fc.constantFrom<History["end"]>("COMMIT", "ROLLBACK"),
+  })
+  .map(({ verb, end }): History =>
+    tx("trigger sets row 1's v", end, [write("update", "none", "v"), write(verb, "none", "v")]),
+  );
+/**
+ * #69 r18 review P1-1, P1-2 and P1-3: where a statement's analysis and its execution need
+ * different locks, and the trigger bodies whose source the lock walk must reach at any depth.
+ *
+ * P1-1: one or two INSERTs into trv, each naming a column trv lacks (c) or not, while A holds the
+ * table trv's trigger reads (t) or trv itself, and then, after they arrived, adds c to trv or not.
+ * PostgreSQL resolves the INSERT's target and columns before its trigger fires: one naming c is
+ * 42703 at once beside A's lock of t, and waits for A's lock of trv (then served if A added c).
+ * Left out: a valid INSERT beside A's lock of t while A then adds c to trv. That INSERT holds trv's
+ * RowExclusive while its trigger waits for t, and A's ALTER of trv waits for it: a deadlock.
+ *
+ * P1-3: a prepared `INSERT … RETURNING *` whose shape t's committed q made stale, queued behind a
+ * waiting CREATE TABLE … REFERENCES t (ShareRowExclusive on t), while A holds RowExclusive on t
+ * (which the INSERT does not conflict with) or Share (which it does). The CREATE is cancelled or
+ * not, so its cancellation removes the INSERT's last blocker or not; then A drops q, restoring the
+ * shape, or not. Where the cancellation removes the last blocker PostgreSQL re-analyses at once
+ * and refuses it 0A000; otherwise it runs once A ends, served if A restored the shape.
+ *
+ * P1-2: r17's audit history (A's trigger sets row 1's v; B updates row 1 and waits; C inserts into
+ * a table whose trigger reads row 1), C's trigger predicate shallow (tre) or the same predicate in
+ * 58, 59 or 64 nested ORs, on either side of r18's walk cutoff: every one has the same outcome.
+ */
+export const analysisHistory: fc.Arbitrary<History> = fc.oneof(
+  // Weighted by how many of their cells the reach needs (`PLAN_STALE_WAIT_ARMS_REACH`).
+  { weight: 3, arbitrary: insertTrv },
+  { weight: 2, arbitrary: preparedReshaped },
+  { weight: 2, arbitrary: deepReader },
+);
+
 /**
  * What a waiting scan read when it arrived (PostgreSQL's statement snapshot, READ COMMITTED): the
  * ids its predicate matched, or its subquery's value as a literal. PostgreSQL re-checks a target
@@ -1102,7 +1286,14 @@ export function render(
       case "insert tre":
       case "insert tri":
       case "insert trj":
+      case "insert tr58":
+      case "insert tr59":
+      case "insert tr64":
         return `INSERT INTO ${w.verb.slice(7)} (id) VALUES (${key(10 + i)})`;
+      case "insert trv":
+        return c === "c"
+          ? `INSERT INTO trv (id, c) VALUES (${key(10 + i)}, 9)`
+          : `INSERT INTO trv (id) VALUES (${key(10 + i)})`;
     }
   })();
   // next/ has no `DROP TRIGGER … ON t` (42601): PostgreSQL's form names the table.
@@ -1125,6 +1316,12 @@ export type Step =
       readonly row?: RowLock;
       /** The row lock it takes on tc's row 5 (`Change.childRowLock`). */
       readonly childRow?: RowLock;
+      /**
+       * Taken by a fired action as it executes (a trigger body's read), after the statement was
+       * analysed: a conflict here never delays the statement's own analysis error (#69 r18 review
+       * P1-1).
+       */
+      readonly fired?: true;
     }
   | { readonly create: string; readonly ifNotExists?: true }
   | { readonly trigger: string };
@@ -1244,9 +1441,13 @@ export function steps(w: Waiter, i: number, change?: Change): readonly Step[] {
     case "insert tre":
     case "insert tri":
     case "insert trj":
+    case "insert tr58":
+    case "insert tr59":
+    case "insert tr64":
+    case "insert trv":
       return [
         { lock: w.verb.slice(7), mode: "RX" },
-        { lock: "t", mode: "AS" },
+        { lock: "t", mode: "AS", fired: true },
       ];
   }
 }
@@ -1413,6 +1614,7 @@ export async function minnow(
           : null,
       ),
     );
+    for (const sql of change.afterPrepare ?? []) await a.query(sql);
     // The holder takes the turn.
     const stop = new AbortController();
     let holderDone: Promise<Answer> | null = null;

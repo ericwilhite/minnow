@@ -1616,16 +1616,9 @@ class ComposedSession implements EngineSession {
         // the parameter types its client binds with, and its result columns must be those its
         // client was told at prepare (0A000 otherwise), as PostgreSQL re-analyses it after the
         // lock it waited for (#69 r9 review P2 3).
-        const prepared = context.prepared;
-        const current = plannedOnTurn(context.arrival, tx.catalog, () => {
-          const planned =
-            prepared === undefined
-              ? this.#engine.plan(text, tx.catalog)
-              : this.#engine.plan(text, tx.catalog, prepared.parameters);
-          if (prepared !== undefined && !samePrepared(planned, prepared))
-            throw new PlanShapeChangedError();
-          return planned;
-        });
+        const current = plannedOnTurn(context.arrival, tx.catalog, () =>
+          this.#planWrite(text, tx.catalog, context.prepared),
+        );
         run.columns = current.columns;
         const lowered = current.lowered;
         const bound = boundParameters(current, params);
@@ -1663,9 +1656,19 @@ class ComposedSession implements EngineSession {
     prepared: RunContext["prepared"],
   ): PlannedStatement {
     if (statement.catalogVersion === catalog.version) return statement;
-    if (prepared === undefined) return this.#engine.plan(statement.text, catalog);
-    const current = this.#engine.plan(statement.text, catalog, prepared.parameters);
-    if (current.kind !== statement.kind || !samePrepared(current, prepared))
+    const current = this.#planWrite(statement.text, catalog, prepared);
+    if (prepared !== undefined && current.kind !== statement.kind)
+      throw new PlanShapeChangedError();
+    return current;
+  }
+
+  #planWrite(
+    text: string,
+    catalog: CatalogView,
+    prepared: RunContext["prepared"],
+  ): PlannedStatement {
+    const current = this.#engine.plan(text, catalog, prepared?.parameters);
+    if (prepared !== undefined && !samePrepared(current, prepared))
       throw new PlanShapeChangedError();
     return current;
   }
@@ -1950,16 +1953,17 @@ class ComposedSession implements EngineSession {
   ): { readonly error: unknown } | { readonly command: string } | null {
     const next = this.#engine.arrivalDecision(text, statements);
     context.arrival = next;
-    if (next.kind === "wait") return null;
+    if (next.kind === "wait" && next.analysed !== true) return null;
     let planned: PlannedStatement;
     try {
-      planned = this.#engine.plan(text, this.#writePath().catalog);
+      planned = this.#planWrite(text, this.#writePath().catalog, context.prepared);
     } catch (error) {
       // Answered now, as at arrival: PostgreSQL runs it once its wait is gone (`run`), or answers
       // it from the catalog (`final`), and a planning error is its answer then (the generator's
       // DROP COLUMN of a missing column behind a cancelled waiter).
       return { error };
     }
+    if (next.kind === "wait") return null;
     const lowered = planned.lowered;
     if (lowered.kind === "ddl" && lowered.change === null && lowered.followUp === null)
       return { command: lowered.command };

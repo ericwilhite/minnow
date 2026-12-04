@@ -13,7 +13,12 @@ import {
   freshPostgres,
   planStaleReach,
 } from "./plan-stale-wait-pglite.test-support.js";
-import { grantedCreatorHistory, history, PINNED } from "./plan-stale-wait.test-support.js";
+import {
+  analysisHistory,
+  grantedCreatorHistory,
+  history,
+  PINNED,
+} from "./plan-stale-wait.test-support.js";
 
 for (const seed of seedsFor("next-plan-stale-wait-2", [0x69a2]))
   it(`writes arriving behind another writer answer as PostgreSQL's (seed ${String(seed)})`, async () => {
@@ -31,6 +36,13 @@ for (const seed of seedsFor("next-plan-stale-wait-2", [0x69a2]))
         numRuns: 24,
       },
     );
+    // Analysis against execution locks, and trigger reads at any depth (#69 r18 review P1-1–3):
+    // here only, beside part 2's lighter generated run (scripts/test-durations.json).
+    await fc.assert(
+      fc.asyncProperty(analysisHistory, (h) => checkHistory(h, reach)),
+      { seed, numRuns: 200 },
+    );
     reach.reach.assertReached();
     reach.arms.assertReached();
+    reach.analysis.assertReached();
   }, 1_800_000);
