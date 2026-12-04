@@ -72,6 +72,7 @@ const SEPARATORS = [
   " /* a /* COMMIT; */ BEGIN */ ",
   // A `--` inside a bracketed comment is comment text: it does not hide the `*/`.
   " /* -- */ ",
+  " /* a /* b */ c */ ",
 ] as const;
 
 const KEYWORDS = new Set([
@@ -176,6 +177,7 @@ describe("classifyStatementText against the front end", () => {
         if (sql.includes("/* COMMIT; */ BEGIN */"))
           reach.reach("compiled past a nested comment that hides a keyword");
         if (sql.includes("/* -- */")) reach.reach("compiled past a bracketed comment holding --");
+        if (sql.includes("/* b */ c */")) reach.reach("compiled behind a nested comment");
         expect(kind, sql).toBe(expected);
       }),
       { seed, numRuns: 3_000 },
@@ -189,6 +191,7 @@ describe("classifyStatementText against the front end", () => {
       ["  begin work ;", "begin"],
       ["/* x */ Start Transaction Read Only", "begin"],
       ['-- lead\n"BEGIN"', "begin"],
+      ["/* a /* b */ c */ COMMIT", "commit"],
       // Bracketed comments nest: the front end refuses this one as unterminated.
       ["/* a /* b */ COMMIT", "unknown"],
       ["/* a /* b */ COMMIT */ SELECT 1", "other"],

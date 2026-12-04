@@ -16,14 +16,14 @@
  * The native vocabulary/profile guard below catches an unassigned vocabulary extension.
  * The independent native writer ledger also guards read-optional fields before acquisition.
  */
-/** Shared reference-table envelope; the manifest also carries its logical format version16. */
+/** Shared reference-table envelope; the manifest also carries its logical format version17. */
 export const METADATA_ENVELOPE_VERSION = 1;
 /** Root reader capability; incompatible nested bytes advance this or the exact manifest barrier. */
-export const DURABLE_READER_VERSION = 13;
-export const MANIFEST_FORMAT_VERSION = 16;
+export const DURABLE_READER_VERSION = 14;
+export const MANIFEST_FORMAT_VERSION = 17;
 export const ROOT_SLOT_HEADER_BYTES = 16;
 /** Profile8 escape: two independently checked u32 capability selectors precede the manifest. */
-export const DURABLE_WRITER_VERSION = 13;
+export const DURABLE_WRITER_VERSION = 14;
 export const ROOT_SLOT_CAPABILITY_BYTES = 8;
 export const ROOT_SLOT_EXTENSION_TAG = 7;
 export const ROOT_SLOT_PAYLOAD_OFFSET = ROOT_SLOT_HEADER_BYTES + ROOT_SLOT_CAPABILITY_BYTES;
@@ -817,9 +817,9 @@ export const DURABLE_FORMATS = {
   ]),
   commitBody: {
     magic: null,
-    version: 9,
+    version: 10,
     versionIn: "header",
-    fields: [{ ...version(0), values: [9] }],
+    fields: [{ ...version(0), values: [10] }],
     decoder: "decodeBody",
     state: "implemented",
   },
@@ -1122,6 +1122,7 @@ export const NATIVE_READER_PROFILES: Readonly<
   11: Object.freeze({ manifest: 14, vocabulary: 3266998012 }),
   12: Object.freeze({ manifest: 15, vocabulary: 1157799046 }),
   13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
+  14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
 });
 
 /** Required rewrite capability includes even fields that are optional for reading.
@@ -1133,6 +1134,7 @@ export const NATIVE_WRITER_PROFILES: typeof NATIVE_READER_PROFILES = Object.free
   11: Object.freeze({ manifest: 14, vocabulary: 3266998012 }),
   12: Object.freeze({ manifest: 15, vocabulary: 1157799046 }),
   13: Object.freeze({ manifest: 16, vocabulary: 1761946078 }),
+  14: Object.freeze({ manifest: 17, vocabulary: 2099132724 }),
 });
 
 function canonicalVocabulary(value: unknown): string {

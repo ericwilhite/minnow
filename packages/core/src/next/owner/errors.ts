@@ -315,9 +315,31 @@ export class SequenceStateError extends Error {
 export class RecordedFailureError extends Error {
   override readonly name = "RecordedFailureError";
   readonly code: string;
-  constructor(code: string) {
-    super(`The request already failed with ${code}; this is its recorded outcome`);
+  /** The original refusal's PostgreSQL SQLSTATE, when it had one (a resend gets it back). */
+  readonly sqlState?: string;
+  constructor(code: string, sqlState: string | null = null) {
+    super(
+      `The request already failed with ${sqlState === null ? code : `${code} (${sqlState})`}; this is its recorded outcome`,
+    );
     this.code = code;
+    if (sqlState !== null) this.sqlState = sqlState;
+  }
+}
+
+/**
+ * A COMMIT or ROLLBACK named a transaction that already ended while the session has another open
+ * (protocol.ts `RequestHeader.transaction`): a duplicate of an end whose answer the owner no
+ * longer holds. Nothing was done; the session's current transaction is unchanged.
+ */
+export class TransactionEndedError extends Error {
+  readonly code = "MINNOW_TRANSACTION_ENDED";
+  override readonly name = "TransactionEndedError";
+  readonly transaction: number;
+  constructor(transaction: number) {
+    super(
+      `The transaction opened by request ${String(transaction)} already ended; the session's current transaction is unchanged`,
+    );
+    this.transaction = transaction;
   }
 }
 
@@ -333,6 +355,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["OwnerUnresponsiveError", OwnerUnresponsiveError],
   ["SessionLostError", SessionLostError],
   ["CommittedWithoutResultError", CommittedWithoutResultError],
+  ["TransactionEndedError", TransactionEndedError],
   ["OutcomeUnknownError", OutcomeUnknownError],
   ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
   ["ImportNotPublishedError", ImportNotPublishedError],

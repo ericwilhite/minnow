@@ -2,7 +2,10 @@
  * The commit-body codec (format/log-frame.ts `CommitFrameBody`, "codec: write-path track").
  *
  *   u8 registered commitBody version; catalog effects contain MCHG1
- *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson]
+ *   u8 hasRequest; [blob clientId, varuint sequence, f64 sentAtMs, string countsJson,
+ *                   u8 hasFailure; [string failureJson],   (body10: a refusal's code and SQLSTATE)
+ *                   u8 hasCatalogVersion; [varuint catalogVersion]]   (body10: the version its
+ *                                                                      answer's columns are of)
  *   varuint effectCount; effects, each `u8 kind` then:
  *     1 createTable   varuint tableId, blob definition
  *     2 alterTable    varuint tableId, varuint schemaVersion, blob definition
@@ -23,7 +26,7 @@
  *     9 ftsMutation   varuint tableId, varuint schemaVersion (reference-free keyed history)
  */
 import { DURABLE_CODECS, DURABLE_FORMATS, requireTag } from "../durable-format.js";
-import type { BodyEffect, CommitFrameBody } from "../format/log-frame.js";
+import type { BodyEffect, CommitFrameBody, RequestFailure } from "../format/log-frame.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { SMALL_COMMIT_BYTES } from "./commit-buffers.js";
 import { ByteReader, ByteWriter } from "./bytes.js";
@@ -33,7 +36,8 @@ const KIND = DURABLE_CODECS.effect;
 
 /**
  * Encodes a commit body. Into a given `into` writer the result is a view of its bytes, valid until
- * the writer is used again (the log appender copies it into frames at once); else a fresh copy.
+ * the writer is used again (the log appender copies it, at once or before it waits: log.ts
+ * `#later`); else a fresh copy.
  */
 export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array {
   const writer = into ?? new ByteWriter();
@@ -51,6 +55,16 @@ export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array
       writer.string(JSON.stringify(request.counts));
     } finally {
       release?.();
+    }
+    if (request.failure === undefined) writer.u8(0);
+    else {
+      writer.u8(1);
+      writer.string(JSON.stringify(request.failure));
+    }
+    if (request.catalogVersion === undefined) writer.u8(0);
+    else {
+      writer.u8(1);
+      writer.varuint(request.catalogVersion);
     }
   }
   writer.varuint(body.effects.length);
@@ -138,7 +152,16 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
       const sequence = reader.varuint();
       const sentAtMs = reader.f64();
       const counts = JSON.parse(reader.string()) as Record<string, number>;
-      request = { clientId, sequence, sentAtMs, counts };
+      const failure = readFlag(reader) ? readFailure(reader.string()) : undefined;
+      const catalogVersion = readFlag(reader) ? reader.varuint() : undefined;
+      request = {
+        clientId,
+        sequence,
+        sentAtMs,
+        counts,
+        ...(failure === undefined ? {} : { failure }),
+        ...(catalogVersion === undefined ? {} : { catalogVersion }),
+      };
     }
     const effects: BodyEffect[] = [];
     const count = reader.varuint();
@@ -149,6 +172,16 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
     if (error instanceof LogCorruptionError) throw error;
     throw new LogCorruptionError(`A commit body is malformed: ${String(error)}`);
   }
+}
+
+/** A recorded refusal: a code, and a SQLSTATE or null. */
+function readFailure(text: string): RequestFailure {
+  const value = JSON.parse(text) as unknown;
+  if (typeof value !== "object" || value === null) throw new TypeError("Bad request failure");
+  const { code, sqlState } = value as { code?: unknown; sqlState?: unknown };
+  if (typeof code !== "string" || (sqlState !== null && typeof sqlState !== "string"))
+    throw new TypeError("Bad request failure");
+  return { code, sqlState };
 }
 
 function readFlag(reader: ByteReader): boolean {

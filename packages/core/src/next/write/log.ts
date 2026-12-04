@@ -74,6 +74,12 @@ interface Boundary {
   readonly lsn: number;
 }
 
+interface DeferredFrame {
+  readonly body: Uint8Array;
+  readonly first: number;
+  readonly effects: boolean;
+}
+
 /**
  * The log has used every committed LSN (`MAX_LSN`, 2^52 − 1): the transaction was not appended and
  * nothing changed. Unreachable in practice (a million commits a second for 142 years).
@@ -107,13 +113,15 @@ export class LogAppender {
   /** LSN of the last frame encoded (`lastLsn` unless frames are deferred by a recycle). */
   #encodedLsn: number;
   /** Bodies appended since `beginRecycle` (copied), with their first LSNs; null when none is running. */
-  #deferred: Array<{ readonly body: Uint8Array; readonly first: number }> | null = null;
+  #deferred: DeferredFrame[] | null = null;
   #recycled: Promise<void> | null = null;
   #recycledResolve: (() => void) | null = null;
   /** Frames appended and not yet written to the log file (written by the next flush). */
   #queued: Uint8Array[] = [];
   #queuedBytes = 0;
   #queuedCost = 0;
+  /** The next flush contains at least one frame other than a request record. */
+  #queuedEffects = false;
   #inFlightBytes = 0;
   #deferredBytes = 0;
   #streaming: Promise<number> | null = null;
@@ -141,7 +149,8 @@ export class LogAppender {
     onFailure: (error: Error) => void,
     readonly buffers?: BufferAllocator,
     readonly checkAppend?: () => void,
-    readonly afterBuffersSettled?: () => void,
+    /** Retire warm metadata headroom only after an effect flushed or the log went idle. */
+    readonly afterBuffersSettled?: (retireHeadroom: boolean) => void,
   ) {
     this.#header = buffers?.create(LOG_HEADER_BYTES) ?? null;
     this.#session = session;
@@ -195,11 +204,15 @@ export class LogAppender {
    * whose last frame would pass `MAX_LSN` (committed LSNs end there; pending statement seqs lie
    * above it) is refused with `LogExhaustedError` before anything changes (review B3-p2a-3 #5);
    * so is one too large for the log.
+   *
+   * `lazy` (relaxed only): queue the frames without starting a flush. They become durable with
+   * the next flush another append, a `durable` wait, an idle header or `close` starts, so an
+   * append that answers nobody's durability wait arms no timer (a request record with no effect).
    */
-  append(body: Uint8Array, seal?: AppendSeal): MaybePromise<number> {
+  append(body: Uint8Array, seal?: AppendSeal, lazy = false): MaybePromise<number> {
     this.#check();
     this.checkAppend?.();
-    if (this.#streaming !== null) return this.#streaming.then(() => this.append(body, seal));
+    if (this.#streaming !== null) return this.#later(this.#streaming, body, seal, lazy);
     const frameParts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
     const framed = body.length + frameParts * (40 + COMMIT_BUFFER_OVERHEAD);
     if (this.buffers !== undefined && framed > LOG_QUEUE_BYTES)
@@ -215,7 +228,7 @@ export class LogAppender {
       this.#queuedCost + this.#inFlightBytes + this.#deferredBytes + framed > LOG_QUEUE_BYTES
     ) {
       const drain = this.#deferred !== null ? this.#recycled : this.flushEncoded();
-      return need(drain).then(() => this.append(body, seal));
+      return this.#later(need(drain), body, seal, lazy);
     }
     const parts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
     if (parts > MAX_FRAME_PARTS) throw new RangeError("A transaction is too large for the log");
@@ -228,7 +241,7 @@ export class LogAppender {
       try {
         copy.set(body);
         seal?.(copy);
-        this.#deferred.push({ body: copy, first });
+        this.#deferred.push({ body: copy, first, effects: !lazy });
       } catch (error) {
         this.buffers?.release(copy);
         throw error;
@@ -238,8 +251,27 @@ export class LogAppender {
       return this.#lastLsn;
     }
     this.#encode(body, first, parts, seal);
-    this.#schedule();
+    this.#queuedEffects ||= !lazy;
+    if (!lazy || this.#strict) this.#schedule();
     return this.#lastLsn;
+  }
+
+  /**
+   * Appends `body` once `wait` settles, from a copy charged to the commit buffers: the caller may
+   * reuse its buffer meanwhile (#91 r4 review: two connections' request records, encoded into
+   * the write path's one shared body writer, overwrote each other while one waited here).
+   */
+  #later(
+    wait: Promise<unknown>,
+    body: Uint8Array,
+    seal: AppendSeal | undefined,
+    lazy: boolean,
+  ): Promise<number> {
+    const kept = this.buffers?.create(body.length) ?? new Uint8Array(body.length);
+    kept.set(body);
+    return wait
+      .then(() => this.append(kept, seal, lazy))
+      .finally(() => this.buffers?.release(kept));
   }
 
   /** Encodes one transaction's frames at `first …` and queues them (all or nothing). */
@@ -353,6 +385,7 @@ export class LogAppender {
         this.#encodedLsn = first + parts - 1;
         this.#lastLsn = this.#encodedLsn;
         this.#lastAppendAt = performance.now();
+        this.#queuedEffects = true;
         this.#schedule();
         return this.#lastLsn;
       } catch (error) {
@@ -452,15 +485,16 @@ export class LogAppender {
     this.#recycledResolve = null;
   }
 
-  #release(deferred: ReadonlyArray<{ readonly body: Uint8Array; readonly first: number }>): void {
+  #release(deferred: readonly DeferredFrame[]): void {
     const last = this.#lastLsn;
     this.#deferred = null;
     let released = 0;
     try {
-      for (const { body, first } of deferred) {
+      for (const { body, first, effects } of deferred) {
         const parts = Math.max(1, Math.ceil(body.length / MAX_FRAME_BODY_BYTES));
         try {
           this.#encode(body, first, parts);
+          this.#queuedEffects ||= effects;
         } finally {
           this.buffers?.release(body);
           released++;
@@ -524,6 +558,8 @@ export class LogAppender {
     if (this.#flushing !== null) return this.#flushing;
     const group: Boundary = { end: this.#end, chain: this.#chain, lsn: this.#encodedLsn };
     if (group.lsn <= this.#durable.lsn) return Promise.resolve();
+    const effects = this.#queuedEffects;
+    this.#queuedEffects = false;
     const run = (async () => {
       try {
         await this.#writeQueued();
@@ -538,7 +574,7 @@ export class LogAppender {
         this.#flushing = null;
       }
       this.#settle();
-      this.afterBuffersSettled?.();
+      this.afterBuffersSettled?.(effects);
       if (this.#encodedLsn > this.#durable.lsn) this.#schedule();
       else this.#armIdle();
     })();
@@ -621,10 +657,12 @@ export class LogAppender {
         await this.#session.flushLog();
       } catch (error) {
         this.#fail(error);
+        return;
       } finally {
         this.#flushing = null;
       }
       if (this.#encodedLsn > this.#durable.lsn) this.#schedule();
+      else this.afterBuffersSettled?.(true);
     })();
     this.#flushing = run;
     await run;

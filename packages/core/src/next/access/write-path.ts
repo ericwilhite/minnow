@@ -254,6 +254,15 @@ export interface WritePath {
   pin(options?: PinOptions): Snapshot;
   /** Waits for the writer slot (FIFO) and for backpressure. */
   begin(options?: BeginOptions): Promise<WriteTransaction>;
+  /**
+   * Records a request's outcome with no transaction: a standalone frame carrying only `request`
+   * (a refusal: its `failure`), as a sequence frame needs no writer slot either. The ledger holds
+   * the outcome once the frame is durable (strict) or appended (relaxed): format/ledger.ts
+   * "Outcomes by kind". Relaxed appends it without starting a flush: it is durable with the next
+   * one (a later commit, a durability wait, the idle header or close), so a record with no effect
+   * arms no timer; a crash before then can lose it, as it can lose the newest relaxed commits.
+   */
+  recordOutcome(request: CommitRequest): Promise<CommitReceipt>;
   /** Resolves when every frame with LSN ≤ `lsn` is durable; null if that is already so. */
   durable(lsn: number): Promise<void> | null;
   /**
@@ -300,13 +309,6 @@ export interface WriteTransaction {
    * statement is open or the transaction is not open.
    */
   commit(request: CommitRequest | null): Promise<CommitReceipt>;
-  /**
-   * The commit records its request even when the transaction changed nothing: it writes a frame
-   * carrying only the request, so a resend replays the recorded answer instead of running again.
-   * For a statement whose answer depends on what it found, where running it again could have an
-   * effect the original did not (an IF NOT EXISTS that skipped: its target may be gone by then).
-   */
-  recordRequest(): void;
   /** Undoes everything and frees the writer slot. Idempotent; a no-op after commit. */
   rollback(): void;
 }
@@ -316,8 +318,8 @@ export interface Savepoint {
 }
 
 export interface CommitReceipt {
-  /** False for a no-effect transaction: no frame, nothing recorded (the owner settles), unless
-   * it recorded its request (`WriteTransaction.recordRequest`). */
+  /** False for a no-effect transaction: no frame, nothing recorded; the owner records its request
+   * with `recordOutcome` (format/ledger.ts "Outcomes by kind"). */
   readonly wrote: boolean;
   /** The commit's LSN, or the base LSN when nothing was written. */
   readonly lsn: number;

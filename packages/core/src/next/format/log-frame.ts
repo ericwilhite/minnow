@@ -460,6 +460,12 @@ export async function scanLogIncremental(
   }
 }
 
+/** A refused request's recorded refusal: its error code and PostgreSQL SQLSTATE, if it had one. */
+export interface RequestFailure {
+  readonly code: string;
+  readonly sqlState: string | null;
+}
+
 /**
  * The contents of a commit transaction (codec: write-path track): an ordered list of effects,
  * applied in order on commit and on replay (replay.ts).
@@ -473,6 +479,18 @@ export interface CommitFrameBody {
     readonly sentAtMs: number;
     /** Affected-row counts reported to the client, replayed for a duplicate. */
     readonly counts: Readonly<Record<string, number>>;
+    /**
+     * The request was refused: a frame with no effect that records its refusal, so a resend is
+     * refused the same way, also after an owner change (format/ledger.ts "Outcomes").
+     */
+    readonly failure?: RequestFailure;
+    /**
+     * The catalog version the statement was planned at, when it was planned: its first answer's
+     * columns came from that plan, so a replay answers columns only from a plan at the same
+     * version (owner/server.ts `#replay`; lead's #91 ruling: a resend gets its first answer or
+     * CommittedWithoutResultError).
+     */
+    readonly catalogVersion?: number;
   } | null;
   readonly effects: readonly BodyEffect[];
 }

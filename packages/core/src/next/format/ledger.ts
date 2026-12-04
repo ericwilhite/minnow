@@ -23,7 +23,10 @@
  * - `stale`: sequence ≤ the client's `resolvedThrough`: the client already has the outcome; a
  *   late duplicate is dropped, never executed.
  * - `window`: sequence > resolvedThrough + MAX_OUTSTANDING_REQUESTS: a protocol violation.
- * - `inFlight`: the same request is executing: the duplicate waits for that execution's outcome.
+ * - `inFlight`: the same request is executing or a strict outcome still awaits its log flush.
+ *   A live duplicate waits for its answer. A drained duplicate or a waiter whose original is
+ *   lost without a recorded outcome gets `SessionLostError` with effect `unknown` and cannot
+ *   record anything. The first delivery still owns the outcome.
  * - `duplicate`: the outcome is recorded: a committed write answers "already committed" with its
  *   original affected-row counts (RETURNING rows are not replayed: the duplicate gets counts
  *   only); a failure answers with the same error code.
@@ -33,8 +36,17 @@
  * - `execute`: first sight; run it.
  *
  * ## Outcomes by kind of request
- * - **Commit** (an autocommit write, or COMMIT): exactly once. A durable `committed` outcome
- *   (below), recorded once the commit is durable.
+ * - **Commit** (an autocommit write or DDL, or COMMIT): exactly once. A durable `committed` outcome
+ *   (below), recorded once the commit is durable, also when it changed nothing (an IF [NOT] EXISTS
+ *   that skipped, a write that matched no row): its commit writes a frame carrying only the
+ *   request, because running it again could have an effect the original did not (a resent
+ *   `DROP ... IF EXISTS` after the table was created again would drop the new one). It keeps the
+ *   catalog version its statement was planned at (`CommitFrameBody.request.catalogVersion`): a
+ *   replay answers columns only from a plan at that version, else that its rows were lost.
+ * - **A refused standalone write** (cancelled before start, refused while planning, or refused
+ *   while running before commit): its refusal is a durable `failed` outcome, recorded by a frame
+ *   carrying only the request and its failure (`CommitFrameBody.request.failure`), so a resend is
+ *   refused the same way, also after an owner change; never run against a schema changed since.
  * - **Statement inside an open transaction** (`transaction` scope): it changed the transaction's
  *   state, so running it twice would apply it twice. It records a `statement` (or `failed`)
  *   outcome, in memory only, keyed by its `(clientId, sessionId, generation)` (ruling R16.1). A
@@ -42,8 +54,9 @@
  * - **Standalone queries** (reads, including `SELECT nextval(...)`, and anything else that is not
  *   a commit) are **at-least-once** (ruling R16.2): they are `settle`d, which records nothing, so a
  *   retry runs them again. A `nextval` whose answer was lost is a sequence gap, which PostgreSQL
- *   allows. Only commits are exactly-once.
- * - **Failure**: a `failed` outcome, in memory only.
+ *   allows. A standalone query refused while planning or running is settled the same way,
+ *   including a `queryOnly` request that did not parse.
+ * - **Failure** inside a transaction: a `statement` or `failed` outcome, in memory only.
  *
  * ## Sessions (`endSession`, review A1-5 finding 2)
  * `endSession(clientId, sessionId, generation, nowMs)` closes that generation of that session (and any
@@ -67,10 +80,11 @@
  * retryable. Other disconnected-session fences keep the existing two-window expiry.
  *
  * ## Durability and bounds
- * - Committed outcomes are durable: the commit's log frame carries the request (log-frame.ts
- *   `CommitFrameBody.request`), and the root's ledger checkpoints them (`globalLsn`, replay.ts).
- *   Failed outcomes live in memory only: after an owner restart a retried failure re-executes,
- *   which is safe because the failed attempt changed nothing.
+ * - Committed outcomes and recorded refusals are durable: the log frame carries the request
+ *   (log-frame.ts `CommitFrameBody.request`, with `failure` for a refusal), and the root's ledger
+ *   checkpoints them (`globalLsn`, replay.ts). Refusals inside a transaction live in memory only.
+ *   If a strict refusal record cannot be published, the owner answers the write-path error,
+ *   settles the admission and does not record the unpublished refusal, even in memory.
  * - An outcome is kept until the client acknowledges it (`resolvedThrough`) or
  *   `CLIENT_RETRY_WINDOW_MS` after it was recorded, whichever is first. Any retry the receiver
  *   accepts was sent within the window before now, and its original was recorded after it was
@@ -107,15 +121,32 @@ export type Outcome =
       readonly lsn: number;
       readonly counts: Readonly<Record<string, number>>;
       readonly recordedAtMs: number;
+      /** The catalog version its statement was planned at (`CommitFrameBody.request`). */
+      readonly catalogVersion?: number;
     }
-  | { readonly kind: "failed"; readonly code: string; readonly recordedAtMs: number }
+  | {
+      readonly kind: "failed";
+      readonly code: string;
+      /** The refusal's SQLSTATE, replayed to a resend; null when it had none. */
+      readonly sqlState?: string | null;
+      /**
+       * Durable when present: the LSN of the request-only frame that recorded the refusal
+       * (format/log-frame.ts `CommitFrameBody.request.failure`). Absent: in memory only.
+       */
+      readonly lsn?: number;
+      readonly recordedAtMs: number;
+    }
   /** A statement inside an open transaction: session-scoped, never durable. */
   | {
       readonly kind: "statement";
       readonly status: "ok" | "failed";
       readonly counts: Readonly<Record<string, number>>;
       readonly code?: string;
+      /** A failed statement's SQLSTATE, replayed to a resend; null when it had none. */
+      readonly sqlState?: string | null;
       readonly recordedAtMs: number;
+      /** The catalog version it was planned at, as a committed outcome's. */
+      readonly catalogVersion?: number;
     };
 
 export type Admission =
@@ -124,7 +155,7 @@ export type Admission =
   | { readonly kind: "duplicate"; readonly outcome: Outcome }
   | { readonly kind: "expired" | "stale" | "window" | "sessionLost" };
 
-/** The durable form, in the manifest root (committed outcomes only). */
+/** The durable form, in the manifest root (committed outcomes and durably recorded refusals). */
 export interface ClientLedgerEntry {
   readonly clientId: string;
   readonly resolvedThrough: number;
@@ -133,6 +164,10 @@ export interface ClientLedgerEntry {
     readonly lsn: number;
     readonly counts: Readonly<Record<string, number>>;
     readonly recordedAtMs: number;
+    /** A committed outcome's catalog version, when its statement was planned. */
+    readonly catalogVersion?: number;
+    /** A recorded refusal (its counts are empty). */
+    readonly failure?: { readonly code: string; readonly sqlState: string | null };
   }>;
 }
 
@@ -207,6 +242,11 @@ export class RequestLedger {
     return { kind: "execute" };
   }
 
+  /** A resend drained by a restore may read its first answer, but must not be admitted. */
+  recorded(clientId: string, sequence: number): Outcome | undefined {
+    return this.#clients.get(clientId)?.outcomes.get(sequence)?.outcome;
+  }
+
   /**
    * Ends an admitted request that records nothing (a standalone query: at-least-once, R16.2), so
    * a retry runs it again. Never for a statement inside an open transaction or a commit.
@@ -248,15 +288,18 @@ export class RequestLedger {
   }
 
   /**
-   * Records the terminal outcome of an admitted request (a commit only once it is durable), and
-   * returns whether it was kept. A completion that is no longer in flight is kept only if it is
-   * a durable commit (replay records those too); otherwise it belongs to an ended generation (or
-   * was never admitted) and is ignored ("Sessions").
+   * Records the terminal outcome of an admitted request and returns whether it was kept. In
+   * strict mode a log-backed outcome is recorded only once it is durable. A completion no
+   * longer in flight is kept only if it has a log record (including during replay); otherwise
+   * it belongs to an ended generation (or was never admitted) and is ignored ("Sessions").
    */
   record(clientId: string, sequence: number, outcome: Outcome): boolean {
     const client = this.#client(clientId, outcome.recordedAtMs);
     const owner = client.inFlight.get(sequence) ?? null;
-    if (owner === null && outcome.kind !== "committed") return false;
+    // Without an admission only a durable outcome (a replayed frame) is recorded.
+    const durable =
+      outcome.kind === "committed" || (outcome.kind === "failed" && outcome.lsn !== undefined);
+    if (owner === null && !durable) return false;
     client.inFlight.delete(sequence);
     if (sequence <= client.resolvedThrough) return false;
     client.outcomes.set(sequence, { outcome, owner });
@@ -306,7 +349,7 @@ export class RequestLedger {
     return count;
   }
 
-  /** The durable checkpoint: committed outcomes only. */
+  /** The durable checkpoint: committed outcomes and durably recorded refusals. */
   checkpoint(): ClientLedgerEntry[] {
     return [...this.#clients].map(([clientId, client]) => ({
       clientId,
@@ -319,9 +362,22 @@ export class RequestLedger {
                 lsn: outcome.lsn,
                 counts: outcome.counts,
                 recordedAtMs: outcome.recordedAtMs,
+                ...(outcome.catalogVersion === undefined
+                  ? {}
+                  : { catalogVersion: outcome.catalogVersion }),
               },
             ]
-          : [],
+          : outcome.kind === "failed" && outcome.lsn !== undefined
+            ? [
+                {
+                  sequence,
+                  lsn: outcome.lsn,
+                  counts: {},
+                  recordedAtMs: outcome.recordedAtMs,
+                  failure: { code: outcome.code, sqlState: outcome.sqlState ?? null },
+                },
+              ]
+            : [],
       ),
     }));
   }
@@ -334,12 +390,24 @@ export class RequestLedger {
       client.resolvedThrough = entry.resolvedThrough;
       for (const outcome of entry.outcomes)
         client.outcomes.set(outcome.sequence, {
-          outcome: {
-            kind: "committed",
-            lsn: outcome.lsn,
-            counts: outcome.counts,
-            recordedAtMs: outcome.recordedAtMs,
-          },
+          outcome:
+            outcome.failure === undefined
+              ? {
+                  kind: "committed",
+                  lsn: outcome.lsn,
+                  counts: outcome.counts,
+                  recordedAtMs: outcome.recordedAtMs,
+                  ...(outcome.catalogVersion === undefined
+                    ? {}
+                    : { catalogVersion: outcome.catalogVersion }),
+                }
+              : {
+                  kind: "failed",
+                  code: outcome.failure.code,
+                  sqlState: outcome.failure.sqlState,
+                  lsn: outcome.lsn,
+                  recordedAtMs: outcome.recordedAtMs,
+                },
           owner: null,
         });
     }

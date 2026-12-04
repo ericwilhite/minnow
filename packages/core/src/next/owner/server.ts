@@ -66,9 +66,11 @@ import {
   CancelledError,
   CommittedWithoutResultError,
   RecordedFailureError,
+  TransactionEndedError,
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
+import { classifyStatementText } from "./sequence.js";
 import { ledgerAction, ledgerIdentity, ledgerScope, type AnsweredRequest } from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
@@ -136,6 +138,7 @@ export interface OwnerServerStats {
 interface Running {
   readonly abort: AbortController;
   readonly session: number | null;
+  readonly retry: boolean;
   live: boolean;
   /** `cancel { close: true }` was asked: end with `done { closedEarly }`. */
   closeEarly: boolean;
@@ -144,6 +147,24 @@ interface Running {
   lost: Error | null;
   /** The run, once started: its `reachedCommit` makes cancellation a no-op. */
   run: Run | null;
+}
+
+interface QueuedDelivery {
+  cancelled: boolean;
+  close: boolean;
+  lost?: boolean;
+  text?: string | null;
+}
+
+/** Only a first delivery stopped before commit can prove it had no effect. An unrecorded
+ * resend stopped by replacement answers uncertainty, not a new outcome for its sequence. */
+function replacementLoss(
+  seq: number,
+  retry: boolean,
+  reachedCommit = false,
+  lost: "transaction" | "result" = "transaction",
+): SessionLostError {
+  return new SessionLostError(lost, seq, retry || reachedCommit ? "unknown" : "none");
 }
 
 interface Stream {
@@ -173,7 +194,15 @@ interface SessionSlot {
   blocking: number;
   /** Bypassing reads still running: requests queued after them wait for them (#serveBeside). */
   readonly bypassing: Set<Promise<void>>;
+  /**
+   * The seqs of the BEGINs that name the open transaction (protocol.ts
+   * `RequestHeader.transaction`): the one that opened it, and any BEGIN sent while it was open.
+   */
+  readonly transaction: Set<number>;
 }
+
+/** How many ended transactions' answers a connection remembers, for duplicate ends. */
+const ENDED_TRANSACTIONS_KEPT = 256;
 
 const hexToBytes = (hex: string): Uint8Array => {
   const bytes = new Uint8Array(hex.length >> 1);
@@ -192,6 +221,27 @@ const errorCode = (error: unknown): string => {
   return "Error";
 };
 
+/** The commands whose PostgreSQL tag carries a row count. */
+const ROW_COUNT_COMMANDS: ReadonlySet<string> = new Set([
+  "INSERT",
+  "UPDATE",
+  "DELETE",
+  "MERGE",
+  "SELECT",
+  "COPY",
+  "FETCH",
+  "MOVE",
+]);
+
+/** The PostgreSQL SQLSTATE an error carries, or null. */
+const sqlStateOf = (error: unknown): string | null => {
+  const state =
+    typeof error === "object" && error !== null
+      ? (error as { sqlState?: unknown }).sqlState
+      : undefined;
+  return typeof state === "string" ? state : null;
+};
+
 const isPromise = (value: unknown): value is Promise<unknown> =>
   typeof value === "object" &&
   value !== null &&
@@ -204,8 +254,8 @@ export class OwnerServer {
   readonly #connections = new Set<Connection>();
   /** Disconnected clients can still own work past the commit boundary or session cleanup. */
   readonly #draining = new Set<Connection>();
-  /** Completion of each executing request, by `clientId:seq`, for `inFlight` admissions. */
-  readonly #inFlight = new Map<string, Promise<void>>();
+  /** Completion of each executing request, by `clientId:seq`; true if its delivery was lost. */
+  readonly #inFlight = new Map<string, Promise<boolean>>();
   #steppingDown: StepDown["reason"] | null = null;
   #restorer: Connection | null = null;
   synchronous = 0;
@@ -233,7 +283,7 @@ export class OwnerServer {
     return this.#now();
   }
 
-  get inFlight(): Map<string, Promise<void>> {
+  get inFlight(): Map<string, Promise<boolean>> {
     return this.#inFlight;
   }
 
@@ -292,8 +342,6 @@ export class OwnerServer {
     // Live sessions are outside ordinary request slots. Drain their native cleanup and
     // detach the old feed before import admission, path close or scratch reuse.
     await this.#engine.retireLive?.();
-    // Session queue finalizers follow their run's completion.
-    await Promise.resolve();
     signal.throwIfAborted();
   }
 
@@ -404,6 +452,7 @@ export class OwnerServer {
 class Connection {
   #databaseId = 0n;
   #drainingForRestore = false;
+  #onRestoreSessionsClosed: (() => void) | undefined;
   #snapshots: SnapshotConnection | undefined;
   #snapshotClosing: Promise<void> | undefined;
   #snapshotActivityMs = 0;
@@ -416,10 +465,23 @@ class Connection {
   #livenessLock = "";
   #state: "handshake" | "open" | "closed" = "handshake";
   readonly #sessions = new Map<number, SessionSlot>();
+  /** BEGINs and ends running, by seq, until answered (`#settleNaming`). */
+  readonly #naming = new Map<
+    number,
+    { readonly slot: SessionSlot; readonly begins: boolean; readonly opens: boolean }
+  >();
+  /** Ends' answers, by `slot:end seq`, oldest first (`#namesEndedTransaction`). */
+  readonly #ended = new Map<string, Extract<OwnerMessage, { t: "done" | "error" }>>();
+  /**
+   * Requests answered cancelled before they started, by seq (true: closed early), oldest first:
+   * one delivered again gets that answer again and never runs (owner/errors.ts CancelledError:
+   * no effect).
+   */
+  readonly #cancelledBeforeStart = new Map<number, boolean>();
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
-  readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
+  readonly #queued = new Map<number, QueuedDelivery>();
   readonly #streams = new Map<number, Stream>();
   readonly #live = new Map<number, LiveHandle>();
   readonly #inspectionReplies = new Map<
@@ -455,15 +517,13 @@ class Connection {
     this.#drainingForRestore = true;
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
-    for (const queued of this.#queued.values()) queued.cancelled = true;
+    // Lost with the database, not cancelled: nobody asked (57014 answers only a cancel).
+    for (const queued of this.#queued.values()) queued.lost = true;
     for (const [seq, running] of this.#running) {
       if (seq === except) continue;
-      running.lost = new SessionLostError(
-        "transaction",
-        seq,
-        running.run?.reachedCommit === true ? "unknown" : "none",
-      );
-      if (running.run?.reachedCommit !== true) running.abort.abort(running.lost);
+      const reachedCommit = running.run?.reachedCommit === true;
+      running.lost = replacementLoss(seq, running.retry, reachedCommit);
+      if (!reachedCommit) running.abort.abort(running.lost);
     }
     for (const [seq, stream] of this.#streams) {
       for (const frame of stream.posted.splice(0)) frame.release();
@@ -475,7 +535,7 @@ class Connection {
     this.#prepared.close();
     for (const slot of this.#sessions.values()) {
       this.#endGeneration(slot);
-      if (!slot.busy) this.#closeSession(slot);
+      if (slot.pending === 0) this.#closeSession(slot);
     }
     this.#returns?.close();
     this.#returns = null;
@@ -486,6 +546,12 @@ class Connection {
     }
     // Abandonment may already have moved a live connection's handle into cleanup.
     if (except === null) await this.#snapshotClosing;
+    // Queued losses can start another strict flush after the current run's flight ends.
+    // Wait for the SQL slots, not the import command (which is waiting for us).
+    if (this.#sessions.size > 0)
+      await new Promise<void>((resolve) => {
+        this.#onRestoreSessionsClosed = resolve;
+      });
   }
 
   /** Snapshot transport has generation-scoped handles, not replayable ledger outcomes.
@@ -507,6 +573,7 @@ class Connection {
     const running: Running = {
       abort,
       session: null,
+      retry: request.retry,
       live: request.live || this.#livenessHeld,
       closeEarly: false,
       cancelled: false,
@@ -515,10 +582,10 @@ class Connection {
     };
     this.#running.set(request.seq, running);
     const key = `${this.clientId}:${String(request.seq)}`;
-    let settle!: () => void;
+    let settle!: (lost: boolean) => void;
     this.#server.inFlight.set(
       key,
-      new Promise<void>((resolve) => {
+      new Promise<boolean>((resolve) => {
         settle = resolve;
       }),
     );
@@ -543,7 +610,7 @@ class Connection {
     } finally {
       this.#running.delete(request.seq);
       this.#server.inFlight.delete(key);
-      settle();
+      settle(running.lost !== null);
       this.#updateAlive();
       this.#checkDrained();
       if (
@@ -570,6 +637,8 @@ class Connection {
    */
   post(message: OwnerMessage, transfer: ArrayBuffer[] = [], recycling = false): void {
     if (this.#state === "closed") return;
+    if (this.#naming.size > 0 && (message.t === "done" || message.t === "error"))
+      this.#settleNaming(message);
     this.#lastPostAt = this.#server.now();
     this.#port.postMessage(message, recycling ? transfer : transferFor(transfer));
   }
@@ -764,6 +833,7 @@ class Connection {
         blocking: 0,
         bypassing: new Set(),
         retireSequence: null,
+        transaction: new Set(),
         timer: new IdleTransactionTimer(timeoutMs, () => {
           created.engine?.expire();
           this.post({ t: "sessionAborted", session: id, reason: "idleTimeout" });
@@ -926,7 +996,15 @@ class Connection {
     const unblock = (): void => {
       if (blocks) slot.blocking--;
     };
-    const queued = { cancelled: false, close: false };
+    // A duplicate of a request still waiting shares its cancellation.
+    const queued: QueuedDelivery = this.#queued.get(request.seq) ?? {
+      cancelled: false,
+      close: false,
+    };
+    // The drain closes the cache before serving the queue. A lost prepared SELECT still records
+    // nothing, and a committed duplicate still needs its original SQL to describe the answer.
+    if (request.t === "statement" && request.text === null && request.prepared !== null)
+      queued.text ??= this.#prepared.get(String(request.prepared))?.text ?? null;
     this.#queued.set(request.seq, queued);
     // A read that bypassed the queue was issued before this request: whatever this is (BEGIN,
     // DDL, another write), it waits for those reads to settle, as strict order would have made it.
@@ -934,15 +1012,9 @@ class Connection {
     const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
-      // Cancelled while it waited behind its session: never admitted, never run.
-      if (queued.cancelled) {
-        unblock();
-        this.#answerCancelledBeforeStart(request, slot, queued.close);
-        return;
-      }
       let result: void | Promise<void>;
       try {
-        result = this.#serveOne(request, slot);
+        result = this.#serveOne(request, slot, queued);
       } catch (error) {
         unblock();
         throw error;
@@ -1028,6 +1100,28 @@ class Connection {
   }
 
   #answerCancelledBeforeStart(request: Request, slot: SessionSlot, close: boolean): void {
+    // The client names every BEGIN it sends (client.ts `#openedBy`): one cancelled before it
+    // ran, inside an open transaction, names that transaction too, as a refused one does.
+    // A request by prepared handle carries no text: the handle's own SQL (review #91 r6).
+    const text =
+      request.t === "statement"
+        ? (request.text ??
+          (request.prepared === null
+            ? null
+            : (this.#prepared.get(String(request.prepared))?.text ?? null)))
+        : null;
+    // A duplicate of one already answered names nothing again.
+    if (
+      !this.#cancelledBeforeStart.has(request.seq) &&
+      (slot.engine?.transaction ?? "idle") !== "idle" &&
+      (request.t === "begin" || (text !== null && classifyStatementText(text) === "begin"))
+    )
+      slot.transaction.add(request.seq);
+    this.#cancelledBeforeStart.set(request.seq, close);
+    if (this.#cancelledBeforeStart.size > ENDED_TRANSACTIONS_KEPT) {
+      const oldest = this.#cancelledBeforeStart.keys().next().value;
+      if (oldest !== undefined) this.#cancelledBeforeStart.delete(oldest);
+    }
     if (!close) {
       this.post({ t: "error", seq: request.seq, error: toWireError(new CancelledError()) });
       return;
@@ -1051,10 +1145,15 @@ class Connection {
   }
 
   /** Admits and serves one request; returns a promise only if it continues asynchronously. */
-  #serveOne(request: Request, slot: SessionSlot | null): void | Promise<void> {
+  #serveOne(
+    request: Request,
+    slot: SessionSlot | null,
+    queued?: QueuedDelivery,
+  ): void | Promise<void> {
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
-    if (!this.#server.replacementAllows(this, request)) {
+    const drained = queued?.lost === true;
+    if (!drained && !this.#server.replacementAllows(this, request)) {
       this.post({
         t: "error",
         seq: request.seq,
@@ -1062,15 +1161,21 @@ class Connection {
       });
       return;
     }
+    if (drained && request.t === "statement" && request.text === null && queued.text != null)
+      request = { ...request, text: queued.text };
     const server = this.#server;
     const engine = server.engine;
-    // Plan first (synchronous, cached): the scope depends on what the statement is.
-    const session = slot === null ? null : this.#engineSession(slot);
+    const recorded = request.retry ? engine.ledger.recorded(this.clientId, request.seq) : undefined;
+    // The protocol forbids writes on this path, even when there is no parse tree to classify.
+    const queryOnly = request.t === "statement" && request.queryOnly === true;
+    // A recorded failure needs no plan to replay. Normal admission still checks ACK and expiry.
+    // Otherwise plan first (synchronous, cached): the scope depends on what the statement is.
+    const session = slot === null ? null : drained ? slot.engine : this.#engineSession(slot);
     let planned: PlannedStatement | null = null;
     let planError: unknown = null;
     // The text whose lowering threw, if planning failed there (not on a protocol error).
     const lowering: { text: string | null } = { text: null };
-    if (request.t === "statement" && session !== null) {
+    if (request.t === "statement" && session !== null && recorded?.kind !== "failed") {
       try {
         planned = this.#planStatement(session, request, lowering);
         if (
@@ -1082,27 +1187,60 @@ class Connection {
           throw new TypeError(
             "A callback transaction owns its BEGIN, COMMIT and ROLLBACK boundary",
           );
-        if (request.queryOnly === true && planned.kind !== "query")
+        if (queryOnly && planned.kind !== "query")
           throw new TypeError(
             "query() and cursor() accept SELECT statements; use execute() for other statements",
           );
       } catch (error) {
         planError = error;
+        // A handle-only request can fail during re-lowering. Refusal policy needs the same SQL.
+        if (request.text === null && lowering.text !== null)
+          request = { ...request, text: lowering.text };
       }
     }
     const before = session?.transaction ?? "idle";
     const scope = ledgerScope({
       kind: request.t === "admin" && request.session !== undefined ? "statement" : request.t,
-      control: planned?.control ?? null,
+      control: queryOnly ? null : (planned?.control ?? null),
       before,
       retry: request.retry,
       resendable: request.resendable,
     });
     const identity = ledgerIdentity(this.clientId, request, slot?.id ?? 0, scope);
     const now = server.now();
-    const admission = engine.ledger.admit(identity, now);
-    if (admission.kind !== "execute")
-      return this.#answerAdmission(request, admission, planned, slot);
+    // A drained resend may inspect the first outcome but never reserves its sequence or runs.
+    const admission: Admission =
+      drained && request.retry
+        ? recorded === undefined
+          ? { kind: "inFlight" }
+          : { kind: "duplicate", outcome: recorded }
+        : engine.ledger.admit(identity, now);
+    if (admission.kind !== "execute" && !(drained && admission.kind === "sessionLost"))
+      return this.#answerAdmission(request, admission, planned, slot, drained);
+
+    const answeredCancelled = this.#cancelledBeforeStart.get(request.seq);
+    if (slot !== null && (queued?.cancelled === true || answeredCancelled !== undefined)) {
+      const close = queued?.close === true || answeredCancelled === true;
+      if (scope === "standalone" && !close) {
+        // A lost cancellation reply must not let a reconnect execute this standalone write.
+        const error = new CancelledError();
+        const recording = this.#recordRefusal(request, planned, before, error);
+        if (recording !== null) return this.#answerRefusal(request, error, recording);
+      }
+      engine.ledger.settle(this.clientId, request.seq);
+      this.#answerCancelledBeforeStart(request, slot, close);
+      return;
+    }
+    if (drained) {
+      const lost = replacementLoss(request.seq, request.retry);
+      // The drain ends the transaction. Only a standalone write loss can outlive it. Keep the
+      // reservation through publication, so another delivery cannot record over this answer.
+      const recording =
+        scope === "standalone" ? this.#recordRefusal(request, planned, before, lost) : null;
+      if (recording === null) engine.ledger.settle(this.clientId, request.seq);
+      return this.#answerRefusal(request, lost, recording);
+    }
+    if (!queryOnly && slot !== null && this.#namesEndedTransaction(request, planned, slot)) return;
     if (request.retry && !request.resendable) {
       // First sight of a request that depended on its old connection: never run it here. What
       // the ledger's silence proves depends on the request. A BEGIN, COMMIT or ROLLBACK leaves
@@ -1110,12 +1248,13 @@ class Connection {
       // "Durability"): absent, it did not commit. A statement inside a transaction records its
       // outcome in memory only, and its transaction may have committed after it: unknown.
       const control =
-        request.t === "begin" ||
-        request.t === "commit" ||
-        request.t === "rollback" ||
-        planned?.control === "begin" ||
-        planned?.control === "commit" ||
-        planned?.control === "rollback";
+        !queryOnly &&
+        (request.t === "begin" ||
+          request.t === "commit" ||
+          request.t === "rollback" ||
+          planned?.control === "begin" ||
+          planned?.control === "commit" ||
+          planned?.control === "rollback");
       engine.ledger.settle(this.clientId, request.seq);
       this.post({
         t: "error",
@@ -1131,18 +1270,27 @@ class Connection {
       // PostgreSQL before failing; an unadmitted, expired or refused retry above took none.
       if (lowering.text !== null) session?.statementFailed(lowering.text);
       session?.fail();
+      if (
+        scope === "standalone" &&
+        (queryOnly ||
+          planned?.kind === "query" ||
+          (lowering.text !== null && replaySummary(lowering.text, {})?.query === true))
+      ) {
+        engine.ledger.settle(this.clientId, request.seq);
+        return this.#answerRefusal(request, planError, null);
+      }
+      const recording = this.#recordRefusal(request, planned, before, planError);
+      if (recording !== null) return this.#answerRefusal(request, planError, recording);
       if (scope === "standalone")
-        // Refused before it ran, as an execution failure is refused: a resend gets the same
-        // refusal, never a run against a schema changed since (#87 r2 review: a resend after
-        // ADD COLUMN committed the copy the original refused with 42703).
+        // Other non-durable refusals can keep an in-memory answer.
         engine.ledger.record(this.clientId, request.seq, {
           kind: "failed",
           code: errorCode(planError),
+          sqlState: sqlStateOf(planError),
           recordedAtMs: now,
         });
       else this.#finishLedger(request, planned, before, session, null, true, planError);
-      this.post({ t: "error", seq: request.seq, error: toWireError(planError) });
-      return;
+      return this.#answerRefusal(request, planError, null);
     }
     return this.#execute(request, planned, slot, session, before);
   }
@@ -1187,11 +1335,107 @@ class Connection {
     return plan(text);
   }
 
+  /**
+   * Tracks which transaction a BEGIN opens and a COMMIT or ROLLBACK ends (protocol.ts
+   * `RequestHeader.transaction`; lead's #91 ruling: a resent end never ends a different
+   * transaction). An end naming a transaction other than the session's open one is answered here,
+   * without running: as that transaction's end was first answered, or, when the owner no longer
+   * holds that answer and the session has another transaction open, `TransactionEndedError`. With
+   * the session idle an unremembered end runs as an end outside a transaction does.
+   */
+  #namesEndedTransaction(
+    request: Request,
+    planned: PlannedStatement | null,
+    slot: SessionSlot,
+  ): boolean {
+    // Only a statement that failed to plan is classified from its text: lexing every planned
+    // statement's text cost the owner time in proportion to its length.
+    const control =
+      request.t !== "statement"
+        ? request.t
+        : planned !== null
+          ? planned.control
+          : request.text !== null && classifyStatementText(request.text) === "begin"
+            ? "begin"
+            : null;
+    if (control === "begin") {
+      this.#naming.set(request.seq, {
+        slot,
+        begins: true,
+        opens: (slot.engine?.transaction ?? "idle") === "idle",
+      });
+      return false;
+    }
+    if (control !== "commit" && control !== "rollback") return false;
+    const named = request.transaction;
+    // A duplicate of an end gets that end's answer, named or not (review #91 r6: an unnamed end
+    // delivered again ended the session's later transaction).
+    const ended = this.#ended.get(`${String(slot.id)}:${String(request.seq)}`);
+    const state = slot.engine?.transaction ?? "idle";
+    if (
+      ended === undefined &&
+      named !== undefined &&
+      !slot.transaction.has(named) &&
+      state !== "idle"
+    ) {
+      this.#server.engine.ledger.settle(this.clientId, request.seq);
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new TransactionEndedError(named)),
+      });
+      return true;
+    }
+    if (ended !== undefined) {
+      this.#server.engine.ledger.settle(this.clientId, request.seq);
+      if (ended.t === "done")
+        this.post({
+          ...ended,
+          seq: request.seq,
+          summary: {
+            ...ended.summary,
+            replayed: true,
+            transaction: state,
+            catalogVersion: slot.engine?.catalogVersion ?? this.#server.engine.catalogVersion,
+          },
+        });
+      else this.post({ ...ended, seq: request.seq });
+      return true;
+    }
+    this.#naming.set(request.seq, { slot, begins: false, opens: false });
+    return false;
+  }
+
+  /** A BEGIN or an end answered: what its transaction is named, and an end's answer kept. */
+  #settleNaming(message: Extract<OwnerMessage, { t: "done" | "error" }>): void {
+    const naming = this.#naming.get(message.seq);
+    if (naming === undefined) return;
+    this.#naming.delete(message.seq);
+    const { slot } = naming;
+    const open = (slot.engine?.transaction ?? "idle") !== "idle";
+    if (naming.begins) {
+      if (!open) return;
+      if (naming.opens && message.t === "done") slot.transaction.clear();
+      slot.transaction.add(message.seq);
+      return;
+    }
+    // An end that left a transaction open (refused before it ran) ended nothing.
+    if (open) return;
+    const kept = message.t === "done" ? { ...message, columns: null, frames: [] } : message;
+    this.#ended.set(`${String(slot.id)}:${String(message.seq)}`, kept);
+    if (this.#ended.size > ENDED_TRANSACTIONS_KEPT) {
+      const oldest = this.#ended.keys().next().value;
+      if (oldest !== undefined) this.#ended.delete(oldest);
+    }
+    slot.transaction.clear();
+  }
+
   #answerAdmission(
     request: Request,
     admission: Exclude<Admission, { kind: "execute" }>,
     planned: PlannedStatement | null,
     slot: SessionSlot | null,
+    drained: boolean,
   ): void | Promise<void> {
     const seq = request.seq;
     switch (admission.kind) {
@@ -1212,8 +1456,7 @@ class Connection {
         });
         return;
       case "sessionLost":
-        // A statement of an ended generation's transaction: that transaction may have committed
-        // before the generation ended (its statements' outcomes went with it), so not "none".
+        // A transaction may have committed before its generation ended and its outcome was lost.
         this.post({
           t: "error",
           seq,
@@ -1221,17 +1464,34 @@ class Connection {
         });
         return;
       case "inFlight": {
-        const original = this.#server.inFlight.get(`${this.clientId}:${String(seq)}`);
-        if (original === undefined) {
+        if (drained) {
           this.post({
             t: "error",
             seq,
-            error: toWireError(new ProtocolError("Duplicate of an unknown request")),
+            error: toWireError(replacementLoss(seq, true, false, "result")),
           });
           return;
         }
-        // Wait for the original, then answer from the ledger (or run, if it settled).
-        return original.then(() => this.#serveOne(request, slot));
+        const unknown = () => {
+          this.post({
+            t: "error",
+            seq,
+            error: toWireError(new SessionLostError("result", seq, "unknown")),
+          });
+        };
+        const original = this.#server.inFlight.get(`${this.clientId}:${String(seq)}`);
+        if (original === undefined) return unknown();
+        // A live duplicate rechecks after the original finishes. A reconnect can lose the old
+        // delivery without losing an outcome already making its way to durable storage. If it
+        // left no outcome, this waiter cannot use the original's loss as its own answer.
+        return original.then((lost) => {
+          if (
+            this.#drainingForRestore ||
+            (lost && this.#server.engine.ledger.recorded(this.clientId, seq) === undefined)
+          )
+            return unknown();
+          return this.#serveOne(request, slot);
+        });
       }
       case "duplicate":
         this.#replay(request, admission.outcome, planned, slot);
@@ -1250,10 +1510,16 @@ class Connection {
       (outcome.kind === "statement" && outcome.status === "failed")
     ) {
       const code = outcome.kind === "failed" ? outcome.code : (outcome.code ?? "Error");
+      const sqlState = outcome.sqlState ?? null;
+      // Preserve the wire type so a client using an AbortSignal gets its own abort reason.
+      const error =
+        code === "MINNOW_CANCELLED"
+          ? new CancelledError()
+          : new RecordedFailureError(code, sqlState);
       this.post({
         t: "error",
         seq: request.seq,
-        error: toWireError(new RecordedFailureError(code)),
+        error: toWireError(error),
       });
       return;
     }
@@ -1286,7 +1552,21 @@ class Connection {
     const wantedRows =
       (request.t === "statement" && request.result.wantRows && returnsRows) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
-    if (wantedRows) {
+    let rows = 0;
+    for (const value of Object.values(counts)) rows += value;
+    // A modify's RETURNING returns the rows it changed, so one that changed none returned none:
+    // its answer is known, not lost (#91 r4 review: a resent no-op `UPDATE … RETURNING` answered
+    // CommittedWithoutResultError where its first answer was `UPDATE 0` with no rows). Its
+    // columns are known only from a plan at the catalog version its first answer was planned at
+    // (#91 r5 review: after ADD COLUMN a resend reported a column the first answer never had).
+    const noneReturned =
+      wantedRows &&
+      rows === 0 &&
+      planned?.kind === "modify" &&
+      planned.columns.length > 0 &&
+      outcome.catalogVersion === planned.catalogVersion &&
+      !(summary?.createTableAs ?? false);
+    if (wantedRows && !noneReturned) {
       this.post({
         t: "error",
         seq: request.seq,
@@ -1294,20 +1574,28 @@ class Connection {
       });
       return;
     }
-    let rows = 0;
-    for (const value of Object.values(counts)) rows += value;
+    const command =
+      (summary?.createTableAs === true ? summary.command : null) ??
+      planned?.lowered.command ??
+      summary?.command ??
+      (request.t === "commit" ? "COMMIT" : request.t.toUpperCase());
     this.post({
       t: "done",
       seq: request.seq,
-      columns: null,
+      columns: noneReturned
+        ? this.#columnsFor(request, planned.columns, planned.catalogVersion)
+        : null,
       frames: [],
       summary: {
-        command:
-          (summary?.createTableAs === true ? summary.command : null) ??
-          planned?.lowered.command ??
-          summary?.command ??
-          (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
-        rowCount: summary?.createTableAs === true ? summary.rowCount : rows,
+        command,
+        // A row count only where PostgreSQL's tag has one (a write); DDL and COMMIT have none,
+        // as their first answer had none. A CREATE TABLE AS answers its own (`SELECT n`).
+        rowCount:
+          summary?.createTableAs === true
+            ? summary.rowCount
+            : request.t === "write" || ROW_COUNT_COMMANDS.has(command)
+              ? rows
+              : null,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
         replayed: true,
@@ -1318,12 +1606,24 @@ class Connection {
     });
   }
 
-  #context(request: Request, signal: AbortSignal, commits: boolean): RunContext {
+  #context(
+    request: Request,
+    planned: PlannedStatement | null,
+    signal: AbortSignal,
+    commits: boolean,
+  ): RunContext {
     const result = "result" in request ? request.result : null;
     return {
       signal,
       request: commits
-        ? { clientId: this.#clientBytes, sequence: request.seq, sentAtMs: request.sentAtMs }
+        ? {
+            clientId: this.#clientBytes,
+            sequence: request.seq,
+            sentAtMs: request.sentAtMs,
+            // Its answer's columns came from this plan: a replay answers them only at this
+            // catalog version (`#replay`).
+            ...(planned === null ? {} : { catalogVersion: planned.catalogVersion }),
+          }
         : null,
       windowBytes: result?.windowBytes ?? 2 * BATCH_TARGET_BYTES,
       frameRows: result?.frameRows ?? null,
@@ -1368,6 +1668,7 @@ class Connection {
     const running: Running = {
       abort,
       session: slot?.id ?? null,
+      retry: request.retry,
       live: request.live || this.#livenessHeld,
       closeEarly: false,
       cancelled: false,
@@ -1378,12 +1679,12 @@ class Connection {
     const key = `${this.clientId}:${String(request.seq)}`;
     // Registered only once the request goes asynchronous: a synchronous answer completes before
     // any other message, so no duplicate can find it in flight.
-    let settleFlight: (() => void) | null = null;
+    let settleFlight: ((lost: boolean) => void) | null = null;
     const goAsync = () => {
       server.asynchronous++;
       server.inFlight.set(
         key,
-        new Promise<void>((resolve) => {
+        new Promise<boolean>((resolve) => {
           settleFlight = resolve;
         }),
       );
@@ -1393,14 +1694,14 @@ class Connection {
       this.#running.delete(request.seq);
       if (settleFlight !== null) {
         server.inFlight.delete(key);
-        settleFlight();
+        settleFlight(running.lost !== null);
       }
       this.#updateAlive();
       this.#checkDrained();
     };
 
     // The commit identity goes to every run that may commit; the composition decides.
-    const context = this.#context(request, abort.signal, true);
+    const context = this.#context(request, planned, abort.signal, true);
     let run: Run | SyncRun | null = null;
     const inSession = (): EngineSession => {
       if (session === null) throw new ProtocolError(`${request.t} needs a session`);
@@ -1516,12 +1817,13 @@ class Connection {
         }
       }
     } catch (error) {
-      this.#finishLedger(request, planned, before, session, null, true, error);
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(this.#mapError(error, running)),
-      });
+      // Synchronous: nothing has lost this run yet (`running` is this call's own).
+      const mapped = this.#mapError(error, running);
+      const recording = this.#recordRefusal(request, planned, before, mapped, run);
+      if (recording === null)
+        this.#finishLedger(request, planned, before, session, null, true, error);
+      const answer = this.#answerRefusal(request, mapped, recording);
+      if (answer !== undefined) return answer.finally(finish);
       finish();
       return;
     }
@@ -1850,12 +2152,25 @@ class Connection {
       await run.done.catch((runError: unknown) => {
         failure = runError;
       });
-      this.#finishLedger(request, planned, before, session, null, true, failure, run);
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(this.#mapError(failure, running)),
-      });
+      const mapped = this.#mapError(failure, running);
+      let recording: Promise<void> | null = null;
+      if (!this.#settleLost(request, running, run)) {
+        // A loss answered on an open connection is recorded as answered (`#settleLost`).
+        recording = this.#recordRefusal(request, planned, before, mapped, run);
+        if (recording === null)
+          this.#finishLedger(
+            request,
+            planned,
+            before,
+            session,
+            null,
+            true,
+            running.lost ?? failure,
+            run,
+          );
+      }
+      const answer = this.#answerRefusal(request, mapped, recording);
+      if (answer !== undefined) await answer;
       if (stream.posted.length === 0) this.#streams.delete(request.seq);
     }
   }
@@ -1899,11 +2214,94 @@ class Connection {
     );
   }
 
+  /**
+   * A run lost with its connection before the commit point (the connection ended, or the owner
+   * stepped down) has no outcome: nobody saw its loss, and its error is not an answer (lead's
+   * ruling, RESEND_AFTER_LOST_RUN_ANSWERS_57014: it was recorded with the run's own cancellation,
+   * so a resend answered a 57014 nobody asked for). Its admission is settled and nothing is
+   * recorded, so a resend runs it and it commits once. True when that applies. A loss answered on
+   * an open connection (an import's drain, the idle-result sweep) is an answer like any other:
+   * the caller records it, so a redelivery gets it again (#91 r7 review P-S1, lead's ruling),
+   * unless it is uncertainty about an earlier delivery's effect, not an outcome.
+   */
+  #settleLost(request: Request, running: Running, run: Run | SyncRun | null | undefined): boolean {
+    if (running.lost === null || (run != null && "reachedCommit" in run && run.reachedCommit))
+      return false;
+    const uncertainReplacement =
+      this.#drainingForRestore &&
+      running.lost instanceof SessionLostError &&
+      running.lost.effect === "unknown";
+    if (this.#state !== "closed" && !uncertainReplacement) return false;
+    this.#server.engine.ledger.settle(this.clientId, request.seq);
+    return true;
+  }
+
   #mapError(error: unknown, running: Running): unknown {
     if (running.lost !== null) return running.lost;
     if (running.cancelled && (error instanceof QueryCancelledError || running.abort.signal.aborted))
       return new CancelledError();
     return error;
+  }
+
+  /**
+   * A standalone request refused before its commit (while it was planned, or while it ran), but
+   * not a query or a transaction control: records the refusal durably (`OwnerEngine.
+   * recordFailure`), so a resend is refused the same way after an owner change too (format/
+   * ledger.ts "Outcomes by kind"). Leave the admission in flight: the write path publishes the
+   * outcome, after the log flush in strict mode. Null when a durable record does not apply.
+   */
+  #recordRefusal(
+    request: Request,
+    planned: PlannedStatement | null,
+    before: AnsweredRequest["before"],
+    error: unknown,
+    run?: Run | SyncRun | null,
+  ): Promise<void> | null {
+    if (request.t !== "statement" && request.t !== "write") return null;
+    if (request.t === "statement" && request.queryOnly === true) return null;
+    // Past its commit boundary a failure's outcome is the write path's to tell (the ledger then
+    // settles it); a synchronous point read never commits.
+    if (before !== "idle" || (run != null && "reachedCommit" in run && run.reachedCommit))
+      return null;
+    if (planned !== null && (planned.kind === "query" || planned.control !== null)) return null;
+    // A query that failed to plan is still a query: no durable record, and so no strict flush
+    // wait before its answer (#91 r4 review: a mistyped SELECT paid both).
+    if (planned === null && request.t === "statement" && request.text !== null)
+      if (replaySummary(request.text, {})?.query === true) return null;
+    if (this.#state === "closed") return null;
+    return this.#server.engine.recordFailure(
+      { clientId: this.#clientBytes, sequence: request.seq, sentAtMs: request.sentAtMs },
+      { code: errorCode(error), sqlState: sqlStateOf(error) },
+    );
+  }
+
+  #answerRefusal(
+    request: Request,
+    error: unknown,
+    recording: Promise<void> | null,
+  ): void | Promise<void> {
+    const answer = (failure: unknown) =>
+      this.post({ t: "error", seq: request.seq, error: toWireError(failure) });
+    if (recording === null) return answer(error);
+    const completion = recording.then(
+      () => {
+        answer(error);
+        return false;
+      },
+      (failure: unknown) => {
+        // A failed publication is not the statement's outcome. Never replay it as a refusal.
+        this.#server.engine.ledger.settle(this.clientId, request.seq);
+        answer(failure);
+        return true;
+      },
+    );
+    const flights = this.#server.inFlight;
+    const key = `${this.clientId}:${String(request.seq)}`;
+    // An executing run already has a flight. A planning refusal or a queued loss does not.
+    if (flights.has(key)) return completion.then(() => undefined);
+    const flight = completion.finally(() => flights.delete(key));
+    flights.set(key, flight);
+    return flight.then(() => undefined);
   }
 
   /** Applies `ledgerAction` to an answered request. */
@@ -1943,6 +2341,7 @@ class Connection {
         ledger.record(this.clientId, request.seq, {
           kind: "failed",
           code: errorCode(error),
+          sqlState: sqlStateOf(error),
           recordedAtMs: now,
         });
         return;
@@ -1951,8 +2350,9 @@ class Connection {
           kind: "statement",
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
-          ...(failed ? { code: errorCode(error) } : {}),
+          ...(failed ? { code: errorCode(error), sqlState: sqlStateOf(error) } : {}),
           recordedAtMs: now,
+          ...(planned === null ? {} : { catalogVersion: planned.catalogVersion }),
         });
         return;
       case "settle":
@@ -2286,6 +2686,10 @@ class Connection {
         this.#endGeneration(slot);
       } finally {
         this.#sessions.delete(slot.id);
+        if (this.#sessions.size === 0) {
+          this.#onRestoreSessionsClosed?.();
+          this.#onRestoreSessionsClosed = undefined;
+        }
       }
     }
   }

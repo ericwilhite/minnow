@@ -232,8 +232,6 @@ class StandinStatement {
 class StandinTransaction {
   working: State;
   wrote = false;
-  /** `WriteTransaction.recordRequest`: the commit records its request even with no effect. */
-  recordsRequest = false;
   state: WriteTransaction["state"] = "open";
   #statements = 0;
   readonly #savepoints: State[] = [];
@@ -281,11 +279,6 @@ class StandinTransaction {
       return Promise.reject(new TransactionStateError("The transaction is not open"));
     this.state = "committing";
     return Promise.resolve(this.path.commit(this, request));
-  }
-
-  recordRequest(): void {
-    if (this.state !== "open") throw new TransactionStateError("The transaction is not open");
-    this.recordsRequest = true;
   }
 
   rollback(): void {
@@ -489,8 +482,20 @@ export class StandinWritePath implements WritePath {
     }
   }
 
+  /** `WritePath.recordOutcome`: a frame with only the request, recorded as a commit's is. */
+  recordOutcome(request: CommitRequest): Promise<CommitReceipt> {
+    const lsn = ++this.appliedLsn;
+    if (this.durability === "relaxed") this.#record(lsn, request);
+    else this.#pendingOutcomes.push({ lsn, request });
+    const durable = new Promise<void>((resolve) => {
+      this.#durableWaiters.push({ lsn, resolve });
+    });
+    this.#scheduleFlush();
+    return Promise.resolve({ wrote: true, lsn, durable });
+  }
+
   commit(tx: StandinTransaction, request: CommitRequest | null): CommitReceipt {
-    const wrote = tx.wrote || (request !== null && tx.recordsRequest);
+    const wrote = tx.wrote;
     let lsn = tx.baseLsn;
     if (wrote) {
       lsn = ++this.appliedLsn;
@@ -514,12 +519,27 @@ export class StandinWritePath implements WritePath {
     const clientId = [...request.clientId]
       .map((byte) => byte.toString(16).padStart(2, "0"))
       .join("");
-    this.ledger.record(clientId, request.sequence, {
-      kind: "committed",
-      lsn,
-      counts: request.counts,
-      recordedAtMs: this.#now(),
-    });
+    this.ledger.record(
+      clientId,
+      request.sequence,
+      request.failure === undefined
+        ? {
+            kind: "committed",
+            lsn,
+            counts: request.counts,
+            recordedAtMs: this.#now(),
+            ...(request.catalogVersion === undefined
+              ? {}
+              : { catalogVersion: request.catalogVersion }),
+          }
+        : {
+            kind: "failed",
+            code: request.failure.code,
+            sqlState: request.failure.sqlState,
+            lsn,
+            recordedAtMs: this.#now(),
+          },
+    );
   }
 
   #scheduleFlush(): void {

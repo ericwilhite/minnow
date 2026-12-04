@@ -106,6 +106,7 @@ export function prepareOwnerExport(
     catalog: catalog.view,
     ledger: new RequestLedger(),
     sequences: { next: unsupported, set: unsupported },
+    recordOutcome: unsupported,
     failure: null,
     pin: () => {
       let released = false;

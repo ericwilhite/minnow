@@ -7,6 +7,7 @@ import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { Governor } from "../memory/governor.js";
 import { Harness } from "../write/test-support.js";
+import type { SimDisk } from "../storage/sim-disk.js";
 
 /** Native notification dispatch is a task after commit bookkeeping. Cross that boundary before
  * interpreting a momentarily idle runtime as completion of the just-committed invalidation. */
@@ -22,8 +23,12 @@ export async function until(check: () => boolean): Promise<void> {
 export async function setup(
   cap?: number,
   configure?: (engine: ReturnType<typeof composeEngine>, governor: Governor) => void,
+  durability: "strict" | "relaxed" = "strict",
+  /** The simulated disk to open over (a power cut's image, write/test-support.ts
+   * `powerLossImage`); the memory store when absent. */
+  disk?: SimDisk,
 ) {
-  const h = new Harness("strict", "memory");
+  const h = new Harness(durability, disk === undefined ? "memory" : "sim", undefined, disk);
   if (cap !== undefined) Object.defineProperty(h, "governor", { value: new Governor(cap) });
   await h.open();
   const spill = new MemorySpillService();

@@ -1053,6 +1053,7 @@ export const STATEMENT_KIND_STATES = [
   "compiled rollback",
   "compiled savepoint",
   "compiled other",
+  "compiled behind a nested comment",
   "multi-statement",
   "refused by the front end",
   "compiled past a line comment ended by a carriage return",
@@ -3015,6 +3016,8 @@ export const WRITE_REQUEST_BUFFER_STATES = [
   "single-buffer metadata",
   "sequence UTF-8",
   "no unowned string buffer",
+  "recorded refusal",
+  "recorded catalog version",
 ] as const;
 
 /** B3/B5: async sequence callers stop at cancellation before continuing batched inputs. */
@@ -6613,10 +6616,10 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader13 barrier",
-  "writer13 barrier",
-  "manifest16 barrier",
-  "commit body9",
+  "reader14 barrier",
+  "writer14 barrier",
+  "manifest17 barrier",
+  "commit body10",
   "wide sequence preserved",
   "checksummed roundtrip",
 ] as const;
@@ -14811,4 +14814,203 @@ export const CTAS_COMMENT_REACH = [
   "no clause",
   "WITH DATA",
   "WITH NO DATA",
+] as const;
+
+/**
+ * Every served standalone request answered once (next/testing/request-outcomes.test.ts): each
+ * request kind, with and without a change in between, resent on the same owner and after an
+ * owner change, its first answer a success and a refusal.
+ */
+export const REQUEST_OUTCOME_REACH = [
+  "create if not exists skip",
+  "drop if exists skip",
+  "create index if not exists skip",
+  "create table as skip",
+  "update matching no row",
+  "delete matching no row",
+  "insert that conflicts",
+  "refused while planned",
+  "refused while running",
+  "write with an effect",
+  "changed in between",
+  "unchanged in between",
+  "resent same owner",
+  "resent after an owner change",
+  "resent after a log recycle and an owner change",
+  "strict",
+  "relaxed",
+  "first answer done",
+  "first answer refused",
+  "by prepared handle",
+  "by prepared handle, refused",
+  "update returning, matching no row",
+  "query refused while planned",
+  "invalidated prepared query resent on the same owner",
+  "invalidated prepared query resent after a power cut",
+  "query-only syntax refusal",
+  "unclassified syntax refusal",
+  "query-only syntax refusal resent on the same owner",
+  "query-only syntax refusal resent after a power cut",
+  "resent after a power cut",
+  "update returning, a column added",
+  "delete returning, a column renamed",
+  "delete returning, its column dropped",
+  "catalog changed: rows answered as lost",
+] as const;
+
+/** next/write/request-records.test.ts (#91 r4 review P1). */
+export const REQUEST_RECORDS_REACH = [
+  "strict",
+  "relaxed",
+  "clean reopen",
+  "power cut",
+  "waited: queue pressure",
+  "waited: behind a streamed append",
+  "records of different bytes started together",
+] as const;
+
+/**
+ * A COMMIT or ROLLBACK delivered again on its connection after a later transaction began
+ * (next/testing/request-outcomes.test.ts, lead's #91 ruling): each end, through SQL and through
+ * session requests, after writes or none, after a failure, with the next BEGIN pipelined behind it
+ * or sent after its answer, delivered again plainly or as a retry.
+ */
+export const TRANSACTION_END_IDENTITY_REACH = [
+  "COMMIT",
+  "ROLLBACK",
+  "END",
+  "ABORT",
+  "via SQL",
+  "via session requests",
+  "ended transaction wrote",
+  "ended transaction wrote nothing",
+  "ended transaction failed",
+  "next BEGIN pipelined",
+  "next BEGIN after the answer",
+  "no next transaction",
+  "duplicate plain",
+  "duplicate retry",
+  "answered from the ledger",
+  "answered from the remembered end",
+  "stale duplicate not answered",
+  "later transaction kept open",
+  "comments: none",
+  "comments: block",
+  "comments: nested block",
+  "comments: line",
+  "comments: trailing",
+  "refused: none",
+  "refused: after a failed statement",
+  "refused: a second BEGIN",
+  "refused: an unplannable BEGIN",
+  "refused: a scoped BEGIN",
+  "cancelled while queued: none",
+  "cancelled while queued: BEGIN",
+  "cancelled while queued: COMMIT",
+  "cancelled while queued: ROLLBACK",
+  "cancelled while queued: plain statement",
+] as const;
+
+/**
+ * request-outcomes.test.ts "a run lost with its connection has no outcome": the lead's ruling
+ * RESEND_AFTER_LOST_RUN_ANSWERS_57014 (#93 r6's property found it).
+ */
+export const LOST_RUN_RESEND_REACH = [
+  "write with an effect",
+  "update with an effect",
+  "update matching no row",
+  "refused while running",
+  "create table",
+  "waiting for the writer turn",
+  "its commit flushing",
+  "lost by a reconnect",
+  "lost by an owner change",
+  "strict",
+  "relaxed",
+  "the recorded answer",
+  "run by its resend",
+] as const;
+
+/**
+ * request-outcomes.test.ts "a request an import's drain loses keeps that answer when the import
+ * fails": the lead's #91 r8 rulings 2 to 4 (#91 r7 review P-D1, P-D2).
+ */
+export const IMPORT_DRAIN_LOST_REACH = [
+  "write with an effect",
+  "update with an effect",
+  "update matching no row",
+  "refused while running",
+  "create table",
+  "running",
+  "queued behind a lost run",
+  "12 or more queued losses before abort",
+  "six losses before install",
+  "resent on the same owner",
+  "resent after an owner restart",
+  "successful import on the same owner",
+  "successful import after an owner restart",
+] as const;
+
+/** request-outcomes.test.ts: a stopped delivery must not override an earlier answer. */
+export const IMPORT_DRAIN_DUPLICATE_REACH = [
+  "committed duplicate on the same connection",
+  "committed duplicate on a new connection",
+  "committed duplicate cancelled while queued",
+  "cancelled read delivered beside a writer",
+  "waiting duplicate whose original is drained",
+] as const;
+
+/** request-outcomes.test.ts: a queued resend's first answer, or unknown, during an import drain. */
+export const IMPORT_DRAIN_RESEND_REACH = [
+  "recorded write",
+  "recorded write with RETURNING",
+  "unrecorded write",
+  "unrecorded write with RETURNING",
+  "running resend can run again after abort and restart",
+] as const;
+
+export const STRICT_OUTCOME_PUBLICATION_REACH = [
+  "planning refusal held across duplicate admission",
+  "execution refusal held across duplicate admission",
+  "no-op held across duplicate admission",
+  "loss held across duplicate admission",
+] as const;
+
+/** Queued standalone cancellation with a lost reply, in memory and after power loss. */
+export const LOST_CANCELLATION_REPLY_REACH = [
+  "reconnect",
+  "restart",
+  "reconnect with held flush",
+  "restart with held flush",
+] as const;
+
+/**
+ * request-outcomes.test.ts "pipelined, cancelled and resent ends end only their own transaction":
+ * the #91 r6 review's shapes (a second end pipelined behind the first, a stray end, two cancelled
+ * ends with an end that ran between, a BEGIN by prepared handle cancelled) and their duplicates.
+ */
+export const TRANSACTION_END_SEQUENCE_REACH = [
+  "via SQL",
+  "via session requests",
+  "before: idle",
+  "before: open",
+  "before: open and wrote",
+  "duplicate plain",
+  "duplicate retry",
+  "own end COMMIT",
+  "own end ROLLBACK",
+  "rows committed",
+  "nothing committed",
+  "duplicate of an unnamed end",
+  "duplicate of a named end",
+  "a duplicate after a later BEGIN",
+  "a second end pipelined behind the first",
+  "a stray end before any BEGIN",
+  "two cancelled ends, an end ran between",
+  "an end cancelled",
+  "a BEGIN cancelled",
+  "a BEGIN by prepared handle cancelled",
+  "duplicate of a cancelled BEGIN, answered",
+  "duplicate of a cancelled end, answered",
+  "duplicate of a cancelled INSERT, answered",
 ] as const;

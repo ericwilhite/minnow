@@ -5,7 +5,7 @@ import { seedsFor } from "../../testing/seeds.js";
 import { createReach, WRITE_REQUEST_BUFFER_STATES } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { SMALL_COMMIT_BYTES } from "./commit-buffers.js";
-import { encodeBody } from "./body.js";
+import { decodeBody, encodeBody } from "./body.js";
 import { ByteWriter } from "./bytes.js";
 import {
   Harness,
@@ -26,6 +26,10 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
         fc.record({
           size: fc.constantFrom(1, 300000),
           token: fc.constantFrom("x", "😀", '\\\u0000"', "\ud800"),
+          /** A recorded refusal (format/ledger.ts): both encoders write its code and SQLSTATE. */
+          failed: fc.boolean(),
+          /** The catalog version its statement was planned at (format/log-frame.ts). */
+          catalogVersion: fc.option(fc.constantFrom(0, 1, 300, 2 ** 40), { nil: undefined }),
         }),
         async (s) => {
           reach.beginHistory();
@@ -93,8 +97,15 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
               sequence: 1,
               sentAtMs: 1234,
               counts,
+              ...(s.failed
+                ? { failure: { code: `MINNOW_${s.token}`, sqlState: s.size > 1 ? "23505" : null } }
+                : {}),
+              ...(s.catalogVersion === undefined ? {} : { catalogVersion: s.catalogVersion }),
             };
+            if (s.failed) reach.reach("recorded refusal");
+            if (s.catalogVersion !== undefined) reach.reach("recorded catalog version");
             const expected = encodeBody({ request, effects: tx.effects(new ByteWriter()) });
+            expect(decodeBody(expected).request, "the request decodes as encoded").toEqual(request);
             const large = expected.length > SMALL_COMMIT_BYTES;
             reach.reach(large ? "streamed metadata" : "single-buffer metadata");
             const stringify = JSON.stringify;
@@ -132,7 +143,18 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
           expect(h.governor.usedBytes).toBe(0);
         },
       ),
-      { seed, numRuns: 8 },
+      {
+        seed,
+        numRuns: 8,
+        // A recorded refusal, and a recorded catalog version, through each encoder (the small one
+        // and the streamed one).
+        examples: [
+          [{ size: 1, token: "x", failed: true, catalogVersion: undefined }],
+          [{ size: 300000, token: "😀", failed: true, catalogVersion: undefined }],
+          [{ size: 1, token: "x", failed: false, catalogVersion: 300 }],
+          [{ size: 300000, token: "😀", failed: false, catalogVersion: 2 ** 40 }],
+        ],
+      },
     );
   }, 120_000);
 it("reaches both request encoders", () => reach.assertReached());

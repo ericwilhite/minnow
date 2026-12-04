@@ -1185,6 +1185,19 @@ function writeClient(out: ByteWriter, client: ClientLedgerEntry): void {
       out.f64(value);
     }
     out.f64(outcome.recordedAtMs);
+    // A committed outcome: its catalog version when planned (0 none, 3 with it). A recorded
+    // refusal: its code and SQLSTATE (format/ledger.ts "Outcomes by kind").
+    if (outcome.failure === undefined) {
+      if (outcome.catalogVersion === undefined) out.u8(0);
+      else {
+        out.u8(3);
+        out.uint(outcome.catalogVersion);
+      }
+    } else {
+      out.u8(outcome.failure.sqlState === null ? 1 : 2);
+      out.string(outcome.failure.code);
+      if (outcome.failure.sqlState !== null) out.string(outcome.failure.sqlState);
+    }
   }
 }
 
@@ -1206,7 +1219,18 @@ function readClient(reader: ByteReader): ClientLedgerEntry {
       previous = key;
       counts[key] = reader.f64();
     }
-    outcomes.push({ sequence, lsn, counts, recordedAtMs: reader.f64() });
+    const recordedAtMs = reader.f64();
+    const failed = reader.u8();
+    valid(failed <= 3, "Bad ledger outcome kind");
+    if (failed === 0) outcomes.push({ sequence, lsn, counts, recordedAtMs });
+    else if (failed === 3)
+      outcomes.push({ sequence, lsn, counts, recordedAtMs, catalogVersion: reader.uint() });
+    else {
+      valid(countCount === 0, "A recorded refusal has counts");
+      const code = reader.string();
+      const sqlState = failed === 2 ? reader.string() : null;
+      outcomes.push({ sequence, lsn, counts, recordedAtMs, failure: { code, sqlState } });
+    }
   }
   return { clientId, resolvedThrough, outcomes };
 }

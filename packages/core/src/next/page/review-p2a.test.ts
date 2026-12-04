@@ -330,6 +330,7 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
         out.f64(1);
       }
       out.f64(0); // recorded at
+      out.u8(0); // a committed outcome, not a recorded refusal (manifest 16)
       out.uint(0); // no extent list pages (ruling R25)
       out.u8(0); // no FTS checkpoint (manifest 9)
       out.u8(0); // no staged FTS preparation
