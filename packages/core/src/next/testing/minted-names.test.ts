@@ -23,7 +23,7 @@ function sources(dir: string): string[] {
 
 /** The old spellings of engine-made names, as a string or template literal opens them. */
 const OLD_SPELLINGS =
-  /["'`](?:\((?:dual|distinct|ordered|bound view|merge source|locator|mark|bm25|exists row|subquery catalog|full row|series stop|series step)\)|\((?:window|order|recursive|derived|union|group|argument|aggregate|old|passthrough|returning parameter|full marker|full column|full result|json table|window column|window visible|order visible) ?\$\{|\((?:window|order) \d+\)|__catalog_cte|__view_source)/u;
+  /["'`](?:\((?:dual|distinct|ordered|bound view|merge source|locator|mark|bm25|exists row|subquery catalog|full row|series stop|series step)\)|\((?:window|order|recursive|derived|union|group|argument|aggregate|old|passthrough|returning parameter|full marker|full column|full result|json table|window column|window visible|order visible) ?\$\{|\((?:window|order) \d+\)|__catalog_cte|__view_source|corr_\$\{)/u;
 
 /**
  * NUL in these sources that is not a name: cache keys joined with NUL, the parameterizer's token

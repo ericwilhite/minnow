@@ -178,6 +178,12 @@ export const unsupportedFeatures: readonly UnsupportedFeatureRecord[] = [
       "version(), current_user, session_user, current_schema, pg_typeof, and setseed describe a server this engine is not; SHOW server_version answers the version question.",
   },
   {
+    id: "identifier.unicode-escape",
+    error: "Unsupported SQL character: &",
+    notes:
+      'Unicode-escape identifiers (U&"…", with or without UESCAPE) are refused. Write the character itself inside an ordinary double-quoted identifier instead.',
+  },
+  {
     id: "join.right-multi",
     error: "RIGHT JOIN is only supported as the sole join",
     notes:

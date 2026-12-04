@@ -32,6 +32,7 @@
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { LoweredStatement } from "./lowerer.js";
+import { NUL } from "../../engine/minted-names.js";
 
 /** A statement with its liftable literals moved into trailing placeholders. */
 export interface ParameterizedText {
@@ -278,6 +279,8 @@ function scan(text: string): Token[] | null {
  * when nothing is liftable.
  */
 export function parameterize(text: string): ParameterizedText | null {
+  // Text holding NUL is the tokenizer's to refuse (0A000), never a lifted literal's to bind.
+  if (text.includes(NUL)) return null;
   const tokens = scan(text);
   if (tokens === null) return null;
   const [first] = tokens;

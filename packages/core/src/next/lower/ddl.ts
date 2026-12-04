@@ -39,6 +39,7 @@ import { UnsupportedPlanError } from "../errors.js";
 import { coerce, ParameterTypes } from "./coerce.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
+import { NUL } from "../../engine/minted-names.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
 import {
   generatedValue,
@@ -217,12 +218,31 @@ function tableDefinition(statement: CreateTable): TableDefinition {
   };
 }
 
+/**
+ * A schema-DSL name reaches the catalog without SQL text, so it gets the tokenizer's refusal of
+ * NUL here: no catalog name can then equal a name the engine mints (`mint`, #109).
+ */
+export function schemaName(name: string): string {
+  if (name.includes(NUL))
+    throw new PlanningError("Unsupported character in a name: U+0000", "0A000");
+  return name;
+}
+
 /** A table definition as the next catalog's `TableInput`. */
 export function tableInput(
   definition: TableDefinition,
   catalog: CatalogView,
   source: "sql" | "schema",
 ): TableInput {
+  if (source === "schema")
+    for (const name of [
+      definition.name,
+      ...definition.columns.map((column) => column.name),
+      ...(definition.checks ?? []).map((check) => check.name),
+      ...(definition.foreignKeys ?? []).map((key) => key.name),
+      ...(definition.uniqueConstraints ?? []).map((constraint) => constraint.name),
+    ])
+      schemaName(name);
   const columns = definition.columns.map((raw) => {
     const front = source === "schema" ? withSchemaWidths(raw) : raw;
     const { type, declared } = declaredColumnType(

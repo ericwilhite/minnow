@@ -21,10 +21,15 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { mint, type MintKind } from "../../engine/minted-names.js";
+import { compileWithDeclaredTypes } from "../../engine/query.js";
+import { column, schema, table } from "../../engine/schema.js";
 import {
   createReach,
   NEXT_RELATION_NAMES_REACH,
   NEXT_NAME_ROLE_REACH,
+  NEXT_NUL_LITERAL_REACH,
+  NEXT_SCHEMA_NAME_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -309,6 +314,8 @@ const ENGINE_SPELLINGS = [
   "__view_source",
   "__catalog_cte",
   "(subquery catalog)",
+  "corr_1",
+  "corr_2",
 ] as const;
 const NEAR_MISSES = ["(Dual)", "( dual)", "(window  1)", "(order 01)", "(window column 0) "];
 const NUL_SPELLINGS = [
@@ -449,6 +456,16 @@ const ROLES: Record<(typeof NEXT_NAME_ROLE_REACH)[number], (n: string, x: number
   "window name, window": (n) => [
     `SELECT z, row_number() OVER ${n} AS rn FROM t WINDOW ${n} AS (ORDER BY y) ORDER BY 1`,
   ],
+  // The optimizer joins a correlated subquery back as a derived source of its own; neither its
+  // alias nor its columns may answer a name the query writes.
+  "qualifier and column, correlated subquery": (n) => [
+    `CREATE TABLE c (k integer, ${n} integer)`,
+    "INSERT INTO c VALUES (1, 10), (2, 20)",
+    `SELECT k, ${n} FROM c WHERE ${n} > (SELECT min(y) FROM t WHERE t.y = c.k) ORDER BY 1`,
+    `SELECT count(${n}.*) AS n FROM c WHERE EXISTS (SELECT 1 FROM t WHERE t.y = c.k)`,
+    `SELECT k FROM c WHERE c.k > (SELECT max(y) FROM t WHERE t.y = c.k) - 5 ORDER BY ${n}.k`,
+    "DROP TABLE c",
+  ],
   "view, DROP with a dependent view": (n) => [
     `CREATE VIEW ${n} AS SELECT 1 AS v`,
     `CREATE VIEW dv AS SELECT v FROM ${n}`,
@@ -498,6 +515,7 @@ const TARGETS: Record<keyof typeof ROLES, readonly string[]> = {
   "output alias, window": ["(window column 0)", "(window 1)", "(window 2)", "(window visible 1)"],
   "window name, window": ["(window 1)", "(window column 0)", "window"],
   "view, DROP with a dependent view": ["(dual)"],
+  "qualifier and column, correlated subquery": ["corr_1", "corr_2", "correlation_value"],
 };
 const ROLE_NAMES = Object.keys(ROLES) as Array<keyof typeof ROLES>;
 const quoteName = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -509,6 +527,7 @@ const CLEANUP = (n: string) => [
   `DROP VIEW IF EXISTS ${n}`,
   `DROP TABLE IF EXISTS ${n}`,
   "DROP TABLE IF EXISTS g",
+  "DROP TABLE IF EXISTS c",
   "DROP TABLE IF EXISTS t",
 ];
 
@@ -565,3 +584,134 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
     expect(refused.nul, "histories with a NUL spelling").toBeGreaterThanOrEqual(3);
     expect(refused.uescape, "histories with a U& spelling").toBeGreaterThanOrEqual(3);
   }, 900_000);
+
+// The schema DSL names tables and columns without SQL text, so the tokenizer's refusal of NUL does
+// not reach it: next/ refuses such a name itself. Each history draws a kind the engine mints and
+// gives its next/ spelling to a DSL table or column, or names a DSL table like the binding of a
+// stored view's source (computed from the catalog's ids), and checks the refusal and the view.
+// A SQL table spelled like that binding without its NULs is an ordinary table: neither the view
+// nor a read of the table may confuse the two.
+const SCHEMA_KINDS: ReadonlyArray<readonly [MintKind, ...Array<string | number>]> = [
+  ["dual"],
+  ["window", 1],
+  ["window column", 0],
+  ["order", 1],
+  ["cte work table", "r"],
+  ["union", 1],
+  ["correlation value"],
+  ["correlation alias", 1],
+  ["sort", 1],
+  ["bound view"],
+];
+for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
+  it(`gives no schema-DSL name a spelling the engine mints (seed ${String(seed)})`, async () => {
+    const reach = createReach("schema-DSL names", NEXT_SCHEMA_NAME_REACH, { minimum: 3 });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...SCHEMA_KINDS),
+        fc.constantFrom(...NEXT_SCHEMA_NAME_REACH),
+        async ([kind, ...parts], role) => {
+          reach.beginHistory();
+          let stripped: string | undefined;
+          const statements = [
+            "CREATE TABLE src (v integer)",
+            "INSERT INTO src VALUES (1), (2)",
+            "CREATE VIEW sv AS SELECT v FROM src",
+          ];
+          try {
+            for (const s of statements) expect(await next(s), s).toBe(await postgres(s));
+            const catalog = owner.core.harness.path.catalog;
+            const view = catalog.views.find((v) => v.name === "sv");
+            const source = catalog.tableByName("src");
+            const name = compileWithDeclaredTypes(() =>
+              role === "table name" || role === "column name"
+                ? mint(kind, ...parts)
+                : mint("view binding", view?.id ?? -1, "table", source?.id ?? -1),
+            );
+            if (role === "a SQL table spelled like that binding without NUL") {
+              stripped = quoteName(name.replaceAll("\u0000", ""));
+              const q = stripped;
+              for (const s of [
+                `CREATE TABLE ${q} (v integer)`,
+                `INSERT INTO ${q} VALUES (70)`,
+                "SELECT v FROM sv ORDER BY 1",
+                `SELECT v FROM ${q} ORDER BY 1`,
+                `DROP TABLE ${q}`,
+              ])
+                expect(await next(s), s).toBe(await postgres(s));
+              reach.reach(role);
+              return;
+            }
+            const declared =
+              role === "column name"
+                ? table("dsl", { k: column.integer(), [name]: column.integer().nullable() })
+                : table(name, { v: column.integer().nullable() });
+            const refusal = await owner.engine.migrate(schema([declared])).then(
+              () => "ok",
+              (error: unknown) => String((error as { sqlState?: string }).sqlState),
+            );
+            expect(refusal, JSON.stringify(name)).toBe("0A000");
+            const read = "SELECT v FROM sv ORDER BY 1";
+            expect(await next(read), read).toBe(await postgres(read));
+            reach.reach(role);
+          } finally {
+            for (const s of [
+              "DROP VIEW IF EXISTS sv",
+              "DROP TABLE IF EXISTS src",
+              ...(stripped === undefined ? [] : [`DROP TABLE IF EXISTS ${stripped}`]),
+            ]) {
+              await postgres(s);
+              await next(s);
+            }
+          }
+        },
+      ),
+      { seed, numRuns: 60 },
+    );
+    reach.assertReached();
+  }, 300_000);
+
+// RULINGS #109 r2 NUL: next/ refuses a statement holding NUL anywhere with 0A000. Literal
+// auto-parameterization reads the text before the tokenizer does, so once a statement of the same
+// shape was cached, a string literal holding NUL went to the binder instead (22023). Each history
+// draws a statement shape, a literal and where NUL goes in it, and whether a NUL-free statement of
+// the same shape ran first (the plan cache outlives a history, so either may meet a cached plan).
+const LITERAL_SHAPES: ReadonlyArray<(s: string) => string> = [
+  (s) => `SELECT x FROM t WHERE g = '${s}'`,
+  (s) => `SELECT x FROM t WHERE x > 0 AND g = '${s}' ORDER BY 1`,
+  (s) => `WITH d AS (SELECT 1) SELECT x FROM t WHERE g = '${s}'`,
+  (s) => `DELETE FROM t WHERE g = '${s}'`,
+  (s) => `UPDATE t SET x = x WHERE g = '${s}'`,
+  (s) => `INSERT INTO t (x, g) VALUES (9, '${s}')`,
+];
+for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
+  it(`refuses NUL in a literal whatever the plan cache holds (seed ${String(seed)})`, async () => {
+    const reach = createReach("NUL in a literal", NEXT_NUL_LITERAL_REACH, { minimum: 3 });
+    for (const s of [
+      "CREATE TABLE t (x integer, g text)",
+      "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+    ])
+      expect(await next(s), s).toMatch(/^ok/u);
+    try {
+      await fc.assert(
+        fc.asyncProperty(
+          fc.constantFrom(...LITERAL_SHAPES),
+          fc.string({ unit: fc.constantFrom("a", "b", "z"), maxLength: 3 }),
+          fc.nat(3),
+          fc.constantFrom(...NEXT_NUL_LITERAL_REACH),
+          async (shape, text, at, cache) => {
+            reach.beginHistory();
+            if (cache === "after a statement of the same shape")
+              expect(await next(shape(text)), shape(text)).toMatch(/^ok/u);
+            const sql = shape(`${text.slice(0, at)}\u0000${text.slice(at)}`);
+            expect(await next(sql), JSON.stringify(sql)).toBe("0A000");
+            reach.reach(cache);
+          },
+        ),
+        { seed, numRuns: 120 },
+      );
+    } finally {
+      await next("DROP TABLE IF EXISTS t");
+    }
+    reach.assertReached();
+  }, 300_000);

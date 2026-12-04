@@ -22,7 +22,7 @@ export function viewSources(catalog: CatalogView): Bindings {
     names = new Map<ViewSourceSchema, string>();
   for (const owner of catalog.views)
     for (const schema of owner.sourceSchemas ?? []) {
-      // No catalog name can be minted (next/ refuses NUL in SQL text), so none collides.
+      // No catalog name can be minted: next/ refuses NUL in SQL text and in schema-DSL names.
       const name = mint("view binding", owner.id, schema.kind, schema.objectId);
       if (schema.kind === "table") {
         const table = catalog.table(schema.objectId);

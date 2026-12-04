@@ -1250,7 +1250,7 @@ function correlationAliasFactory(scope: Set<string>, resolvedNames: boolean): Ne
     () => {
       for (;;) {
         sequence += 1;
-        const alias = `corr_${String(sequence)}`;
+        const alias = mint("correlation alias", sequence);
         if (!scope.has(alias)) {
           scope.add(alias);
           return alias;

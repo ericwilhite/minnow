@@ -47,6 +47,7 @@ const LEGACY = {
   "window alias": () => "window",
   "window visible": (n: string) => `(window visible ${n})`,
   "window column": (n: string) => `(window column ${n})`,
+  "correlation alias": (n: string) => `corr_${n}`,
   "lateral key": (n: string) => `${NUL}lateral_key_${n}`,
   "lateral order": (n: string, m: string) => `${NUL}lateral_order_${n}_${m}`,
   "lateral row": (n: string) => `${NUL}lateral_row_${n}`,
