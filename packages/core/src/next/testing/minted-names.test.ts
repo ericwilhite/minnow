@@ -23,7 +23,7 @@ function sources(dir: string): string[] {
 
 /** The old spellings of engine-made names, as a string or template literal opens them. */
 const OLD_SPELLINGS =
-  /["'`](?:\((?:dual|distinct|ordered|bound view|merge source|locator|mark|bm25|exists row|subquery catalog|full row|series stop|series step)\)|\((?:window|order|recursive|derived|union|group|argument|aggregate|old|passthrough|returning parameter|full marker|full column|full result|json table|window column|window visible|order visible) ?\$\{|\((?:window|order) \d+\)|__catalog_cte|__view_source|corr_\$\{)/u;
+  /["'`](?:\((?:dual|distinct|ordered|bound view|merge source|locator|mark|bm25|exists row|subquery catalog|full row|series stop|series step)\)|\((?:window|order|recursive|derived|union|group|argument|aggregate|old|passthrough|returning parameter|full marker|full column|full result|json table|window column|window visible|order visible) ?\$\{|\((?:window|order) \d+\)|__catalog_cte|__view_source|corr_\$\{|\$\{\w+\}_\$\{String\()/u;
 
 /**
  * NUL in these sources that is not a name: cache keys joined with NUL, the parameterizer's token
@@ -52,6 +52,28 @@ describe("engine-made names", () => {
     // A block's `sql` text label (\`#queryExpression("(merge source)")\`) describes; it names nothing.
     const label = /(#queryExpression|#selectBlock|#setTerm|#unionMember|\bsql:)\s*\(?\s*"\(/u;
     expect(lines(files, (line) => OLD_SPELLINGS.test(line) && !label.test(line))).toEqual([]);
+  });
+
+  it("are never joined from parts with an underscore outside PostgreSQL's own default names", () => {
+    // #109 r4 sweep: a template that joins a name and a suffix (`${base}_${n}`, `corr_${n}`)
+    // made a name SQL text could spell. The only joins left are names PostgreSQL itself makes
+    // in the user's namespace (constraint, key and sequence names, the RI trigger sort name),
+    // the FK support index (#111 mints it), and benchmark data.
+    const joined = /`[^`]*(?:\$\{[^}]+\}_|_\$\{)/u;
+    const postgres = [
+      "_fkey`",
+      "_key`",
+      "_check`",
+      "_pkey`",
+      "`${table}_check_${",
+      "`${clip(table, a)}_${clip(column, b)}_${suffix}`",
+      "`RI_ConstraintTrigger_${",
+      "_fkey_idx`",
+      "`d${String(k)}_${String(v)}`",
+    ];
+    expect(
+      lines(files, (line) => joined.test(line) && !postgres.some((p) => line.includes(p))),
+    ).toEqual([]);
   });
 
   it("are made by mint alone: no NUL-prefixed literal in the front end", () => {

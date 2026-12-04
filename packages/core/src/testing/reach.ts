@@ -14633,6 +14633,7 @@ export const NEXT_NAME_ROLE_REACH = [
   "window name, window",
   "view, DROP with a dependent view",
   "qualifier and column, correlated subquery",
+  "column, a derived table with a repeated output name",
 ] as const;
 
 /** Schema-DSL names that would equal a name the engine mints (#109 r2 gate): each refused. */
@@ -14641,6 +14642,9 @@ export const NEXT_SCHEMA_NAME_REACH = [
   "column name",
   "a stored view's source binding",
   "a SQL table spelled like that binding without NUL",
+  "a constraint name",
+  "a column a migration adds",
+  "a foreign key a migration adds",
 ] as const;
 
 /** Whether a NUL-free statement of the same shape ran before a literal holding NUL (#109 r2 gate). */

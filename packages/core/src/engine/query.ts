@@ -103,7 +103,7 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL } from "./minted-names.js";
+import { isMinted, mint, NUL, numbered } from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -10901,7 +10901,7 @@ class Parser {
     const outerSelect: SelectItem[] = parts.select.map((item) =>
       item.expression.kind === "wildcard"
         ? item
-        : { expression: { kind: "column", reference: item.alias }, alias: item.alias },
+        : rowSelectItem(item, { expression: { kind: "column", reference: item.alias } }),
     );
     return assembleSelectBlock(
       {
@@ -16262,8 +16262,8 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
     if (aliases.has(item.alias)) {
       const base = item.alias;
       let suffix = 2;
-      while (aliases.has(`${base}_${String(suffix)}`)) suffix++;
-      item.alias = `${base}_${String(suffix)}`;
+      while (aliases.has(numbered(base, suffix))) suffix++;
+      item.alias = numbered(base, suffix);
     }
     aliases.add(item.alias);
   }

@@ -106,6 +106,15 @@ export function mint(kind: MintKind, ...parts: Array<string | number>): string {
   return `${NUL}${[kind, ...text].join(" ")}${NUL}`;
 }
 
+/**
+ * The name of a repeated output column after its first (`SELECT a AS c, b AS c`), numbered so a
+ * result row keeps both; its label stays `c`. A visible column, so not NUL-prefixed (`isMinted`
+ * hides those): under next/ the NUL inside keeps it out of SQL text; 0.x keeps `c_2`.
+ */
+export function numbered(name: string, n: number): string {
+  return `${name}${declaredTypesActive() ? NUL : "_"}${String(n)}`;
+}
+
 /** Whether `name` is one the engine made (any NUL-prefixed name, the 0.x hidden ones too). */
 export function isMinted(name: string): boolean {
   return name.startsWith(NUL);

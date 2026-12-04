@@ -23,7 +23,7 @@ import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { mint, type MintKind } from "../../engine/minted-names.js";
 import { compileWithDeclaredTypes } from "../../engine/query.js";
-import { column, schema, table } from "../../engine/schema.js";
+import { column, schema, table, type AnyTable, type TableOptions } from "../../engine/schema.js";
 import {
   createReach,
   NEXT_RELATION_NAMES_REACH,
@@ -316,6 +316,8 @@ const ENGINE_SPELLINGS = [
   "(subquery catalog)",
   "corr_1",
   "corr_2",
+  "c_2",
+  "c_3",
 ] as const;
 const NEAR_MISSES = ["(Dual)", "( dual)", "(window  1)", "(order 01)", "(window column 0) "];
 const NUL_SPELLINGS = [
@@ -466,6 +468,19 @@ const ROLES: Record<(typeof NEXT_NAME_ROLE_REACH)[number], (n: string, x: number
     `SELECT k FROM c WHERE c.k > (SELECT max(y) FROM t WHERE t.y = c.k) - 5 ORDER BY ${n}.k`,
     "DROP TABLE c",
   ],
+  // Repeated output names (`z AS c, y AS c`) are numbered so a row keeps both; the numbered name
+  // must not answer a name the query writes, nor reach the catalog (PostgreSQL: 42701 there).
+  "column, a derived table with a repeated output name": (n) => [
+    `SELECT ${n} FROM (SELECT z AS c, y AS c, y + 1 AS c, z + 100 AS ${n} FROM t) q ORDER BY 1`,
+    `SELECT q.${n} FROM (SELECT DISTINCT ON (z) z AS c, y AS c, z + 100 AS ${n} FROM t ORDER BY z) q ORDER BY 1`,
+    "SELECT to_json(q)::text AS j FROM (SELECT DISTINCT ON (z) z AS c, y AS c FROM t ORDER BY z) q ORDER BY 1",
+    `DELETE FROM t USING (SELECT z AS k, z AS c, y AS c, z + 100 AS ${n} FROM t) q WHERE q.${n} = 2 AND t.z = q.k`,
+    "SELECT z, y FROM t ORDER BY 1",
+    "CREATE VIEW rv AS SELECT * FROM (SELECT z AS c, y AS c FROM t) q",
+    `SELECT ${n} FROM rv`,
+    "CREATE TABLE ct AS SELECT z AS c, y AS c FROM t WITH NO DATA",
+    `SELECT ${n} FROM ct`,
+  ],
   "view, DROP with a dependent view": (n) => [
     `CREATE VIEW ${n} AS SELECT 1 AS v`,
     `CREATE VIEW dv AS SELECT v FROM ${n}`,
@@ -516,6 +531,7 @@ const TARGETS: Record<keyof typeof ROLES, readonly string[]> = {
   "window name, window": ["(window 1)", "(window column 0)", "window"],
   "view, DROP with a dependent view": ["(dual)"],
   "qualifier and column, correlated subquery": ["corr_1", "corr_2", "correlation_value"],
+  "column, a derived table with a repeated output name": ["c_2", "c_3"],
 };
 const ROLE_NAMES = Object.keys(ROLES) as Array<keyof typeof ROLES>;
 const quoteName = (name: string) => `"${name.replaceAll('"', '""')}"`;
@@ -528,6 +544,7 @@ const CLEANUP = (n: string) => [
   `DROP TABLE IF EXISTS ${n}`,
   "DROP TABLE IF EXISTS g",
   "DROP TABLE IF EXISTS c",
+  "DROP TABLE IF EXISTS ct",
   "DROP TABLE IF EXISTS t",
 ];
 
@@ -624,7 +641,8 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
             const view = catalog.views.find((v) => v.name === "sv");
             const source = catalog.tableByName("src");
             const name = compileWithDeclaredTypes(() =>
-              role === "table name" || role === "column name"
+              role !== "a stored view's source binding" &&
+              role !== "a SQL table spelled like that binding without NUL"
                 ? mint(kind, ...parts)
                 : mint("view binding", view?.id ?? -1, "table", source?.id ?? -1),
             );
@@ -642,15 +660,53 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
               reach.reach(role);
               return;
             }
-            const declared =
+            // Each schema but the last migrates; the last is refused for the name alone.
+            const dsl = (
+              extra: Record<string, AnyTable["columns"][string]> = {},
+              options: Omit<TableOptions, "primaryKey"> = {},
+            ) => {
+              const columns: AnyTable["columns"] = { k: column.integer().unique(), ...extra };
+              return table("dsl", columns, options);
+            };
+            const parent = table("p", { id: column.integer().unique() });
+            const named = { [name]: column.integer().nullable() };
+            const schemas =
               role === "column name"
-                ? table("dsl", { k: column.integer(), [name]: column.integer().nullable() })
-                : table(name, { v: column.integer().nullable() });
-            const refusal = await owner.engine.migrate(schema([declared])).then(
+                ? [schema([dsl(named)])]
+                : role === "a constraint name"
+                  ? [schema([dsl({}, { checks: [{ name, sql: "k > 0" }] })])]
+                  : role === "a column a migration adds"
+                    ? [schema([dsl()]), schema([dsl(named)])]
+                    : role === "a foreign key a migration adds"
+                      ? [
+                          schema([dsl(), parent]),
+                          schema([
+                            dsl(
+                              {},
+                              {
+                                foreignKeys: [
+                                  {
+                                    name,
+                                    columns: ["k"],
+                                    references: { table: "p", columns: ["id"] },
+                                    enforced: false,
+                                  },
+                                ],
+                              },
+                            ),
+                            parent,
+                          ]),
+                        ]
+                      : [schema([table(name, { v: column.integer().nullable() })])];
+            for (const earlier of schemas.slice(0, -1)) await owner.engine.migrate(earlier);
+            const refusal = await owner.engine.migrate(schemas.at(-1) ?? schema([])).then(
               () => "ok",
-              (error: unknown) => String((error as { sqlState?: string }).sqlState),
+              (error: unknown) =>
+                `${String((error as { sqlState?: string }).sqlState)} ${(error as Error).message}`,
             );
-            expect(refusal, JSON.stringify(name)).toBe("0A000");
+            expect(refusal, JSON.stringify(name)).toBe(
+              "0A000 Unsupported character in a name: U+0000",
+            );
             const read = "SELECT v FROM sv ORDER BY 1";
             expect(await next(read), read).toBe(await postgres(read));
             reach.reach(role);
@@ -658,6 +714,8 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
             for (const s of [
               "DROP VIEW IF EXISTS sv",
               "DROP TABLE IF EXISTS src",
+              "DROP TABLE IF EXISTS dsl",
+              "DROP TABLE IF EXISTS p",
               ...(stripped === undefined ? [] : [`DROP TABLE IF EXISTS ${stripped}`]),
             ]) {
               await postgres(s);
@@ -666,7 +724,7 @@ for (const seed of seedsFor("next-relation-names", [0xd0a1, 0xd0a2]))
           }
         },
       ),
-      { seed, numRuns: 60 },
+      { seed, numRuns: 120 },
     );
     reach.assertReached();
   }, 300_000);
