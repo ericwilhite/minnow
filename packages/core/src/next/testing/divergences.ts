@@ -697,3 +697,366 @@ export const IN_LIST_OVER_COLUMNS = {
   authority:
     "PostgreSQL transformAExprIn: contain_vars_of_level(item, 0) items compared on their own (PGlite)",
 } as const;
+
+/**
+ * next/ has one writer turn (#69; lead rulings 2026-11-29 and 2026-11-30). A write or DDL statement
+ * that arrives while another connection's transaction holds the turn waits for it, even when
+ * PostgreSQL's locks would let it run at once (none of the turn holder's locks conflicts with its
+ * own: owner/locks.ts `arrivalDecision` "run"). It keeps the resolution it arrived with: a name
+ * free on arrival that the holder created first is 23505, as PostgreSQL's catalog unique index
+ * answers it, and a writer queued ahead that PostgreSQL would already have run is waited for
+ * before a name it touches is resolved. Its answer and the data it leaves are PostgreSQL's; only
+ * the moment differs (and a later statement of the same connection waits for it in turn).
+ * testing/plan-stale-wait-postgres.test.ts and the plan-stale-wait generator expect it.
+ */
+export const SINGLE_WRITER_TURN_WAIT = {
+  id: "single-writer-turn-wait",
+  ruling: "lead 2026-11-30 (#69 r6): resolve names at arrival; one writer turn",
+  authority:
+    "PostgreSQL 18 explicit locking (Table 13.2): non-conflicting table locks are granted together; recorded traces in plan-stale-wait-postgres.json",
+} as const;
+
+/**
+ * A read never waits for the writer turn: it is answered at once on the committed state, before
+ * the writes queued for the turn (`SINGLE_WRITER_TURN_WAIT`) that have not been acknowledged.
+ * PostgreSQL runs some of those writes at once and its read sees them: behind a write waiting for
+ * a row lock, `CREATE TABLE u AS …` or `CREATE VIEW u …` runs at once there, and a `SELECT … FROM
+ * u` sent after it reads u, where next/'s answers 42P01 (recorded heldcreator/…). next/'s answer
+ * is the serial order "the read, then the queued writes". Only for writes not acknowledged yet: a
+ * read sent after a write was acknowledged sees it, as in PostgreSQL. The plan-stale-wait
+ * generator checks both sides.
+ */
+export const SINGLE_WRITER_READ_BEFORE_QUEUED_WRITE = {
+  id: "single-writer-read-before-queued-write",
+  ruling: "lead 2026-12-03 (#69 r18): declare the read beside SINGLE_WRITER_TURN_WAIT",
+  authority:
+    "PostgreSQL 18 READ COMMITTED (transaction-iso.html): a statement sees rows committed before it began; recorded traces heldcreator/…",
+} as const;
+
+/**
+ * Such a write (`SINGLE_WRITER_TURN_WAIT`) that reads a table the turn holder changed rows of
+ * reads the rows the holder committed: PostgreSQL's ran at once and read the rows committed
+ * before the holder (READ COMMITTED). A copy made by `INSERT … SELECT` then differs.
+ */
+export const SINGLE_WRITER_READS_HOLDER_COMMIT = {
+  id: "single-writer-reads-holder-commit",
+  ruling: "lead 2026-11-30 (#69 r6): declare each remaining single-writer divergence",
+  authority:
+    "PostgreSQL 18 READ COMMITTED (transaction-iso.html): a statement sees rows committed before it began; recorded trace source-dml-other",
+} as const;
+
+/**
+ * A write that waits for the writer turn runs after the turn holder ends, by name, on the catalog
+ * the holder left: next/'s outcome equals the serial order "the holder, then the waiting write"
+ * (lead ruling 2026-12-01). PostgreSQL runs some such writes when they arrive (no lock of the
+ * holder's conflicts with theirs), on the objects they found then; where the holder later drops or
+ * replaces such an object, PostgreSQL's data is the other order's: its write went to the old object
+ * (a row in a table the holder then dropped, a column the holder renamed away, a trigger the holder
+ * replaced, fired), next/'s to the new one. A name not visible or already taken on arrival is
+ * answered at once, as in PostgreSQL; a statement that waits decides everything else on its turn,
+ * its IF [NOT] EXISTS skips and its query together, on the catalog the holder left (#69 r9 review
+ * P1 1: a skip kept from arrival beside a query planned after the holder matched no serial order;
+ * recorded traces conditional-ctas and conditional-index, whose serial orders the review ran).
+ * Replaces #69 r8's binding to the object found on arrival (`RAN_ON_A_GONE_OBJECT`), which voided
+ * such a write and so lost its effects elsewhere (#69 r8 review P1 1, P1 2).
+ *
+ * The same for a waiting schema change whose table a writer PostgreSQL ran at once changed: it is
+ * decided after the holder, on the catalog the holder left, where PostgreSQL's answers at once on
+ * the catalog that writer left (recorded `fk/non-key-child-update`: behind B's `ALTER TABLE p ADD
+ * COLUMN b`, C's `CREATE INDEX ix ON p (id)` creates ix once the holder, which dropped the table
+ * ix, commits; PostgreSQL's C is 42P07 at once). next/ does not model that catalog at arrival
+ * (RUN_AT_ONCE_CATALOG_VIEW, filed). Lead ruling 2026-12-03 (#69 r17 item 8): the recorded
+ * exceptions to "no regression where main equals PostgreSQL" are closed at the 14 recorded
+ * traces the #69 r17 commit lists (replace-target/…, conditional-…, independent/… and this one).
+ */
+export const WAITING_WRITE_RUNS_AFTER_HOLDER = {
+  id: "waiting-write-runs-after-holder",
+  ruling: "lead 2026-12-01 (#69 r9): a serial order, declared",
+  authority:
+    "Serializability (the holder, then the waiting write); recorded traces replace-target/* (PostgreSQL 18.3 ran the write first, on the old object)",
+} as const;
+
+/**
+ * The one answer that is not a serial order's: a write creating a name that another writer had
+ * already created, uncommitted, when it arrived (an IF NOT EXISTS CREATE too) waits for that writer
+ * and is refused 23505 once it commits, as PostgreSQL's catalog unique index refuses it; the
+ * serial order "that writer, then this one" would skip it, or 42P07. The data stay serial: the
+ * refused write had no effect. A name free when it arrived, created by a writer ahead only later,
+ * or only looked up by it (a DROP … IF EXISTS of a missing relation), is decided on its turn (#69
+ * r10 review P1 2, r11 review P1). Recorded: plan-stale-wait-postgres `creator-race`,
+ * `creator-race/two waiters` (COMMIT), `later-creator`, `phantom-creator/*`.
+ */
+export const CREATOR_RACE = {
+  id: "creator-race",
+  ruling: "#69 r11: PostgreSQL's answer to the catalog insertion race, kept",
+  authority:
+    "PostgreSQL 18.3 (recorded): CREATE TABLE IF NOT EXISTS dest behind another transaction's uncommitted CREATE TABLE dest waits, then fails 23505 on its COMMIT",
+} as const;
+
+/**
+ * Two writes creating the same name that both wait on another writer's uncommitted creation of it
+ * (`CREATOR_RACE`): when that writer rolls back, PostgreSQL wakes both, and one of them, either,
+ * creates the name while the other, waiting on its catalog row in turn, fails 23505. next/ serves
+ * the first to arrive and refuses the second 23505: one of PostgreSQL's outcomes, and the serial
+ * order "the first, then the second" but for the second's 23505 (which no serial order gives; its
+ * data stay serial: it had no effect). Recorded: plan-stale-wait-postgres `creator-race/two
+ * waiters` (ROLLBACK; either waiter created dest across 9 runs, 5 and 4).
+ */
+export const WAITING_CREATOR_RACE = {
+  id: "waiting-creator-race",
+  ruling: "lead 2026-12-02 (#69 r11 review P2): the waiter-against-waiter race, declared",
+  authority:
+    "PostgreSQL 18.3 (recorded 2026-12-02): two CREATE TABLE IF NOT EXISTS dest behind another transaction's uncommitted CREATE TABLE IF NOT EXISTS dest; on its ROLLBACK one is served and the other fails 23505",
+} as const;
+
+/**
+ * Writers held at the memory governor's turnstile (memory pressure: `WRITER_TURN_LIMIT` writer turns
+ * ended while an admission waited) take the writer turn in arrival order when it opens, so a lock
+ * waiter that arrived first is served before a write PostgreSQL ran at once; with the turnstile
+ * open, #69 serves the latter first, PostgreSQL's finishing order (#69 r11 review P3). Both orders
+ * are serial. Pinned: testing/plan-stale-wait-turnstile.test.ts.
+ */
+export const TURNSTILE_ARRIVAL_ORDER = {
+  id: "turnstile-arrival-order",
+  ruling: "lead 2026-12-02 (#69 r11 review P3): declared; the turnstile is #77's, unchanged in #69",
+  authority:
+    "Serializability (each writer served alone, in arrival order); PostgreSQL 18 runs a write whose locks do not conflict at once",
+} as const;
+
+/**
+ * A prepared statement whose parameter type is an enum that was dropped and created again, however
+ * alike, is refused with 0A000 ("cached plan must not change result type") where PostgreSQL 18.3
+ * fails its re-analysis with the internal XX000 "cache lookup failed for type" (#69 r10 review P1
+ * 1; testing/prepared-replaced-type.test.ts, recorded). No row is stored on either: the serial
+ * outcome of both orders. A typed refusal stands in for PostgreSQL's internal error.
+ */
+export const PREPARED_PARAMETER_TYPE_REPLACED = {
+  id: "prepared-parameter-type-replaced",
+  ruling: "#69 r11: PostgreSQL's internal error answered with its typed re-analysis refusal",
+  authority:
+    "PostgreSQL 18.3 (recorded 2026-12-02): EXECUTE of PREPARE p AS INSERT … VALUES (7, $1::mood) after DROP TYPE mood; CREATE TYPE mood … fails XX000, no row",
+} as const;
+
+/**
+ * An UPDATE, DELETE or MERGE arriving while the turn holder has updated or deleted rows of the same
+ * table waits for the holder, as PostgreSQL's waits for a row lock the holder holds; next/ does not
+ * know which rows the holder locked, so it waits even when the rows differ, and even when the
+ * holder's statement changed no row at all (#69 r8 review: an UPDATE of a missing key), an
+ * `INSERT … ON CONFLICT DO UPDATE` that took its insert arm among them (#69 r9 review finding 5:
+ * it is counted as updating, since what it did is known only as it runs). An UPDATE counts as
+ * changing a key when it assigns a key column, whatever the value: PostgreSQL's compares the values
+ * (`UPDATE p SET id = 1 WHERE id = 1` takes FOR NO KEY UPDATE), so a foreign-key check of p behind
+ * it, which PostgreSQL runs at once, waits (#69 r11 review; recorded `fk-check/key set to
+ * itself`). It then answers after writers PostgreSQL would have run after it: where those take a
+ * unique key it would have taken, or delete the parent it checks, the winner differs (a serial
+ * order: the holder, then the writers in next/'s order).
+ *
+ * The same by table behind a waiting writer: a write that reaches rows of a table a writer waiting
+ * ahead of it deletes from, or changes or locks the keys of, waits behind that writer, whatever
+ * rows each names, as main's arrival order does. Where PostgreSQL's writer ahead waits for a row of
+ * the holder's and the later write needs another row (a key it inserts, a parent it checks),
+ * PostgreSQL runs the later write first, and the writer ahead may then fail 23505 or 23503 where
+ * next/'s succeeds and the later write fails: main's answer, a serial order in arrival order (#69
+ * r15 review P1 2; recorded `row-lock-queue`, `locking-read/…`, `fk-check/…`, `action keyLocks/…`,
+ * `trigger keyLocks/…`). The same on the very row the writer ahead waits for, where the later
+ * write needs only a lock A's does not block: a child INSERT's check beside A's FOR NO KEY UPDATE,
+ * FOR SHARE or FOR KEY SHARE of the parent a waiting DELETE removes (PostgreSQL: the child is
+ * stored, the DELETE fails 23503; the PGlite generator's `lock row 1 for key share` pair), and an
+ * INSERT of the key a waiting DELETE frees (PostgreSQL: 23505 at once, the key still there; next/
+ * serves it after the DELETE). r15 skipped this comparison on a table the holder held rows of, and with
+ * the holder on another row of the table a later child INSERT, or an INSERT of a key, passed a
+ * waiting DELETE it depended on: data that neither PostgreSQL nor main gives (`held/…`).
+ *
+ * The same by table where one reads what the other writes: a write that writes a table a writer
+ * waiting ahead of it reads or writes, or reads a table that writer writes, waits behind it. PostgreSQL's
+ * waiting writer scans, and runs its subqueries, on the snapshot it took on arrival, so it misses
+ * the rows a write it lets run first adds; next/ keeps that by arrival order (#69 r16 review P1;
+ * recorded `phantom/…`, `subquery/…`; the PGlite generator's predicate and subquery verbs). Where
+ * the later write copies a row the waiting writer changes (`INSERT … SELECT`), PostgreSQL's copies
+ * the committed value at once, and next/'s copies it after the waiting writer: the same data when
+ * the holder commits, the waiting writer's value when it rolls back (recorded `copy/…`; the
+ * generator's `copy row 1`), main's answer. A `CREATE TABLE … AS` is such a copy: one that reads
+ * a table a waiting writer changes is held behind that writer, though it still counts as run for
+ * the names it creates (a later statement naming them is held behind it too). Its rows are the
+ * waiting writer's at both ends, where PostgreSQL's are the committed rows: the serial order of
+ * arrival (holder, waiting writer, copy), where main refuses the copy (42P01; #69 r17 review P1 1,
+ * recorded `heldcreator/…`; the PGlite generator's `create y from u`). The same where the later
+ * write's trigger body reads that table (`EXISTS`, `IN`, a join inside a subquery): the trigger
+ * runs after the waiting writer, so on ROLLBACK it sees that writer's change, main's answer, where
+ * PostgreSQL's ran on the committed rows (#69 r17 review P1 2, recorded `trigbody/…`).
+ */
+export const ROW_LOCKS_BY_TABLE = {
+  id: "row-locks-by-table",
+  ruling: "lead 2026-11-30 (#69 r8): fix what changes data; declare what remains",
+  authority:
+    "PostgreSQL 18 row-level locks (explicit-locking.html#LOCKING-ROWS); recorded trace row-lock-queue",
+} as const;
+
+/**
+ * #69b (lead 2026-11-30: answer codes and timing, fixed in a follow-up). `CREATE TABLE u (…
+ * REFERENCES p)` while the turn holder created u and p uncommitted: PostgreSQL creates the relation
+ * before its foreign key, so it waits on the holder's catalog row of u and answers 23505 on COMMIT
+ * (42P01 on ROLLBACK); next/ resolves the foreign key's parent first and answers 42P01 at once.
+ */
+export const FK_CREATION_ORDER = {
+  id: "fk-creation-order",
+  ruling: "lead 2026-11-30 (#69 r8): #69b",
+  authority:
+    "PostgreSQL 18 parse_utilcmd.c (the relation, then its constraints); recorded trace fk-creation-order",
+} as const;
+
+/**
+ * #69b. A plain BEGIN that arrives while a write waits for the turn holder takes the turn before
+ * it (`WritePath.begin` with no statements has priority 0), so the waiting write waits for that
+ * transaction too, however long it stays idle; PostgreSQL's BEGIN takes no lock, and the write
+ * finishes once the holder ends. Only while that holder holds the turn: a BEGIN arriving after it
+ * ended goes behind the waiting write (#69 r9 review P1 2, the turn's fairness).
+ */
+export const ANONYMOUS_BEGIN_PRIORITY = {
+  id: "anonymous-begin-priority",
+  ruling: "lead 2026-11-30 (#69 r8): #69b",
+  authority:
+    "PostgreSQL 18 BEGIN (sql-begin.html) takes no table lock; the #69 r7 review's turn.test.ts",
+} as const;
+
+/**
+ * #69b. Waiters granted together (compatible locks, released by one holder) that create the same
+ * name: PostgreSQL runs them at once and the one whose catalog row comes second waits on the first
+ * and answers 23505 (42710 for a CREATE TABLE AS's row type), and which one wins is a race; next/
+ * runs them in arrival order and the later one answers 42P07. The race also decides which object
+ * survives, its kind and its contents (#69 r8 review: in history 26 a populated table or an index
+ * named u, PostgreSQL's index in 22 of 24 fresh runs); next/'s is the first to arrive, the result
+ * of running them one after the other in arrival order.
+ */
+export const LIVE_CONCURRENT_CREATORS = {
+  id: "live-concurrent-creators",
+  ruling: "lead 2026-11-30 (#69 r8): answer codes in #69b; the live oracle's race",
+  authority:
+    "PostgreSQL 18 index-unique-checks.html (a second inserter waits on the first); plan-stale-wait-live.json histories 0, 3 and 26",
+} as const;
+
+/**
+ * #69b. Two `DROP TRIGGER … ON t` that hold AccessShare on t and both upgrade to AccessExclusive
+ * deadlock in PostgreSQL, which aborts one with 40P01 (and the other drops the trigger); next/'s
+ * turns serialize them and the later answers 42704.
+ */
+export const LIVE_LOCK_UPGRADE_DEADLOCK = {
+  id: "live-lock-upgrade-deadlock",
+  ruling: "lead 2026-11-30 (#69 r8): answer codes in #69b",
+  authority:
+    "PostgreSQL 18 explicit-locking.html#LOCKING-DEADLOCKS; plan-stale-wait-live.json histories 6 and 20",
+} as const;
+
+/**
+ * #69b (lead 2026-12-01: accepted, a valid serial outcome). A prepared statement waiting for the
+ * turn holder whose cached plan the holder's change invalidated. PostgreSQL releases its locks to
+ * plan it again (plancache.c), so a conflicting waiter queued behind it is granted first: a DROP
+ * TABLE then makes it 42P01, a DROP COLUMN changes its result type (0A000), and it writes nothing.
+ * next/ keeps its place and runs it first. next/'s result equals running the two waiters one
+ * after the other in arrival order (the prepared statement, then the one behind it) once the
+ * holder ended: a serial order, not a lost write or a write to the wrong object (the #69 r8
+ * review's serial controls: histories 5, 8, 18 and 23 equal serial PostgreSQL, answers, rows and
+ * final data). PostgreSQL reaches the other order only through its plan cache's lock release.
+ */
+export const LIVE_PREPARED_REPLAN_ORDER = {
+  id: "live-prepared-replan-order",
+  ruling: "lead 2026-12-01 (#69 r8): a serial outcome, #69b",
+  authority:
+    "PostgreSQL 18 plancache.c (CheckCachedPlan releases the plan's locks before re-planning); plan-stale-wait-live.json histories 5, 8, 18 and 23",
+} as const;
+
+/**
+ * #69b (lead 2026-12-01: accepted, a valid serial outcome). `DROP TRIGGER … ON t` locks t
+ * AccessShare to find the trigger, then AccessExclusive. A write queued behind it is granted with
+ * its AccessShare and runs first, firing the trigger; next/ runs the DROP first. next/'s result
+ * equals running the two waiters one after the other in arrival order (the DROP TRIGGER, then the
+ * write, which fires no trigger) once the holder ended: a serial order (the #69 r8 review's serial
+ * control: history 7 equals serial PostgreSQL, audit 0). PostgreSQL reaches the other order only
+ * through its lock upgrade.
+ */
+export const LIVE_LOCK_UPGRADE_ORDER = {
+  id: "live-lock-upgrade-order",
+  ruling: "lead 2026-12-01 (#69 r8): a serial outcome, #69b",
+  authority:
+    "PostgreSQL 18 objectaddress.c (get_object_address_relobject: AccessShare, then the drop's AccessExclusive); plan-stale-wait-live.json history 7",
+} as const;
+
+/**
+ * A write that waits behind the turn holder's row locks (`ROW_LOCKS_BY_TABLE`) is ordered by the
+ * tables its locking reads name, not by the rows PostgreSQL locks there. Each outcome is serial
+ * (the #69 r12 and r13 reviews: no acknowledged write lost):
+ * - A's `SELECT … FROM pv … FOR UPDATE` through a view of p locks p's rows on PostgreSQL; next/
+ *   counts the view, not p, so B's key UPDATE of p runs first and C's INSERT of the new key fails
+ *   23505, where PostgreSQL's B waits and fails 23505 after C is served. On main too (main runs
+ *   every waiter in arrival order).
+ * - A's `… FROM p JOIN q … FOR UPDATE OF q` locks q's rows only; next/ locks p's too (the parser
+ *   keeps only a read's strongest lock, not its `OF` targets), so B's key UPDATE of p waits behind
+ *   A, where PostgreSQL's runs at once. C's INSERT of key 2 waits behind B (`ROW_LOCKS_BY_TABLE`),
+ *   so the answers and data are PostgreSQL's (plan-stale-wait-postgres.json `row-lock/FOR UPDATE OF
+ *   another table`; r15 let C go first, and p kept row 1).
+ * - A parent DELETE's check or cascade, and a waiter's own trigger or action write, compared with
+ *   A's row locks by table (#69 r13 review P2; owner/locks.ts `arrivalDecision`): it waits for A
+ *   when A holds another row of that table too, where PostgreSQL's runs at once. A write arriving
+ *   after it that reaches the rows it changes first (a child INSERT under the parent it deletes,
+ *   an INSERT of the key it frees or its trigger takes) waits behind it, in arrival order, so the
+ *   data are PostgreSQL's when A holds another row (#69 r14 review P2; plan-stale-wait-postgres.json
+ *   `fired/…`, `held/…`). Residues where A holds the very row B's trigger or cascade reaches, each
+ *   a serial order, main's answer, no acknowledged write lost:
+ *   - a key a queued trigger or action takes or frees: when A holds the row B's trigger changes
+ *     the key of, PostgreSQL's C inserts that key first, unblocked, and B's trigger write fails
+ *     23505; next/ keeps C behind B, which takes the key, and C fails 23505 (`fired/trigger key,
+ *     same row`). When A holds the row B's cascade deletes, or the row whose unique value B's
+ *     trigger moves, PostgreSQL's C inserts the key B is about to free first and fails 23505;
+ *     next/'s C waits behind B, which frees it, and is served (#69 r15 review P3; `frees/…`).
+ *   - next/ does not know the order of a fired write's actions: B's `ON DELETE CASCADE` blocked on
+ *     c1's row A holds has not reached c2 on PostgreSQL, which moves c2(8) to another parent at
+ *     once; next/'s move waits behind B, whose cascade deletes c2(8) first, and updates no row
+ *     (#69 r15 review P3; `order/…, c1's foreign key first`).
+ * Ruled per item by the lead for #69 r13, r14, r15 and r16 (exact row locks: ROW_LOCK_PRECISION).
+ */
+export const ROW_LOCK_SOURCES = {
+  id: "row-lock-sources",
+  ruling:
+    "lead 2026-12-02 (#69 r12 review P3 5; r13 review P2): the view's rows on main, FOR UPDATE OF #69's; declared",
+  authority:
+    "PostgreSQL 18 row-level locks (explicit-locking.html#LOCKING-ROWS, SELECT's FOR UPDATE OF); the #69 r12 review's probes; plan-stale-wait-postgres.json row-lock/FOR UPDATE OF another table",
+} as const;
+
+/**
+ * A row-lock deadlock between the turn holder and a waiting write: B waits for a row A holds (its
+ * trigger's UPDATE, or its parent DELETE's foreign-key check, of a row A locked), and A then
+ * writes a row B holds (the key B inserted, or the parent row B deleted). PostgreSQL's deadlock
+ * detector aborts one of them with 40P01, which one "difficult to predict" (explicit-locking.html
+ * #LOCKING-DEADLOCKS): each waiting backend checks for a deadlock once it has waited
+ * deadlock_timeout (1 s by default, runtime-config-locks.html), and the one whose check finds the
+ * cycle aborts itself. When A's write comes at once, B's check runs first and B is aborted; when it
+ * comes more than deadlock_timeout after B began waiting, B's check has already found nothing, A's
+ * runs and A is aborted, and B is served (`deadlock/…, A waits 1.5 s`). next/'s waiting write holds
+ * no row while it waits for the turn, so A goes on, and B runs after A ends, on what A left: B's
+ * answer and the final data are those of the serial order A, then B (23505 for the key A took, or
+ * a DELETE of the parent A moved that finds none). Nothing waits forever, and no acknowledged write
+ * is lost (#69 r14 and r15 review P3; plan-stale-wait-postgres.json `deadlock/…`). On main the
+ * same.
+ */
+export const ROW_LOCK_DEADLOCK_SERIAL = {
+  id: "row-lock-deadlock-serial",
+  ruling:
+    "lead 2026-12-03 (#69 r15 (6), r16 (5)): declared in #69; ROW_LOCK_DEADLOCK_NOT_40P01 filed",
+  authority:
+    "PostgreSQL 18 deadlock detection (explicit-locking.html#LOCKING-DEADLOCKS; runtime-config-locks.html deadlock_timeout); plan-stale-wait-postgres.json deadlock/…",
+} as const;
+
+/**
+ * A write PostgreSQL runs at once that names a type (or a sequence, by `nextval`'s string) an
+ * earlier writer PostgreSQL also ran at once created: PostgreSQL analyses it after that writer, and
+ * serves it; next/'s arrival plan has not got the type, and its error (42704) is answered at once.
+ * A write that waits for A's row locks behind such a writer is planned on its turn instead (#69 r12
+ * review P2, owner/locks.ts `UNNAMED_CHANGE`); one PostgreSQL runs at once is not (#69 r12 review
+ * P3 5: the same on 34b8c279). Ruled per item by the lead for #69 r13.
+ */
+export const RAN_AT_ONCE_TYPE = {
+  id: "ran-at-once-type",
+  ruling: "lead 2026-12-02 (#69 r12 review P3 5): declared; ruled per item",
+  authority:
+    "PostgreSQL 18 parse analysis (transformStmt) after the lock wait; the #69 r12 review's probe analysed/control",
+} as const;

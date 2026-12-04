@@ -175,6 +175,14 @@ const SUITES: Suite[] = [
     name: "next-write-extent-deltas",
     file: "packages/core/src/next/write/extent-deltas.test.ts",
   },
+  {
+    name: "next-plan-stale-wait",
+    file: "packages/core/src/next/testing/plan-stale-wait-pglite.test.ts",
+  },
+  {
+    name: "next-plan-stale-wait-2",
+    file: "packages/core/src/next/testing/plan-stale-wait-pglite-2.test.ts",
+  },
 ];
 
 function argument(flag: string): string | undefined {

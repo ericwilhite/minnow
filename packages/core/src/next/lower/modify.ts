@@ -261,13 +261,24 @@ function repeatedDefault(def: ColumnDef, state: ExpressionState): Typed {
   return typed;
 }
 
-export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWrite {
-  const table = targetTable(statement.table, builder);
-  const names =
-    statement.columns.length > 0 ? statement.columns : table.columns.map((def) => def.name);
+/**
+ * An INSERT's target columns, checked as PostgreSQL's checkInsertTargets checks them: each one
+ * exists (42703) and none is named twice (42701). PostgreSQL does this once it holds the target's
+ * lock and before it analyses the query that supplies them (owner/locks.ts `arrivalDecision`).
+ */
+export function insertTargets(table: TableDef, names: readonly string[]): ColumnDef[] {
   const targets = names.map((name) => columnNamed(table, name));
   if (new Set(targets.map((def) => def.id)).size !== targets.length)
     throw new PlanningError("column specified more than once", "42701");
+  return targets;
+}
+
+export function lowerInsert(statement: Insert, builder: PlanBuilder): LoweredWrite {
+  const table = targetTable(statement.table, builder);
+  const targets = insertTargets(
+    table,
+    statement.columns.length > 0 ? statement.columns : table.columns.map((def) => def.name),
+  );
   const state = builder.state;
   const noColumns: Scope = { column: () => undefined };
   let rows: Rel;

@@ -1,0 +1,2733 @@
+{
+  "recorded": "PostgreSQL 18.3, one backend per connection, by the #69 r6 review (2026-11-30): phase is 'early' when the statement finished while A's transaction was open, 'wait' when pg_blocking_pids reported a blocker; answers are rows (array mode) or the SQLSTATE; state is the case's final probe. The cases of plan-stale-wait-postgres-r8.test-support.ts: PostgreSQL 18.3 (embedded-postgres binaries), one backend per connection, recorded by L-P for #69 r8 (2026-11-30) the same way, with afterArrival run on A once every waiter arrived. The conditional-* cases (R10_CASES): recorded by L-P for #69 r10 (2026-12-01) the same way. The R11_CASES (#69 r11, 2026-12-02): recorded by L-P the same way. The #69 r11 review's cases (R12_CASES) were recorded by L-P on embedded-postgres 18.3 on 2026-12-02; 'creator-race/two waiters' ROLLBACK is a race on PostgreSQL (either waiter creates dest: 5 and 4 of 9 runs), and this is one of its outcomes. The #69 r13 cases (R13_CASES) were recorded by L-P on embedded-postgres 18.3 on 2026-12-02, five times, with the same traces; shapes PostgreSQL resolved either way there (a key change of the row two waiters wait on, woken by A's COMMIT) are left out. The #69 r13 review's cases (R14_CASES) were recorded by L-P on embedded-postgres 18.3 on 2026-12-02, five times, with the same traces; 'keyLocks/ON UPDATE CASCADE of a unique child column' is recorded at ROLLBACK only (on COMMIT PostgreSQL wakes its two waiters in either order). The #69 r14 review's fired-by-table cases (R15_CASES) were recorded by L-P on embedded-postgres 18.3 on 2026-12-03, five times, with the same traces. 'parent side/CASCADE behind A's UPDATE' is kept at ROLLBACK only (on COMMIT PostgreSQL wakes its two waiters in either order: the #69 r14 review's 20 and 10 of 30). The #69 r15 review's cases (R16_CASES) were recorded by L-P on embedded-postgres 18.3 on 2026-12-03, five times, with the same traces; 'holder' lists the SQLSTATE of a statement of A's after the arrivals that failed (PostgreSQL's deadlock victim). The #69 r16 review's cases (R17_CASES: phantom/, subquery/, control/, copy/, owned2/) were recorded by L-P on embedded-postgres 18.3 on 2026-12-03, five times, with the same traces. The #69 r17 review's cases (R18_CASES: heldcreator/, trigbody/) were recorded by L-P on embedded-postgres 18.3 on 2026-12-03, five times, with the same traces.",
+  "traces": {
+    "source-ctas": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "source-view": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "source-freed": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "[]"
+      }
+    },
+    "index-dml": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "42809"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "[]"
+      }
+    },
+    "index-compatible": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "late-source": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P01"],
+        "state": "[[1,1]]"
+      }
+    },
+    "new-target": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P01"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P01"],
+        "state": "[[1,1]]"
+      }
+    },
+    "two-creators": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "two-index-creators": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "if-exists-table": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "if-exists-ctas": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "if-exists-other-kind": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "replace-wrong-kind": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42809"],
+        "state": "[]"
+      }
+    },
+    "replace-existing": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      }
+    },
+    "drop-missing-index": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42704"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42704"],
+        "state": "[[1,1]]"
+      }
+    },
+    "drop-new-seq": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P01"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P01"],
+        "state": "[[1,1]]"
+      }
+    },
+    "sequence-name": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "rename-column": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,11]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "rename-table": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "constraint-add": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42704"],
+        "state": "[[1,1]]"
+      }
+    },
+    "constraint-drop": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42710"],
+        "state": "[[1,1]]"
+      }
+    },
+    "fk": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42830"],
+        "state": "[[1,1]]"
+      }
+    },
+    "truncate": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "truncate-dml": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "idx-same": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "idx-other": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "view-dependent": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["2BP01"],
+        "state": "[[1,1]]"
+      }
+    },
+    "index-dependent": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      }
+    },
+    "trigger": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42704"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42704"],
+        "state": "[[0]]"
+      }
+    },
+    "taken": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "[[1,1]]"
+      }
+    },
+    "declared": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[]"
+      }
+    },
+    "declared-twice": {
+      "COMMIT": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "42P07"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "42P07"],
+        "state": "[]"
+      }
+    },
+    "queued-create": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1]]"
+      }
+    },
+    "insert": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[[2,null,2]]"],
+        "state": "[[1,1,null],[2,null,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "update": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[[1,1,2]]"],
+        "state": "[[1,1,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "delete": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[[1,1,null]]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "merge": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "source-dml-other": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      }
+    },
+    "qualified": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "drop-if-exists": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42P01"
+      }
+    },
+    "drop-index-if-exists": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42704"
+      }
+    },
+    "drop-sequence-if-exists": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42P01"
+      }
+    },
+    "same-index-observe": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42704"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "late-source-row": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1,null],[2,2,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P01"],
+        "state": "[[1,1]]"
+      }
+    },
+    "create-race-if-not-exists": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "qualified-table": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "qualified-select": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[[1]]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[[1]]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "abort-control": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1,null],[3,null,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "trigger-after-alter": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42704"],
+        "state": "[[0]]"
+      }
+    },
+    "add-constraint-waiter": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "drop-constraint-waiter": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "upsert": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P10"],
+        "state": "[[1,1]]"
+      }
+    },
+    "insert-select-returning": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[[2,1,7]]"],
+        "state": "[[1,1,null],[2,1,7]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "[[1,1]]"
+      }
+    },
+    "merge-control": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,2]]"
+      }
+    },
+    "truncate-control": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "replace-target/DROP TABLE u": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42P01"
+      }
+    },
+    "replace-target/ALTER TABLE u ADD COLUMN k integer": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[null]]"
+      }
+    },
+    "replace-target/INSERT INTO u VALUES (7)": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1],[7]]"
+      }
+    },
+    "replace-target/INSERT INTO u VALUES (7) RETURNING id": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[[7]]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[[7]]"],
+        "state": "[[1],[7]]"
+      }
+    },
+    "replace-target/TRUNCATE u": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "replace-blocked-drop": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[]"
+      }
+    },
+    "replace-blocked-insert": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "42P01"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "42P01"],
+        "state": "[]"
+      }
+    },
+    "replace-blocked-alter": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "42P01"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "42P01"],
+        "state": "42703"
+      }
+    },
+    "constant-view": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[[11]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[22]]"
+      }
+    },
+    "cte-alias-before-source": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42703"],
+        "state": "42P01"
+      }
+    },
+    "savepoint-lock": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42704"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "replace-sequence": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42809"],
+        "state": "42809"
+      }
+    },
+    "replace-index": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42809"],
+        "state": "42809"
+      }
+    },
+    "fk-creation-order": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P01"],
+        "state": "42P01"
+      }
+    },
+    "select-list-before-from": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P01"],
+        "state": "42P01"
+      }
+    },
+    "held-cte-source": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "trigger-induced-lock": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "row-lock-queue": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[1,1],[2,7]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[1,0],[2,7]]"
+      }
+    },
+    "failed-unique-index-prefix": {
+      "COMMIT": {
+        "phase": ["early", "wait", "early"],
+        "answers": ["23505", "23505", "[]"],
+        "state": "[[99]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait", "early"],
+        "answers": ["23505", "[]", "[]"],
+        "state": "42809"
+      }
+    },
+    "no-op-holder": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42704"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "drop-dependent-view": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["2BP01"],
+        "state": "[[1]]"
+      }
+    },
+    "drop-dependent-foreign-key": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["2BP01"],
+        "state": "[[1]]"
+      }
+    },
+    "queued-trigger": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0]]"
+      }
+    },
+    "select-after-drop": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["42P01"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[[9]]"],
+        "state": "[[9]]"
+      }
+    },
+    "upsert-updated-row": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[1,6],[2,7]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[1,4],[2,7]]"
+      }
+    },
+    "cascade-writes-child": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "insert-holds-foreign-key-parent": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "42P07"],
+        "state": "42809"
+      }
+    },
+    "independent/audit-on-gone-target": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1],[7,100]]"
+      }
+    },
+    "independent/audit-both-targets": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1]]"
+      }
+    },
+    "independent/copy-before-replace": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[7,7]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[7,100]]"
+      }
+    },
+    "independent/constraint-on-gone-target": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["23505"],
+        "state": "[[1,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["23505"],
+        "state": "[[1,0],[7,100]]"
+      }
+    },
+    "independent/replaced-trigger": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,1],[2,100]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[2,100]]"
+      }
+    },
+    "independent/added-trigger": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[7,100]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[7,100]]"
+      }
+    },
+    "independent/column-identity": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[7,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      }
+    },
+    "independent/copy-from-gone-source": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[2,2],[3,100]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[[1,0],[2,2],[2,100]]"
+      }
+    },
+    "conditional-ctas": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42703"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42703"],
+        "state": "[]"
+      }
+    },
+    "conditional-index": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42703"],
+        "state": "42704"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42703"],
+        "state": "42809"
+      }
+    },
+    "fk/key-share-blocks-key-update": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[1,0],[2,9],[11,1],[12,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[]"],
+        "state": "[[1,0],[2,9],[11,1]]"
+      }
+    },
+    "fk/non-key-child-update": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42P07"],
+        "state": "42704"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42P07"],
+        "state": "42809"
+      }
+    },
+    "fk/non-key-parent-update": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42704"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["42P07"],
+        "state": "42809"
+      }
+    },
+    "fk/insert-only-upsert": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[2,0],[3,8]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[2,0]]"
+      }
+    },
+    "holder-read": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "42P07"],
+        "state": "42809"
+      }
+    },
+    "later-creator": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      }
+    },
+    "creator-race": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "fk-arrival": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[2]]", "[]"],
+        "state": "[[1,1,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[2]]", "[]"],
+        "state": "[[1,1,2]]"
+      }
+    },
+    "locking-read/UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      }
+    },
+    "locking-read/KEY SHARE": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      }
+    },
+    "locking-read/KEY SHARE, non-key update": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[2]]", "[]"],
+        "state": "[[1,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[2]]", "[]"],
+        "state": "[[1,2]]"
+      }
+    },
+    "read-lock/t": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42701"],
+        "state": "[]"
+      }
+    },
+    "read-lock/v1": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42701"],
+        "state": "[]"
+      }
+    },
+    "read-lock/v2": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["42701"],
+        "state": "[]"
+      }
+    },
+    "phantom-creator/DROP TABLE IF EXISTS": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      }
+    },
+    "phantom-creator/DROP VIEW IF EXISTS": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "42703"
+      }
+    },
+    "phantom-creator/no later creator": {
+      "COMMIT": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "creator-race/two waiters": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["23505", "23505"],
+        "state": "42703"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["23505", "[]"],
+        "state": "42703"
+      }
+    },
+    "fk-check/FOR UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      }
+    },
+    "fk-check/FOR NO KEY UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "fk-check/FOR SHARE": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "fk-check/key set to itself": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "fk-check/parent deleted": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[3]]"],
+        "state": "[[3]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "[[3]]"],
+        "state": "[[1],[3]]"
+      }
+    },
+    "row-wait analysed/SELECT id FROM t WHERE id = 1 FOR UPDATE": {
+      "COMMIT": {
+        "phase": ["early", "wait"],
+        "answers": ["42703", "[[7]]"],
+        "state": "[[1,7]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait"],
+        "answers": ["42703", "[[7]]"],
+        "state": "[[1,7]]"
+      }
+    },
+    "row-wait analysed/UPDATE t SET v = 5 WHERE id = 1": {
+      "COMMIT": {
+        "phase": ["early", "wait"],
+        "answers": ["42703", "[[7]]"],
+        "state": "[[1,7]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait"],
+        "answers": ["42703", "[[7]]"],
+        "state": "[[1,7]]"
+      }
+    },
+    "fk-check/key changed": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "23503"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      }
+    },
+    "action keyLocks/SET NULL": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,null,1],[6,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,2,1],[6,1,null]]"
+      }
+    },
+    "action keyLocks/SET DEFAULT": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,1,1],[6,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,2,1],[6,1,null]]"
+      }
+    },
+    "action keyLocks/ON UPDATE CASCADE": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,3,1],[6,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,2,1],[6,1,null]]"
+      }
+    },
+    "action keyLocks/ON DELETE CASCADE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "23503"],
+        "state": "[[6,1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "23503"],
+        "state": "[[6,1,null]]"
+      }
+    },
+    "trigger keyLocks/non-key": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[1,0,1]]"
+      }
+    },
+    "analysed behind a run-at-once type": {
+      "COMMIT": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"calm\"]]"],
+        "state": "[[1,\"calm\"]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"calm\"]]"],
+        "state": "[[1,\"calm\"]]"
+      }
+    },
+    "analysed behind a run-at-once sequence": {
+      "COMMIT": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"1\"]]"],
+        "state": "[[1,\"1\"]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"1\"]]"],
+        "state": "[[1,\"1\"]]"
+      }
+    },
+    "creator-race/A drops its u": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "creator-race/analysed first": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42P01"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42P01"],
+        "state": "42P01"
+      }
+    },
+    "creator-race/view": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[]"
+      }
+    },
+    "trigger keyLocks/assigned columns only": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[1]]"],
+        "state": "[[5,1,1]]"
+      }
+    },
+    "genkey/trigger": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      }
+    },
+    "genkey/holder's own UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[]"
+      }
+    },
+    "genkey/action": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "23503"],
+        "state": "[[6,1,106,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "23503"],
+        "state": "[[6,1,106,null]]"
+      }
+    },
+    "genkey/control: not unique": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[null,null,null,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[null,null,null,1]]"
+      }
+    },
+    "race-replace/columns differ": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[2]]"
+      }
+    },
+    "race-replace/narrower": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[[1,2]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[3]]"
+      }
+    },
+    "race-replace/control: same columns": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[2]]"
+      }
+    },
+    "race-replace/control: A's table": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["23505"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "state": "[[2]]"
+      }
+    },
+    "row-lock/FOR UPDATE OF another table": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[2]]", "23505"],
+        "state": "[[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[2]]", "23505"],
+        "state": "[[2,0]]"
+      }
+    },
+    "parent side/NO ACTION behind A's child DELETE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[]", "[[2]]"],
+        "state": "[[1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "[[2]]"],
+        "state": "[[1,null]]"
+      }
+    },
+    "parent side/NO ACTION behind A's FOR UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "[[2]]"],
+        "state": "[[1,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "[[2]]"],
+        "state": "[[1,null]]"
+      }
+    },
+    "parent side/CASCADE behind A's UPDATE": {
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "[[2]]"],
+        "state": "[[1,null]]"
+      }
+    },
+    "waiter fired/trigger behind A's FOR UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "[]"],
+        "state": "[[1,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "[]"],
+        "state": "[[1,6]]"
+      }
+    },
+    "waiter fired/trigger behind A's UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[20]]", "[]"],
+        "state": "[[1,21]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[0]]", "[]"],
+        "state": "[[1,1]]"
+      }
+    },
+    "waiter fired/ON DELETE SET NULL behind A's FOR UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[5,null,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[5,null,1]]"
+      }
+    },
+    "waiter fired/ON DELETE CASCADE behind A's FOR UPDATE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[]"
+      }
+    },
+    "keyLocks/ON UPDATE CASCADE of a unique child column": {
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[5]]", "23503"],
+        "state": "[[6,1,null]]"
+      }
+    },
+    "analysed behind a run-at-once type, block comment": {
+      "COMMIT": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"calm\"]]"],
+        "state": "[[1,\"calm\"]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"calm\"]]"],
+        "state": "[[1,\"calm\"]]"
+      }
+    },
+    "analysed behind a run-at-once type, line comment": {
+      "COMMIT": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"calm\"]]"],
+        "state": "[[1,\"calm\"]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "wait"],
+        "answers": ["[]", "[[\"calm\"]]"],
+        "state": "[[1,\"calm\"]]"
+      }
+    },
+    "implicit sequence/serial": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "2BP01"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "2BP01"],
+        "state": "[[0]]"
+      }
+    },
+    "implicit sequence/serial, IF EXISTS": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "2BP01"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "2BP01"],
+        "state": "[[0]]"
+      }
+    },
+    "implicit sequence/identity": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "2BP01"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "2BP01"],
+        "state": "[[0]]"
+      }
+    },
+    "implicit sequence/control: CREATE SEQUENCE": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0]]"
+      }
+    },
+    "waiter fired/trigger key UPDATE behind A's FOR KEY SHARE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[]"],
+        "state": "[]"
+      }
+    },
+    "waiter fired/ON DELETE SET NULL of a unique column behind A's FOR KEY SHARE": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[]"
+      }
+    },
+    "fired/NO ACTION, FOR UPDATE, other row": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,5,0],[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,5,0],[2,6,0]]"
+      }
+    },
+    "fired/NO ACTION, FOR UPDATE, same row": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,5,0],[1,7,0],[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,5,0],[1,7,0],[2,6,0]]"
+      }
+    },
+    "fired/NO ACTION, DELETE, other row": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,5,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,5,0],[2,6,0]]"
+      }
+    },
+    "fired/NO ACTION, DELETE, same row": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,5,0],[1,7,0],[2,6,0]]"
+      }
+    },
+    "fired/SET NULL, other row": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,1],[null,5,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0],[null,5,0]]"
+      }
+    },
+    "fired/SET NULL, same row": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0],[null,5,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0],[null,5,0]]"
+      }
+    },
+    "fired/CASCADE, other row": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0]]"
+      }
+    },
+    "fired/CASCADE, same row": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,6,0]]"
+      }
+    },
+    "fired/INSERT of the key B deletes, other row": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[1,null,null],[2,5,0],[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[1,null,null],[2,5,0],[2,6,0]]"
+      }
+    },
+    "fired/INSERT of the key B deletes, same row": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["23503", "23505"],
+        "state": "[[1,5,0],[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["23503", "23505"],
+        "state": "[[1,5,0],[2,6,0]]"
+      }
+    },
+    "fired/control: C's check passes B waiting for A's row": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,7,0],[2,5,0],[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,7,0],[2,5,0],[2,6,0]]"
+      }
+    },
+    "fired/trigger key, other row locked": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[1,5,1],[2,100,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[1,5,1],[2,100,null]]"
+      }
+    },
+    "fired/trigger key, other row updated": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[1,5,1],[2,101,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[1,5,1],[2,100,null]]"
+      }
+    },
+    "fired/trigger key, same row": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[3]]"],
+        "state": "[[1,0,null],[2,100,null],[3,5,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[3]]"],
+        "state": "[[1,0,null],[2,100,null],[3,5,null]]"
+      }
+    },
+    "owned/DROP SEQUENCE nothere behind a run-at-once serial CREATE TABLE": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42P01"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "42P01"],
+        "state": "[[0]]"
+      }
+    },
+    "owned/DROP SEQUENCE IF EXISTS nothere behind a run-at-once serial CREATE TABLE": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0]]"
+      }
+    },
+    "comment/A's locking read after a block comment": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      }
+    },
+    "comment/A's locking read after a line comment": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23505", "[[2]]"],
+        "state": "[[1,0],[2,9]]"
+      }
+    },
+    "deadlock/A locks p(1); B's trigger updates p(1); A inserts B's t key": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["40P01"],
+        "state": "[[1,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["40P01"],
+        "state": "[[1,0,null]]"
+      }
+    },
+    "deadlock/A locks c(5); B deletes p(1), its check reads c(5); A moves p(1)": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["40P01"],
+        "state": "[[2,6],[3,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["40P01"],
+        "state": "[[1,5],[2,6]]"
+      }
+    },
+    "held/A inserts c(9) under p(2); B deletes p(1); C inserts c(7) under p(1)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,0,6],[2,0,9]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,0,6]]"
+      }
+    },
+    "held/A updates p(2).v; B deletes p(1); C inserts c(7) under p(1)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,1,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,0,6]]"
+      }
+    },
+    "held/A locks p(2) FOR NO KEY UPDATE; B deletes p(1); C inserts p(1) again": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[1,9,null],[2,0,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "[[1]]"],
+        "state": "[[1,9,null],[2,0,6]]"
+      }
+    },
+    "held/A locks p(2) FOR NO KEY UPDATE; B deletes g(1), cascading to p(1); C inserts c(7) under p(1)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,0,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "23503"],
+        "state": "[[2,0,6]]"
+      }
+    },
+    "frees/A locks c(6) FOR UPDATE; B deletes p(1), cascading to c(5); C inserts c(5) under p(2)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "[[5]]"],
+        "state": "[[2,5,0],[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[[1]]", "[[5]]"],
+        "state": "[[2,5,0],[2,6,0]]"
+      }
+    },
+    "frees/A locks p(2) FOR UPDATE; B's trigger moves p(1).n from 5 to 6; C inserts p(3) with n = 5": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[[3]]"],
+        "state": "[[1,6,1],[2,100,null],[3,5,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[[3]]"],
+        "state": "[[1,6,1],[2,100,null],[3,5,null]]"
+      }
+    },
+    "held/A updates p(1).v; B deletes p(1); C inserts c(7) under p(1)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,1,7],[2,0,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,0,7],[2,0,6]]"
+      }
+    },
+    "held/A locks p(1) FOR NO KEY UPDATE; B deletes p(1); C inserts p(1) again": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "23505"],
+        "state": "[[2,0,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "23505"],
+        "state": "[[2,0,6]]"
+      }
+    },
+    "held/A locks p(1) FOR NO KEY UPDATE; B deletes g(1), cascading to p(1); C inserts c(7) under p(1)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,0,7],[2,0,6]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["23503", "[[7]]"],
+        "state": "[[1,0,7],[2,0,6]]"
+      }
+    },
+    "frees/A locks c(5) FOR UPDATE; B deletes p(1), cascading to c(5); C inserts c(5) under p(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "23505"],
+        "state": "[[2,6,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "23505"],
+        "state": "[[2,6,0]]"
+      }
+    },
+    "frees/A locks p(1) FOR UPDATE; B's trigger moves p(1).n from 5 to 6; C inserts p(3) with n = 5": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[1,6,1],[2,100,null]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "23505"],
+        "state": "[[1,6,1],[2,100,null]]"
+      }
+    },
+    "order/A locks c1(5); B deletes p(1), cascading to c1 and c2 (c1's foreign key first); C moves c2(8) to p(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "[[8]]"],
+        "state": "[[2,0],[8,12]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[1]]", "[[8]]"],
+        "state": "[[2,0],[8,12]]"
+      }
+    },
+    "order/A locks c1(5); B deletes p(1), cascading to c1 and c2 (c2's foreign key first); C moves c2(8) to p(2)": {
+      "COMMIT": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[]"],
+        "state": "[[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "wait"],
+        "answers": ["[[1]]", "[]"],
+        "state": "[[2,0]]"
+      }
+    },
+    "owned/W0 creates t3_id_seq; W1 creates t3 (id serial); W2 DROP SEQUENCE t3_id_seq1": {
+      "COMMIT": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0]]"
+      }
+    },
+    "owned/W0 creates t3_id_seq; W1 creates t3 (id serial); W2 DROP SEQUENCE IF EXISTS t3_id_seq1": {
+      "COMMIT": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0]]"
+      }
+    },
+    "deadlock/A locks p(1); B's trigger updates p(1); A waits 1.5 s, then inserts B's t key": {
+      "COMMIT": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "holder": ["40P01"],
+        "state": "[[1,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait"],
+        "answers": ["[]"],
+        "holder": ["40P01"],
+        "state": "[[1,1,1]]"
+      }
+    },
+    "comment/A's locking read after a block comment; C reads p": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[[2]]", "[[0]]"],
+        "state": "[[2,0],[0,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[2]]", "[[0]]"],
+        "state": "[[2,0],[0,1]]"
+      }
+    },
+    "comment/A's locking read after a line comment; C reads p": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[[2]]", "[[0]]"],
+        "state": "[[2,0],[0,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[[2]]", "[[0]]"],
+        "state": "[[2,0],[0,1]]"
+      }
+    },
+    "phantom/A updates u(1); B: UPDATE u SET k = k + 10; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,11],[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      }
+    },
+    "phantom/A updates u(1); B: UPDATE u SET k = k + 10 WHERE k >= 0; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,11],[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      }
+    },
+    "phantom/A updates u(1); B: DELETE FROM u WHERE k >= 0; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[2,0]]"
+      }
+    },
+    "subquery/A updates u(1); B: UPDATE u(1) WHERE NOT EXISTS (SELECT FROM x WHERE id = 2); C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,11],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      }
+    },
+    "subquery/A updates u(1); B: UPDATE u(1) WHERE EXISTS (SELECT FROM x WHERE v = 50); C updates x(1)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,1],[1,1,50]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,50]]"
+      }
+    },
+    "subquery/A updates u(1); B: DELETE u(1) WHERE EXISTS (SELECT FROM x WHERE id = 2); C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,1],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,1],[1,2,1]]"
+      }
+    },
+    "control/A updates u(1); B: UPDATE u(1) SET k = k + 10; C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,11],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      }
+    },
+    "phantom/A locks u(1) FOR UPDATE; B: UPDATE u SET k = k + 10; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      }
+    },
+    "phantom/A locks u(1) FOR UPDATE; B: UPDATE u SET k = k + 10 WHERE k >= 0; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      }
+    },
+    "phantom/A locks u(1) FOR UPDATE; B: DELETE FROM u WHERE k >= 0; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[2,0]]"
+      }
+    },
+    "subquery/A locks u(1) FOR UPDATE; B: UPDATE u(1) WHERE NOT EXISTS (SELECT FROM x WHERE id = 2); C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      }
+    },
+    "subquery/A locks u(1) FOR UPDATE; B: UPDATE u(1) WHERE EXISTS (SELECT FROM x WHERE v = 50); C updates x(1)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,50]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,50]]"
+      }
+    },
+    "subquery/A locks u(1) FOR UPDATE; B: DELETE u(1) WHERE EXISTS (SELECT FROM x WHERE id = 2); C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,1],[1,2,1]]"
+      }
+    },
+    "control/A locks u(1) FOR UPDATE; B: UPDATE u(1) SET k = k + 10; C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      }
+    },
+    "phantom/A locks u(1) FOR NO KEY UPDATE; B: UPDATE u SET k = k + 10; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      }
+    },
+    "phantom/A locks u(1) FOR NO KEY UPDATE; B: UPDATE u SET k = k + 10 WHERE k >= 0; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,10],[2,0]]"
+      }
+    },
+    "phantom/A locks u(1) FOR NO KEY UPDATE; B: DELETE FROM u WHERE k >= 0; C inserts u(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[2,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[2,0]]"
+      }
+    },
+    "subquery/A locks u(1) FOR NO KEY UPDATE; B: UPDATE u(1) WHERE NOT EXISTS (SELECT FROM x WHERE id = 2); C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      }
+    },
+    "subquery/A locks u(1) FOR NO KEY UPDATE; B: UPDATE u(1) WHERE EXISTS (SELECT FROM x WHERE v = 50); C updates x(1)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,50]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,50]]"
+      }
+    },
+    "subquery/A locks u(1) FOR NO KEY UPDATE; B: DELETE u(1) WHERE EXISTS (SELECT FROM x WHERE id = 2); C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,1],[1,2,1]]"
+      }
+    },
+    "control/A locks u(1) FOR NO KEY UPDATE; B: UPDATE u(1) SET k = k + 10; C inserts x(2)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,2,1]]"
+      }
+    },
+    "copy/A: UPDATE u(1) SET k = k + 1; B: SET k = k - 1; C copies u(1) into x": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[1,1,1],[1,3,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,-1],[1,1,1],[1,3,0]]"
+      }
+    },
+    "copy/A: UPDATE u(1) SET k = k + 1; B: SET k = k - 1; C copies u(1) into u": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,0],[3,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[1,-1],[3,0]]"
+      }
+    },
+    "owned2/W0 creates a (b_c serial); W1 creates a_b (c serial); W2 DROP SEQUENCE a_b_c_seq1": {
+      "COMMIT": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0,0],[1,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0,0],[1,0]]"
+      }
+    },
+    "owned2/W0 creates a (b_c serial); W1 creates a_b (c serial); W2 DROP SEQUENCE IF EXISTS a_b_c_seq1": {
+      "COMMIT": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0,0],[1,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0,0],[1,0]]"
+      }
+    },
+    "owned2/W0 creates a (b_c serial); W1 creates a_b (c serial); W2 DROP SEQUENCE a_b_c_seq": {
+      "COMMIT": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0,0],[1,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["early", "early", "early"],
+        "answers": ["[]", "[]", "2BP01"],
+        "state": "[[0,0],[1,0]]"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE TABLE y AS SELECT FROM u; D inserts into y": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "[[0,1,11],[1,1,0],[1,5,5]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "[[0,1,10],[1,1,0],[1,5,5]]"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE TABLE y AS SELECT FROM u; D: CREATE TABLE y": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "42P07"],
+        "state": "[[0,1,11],[1,1,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "42P07"],
+        "state": "[[0,1,10],[1,1,0]]"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE TABLE y AS SELECT FROM u; D: DROP TABLE IF EXISTS y": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "42P01"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE VIEW v AS SELECT FROM u; D: DROP VIEW v": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "42P01"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "42P01"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE TABLE y AS SELECT FROM u; D reads y": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[[1,0]]"],
+        "state": "[[0,1,11],[1,1,0]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[[1,0]]"],
+        "state": "[[0,1,10],[1,1,0]]"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE VIEW v AS SELECT FROM u; D reads v": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[[1,0]]"],
+        "state": "[[0,1,11],[1,1,11]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[[1,0]]"],
+        "state": "[[0,1,10],[1,1,10]]"
+      }
+    },
+    "heldcreator/A updates u(1); B: UPDATE u(1) SET k = k + 10; C: CREATE TABLE y AS SELECT FROM x (control)": {
+      "COMMIT": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "[[0,1,11],[1,1,1],[1,5,5]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early", "early"],
+        "answers": ["[]", "[]", "[]"],
+        "state": "[[0,1,10],[1,1,1],[1,5,5]]"
+      }
+    },
+    "trigbody/A: UPDATE u(1) SET k = k + 1; B: SET k = k - 1; C inserts t, its trigger runs UPDATE audit … WHERE EXISTS (SELECT FROM u WHERE k = 0)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[2,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,-1],[2,1,1]]"
+      }
+    },
+    "trigbody/A: UPDATE u(1) SET k = k + 1; B: SET k = k - 1; C inserts t, its trigger runs UPDATE audit … WHERE id IN (SELECT id FROM u WHERE k = 0)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[2,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,-1],[2,1,1]]"
+      }
+    },
+    "trigbody/A: UPDATE u(1) SET k = k + 1; B: SET k = k - 1; C inserts t, its trigger runs UPDATE audit … WHERE EXISTS (SELECT FROM u JOIN audit)": {
+      "COMMIT": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,0],[2,1,1]]"
+      },
+      "ROLLBACK": {
+        "phase": ["wait", "early"],
+        "answers": ["[]", "[]"],
+        "state": "[[0,1,-1],[2,1,1]]"
+      }
+    }
+  }
+}

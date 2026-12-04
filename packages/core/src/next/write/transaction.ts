@@ -59,6 +59,7 @@ import {
   TransactionStateError,
   type CommitReceipt,
   type CommitRequest,
+  type HolderStatement,
   type Savepoint,
   type WriteTransaction,
 } from "../access/write-path.js";
@@ -138,6 +139,8 @@ export interface EngineHooks {
   checkNativeStepReady?(statement: StatementImpl): void;
   /** A statement closed (ended or rolled back): its forecasts may now be reclaimable. */
   statementEnded?(): void;
+  /** A subtransaction rolled back statements whose relation locks are gone. */
+  holderLocksReleased?(): void;
   /** The write owner's holdings, kept for whichever statement holds the writer turn. */
   writerHoldings?(): LentHoldings;
   /** What the governor has free above its reserve now (a constraint check's refusal reports it). */
@@ -336,6 +339,11 @@ export class TransactionImpl implements WriteTransaction {
   readonly baseLsn: number;
   state: WriteTransaction["state"] = "open";
   catalog: Catalog;
+  /** What this transaction has run and is running (`WritePath.holderStatements`). */
+  /** Replaced, never shortened in place, when a savepoint's rollback releases what ran after it:
+   * a cache keyed on this array's identity and length never sees an old key again (#69 r8 review
+   * P1 4: truncated and appended to, it matched a lock set computed for other statements). */
+  statements: HolderStatement[] = [];
   readonly undo: Undo[] = [];
   #ftsUndoBytes = 0;
   liveRekeyBytes = 0;
@@ -361,6 +369,8 @@ export class TransactionImpl implements WriteTransaction {
   // across that boundary; commit does not execute a future background merge.
   #lastNativeCommands = false;
   #savepointMap: Map<number, number> | null = null;
+  /** The length of `statements` at each savepoint (`rollbackTo` releases what ran after it). */
+  readonly #savepointStatements = new Map<number, number>();
 
   /** An idle transaction retains its actual rows, not a future step's forecast. */
   get hasWritableStatement(): boolean {
@@ -384,6 +394,10 @@ export class TransactionImpl implements WriteTransaction {
 
   #requireOpen(): void {
     if (this.state !== "open") throw new TransactionStateError(`The transaction is ${this.state}`);
+  }
+
+  noteStatement(statement: HolderStatement): void {
+    this.statements.push(statement);
   }
 
   statement(options: StatementOptions): StatementImpl {
@@ -423,6 +437,7 @@ export class TransactionImpl implements WriteTransaction {
     this.#requireOpen();
     if (this.#open !== null) throw new TransactionStateError("A statement is open");
     this.#savepoints.set(this.#ordinal, this.undo.length);
+    this.#savepointStatements.set(this.#ordinal, this.statements.length);
     return { statement: this.#ordinal };
   }
 
@@ -452,13 +467,27 @@ export class TransactionImpl implements WriteTransaction {
     const length = this.#savepoints.get(savepoint.statement);
     if (length === undefined) throw new TransactionStateError("Unknown savepoint");
     this.undoTo(length);
+    // What it ran since the savepoint no longer holds its locks: PostgreSQL releases a
+    // subtransaction's locks at ROLLBACK TO (#69 r7 review P2: a later writer waited on a phantom
+    // ALTER lock and then created an index PostgreSQL refused at once).
+    const ran = this.#savepointStatements.get(savepoint.statement);
+    if (ran !== undefined && this.statements.length > ran) {
+      this.statements = this.statements.slice(0, ran);
+      this.hooks.holderLocksReleased?.();
+    }
     for (const statement of this.#savepoints.keys())
-      if (statement > savepoint.statement) this.#savepoints.delete(statement);
+      if (statement > savepoint.statement) {
+        this.#savepoints.delete(statement);
+        this.#savepointStatements.delete(statement);
+      }
   }
 
   release(savepoint: Savepoint): void {
     for (const statement of [...this.#savepoints.keys()])
-      if (statement >= savepoint.statement) this.#savepoints.delete(statement);
+      if (statement >= savepoint.statement) {
+        this.#savepoints.delete(statement);
+        this.#savepointStatements.delete(statement);
+      }
   }
 
   /** Undoes the log back to `length` entries. */

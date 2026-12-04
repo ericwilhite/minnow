@@ -592,7 +592,12 @@ function existingTable(catalog: CatalogView, name: string): TableDef {
   return table;
 }
 
-function relationExists(catalog: CatalogView, name: string): boolean {
+/**
+ * A relation of this name exists: tables, views, sequences and indexes share one namespace
+ * (PostgreSQL's pg_class; heap_create_with_catalog and index_create refuse a name taken by any
+ * of them, 42P07).
+ */
+export function relationExists(catalog: CatalogView, name: string): boolean {
   return (
     catalog.tableByName(name) !== undefined ||
     catalog.views.some((view) => view.name === name) ||
@@ -601,12 +606,21 @@ function relationExists(catalog: CatalogView, name: string): boolean {
   );
 }
 
+/**
+ * A DROP of a name another kind of relation holds: PostgreSQL refuses it 42809, IF EXISTS or not
+ * (RemoveRelations, DropErrorMsgWrongType).
+ */
+function wrongKind(catalog: CatalogView, name: string, kind: string): void {
+  if (relationExists(catalog, name)) throw new PlanningError(`"${name}" is not ${kind}`, "42809");
+}
+
 /** One DDL statement (anything `classifyStatement` calls `ddl` except CREATE TABLE AS). */
 export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlResult {
   switch (statement.kind) {
     case "drop-sequence": {
       const sequence = catalog.sequences.find((sequence) => sequence.name === statement.name);
       if (!sequence) {
+        wrongKind(catalog, statement.name, "a sequence");
         if (statement.ifExists) return NO_OP;
         throw new PlanningError(`sequence "${statement.name}" does not exist`, "42P01");
       }
@@ -643,8 +657,8 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     }
     case "create-table": {
       if (relationExists(catalog, statement.table)) {
-        if (statement.ifNotExists === true && catalog.tableByName(statement.table) !== undefined)
-          return NO_OP;
+        // Any relation of the name: PostgreSQL's IF NOT EXISTS checks the namespace, not the kind.
+        if (statement.ifNotExists === true) return NO_OP;
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
       return {
@@ -739,16 +753,18 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       };
     }
     case "create-index": {
-      if (relationExists(catalog, statement.index)) {
-        if (statement.ifNotExists === true) return NO_OP;
-        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
-      }
+      // PostgreSQL's order (#69 r5): DefineIndex opens its table first (42P01), then resolves
+      // the columns (42703), and index_create checks the name last (42P07).
       const table = existingTable(catalog, statement.table);
       const columnIds = positionsOf(
         statement.columns.map((column) => column.name),
         table.columns,
         `index ${statement.index}`,
       ).map((position) => table.columns[position]?.id ?? -1);
+      if (relationExists(catalog, statement.index)) {
+        if (statement.ifNotExists === true) return NO_OP;
+        throw new PlanningError(`relation "${statement.index}" already exists`, "42P07");
+      }
       return {
         change: {
           kind: "createIndex",
@@ -769,6 +785,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         .flatMap((table) => table.indexes)
         .find((entry) => entry.name === statement.index);
       if (index === undefined) {
+        wrongKind(catalog, statement.index, "an index");
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`index "${statement.index}" does not exist`, "42704");
       }
@@ -777,6 +794,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     case "drop-table": {
       const table = catalog.tableByName(statement.table);
       if (table === undefined) {
+        wrongKind(catalog, statement.table, "a table");
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`table "${statement.table}" does not exist`, "42P01");
       }
@@ -827,6 +845,7 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
     case "drop-view": {
       const view = catalog.views.find((entry) => entry.name === statement.view);
       if (view === undefined) {
+        wrongKind(catalog, statement.view, "a view");
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`view "${statement.view}" does not exist`, "42P01");
       }

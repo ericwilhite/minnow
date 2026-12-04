@@ -1,6 +1,7 @@
 /**
- * Reviewed parity gaps: SQL the shipped 0.x engine supports and next/ declares unsupported for
- * now, each refused with SQLSTATE 0A000 (feature_not_supported) and a stable message. Generated
+ * Reviewed parity gaps: SQL the shipped 0.x engine or PostgreSQL supports and next/ refuses for
+ * now, each with a stable message, under SQLSTATE 0A000 (feature_not_supported) unless the entry
+ * names another. Generated
  * suites that run 0.x-shaped work against next/ (the interaction simulator's next/ driver; the
  * feature-matrix parity audit) skip a read refused by an entry here and fail on anything else:
  * a wrong answer, an internal error, or a refusal that is not listed. Adding an entry is a
@@ -11,6 +12,8 @@ export interface ParityGap {
   readonly id: string;
   /** The refusal's message, as the engine words it. */
   readonly message: RegExp;
+  /** The refusal's SQLSTATE, when it is not 0A000. */
+  readonly sqlState?: string;
   /** Why it is open, and where closing it is tracked. */
   readonly reason: string;
 }
@@ -56,6 +59,16 @@ export const NEXT_PARITY_GAPS: readonly ParityGap[] = [
     reason:
       "text concatenation or JSON work inside a UNION ALL arm, or in the input of ROLLUP, CUBE or GROUPING SETS",
   },
+  {
+    // PostgreSQL drops the indexes and table constraints that involve the column with it
+    // (ALTER TABLE ... DROP COLUMN); next/ refuses while any index names it, with PostgreSQL's
+    // RESTRICT refusal. Found by the plan-stale-wait generator (#69 r3 review, seed 58). Closing
+    // it: drop the column's indexes in the same catalog change.
+    id: "drop-column-dependent-index",
+    message: /^cannot drop column \S+ of table \S+ because other objects depend on it$/u,
+    sqlState: "2BP01",
+    reason: "ALTER TABLE ... DROP COLUMN of a column an index names",
+  },
 ];
 
 /** The listed gap `error` (or an error in its cause chain) is, or null. */
@@ -69,8 +82,9 @@ export function listedGap(error: unknown): ParityGap | null {
       message?: unknown;
       cause?: unknown;
     };
-    if (sqlState === "0A000" && typeof message === "string")
-      for (const gap of NEXT_PARITY_GAPS) if (gap.message.test(message)) return gap;
+    if (typeof sqlState === "string" && typeof message === "string")
+      for (const gap of NEXT_PARITY_GAPS)
+        if ((gap.sqlState ?? "0A000") === sqlState && gap.message.test(message)) return gap;
     current = cause;
   }
   return null;

@@ -2228,7 +2228,126 @@ The full interface contract includes the following:
 - The executor admits its whole minimum atomically, including reads and downstream progress.
   Extra operator state is spillable. A complete minimum above the whole cap raises
   `MemoryAdmissionError`; temporary pressure waits or spills.
-- A plan from another catalog version fails with `PlanStaleError` before anything runs.
+- A plan from another catalog version fails with `PlanStaleError` before anything runs. The
+  owner never lets it reach a client: an autocommit write is planned when it arrives but runs
+  once it holds the writer turn, so after another transaction's DDL committed it is re-planned
+  from its text against the catalog it runs on (`ComposedSession.#autocommitWrite`), as
+  PostgreSQL plans after taking its locks (a dropped table is then 42P01). An unprepared
+  statement is re-planned freely and reports the columns of the plan it runs (`Run.columns`).
+  A prepared one is re-planned with the parameter types it was prepared with, and while its
+  result columns differ from those its client was told it is refused with
+  `PlanShapeChangedError` on every execute (0A000, PostgreSQL's "cached plan must not change
+  result type"; nullability is no part of the shape); nothing runs. An enum in its result
+  columns (`WireColumnMeta.typeId`) or its parameter types (`Prepared.parameterTypeIds`) is
+  compared by catalog identity, as PostgreSQL compares type OIDs: one dropped and created again,
+  however alike, is another type (`samePrepared`; #69 r10 review P1 1). PostgreSQL answers the
+  parameter case XX000, next/ 0A000 (`PREPARED_PARAMETER_TYPE_REPLACED`). An autocommit write or DDL statement
+  that arrives while another writer holds the turn (or waits for it) is answered by PostgreSQL's
+  locks (`owner/locks.ts`, lead ruling 2026-11-30): it resolves every name against the committed
+  catalog when it arrives, taking each relation's lock in PostgreSQL's order (a DML target before
+  its sources; `CREATE TABLE … AS` and `CREATE VIEW` their query before their name; `CREATE INDEX`
+  its table first; `DROP INDEX` the index's table; `DROP TRIGGER` the trigger's table
+  AccessShare, then AccessExclusive; `DROP COLUMN` each dependent view and index; `DROP TABLE` and
+  `DROP VIEW` each view that depends on the relation). The holder's locks are read from what it
+  ran (`WriteTransaction.noteStatement`, `BeginOptions.statements`: counted from the moment a
+  writer takes the slot, in begin()'s backpressure or merge stall too), with what its writes'
+  triggers' statements lock (their targets RowExclusive), what its queries read (AccessShare, held
+  to its end: an `ALTER` behind them waits, #69 r9 review finding 6; a locking read, `FOR UPDATE`,
+  `NO KEY UPDATE` or `SHARE`, takes RowShare and holds the rows it read, by table, and `FOR KEY
+SHARE` key-shares them, #69 r10 review P2; the rows it may lock `FOR UPDATE`, by a `DELETE`, an
+  `UPDATE` of a unique key's column (its triggers' too, by the columns their bodies assign), a
+  foreign key's `ON DELETE CASCADE` or an action's `UPDATE` of a unique key's column, or a
+  `FOR UPDATE` read, are `LockSet.keyLocks` (#69 r12 review P2: a trigger's or an action's
+  `UPDATE` of another column takes `FOR NO KEY UPDATE`, which a check does not wait for): a waiting writer's foreign-key check of that parent, `FOR KEY SHARE`,
+  waits for them, #69 r11 review P2), a foreign key's implicit work
+  only where its key columns change (an `UPDATE` of other columns checks no parent and acts on no
+  child, finding 5; a waiting writer's too, #69 r10 review P2) with the parent rows its checks key-share (a parent's `DELETE`, or `UPDATE` of a
+  referenced key, waits for them, finding 4; a `DELETE`, or an `UPDATE` of a unique key's column,
+  waits for any key-share lock), built statement by statement and each statement parsed once, also
+  across its own DDL (finding 8 and #69 r10 review P2: re-parsed from every statement, a long
+  transaction cost N(N+1)/2 parses), and without what ran after a savepoint
+  it rolled back to (PostgreSQL releases those locks there); each writer queued ahead counts with
+  its own. Then (`arrivalDecision`):
+  - a name not visible on arrival (missing, or created by a writer that has not committed) is
+    answered at once: 42P01, 42704, or the IF EXISTS skip; a new name already taken is 42P07 at
+    once, or the IF NOT EXISTS skip (the name check locks nothing). A skip is answered without
+    the turn, and no later commit changes it (#69 r6: `DROP TABLE IF EXISTS` of A's new table
+    waited and then dropped it);
+  - a lock that conflicts with one the holder holds, or one a writer queued ahead asked for,
+    makes it wait; it is planned again on its turn, on the catalog the writers ahead left (from
+    its text, `EngineSession.runOnTurn`, when its arrival plan failed after that step). An UPDATE,
+    DELETE or MERGE of a table whose rows the holder updated or deleted waits too, for the row
+    locks (next/ does not know which rows: `ROW_LOCKS_BY_TABLE`); its relation locks were granted,
+    so PostgreSQL analysed it on arrival, and an analysis error is answered at once
+    (`ArrivalDecision.analysed`, #69 r12), except behind a writer queued ahead that PostgreSQL ran
+    at once and that created or dropped a type or a sequence, which no lock step names: it is
+    planned on its turn (`UNNAMED_CHANGE`, #69 r12 review P2: a cast to such a type was 42704 at
+    once; PostgreSQL served it). When a writer queued ahead is
+    cancelled, every statement behind it is decided again, in order, on the catalog then, as
+    PostgreSQL grants a request behind a cancelled one at once (#69 r8: the rule as first written
+    decided a statement once, so a waiter behind a cancelled one stayed queued and dropped A's new
+    trigger on its turn; `BeginOptions.reconsider`);
+  - otherwise PostgreSQL runs it at once. next/ has one writer turn, so it waits for the turn,
+    and its arrival error is answered at once. A name it creates that another writer had already
+    created, uncommitted, when it arrived (`ArrivalDecision.racing`) is 23505 on its turn
+    (`pg_class_relname_nsp_index`), an IF NOT EXISTS CREATE too: PostgreSQL's catalog insertion
+    waited for that row. Its analysis on its turn comes first: a view's or `CREATE TABLE … AS`'s
+    query, an index's table, so an error there is its answer (#69 r12: a
+    `CREATE VIEW u AS … FROM t` behind a `DROP TABLE t` run at once answered 23505 where
+    PostgreSQL answers 42P01). That answer is the one exception to the serial order below
+    (`CREATOR_RACE`; the data stay serial). Only a name the holder's statements create counts
+    (`LockSet.creates`), not one they only looked up (#69 r11 review P1: a `DROP … IF EXISTS` of a
+    missing name made a later conditional creator 23505). A name that was free when it arrived and
+    that a writer ahead created only afterwards is decided on its turn (the IF NOT EXISTS skip, or
+    42P07; #69 r10 review P1 2: it answered 23505, which neither serial order gives). Two writers
+    blocked on the holder's uncommitted name, when it rolls back: the first creates it and the
+    second is 23505, one of PostgreSQL's two outcomes (`WAITING_CREATOR_RACE`). Writers PostgreSQL would have run already take the turn before those that wait for
+    a lock (`BeginOptions.waits`), while the holder they arrived behind holds the turn (not those
+    held at the memory governor's turnstile, which take the turn in arrival order:
+    `TURNSTILE_ARRIVAL_ORDER`, #69 r11 review P3); once it
+    ends, no writer arriving later is served before them (#69 r9 review P1 2: a stream of
+    unrelated autocommit writes passed an older waiter for as long as it lasted;
+    `testing/writer-turn-fairness.test.ts`). A statement naming what one of them may change is
+    resolved after it, whole, on its turn: its IF [NOT] EXISTS skip and its query on one catalog
+    (#69 r9 review P1 1: a name check kept from arrival beside a query planned after the holder
+    answered a `CREATE TABLE IF NOT EXISTS … AS` served without its table). A trigger a writer
+    queued ahead created, run at once, is such a change for a `DROP TRIGGER` behind it. On its
+    turn such a statement runs by name, on the catalog the holder left: next/'s outcome is the
+    serial order "the holder, then this statement" (lead ruling 2026-12-01). Where the holder
+    dropped or replaced what the statement names after it arrived, PostgreSQL's data is the other
+    order's (it ran the statement first, on the old object), next/'s this one's
+    (`WAITING_WRITE_RUNS_AFTER_HOLDER`). #69 r8 bound such a statement to the object it found and
+    voided it once that was gone, which lost its effects on other tables (a trigger's write) and
+    answered a `CREATE … REFERENCES` as served without its table (#69 r8 review P1 1, P1 2);
+    `testing/plan-stale-wait-serial.test.ts` checks every generated history, with the holder acting
+    again after the waiters arrived, against every serial order of what next/ acknowledged.
+    So a `DROP TRIGGER` of a trigger A created and has not committed is 42704 at once (the lookup's
+    AccessShare on t does not conflict with CREATE TRIGGER's ShareRowExclusive), and waits only
+    when A also altered t. A write PostgreSQL would run at once still waits for the turn
+    (`testing/divergences.ts` SINGLE_WRITER_TURN_WAIT), and reads the rows the holder committed
+    (SINGLE_WRITER_READS_HOLDER_COMMIT). Tests: `testing/plan-stale-wait-postgres.test.ts` (129
+    cases against recorded PostgreSQL 18.3 traces), `testing/plan-stale-wait-live.test.ts` (345
+    generated histories against live PostgreSQL 18.3, recorded twice each with cancellations at
+    observed points; the differences it declares are in `testing/divergences.ts`: concurrent
+    creators, lock-upgrade deadlocks, a prepared statement's re-plan and DROP TRIGGER's two-step lock (serial outcomes: next/'s result that of the two waiters run in arrival order), and a waiter decided after the holder that PostgreSQL ran before it (history 64, `WAITING_WRITE_RUNS_AFTER_HOLDER`: the serial order "the holder, then the waiters")), `testing/plan-stale-wait.test.ts`, `testing/plan-stale-wait-slot.test.ts`, and
+    generated against a PostgreSQL schedule run in PGlite in
+    `testing/plan-stale-wait-pglite.test-support.ts` (a trigger that survives is fired by the final probe). A cancelled writer waiting in begin()'s
+    backpressure or merge stall rejects with its reason at once and hands the slot on. Relations
+    share one namespace, and `CREATE INDEX` and `CREATE TABLE … AS` check their name after their
+    table, columns and query, in PostgreSQL's order (`testing/relation-namespace.test.ts`).
+    Limits: a writer queued ahead counts with every lock its statement takes, where PostgreSQL's
+    queue holds those up to the one it waits for; `CREATE TABLE … REFERENCES` resolves its parent
+    before its name (`FK_CREATION_ORDER`), and a plain `BEGIN` takes the turn ahead of a write
+    waiting for the holder while the holder holds it (`ANONYMOUS_BEGIN_PRIORITY`), both to be
+    fixed in a follow-up; an `INSERT … ON CONFLICT DO UPDATE` of the holder counts as updating rows
+    even where it only inserted (`ROW_LOCKS_BY_TABLE`: its arm is known only as it runs); next/'s
+    `DROP TRIGGER name` names no table, so a trigger nobody has is 42704 at once where
+    PostgreSQL's `… ON t` may first wait for t; a `prepare` naming A's uncommitted column is
+    refused at once (42703), where PostgreSQL's Parse waits for A's lock (an execution of a held
+    handle whose plan A's change made stale waits for A and is analysed again on its turn, with
+    its parameter types and result columns, #69 r9 review P2 3); and `ALTER TABLE … DROP COLUMN` of
+    a column an index names is refused 2BP01, where PostgreSQL drops the index with the column
+    (`testing/next-parity-gaps.ts` "drop-column-dependent-index").
 - Three completions: `executed` (the plan ran; for DML the statement ended), committed
   (`acknowledgeCommit()`: autocommit RETURNING waits in a charged, spillable spool until then),
   and `delivered` (every frame released; the result grant closes).
@@ -5264,11 +5383,16 @@ a proved no-effect cancellation returns the caller's reason, and unknown effects
 
 Connection prepared handles use a bounded governor-charged cache, rather than holding a plan
 outside its original cache's charge. Executions include the original SQL as an exact fallback
-for eviction or reconnection, under the same protocol sequence and ledger identity. Private-DDL
-preparation runs in its session and does not retain the private plan beyond that session cache.
-The unreleased protocol profile is 9 (inspection ops plus optional owner-side call guards/session binding);
-this changes no stored bytes or published package entry. Raw id-only execution requires a live
-cached handle; the internal facade always supplies fallback SQL.
+for eviction or reconnection, under the same protocol sequence and ledger identity, with the
+columns and parameter types the client was told at prepare (`StatementRequest.preparedShape`).
+The fallback plans as the handle would: with those parameter types, and refused 0A000 on every
+execute while its result columns differ from those (PostgreSQL's "cached plan must not change
+result type"; nullability is no part of the shape). A fallback without the shape is a protocol
+error, so no path re-describes a prepared statement with new columns: preparing again does.
+Private-DDL preparation runs in its session and does not retain the private plan beyond that
+session cache. The unreleased protocol is version 12 (`PROTOCOL_VERSION`); this changes no
+stored bytes or published package entry. Raw id-only execution requires a live cached handle;
+the internal facade always supplies fallback SQL and its shape.
 
 CRUD input conversion preserves the native write-request shape, cloned inputs and typed validity.
 Native `ComposedSession.write` remains an explicit stub pending B5b's input/admission wiring;
