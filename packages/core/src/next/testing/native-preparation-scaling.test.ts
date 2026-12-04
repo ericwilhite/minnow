@@ -279,6 +279,12 @@ for (const seed of seedsFor("next-native-preparation-scaling", [49741, 49742]))
             const [small, large] = measurePair(core, [text(size), text(FACTOR * size)]);
             // The faster-growing part of the charge: the base share or the metered copies.
             const meteredRatio = small.metered > 0 ? large.metered / small.metered : 0;
+            // Adding copies of the same grouping set adds member blocks, not new keys that
+            // all the other members must bind. A quadratic charge would hide that redundancy.
+            if (shape === "grouping sets")
+              expect(meteredRatio, "repeated grouping sets: copy charge").toBeLessThanOrEqual(
+                SLACK * FACTOR,
+              );
             const chargeRatio = Math.max(large.base / small.base, meteredRatio);
             // A superlinear metered charge holds a per-join term quadratic in the joins. Blended
             // with linear copies its ratio at these sizes understates that term's own growth, so
