@@ -16,6 +16,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import {
   ArraySource,
+  ANYNUM,
   BIG,
   CollectSink,
   ResolvedBlockSink,
@@ -69,6 +70,19 @@ function compareKey(a: Value, b: Value, key: SortColumn): number {
 
 function sameKeys(a: Row, b: Row, keys: readonly SortColumn[]): boolean {
   return keys.every((key) => compareKey(a[key.column] ?? null, b[key.column] ?? null, key) === 0);
+}
+
+/** Coefficient of PostgreSQL NUMERIC's rounded integer quotient (the fixture sink omits scale). */
+function averageCoefficient(sum: bigint, count: number): bigint {
+  const d = BigInt(count);
+  let a = sum < 0n ? -sum : sum;
+  let b = d;
+  let scale = 16;
+  for (; a >= 10000n; a /= 10000n) scale -= 4;
+  for (; b >= 10000n; b /= 10000n) scale += 4;
+  if (a <= b) scale += 4;
+  const numerator = sum * 10n ** BigInt(Math.max(0, scale));
+  return (numerator + (sum < 0n ? -(d / 2n) : d / 2n)) / d;
 }
 
 /** Expected function values for one partition's rows, in their (sorted) order. */
@@ -245,9 +259,9 @@ export function oracle(spec: WindowSpec, rows: readonly Row[]): Value[][] {
         }
         return best;
       }
-      if (typeof present[0] === "bigint") {
-        const sum = present.reduce<bigint>((a, v) => a + (v as bigint), 0n);
-        return call.fn === "sum" ? sum : Number(sum) / present.length;
+      if (call.type.kind === "decimal") {
+        const sum = present.reduce<bigint>((a, v) => a + BigInt(v), 0n);
+        return call.fn === "sum" ? sum : averageCoefficient(sum, present.length);
       }
       let sum = 0;
       for (const v of present) sum += Number(v);
@@ -507,7 +521,9 @@ function randomCall(random: () => number, rangeOk: boolean): WindowFunctionSpec 
   const argType = arg === X ? DBL : arg === Y ? BIG : INT;
   const type: PhysicalType =
     fn === "avg"
-      ? DBL
+      ? arg === X
+        ? DBL
+        : ANYNUM
       : fn === "sum"
         ? argType === INT
           ? BIG
@@ -904,7 +920,7 @@ describe("window: exact int64, wide floats and long offsets against the oracle",
               call.fn === "sum" && call.arg === Y
                 ? { ...call, type: DECIMAL }
                 : call.fn === "avg"
-                  ? { ...call, type: DBL }
+                  ? { ...call, type: ANYNUM }
                   : call,
             );
           }

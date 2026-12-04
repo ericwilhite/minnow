@@ -6,7 +6,6 @@ import { createReach, LOWER_M3_TYPES_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { encodeValue } from "../../testing/differential-harness.js";
 import { oracleRows } from "./differential-adapter.js";
-import { queryAuthorityValue } from "./divergences.js";
 import { StorageCore } from "./storage-core.js";
 
 const reach = createReach("M3 typed SQL", LOWER_M3_TYPES_REACH, { minimum: 2 });
@@ -77,23 +76,18 @@ for (const seed of seedsFor("next-lower-m3-types", [0x7733, 0x7734]))
       await core.harness.path.recycleLog();
       await core.harness.path.quiesce();
       const check = async (sql: string, params: ReadonlyArray<number | bigint | null> = []) => {
-        const prepared = core.prepare(sql);
         const result = await core.execute(sql, params);
         if (!("batches" in result)) throw new Error("rows expected");
         const authority = await pg.query<Record<string, unknown>>(sql, [...params]);
         const expected = authority.rows.map((row) =>
           Object.fromEntries(
-            Object.entries(row).map(([name, value], column) => [
+            Object.entries(row).map(([name, value]) => [
               name,
-              queryAuthorityValue(
-                prepared.plan,
-                column,
-                typeof value === "bigint" &&
-                  value >= BigInt(Number.MIN_SAFE_INTEGER) &&
-                  value <= BigInt(Number.MAX_SAFE_INTEGER)
-                  ? Number(value)
-                  : value,
-              ),
+              typeof value === "bigint" &&
+              value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+              value <= BigInt(Number.MAX_SAFE_INTEGER)
+                ? Number(value)
+                : value,
             ]),
           ),
         );

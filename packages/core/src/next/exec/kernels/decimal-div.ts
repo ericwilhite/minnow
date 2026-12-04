@@ -98,6 +98,11 @@ export function numericDivide(
   return result(0, divideRounded(c1, s1, c2, s2, rscale), rscale);
 }
 
+/** PostgreSQL integer AVG's final step, shared by grouped and window aggregates. */
+export function integerAverage(sum: bigint, count: number): DecimalResult {
+  return numericDivide(0, sum, 0, 0, BigInt(count), 0);
+}
+
 /** `x % y` over (special, coefficient, scale) triples. */
 export function numericModulo(
   xs: number,

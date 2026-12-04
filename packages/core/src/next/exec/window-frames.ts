@@ -22,6 +22,7 @@
  * Errors are PostgreSQL's: a NULL frame offset 22004, a negative one 22013, ntile ≤ 0 22014,
  * nth_value ≤ 0 22016.
  */
+import { integerAverage } from "./kernels/decimal-div.js";
 import { WindowFloat } from "./window-float.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 
@@ -282,7 +283,7 @@ export interface NumberArg {
   readonly big: bigint[] | null;
 }
 
-/** Results of a numeric function: values (or bigints) and validity per row. */
+/** Numeric results and validity. Integer AVG uses `big` for coefficients, `values` for scales. */
 export interface NumberResult {
   readonly values: Float64Array;
   readonly valid: Uint8Array;
@@ -403,6 +404,39 @@ export function* aggregate(
       }
     }
   }
+  if (kind === "avg") {
+    const coefficients = (out.big = new Array<bigint>(n));
+    const sumTo = (at: number) => bigPrefix?.[at] ?? BigInt(prefix?.[at] ?? 0);
+    for (let i = 0; i < n; i++) {
+      const k = membersOf(
+        exclude,
+        i,
+        starts[i] ?? 0,
+        ends[i] ?? -1,
+        peers.start[i] ?? i,
+        peers.end[i] ?? i,
+        ranges,
+      );
+      let count = 0;
+      let sum = 0n;
+      for (let r = 0; r < k; r++) {
+        const from = ranges[2 * r] ?? 0;
+        const to = ranges[2 * r + 1] ?? -1;
+        count += countIn(from, to);
+        // Even if both endpoints are safe in isolation, their difference may be unsafe.
+        sum += sumTo(to + 1) - sumTo(from);
+      }
+      if (count === 0) out.valid[i] = 0;
+      else {
+        const result = integerAverage(sum, count);
+        coefficients[i] = result.coefficient;
+        out.values[i] = result.scale;
+        out.valid[i] = 1;
+      }
+      if ((i & 255) === 255 && slice.due()) yield;
+    }
+    return;
+  }
   if (bigPrefix !== null) out.big = new Array<bigint>(n);
   if (exclude === "no-others" && bigPrefix === null && kind !== "min" && kind !== "max") {
     // The common case: one member range per row, [start, end] (empty when end < start).
@@ -437,7 +471,7 @@ export function* aggregate(
             }
           if (e - s > 64 && slice.due()) yield;
         }
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
         out.valid[i] = 1;
       }
       if ((i & 1023) === 1023 && slice.due()) yield;
@@ -462,21 +496,21 @@ export function* aggregate(
       out.values[i] = 0;
       out.valid[i] = 0;
       if (out.big !== null) out.big[i] = 0n;
-    } else if (kind === "sum" || kind === "avg") {
+    } else if (kind === "sum") {
       if (bigPrefix !== null && out.big !== null) {
         let sum = 0n;
         for (let r = 0; r < k; r++)
           sum +=
             (bigPrefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0n) -
             (bigPrefix[ranges[2 * r] ?? 0] ?? 0n);
-        if (kind === "sum") out.big[i] = sum;
-        out.values[i] = kind === "avg" ? Number(sum) / count : Number(sum);
+        out.big[i] = sum;
+        out.values[i] = Number(sum);
       } else if (prefix !== null && (exact || running)) {
         let sum = 0;
         for (let r = 0; r < k; r++)
           sum += (prefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0) - (prefix[ranges[2 * r] ?? 0] ?? 0);
         // A running float frame's sum is the prefix itself (exact subtraction of 0).
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
       } else {
         // Floats over a moving frame: re-added from the frame's head, in order.
         let sum = 0;
@@ -488,7 +522,7 @@ export function* aggregate(
           }
           if (to - (ranges[2 * r] ?? 0) > 64 && slice.due()) yield;
         }
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
       }
       out.valid[i] = 1;
     } else {

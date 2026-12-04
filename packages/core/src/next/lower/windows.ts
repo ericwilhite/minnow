@@ -9,8 +9,8 @@ import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
  * Types (PostgreSQL): row_number, rank, dense_rank are bigint (rendered `number`, R17.1);
  * percent_rank and cume_dist double precision; ntile integer; lag, lead, first_value,
  * last_value and nth_value their argument's type; aggregates as their aggregate forms (SUM over
- * int2/int4 bigint, over int8 exact numeric rendered bigint; AVG of integers and floats double
- * precision, C11). A frame is null when the SQL names none: PostgreSQL's default (RANGE UNBOUNDED
+ * int2/int4 bigint, over int8 exact numeric rendered bigint; AVG of integers numeric and of
+ * floats double precision). A frame is null when SQL names none: PostgreSQL's default (RANGE UNBOUNDED
  * PRECEDING to CURRENT ROW with ORDER BY, the whole partition without).
  */
 import type { ScalarExpr, SortKey, WindowCall, WindowFrameBound } from "../ir/ir.js";

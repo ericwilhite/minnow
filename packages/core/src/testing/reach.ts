@@ -5038,6 +5038,28 @@ export const NUMERIC_FIXED_SQL_REACH = [
   "zero resources",
 ] as const;
 
+export const INTEGER_AVG_WINDOW_FRAMES = [
+  "whole partition",
+  "running ROWS",
+  "running RANGE",
+  "moving ROWS",
+  "moving RANGE",
+  "moving GROUPS",
+] as const;
+
+/** Integer AVG uses NUMERIC division over an exact sum and non-NULL count. */
+export const INTEGER_AVG_REACH = [
+  ...(["smallint", "integer", "bigint"] as const).flatMap((type) => [
+    `grouped ${type}` as const,
+    ...(["resident", "streamed"] as const).flatMap((route) =>
+      INTEGER_AVG_WINDOW_FRAMES.map((frame) => `${route} ${type} ${frame}` as const),
+    ),
+  ]),
+  "beyond 2^53",
+  "mixed signs",
+  "all NULL",
+] as const;
+
 /** PG float transitions across frames and spill pages, including errors before later specials. */
 export const WINDOW_FLOAT_REACH = [
   "signed zero",

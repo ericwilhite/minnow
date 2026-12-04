@@ -25,6 +25,7 @@
  * resident limit.
  */
 import { NumericOutOfRangeError } from "./errors.js";
+import { integerAverage } from "./kernels/decimal-div.js";
 import { WindowFloat } from "./window-float.js";
 import type { PhysicalType } from "../types.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
@@ -1279,17 +1280,23 @@ export class PartitionStream {
     if (fn === "sum" || fn === "avg") {
       if (s.exact) {
         const useBig = s.big !== null || s.totalBig !== null;
-        if (useBig) {
+        if (fn === "avg" || useBig) {
           let sum = 0n;
           for (let r = 0; r < k; r++)
             sum += bigTo(ranges[2 * r + 1] ?? -1) - bigTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? Number(sum) / count : Number(sum);
-          if (fn === "sum") exactOut(bigs, f, at, values, valid)[at] = sum;
+          if (fn === "avg") {
+            const result = integerAverage(sum, count);
+            (bigs[f] ??= new Array<bigint>(BATCH_ROWS))[at] = result.coefficient;
+            values[at] = result.scale;
+          } else {
+            values[at] = Number(sum);
+            exactOut(bigs, f, at, values, valid)[at] = sum;
+          }
         } else {
           let sum = 0;
           for (let r = 0; r < k; r++)
             sum += sumTo(ranges[2 * r + 1] ?? -1) - sumTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? sum / count : sum;
+          values[at] = sum;
           const out = bigs[f];
           if (out !== null && out !== undefined) out[at] = BigInt(sum);
         }

@@ -1624,6 +1624,7 @@ class Evaluator implements Operator {
         (wide[a] || n * (magnitudes[a] ?? 0) > Number.MAX_SAFE_INTEGER)
       )
         slots += 2 * n + 1;
+      else if (call.fn === "avg" && call.type.kind === "decimal") slots += n;
       else if ((call.fn === "min" || call.fn === "max") && wide[a]) slots += n;
     }
     return slots * BIGINT_BYTES;
@@ -2063,6 +2064,28 @@ class Evaluator implements Operator {
         };
       }
       case "decimal": {
+        if (call.fn === "avg") {
+          const limbs = new Uint32Array(count * 4);
+          const scales = new Uint16Array(count);
+          for (let i = 0; i < count; i++) {
+            if (valid[at + i] !== 1) continue;
+            setInt128(limbs, i, big?.[at + i] ?? 0n);
+            scales[i] = values[at + i] ?? 0;
+          }
+          return {
+            form: "flat",
+            type,
+            length: count,
+            validity,
+            data: {
+              layout: "decimal",
+              scale: null,
+              scales,
+              coefficients: { repr: "int128", limbs },
+              specials: null,
+            },
+          };
+        }
         // An exact sum (scale 0): doubles while safe, else int64, else 128-bit limbs.
         let wide = false;
         let beyond64 = false;
