@@ -120,7 +120,7 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
   {
     id: "scan_proj3_agg",
     family: "scan",
-    approximate: ["s", "a"],
+    approximate: ["s"], // f03 is hundredths; i05's integer total is exact before division.
     sql: "SELECT COUNT(*) AS n, SUM(f03) AS s, AVG(i05) AS a FROM events_wide WHERE i07 < 500000",
   },
   {
@@ -134,14 +134,15 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
     id: "agg_3dims_20aggs",
     family: "agg",
     ordered: true,
-    approximate: ["a_f10", "a_f11", "a_f12", "a_f13", "a_f14", "s_f17", "s_f18", "a_i18"],
+    // Binary64 sums underpin these averages and sums; MIN/MAX only select an input value.
+    approximate: ["a_f10", "a_f11", "a_f12", "a_f13", "a_f14", "s_f17", "s_f18"],
     sql: `SELECT d00, d01, d02, ${G20} FROM events_wide GROUP BY d00, d01, d02 ORDER BY d00, d01, d02`,
   },
   {
     id: "agg_highcard_text",
     family: "agg",
     ordered: true,
-    approximate: ["s"],
+    approximate: ["s"], // f00's hundredths accumulate in different group orders.
     sql: "SELECT h00, COUNT(*) AS n, SUM(f00) AS s FROM events_wide GROUP BY h00 ORDER BY s DESC, h00 LIMIT 100",
   },
   {
@@ -176,19 +177,19 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
     id: "join_star_3dims",
     family: "join",
     ordered: true,
-    approximate: ["s"],
+    approximate: ["s"], // Different join orders accumulate f00's hundredths differently.
     sql: "SELECT a.tier AS tier_a, b.tier AS tier_b, c.label AS label_c, COUNT(*) AS n, SUM(e.f00) AS s FROM events_wide e JOIN dim_d03 a ON a.k = e.d03 JOIN dim_d04 b ON b.k = e.d04 JOIN dim_d07 c ON c.k = e.d07 WHERE a.active AND b.weight > 1 AND c.tier = 't1' GROUP BY a.tier, b.tier, c.label ORDER BY s DESC, tier_a, tier_b, label_c LIMIT 50",
   },
   {
     id: "join_fact_fact_int",
     family: "join",
-    approximate: ["s"],
+    approximate: ["s"], // SUM of signed binary64 terms may cancel.
     sql: "SELECT COUNT(*) AS n, SUM(b.f01) AS s FROM events_wide a JOIN events_wide b ON b.id = a.i20 WHERE a.i05 < 5",
   },
   {
     id: "join_fact_fact_text",
     family: "join",
-    approximate: ["s"],
+    approximate: ["s"], // SUM of signed binary64 terms may cancel.
     sql: "SELECT COUNT(*) AS n, SUM(b.f02) AS s FROM events_wide a JOIN events_wide b ON b.h00 = a.h07",
   },
   {
@@ -216,7 +217,7 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
   {
     id: "win_running_sum",
     family: "win",
-    approximate: ["total", "mx"],
+    approximate: ["total", "mx"], // Both results depend on rounded window prefixes.
     sql: "SELECT COUNT(*) AS n, SUM(rs) AS total, MAX(rs) AS mx FROM (SELECT SUM(f06) OVER (PARTITION BY d00 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rs FROM events_wide) t",
   },
   {
@@ -227,14 +228,14 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
   {
     id: "win_moving_avg",
     family: "win",
-    approximate: ["s", "mx"],
+    approximate: ["s", "mx"], // Sliding and recomputed binary64 totals can differ.
     sql: "SELECT SUM(ma) AS s, MAX(ma) AS mx FROM (SELECT AVG(f07) OVER (PARTITION BY d03 ORDER BY id ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS ma FROM events_wide) t",
   },
   {
     id: "win_median_pct",
     family: "win",
     ordered: true,
-    approximate: ["med"],
+    approximate: ["med"], // Continuous percentile interpolates; discrete percentile selects exactly.
     sql: "SELECT d02, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY f08) AS med, PERCENTILE_DISC(0.9) WITHIN GROUP (ORDER BY i08) AS p90 FROM events_wide GROUP BY d02 ORDER BY d02",
   },
   {
@@ -290,7 +291,7 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
     id: "spill_group_1m",
     family: "spill",
     ordered: true,
-    approximate: ["s"],
+    approximate: ["s"], // Merging spilled groups changes the order of summing f00's hundredths.
     sql: "SELECT h00, COUNT(*) AS n, SUM(f00) AS s FROM events_wide GROUP BY h00 ORDER BY s DESC, h00 LIMIT 100",
   },
   {
@@ -302,7 +303,7 @@ export const WIDE_QUERIES: readonly AnalyticsQuery[] = [
   {
     id: "spill_hash_join_text",
     family: "spill",
-    approximate: ["s"],
+    approximate: ["s"], // The same signed reduction as join_fact_fact_text, with spilled partitions.
     sql: "SELECT COUNT(*) AS n, SUM(b.f02) AS s FROM events_wide a JOIN events_wide b ON b.h00 = a.h07",
   },
 ];
@@ -322,14 +323,12 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     family: "star",
     ordered: true,
     tieKey: "revenue",
-    approximate: ["revenue", "avg_order"],
     sql: "SELECT status, COUNT(*) AS orders, SUM(total) AS revenue, AVG(total) AS avg_order FROM orders GROUP BY status ORDER BY revenue DESC",
   },
   {
     id: "S_q4",
     family: "star",
     ordered: true,
-    approximate: ["revenue"],
     sql: "SELECT c.customer_id, c.segment, SUM(p.captured_amount) AS revenue FROM customers c JOIN orders o ON o.customer_id = c.customer_id JOIN payments p ON p.order_id = o.order_id WHERE p.status = 'captured' GROUP BY c.customer_id, c.segment ORDER BY revenue DESC, c.customer_id LIMIT 20",
   },
   {
@@ -337,7 +336,7 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     family: "star",
     ordered: true,
     tieKey: "net_revenue",
-    approximate: ["net_revenue"],
+    approximate: ["net_revenue"], // Price times discount is not necessarily a binary fraction.
     sql: "SELECT p.category, SUM(i.quantity * i.unit_price * (1 - i.discount_pct)) AS net_revenue FROM order_items i JOIN products p ON p.product_id = i.product_id GROUP BY p.category ORDER BY net_revenue DESC",
   },
   {
@@ -349,14 +348,13 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     id: "S_q7",
     family: "star",
     ordered: true,
-    approximate: ["revenue"],
+    approximate: ["revenue"], // Unit prices contain hundredths; the ordered rank stays exact.
     sql: "WITH product_revenue AS (SELECT p.category AS category, i.product_id AS product_id, SUM(i.quantity * i.unit_price) AS revenue FROM order_items i JOIN products p ON p.product_id = i.product_id GROUP BY p.category, i.product_id), ranked AS (SELECT category, product_id, revenue, DENSE_RANK() OVER (PARTITION BY category ORDER BY ROUND(CAST(revenue AS NUMERIC), 4) DESC, product_id) AS rank FROM product_revenue) SELECT category, product_id, revenue, rank FROM ranked WHERE rank <= 3 ORDER BY category, rank",
   },
   {
     id: "S_q8",
     family: "star",
     ordered: true,
-    approximate: ["revenue"],
     sql: "WITH cohorts AS (SELECT customer_id AS customer_id, DATE_TRUNC('month', joined_at) AS cohort_month FROM customers), returned_orders AS (SELECT DISTINCT i.order_id AS order_id FROM order_items i JOIN returns r ON r.item_id = i.item_id), captured AS (SELECT k.cohort_month AS cohort_month, o.customer_id AS customer_id, SUM(p.captured_amount) AS revenue, COUNT(*) AS orders FROM payments p JOIN orders o ON o.order_id = p.order_id JOIN cohorts k ON k.customer_id = o.customer_id WHERE p.status = 'captured' GROUP BY k.cohort_month, o.customer_id) SELECT cohort_month, COUNT(*) AS customers, SUM(revenue) AS revenue FROM captured GROUP BY cohort_month ORDER BY cohort_month",
     sqlite:
       "WITH cohorts AS (SELECT customer_id AS customer_id, strftime('%Y-%m-01T00:00:00.000Z', joined_at) AS cohort_month FROM customers), returned_orders AS (SELECT DISTINCT i.order_id AS order_id FROM order_items i JOIN returns r ON r.item_id = i.item_id), captured AS (SELECT k.cohort_month AS cohort_month, o.customer_id AS customer_id, SUM(p.captured_amount) AS revenue, COUNT(*) AS orders FROM payments p JOIN orders o ON o.order_id = p.order_id JOIN cohorts k ON k.customer_id = o.customer_id WHERE p.status = 'captured' GROUP BY k.cohort_month, o.customer_id) SELECT cohort_month, COUNT(*) AS customers, SUM(revenue) AS revenue FROM captured GROUP BY cohort_month ORDER BY cohort_month",
@@ -365,7 +363,6 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     id: "S_q9",
     family: "star",
     ordered: true,
-    approximate: ["revenue"],
     sql: "WITH per_customer AS (SELECT r.name AS region, c.segment AS segment, c.customer_id AS customer_id, SUM(p.captured_amount) AS revenue FROM regions r JOIN customers c ON c.region_id = r.region_id JOIN orders o ON o.customer_id = c.customer_id JOIN payments p ON p.order_id = o.order_id WHERE p.status = 'captured' GROUP BY r.name, c.segment, c.customer_id) SELECT region, segment, COUNT(*) AS customers, SUM(revenue) AS revenue FROM per_customer GROUP BY region, segment ORDER BY region, segment",
   },
   {
@@ -378,28 +375,27 @@ export const STAR_QUERIES: readonly AnalyticsQuery[] = [
     id: "S_q11",
     family: "star",
     ordered: true,
-    approximate: ["tax_collected"],
+    approximate: ["tax_collected"], // Tax amounts have binary64 0.19 increments.
     sql: "SELECT j.name, SUM(t.tax_amount) AS tax_collected FROM order_taxes t JOIN tax_rates r ON r.tax_rate_id = t.tax_rate_id JOIN tax_jurisdictions j ON j.jurisdiction_id = r.jurisdiction_id GROUP BY j.name ORDER BY tax_collected DESC, j.name",
   },
   {
     id: "S_q14",
     family: "star",
     ordered: true,
-    approximate: ["amount"],
     sql: "SELECT kind, status, COUNT(*) AS transactions, SUM(amount) AS amount FROM payment_transactions GROUP BY kind, status ORDER BY kind, status",
   },
   {
     id: "S_q15",
     family: "star",
     ordered: true,
-    approximate: ["discounts", "taxes"],
+    approximate: ["taxes"], // discounts are exact quarters, taxes sum binary64 0.19 increments.
     sql: "WITH discounts AS (SELECT order_id AS order_id, SUM(amount) AS amount FROM order_discounts GROUP BY order_id), taxes AS (SELECT order_id AS order_id, SUM(tax_amount) AS amount FROM order_taxes GROUP BY order_id) SELECT o.status, SUM(COALESCE(d.amount, 0)) AS discounts, SUM(COALESCE(t.amount, 0)) AS taxes FROM orders o LEFT JOIN discounts d ON d.order_id = o.order_id LEFT JOIN taxes t ON t.order_id = o.order_id GROUP BY o.status ORDER BY o.status",
   },
   {
     id: "S_fact_fact",
     family: "star",
     ordered: true,
-    approximate: ["revenue"],
+    approximate: ["revenue"], // Join order changes the order of summing hundredth-based prices.
     sql: "SELECT o.status, COUNT(*) AS n, SUM(i.quantity * i.unit_price) AS revenue FROM orders o JOIN order_items i ON i.order_id = o.order_id GROUP BY o.status ORDER BY o.status",
   },
   {

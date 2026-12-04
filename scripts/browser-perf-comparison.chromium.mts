@@ -1,0 +1,178 @@
+/** Real worker negative controls: npx vite-node scripts/browser-perf-comparison.chromium.mts */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import path from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { analyticsCells, analyticsDataset, type AnalyticsCell } from "./browser-perf/catalogue.ts";
+import { wideSpec } from "./browser-perf/page/wide-data.ts";
+import type { QueryRequest } from "./browser-perf/protocol.ts";
+import { compareAnalytics } from "./lib/browser-perf-comparison.mts";
+import { LaneBrowser } from "./lib/browser-perf-session.mts";
+
+const root = path.resolve(".amp/in/orb-backup");
+await mkdir(root, { recursive: true });
+const scratch = await mkdtemp(path.join(root, "comparison-chromium-"));
+const wide = { columns: 200, rows: 101 } as const;
+const wideDataset = analyticsDataset("W50K");
+assert(wideDataset.kind === "W");
+const dataset = { ...wideDataset, ...wide };
+const cell = (name: string) => {
+  const shape = name.startsWith("S_") ? analyticsDataset("S01") : dataset;
+  const match = analyticsCells(shape).find((c) => c.query.id === name);
+  assert(match);
+  return match;
+};
+const projection = (name: string, expression: string) =>
+  wideSpec(200)
+    .map((c) => (c.name === name ? `${expression} AS ${name}` : c.name))
+    .join(", ");
+
+function oldDigest(input: ReadonlyArray<ReadonlyArray<number | string>>): string {
+  return [0x811c9dc5, 0x12345678]
+    .map((seed) =>
+      input.reduce((total, row) => {
+        let hash = seed;
+        for (const ch of JSON.stringify(row)) hash = Math.imul(hash ^ ch.charCodeAt(0), 0x01000193);
+        return (total + hash) >>> 0;
+      }, 0),
+    )
+    .join(",");
+}
+
+const pg = new PGlite();
+try {
+  for (const variant of ["next-opfs", "next-idb"] as const) {
+    const b = new LaneBrowser({
+      minnowVariant: variant,
+      port: Number(process.env.MINNOW_BROWSER_PERF_PORT ?? 8971),
+      laneDirectory: path.join(scratch, variant),
+      log: console.log,
+    });
+    try {
+      await b.start();
+      for (const kind of ["W", "S"] as const) {
+        const reference = await b.openPage();
+        const candidate = await b.openPage();
+        try {
+          for (const [page, engine] of [
+            [reference, "duckdb"],
+            [candidate, "minnow"],
+          ] as const) {
+            const open = await page.call(
+              "open",
+              { engine, db: `comparison-${kind}`, fresh: true },
+              120_000,
+            );
+            assert(open.ok, JSON.stringify(open));
+            const load =
+              kind === "W"
+                ? await page.call("loadWide", wide, 120_000)
+                : await page.call("loadStar", { scale: 10 }, 120_000);
+            assert(load.ok, JSON.stringify(load));
+          }
+          const probe = (page: typeof reference, c: AnalyticsCell, sql: string) => {
+            const request: QueryRequest = {
+              ...c.query,
+              sql,
+              wide,
+              ordered: c.query.ordered === true,
+              reps: 1,
+              digest: true,
+              timeoutMs: 60_000,
+            };
+            return page.call("runQuery", request, 90_000);
+          };
+          const wrong = async (name: string, sql: string, mutant: string) => {
+            const c = cell(name);
+            const ref = await probe(reference, c, sql);
+            const good = await probe(candidate, c, sql);
+            assert(ref.ok && good.ok, JSON.stringify({ ref, good }));
+            assert.equal(
+              await compareAnalytics(c, ref, good, variant, () => pg),
+              "match",
+              `${variant}: valid ${name} types ${JSON.stringify([ref.types, good.types])}`,
+            );
+            const bad = await probe(candidate, c, mutant);
+            if (bad.ok) {
+              assert.equal(
+                await compareAnalytics(c, ref, bad, variant, () => pg),
+                "mismatch",
+                `${variant}: ${mutant}`,
+              );
+              if (name === "S_q6") {
+                assert(ref.dump && bad.dump);
+                assert.equal(
+                  oldDigest(ref.dump),
+                  oldDigest(bad.dump),
+                  "review mutation must really collide under both old additive lanes",
+                );
+                const canonical = ref.dump
+                  .map((row) => `${JSON.stringify(row)}\n`)
+                  .sort()
+                  .join("");
+                assert.equal(ref.hash, createHash("sha256").update(canonical).digest("hex"));
+                assert.notEqual(ref.hash, bad.hash);
+                assert(ref.hash !== undefined);
+                assert.equal(
+                  await compareAnalytics(c, ref, { ...bad, hash: ref.hash }, variant, () => pg),
+                  "mismatch",
+                  "equal hash alone is not a verdict",
+                );
+              }
+            } else {
+              assert.equal(
+                name,
+                "scan_export_all",
+                "only stream verification can fail inside the page",
+              );
+              assert.equal(bad.failure.name, "WrongResult");
+              assert.equal(bad.failure.message, "wrong wide schema");
+            }
+            console.log(
+              `${variant}: rejected ${name} ${mutant.includes("NUMERIC(14,3)") ? "typmod" : "mutation"}`,
+            );
+          };
+          if (kind === "W") {
+            const where = " FROM events_wide WHERE id=50";
+            await wrong(
+              "lookup_point_pk",
+              `SELECT *${where}`,
+              `SELECT ${projection("id", "CAST(id AS INTEGER)")}${where}`,
+            );
+            await wrong(
+              "lookup_point_pk",
+              `SELECT *${where}`,
+              `SELECT ${projection("n01", "CAST(n01 AS NUMERIC(14,3))")}${where}`,
+            );
+            await wrong(
+              "scan_export_all",
+              "SELECT * FROM events_wide",
+              `SELECT ${projection("id", "CAST(id AS INTEGER)")} FROM events_wide`,
+            );
+          } else {
+            const count = cell("S_q10").query.sql;
+            await wrong(
+              "S_q10",
+              count,
+              `SELECT category,CAST(items AS INTEGER) AS items,returns,return_rate FROM (${count}) t ORDER BY category`,
+            );
+            const groups = cell("S_q6").query.sql;
+            await wrong(
+              "S_q6",
+              groups,
+              `SELECT customer_id, CASE WHEN customer_id IN (14,16) THEN CAST(3 AS BIGINT) ELSE orders END AS orders FROM (${groups}) t`,
+            );
+          }
+        } finally {
+          await Promise.all([reference.close(), candidate.close()]);
+        }
+      }
+    } finally {
+      await b.stop();
+    }
+  }
+} finally {
+  await pg.close();
+  await rm(scratch, { force: true, recursive: true });
+}

@@ -19,8 +19,8 @@
  * fails on one. `--update` rewrites a profile's calibration and leaves the targets alone.
  */
 import type { EngineId } from "../browser-perf/catalogue.ts";
-import type { FailureClass, ResultCheck, TimingSummary } from "./browser-perf-results.mts";
-import { isMismatch } from "./browser-perf-results.mts";
+import { isMismatch, type ResultCheck } from "./browser-perf-comparison.mts";
+import type { FailureClass, TimingSummary } from "./browser-perf-results.mts";
 
 export interface CellBaseline {
   /** SHA-256 of the exact SQL, dataset identity, scale and execution options. */
@@ -256,6 +256,11 @@ function missingEvidence({
   reference,
 }: CellObservation): string | undefined {
   if (
+    minnow.failureStage === "transport" ||
+    (cell.startsWith("point/") &&
+      !minnow.ok &&
+      minnow.failureStage !== cell.slice(6) &&
+      !(cell === "point/pk_read_cold_1m" && minnow.failureStage === "cold read")) ||
     minnow.failureStage === "load" ||
     minnow.failureStage === "open" ||
     minnow.failureStage === "verify"

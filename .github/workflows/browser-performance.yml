@@ -41,6 +41,10 @@ on:
         description: "With recalibrate=cells: comma-separated cell or query ids, e.g. lookup_point_pk,lookup_range_pk"
         default: ""
         type: string
+      measure_margin:
+        description: "Measure next/ elapsed time and disk before calibration; no baseline comparisons or writes"
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -89,8 +93,12 @@ jobs:
           MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
+          MEASURE_MARGIN: ${{ inputs.measure_margin || false }}
         run: |
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
+          if [[ "$MEASURE_MARGIN" == true ]]; then
+            args+=(--measure-margin)
+          fi
           if [[ -n "$CELLS" && "$RECALIBRATE" != cells ]]; then
             echo "cells is read only with recalibrate=cells" >&2
             exit 1

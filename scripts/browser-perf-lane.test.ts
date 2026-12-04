@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { PGlite } from "@electric-sql/pglite";
 import {
@@ -6,9 +7,8 @@ import {
   sqlFor,
   WIDE_QUERIES,
 } from "./browser-perf/catalogue.ts";
-import { canonicalValue, digestResult, type ValueKind } from "./browser-perf/page/canonical.ts";
+import { canonicalValue, digestResult } from "./browser-perf/page/canonical.ts";
 import { nextResultView } from "./browser-perf/page/next-engine.ts";
-import { consumeWideExport, generatedRowMismatch } from "./browser-perf/page/wide-check.ts";
 import { wideBatch, wideSpec, wideValue } from "./browser-perf/page/wide-data.ts";
 import {
   browserPerfProfile,
@@ -22,14 +22,13 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
-import { compareNumericRatio } from "./lib/browser-perf-numeric.mts";
-import { laneOptions } from "./lib/browser-perf-options.mts";
 import {
-  classifyFailure,
-  compareCohortMonth,
-  compareResults,
-  summarize,
-} from "./lib/browser-perf-results.mts";
+  compareAnalytics,
+  consumeWideExport,
+  generatedRowMismatch,
+} from "./lib/browser-perf-comparison.mts";
+import { laneOptions } from "./lib/browser-perf-options.mts";
+import { classifyFailure, summarize } from "./lib/browser-perf-results.mts";
 
 const timing = (
   median: number,
@@ -101,27 +100,146 @@ describe("browser lane statistics and failures", () => {
 });
 
 describe("browser lane result checks", () => {
-  it("requires each engine's cohort type and the exact same month start", () => {
-    const digest = (kind: ValueKind, month: string) =>
-      digestResult(
-        {
-          names: ["cohort_month", "revenue"],
-          rows: 1,
-          columns: 2,
-          kind: (c) => (c === 0 ? kind : "float"),
-          get: (_, c) => (c === 0 ? month : 119.25),
-        },
-        true,
+  const cell = (id: string) => {
+    const match = analyticsCells(analyticsDataset(id.split("/")[0] ?? "")).find((c) => c.id === id);
+    if (match === undefined) throw new Error(`Missing ${id}`);
+    return match;
+  };
+  const noPg = (): never => {
+    throw new Error("Unexpected PostgreSQL lookup");
+  };
+  const evidence = (names: string[], types: string[], dump: Array<Array<number | string>>) => ({
+    names,
+    types,
+    rows: dump.length,
+    columns: names.length,
+    dump,
+  });
+
+  it("rejects a narrower SQL integer even when every value fits", async () => {
+    const q = cell("S01/S_q6");
+    const ref = evidence(["customer_id", "orders"], ["integer", "bigint"], [["n:14e0", "n:5e0"]]);
+    await expect(compareAnalytics(q, ref, ref, "next-idb", noPg)).resolves.toBe("match");
+    await expect(
+      compareAnalytics(q, ref, { ...ref, types: ["integer", "integer"] }, "next-idb", noPg),
+    ).resolves.toBe("mismatch");
+  });
+
+  it("hashes unordered rows as sorted, framed canonical values including duplicates", async () => {
+    const rows = [
+      [16, 5],
+      [14, 5],
+      [16, 5],
+    ];
+    const digest = await digestResult(
+      {
+        rows: rows.length,
+        columns: 2,
+        names: ["customer_id", "orders"],
+        get: (row, column) => rows[row]?.[column],
+      },
+      false,
+    );
+    const expected = '["n:14e0","n:5e0"]\n["n:16e0","n:5e0"]\n["n:16e0","n:5e0"]\n';
+    expect(digest.hash).toBe(createHash("sha256").update(expected).digest("hex"));
+  });
+
+  it("uses the entire canonical sequence even when a large result has the same digest", async () => {
+    const q = cell("S1/S_q6");
+    const rows = 8_200;
+    const result = await digestResult(
+      {
+        rows,
+        columns: 2,
+        names: ["customer_id", "orders"],
+        sqlType: (column) => (column === 0 ? "integer" : "bigint"),
+        kind: () => "integer",
+        get: (row, column) => (column === 0 ? row + 1 : 5),
+      },
+      false,
+    );
+    if (result.canonical === undefined) throw new Error("expected multiple canonical chunks");
+    const base = { ...result, hash: "same SHA-256" };
+    const altered = result.canonical.map((chunk, index) =>
+      index === 1 ? chunk.replace("n:5e0", "n:3e0") : chunk,
+    );
+    await expect(compareAnalytics(q, base, base, "next-idb", noPg)).resolves.toBe("match");
+    await expect(
+      compareAnalytics(q, base, { ...base, canonical: altered }, "next-idb", noPg),
+    ).resolves.toBe("mismatch");
+  });
+
+  it("normalizes an untyped legacy value in an exact column while comparing a floating AVG", async () => {
+    const q = cell("W50K/agg_3dims_20aggs");
+    const names =
+      "d00 d01 d02 n s_i10 s_i11 s_i12 s_i13 s_i15 a_f10 a_f11 a_f12 a_f13 a_f14 mn_f15 mx_f16 mn_i16 mx_i17 s_f17 s_f18 a_i18 c_x00 mn_d10 mx_ts".split(
+        " ",
       );
-    const reference = digest("date", "2024-04-01");
-    const good = digest("timestamp", "2024-04-01 00:00:00");
-    const zoned = digest("timestamptz", "2024-04-01 00:00:00+00");
-    expect(good.hash).toBe(zoned.hash);
-    expect(compareCohortMonth(reference, good)).toBe("match");
-    expect(compareCohortMonth(reference, zoned)).toBe("mismatch");
-    expect(compareCohortMonth(reference, reference)).toBe("mismatch");
-    expect(compareCohortMonth(good, good)).toBe("mismatch");
-    expect(compareCohortMonth(reference, digest("timestamp", "2024-04-01 00:00:00.000001"))).toBe(
+    const duck =
+      "varchar varchar varchar bigint h h h h h double double double double double double double integer integer double double double bigint varchar timestamp"
+        .split(" ")
+        .map((type) => (type === "h" ? "decimal(38,0)" : type));
+    const row = [
+      "s:a",
+      "s:b",
+      "s:c",
+      "n:1e0",
+      "n:2e0",
+      "n:3e0",
+      "n:4e0",
+      "n:5e0",
+      "n:6e0",
+      100,
+      1,
+      2,
+      3,
+      4,
+      11.51,
+      1000,
+      "n:0",
+      "n:1e0",
+      10,
+      100,
+      4.5,
+      "n:1e0",
+      "s:d",
+      "t:17040672e5",
+    ];
+    const reference = evidence(names, duck, [row]);
+    const legacy = [...row];
+    legacy[9] = 100.0000000001;
+    legacy[14] = "n:1151e-2";
+    await expect(
+      compareAnalytics(q, reference, evidence(names, [], [legacy]), "legacy", noPg),
+    ).resolves.toBe("tolerance");
+    legacy[14] = "n:1152e-2";
+    await expect(
+      compareAnalytics(q, reference, evidence(names, [], [legacy]), "legacy", noPg),
+    ).resolves.toBe("mismatch");
+  });
+
+  it("requires the PostgreSQL cohort type, exact instant and exact quarter-unit revenue", async () => {
+    const q = cell("S01/S_q8");
+    const reference = evidence(
+      ["cohort_month", "customers", "revenue"],
+      ["date", "bigint", "double"],
+      [["t:17119296e5", "n:1e0", 265980]],
+    );
+    const good = {
+      ...reference,
+      types: ["timestamp without time zone", "bigint", "double precision"],
+    };
+    const check = (candidate: typeof good) =>
+      compareAnalytics(q, reference, candidate, "next-opfs", noPg);
+    await expect(check(good)).resolves.toBe("match");
+    await expect(check(reference)).resolves.toBe("mismatch");
+    await expect(
+      check({ ...good, types: ["timestamp with time zone", ...good.types.slice(1)] }),
+    ).resolves.toBe("mismatch");
+    await expect(
+      check({ ...good, dump: [["t:1711929600000001e-3", "n:1e0", 265980]] }),
+    ).resolves.toBe("mismatch");
+    await expect(check({ ...good, dump: [["t:17119296e5", "n:1e0", 265980.00001]] })).resolves.toBe(
       "mismatch",
     );
   });
@@ -129,34 +247,38 @@ describe("browser lane result checks", () => {
   it("compares the exact PostgreSQL rate even when distinct NUMERICs round to one DOUBLE", async () => {
     const pg = new PGlite();
     try {
-      const reference = {
-        names: ["category", "items", "returns", "return_rate"],
-        dump: [["s:Hardware", "n:6e3", "n:1e3", 1 / 6]],
-      };
+      const q = cell("S01/S_q10");
+      const reference = evidence(
+        ["category", "items", "returns", "return_rate"],
+        ["varchar", "bigint", "bigint", "double"],
+        [["s:Hardware", "n:6e3", "n:1e3", 1 / 6]],
+      );
       const candidate = (rate: string) => ({
         ...reference,
+        types: ["text", "bigint", "bigint", "numeric"],
         dump: [["s:Hardware", "n:6e3", "n:1e3", canonicalValue(rate, "decimal")]],
       });
       const correct = "0.16666666666666666667";
       const wrong = "0.16666666666666666668";
       expect(Number(correct)).toBe(Number(wrong));
-      await expect(compareNumericRatio(pg, "S_q10", reference, candidate(correct))).resolves.toBe(
-        "match",
-      );
-      await expect(compareNumericRatio(pg, "S_q10", reference, candidate(wrong))).resolves.toBe(
-        "mismatch",
-      );
       await expect(
-        compareNumericRatio(
-          pg,
-          "S_q10",
+        compareAnalytics(q, reference, candidate(correct), "next-opfs", () => pg),
+      ).resolves.toBe("match");
+      await expect(
+        compareAnalytics(q, reference, candidate(wrong), "next-opfs", () => pg),
+      ).resolves.toBe("mismatch");
+      await expect(
+        compareAnalytics(
+          q,
           {
             ...reference,
             dump: [["s:Hardware", "n:6e3", "n:1e3", 0.167]],
           },
           candidate(correct),
+          "next-opfs",
+          () => pg,
         ),
-      ).resolves.toBe("mismatch");
+      ).resolves.toBe("mismatch-unverifiable");
     } finally {
       await pg.close();
     }
@@ -167,130 +289,114 @@ describe("browser lane result checks", () => {
     try {
       const nearest = 0.16666666666666666;
       const adjacent = 0.16666666666666669;
-      const result = (rate: number, items = "n:6e3") => ({
-        names: ["category", "items", "returns", "return_rate"],
-        dump: [["s:Hardware", items, "n:1e3", rate]],
-      });
+      const q = cell("S01/S_q10");
+      const result = (rate: number, items = "n:6e3") =>
+        evidence(
+          ["category", "items", "returns", "return_rate"],
+          ["varchar", "bigint", "bigint", "double"],
+          [["s:Hardware", items, "n:1e3", rate]],
+        );
       const reference = result(adjacent);
       await expect(
-        compareNumericRatio(pg, "S_q10", reference, result(nearest), true),
+        compareAnalytics(q, reference, result(nearest), "legacy", () => pg),
       ).resolves.toBe("match");
       await expect(
-        compareNumericRatio(pg, "S_q10", reference, result(adjacent), true),
+        compareAnalytics(q, reference, result(adjacent), "legacy", () => pg),
       ).resolves.toBe("mismatch");
       await expect(
-        compareNumericRatio(pg, "S_q10", reference, result(nearest, "n:6001e0"), true),
+        compareAnalytics(q, reference, result(nearest, "n:6001e0"), "legacy", () => pg),
       ).resolves.toBe("mismatch");
     } finally {
       await pg.close();
     }
   });
 
-  it("rejects a permutation under a total order", () => {
-    const digest = (data: number[]) =>
-      digestResult(
-        {
-          names: ["id"],
-          rows: data.length,
-          columns: 1,
-          get: (r) => data[r],
-        },
-        true,
-      );
-    expect(compareResults(digest([1, 2]), digest([2, 1]), true)).toBe("mismatch");
-  });
-
-  it("rejects a one-cent error and a one-second timestamp error", () => {
-    const digest = (value: unknown, kind: ValueKind) =>
-      digestResult(
-        {
-          names: ["value"],
-          rows: 1,
-          columns: 1,
-          kind: () => kind,
-          get: () => value,
-        },
-        true,
-      );
-    expect
-      .soft(
-        compareResults(
-          digest("24982424881.05", "decimal"),
-          digest("24982424881.06", "decimal"),
-          true,
-        ),
-      )
-      .toBe("mismatch");
-    expect
-      .soft(
-        compareResults(
-          digest(new Date(1704067200000), "timestamp"),
-          digest("2024-01-01 00:00:01.000", "timestamp"),
-          true,
-        ),
-      )
-      .toBe("mismatch");
-    expect(
-      compareResults(
-        digest(9007199254740992n, "integer"),
-        digest(9007199254740993n, "integer"),
-        true,
-      ),
-    ).toBe("mismatch");
-  });
-
-  it("accepts equal hashes and float noise, and rejects different values", () => {
-    expect(compareResults({ hash: "a" }, { hash: "a" }, true)).toBe("match");
-    const reference = { hash: "a", names: ["id", "x", "float"], dump: [[1, "x", 0.1 + 0.2]] };
-    const candidate = { ...reference, hash: "b", dump: [[1, "x", 0.3]] };
-    expect(compareResults(reference, candidate, true, ["float"])).toBe("tolerance");
-    expect(compareResults(reference, candidate, true)).toBe("mismatch");
-    expect(
-      compareResults(reference, { ...candidate, dump: [[1, "x", 0.31]] }, true, ["float"]),
-    ).toBe("mismatch");
-    expect(
-      compareResults(reference, { ...reference, names: ["id", "id", "float"] }, true, ["float"]),
-    ).toBe("mismatch");
-    expect(compareResults({ hash: "a" }, { hash: "b" }, false)).toBe("mismatch-unverifiable");
-  });
-
-  it("separates tie reordering from a wrong order", () => {
-    const reference = {
-      hash: "a",
-      names: ["label", "key"],
-      dump: [
-        ["p", 1],
-        ["q", 1],
-      ],
-    };
-    const reversed = {
-      ...reference,
-      hash: "b",
-      dump: [
-        ["q", 1],
-        ["p", 1],
-      ],
-    };
-    expect(compareResults(reference, reversed, true, ["key"], "key")).toBe("ties");
-    expect(compareResults(reference, reversed, false)).toBe("tolerance");
-    expect(
-      compareResults(
+  it("allows float reduction noise, but not a one-unit change in the W5M integer numerator", async () => {
+    const q = cell("W5M/scan_proj3_agg");
+    const count = 2_500_364;
+    const sum = 11_252_440;
+    const reference = evidence(
+      ["n", "s", "a"],
+      ["bigint", "double", "double"],
+      [["n:2500364e0", 15.11, sum / count]],
+    );
+    const check = (s: number, a: number) =>
+      compareAnalytics(
+        q,
+        reference,
         {
           ...reference,
-          dump: [
-            ["p", 1.0000000000001],
-            ["q", 1],
-          ],
+          types: ["bigint", "double precision", "double precision"],
+          dump: [["n:2500364e0", s, a]],
         },
-        reversed,
-        true,
-        ["key"],
-        "key",
-      ),
-    ).toBe("mismatch");
+        "next-opfs",
+        noPg,
+      );
+    await expect(check(15.1100000001, sum / count)).resolves.toBe("tolerance");
+    await expect(check(15.1100000001, (sum + 1) / count)).resolves.toBe("mismatch");
   });
 
-  it("canonicalizes each engine's representation of the same value", () => {
+  it("requires monotone DESC keys even with approximate outputs and allows exact ties only", async () => {
+    const q = cell("S01/S_q5");
+    const reference = evidence(
+      ["category", "net_revenue"],
+      ["varchar", "double"],
+      [
+        ["s:p", 4],
+        ["s:q", 4],
+        ["s:z", 3],
+      ],
+    );
+    const check = (dump: typeof reference.dump) =>
+      compareAnalytics(
+        q,
+        reference,
+        {
+          ...reference,
+          types: ["text", "double precision"],
+          dump,
+        },
+        "next-opfs",
+        noPg,
+      );
+    await expect(
+      check([
+        ["s:q", 4],
+        ["s:p", 4],
+        ["s:z", 3],
+      ]),
+    ).resolves.toBe("ties");
+    await expect(
+      check([
+        ["s:p", 4.000000001],
+        ["s:q", 4.000000001],
+        ["s:z", 3],
+      ]),
+    ).resolves.toBe("tolerance");
+    await expect(
+      check([
+        ["s:p", 4.000000001],
+        ["s:q", 4],
+        ["s:z", 3],
+      ]),
+    ).resolves.toBe("mismatch");
+    await expect(
+      check([
+        ["s:p", 4],
+        ["s:q", 4.000000001],
+        ["s:z", 3],
+      ]),
+    ).resolves.toBe("mismatch");
+    await expect(
+      check([
+        ["s:z", 3],
+        ["s:q", 4],
+        ["s:p", 4],
+      ]),
+    ).resolves.toBe("mismatch");
+  });
+
+  it("canonicalizes each engine's representation of the same value", async () => {
     expect(canonicalValue("12.50", "decimal")).toBe(canonicalValue("12.5", "decimal"));
     expect(canonicalValue("12.50", "text")).not.toBe(canonicalValue("12.5", "text"));
     expect(canonicalValue("2024-01-01", "date")).toBe(
@@ -308,11 +414,11 @@ describe("browser lane result checks", () => {
       columns: 2,
       get: (r: number, c: number) => data[r]?.[c],
     });
-    expect(digestResult(view(rows), false).hash).toBe(
-      digestResult(view([...rows].reverse()), false).hash,
+    expect((await digestResult(view(rows), false)).hash).toBe(
+      (await digestResult(view([...rows].reverse()), false)).hash,
     );
-    expect(digestResult(view(rows), true).hash).not.toBe(
-      digestResult(view([...rows].reverse()), true).hash,
+    expect((await digestResult(view(rows), true)).hash).not.toBe(
+      (await digestResult(view([...rows].reverse()), true)).hash,
     );
   });
 });
@@ -336,7 +442,7 @@ describe("next/ results in the lane's canonical form", () => {
     }
   });
 
-  it("digests next/'s value forms like DuckDB's forms of the same values", () => {
+  it("digests next/'s value forms like DuckDB's forms of the same values", async () => {
     // int8 bigint, NUMERIC text at scale 0 and 24 (PostgreSQL's scale for COUNT * 1.0 / COUNT),
     // zone-less timestamp and date text, against DuckDB's doubles and Dates.
     const values = [
@@ -373,7 +479,7 @@ describe("next/ results in the lane's canonical form", () => {
       columns: duck.length,
       get: (_: number, c: number) => duck[c],
     };
-    expect(digestResult(next, true).hash).toBe(digestResult(duckView, true).hash);
+    expect((await digestResult(next, true)).hash).toBe((await digestResult(duckView, true)).hash);
   });
 });
 

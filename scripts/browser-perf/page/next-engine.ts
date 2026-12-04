@@ -19,7 +19,7 @@ import { NEXT_MEMORY_LIMIT_BYTES, type MinnowVariant } from "../catalogue.ts";
 import type { OpenRequest } from "../protocol.ts";
 import type { Engine } from "./app.ts";
 import type { ResultView, ValueKind } from "./canonical.ts";
-import { consumeWideExport } from "./wide-check.ts";
+import { consumeWideExport } from "../../lib/browser-perf-comparison.mts";
 
 type NextStore = "opfs" | "indexeddb";
 
@@ -72,6 +72,7 @@ export function nextResultView(
     },
     rows: result.rowCount,
     columns: result.columns.length,
+    sqlType: (c) => result.columns[c]?.sqlType,
     kind: (c) => {
       const type = result.columns[c]?.type;
       if (type?.kind === "timestamp") return type.zoned ? "timestamptz" : "timestamp";
@@ -84,6 +85,8 @@ export function nextResultView(
 export async function openNext(
   variant: Exclude<MinnowVariant, "legacy">,
   request: OpenRequest,
+  reportWorkerFault: (message: string) => void,
+  watchWorker: (worker: Worker) => void,
 ): Promise<Engine> {
   const store: NextStore = variant === "next-idb" ? "indexeddb" : "opfs";
   const name = storeName(variant, request.db);
@@ -109,12 +112,14 @@ export async function openNext(
     platform: { mobile: false },
     createOwnerWorker: () => {
       const worker = new Worker(`/next-worker.js?store=${store}`, { type: "module" });
+      watchWorker(worker);
       workers.push(worker);
       return worker;
     },
     settings: { memoryLimitBytes, durability },
     onOwnerError: (event) => {
       const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
+      reportWorkerFault(message);
       ownerErrors.push(message.slice(0, 500));
       console.log(`minnow-worker-error ${message.slice(0, 300)}`);
     },
@@ -138,11 +143,11 @@ export async function openNext(
     async query(sql) {
       return nextResultView(await db.query(sql));
     },
-    exportAll(sql, wide) {
+    async exportAll(sql, wide) {
       const batches = async function* () {
         for await (const frame of db.cursor(sql)) yield nextResultView(frame);
       };
-      return consumeWideExport(batches(), wide);
+      return { rows: await consumeWideExport(batches(), wide, "next") };
     },
     async write(sql, params) {
       await db.execute(sql, params);

@@ -83,15 +83,23 @@ it("identifies all checked-in cells and keeps S_q7's old SQL identity until host
     ),
   );
   for (const [name, profile] of Object.entries(baseline.profiles)) {
+    const variant = name.endsWith("-next-idb")
+      ? "next-idb"
+      : name.endsWith("-next-opfs")
+        ? "next-opfs"
+        : "legacy";
     for (const [cell, entry] of Object.entries(profile.cells)) {
-      if (cell.endsWith("/S_q7") && entry.calibration === undefined) {
+      if (variant === "legacy" && cell.endsWith("/S_q7") && entry.calibration === undefined) {
         // Original Nov5 FLOAT query, before authority4e7b6a0c changed its SQL.
         expect(entry.workload).toBe(
           "5dec4ecac3cf661e391d321e0799cd1b7ac4ea9b65ec377f86d0f0b0f6a1ff48",
         );
         expect(entry.workload).not.toBe(browserWorkload(cell));
         expect(entry.threshold).toBe(name.endsWith("-ci") ? 9.56 : 7.97);
-      } else expect(entry.workload).toBe(browserWorkload(cell));
+      } else {
+        expect(entry.workload).toBe(browserWorkload(cell, variant));
+        if (cell.endsWith("/S_q7")) expect(entry.calibration).toBeDefined();
+      }
     }
   }
 });
@@ -148,11 +156,11 @@ it("will not recalibrate S_q7 to normalize failed or unverified measurements", (
     expect(() => requireMeasuredCalibration(broken)).toThrow("result-verified");
 });
 
-it("includes the default governor cap in the next workload but preserves explicit and legacy caps", () => {
+it("separates the next typed lazy reference and byte spill caps from the legacy workload", () => {
   const lookup = "W500/lookup_point_pk";
   const spill = "W1M/spill_group_1m@64MiB";
   expect(browserWorkload(lookup, "next-idb")).not.toBe(browserWorkload(lookup));
-  expect(browserWorkload(spill, "next-idb")).toBe(browserWorkload(spill));
+  expect(browserWorkload(spill, "next-idb")).not.toBe(browserWorkload(spill));
 });
 
 it("does not judge or calibrate an unexecuted or unverified analytics cell", () => {

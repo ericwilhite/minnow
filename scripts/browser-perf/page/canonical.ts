@@ -96,71 +96,75 @@ export function comparableValue(value: unknown, kind?: ValueKind): number | stri
   throw new WrongResult(`Invalid ${kind ?? "SQL"} value: ${String(value)}`);
 }
 
-function fnv(text: string, seed = 0x811c9dc5): number {
-  let h = seed;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 0x01000193);
-  }
-  return h >>> 0;
-}
-
 export interface ResultView {
   /** Column names, in order. */
   readonly names: readonly string[];
   readonly rows: number;
   readonly columns: number;
   kind?(column: number): ValueKind | undefined;
+  sqlType?(column: number): string | undefined;
   get(row: number, column: number): unknown;
 }
 
-/** Result rows up to this count are kept in the record, for tolerance comparison and review. */
+/** Larger exact answers travel as canonical lines rather than nested DevTools arrays. */
 export const DUMP_ROW_LIMIT = 2_000;
+const CHUNK_ROWS = 8_192;
 
 export interface ResultDigest {
-  readonly hash: string;
+  readonly hash?: string;
   readonly rows: number;
   readonly columns: number;
   readonly names: readonly string[];
   readonly kinds: ReadonlyArray<ValueKind | null>;
+  readonly types: ReadonlyArray<string | null>;
   readonly dump?: Array<Array<number | string>>;
+  readonly canonical?: string[];
 }
 
-/** Two 32-bit FNV lanes: order-sensitive when the ORDER BY is total, a multiset hash otherwise. */
-export function digestResult(result: ResultView, ordered: boolean): ResultDigest {
+/** A common exact representation for typed floats and the frozen untyped 0.x wire. */
+export function exactValue(value: number | string): string {
+  return typeof value === "number" ? `n:${normalizedNumber(String(value))}` : value;
+}
+
+export async function digestResult(result: ResultView, ordered: boolean): Promise<ResultDigest> {
   const names = result.names;
   if (names.length !== result.columns || new Set(names).size !== names.length)
     throw new WrongResult("missing or repeated result column name");
-  let a = fnv(JSON.stringify(names));
-  let b = fnv(JSON.stringify(names), 0x12345678);
   const dump: Array<Array<number | string>> | undefined =
     result.rows > DUMP_ROW_LIMIT ? undefined : [];
   const kinds = names.map((_, column) => result.kind?.(column) ?? null);
+  const types = names.map((_, column) => result.sqlType?.(column) ?? null);
+  const lines: string[] = [];
+  const canonical: string[] = [];
+  const flush = () => {
+    canonical.push(lines.join(""));
+    lines.length = 0;
+  };
   for (let r = 0; r < result.rows; r++) {
     const row = kinds.map((kind, c) => comparableValue(result.get(r, c), kind ?? undefined));
     dump?.push(row);
-    const line = JSON.stringify(
-      row.map((value) =>
-        typeof value === "number" ? `n:${normalizedNumber(String(value))}` : value,
-      ),
-    );
-    const h1 = fnv(line);
-    const h2 = fnv(line, 0x12345678);
-    if (ordered) {
-      a = (Math.imul(a ^ h1, 0x9e3779b1) + r) >>> 0;
-      b = (Math.imul(b ^ h2, 0x85ebca77) + r) >>> 0;
-    } else {
-      a = (a + h1) >>> 0;
-      b = (b + h2) >>> 0;
-    }
+    lines.push(`${JSON.stringify(row.map(exactValue))}\n`);
+    if (ordered && lines.length === CHUNK_ROWS) flush();
   }
-  const hash = a.toString(16).padStart(8, "0") + b.toString(16).padStart(8, "0");
+  if (!ordered) lines.sort();
+  // JSON escapes embedded newlines; row boundaries are unambiguous and duplicates are retained.
+  for (let start = 0; start < lines.length; start += CHUNK_ROWS)
+    canonical.push(lines.slice(start, start + CHUNK_ROWS).join(""));
+  const digest =
+    dump === undefined
+      ? undefined
+      : await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical[0] ?? ""));
+  const hash =
+    digest === undefined
+      ? undefined
+      : [...new Uint8Array(digest)].map((n) => n.toString(16).padStart(2, "0")).join("");
   return {
-    hash,
     rows: result.rows,
     columns: result.columns,
     names,
     kinds,
-    ...(dump === undefined ? {} : { dump }),
+    types,
+    ...(dump === undefined ? { canonical } : { dump }),
+    ...(hash === undefined ? {} : { hash }),
   };
 }

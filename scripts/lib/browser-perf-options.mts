@@ -27,6 +27,7 @@ const KNOWN = new Set([
   "timeout-ms",
   "reload",
   "update",
+  "measure-margin",
   "provisional",
   "final",
   "out",
@@ -80,6 +81,10 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
   if (minnowVariant !== "legacy" && suite !== "analytics")
     throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   const update = flag("update");
+  if (flag("measure-margin") && (update || minnowVariant === "legacy"))
+    throw new Error(
+      "--measure-margin requires next-opfs or next-idb and cannot be used with --update",
+    );
   const warm = Number(option("warm") ?? MIN_WARM);
   if (!Number.isInteger(warm) || warm < 1) throw new Error("--warm must be a positive integer");
   if (warm < MIN_WARM && update)

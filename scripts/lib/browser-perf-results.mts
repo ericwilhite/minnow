@@ -1,9 +1,7 @@
 /**
- * Pure pieces of the browser performance lane: timing statistics, failure classes, and the
- * cross-engine result check. Kept free of Playwright and `/proc` so they are unit tested.
+ * Pure timing statistics, failure classes, and formatting for the browser performance lane.
  */
 import type { PageFailure } from "../browser-perf/protocol.ts";
-import type { ValueKind } from "../browser-perf/page/canonical.ts";
 
 export interface TimingSummary {
   readonly median: number;
@@ -63,122 +61,6 @@ export function classifyFailure(
   const text = `${failure.name}: ${failure.message}`;
   for (const [failureClass, pattern] of CLASS_RULES) if (pattern.test(text)) return failureClass;
   return "error";
-}
-
-export type ResultCheck =
-  /** Identical canonical hashes. */
-  | "match"
-  /** Hashes differ, but every value agrees within 1e-9 relative / 1e-6 absolute, in order. */
-  | "tolerance"
-  /** Only rows with exactly equal ORDER BY keys were permuted. */
-  | "ties"
-  | "mismatch"
-  /** Too many rows to keep for a tolerance check, and the hashes differ. */
-  | "mismatch-unverifiable";
-
-export interface ComparableResult {
-  readonly hash?: string | undefined;
-  readonly rows?: number | undefined;
-  readonly columns?: number | undefined;
-  readonly names?: readonly string[] | undefined;
-  readonly kinds?: ReadonlyArray<ValueKind | null> | undefined;
-  readonly dump?: ReadonlyArray<ReadonlyArray<number | string>> | undefined;
-}
-
-const RELATIVE = 1e-9;
-const ABSOLUTE = 1e-6;
-
-function valuesAgree(
-  a: number | string | undefined,
-  b: number | string | undefined,
-  approximate: boolean,
-): boolean {
-  if (a === b) return true;
-  if (approximate && typeof a === "number" && typeof b === "number") {
-    const scale = Math.max(Math.abs(a), Math.abs(b));
-    return Math.abs(a - b) <= Math.max(ABSOLUTE, RELATIVE * scale);
-  }
-  return false;
-}
-
-/** Compares a candidate engine's result with the reference engine's. */
-export function compareResults(
-  reference: ComparableResult,
-  candidate: ComparableResult,
-  ordered: boolean,
-  approximate: readonly string[] = [],
-  tieKey?: string,
-): ResultCheck {
-  if (
-    reference.rows !== candidate.rows ||
-    reference.columns !== candidate.columns ||
-    JSON.stringify(reference.names) !== JSON.stringify(candidate.names)
-  )
-    return "mismatch";
-  if (
-    reference.kinds?.some((kind, c) => {
-      const other = candidate.kinds?.[c];
-      return kind !== null && other != null && kind !== other;
-    })
-  )
-    return "mismatch";
-  if (reference.hash !== undefined && reference.hash === candidate.hash) return "match";
-  if (reference.dump === undefined || candidate.dump === undefined) return "mismatch-unverifiable";
-  const a = reference.dump;
-  const b = candidate.dump;
-  if (a.length !== b.length) return "mismatch";
-  const floats = (reference.names ?? []).map((name) => approximate.includes(name));
-  const aligned = (left: typeof a, right: typeof a): boolean =>
-    left.every((row, r) => {
-      const other = right[r];
-      return (
-        other?.length === row.length &&
-        row.every((value, c) => valuesAgree(value, other[c], floats[c] === true))
-      );
-    });
-  const sorted = (rows: typeof a): typeof a => {
-    const keyed = rows.map((row) => ({
-      row,
-      key: JSON.stringify(row.filter((_, c) => !floats[c])),
-      full: JSON.stringify(row),
-    }));
-    keyed.sort((x, y) =>
-      x.key < y.key ? -1 : x.key > y.key ? 1 : x.full < y.full ? -1 : x.full > y.full ? 1 : 0,
-    );
-    return keyed.map(({ row }) => row);
-  };
-  if (!ordered) return aligned(sorted(a), sorted(b)) ? "tolerance" : "mismatch";
-  if (aligned(a, b)) return "tolerance";
-  const keyColumn = tieKey === undefined ? -1 : (reference.names?.indexOf(tieKey) ?? -1);
-  if (keyColumn < 0) return "mismatch";
-  for (let start = 0; start < a.length;) {
-    const key = a[start]?.[keyColumn];
-    let end = start;
-    do {
-      if (b[end]?.[keyColumn] !== key) return "mismatch";
-      end++;
-    } while (end < a.length && a[end]?.[keyColumn] === key);
-    if (!aligned(sorted(a.slice(start, end)), sorted(b.slice(start, end)))) return "mismatch";
-    start = end;
-  }
-  return "ties";
-}
-
-export function compareCohortMonth(
-  reference: ComparableResult,
-  candidate: ComparableResult,
-): ResultCheck {
-  const month = reference.names?.indexOf("cohort_month") ?? -1;
-  if (month < 0 || reference.kinds?.[month] !== "date" || candidate.kinds?.[month] !== "timestamp")
-    return "mismatch";
-  // joined_at is TIMESTAMP without time zone. PostgreSQL's DATE_TRUNC preserves that type;
-  // DuckDB returns DATE. Their canonical UTC instants still have to agree exactly.
-  const kinds = reference.kinds.map((kind, c) => (c === month ? ("timestamp" as const) : kind));
-  return compareResults({ ...reference, kinds }, candidate, true, ["revenue"]);
-}
-
-export function isMismatch(check: ResultCheck | undefined): boolean {
-  return check === "mismatch" || check === "mismatch-unverifiable";
 }
 
 export function formatMs(ms: number | undefined | null): string {

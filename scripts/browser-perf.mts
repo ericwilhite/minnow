@@ -20,6 +20,7 @@
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
  *   --update [--provisional|--final] write this profile's calibration to the baseline
+ *   --measure-margin                check next/ before calibration, without thresholds or writes
  *   --out=<dir>                     where to write cells.jsonl and summary.txt
  *   --no-confirm                    do not re-run flagged cells
  *
@@ -68,16 +69,9 @@ import {
   requireMeasuredCalibration,
 } from "./lib/browser-perf-workload.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
-import { compareNumericRatio } from "./lib/browser-perf-numeric.mts";
+import { compareAnalytics, type ResultCheck } from "./lib/browser-perf-comparison.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
-import {
-  compareCohortMonth,
-  compareResults,
-  formatMs,
-  formatRatio,
-  renderTable,
-  type ResultCheck,
-} from "./lib/browser-perf-results.mts";
+import { formatMs, formatRatio, renderTable } from "./lib/browser-perf-results.mts";
 import {
   DEFAULT_PORT,
   LaneBrowser,
@@ -116,6 +110,7 @@ const {
   includePoint,
   selected,
 } = laneOptions(process.argv.slice(2));
+const measureMargin = flag("measure-margin");
 
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
   flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
@@ -139,7 +134,10 @@ const log = (line: string): void => {
   appendFileSync(logFile, `${line}\n`);
 };
 const emit = (record: LaneRecord | Record<string, unknown>): void => {
-  appendFileSync(jsonl, `${JSON.stringify(record)}\n`);
+  // Large canonical rows are comparison evidence, not report payload. Keep the SHA and schema.
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the large verification payload
+  const { canonical: _canonical, ...report } = record as Record<string, unknown>;
+  appendFileSync(jsonl, `${JSON.stringify(report)}\n`);
 };
 
 const baseline: BrowserPerfBaseline | undefined = existsSync(BASELINE_PATH)
@@ -271,54 +269,45 @@ function referenceFor(cellId: string): { engine: EngineId; cell: string } {
   return { engine: "duckdb", cell: cellId };
 }
 
-function queryFor(cellId: string) {
+function analyticsCellFor(cellId: string) {
   if (cellId.startsWith("point/")) return undefined;
   const dataset = analyticsDataset(cellId.split("/")[0] ?? "");
-  return analyticsCells(dataset).find((c) => c.id === cellId)?.query;
+  return analyticsCells(dataset).find((c) => c.id === cellId);
 }
 
-async function judge(records: readonly CellRecord[], profile: string): Promise<Judged[]> {
+async function judge(
+  records: readonly CellRecord[],
+  profile: string,
+  cells: Iterable<string> = selected,
+): Promise<Judged[]> {
   const judged: Judged[] = [];
-  const cells = [...new Set(records.map((r) => r.cell))];
   let pg: PGlite | undefined;
   try {
     for (const cell of cells) {
       const minnow = findRecord(records, cell, "minnow");
-      if (minnow === undefined) continue;
+      if (
+        minnow === undefined ||
+        records.filter((r) => r.cell === cell && r.engine === "minnow").length !== 1
+      )
+        throw new Error(`${cell}: missing or ambiguous Minnow measurement`);
       const ref = referenceFor(cell);
       const reference = findRecord(records, ref.cell, ref.engine);
       const others = records.filter(
         (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
       );
-      const query = queryFor(cell);
+      if (others.some((record) => record.failure?.stage === "transport"))
+        throw new Error(`${cell}: an optional engine lost its page or worker`);
+      const analytics = analyticsCellFor(cell);
       let check: ResultCheck | undefined;
       if (reference?.failure?.class === "wrong-result") check = "mismatch";
-      else if (
-        minnow.ok &&
-        reference?.ok === true &&
-        minnow.hash !== undefined &&
-        reference.hash !== undefined
-      ) {
-        const id = query?.id;
-        if (id === "agg_numeric_sum" || id === "S_q10")
-          check = await compareNumericRatio(
-            (pg ??= new PGlite()),
-            id,
-            reference,
-            minnow,
-            minnowVariant === "legacy",
-          );
-        else if (id === "S_q8" && minnowVariant !== "legacy")
-          check = compareCohortMonth(reference, minnow);
-        else
-          check = compareResults(
-            reference,
-            minnow,
-            query?.ordered === true,
-            query?.approximate,
-            query?.tieKey,
-          );
-      }
+      else if (analytics !== undefined && minnow.ok && reference?.ok === true)
+        check = await compareAnalytics(
+          analytics,
+          reference,
+          minnow,
+          minnowVariant,
+          () => (pg ??= new PGlite()),
+        );
       const minnowOutcome = outcome(minnow) ?? { ok: false };
       const referenceOutcome = outcome(reference);
       const observation: CellObservation = {
@@ -334,7 +323,10 @@ async function judge(records: readonly CellRecord[], profile: string): Promise<J
       };
       const verdicts = update
         ? []
-        : evaluate(observation, baseline?.profiles[profile]?.cells[cell]);
+        : evaluate(
+            observation,
+            measureMargin ? undefined : baseline?.profiles[profile]?.cells[cell],
+          ).filter((verdict) => !measureMargin || verdict.kind !== "uncalibrated");
       judged.push({ observation, minnow, reference, others, verdicts });
     }
   } finally {
@@ -383,7 +375,9 @@ function summaryTables(
       `\n${group === "point" ? "Point suite (unit: ms per operation)" : `${group} (unit: ms per query)`} — reference ${reference}, profile ${profile}`,
     );
     const rows = entries.map((j) => {
-      const recorded = baseline?.profiles[profile]?.cells[j.minnow.cell];
+      const recorded = measureMargin
+        ? undefined
+        : baseline?.profiles[profile]?.cells[j.minnow.cell];
       // Calibration may measure changed SQL; never display its obsolete threshold beside it.
       const base = recorded?.workload === j.observation.workload ? recorded : undefined;
       const ratio =
@@ -393,7 +387,7 @@ function summaryTables(
         j.reference.timing !== undefined
           ? j.minnow.timing.median / j.reference.timing.median
           : undefined;
-      const target = baseline?.targets[j.minnow.cell];
+      const target = measureMargin ? undefined : baseline?.targets[j.minnow.cell];
       const versusRecord =
         target?.versus === undefined
           ? undefined
@@ -406,7 +400,7 @@ function summaryTables(
         j.verdicts
           .filter((v) => v.kind !== "ok")
           .map((v) => v.kind)
-          .join(",") || (update ? "calibrating" : "ok");
+          .join(",") || (update ? "calibrating" : measureMargin ? "margin only" : "ok");
       const reopen =
         j.minnow.reopen === undefined
           ? ""
@@ -516,6 +510,7 @@ async function main(): Promise<number> {
       type: "run",
       run,
       profile,
+      mode: update ? "calibration" : measureMargin ? "margin only" : "regression",
       browser: browser.browserVersion,
       versions,
       suite,
@@ -536,12 +531,12 @@ async function main(): Promise<number> {
     log(
       `profile ${profile} · Chromium ${browser.browserVersion} · Minnow ${versions.minnow} · DuckDB-Wasm ${versions.duckdb} · SQLite-Wasm ${versions.sqlite}`,
     );
-    if (!update && baseline?.profiles[profile] === undefined) {
+    if (!update && !measureMargin && baseline?.profiles[profile] === undefined) {
       throw new Error(
         `No browser baseline for ${profile}; run npm run benchmark:browser -- --update on that runtime`,
       );
     }
-    if (!update) {
+    if (!update && !measureMargin) {
       for (const cell of selected) {
         const entry = baseline?.profiles[profile]?.cells[cell];
         if (entry !== undefined && entry.workload !== browserWorkload(cell, minnowVariant))
@@ -562,7 +557,7 @@ async function main(): Promise<number> {
       `\nConfirming ${String(flagged.size)} flagged cell(s) in a fresh browser: ${[...flagged].join(", ")}`,
     );
     const second = await withBrowser((browser) => runSuites(browser, "confirm", emit, flagged));
-    const secondJudged = await judge(second, profile);
+    const secondJudged = await judge(second, profile, flagged);
     confirmed = confirmedFlags(
       verdicts,
       secondJudged.flatMap((j) => j.verdicts),
@@ -575,6 +570,9 @@ async function main(): Promise<number> {
 
   const summary = [
     `Browser performance lane — ${profile} — run ${run} — ${firstMinutes.toFixed(1)} min`,
+    ...(measureMargin
+      ? ["Margin only: no baseline or target verdicts; correctness and reopen checks still apply."]
+      : []),
     `${minnowLabel()}, DuckDB-Wasm ${versions.duckdb} EH 1-thread, SQLite-Wasm ${versions.sqlite} SAH pool.`,
     `Columns: warm median / p95 · cold · peak renderer RSS. Ratio = Minnow ÷ reference warm medians (lower is better).`,
     summaryTables(judged, loads, profile),
@@ -630,7 +628,11 @@ async function main(): Promise<number> {
     for (const v of failures) log(`  ${v.cell}: ${v.kind} — ${v.message}`);
     return 1;
   }
-  log("\nNo browser performance regressions.");
+  log(
+    measureMargin
+      ? "\nMargin measurement completed; no baseline written."
+      : "\nNo browser performance regressions.",
+  );
   return 0;
 }
 

@@ -8,6 +8,7 @@
  * and counted (Gate A), because a store that will not reopen is the worst outcome there is.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import {
   GENERATOR_VERSION,
@@ -98,8 +99,11 @@ export interface CellRecord {
   readonly columns?: number;
   readonly names?: readonly string[];
   readonly kinds?: NonNullable<QueryResult["kinds"]>;
+  readonly types?: NonNullable<QueryResult["types"]>;
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
+  readonly canonical?: readonly string[];
+  readonly verified?: NonNullable<QueryResult["verified"]>;
   readonly numericAverageInputs?: readonly [sum: string, count: string];
   readonly reopen?: ReopenCheck;
   readonly note?: string;
@@ -174,7 +178,12 @@ const delta = (a: number | null, b: number | null, per = 1): number | null =>
   a === null || b === null ? null : Number(((b - a) / Math.max(1, per)).toFixed(3));
 
 function failureRecord(stage: string, failure: PageFailure): FailureRecord {
-  return { class: classifyFailure(failure), name: failure.name, message: failure.message, stage };
+  return {
+    class: classifyFailure(failure),
+    name: failure.name,
+    message: failure.message,
+    stage: failure.infrastructure === true ? "transport" : stage,
+  };
 }
 
 function thrownFailure(stage: string, error: unknown): FailureRecord {
@@ -189,7 +198,7 @@ function thrownFailure(stage: string, error: unknown): FailureRecord {
   };
 }
 
-/** Calls the page and folds a crash or driver deadline into the same failed-result shape. */
+/** Keep unacknowledged calls distinct from engine-reported failures. */
 async function attempt<T extends object>(
   run: () => Promise<PageResult<T>>,
   stage: string,
@@ -199,7 +208,11 @@ async function attempt<T extends object>(
     if (result.ok) return { ok: true, value: result as T };
     return { ok: false, failure: failureRecord(stage, result.failure) };
   } catch (error) {
-    return { ok: false, failure: thrownFailure(stage, error) };
+    // A rejected call is not an engine-reported query failure. The page might never have run it.
+    return {
+      ok: false,
+      failure: thrownFailure("transport", error),
+    };
   }
 }
 
@@ -238,6 +251,7 @@ async function settleAfterLoad(
     "settle",
   );
   if (!settled.ok) {
+    if (settled.failure.stage === "transport") throw new Error(settled.failure.message);
     ctx.log(`  minnow maintenance did not settle: ${settled.failure.message}`);
     return -1;
   }
@@ -305,7 +319,6 @@ async function reopenAndCount(
       () => page.call("count", { sql, timeoutMs: 300_000 }, 360_000),
       "reopen-count",
     );
-    await page.call("close", undefined, 60_000).catch(() => undefined);
     if (!counted.ok)
       return {
         ok: false,
@@ -313,6 +326,7 @@ async function reopenAndCount(
         expected,
         error: `${counted.failure.name}: ${counted.failure.message}`,
       };
+    await page.call("close", undefined, 60_000);
     return {
       ok: counted.value.count === expected,
       openMs: Math.round(opened.value.openMs),
@@ -406,7 +420,7 @@ async function ensureLoaded(
     const idle = loaded.ok
       ? await settleAfterLoad(ctx, page, engine, dataset.large ? 600_000 : 180_000)
       : null;
-    await page.call("close", undefined, 300_000).catch(() => undefined);
+    if (loaded.ok) await page.call("close", undefined, 300_000);
     const stored = diskBytes(ctx.browser.storeDirectory(engine)) - before;
     if (!loaded.ok) {
       record = {
@@ -570,6 +584,16 @@ async function analyticsCell(
       coldCpuMs: delta(cpu0, cpu1),
     };
     if (!warm.ok) return fail(warm.failure, { ...shared, ...coldMetrics, peakRssMB });
+    if (engine === "duckdb" && ctx.browser.options.minnowVariant === "legacy") {
+      // The old reference transport coerces BIGINT, DECIMAL and TIMESTAMP. Reopen with
+      // exact Arrow types for verification only; the timed workload stays unchanged.
+      await page.call("close", undefined, 60_000);
+      const exact = await attempt(
+        () => page.call("open", { ...openFor(engine, cell), typedVerification: true }, 600_000),
+        "verify",
+      );
+      if (!exact.ok) return fail(exact.failure, { ...shared, ...coldMetrics, peakRssMB });
+    }
     // Check one additional execution on the warmed store. No digest or row validation is part
     // of the latency, CPU, or RSS samples above; those particular executions are not compared.
     const verified = await attempt(
@@ -592,8 +616,38 @@ async function analyticsCell(
     );
     if (!verified.ok) return fail(verified.failure, { ...shared, ...coldMetrics, peakRssMB });
     // eslint-disable-next-line @typescript-eslint/no-unused-vars -- omit the untimed verification's latency
-    const { times: _, ...digest } = verified.value;
-    await page.call("close", undefined, 60_000).catch(() => undefined);
+    const { times: _, canonicalChunks, ...digest } = verified.value;
+    let canonical: string[] | undefined;
+    let hash = digest.hash;
+    if (canonicalChunks !== undefined) {
+      canonical = [];
+      const sha = createHash("sha256");
+      let rows = 0;
+      for (let i = 0; i < canonicalChunks; i++) {
+        const read = await attempt(() => page.call("takeCanonical", undefined, 60_000), "verify");
+        if (!read.ok) return fail(read.failure, { ...shared, ...coldMetrics, peakRssMB });
+        const { chunk } = read.value;
+        canonical.push(chunk);
+        sha.update(chunk);
+        for (
+          let newline = chunk.indexOf("\n");
+          newline >= 0;
+          newline = chunk.indexOf("\n", newline + 1)
+        )
+          rows++;
+      }
+      if (rows !== digest.rows)
+        return fail(
+          failureRecord("verify", {
+            name: "WrongResult",
+            message: `canonical result has ${rows} of ${String(digest.rows)} rows`,
+            timeout: false,
+          }),
+          { ...shared, ...coldMetrics, peakRssMB },
+        );
+      hash = sha.digest("hex");
+    }
+    await page.call("close", undefined, 60_000);
     const samples = warm.value.times.map((t) => Number(t.toFixed(2)));
     return {
       ...base,
@@ -601,6 +655,14 @@ async function analyticsCell(
       ...shared,
       ...coldMetrics,
       ...digest,
+      ...(cell.query.id === "agg_numeric_grouped" &&
+      engine === "minnow" &&
+      ctx.browser.options.minnowVariant !== "legacy" &&
+      (digest.types?.[3] === "numeric(12,2)" || digest.types?.[4] === "numeric(12,2)")
+        ? { note: "MINMAX_RESULT_TYPMOD: PostgreSQL MIN/MAX return unmodified NUMERIC" }
+        : {}),
+      ...(canonical === undefined ? {} : { canonical }),
+      ...(hash === undefined ? {} : { hash }),
       samples,
       timing: summarize(samples),
       peakRssMB,
@@ -850,7 +912,16 @@ export async function runPoint(
 ): Promise<CellRecord[]> {
   const records: CellRecord[] = [];
   for (const engine of engines) {
-    const run: PointRun = { ctx, engine, include, records };
+    const run: PointRun = {
+      ctx,
+      engine,
+      records,
+      include: (cell) =>
+        include(cell) ||
+        (engine === "sqlite" &&
+          cell === POINT_REFERENCE_CELL.pk_read_cross_tab &&
+          include("pk_read_cross_tab")),
+    };
     await pointEngine(run);
   }
   return records;

@@ -1569,18 +1569,24 @@ npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 r
   256 MiB cap. W5M and S5 (5M rows) are opt-in.
 
 Analytics latency, renderer CPU and peak RSS exclude result verification. After the samples,
-one additional run on the warmed store is checked; the timed results are not individually
-compared. Peak renderer RSS is unavailable if the process cannot be identified, reset or read.
+one additional execution is checked; the timed results are not individually compared. The 0.x
+DuckDB reference keeps its original timed transport and reopens with exact Arrow types for the
+check. The rebuild reference sets spill caps in bytes. Peak renderer RSS is unavailable if the
+process cannot be identified, reset or read, or if Linux no longer reports its high-water mark.
 
-Checks preserve exact integers, NUMERIC values, timestamps and text, and compare the column names
-in order. Only designated floating-point output columns allow a tolerance for reduction or
-interpolation rounding. Ordered results must agree in order except within groups whose declared
-sort key is exactly equal in both results. `lookup_point_pk` checks the returned row against the
+Checks preserve exact integers, NUMERIC values, timestamps and text. They check the column names,
+order and SQL types (including widths and modifiers) against the expected schema. The frozen 0.x
+client does not expose result SQL types; its names and values are still checked. Only designated
+floating-point output columns allow tolerance for reduction or interpolation rounding. Ordered
+results must agree in order except within groups whose sort keys are exactly equal in both
+results. Large results are compared in full; a matching SHA-256 digest alone cannot pass the
+check. `lookup_point_pk` checks the returned row against the
 reference, including its key. `scan_first_page` has no ORDER BY: it must contain 100 distinct
 valid rows (or the whole table if smaller), each checked against its generated values. The export
 check validates each streamed column and row against the generator and requires every key exactly
 once, without retaining all rows. Missing required setup, reference, or verification evidence
-fails the run and cannot become a baseline.
+fails the run. `--update` writes nothing unless every requested cell has the required evidence;
+helper measurements for prerequisites never update unrequested cells.
 
 DuckDB returns DOUBLE for `AVG` of NUMERIC and for the star query's return rate. For these cells
 the untimed check also uses PostgreSQL to compute the exact NUMERIC quotient from the reference's
@@ -1960,8 +1966,12 @@ current profile's cells it ran and keeps every other profile and the targets. A 
 `provisional` was calibrated on a noisy or unrepresentative host; recalibrate it on the machine
 that runs the lane, and treat that update as a code change. A new CI profile starts empty, so its
 nightly run fails as uncalibrated until the hosted workflow is run with `recalibrate=all` and the
-uploaded baseline file is committed. A new cell on an existing profile fails the same way until
-the hosted workflow is run with `recalibrate=cells` and `cells` naming it (cell or query ids,
+uploaded baseline file is committed. To measure hosted runtime and disk headroom first, dispatch
+`measure_margin=true` for a next/ variant with `recalibrate=none`. This still checks results and
+reopens, but does not compare with thresholds or write a baseline.
+
+A new cell on an existing profile fails the same way until the hosted workflow is run with
+`recalibrate=cells` and `cells` naming it (cell or query ids,
 comma-separated, as `--only` takes them); that run records only the cells those names select at the
 chosen `scale`, where a query id selects that query on every dataset in it. An `--only` name
 that matches no selected cell is an error, and so is a list that names nothing (`cells=,`), which

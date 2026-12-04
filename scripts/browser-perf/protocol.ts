@@ -12,6 +12,8 @@ export interface PageFailure {
   readonly message: string;
   /** The page's own per-run deadline fired and the engine worker was terminated. */
   readonly timeout: boolean;
+  /** Worker/connection failure, not a reported SQL, budget or benchmark deadline result. */
+  readonly infrastructure?: true;
 }
 
 export type PageResult<T> =
@@ -35,6 +37,8 @@ export interface OpenRequest {
   /** Minnow worker connections to open in this page; one leads, the rest follow. */
   readonly connections?: number;
   readonly duckdbMemoryLimitBytes?: number;
+  /** Legacy timings retain 0.x's coercions; this separate untimed open uses exact Arrow types. */
+  readonly typedVerification?: boolean;
   readonly sqlitePragmas?: SqlitePragmaSet;
   /** Delete the database first, so a load starts empty. */
   readonly fresh?: boolean;
@@ -71,8 +75,12 @@ export interface QueryResult {
   readonly columns?: number;
   readonly names?: readonly string[];
   readonly kinds?: import("./page/canonical.ts").ResultDigest["kinds"];
+  readonly types?: import("./page/canonical.ts").ResultDigest["types"];
   readonly hash?: string;
   readonly dump?: Array<Array<number | string>>;
+  /** Large verified results are read in chunks by the driver, not in one DevTools message. */
+  readonly canonicalChunks?: number;
+  readonly verified?: "export" | "generated";
   readonly numericAverageInputs?: readonly [sum: string, count: string];
 }
 

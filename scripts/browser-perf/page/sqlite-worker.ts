@@ -17,7 +17,7 @@ import type {
   SqlValue,
 } from "@sqlite.org/sqlite-wasm";
 import type { SqlitePragmaSet } from "../protocol.ts";
-import { wideVerification, type WideShape } from "./wide-check.ts";
+import { wideVerification, type WideShape } from "../../lib/browser-perf-comparison.mts";
 
 const SQLITE_ENTRY = "/vendor/sqlite/index.mjs";
 const POOL_NAME = "browser-perf-sah";
@@ -135,6 +135,20 @@ const operations: Record<string, (request: Request) => unknown> = {
     try {
       const wide = request.wide as WideShape | undefined;
       const names = prepared.getColumnNames();
+      if (request.legacyTiming === true) {
+        const idColumn = names.indexOf("id");
+        const xColumn = names.indexOf("x00");
+        let rows = 0;
+        let sumId = 0;
+        let nonNull = 0;
+        while (prepared.step()) {
+          const row = prepared.get([]);
+          rows++;
+          sumId += Number(row[idColumn]);
+          if (row[xColumn] !== null) nonNull++;
+        }
+        return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+      }
       const validator = wide === undefined ? undefined : wideVerification(wide);
       let rows = 0;
       while (prepared.step()) {

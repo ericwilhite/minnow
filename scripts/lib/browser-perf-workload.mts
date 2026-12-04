@@ -57,6 +57,7 @@ export function browserWorkload(cellId: string, variant: MinnowVariant = "legacy
       ...dataset,
       generator: GENERATOR_VERSION,
       budgetBytes: cell.budget?.bytes ?? (variant === "legacy" ? null : NEXT_MEMORY_LIMIT_BYTES),
+      ...(variant === "legacy" ? {} : { duckdbQuery: "typed-lazy-v1-byte-caps" }),
     },
   );
 }

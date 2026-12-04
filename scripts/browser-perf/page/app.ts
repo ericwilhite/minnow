@@ -42,7 +42,11 @@ import {
   type ResultView,
   type ValueKind,
 } from "./canonical.ts";
-import { consumeWideExport, generatedRowMismatch, type WideShape } from "./wide-check.ts";
+import {
+  consumeWideExport,
+  generatedRowMismatch,
+  type WideShape,
+} from "../../lib/browser-perf-comparison.mts";
 import {
   DAY_MS,
   dimensionTables,
@@ -71,7 +75,7 @@ export interface Engine {
   readonly config: Record<string, unknown>;
   exec(sql: string): Promise<void>;
   query(sql: string): Promise<ResultView>;
-  exportAll(sql: string, verify?: WideShape): Promise<number>;
+  exportAll(sql: string, verify?: WideShape): Promise<{ rows: number; check?: string }>;
   /** One parameterized write statement through connection `connection`. */
   write(sql: string, params: Params, connection?: number): Promise<void>;
   /** One parameterized read; returns its row count. */
@@ -87,6 +91,17 @@ export interface Engine {
 }
 
 let current: Engine | undefined;
+let workerFault: string | undefined;
+let canonicalChunks: string[] = [];
+
+function watchWorker(worker: Worker): void {
+  worker.addEventListener("error", (event) => {
+    workerFault ??= event.message || "uncaught worker error";
+  });
+  worker.addEventListener("messageerror", () => {
+    workerFault ??= "worker reply could not be deserialized";
+  });
+}
 
 /** Fixed for the page's lifetime: the driver opens every page as `/index.html?minnow=<variant>`. */
 const MINNOW_VARIANT = (new URLSearchParams(location.search).get("minnow") ??
@@ -128,10 +143,22 @@ async function deadline<T>(
 }
 
 async function guarded<T extends object>(action: () => Promise<T>): Promise<PageResult<T>> {
+  const checked = (reply: PageResult<T>): PageResult<T> =>
+    workerFault === undefined
+      ? reply
+      : {
+          ok: false,
+          failure: {
+            name: "WorkerFailure",
+            message: workerFault,
+            timeout: false,
+            infrastructure: true,
+          },
+        };
   try {
-    return { ok: true, ...(await action()) };
+    return checked({ ok: true, ...(await action()) });
   } catch (error) {
-    return { ok: false, failure: failureOf(error) };
+    return checked({ ok: false, failure: failureOf(error) });
   }
 }
 
@@ -144,7 +171,15 @@ function engine(): Engine {
 // Minnow
 
 async function openMinnow(request: OpenRequest): Promise<Engine> {
-  if (MINNOW_VARIANT !== "legacy") return openNext(MINNOW_VARIANT, request);
+  if (MINNOW_VARIANT !== "legacy")
+    return openNext(
+      MINNOW_VARIANT,
+      request,
+      (message) => {
+        workerFault ??= message;
+      },
+      watchWorker,
+    );
   if (request.fresh === true) await deleteOpfsDatabase({ name: request.db });
   const durability = request.durability ?? "strict";
   const workers: Worker[] = [];
@@ -154,6 +189,7 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
   // One at a time: the first connection becomes the leader, and later ones find it.
   for (let index = 0; index < connections; index++) {
     const worker = new Worker("/minnow-worker.js", { type: "module" });
+    watchWorker(worker);
     workers.push(worker);
     const client = new MinnowDatabaseClient(worker, {
       store: { kind: "opfs", name: request.db, durability },
@@ -162,6 +198,7 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
       ...(request.minnowOptions === undefined ? {} : { databaseOptions: request.minnowOptions }),
       onWorkerError: (event) => {
         const message = `${event.kind} ${event.context}: ${event.error.name}: ${event.error.message}`;
+        workerFault ??= message;
         workerErrors.push(message.slice(0, 500));
         console.log(`minnow-worker-error ${message.slice(0, 300)}`);
       },
@@ -203,12 +240,26 @@ async function openMinnow(request: OpenRequest): Promise<Engine> {
     async query(sql) {
       return view(await primary.query(sql, { memoize: false }));
     },
-    exportAll(sql, wide) {
+    async exportAll(sql, wide) {
+      if (wide === undefined) {
+        // Keep the 0.x timed consumer under its existing workload identity.
+        let rows = 0;
+        let sumId = 0;
+        let nonNull = 0;
+        for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false })) {
+          for (const row of page.rows) {
+            rows++;
+            sumId += Number(row.id);
+            if (row.x00 !== null) nonNull++;
+          }
+        }
+        return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+      }
       const batches = async function* () {
         for await (const page of primary.queryCursor(sql, { batchRows: 10_000, memoize: false }))
           yield view(page);
       };
-      return consumeWideExport(batches(), wide);
+      return { rows: await consumeWideExport(batches(), wide) };
     },
     async write(sql, params, connection) {
       await pick(connection).execute(sql, params);
@@ -274,18 +325,26 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
     await removeOpfsFile(`${file}.wal`);
   }
   const worker = new Worker(`${DUCKDB_ASSETS}duckdb-browser-eh.worker.js`);
+  watchWorker(worker);
   const database = new duckdb.AsyncDuckDB(new duckdb.VoidLogger(), worker);
   await database.instantiate(`${DUCKDB_ASSETS}duckdb-eh.wasm`);
+  const legacyTiming = MINNOW_VARIANT === "legacy" && request.typedVerification !== true;
   await database.open({
     path: `opfs://${file}`,
     accessMode: duckdb.DuckDBAccessMode.READ_WRITE,
-    query: { castBigIntToDouble: false, castDecimalToDouble: false, castTimestampToDate: false },
+    query: {
+      castBigIntToDouble: legacyTiming,
+      castDecimalToDouble: legacyTiming,
+      castTimestampToDate: legacyTiming,
+    },
   });
   const connection = await database.connect();
   duckdbPrimary = connection;
   if (request.duckdbMemoryLimitBytes !== undefined) {
     await connection.query(
-      `SET memory_limit='${String(Math.round(request.duckdbMemoryLimitBytes / 1048576))}MB'`,
+      MINNOW_VARIANT === "legacy"
+        ? `SET memory_limit='${String(Math.round(request.duckdbMemoryLimitBytes / 1048576))}MB'`
+        : `SET memory_limit='${String(request.duckdbMemoryLimitBytes)}B'`,
     );
   }
   const settings = (
@@ -293,15 +352,44 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       "SELECT CAST(current_setting('threads') AS INTEGER) AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
     )
   ).toArray()[0] as { toJSON(): Record<string, unknown> } | undefined;
-  const view = (result: arrow.Table | arrow.RecordBatch): ResultView => {
+  if (MINNOW_VARIANT !== "legacy" && request.duckdbMemoryLimitBytes !== undefined) {
+    const actual = settings?.toJSON().memory_limit;
+    if (actual !== `${(request.duckdbMemoryLimitBytes / 2 ** 20).toFixed(1)} MiB`)
+      throw new Error(`Unexpected DuckDB memory_limit: ${String(actual)}`);
+  }
+  const view = (result: arrow.Table | arrow.RecordBatch, timedLegacy = false): ResultView => {
     const fields = result.schema.fields;
-    const vectors = fields.map((_, index) => result.getChildAt(index));
+    const vectors: Array<arrow.Vector | null | undefined> = timedLegacy
+      ? fields.map((_, index) => result.getChildAt(index))
+      : [];
     return {
       get names() {
         return fields.map((field) => field.name);
       },
       rows: result.numRows,
-      columns: vectors.length,
+      columns: fields.length,
+      sqlType(c): string | undefined {
+        const type = fields[c]?.type;
+        if (type === undefined) return undefined;
+        const { DataType } = arrow;
+        if (DataType.isDecimal(type))
+          return `decimal(${String(type.precision)},${String(type.scale)})`;
+        if (DataType.isInt(type) && type.isSigned)
+          return ({ 8: "tinyint", 16: "smallint", 32: "integer", 64: "bigint" } as const)[
+            type.bitWidth
+          ];
+        if (DataType.isFloat(type))
+          return type.precision === arrow.Precision.DOUBLE ? "double" : "float";
+        if (DataType.isBool(type)) return "boolean";
+        if (DataType.isDate(type)) return "date";
+        if (DataType.isTimestamp(type)) {
+          if (type.timezone) return "timestamp with time zone";
+          if (type.unit === arrow.TimeUnit.MICROSECOND) return "timestamp";
+          return `timestamp(${String(type.unit)})`;
+        }
+        if (DataType.isUtf8(type)) return "varchar";
+        return undefined;
+      },
       kind(c): ValueKind | undefined {
         const type = fields[c]?.type;
         if (type === undefined) return undefined;
@@ -316,7 +404,7 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
         return undefined;
       },
       get(row, column) {
-        const value: unknown = vectors[column]?.get(row);
+        const value: unknown = (vectors[column] ??= result.getChildAt(column))?.get(row);
         const type = fields[column]?.type;
         if (value != null && type !== undefined && arrow.DataType.isDecimal(type))
           return type.scale === 0 ? BigInt(String(value)) : decimalText(String(value), type.scale);
@@ -338,13 +426,28 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       await connection.query(sql);
     },
     async query(sql) {
-      return view(await connection.query(sql));
+      return view(await connection.query(sql), legacyTiming);
     },
-    exportAll(sql, wide) {
+    async exportAll(sql, wide) {
+      if (legacyTiming && wide === undefined) {
+        let rows = 0;
+        let sumId = 0;
+        let nonNull = 0;
+        for await (const batch of await connection.send(sql)) {
+          const ids = batch.getChild("id");
+          const xs = batch.getChild("x00");
+          for (let i = 0; i < batch.numRows; i++) {
+            sumId += Number(ids?.get(i));
+            if (xs?.get(i) !== null) nonNull++;
+          }
+          rows += batch.numRows;
+        }
+        return { rows, check: `${String(rows)}:${String(sumId)}:${String(nonNull)}` };
+      }
       const batches = async function* () {
         for await (const batch of await connection.send(sql)) yield view(batch);
       };
-      return consumeWideExport(batches(), wide);
+      return { rows: await consumeWideExport(batches(), wide, "duckdb") };
     },
     async write(sql, params) {
       const statement = await connection.prepare(sql);
@@ -387,6 +490,7 @@ interface SqliteCall {
 
 async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
   const worker = new Worker("/sqlite-worker.js", { type: "module" });
+  watchWorker(worker);
   let sequence = 0;
   const pending = new Map<
     number,
@@ -442,9 +546,13 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
       };
     },
     async exportAll(sql, wide) {
-      const result = (await call("stream", { sql, wide })) as { rows: number; wrong?: string };
+      const result = (await call("stream", {
+        sql,
+        wide,
+        legacyTiming: MINNOW_VARIANT === "legacy" && wide === undefined,
+      })) as { rows: number; check?: string; wrong?: string };
       if (result.wrong !== undefined) throw new WrongResult(result.wrong);
-      return result.rows;
+      return result;
     },
     async write(sql, params) {
       await call("run", { sql, params });
@@ -1022,9 +1130,11 @@ async function open(request: OpenRequest): Promise<PageResult<OpenResult>> {
 async function close(): Promise<boolean> {
   const engineToClose = current;
   current = undefined;
+  canonicalChunks = [];
   minnowPrimary = undefined;
   duckdbPrimary = undefined;
   if (engineToClose !== undefined) await engineToClose.close();
+  if (workerFault !== undefined) throw new Error(`WorkerFailure: ${workerFault}`);
   return true;
 }
 
@@ -1039,26 +1149,42 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
         const wide = request.digest ? request.wide : undefined;
         if (request.digest && wide === undefined)
           throw new Error("An export check needs its table");
-        const rows = await deadline(target.exportAll(request.sql, wide), request.timeoutMs, target);
+        const { rows } = await deadline(
+          target.exportAll(request.sql, wide),
+          request.timeoutMs,
+          target,
+        );
         times.push(performance.now() - started);
         if (rep === 0 && wide !== undefined)
-          summary = { rows, columns: wide.columns, hash: "verified full export" };
+          summary = { rows, columns: wide.columns, verified: "export" };
       } else {
         const result = await deadline(target.query(request.sql), request.timeoutMs, target);
         times.push(performance.now() - started);
         if (rep === 0 && request.digest) {
           if (request.check === "generated") {
             if (request.wide === undefined) throw new Error("A generated check needs its table");
-            const wrong = generatedRowMismatch(result, request.wide.columns, request.wide.rows);
+            const engine =
+              target.kind === "duckdb"
+                ? "duckdb"
+                : target.kind === "minnow" && MINNOW_VARIANT !== "legacy"
+                  ? "next"
+                  : "untyped";
+            const wrong = generatedRowMismatch(
+              result,
+              request.wide.columns,
+              request.wide.rows,
+              undefined,
+              engine,
+            );
             if (wrong !== undefined) throw new WrongResult(wrong);
             summary = {
               rows: result.rows,
               columns: result.columns,
-              hash: "verified generated rows",
+              verified: "generated",
             };
           } else {
             const names = result.names;
-            summary = digestResult(
+            const { canonical, ...digest } = await digestResult(
               {
                 ...result,
                 names,
@@ -1073,6 +1199,9 @@ async function runQuery(request: QueryRequest): Promise<PageResult<QueryResult>>
               },
               request.ordered,
             );
+            canonicalChunks = canonical ?? [];
+            summary =
+              canonical === undefined ? digest : { ...digest, canonicalChunks: canonical.length };
             if (request.numericAverageInputs === true) {
               const inputs = await deadline(
                 target.query("SELECT SUM(n04), COUNT(n04) FROM events_wide"),
@@ -1140,6 +1269,11 @@ const api = {
   open,
   close,
   runQuery,
+  takeCanonical: wrap(async (): Promise<{ chunk: string }> => {
+    const chunk = canonicalChunks.shift();
+    if (chunk === undefined) throw new WrongResult("missing canonical result chunk");
+    return { chunk };
+  }),
   count,
   storedBytes,
   opfsProbe,

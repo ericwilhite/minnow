@@ -155,12 +155,16 @@ type ApiOutput<K extends ApiName> = Awaited<ReturnType<BrowserPerfApi[K]>>;
 /** A page holding one engine: its own renderer, so its memory and CPU are its own. */
 export class LanePage {
   crashed = false;
+  #pageError: Error | undefined;
   constructor(
     readonly page: Page,
     readonly rendererPid: number | undefined,
   ) {
     page.on("crash", () => {
       this.crashed = true;
+    });
+    page.on("pageerror", (error) => {
+      this.#pageError ??= error;
     });
   }
 
@@ -189,7 +193,9 @@ export class LanePage {
         },
         [name, input] as const,
       );
-      return (await Promise.race([evaluation, expired])) as ApiOutput<K>;
+      const result = await Promise.race([evaluation, expired]);
+      if (this.#pageError !== undefined) throw this.#pageError;
+      return result as ApiOutput<K>;
     } catch (error) {
       if (this.crashed) throw new PageCrashedError("the tab crashed");
       throw error;
