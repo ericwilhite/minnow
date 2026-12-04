@@ -5,11 +5,15 @@ import {
 } from "../write/catalog-stream.js";
 /** Cutover capability authority is the shipped index-path policy, not PostgreSQL's btree cap. */
 import fc from "fast-check";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { MinnowDatabase } from "../../engine/database.js";
 import { MemoryBlockStore } from "../../storage/memory.js";
 import { keyToken, secondaryTupleComponent, secondaryIndexTerm } from "../../engine/index-terms.js";
-import { createReach, LONG_KEY_LIMIT_STATES } from "../../testing/reach.js";
+import {
+  createReach,
+  LONG_KEY_LIMIT_STATES,
+  OVERSIZED_INVALIDATION_REPLAY_STATES,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { normalizeSqlDomainValue } from "../../engine/sql-domains.js";
 import { Catalog } from "../write/catalog.js";
@@ -24,7 +28,11 @@ import {
   tableInput,
   locators,
   rules,
+  Harness,
+  powerLossImage,
 } from "../write/test-support.js";
+import { StatementImpl } from "../write/transaction.js";
+import { LogCorruptionError } from "../format/log-frame.js";
 import { indexLimitViolation, indexMaximumKeyBytes } from "../write/index-limits.js";
 import type { PhysicalType } from "../types.js";
 import {
@@ -42,6 +50,11 @@ import { chunkReads } from "../exec/scan.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 const reach = createReach("catalog long-key limits", LONG_KEY_LIMIT_STATES);
 afterAll(() => reach.assertReached());
+const replayReach = createReach(
+  "oversized invalidation replay",
+  OVERSIZED_INVALIDATION_REPLAY_STATES,
+);
+afterAll(() => replayReach.assertReached());
 function text(units: number, glyph: string) {
   return glyph.repeat(Math.floor(units / glyph.length)) + "x".repeat(units % glyph.length);
 }
@@ -730,3 +743,336 @@ for (const seed of seedsFor("next-fixed-index-capacity", [0xb51d]))
       { seed, numRuns: 48 },
     );
   });
+
+/** A storage core over the simulated disk, so a recovery can open a copy of its files. */
+async function simCore(disk?: Harness["disk"]) {
+  const core = new StorageCore();
+  Object.defineProperty(core, "harness", { value: new Harness("strict", "sim", undefined, disk) });
+  return await core.open();
+}
+
+type Fault =
+  | "none"
+  | "first invalidation missing"
+  | "every invalidation missing"
+  | "ALTER drops the invalid flag"
+  | "retired id reused"
+  | "ALTER of another table lists a live id"
+  | "CREATE TABLE lists a live id"
+  | "CREATE TABLE lists a dropped id";
+/** Faults that log an index under an id another index holds or held: refused whatever the key. */
+const REUSE: readonly Fault[] = [
+  "retired id reused",
+  "ALTER of another table lists a live id",
+  "CREATE TABLE lists a live id",
+  "CREATE TABLE lists a dropped id",
+];
+const REFUSAL: Record<Fault, string> = {
+  none: "",
+  "first invalidation missing": "Oversized nonunique key lacks logged invalidation",
+  "every invalidation missing": "Oversized nonunique key lacks logged invalidation",
+  "ALTER drops the invalid flag": "A logged ALTER presents an invalid index as valid",
+  "retired id reused": "A logged index reuses a retired index id",
+  "ALTER of another table lists a live id": "A logged index reuses a retired index id",
+  "CREATE TABLE lists a live id": "A logged index reuses a retired index id",
+  "CREATE TABLE lists a dropped id": "A logged index reuses a retired index id",
+};
+
+/**
+ * Law: an acknowledged commit survives a reopen and a power loss (PostgreSQL: COMMIT is durable),
+ * and the log is its only record. A commit may meet an oversized nonunique key, invalidate the
+ * index (logged), then drop the index or its table, or build another; replay must accept that
+ * history from each index's own logged invalidation, whatever the final catalog holds. It must
+ * refuse a body from a faulty writer: an oversized key without the invalidation of the index
+ * that met it (the first of two, or all), a later definition that presents an invalid index as
+ * valid (an invalid index serves no reads, next/access/catalog.ts `IndexDef.invalid`), or an
+ * index id reused after it was retired, or listed by another table's definition while its index
+ * lives (catalog.ts: ids are never reused, and a table's definition names its own indexes or
+ * fresh ones). The writer faults are made where the writer decides, never by editing a frame.
+ */
+for (const seed of seedsFor("next-oversized-invalidation-replay", [0xb51e, 0xb51f]))
+  it(`replays each index's invalidation from the log (seed ${String(seed)})`, async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom("backfill" as const, "insert" as const),
+        fc.constantFrom("none" as const, "other" as const, "reuse name" as const),
+        fc.constantFrom("drop index" as const, "drop table" as const, "keep" as const),
+        fc.boolean(),
+        // Half the histories are legal, so each legal reach state is met on every seed.
+        fc.oneof(
+          { arbitrary: fc.constant<Fault>("none"), weight: 1 },
+          {
+            arbitrary: fc.constantFrom<Fault>(
+              "first invalidation missing",
+              "every invalidation missing",
+              "ALTER drops the invalid flag",
+              "retired id reused",
+              "ALTER of another table lists a live id",
+              "CREATE TABLE lists a live id",
+              "CREATE TABLE lists a dropped id",
+            ),
+            weight: 1,
+          },
+        ),
+        fc.constantFrom(12, 13107, 16384),
+        fc.constantFrom("x", "\u0800"),
+        fc.constantFrom("WAL reopen" as const, "power-loss image" as const),
+        async (route, drawnSecond, retire, drawnAlter, fault, units, glyph, recovery) => {
+          replayReach.beginHistory();
+          // A reused id needs a retired one; the ALTER fault needs an ALTER.
+          const second = fault === "retired id reused" ? "reuse name" : drawnSecond,
+            alter = drawnAlter || fault === "ALTER drops the invalid flag",
+            value = text(units, glyph),
+            oversized = units > 12;
+          // Independent of the engine: every index here meets the row, so each is invalid iff
+          // the key is oversized; the reused name is a new index.
+          const expectedIndexes = [
+            ...(second === "reuse name" ? [] : ["iw"]),
+            ...(second === "other" ? ["other"] : []),
+            ...(second === "reuse name" ? ["iw"] : []),
+          ]
+            .filter((name) => !(retire === "drop index" && name === "iw"))
+            .map((name) => [name, oversized]);
+          // Missing records matter only for an oversized key; the others refuse whatever the key.
+          const refusal =
+            REUSE.includes(fault) || (oversized && fault !== "none") ? REFUSAL[fault] : null;
+          // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver.
+          const original = Catalog.prototype.change;
+          /** The logged definition of `table` (never the live one) lists `id` as a valid index. */
+          const ghost = (op: "alterTable" | "createTable", table: string, id: number) =>
+            vi.spyOn(Catalog.prototype, "change").mockImplementation(function (
+              this: Catalog,
+              change,
+              version,
+            ) {
+              const result = original.call(this, change, version);
+              return {
+                ...result,
+                logged: result.logged.map((entry) =>
+                  entry.op !== op || entry.table.name !== table
+                    ? entry
+                    : {
+                        ...entry,
+                        table: {
+                          ...entry.table,
+                          indexes: [
+                            ...entry.table.indexes,
+                            {
+                              id,
+                              name: "ghost",
+                              tableId: entry.table.id,
+                              columnIds: [need(entry.table.columns[0]).id],
+                              unique: false,
+                              kind: "ordered" as const,
+                              role: "secondary" as const,
+                            },
+                          ],
+                        },
+                      },
+                ),
+              };
+            });
+          const missing = () =>
+            vi
+              .spyOn(StatementImpl.prototype, "invalidateIndexes")
+              .mockImplementation(() => undefined);
+          const core = await simCore();
+          let active = await connection(core),
+            image: Harness["disk"] | null = null,
+            firstId = 0;
+          const indexes = (of: StorageCore) =>
+            of.harness.path.catalog
+              .tableByName("t")
+              ?.indexes.filter((index) => index.role === "secondary")
+              .map((index) => [index.name, index.invalid === true, index.id] as const);
+          try {
+            const c = active.client;
+            await c.query("CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT)");
+            await c.query("CREATE TABLE u(id INTEGER PRIMARY KEY)");
+            await c.query("INSERT INTO u VALUES (7)");
+            // Another table's index, dropped: its id is retired.
+            let droppedId = 0;
+            if (fault === "CREATE TABLE lists a dropped id") {
+              await c.query("CREATE INDEX gone ON u(id)");
+              droppedId = need(
+                core.harness.path.catalog.tableByName("u")?.indexes.find((i) => i.name === "gone"),
+              ).id;
+              await c.query("DROP INDEX gone");
+            }
+            if (route === "backfill") await c.query("INSERT INTO t VALUES (1,$1)", [value]);
+            else await c.query("CREATE INDEX iw ON t(k)");
+            // The first index's id: allocated next by the build, or the one written under.
+            firstId =
+              route === "backfill"
+                ? core.harness.path.catalog.counters.nextIndexId
+                : need(indexes(core)?.find(([name]) => name === "iw"))[2];
+            await c.query("BEGIN");
+            if (fault === "every invalidation missing") missing();
+            // The first index meets the key: built over it, or written under it.
+            const first =
+              fault === "first invalidation missing" || fault === "retired id reused"
+                ? missing()
+                : null;
+            if (route === "backfill") await c.query("CREATE INDEX iw ON t(k)");
+            else await c.query("INSERT INTO t VALUES (1,$1)", [value]);
+            first?.mockRestore();
+            // While the first index lives (invalid if its key is oversized), another table's
+            // logged definition lists its id, or a dropped index's, as its own valid index.
+            if (fault === "ALTER of another table lists a live id") {
+              ghost("alterTable", "u", firstId);
+              await c.query("ALTER TABLE u ADD COLUMN n INTEGER");
+              vi.restoreAllMocks();
+            }
+            if (
+              fault === "CREATE TABLE lists a live id" ||
+              fault === "CREATE TABLE lists a dropped id"
+            ) {
+              ghost(
+                "createTable",
+                "v",
+                fault === "CREATE TABLE lists a live id" ? firstId : droppedId,
+              );
+              await c.query("CREATE TABLE v(id INTEGER PRIMARY KEY)");
+              vi.restoreAllMocks();
+            }
+            if (second === "other") await c.query("CREATE INDEX other ON t(k)");
+            if (second === "reuse name") {
+              await c.query("DROP INDEX iw");
+              if (fault === "retired id reused")
+                // The allocator hands out the retired id again, live and logged alike.
+                vi.spyOn(Catalog.prototype, "change").mockImplementation(function (
+                  this: Catalog,
+                  change,
+                  version,
+                ) {
+                  const result = original.call(this, change, version);
+                  const [logged] = result.logged;
+                  if (change.kind !== "createIndex" || logged?.op !== "createIndex") return result;
+                  const reused = { ...logged, index: { ...logged.index, id: firstId } };
+                  return { catalog: this.apply(reused, version), logged: [reused], id: firstId };
+                });
+              await c.query("CREATE INDEX iw ON t(k)");
+              vi.restoreAllMocks();
+              if (fault === "every invalidation missing") missing();
+            }
+            if (alter) {
+              if (fault === "ALTER drops the invalid flag")
+                // Only the logged definition forgets the flag; the live catalog keeps it.
+                vi.spyOn(Catalog.prototype, "change").mockImplementation(function (
+                  this: Catalog,
+                  change,
+                  version,
+                ) {
+                  const result = original.call(this, change, version);
+                  return {
+                    ...result,
+                    logged: result.logged.map((entry) =>
+                      entry.op !== "alterTable"
+                        ? entry
+                        : {
+                            ...entry,
+                            table: {
+                              ...entry.table,
+                              indexes: entry.table.indexes.map((index) => {
+                                const { invalid, ...rest } = index;
+                                void invalid;
+                                return rest;
+                              }),
+                            },
+                          },
+                    ),
+                  };
+                });
+              await c.query("ALTER TABLE t ADD COLUMN n INTEGER");
+              vi.restoreAllMocks();
+              if (fault === "every invalidation missing") missing();
+            }
+            if (retire === "drop index") await c.query("DROP INDEX iw");
+            if (retire === "drop table") await c.query("DROP TABLE t");
+            await c.query("COMMIT");
+            vi.restoreAllMocks();
+            if (retire !== "drop table") {
+              expect((await c.query("SELECT id FROM t WHERE k=$1", [value])).rows()).toEqual([[1]]);
+              const live = need(indexes(core));
+              if (fault === "none") expect(live.map(([n, i]) => [n, i])).toEqual(expectedIndexes);
+              const invalid = new Set(live.filter(([, i]) => i).map(([, , id]) => id));
+              if (invalid.size === 2) replayReach.reach("two indexes invalidated in one commit");
+              if (second === "other" && live.some(([n]) => n === "iw"))
+                replayReach.reach("first index kept beside a second");
+              if (second === "reuse name" && live.some(([n, , id]) => n === "iw" && id !== firstId))
+                replayReach.reach("name reused under a new id");
+            }
+            if (recovery === "power-loss image") image = powerLossImage(core.harness.disk);
+          } finally {
+            vi.restoreAllMocks();
+            await active.close();
+            await core.close();
+          }
+          expect(core.harness.governor.usedBytes).toBe(0);
+          replayReach.reach(recovery);
+          const disk = image ?? core.harness.disk;
+          if (refusal !== null) {
+            const failure: unknown = await simCore(disk).then(
+              async (opened) => {
+                await opened.close();
+                return null;
+              },
+              (error: unknown) => error,
+            );
+            expect(failure).toBeInstanceOf(LogCorruptionError);
+            expect((failure as Error).message).toBe(refusal);
+            replayReach.reach(
+              fault === "first invalidation missing"
+                ? "only the first invalidation missing refused"
+                : fault === "every invalidation missing"
+                  ? "every invalidation missing refused"
+                  : fault === "ALTER drops the invalid flag"
+                    ? "ALTER dropping the invalid flag refused"
+                    : fault === "retired id reused"
+                      ? "retired index id reused refused"
+                      : fault === "ALTER of another table lists a live id"
+                        ? "another table's ALTER listing a live id refused"
+                        : fault === "CREATE TABLE lists a live id"
+                          ? "CREATE TABLE listing a live id refused"
+                          : "CREATE TABLE listing a dropped id refused",
+            );
+            return;
+          }
+          const recovered = await simCore(disk);
+          active = await connection(recovered);
+          try {
+            const c = active.client;
+            expect((await c.query("SELECT id FROM u")).rows()).toEqual([[7]]);
+            const after = indexes(recovered);
+            if (retire === "drop table") {
+              expect(after).toBeUndefined();
+              replayReach.reach("table dropped");
+            } else {
+              // Presence and validity of every index, as the writer left them.
+              expect(need(after).map(([n, i]) => [n, i])).toEqual(expectedIndexes);
+              expect((await c.query("SELECT id FROM t")).rows()).toEqual([[1]]);
+              expect((await c.query("SELECT id FROM t WHERE k=$1", [value])).rows()).toEqual([[1]]);
+              await c.query("INSERT INTO t (id, k) VALUES (2,'b')");
+              expect((await c.query("SELECT id FROM t WHERE k='b'")).rows()).toEqual([[2]]);
+              replayReach.reach(retire === "keep" ? "index kept" : "index dropped");
+              const invalid = need(after).filter(([, i]) => i);
+              if (invalid.length > 0) {
+                replayReach.reach(
+                  route === "backfill" ? "backfill invalidates" : "insert invalidates",
+                );
+                if (alter) replayReach.reach("unrelated ALTER keeps the invalid flag");
+                replayReach.reach("kept invalidated index recovers");
+              } else if (after?.length) replayReach.reach("short key stays valid");
+            }
+            if (oversized && retire !== "keep")
+              replayReach.reach("retired invalidated index recovers");
+          } finally {
+            await active.close();
+            await recovered.close();
+          }
+          expect(recovered.harness.governor.usedBytes).toBe(0);
+        },
+      ),
+      { seed, numRuns: 96 },
+    );
+  }, 300_000);

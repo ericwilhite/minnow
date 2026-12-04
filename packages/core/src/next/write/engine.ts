@@ -1551,9 +1551,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     );
   }
 
-  #replayInvalidIndexes = new Set<number>();
+  /**
+   * Indexes whose oversized nonunique key this body's replay met while they were still valid. The
+   * writer invalidated each of them in the same commit (transaction.ts `invalidateIndexes`), so
+   * replaying that logged invalidation discharges it. One still owed when the body ends means the
+   * log lacks it. The final catalog is no proof: the commit may have dropped the index after
+   * invalidating it, and a dropped index looks the same whether or not it was invalidated.
+   */
+  #replayInvalidationsOwed = new Set<number>();
   async #replay(replayer: Replayer, lsn: number, body: CommitFrameBody): Promise<void> {
-    this.#replayInvalidIndexes.clear();
+    this.#replayInvalidationsOwed.clear();
     const effects: Effect[] = body.effects.map((effect) => replayEffect(effect));
     if (body.request !== null) effects.push({ kind: "request" });
     const decisions = replayer.next(lsn, effects);
@@ -1663,9 +1670,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           break;
       }
     }
-    for (const id of this.#replayInvalidIndexes)
-      if (this.#catalog.index(id)?.invalid !== true)
-        throw new LogCorruptionError("Oversized nonunique key lacks logged invalidation");
+    if (this.#replayInvalidationsOwed.size > 0)
+      throw new LogCorruptionError("Oversized nonunique key lacks logged invalidation");
     // As at commit: a staged commit's live tail freezes, so its fold can run once replay ends.
     for (const tableId of published ?? []) {
       const state = this.#tables.get(tableId);
@@ -1688,11 +1694,29 @@ export class WritePathImpl implements WritePath, EngineHooks {
   async #replayCatalog(effect: BodyEffect, lsn: number): Promise<void> {
     const change = decodeCatalogEffect(effect);
     if (change === null) return;
+    // The two facts `#replayInvalidationsOwed` rests on, checked as each change applies. An index
+    // id is never reused (catalog.ts counters), so a discharge names one index's lifetime; and an
+    // invalid index stays invalid until it is dropped (no writer path rebuilds under the same id),
+    // so a later definition cannot undo the invalidation a discharge counted.
+    if (change.op === "createIndex" && change.index.id < this.#catalog.counters.nextIndexId)
+      throw new LogCorruptionError("A logged index reuses a retired index id");
+    if (change.op === "alterTable" || change.op === "createTable") {
+      const prior = this.#catalog.table(change.table.id);
+      for (const index of change.table.indexes) {
+        const old = prior?.indexes.find((candidate) => candidate.id === index.id);
+        // A table definition names its own indexes or fresh ones, never another's or a retired id.
+        if (old === undefined && index.id < this.#catalog.counters.nextIndexId)
+          throw new LogCorruptionError("A logged index reuses a retired index id");
+        if (index.invalid !== true && old?.invalid === true)
+          throw new LogCorruptionError("A logged ALTER presents an invalid index as valid");
+      }
+    }
     const catalog = this.#catalog.apply(change, change.version);
     this.#replayColumns?.synchronize(catalog);
     this.#version = Math.max(this.#version, change.version);
     this.#catalog = catalog;
     this.#catalogHistory.push({ lsn, catalog });
+    if (change.op === "invalidateIndex") this.#replayInvalidationsOwed.delete(change.indexId);
     if (change.op === "createTable") {
       this.createTableState(change.table, change.table.id);
       const state = this.#tables.get(change.table.id);
@@ -1997,7 +2021,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (indexLimitViolation(index, def, vectors, rows, 0, rowIds.length) !== null) {
           if (index.unique)
             throw new LogCorruptionError("Logged unique key exceeds its catalog limit");
-          this.#replayInvalidIndexes.add(index.id);
+          this.#replayInvalidationsOwed.add(index.id);
           continue;
         }
         const delta = memtable.deltas.get(index.id);
