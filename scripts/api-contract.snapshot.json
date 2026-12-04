@@ -2395,7 +2395,7 @@
               "name": "TableSource",
               "kind": "type",
               "declarations": [
-                "export interface TableSource {\n    table: string;\n    alias: string;\n    derived?: CompiledQuery;\n    union?: {\n        blocks: CompiledQuery[];\n        ops: SetOperator[];\n    };\n    recursive?: RecursiveCte;\n    windowed?: {\n        block: CompiledQuery;\n        windows: WindowSpec[];\n    };\n    columnAliases?: string[];\n    lateral?: true;\n}"
+                "export interface TableSource {\n    table: string;\n    alias: string;\n    noFrom?: true;\n    workTable?: true;\n    derived?: CompiledQuery;\n    union?: {\n        blocks: CompiledQuery[];\n        ops: SetOperator[];\n        values?: true;\n    };\n    recursive?: RecursiveCte;\n    windowed?: {\n        block: CompiledQuery;\n        windows: WindowSpec[];\n    };\n    columnAliases?: string[];\n    lateral?: true;\n}"
               ]
             },
             {

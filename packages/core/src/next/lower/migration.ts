@@ -10,6 +10,7 @@ import {
   currentInput,
   defaultSqlOf,
   missingValue,
+  schemaName,
   tableInput,
   validateRules,
 } from "./ddl.js";
@@ -134,6 +135,7 @@ export function lowerMigrationStep(
   if (step.kind === "alter-foreign-keys") {
     const foreignKeys: Array<TableInput["foreignKeys"][number]> = [];
     for (const key of step.foreignKeys) {
+      schemaName(key.name);
       const previous = table.foreignKeys.find((old) => old.name === key.name);
       if (key.enforced && !previous)
         throw unsupported("alterTable", "adding an enforced foreign key during migration");
@@ -163,6 +165,7 @@ export function lowerMigrationStep(
   }
   const position = columns.findIndex((column) => column.name === step.columnName);
   if (step.kind === "add-column") {
+    schemaName(step.columnName);
     if (step.definition.generatedSpec)
       throw unsupported("alterTable", "adding a stored generated column requires a rewrite");
     const declaration = front(step.columnName, step.definition);

@@ -1,4 +1,5 @@
 /** Full-text lowering: row-local MATCH and unfiltered snapshot-corpus BM25. */
+import { mint } from "../../engine/minted-names.js";
 import type { Expression } from "../../plan/model.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import type { Typed } from "./coerce.js";
@@ -48,7 +49,7 @@ export class FullTextScope {
       columns = [
         ...columns,
         ...this.calls.map((): RelColumn => ({
-          name: "(bm25)",
+          name: mint("bm25"),
           type: { kind: "float64" },
           nullable: true,
           big: false,

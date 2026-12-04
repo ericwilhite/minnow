@@ -14,7 +14,7 @@ import {
   clonePlanTree,
   clonePlanRoot,
   declaredTypesActive,
-  DUAL_TABLE,
+  isNoFromSource,
   expressionAliases,
   forEachBlockExpression,
   forEachNestedBlock,
@@ -43,6 +43,7 @@ import {
   datetimeTypeKind,
   integerQuotient,
 } from "./query.js";
+import { isMinted, mint } from "./minted-names.js";
 import {
   computedNumber,
   concatenatedSqlValue,
@@ -297,7 +298,7 @@ function decorrelateLateralSources(block: CompiledQuery): void {
     const wrapper = transparentProjectionSource(derived);
     const inner = wrapper?.inner ?? derived;
     const keys = extractCorrelation(inner, available, "LATERAL", true);
-    const keyAliases = keys.map((_, index) => `\u0000lateral_key_${String(index + 1)}`);
+    const keyAliases = keys.map((_, index) => mint("lateral key", index + 1));
     const grouped = inner.groupBy.length > 0;
     const globalAggregate =
       !grouped &&
@@ -358,7 +359,7 @@ function decorrelateLateralSources(block: CompiledQuery): void {
       const replacements = new Map<string, Expression>();
       const visible = new Set(derived.select.map((item) => item.alias));
       for (const item of inner.select) {
-        if (item.alias.startsWith("\u0000") || !visible.has(item.alias)) continue;
+        if (isMinted(item.alias) || !visible.has(item.alias)) continue;
         const empty = emptyScalarExpression(clonePlanTree(item.expression));
         if (empty.kind === "literal" && empty.value === null) continue;
         replacements.set(`${join.alias}.${item.alias}`, {
@@ -443,13 +444,13 @@ function rankLateralRows(
     ) {
       return order.expression.reference;
     }
-    const alias = `\u0000lateral_order_${String(sequence)}_${String(index + 1)}`;
+    const alias = mint("lateral order", sequence, index + 1);
     inner.select.push({ expression: clonePlanTree(order.expression), alias });
     return alias;
   });
   const windows = [
     {
-      alias: `\u0000lateral_row_${String(sequence)}`,
+      alias: mint("lateral row", sequence),
       name: inner.limitWithTies === true ? ("RANK" as const) : ("ROW_NUMBER" as const),
       partitionAliases: [...keyAliases],
       orderAliases: inner.orderBy.map((order, index) => ({
@@ -462,7 +463,7 @@ function rankLateralRows(
   const { limit, limitParameter, offset, offsetParameter, limitWithTies, ...rows } = inner;
   void limitWithTies;
   rows.orderBy = [];
-  const rankedAlias = `\u0000lateral_ranked_${String(sequence)}`;
+  const rankedAlias = mint("lateral ranked", sequence);
   const rowNumber: Expression = {
     kind: "column",
     reference: `${rankedAlias}.${windows[0]?.alias ?? ""}`,
@@ -1074,8 +1075,8 @@ interface CorrelationKey {
 }
 
 const comparisonOperators = new Set(["=", "!=", "<>", ">", ">=", "<", "<="]);
-const correlationKeyAlias = (index: number): string => `\0correlation_key_${String(index)}`;
-const correlationProbeAlias = (index: number): string => `\0correlation_probe_${String(index)}`;
+const correlationKeyAlias = (index: number): string => mint("correlation key", index);
+const correlationProbeAlias = (index: number): string => mint("correlation probe", index);
 /** `alias.<key i>` for each entry: the correlation-key columns a derived block selects. */
 const correlationKeyColumns = (alias: string, entries: readonly unknown[]): Expression[] =>
   entries.map((_, index): Expression => ({
@@ -1088,15 +1089,15 @@ const correlationProbeColumns = (alias: string, entries: readonly unknown[]): Ex
     kind: "column",
     reference: `${alias}.${correlationProbeAlias(index)}`,
   }));
-const correlationInputAlias = (index: number): string => `\0correlation_input_${String(index)}`;
-const correlationOrderAlias = (index: number): string => `\0correlation_order_${String(index)}`;
-const correlationValueAlias = "\0correlation_value";
-const correlationMarkerAlias = "\0correlation_match";
-const correlationRowNumberAlias = "\0correlation_row_number";
-const correlationCountAlias = "\0correlation_count";
-const correlationNonNullCountAlias = "\0correlation_non_null_count";
-const correlationDecisionCountAlias = "\0correlation_decision_count";
-const correlationTruthCountAlias = "\0correlation_truth_count";
+const correlationInputAlias = (index: number): string => mint("correlation input", index);
+const correlationOrderAlias = (index: number): string => mint("correlation order", index);
+const correlationValueAlias = (): string => mint("correlation value");
+const correlationMarkerAlias = (): string => mint("correlation match");
+const correlationRowNumberAlias = (): string => mint("correlation row number");
+const correlationCountAlias = (): string => mint("correlation count");
+const correlationNonNullCountAlias = (): string => mint("correlation non-null count");
+const correlationDecisionCountAlias = (): string => mint("correlation decision count");
+const correlationTruthCountAlias = (): string => mint("correlation truth count");
 
 function decorrelateBlock(block: CompiledQuery, nextAlias: NextAlias): void {
   const scope = new Set([block.base.alias, ...block.joins.map((join) => join.alias)]);
@@ -1249,7 +1250,7 @@ function correlationAliasFactory(scope: Set<string>, resolvedNames: boolean): Ne
     () => {
       for (;;) {
         sequence += 1;
-        const alias = `corr_${String(sequence)}`;
+        const alias = mint("correlation alias", sequence);
         if (!scope.has(alias)) {
           scope.add(alias);
           return alias;
@@ -1368,7 +1369,7 @@ function decorrelatePredicate(
           expression: key.inner,
           alias: correlationKeyAlias(index),
         })),
-        { expression: item.expression, alias: correlationValueAlias },
+        { expression: item.expression, alias: correlationValueAlias() },
       ],
       predicates: inner.predicates,
       groupBy: [...keys.map((key) => key.inner), item.expression],
@@ -1381,7 +1382,7 @@ function decorrelatePredicate(
         derived,
         [
           ...correlationKeyColumns(alias, keys),
-          { kind: "column", reference: `${alias}.${correlationValueAlias}` },
+          { kind: "column", reference: `${alias}.${correlationValueAlias()}` },
         ],
         [...keys.map((key) => key.outer), predicate.left],
         [...keys.map((key) => key.operator), "="],
@@ -1394,7 +1395,7 @@ function decorrelatePredicate(
     return {
       left: predicate.left,
       operator: "=",
-      right: { kind: "column", reference: `${alias}.${correlationValueAlias}` },
+      right: { kind: "column", reference: `${alias}.${correlationValueAlias()}` },
     };
   }
   // outer comparison ANY / ALL (correlated subquery). At top-level WHERE, ANY is existence of a
@@ -1420,7 +1421,7 @@ function decorrelatePredicate(
           expression: key.inner,
           alias: correlationKeyAlias(index),
         })),
-        { expression: item.expression, alias: correlationValueAlias },
+        { expression: item.expression, alias: correlationValueAlias() },
       ],
       predicates: inner.predicates,
       groupBy: [...keys.map((key) => key.inner), item.expression],
@@ -1436,7 +1437,7 @@ function decorrelatePredicate(
     );
     const value: Expression = {
       kind: "column",
-      reference: `${alias}.${correlationValueAlias}`,
+      reference: `${alias}.${correlationValueAlias()}`,
     };
     const comparison: Expression = {
       kind: "condition",
@@ -1512,7 +1513,7 @@ function notInValuesBlock(
         expression: clonePlanTree(key.inner),
         alias: correlationKeyAlias(index),
       })),
-      { expression: clonePlanTree(item), alias: correlationValueAlias },
+      { expression: clonePlanTree(item), alias: correlationValueAlias() },
     ],
     predicates: clonePlanTree(inner.predicates),
     groupBy: [...keys.map((key) => clonePlanTree(key.inner)), clonePlanTree(item)],
@@ -1529,11 +1530,11 @@ function notInValuesBlock(
 function notInHolds(flagsAlias: string, probe: Expression): Predicate {
   const total: Expression = {
     kind: "column",
-    reference: `${flagsAlias}.${correlationCountAlias}`,
+    reference: `${flagsAlias}.${correlationCountAlias()}`,
   };
   const nonNull: Expression = {
     kind: "column",
-    reference: `${flagsAlias}.${correlationNonNullCountAlias}`,
+    reference: `${flagsAlias}.${correlationNonNullCountAlias()}`,
   };
   return {
     left: {
@@ -1594,7 +1595,7 @@ function decorrelateNotIn(
     left: tuple([...keys.map((key) => clonePlanTree(key.outer)), clonePlanTree(probe)]),
     right: tuple([
       ...correlationKeyColumns(valuesAlias, keys),
-      { kind: "column", reference: `${valuesAlias}.${correlationValueAlias}` },
+      { kind: "column", reference: `${valuesAlias}.${correlationValueAlias()}` },
     ]),
   });
 
@@ -1610,11 +1611,11 @@ function decorrelateNotIn(
       })),
       {
         expression: { kind: "call", name: "COUNT", arguments: [{ kind: "wildcard" }] },
-        alias: correlationCountAlias,
+        alias: correlationCountAlias(),
       },
       {
         expression: { kind: "call", name: "COUNT", arguments: [clonePlanTree(item)] },
-        alias: correlationNonNullCountAlias,
+        alias: correlationNonNullCountAlias(),
       },
     ],
     predicates: clonePlanTree(inner.predicates),
@@ -1646,7 +1647,7 @@ function decorrelateRangeNotIn(
     values,
     [
       ...correlationKeyColumns(valuesAlias, keys),
-      { kind: "column", reference: `${valuesAlias}.${correlationValueAlias}` },
+      { kind: "column", reference: `${valuesAlias}.${correlationValueAlias()}` },
     ],
     [...keys.map((key) => clonePlanTree(key.outer)), clonePlanTree(probe)],
     [...keys.map((key) => key.operator), "="],
@@ -1666,7 +1667,7 @@ function decorrelateRangeNotIn(
         expression: key.inner,
         alias: correlationKeyAlias(index),
       })),
-      { expression: item, alias: correlationValueAlias },
+      { expression: item, alias: correlationValueAlias() },
     ],
     predicates: inner.predicates,
     groupBy: [],
@@ -1693,15 +1694,17 @@ function decorrelateRangeNotIn(
       })),
       {
         expression: { kind: "call", name: "COUNT", arguments: [{ kind: "wildcard" }] },
-        alias: correlationCountAlias,
+        alias: correlationCountAlias(),
       },
       {
         expression: {
           kind: "call",
           name: "COUNT",
-          arguments: [{ kind: "column", reference: `${innerRowsAlias}.${correlationValueAlias}` }],
+          arguments: [
+            { kind: "column", reference: `${innerRowsAlias}.${correlationValueAlias()}` },
+          ],
         },
-        alias: correlationNonNullCountAlias,
+        alias: correlationNonNullCountAlias(),
       },
     ],
     predicates: [],
@@ -1761,8 +1764,8 @@ function decorrelateQuantifiedExpression(
         expression: key.inner,
         alias: correlationKeyAlias(index),
       })),
-      { expression: item.expression, alias: correlationValueAlias },
-      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias },
+      { expression: item.expression, alias: correlationValueAlias() },
+      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
     ],
     predicates: inner.predicates,
     groupBy: [],
@@ -1782,7 +1785,7 @@ function decorrelateQuantifiedExpression(
     kind: "condition",
     operator: quantified.comparison,
     left: probeReferences[keys.length] ?? { kind: "literal", value: null },
-    right: { kind: "column", reference: `${innerRowsAlias}.${correlationValueAlias}` },
+    right: { kind: "column", reference: `${innerRowsAlias}.${correlationValueAlias()}` },
   };
   const decisiveComparison: Expression =
     quantified.quantifier === "any"
@@ -1806,17 +1809,19 @@ function decorrelateQuantifiedExpression(
         expression: {
           kind: "call",
           name: "COUNT",
-          arguments: [{ kind: "column", reference: `${innerRowsAlias}.${correlationMarkerAlias}` }],
+          arguments: [
+            { kind: "column", reference: `${innerRowsAlias}.${correlationMarkerAlias()}` },
+          ],
         },
-        alias: correlationCountAlias,
+        alias: correlationCountAlias(),
       },
       {
         expression: { kind: "call", name: "COUNT", arguments: [comparison] },
-        alias: correlationDecisionCountAlias,
+        alias: correlationDecisionCountAlias(),
       },
       {
         expression: { kind: "call", name: "COUNT", arguments: [truthMarker] },
-        alias: correlationTruthCountAlias,
+        alias: correlationTruthCountAlias(),
       },
     ],
     predicates: [],
@@ -1829,15 +1834,15 @@ function decorrelateQuantifiedExpression(
 
   const total: Expression = {
     kind: "column",
-    reference: `${flagsAlias}.${correlationCountAlias}`,
+    reference: `${flagsAlias}.${correlationCountAlias()}`,
   };
   const decisions: Expression = {
     kind: "column",
-    reference: `${flagsAlias}.${correlationDecisionCountAlias}`,
+    reference: `${flagsAlias}.${correlationDecisionCountAlias()}`,
   };
   const truths: Expression = {
     kind: "column",
-    reference: `${flagsAlias}.${correlationTruthCountAlias}`,
+    reference: `${flagsAlias}.${correlationTruthCountAlias()}`,
   };
   const defaultValue = quantified.quantifier === "all";
   return {
@@ -1942,7 +1947,7 @@ function decorrelateScalarSubquery(
         expression: key.inner,
         alias: correlationKeyAlias(index),
       })),
-      { expression: item.expression, alias: correlationValueAlias },
+      { expression: item.expression, alias: correlationValueAlias() },
     ],
     // The join back is on the keys, so an outer conjunct that decides a key value decides the
     // same rows here: `c.id = ?` outside becomes `o.customer_id = ?` inside, and the inner scan
@@ -1965,7 +1970,7 @@ function decorrelateScalarSubquery(
   pushCorrelationJoin(block, alias, derived, keys, "left");
   let value: Expression = {
     kind: "column",
-    reference: `${alias}.${correlationValueAlias}`,
+    reference: `${alias}.${correlationValueAlias()}`,
   };
   if (item.expression.name === "COUNT") {
     // COUNT over an empty group is 0, but the unmatched left-join side is NULL.
@@ -1978,7 +1983,7 @@ function decorrelateScalarSubquery(
 function scalarPassthrough(inner: CompiledQuery): Expression | undefined {
   const item = inner.select[0];
   if (
-    inner.base.table !== DUAL_TABLE ||
+    !isNoFromSource(inner.base) ||
     inner.base.derived !== undefined ||
     inner.joins.length > 0 ||
     inner.select.length !== 1 ||
@@ -2247,7 +2252,7 @@ function decorrelateGeneralScalar(
     : {
         kind: "call" as const,
         name: "MINNOW_SINGLE_VALUE" as const,
-        arguments: [project(shape.expression, correlationValueAlias)],
+        arguments: [project(shape.expression, correlationValueAlias())],
       };
 
   const innerRowsAlias = nextAlias();
@@ -2319,7 +2324,7 @@ function decorrelateGeneralScalar(
         block: matched,
         windows: [
           {
-            alias: correlationRowNumberAlias,
+            alias: correlationRowNumberAlias(),
             name: rows.limitWithTies === true ? ("RANK" as const) : ("ROW_NUMBER" as const),
             partitionAliases: outerExpressions.map((_, index) => correlationKeyAlias(index)),
             orderAliases: rows.orderBy.map((order, index) => ({
@@ -2333,7 +2338,7 @@ function decorrelateGeneralScalar(
     };
     const rowNumber: Expression = {
       kind: "column",
-      reference: `${rankedAlias}.${correlationRowNumberAlias}`,
+      reference: `${rankedAlias}.${correlationRowNumberAlias()}`,
     };
     const offset: Expression =
       rows.offsetParameter === undefined
@@ -2401,8 +2406,8 @@ function decorrelateGeneralScalar(
         expression,
         alias: correlationKeyAlias(index),
       })),
-      { expression: valueExpression, alias: correlationValueAlias },
-      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias },
+      { expression: valueExpression, alias: correlationValueAlias() },
+      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
     ],
     predicates: [],
     groupBy: finalProbeReferences,
@@ -2419,7 +2424,7 @@ function decorrelateGeneralScalar(
   pushNullSafeProbeJoin(block, resultAlias, aggregate, outerExpressions);
   const marker: Expression = {
     kind: "column",
-    reference: `${resultAlias}.${correlationMarkerAlias}`,
+    reference: `${resultAlias}.${correlationMarkerAlias()}`,
   };
   const result: Expression = {
     kind: "case",
@@ -2438,7 +2443,7 @@ function decorrelateGeneralScalar(
     ],
     otherwise: {
       kind: "column",
-      reference: `${resultAlias}.${correlationValueAlias}`,
+      reference: `${resultAlias}.${correlationValueAlias()}`,
     },
   };
   // A LIMIT 0 or a positive OFFSET leaves the aggregate's one row out: the subquery is empty,
@@ -2521,7 +2526,7 @@ function decorrelateNonEqualityScalar(
       })),
       {
         expression: argument.kind === "wildcard" ? { kind: "literal", value: 1 } : argument,
-        alias: correlationValueAlias,
+        alias: correlationValueAlias(),
       },
     ],
     predicates: inner.predicates,
@@ -2531,7 +2536,7 @@ function decorrelateNonEqualityScalar(
   };
   const joinedAggregate: Extract<Expression, { kind: "call" }> = {
     ...aggregate,
-    arguments: [{ kind: "column", reference: `${innerRowsAlias}.${correlationValueAlias}` }],
+    arguments: [{ kind: "column", reference: `${innerRowsAlias}.${correlationValueAlias()}` }],
   };
   copyJsonCall(aggregate, joinedAggregate);
   const probeReferences = correlationProbeColumns(probesAlias, keys);
@@ -2552,7 +2557,7 @@ function decorrelateNonEqualityScalar(
         expression,
         alias: correlationKeyAlias(index),
       })),
-      { expression: joinedAggregate, alias: correlationValueAlias },
+      { expression: joinedAggregate, alias: correlationValueAlias() },
     ],
     predicates: [],
     groupBy: probeReferences,
@@ -2570,7 +2575,7 @@ function decorrelateNonEqualityScalar(
 
   let value: Expression = {
     kind: "column",
-    reference: `${aggregateAlias}.${correlationValueAlias}`,
+    reference: `${aggregateAlias}.${correlationValueAlias()}`,
   };
   if (aggregate.name === "COUNT") {
     value = { kind: "call", name: "COALESCE", arguments: [value, { kind: "literal", value: 0 }] };
@@ -2604,7 +2609,7 @@ function decorrelateExistsExpression(
           expression: key.inner,
           alias: correlationKeyAlias(index),
         })),
-        { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias },
+        { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
       ],
       predicates: inner.predicates,
       // EXISTS only needs one flag per correlation tuple. This is the direct equality-key path
@@ -2617,7 +2622,7 @@ function decorrelateExistsExpression(
     return {
       kind: "condition",
       operator: exists.negated ? "IS NULL" : "IS NOT NULL",
-      left: { kind: "column", reference: `${flagsAlias}.${correlationMarkerAlias}` },
+      left: { kind: "column", reference: `${flagsAlias}.${correlationMarkerAlias()}` },
       right: { kind: "literal", value: null },
     };
   }
@@ -2655,7 +2660,7 @@ function decorrelateExistsExpression(
         expression,
         alias: correlationKeyAlias(index),
       })),
-      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias },
+      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
     ],
     predicates: [],
     groupBy: probeReferences,
@@ -2673,7 +2678,7 @@ function decorrelateExistsExpression(
   return {
     kind: "condition",
     operator: exists.negated ? "IS NULL" : "IS NOT NULL",
-    left: { kind: "column", reference: `${flagsAlias}.${correlationMarkerAlias}` },
+    left: { kind: "column", reference: `${flagsAlias}.${correlationMarkerAlias()}` },
     right: { kind: "literal", value: null },
   };
 }
@@ -2716,7 +2721,7 @@ function decorrelateExistsWithProbes(
         expression,
         alias: correlationKeyAlias(index),
       })),
-      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias },
+      { expression: { kind: "literal", value: 1 }, alias: correlationMarkerAlias() },
     ],
     predicates: inner.predicates,
     groupBy: probeReferences,
@@ -2752,7 +2757,7 @@ function decorrelateExistsWithProbes(
   return {
     kind: "condition",
     operator: exists.negated ? "IS NULL" : "IS NOT NULL",
-    left: { kind: "column", reference: `${flagsAlias}.${correlationMarkerAlias}` },
+    left: { kind: "column", reference: `${flagsAlias}.${correlationMarkerAlias()}` },
     right: { kind: "literal", value: null },
   };
 }
@@ -3310,7 +3315,7 @@ function rewriteUncorrelatedIn(
     sql: "(in subquery values)",
     base: { table: valuesAlias, alias: valuesAlias, derived: inner },
     joins: [],
-    select: [{ expression: value, alias: correlationValueAlias }],
+    select: [{ expression: value, alias: correlationValueAlias() }],
     predicates: [],
     groupBy: [clonePlanTree(value)],
     having: [],
@@ -3322,7 +3327,7 @@ function rewriteUncorrelatedIn(
     derived,
     kind: "inner",
     left: clonePlanTree(predicate.left),
-    right: { kind: "column", reference: `${alias}.${correlationValueAlias}` },
+    right: { kind: "column", reference: `${alias}.${correlationValueAlias()}` },
   });
   return "consumed";
 }

@@ -1,4 +1,5 @@
 /** Snapshot RETURNING parameters with mutation input, so writer phases need no producer bindings. */
+import { mint } from "../../engine/minted-names.js";
 import type { ScalarExpr, Rel } from "../ir/ir.js";
 import type { LoweredWrite } from "./modify.js";
 import type { PlanBuilder } from "./plan.js";
@@ -86,7 +87,7 @@ export function snapshotReturningParameters(
     output: [
       ...rel.input.output,
       ...parameters.map((expr, index) => ({
-        name: `(returning parameter ${String(index)})`,
+        name: mint("returning parameter", index),
         type: expr.type,
         nullable: true,
       })),

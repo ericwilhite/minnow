@@ -1,10 +1,5 @@
 /** PostgreSQL LockClauseStrength, shared by parsing, catalog expansion and lowering. */
-import {
-  DUAL_TABLE,
-  type CompiledQuery,
-  type RowLocking,
-  type TableSource,
-} from "../plan/model.js";
+import type { CompiledQuery, RowLocking, TableSource } from "../plan/model.js";
 
 const ORDER: readonly RowLocking[] = ["KEY SHARE", "SHARE", "NO KEY UPDATE", "UPDATE"];
 
@@ -23,16 +18,19 @@ export function strongestRowLock(locks: Iterable<RowLocking | undefined>): RowLo
 export function sourceLocksRelation(
   source: TableSource,
   cteReferences: WeakSet<CompiledQuery>,
+  isNoFrom: (source: TableSource) => boolean,
 ): boolean {
   const block = (query: CompiledQuery): boolean =>
-    [query.base, ...query.joins].some((inner) => sourceLocksRelation(inner, cteReferences));
+    [query.base, ...query.joins].some((inner) =>
+      sourceLocksRelation(inner, cteReferences, isNoFrom),
+    );
   if (source.recursive !== undefined) return false;
   if (source.derived !== undefined)
     return !cteReferences.has(source.derived) && block(source.derived);
   if (source.union !== undefined) return source.union.blocks.some(block);
   if (source.windowed !== undefined) return block(source.windowed.block);
   // A view is also a relation: PostgreSQL refuses its outer lock even for a constant view.
-  return source.table !== DUAL_TABLE;
+  return !isNoFrom(source);
 }
 
 /** Include refcounted CTE bodies even when their referrers produce no execution rows.

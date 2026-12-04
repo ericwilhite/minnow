@@ -379,6 +379,9 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
           typeof entry.alias === "string" &&
           !entry.derived &&
           !entry.recursive &&
+          !entry.windowed &&
+          !entry.workTable &&
+          !entry.noFrom &&
           !entry.union
         ) {
           const view = context.catalog.views.find((view) => view.name === entry.table);
@@ -487,7 +490,8 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         }
       }
       const outputs = block.columns.map((column) => ({
-        name: column.name,
+        // The label, as PostgreSQL names a view's columns: never a repeated name's numbered alias.
+        name: column.label ?? column.name,
         type: column.type,
         declared: descriptorOf(column.type),
         nullable: column.nullable,
@@ -574,7 +578,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       const plan = planning(placeholderCount(statement.query), context, text);
       const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
       const columns = block.columns.map((column) => ({
-        name: column.name,
+        name: column.label ?? column.name,
         type: column.type,
         declared: descriptorOf(column.type),
         nullable: true,

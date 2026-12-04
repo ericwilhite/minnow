@@ -1,4 +1,5 @@
 import { installWindowInputs } from "./window-inputs.js";
+import { mint } from "../../engine/minted-names.js";
 import { identifierSource, rememberIdentifierSource } from "../../engine/identifier-sources.js";
 import { bindViewSources, viewSources } from "./view-sources.js";
 import { rememberRowField } from "../../engine/json-call-sources.js";
@@ -193,9 +194,9 @@ function prepareTypedQuery(parsed: CompiledQuery, catalog: CatalogView): Compile
         // projection pruning look like a schema-width change to the shared front end.
         body = bindPendingSelectShapes(body, columnsOf);
         const wrapper = parseQuery("SELECT 1");
-        const alias = "__view_source";
+        const alias = mint("view source");
         wrapper.base = {
-          table: "(bound view)",
+          table: mint("bound view"),
           alias,
           derived: body,
         };

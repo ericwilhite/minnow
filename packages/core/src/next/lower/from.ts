@@ -1,4 +1,5 @@
 import { rememberRowOutputName } from "../../engine/json-call-sources.js";
+import { isMinted, mint } from "../../engine/minted-names.js";
 import { chargeExactBytes } from "../../engine/copy-meter.js";
 import { viewSources } from "./view-sources.js";
 /**
@@ -41,7 +42,6 @@ import type { TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
-import { DUAL_TABLE } from "../../engine/query.js";
 import type { CompiledQuery, Expression, JoinPlan, TableSource } from "../../plan/model.js";
 import { isCrossJoinPlan } from "../../plan/model.js";
 import { accessPath, selectivityOf } from "./access-path.js";
@@ -170,7 +170,6 @@ function conjunctsOf(typed: Typed): Typed[] {
   return typed.expr.args.map((arg) => ({ expr: arg, nullable: typed.nullable, big: false }));
 }
 
-const HIDDEN = "\u0000";
 /** A lowered relation as a FROM entry (derived tables, set operations, recursion, windows). */
 function relationEntry(
   source: number,
@@ -203,10 +202,10 @@ function relationEntry(
     nullSupplied,
     resolve: (name) => field(columns.findIndex((candidate) => candidate.name === name)),
     field: (ordinal) => {
-      visible ??= columns.flatMap((c, i) => (c.name.startsWith(HIDDEN) ? [] : [i]));
+      visible ??= columns.flatMap((c, i) => (isMinted(c.name) ? [] : [i]));
       return field(visible[ordinal] ?? -1);
     },
-    names: () => columns.map((col) => col.name).filter((name) => !name.startsWith(HIDDEN)),
+    names: () => columns.map((col) => col.name).filter((name) => !isMinted(name)),
     build: (pushed) => {
       const predicate = andOf(pushed);
       const rel: Rel =
@@ -260,7 +259,7 @@ function tableEntry(
       };
     },
     field: (ordinal) => {
-      const def = (fields ??= table.columns.filter((c) => !c.name.startsWith(HIDDEN)))[ordinal];
+      const def = (fields ??= table.columns.filter((c) => !isMinted(c.name)))[ordinal];
       if (def !== undefined) builder.depend(table, def.id);
       return def === undefined
         ? undefined
@@ -377,8 +376,9 @@ export function lowerFrom(
       return derived(lowerRecursive(source.recursive, builder, lowerInner));
     if (source.windowed !== undefined)
       return derived(lowerWindowed(source.windowed, builder, lowerInner, options.outer));
-    const work = builder.workTables.get(source.table);
-    if (work !== undefined)
+    if (source.workTable) {
+      const work = builder.workTables.get(source.table);
+      if (!work) throw new PlanningError("unbound recursive work table", "XX000");
       return derived({
         rel: {
           op: "workTableScan",
@@ -388,7 +388,8 @@ export function lowerFrom(
         },
         columns: work.columns,
       });
-    if (source.table === DUAL_TABLE)
+    }
+    if (source.noFrom === true)
       return derived({
         rel: { op: "values", id: builder.id(), rows: [[]], output: [] },
         columns: [],
@@ -420,7 +421,7 @@ export function lowerFrom(
       entries.flatMap((entry) =>
         entry
           .names()
-          .filter((name) => !name.startsWith(HIDDEN))
+          .filter((name) => !isMinted(name))
           .map((name) => {
             const found = entry.resolve(name);
             if (!found) throw new PlanningError("FTS source column vanished", "XX000");
@@ -551,13 +552,13 @@ export function lowerFrom(
     const result: RelColumn =
       request.kind === "scalar"
         ? {
-            name: "(subquery)",
+            name: mint("subquery"),
             type: innerColumn?.type ?? { kind: "text" },
             nullable: true,
             big: innerColumn?.big ?? false,
           }
         : {
-            name: "(subquery)",
+            name: mint("subquery"),
             type: { kind: "bool" },
             nullable: request.kind !== "exists",
             big: false,
@@ -577,7 +578,7 @@ export function lowerFrom(
           id: builder.id(),
           input: innerRel,
           exprs: [boolLiteral(true)],
-          output: [{ name: "(exists row)", type: { kind: "bool" }, nullable: false }],
+          output: [{ name: mint("exists row"), type: { kind: "bool" }, nullable: false }],
         }
       : innerRel;
     attachments.push({
@@ -714,7 +715,7 @@ export function lowerFrom(
     const build = inner.build(pushed);
     const id = builder.source();
     const result: RelColumn = {
-      name: "(mark)",
+      name: mint("mark"),
       type: { kind: "bool" },
       nullable: true,
       big: false,
@@ -890,7 +891,7 @@ export function lowerFrom(
         if (!rowMarkers.has(entry.source)) return unit;
         const columns: RelColumn[] = [
           ...unit.columns,
-          { name: "\0row-presence", type: { kind: "bool" }, nullable: false, big: false },
+          { name: mint("row presence"), type: { kind: "bool" }, nullable: false, big: false },
         ];
         return {
           ...unit,
@@ -1474,7 +1475,7 @@ export function lowerSetOperation(
   );
   // VALUES (…), (…) is a UNION ALL of one-row members to the front end; PostgreSQL's messages
   // name it VALUES. A set operation's name drops ALL ("UNION types integer and boolean …").
-  const values = union.blocks.every((block) => block.sql === "(values)");
+  const values = union.values === true;
   if (first === undefined) throw new PlanningError("empty set operation", "XX000");
   let acc: LoweredRel = first;
   for (const [index, next] of rest.entries()) {

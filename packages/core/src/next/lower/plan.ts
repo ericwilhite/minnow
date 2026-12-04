@@ -4,6 +4,7 @@ import type { RowLocking, CompiledQuery } from "../../plan/model.js";
  * relations with their result-descriptor columns, the lazily-collected `TableRead`, scopes over
  * relations, and column remapping for expressions typed against a virtual layout (lower/from.ts).
  */
+import { mint } from "../../engine/minted-names.js";
 import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, Rel, ScalarExpr } from "../ir/ir.js";
@@ -274,7 +275,7 @@ export class TableRead {
     });
     if (locator)
       columns.push({
-        name: "(locator)",
+        name: mint("locator"),
         type: { kind: "locator", tableId: this.table.id },
         nullable: false,
       });

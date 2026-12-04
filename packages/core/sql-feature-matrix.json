@@ -919,6 +919,13 @@
       "notes": "Double-quoted identifiers are never keywords and keep their exact spelling."
     },
     {
+      "id": "identifier.unicode-escape",
+      "status": "unsupported",
+      "example": "SELECT U&\"region\" FROM rows",
+      "error": "Unsupported SQL character: &",
+      "notes": "Unicode-escape identifiers (U&\"…\", with or without UESCAPE) are refused. Write the character itself inside an ordinary double-quoted identifier instead."
+    },
+    {
       "id": "order-by.nulls",
       "status": "supported",
       "example": "SELECT region, amount FROM rows ORDER BY region NULLS LAST, amount",

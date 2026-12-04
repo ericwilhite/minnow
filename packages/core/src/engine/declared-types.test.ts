@@ -38,6 +38,13 @@ function castTarget(sql: string): Extract<Expression, { kind: "literal" }> {
 }
 
 describe("declared numeric type names for lowering", () => {
+  it("keeps native relation markers out of 0.x plans", () => {
+    const values = compileQuery("VALUES (1), (2)").base.union;
+    expect(values).toBeDefined();
+    expect(values).not.toHaveProperty("values");
+    expect(compileQuery("SELECT 1").base).not.toHaveProperty("noFrom");
+  });
+
   it("records PostgreSQL's canonical name on every numeric column spelling", () => {
     const columns = compileWithDeclaredTypes(() => createdColumns(WIDTHS_TABLE));
     const names = Object.fromEntries(
