@@ -7178,6 +7178,29 @@ export const CATALOG_VIEW_SOURCES_REACH = [
   "binding corruption refused",
 ] as const;
 
+/** Which constraint owns a unique index, and what DROP INDEX of it does (UNIQUE_CONSTRAINT_INDEX_DROPPED). */
+export const INDEX_OWNERSHIP_REACH = [
+  "UNIQUE constraint's index",
+  "user unique index",
+  "with a primary key",
+  "without a primary key",
+  "foreign key on its column",
+  "no foreign key",
+  "one column",
+  "two columns",
+  "column UNIQUE",
+  "named constraint",
+  "after ALTER",
+  "reopened before DROP INDEX",
+  "primary key's index refused",
+  "constraint's index refused",
+  "user index dropped",
+  "duplicate refused",
+  "duplicate stored",
+  "checkpoint",
+  "WAL",
+] as const;
+
 export const ROW_RULES_REACH = [
   "dictionary",
   "flat",

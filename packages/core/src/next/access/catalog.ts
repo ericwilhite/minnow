@@ -143,6 +143,11 @@ export interface IndexDef {
   readonly unique: boolean;
   /** `ordered`: equality and ranges in key-byte order; `equality`: lookups only (enum). */
   readonly kind: "ordered" | "equality";
+  /**
+   * Who owns the index. `"primary"` and `"unique"`: the PRIMARY KEY or UNIQUE constraint of the
+   * same name, which DROP INDEX cannot remove (2BP01). `"secondary"`: a user's CREATE INDEX,
+   * `unique` or not. `"foreignKey"`: built to support a foreign key (see "Rules").
+   */
   readonly role: "primary" | "unique" | "secondary" | "foreignKey";
   /** Declaration only: physical index keys remain ascending; mixed ordering still sorts. */
   readonly directions?: ReadonlyArray<"asc" | "desc">;

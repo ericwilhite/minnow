@@ -778,7 +778,8 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
             columnIds,
             directions: statement.columns.map((column) => column.direction),
             unique: statement.unique === true,
-            role: statement.unique === true ? "unique" : "secondary",
+            // No constraint owns a user's index, unique or not; DROP INDEX removes it.
+            role: "secondary",
           },
         },
         followUp: null,
@@ -791,6 +792,15 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
       if (index === undefined) {
         if (statement.ifExists === true) return NO_OP;
         throw new PlanningError(`index "${statement.index}" does not exist`, "42704");
+      }
+      // PostgreSQL: a PRIMARY KEY or UNIQUE constraint's index goes only with its constraint,
+      // which has the index's name (2BP01, dependency.c).
+      if (index.role === "primary" || index.role === "unique") {
+        const owner = catalog.tables.find((table) => table.id === index.tableId);
+        throw new PlanningError(
+          `cannot drop index ${index.name} because constraint ${index.name} on table ${owner?.name ?? ""} requires it`,
+          "2BP01",
+        );
       }
       return { change: { kind: "dropIndex", indexId: index.id }, followUp: null };
     }
