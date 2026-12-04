@@ -5078,6 +5078,42 @@ export const WINDOW_FLOAT_SQL_DEMAND_REACH = [
   "top-k filter",
 ] as const;
 
+/** Every generated decimal frame runs all four functions on both native routes. */
+export const WINDOW_DECIMAL_SQL_REACH = (["resident", "streamed"] as const).flatMap((route) =>
+  (["default", "rows", "range", "groups"] as const).flatMap((unit) =>
+    (["scale zero", "mixed scales", "specials", "all NULL"] as const).map(
+      (data) => `${route}, ${unit}, ${data}` as const,
+    ),
+  ),
+);
+
+export const WINDOW_POSITION_OFFSETS = [
+  "1",
+  "2147483647", // 2^31 − 1
+  "2147483648", // 2^31
+  "4294967296", // 2^32
+  "9007199254740992", // 2^53
+  "9223372036854775807", // max int8
+] as const;
+export const WINDOW_DECIMAL_BOUNDARY_REACH = {
+  "frame numerator": [
+    "fits",
+    "fits only at frame scale",
+    "overflow",
+    "cancelled",
+    "moving prefix",
+    "moving overflow",
+    "moving cancelled",
+  ],
+  "ROWS and GROUPS index": (["ROWS", "GROUPS"] as const).flatMap((unit) =>
+    WINDOW_POSITION_OFFSETS.flatMap((offset) =>
+      (["PRECEDING", "FOLLOWING"] as const).map(
+        (direction) => `${unit} ${offset} ${direction}` as const,
+      ),
+    ),
+  ),
+} as const;
+
 /** SQL shift overload resolution, per-row evaluation and untyped argument contexts. */
 export const WINDOW_SHIFT_SQL_REACH = [
   "lag",

@@ -24,8 +24,8 @@
  * constant, a column or a lazy scalar kernel; default a constant or a lazy scalar kernel),
  * first_value, last_value and nth_value over any type;
  * count, count_star, and sum / avg / min / max of integers and floats (min / max also dates and
- * timestamps). RANGE offsets need one numeric ORDER BY key. Decimal and interval arguments are
- * refused (TypeError) for aggregate arguments; value functions gather any supported type.
+ * timestamps), and sum / avg / min / max of NUMERIC. RANGE offsets need one supported numeric
+ * ORDER BY key. Interval aggregate arguments are refused; value functions gather any supported type.
  */
 import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
@@ -33,6 +33,9 @@ import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
 import { WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
+import { bigintBytes } from "../memory/governor.js";
+import type { DecimalResult } from "./kernels/decimal-div.js";
+import { DecimalFrame, decimalWindowVector, isDecimalWindow } from "./window-decimal.js";
 import type { PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
@@ -48,6 +51,7 @@ import {
 } from "./pipeline.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import { PartitionStream, streamable, type StreamHost } from "./window-stream.js";
+import { WindowOwner, WindowPage } from "./window-owner.js";
 import { GroupedRows, groupedSortable } from "./window-sort.js";
 import {
   GroupTopKOperator,
@@ -66,6 +70,7 @@ import {
   aggregate,
   fillPeers,
   frameBounds,
+  membersOf,
   ranking,
   values as valueRows,
   type AggregateKind,
@@ -221,6 +226,7 @@ export function validateWindowSpec(spec: WindowSpec): void {
         arg !== undefined &&
         arg !== null &&
         (numeric(arg) ||
+          isDecimalWindow(call.fn, arg.kind) ||
           ((call.fn === "min" || call.fn === "max") &&
             (arg.kind === "date" || arg.kind === "timestamp" || arg.kind === "time")));
       if (!ok)
@@ -312,7 +318,7 @@ export class WindowOperator implements Operator {
   #restoreStarted = false;
   #priorSpilledBytes = 0;
   #nextOrdinal = 0n;
-  #ordinals: BigInt64Array | null = null;
+  #ordinals: WindowOwner<BigInt64Array> | null = null;
   #phaseWork: Promise<unknown> | null = null;
   #aborting: Promise<void> | null = null;
   readonly #cancel = ownedController();
@@ -326,13 +332,9 @@ export class WindowOperator implements Operator {
     const shared: WindowContext = {
       ...context,
       grant,
-      ...(spec.checkpointable
-        ? {
-            signal: context.signal
-              ? AbortSignal.any([context.signal, this.#cancel.signal])
-              : this.#cancel.signal,
-          }
-        : {}),
+      signal: context.signal
+        ? AbortSignal.any([context.signal, this.#cancel.signal])
+        : this.#cancel.signal,
     };
     this.#context = shared;
     this.#evaluator = new Evaluator(spec, shared, context.grant, downstream);
@@ -432,12 +434,16 @@ export class WindowOperator implements Operator {
     this.#evaluator.checkAborted();
     if (!this.#grant.allocate(WINDOW_ORDINAL_BYTES))
       throw new RangeError("Window ordinals must be admitted");
-    this.#ordinals = new BigInt64Array(BATCH_ROWS);
+    this.#ordinals = new WindowOwner(
+      new BigInt64Array(BATCH_ROWS),
+      this.#grant,
+      WINDOW_ORDINAL_BYTES,
+    );
     this.#sort = this.#makeSort(true);
   }
 
   #withOrdinals(batch: Batch, start: bigint): Batch {
-    const values = this.#ordinals;
+    const values = this.#ordinals?.value;
     if (!values) return batch;
     const selection = batch.selection;
     for (let i = 0; i < (selection?.count ?? batch.length); i++) {
@@ -708,10 +714,8 @@ export class WindowOperator implements Operator {
     return work;
   }
   #dropOrdinals(): void {
-    if (this.#ordinals) {
-      this.#ordinals = null;
-      this.#grant.free(WINDOW_ORDINAL_BYTES);
-    }
+    this.#ordinals?.release();
+    this.#ordinals = null;
   }
   abort(reason: unknown): void {
     this.#cancel.abort(reason);
@@ -764,9 +768,9 @@ export class WindowOperator implements Operator {
       void this.#aborting.catch(() => undefined);
       return;
     }
-    this.#evaluator.abort(reason);
-    this.#grouped?.close();
+    const grouped = this.#grouped;
     this.#grouped = null;
+    this.#evaluator.abort(reason, grouped === null ? undefined : () => grouped.close());
   }
 }
 
@@ -811,20 +815,19 @@ class Evaluator implements Operator {
   readonly #keyColumns: readonly number[];
   #lastVectors: Vector[] = [];
   #rows = 0;
-  #newGroup = new Uint8Array(0);
+  #newGroup: WindowOwner<Uint8Array> | null = null;
   /** One batch's partition and peer boundaries (`markChanges`), charged (2 bytes a row). */
-  #partChanged = new Uint8Array(BATCH_ROWS);
-  #peerChanged = new Uint8Array(BATCH_ROWS);
+  #changes: WindowOwner<{ part: Uint8Array; peer: Uint8Array }>;
   /** A shifted input segment when a lazy default requires a row-level delivery boundary. */
   #defaultBatch: ColumnStore | null = null;
-  #scratch: Scratch | null = null;
-  /** Bytes charged for the partition's bigint arrays (exact int64 past 2^53). */
-  #bigBytes = 0;
-  #scratchBytes = 0;
-  #newGroupBytes = 0;
-  /** Initial flags share prepaid emit workspace, never progress-loan room. */
-  #newGroupPooled = false;
-  readonly #outputs: Output[];
+  #scratch: WindowOwner<Scratch> | null = null;
+  #emitPage: WindowPage | null = null;
+  readonly #hasDecimal: boolean;
+  #decimalFrame: DecimalFrame | null = null;
+  #decimalResults: WindowOwner<Array<Array<DecimalResult | null> | undefined>> | null = null;
+  /** Reservation for the kernel's exact arrays, including the results it leaves in scratch. */
+  #wideResults: WindowOwner<Array<bigint[] | null>> | null = null;
+  readonly #outputs: WindowOwner<Output[]>;
   /** Every input column (the grouped path's gathers). */
   readonly #allColumns: readonly number[];
   /**
@@ -845,6 +848,10 @@ class Evaluator implements Operator {
   readonly #canStream: boolean;
   #pending: Promise<void> | null = null;
   #aborted: unknown = undefined;
+  #running = false;
+  #active: Promise<unknown> | null = null;
+  #draining: Promise<void> | null = null;
+  #abortCleanup: (() => void) | undefined;
   #closed = false;
   #closing: Promise<void> | null = null;
   readonly profile: WindowProfile = {
@@ -891,6 +898,9 @@ class Evaluator implements Operator {
     const skip = partitionRead(spec) ? -1 : this.#partitionColumn;
     this.#heldColumns = this.#allColumns.map((c) => (c === skip && c >= 0 ? -1 : c));
     this.#canStream = spec.functions.every((call) => streamable(spec, call) === null);
+    this.#hasDecimal = spec.functions.some((call) =>
+      isDecimalWindow(call.fn, call.arg === null ? undefined : spec.types[call.arg]?.kind),
+    );
     const columns = new Set<number>();
     for (const call of spec.functions) {
       if (call.arg !== null && !VALUE.has(call.fn)) columns.add(call.arg);
@@ -918,24 +928,34 @@ class Evaluator implements Operator {
       this.pool,
       { chunkRows: 1, varlenBytes: 64 },
     );
-    this.#outputs = spec.functions.map((call, f) => ({
-      f64: new Float64Array(BATCH_ROWS),
-      f32: new Float32Array(BATCH_ROWS),
-      i32: new Int32Array(BATCH_ROWS),
-      big: new BigInt64Array(BATCH_ROWS),
-      validity: new Uint32Array(BATCH_ROWS >>> 5),
-      gather:
-        this.#sources[f] === null
-          ? null
-          : new ColumnStore([call.type], this.pool, { varlenBytes: 4096 }),
-      ids: new Int32Array(BATCH_ROWS),
-    }));
-    if (
-      !this.charge.allocate(
-        spec.functions.length * (BATCH_ROWS * 32 + 3 * WINDOW_FLOAT_STATE_BYTES) + 2 * BATCH_ROWS,
-      )
-    )
+    const outputBytes = spec.functions.length * (BATCH_ROWS * 32 + 3 * WINDOW_FLOAT_STATE_BYTES);
+    if (!this.charge.allocate(outputBytes + 2 * BATCH_ROWS))
       throw new RangeError("A window's minimum must be admitted");
+    this.#changes = new WindowOwner(
+      { part: new Uint8Array(BATCH_ROWS), peer: new Uint8Array(BATCH_ROWS) },
+      this.charge,
+      2 * BATCH_ROWS,
+    );
+    if (this.#changes.value !== null)
+      this.#changes.own(this.#changes.value.part, this.#changes.value.peer);
+    this.#outputs = new WindowOwner(
+      spec.functions.map((call, f) => ({
+        f64: new Float64Array(BATCH_ROWS),
+        f32: new Float32Array(BATCH_ROWS),
+        i32: new Int32Array(BATCH_ROWS),
+        big: new BigInt64Array(BATCH_ROWS),
+        validity: new Uint32Array(BATCH_ROWS >>> 5),
+        gather:
+          this.#sources[f] === null
+            ? null
+            : new ColumnStore([call.type], this.pool, { varlenBytes: 4096 }),
+        ids: new Int32Array(BATCH_ROWS),
+      })),
+      this.charge,
+      outputBytes,
+    );
+    for (const { f64, f32, i32, big, validity, ids } of this.#outputs.value ?? [])
+      this.#outputs.own(f64, f32, i32, big, validity, ids);
   }
 
   checkAborted(): void {
@@ -948,9 +968,32 @@ class Evaluator implements Operator {
 
   /** Runs a job against the worker's task clock (R23.5: nothing here starts a slice). */
   #sliced<T>(job: SlicedJob<T>): MaybePromise<T> {
-    return runSliced(job, this.slice, () => {
-      this.checkAborted();
-    });
+    // Even the first step can reenter abort through spill I/O or the downstream.
+    this.#running = true;
+    try {
+      const result = runSliced(job, this.slice, () => {
+        this.checkAborted();
+      });
+      if (!isPromise(result)) {
+        this.checkAborted();
+        return result;
+      }
+      const active = result
+        .catch((error: unknown) => {
+          // A rejected wait or abort check never reenters the generator. Unwind its
+          // finally blocks only after the borrowed batch or in-flight I/O settles.
+          const iterator: Iterator<Promise<void> | void, T, void> = job;
+          iterator.return?.();
+          throw error;
+        })
+        .finally(() => {
+          this.#active = null;
+        });
+      this.#active = active;
+      return active;
+    } finally {
+      this.#running = false;
+    }
   }
 
   push(batch: Batch, transfer?: Transfer): PushResult {
@@ -1025,6 +1068,8 @@ class Evaluator implements Operator {
     }
     const done = async (sorted: boolean): Promise<boolean> => {
       if (!sorted) return false;
+      // The job no longer has aliases to the grouped sort's work arrays.
+      rows.close();
       this.close();
       await this.closed;
       await this.downstream.finish();
@@ -1074,8 +1119,6 @@ class Evaluator implements Operator {
       yield* this.#flushPartition();
       this.#partitionValue = null;
     }
-    // The partitions hold their own copies: the rows and the sort's arrays go now.
-    rows.close();
     return true;
   }
 
@@ -1217,15 +1260,19 @@ class Evaluator implements Operator {
     const types = this.spec.types;
     // Partition and peer boundaries for the whole batch, column by column (row 0 against the
     // last row taken).
-    if (count > this.#partChanged.length) {
+    if (count > (this.#changes.value?.part.length ?? 0)) {
       if (!this.charge.allocate(2 * count))
         throw new RangeError("Window boundary flags could not be allocated");
-      this.charge.free(2 * this.#partChanged.length);
-      this.#partChanged = new Uint8Array(count);
-      this.#peerChanged = new Uint8Array(count);
+      const part = new Uint8Array(count);
+      const peer = new Uint8Array(count);
+      const grown = new WindowOwner({ part, peer }, this.charge, 2 * count);
+      grown.own(part, peer);
+      this.#changes.release();
+      this.#changes = grown;
     }
-    const partChanged = this.#partChanged;
-    const peerChanged = this.#peerChanged;
+    const changes = this.#changes.value;
+    if (changes === null) throw new RangeError("Window boundary flags have been released");
+    const { part: partChanged, peer: peerChanged } = changes;
     partChanged.fill(0, 0, count);
     peerChanged.fill(0, 0, count);
     markChanges(types, this.#partKeys, columns, count, partChanged);
@@ -1260,20 +1307,20 @@ class Evaluator implements Operator {
   #flag(i: number, value: number): void {
     // A streaming partition finds its peers again as it is read.
     if (this.#streaming) return;
-    if (i >= this.#newGroup.length) {
-      const size = Math.max(4096, this.#newGroup.length * 2, i + 1);
+    const length = this.#newGroup?.value?.length ?? 0;
+    if (i >= length) {
+      const size = Math.max(4096, length * 2, i + 1);
       // Charged in full while the old flags are copied (governor rule 4), then the old freed.
-      const pooled = size === 4096 && !this.pool.owes && this.pool.room >= size;
-      if (!(pooled ? this.pool : this.charge).allocate(size))
-        throw new RangeError("Window peer flags could not be allocated");
+      const charge =
+        size === 4096 && !this.pool.owes && this.pool.room >= size ? this.pool : this.charge;
+      if (!charge.allocate(size)) throw new RangeError("Window peer flags could not be allocated");
       const grown = new Uint8Array(size);
-      grown.set(this.#newGroup);
-      this.#newGroup = grown;
-      (this.#newGroupPooled ? this.pool : this.charge).free(this.#newGroupBytes);
-      this.#newGroupPooled = pooled;
-      this.#newGroupBytes = size;
+      if (this.#newGroup?.value != null) grown.set(this.#newGroup.value);
+      this.#newGroup?.release();
+      this.#newGroup = new WindowOwner(grown, charge, size);
     }
-    this.#newGroup[i] = value;
+    const flags = this.#newGroup?.value;
+    if (flags != null) flags[i] = value;
   }
 
   /** Keeps the key columns of the last row taken (the next batch's first row compares to it). */
@@ -1378,7 +1425,7 @@ class Evaluator implements Operator {
   /** Rows of a streaming partition go straight to its run. */
   *#stage(columns: readonly Vector[], from: number, count: number): SlicedJob<void> {
     const staged = (this.#staged ??= this.#staging());
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const header = { run: 0, partition: this.profile.partitions };
     yield this.io.stage(staged, run, header, columns, null, from, count);
     this.#rows += count;
@@ -1413,7 +1460,7 @@ class Evaluator implements Operator {
 
   /** Writes the held rows to the partition's run and empties the store. */
   async #spillHeld(): Promise<void> {
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const staging = this.#staging();
     const header = { run: 0, partition: this.profile.partitions };
     const held = this.#held;
@@ -1432,7 +1479,7 @@ class Evaluator implements Operator {
   }
 
   async #stageRow(columns: readonly Vector[], row: number): Promise<void> {
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const staging = this.#staging();
     const header = { run: 0, partition: this.profile.partitions };
     try {
@@ -1473,8 +1520,7 @@ class Evaluator implements Operator {
       yield* this.#reset();
       return;
     }
-    const peers = scratch.peers;
-    fillPeers(peers, this.#newGroup, n);
+    fillPeers(scratch.peers, this.#newGroup?.value ?? new Uint8Array(0), n);
     // Exact arguments and potentially unsafe sums keep charged bigint arrays before they exist.
     const bytes = yield* this.#bigReservation(n);
     if (bytes > 0) {
@@ -1495,22 +1541,38 @@ class Evaluator implements Operator {
         if (!this.charge.allocate(bytes))
           throw new RangeError("A window partition's exact values could not be held");
       }
-      this.#bigBytes = bytes;
+      this.#wideResults = new WindowOwner(scratch.big, this.charge, bytes);
     }
     const args = this.#extract(scratch, n);
+    let fit: boolean;
     try {
-      yield* this.#compute(scratch, args, n);
+      fit = yield* this.#compute(scratch, args, n);
     } finally {
       args.length = 0;
     }
+    if (!fit) {
+      if (!this.#canStream) throw new RangeError("A window partition's numeric results do not fit");
+      // The suspended generator must not retain buffers refunded by streamResident.
+      // eslint-disable-next-line no-useless-assignment
+      scratch = null;
+      yield* this.#streamResident();
+      return;
+    }
     yield* this.#emit(scratch, n);
+    // Reset may release scratch to repay a loan before awaiting spill deletion.
+    // eslint-disable-next-line no-useless-assignment
+    scratch = null;
     yield* this.#reset();
+  }
+
+  #spilledRun(): SpilledRun {
+    return (this.#run ??= new SpilledRun(this.#hasDecimal ? this.charge : null));
   }
 
   /** Evaluates a streaming partition from its run (window-stream.ts). */
   *#streamPartition(): SlicedJob<void> {
     this.profile.streamedPartitions++;
-    const run = (this.#run ??= new SpilledRun());
+    const run = this.#spilledRun();
     const staged = this.#staged;
     if (staged !== null) {
       yield this.io.flush(staged, run, { run: 0, partition: this.profile.partitions });
@@ -1525,7 +1587,7 @@ class Evaluator implements Operator {
       stopped: () => this.context.stopped?.() === true,
       push: (columns, count) => this.#pushDense(columns, count),
       resultVector: (call, f, values, valid, big, count) => {
-        const output = this.#outputs[f];
+        const output = this.#outputs.value?.[f];
         if (output === undefined) throw new RangeError("No window output");
         return this.#vectorOf(call, output, values, valid, big, 0, count);
       },
@@ -1557,8 +1619,9 @@ class Evaluator implements Operator {
   /** The partition scratch; null when the grant refuses it and the partition can stream. */
   *#scratchFor(n: number): SlicedJob<Scratch | null> {
     const current = this.#scratch;
-    if (current !== null && current.capacity >= n) return current;
-    const capacity = Math.max(n, 2 * (current?.capacity ?? 1024));
+    const previousCapacity = current?.value?.capacity ?? 0;
+    if (previousCapacity >= n) return current?.value ?? null;
+    const capacity = Math.max(n, 2 * (previousCapacity || 1024));
     const bytes = Scratch.bytes(capacity, this.spec.functions.length, this.#argColumns.length);
     // The new scratch is charged in full while the old one is live (governor rule 4), then
     // the old one's charge goes (review B7-p2d-1 #5).
@@ -1572,10 +1635,30 @@ class Evaluator implements Operator {
       if (!this.charge.allocate(bytes))
         throw new RangeError("A window partition's scratch could not be held");
     }
-    this.#scratch = new Scratch(capacity, this.spec.functions.length, this.#argColumns.length);
-    this.charge.free(this.#scratchBytes);
-    this.#scratchBytes = bytes;
-    return this.#scratch;
+    const scratch = new Scratch(capacity, this.spec.functions.length, this.#argColumns.length);
+    this.#scratch = new WindowOwner(scratch, this.charge, bytes);
+    const peers = scratch.peers;
+    this.#scratch.own(
+      peers.start,
+      peers.end,
+      peers.group,
+      peers.groupStart,
+      peers.groupEnd,
+      scratch.starts,
+      scratch.ends,
+      scratch.counts,
+      scratch.prefix,
+    );
+    this.#scratch.ownAll(scratch.resultValues);
+    this.#scratch.ownAll(scratch.resultValid);
+    this.#scratch.ownAll(scratch.resultErrors);
+    this.#scratch.ownAll(scratch.targets);
+    this.#scratch.ownAll(scratch.argValues);
+    this.#scratch.ownAll(scratch.argValid);
+    this.#scratch.ownAll(scratch.amountValues);
+    this.#scratch.ownAll(scratch.amountValid);
+    current?.release();
+    return scratch;
   }
 
   /** The argument columns as numbers (and bigints for int64 past 2^53). */
@@ -1631,6 +1714,8 @@ class Evaluator implements Operator {
 
   /** Charge refusal switches the entire resident partition to bounded streamed evaluation. */
   *#streamResident(): SlicedJob<void> {
+    this.#dropDecimalResults();
+    this.#dropWideResults();
     this.#dropScratch();
     if (this.#held.rows > 0) yield this.#spillHeld();
     this.#args.truncate(0);
@@ -1715,7 +1800,7 @@ class Evaluator implements Operator {
     return { values, valid, big: null };
   }
 
-  *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<void> {
+  *#compute(scratch: Scratch, args: readonly NumberArg[], n: number): SlicedJob<boolean> {
     const spec = this.spec;
     const peers = scratch.peers;
     const ordered = spec.orderBy.length > 0;
@@ -1773,6 +1858,62 @@ class Evaluator implements Operator {
       }
       const arg = call.arg === null ? null : this.#argOf(args, call.arg);
       const type = call.arg === null ? null : spec.types[call.arg];
+      if (call.arg !== null && isDecimalWindow(call.fn, type?.kind)) {
+        const initial = 8 * n + 32 * Math.min(n, BATCH_ROWS);
+        if (!this.charge.allocate(initial)) return false;
+        const heldResults = (this.#decimalResults ??= new WindowOwner<
+          Array<Array<DecimalResult | null> | undefined>
+        >([], this.charge, 0));
+        const columns = heldResults.value;
+        if (columns === null) throw new RangeError("Window frame results were released");
+        heldResults.addCharge(initial);
+        const a = this.#argColumns.indexOf(call.arg);
+        const store = this.#args;
+        const frame = (this.#decimalFrame = new DecimalFrame(
+          call.fn,
+          n,
+          this.charge,
+          this.slice,
+          (row) => {
+            const chunk = Math.floor(row / store.chunkRows);
+            return {
+              start: chunk * store.chunkRows,
+              vector: store.chunk(a, chunk),
+            };
+          },
+        ));
+        const results = (columns[f] = new Array<DecimalResult | null>(n));
+        const ranges = [0, 0, 0, 0, 0, 0];
+        try {
+          for (let i = 0; i < n; i++) {
+            const k = membersOf(
+              exclude,
+              i,
+              starts[i] ?? 0,
+              ends[i] ?? -1,
+              peers.start[i] ?? i,
+              peers.end[i] ?? i,
+              ranges,
+            );
+            try {
+              const value = yield* frame.evaluate(ranges, k);
+              const bytes = value === null ? 0 : 64 + bigintBytes(value.coefficient);
+              if (bytes > 0 && !this.charge.allocate(bytes)) return false;
+              heldResults.addCharge(bytes);
+              results[i] = value;
+            } catch (error) {
+              if (!(error instanceof NumericOutOfRangeError)) throw error;
+              errorFlags[i] = 2;
+              break;
+            }
+            if (this.slice.due()) yield;
+          }
+        } finally {
+          frame.close();
+          this.#decimalFrame = null;
+        }
+        continue;
+      }
       const exact = type !== null && type !== undefined && integral(type);
       yield* aggregate(
         call.fn as AggregateKind,
@@ -1789,6 +1930,7 @@ class Evaluator implements Operator {
       );
       scratch.big[f] = out.big;
     }
+    return true;
   }
 
   // --- emission ---------------------------------------------------------------------------
@@ -1808,24 +1950,19 @@ class Evaluator implements Operator {
     const run = this.#run;
     if (run !== null) {
       for (let p = 0; p < run.pages.length && !this.context.stopped?.(); p++) {
-        let page: { bytes: Uint8Array; charged: number } | null = null;
-        yield this.io.readPage(run, p).then((held) => {
-          page = held;
+        yield WindowPage.read(this.io, run, p, at, this.spec.types).then((page) => {
+          if (this.#closed) page.release();
+          else this.#emitPage = page;
         });
-        const held = page as { bytes: Uint8Array; charged: number } | null;
-        if (held === null) throw new RangeError("A window page was not read");
+        const page = this.#emitPage;
+        if (page === null) throw new RangeError("A window page was not read");
         try {
-          let columns: readonly Vector[] = [];
-          let rows = 0;
-          yield this.io.decode(held, this.spec.types).then((decoded) => {
-            columns = decoded.columns;
-            rows = decoded.rows;
-          });
           // A page holds at most one staging chunk (512 rows): one batch.
-          yield* this.#push(columns, scratch, at, rows, n);
-          at += rows;
+          yield* this.#push(page.columns, scratch, at, page.rows, n);
+          at += page.rows;
         } finally {
-          this.io.releasePage(held);
+          this.#emitPage = null;
+          page.release();
         }
       }
     }
@@ -1850,16 +1987,21 @@ class Evaluator implements Operator {
     // Deliver the valid prefix before inspecting a later frame. LIMIT may finish, or a
     // cursor may cancel while this prefix is borrowed, without ever requesting that row.
     let prefix = count;
+    let message = "value out of range: overflow";
     for (const errors of scratch.resultErrors)
       for (let i = 0; i < prefix; i++)
-        if (errors[at + i] === 1) {
+        if (errors[at + i]) {
           prefix = i;
+          message =
+            errors[at + i] === 2
+              ? "value overflows numeric format"
+              : "value out of range: overflow";
           break;
         }
     if (prefix < count) {
       if (prefix > 0) yield* this.#push(held, scratch, at, prefix, n);
       if (this.context.stopped?.()) return;
-      throw new NumericOutOfRangeError("value out of range: overflow");
+      throw new NumericOutOfRangeError(message);
     }
     // Offsets and defaults can throw or be volatile. Split scalar-offset rows and rows
     // needing a lazy default, evaluating each after its preceding output is consumed.
@@ -1905,7 +2047,7 @@ class Evaluator implements Operator {
     const columns: Vector[] = this.#withPartition([...held], count);
     for (let f = 0; f < this.spec.functions.length; f++) {
       const call = this.spec.functions[f];
-      const output = this.#outputs[f];
+      const output = this.#outputs.value?.[f];
       if (call === undefined || output === undefined) continue;
       if (output.gather !== null) {
         const source = this.#sources[f];
@@ -1982,6 +2124,8 @@ class Evaluator implements Operator {
     at: number,
     count: number,
   ): FlatVector {
+    const decimal = this.#decimalResults?.value?.[f];
+    if (decimal !== undefined) return decimalWindowVector(call.type, decimal, count, at);
     return this.#vectorOf(
       call,
       output,
@@ -2105,9 +2249,8 @@ class Evaluator implements Operator {
 
   /** Empties the partition (held rows, run, arguments, sources) and repays a loan. */
   *#reset(): SlicedJob<void> {
-    this.#scratch?.big.fill(null);
-    if (this.#bigBytes > 0) this.charge.free(this.#bigBytes);
-    this.#bigBytes = 0;
+    this.#dropDecimalResults();
+    this.#dropWideResults();
     // Multi-chunk stores: truncate frees every chunk (reset is for one-chunk stores).
     this.#held.truncate(0);
     this.#args.truncate(0);
@@ -2128,22 +2271,27 @@ class Evaluator implements Operator {
     }
   }
 
-  #dropPeerFlags(): void {
-    const bytes = this.#newGroupBytes;
-    this.#newGroup = new Uint8Array(0);
-    this.#newGroupBytes = 0;
-    if (bytes > 0) (this.#newGroupPooled ? this.pool : this.charge).free(bytes);
-    this.#newGroupPooled = false;
+  #dropDecimalResults(): void {
+    this.#decimalResults?.release();
+    this.#decimalResults = null;
+  }
+
+  #dropWideResults(): void {
+    this.#wideResults?.value?.fill(null);
+    this.#wideResults?.release();
+    this.#wideResults = null;
   }
 
   /** Frees the partition scratch and the peer flags (grown again by the next partition). */
   #dropScratch(): void {
-    if (this.#scratchBytes > 0) this.charge.free(this.#scratchBytes);
-    this.#scratchBytes = 0;
+    this.#scratch?.release();
     this.#scratch = null;
     this.#dropPeerFlags();
-    this.#newGroupBytes = 0;
-    this.#newGroup = new Uint8Array(0);
+  }
+
+  #dropPeerFlags(): void {
+    this.#newGroup?.release();
+    this.#newGroup = null;
   }
 
   // --- lifecycle -------------------------------------------------------------------------
@@ -2155,26 +2303,26 @@ class Evaluator implements Operator {
     this.#held.close();
     this.#args.close();
     for (const source of this.#sources) source?.close();
-    for (const output of this.#outputs) output.gather?.close();
+    for (const output of this.#outputs.value ?? []) output.gather?.close();
+    this.#outputs.release();
     this.#block?.close();
     this.#block = null;
     this.#partitionStore?.close();
     this.#partitionStore = null;
     this.#partitionValue = null;
+    this.#lastVectors.length = 0;
     this.#last.close();
     this.#staged?.close();
     this.#staged = null;
-    if (this.#scratchBytes > 0) this.charge.free(this.#scratchBytes);
-    this.#dropPeerFlags();
-    this.#scratch?.big.fill(null);
-    if (this.#bigBytes > 0) this.charge.free(this.#bigBytes);
-    this.#bigBytes = 0;
-    this.charge.free(
-      this.spec.functions.length * (BATCH_ROWS * 32 + 3 * WINDOW_FLOAT_STATE_BYTES) +
-        2 * this.#partChanged.length,
-    );
-    this.#scratchBytes = 0;
-    this.#newGroupBytes = 0;
+    this.#decimalFrame?.close();
+    this.#decimalFrame = null;
+    this.#emitPage?.release();
+    this.#emitPage = null;
+    this.#dropDecimalResults();
+    this.#run?.closeRowIndex();
+    this.#dropWideResults();
+    this.#dropScratch();
+    this.#changes.release();
     this.#loan?.repay();
     this.#loan = null;
     this.#defaultBatch?.close();
@@ -2189,12 +2337,28 @@ class Evaluator implements Operator {
   }
 
   get closed(): Promise<void> {
-    return this.#closing ?? Promise.resolve();
+    return this.#draining ?? this.#closing ?? Promise.resolve();
   }
 
-  abort(reason: unknown): void {
+  abort(reason: unknown, afterWork?: () => void): void {
     if (this.#aborted === undefined) this.#aborted = reason ?? new Error("Aborted");
-    this.close();
+    this.#abortCleanup ??= afterWork;
+    if (this.#draining !== null) return;
+    const close = () => {
+      const cleanup = this.#abortCleanup;
+      this.#abortCleanup = undefined;
+      cleanup?.();
+      this.close();
+    };
+    if (this.#running || this.#active !== null) {
+      // Read #active in the next microtask, including when abort reentered the first step.
+      this.#draining = Promise.resolve().then(async () => {
+        await this.#active?.catch(() => undefined);
+        close();
+        await this.#closing;
+      });
+      void this.#draining.catch(() => undefined);
+    } else close();
   }
 }
 
