@@ -996,10 +996,14 @@ class Connection {
     const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
-      // Cancelled while it waited behind its session: never admitted, never run.
+      // A cancelled queued request never ran here. A resend may have run on its old connection:
+      // whether a replacement's drain or its caller cancelled it, answer its recorded outcome or
+      // an unknown effect, never "cancelled before it took effect".
       if (queued.cancelled) {
         unblock();
-        this.#answerCancelledBeforeStart(request, slot, queued.close);
+        if (request.retry) {
+          if (!this.#refuseReplaced(request)) this.#refuseForReplacement(request, slot);
+        } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
       let result: void | Promise<void>;

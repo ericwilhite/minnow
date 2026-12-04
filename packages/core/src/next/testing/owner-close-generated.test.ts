@@ -19,7 +19,8 @@
  *   trigger (a native command's input), or inside a read-write transaction (session 3);
  * - the write path may fail after them, while they are held;
  * - a resend may follow: a new client's write (held past its commit point or not), an import
- *   behind it, then the writer reconnects and resends it;
+ *   behind it, then the writer reconnects and resends it. Another new client may lose its write's
+ *   answer and resend it behind a held read or with a newer acknowledgement;
  * - a wave of imports, client ends, an owner close, aborted imports, connections accepted before
  *   their hello is read and greeted later, reconnects (the old connection dropped while what it
  *   ran still runs, an import on the new one), two-import cycles (an import whose client ends, then
@@ -66,6 +67,7 @@ import { createLowerer } from "../lower/create.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import { ProtocolClient, type ClientResult } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
+import { IdleTransactionTimer } from "../owner/engine.js";
 import { OwnerServer } from "../owner/server.js";
 import type { OwnerSnapshotOperations } from "../owner/snapshot-connection.js";
 import { ChunkReader } from "../page/reader.js";
@@ -103,15 +105,37 @@ const turns = async (count: number): Promise<void> => {
   for (let i = 0; i < count; i++) await new Promise((resolve) => setImmediate(resolve));
 };
 
+/** The liveness probes use local ports and a strict in-memory store, with every hold released.
+ * Give them event-loop turns, not elapsed time: a paused worker cannot deliver a message, but it
+ * does not spend any turns either. The 8,192-turn bound is over 167× the 49-turn slowest probe in
+ * the loaded 42-seed scan, and still rejects a probe that never settles. */
+async function ready<T>(work: Promise<T>, fallback: T): Promise<T> {
+  const state = { done: false };
+  void work.then(
+    () => {
+      state.done = true;
+    },
+    () => {
+      state.done = true;
+    },
+  );
+  for (let i = 0; i < 8192 && !state.done; i++) await turns(1);
+  return state.done ? work : fallback;
+}
+
 /** Whether `work` settles within `ms`. */
-const within = (work: Promise<unknown>, ms: number): Promise<boolean> =>
-  Promise.race([
+const within = async (work: Promise<unknown>, ms: number): Promise<boolean> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
     work.then(
       () => true,
       () => true,
     ),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms)),
-  ]);
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), ms);
+    }),
+  ]).finally(() => clearTimeout(timer));
+};
 
 /** A hold on the first operation of its kind after it is armed, until released. */
 class Hold {
@@ -196,7 +220,20 @@ interface History {
    * as taking no effect). `held`: the write is held past its commit point (in its log append)
    * and the import waits for it, until the write is released before the steps; `racing`: the
    * writer reconnects at once, so its answer may be lost after it committed. */
-  readonly resend: "none" | "held" | "racing";
+  readonly resend: "none" | "held" | "racing" | "alone" | "waiting";
+  /** After `resend`, a new writer whose first connection loses the owner's answers (a relay drops
+   * them: the answer was posted, then the connection ended before the client read it), so its
+   * resends meet an outcome the ledger already recorded (#93 round 8 review, findings 1 and 2).
+   * A read R and an autocommit write W are pipelined on session 0.
+   * - `ackAdvance`: R's answer arrives, W commits and its answer is lost; the writer reconnects, and
+   *   W's resend acknowledges through R, past what its first send acknowledged: the ledger keeps
+   *   W's outcome and answers the resend from it. No import.
+   * - `queued`: both answers are lost after W commits; R's resend runs again and is held in its
+   *   value load, so W's resend waits behind it when another client's import drains the
+   *   connection. `queuedHeld`: the same with W held past its commit point on the old connection.
+   *   `queuedCancel`: `queued` with no import; W's caller cancels its queued resend.
+   * The import ends before the steps. */
+  readonly lost: "none" | "ackAdvance" | "queued" | "queuedHeld" | "queuedCancel";
   readonly steps: readonly Step[];
 }
 
@@ -257,7 +294,7 @@ const history: fc.Arbitrary<History> = fc.record({
       },
       { weight: 1, arbitrary: fc.record({ t: fc.constant("commit" as const), client }) },
       {
-        weight: 6,
+        weight: 9,
         arbitrary: fc.record({
           t: fc.constant("importCycle" as const),
           committer: fc.constantFrom(true, true, true, false),
@@ -265,7 +302,7 @@ const history: fc.Arbitrary<History> = fc.record({
         }),
       },
       {
-        weight: 3,
+        weight: 4,
         arbitrary: fc.record({
           t: fc.constant("reconnect" as const),
           client: fc.constantFrom<Client | "held">(0, 1, 2, "held", "held", "held"),
@@ -273,7 +310,7 @@ const history: fc.Arbitrary<History> = fc.record({
         }),
       },
       {
-        weight: 3,
+        weight: 5,
         arbitrary: fc.record({ t: fc.constant("lateHello" as const), end: fc.boolean() }),
       },
     ),
@@ -286,6 +323,18 @@ const history: fc.Arbitrary<History> = fc.record({
     "none" as const,
     "held" as const,
     "racing" as const,
+    "alone" as const,
+    "waiting" as const,
+  ),
+  lost: fc.constantFrom(
+    "none" as const,
+    "none" as const,
+    "none" as const,
+    "ackAdvance" as const,
+    "queued" as const,
+    "queuedHeld" as const,
+    "queuedCancel" as const,
+    "ackAdvance" as const,
   ),
 });
 
@@ -299,12 +348,16 @@ interface Request {
   answer?: { readonly ok: true } | { readonly ok: false; readonly error: unknown };
   /** Still pending when its client reconnected: the client resent it on the new connection. */
   resent?: boolean;
+  /** The request of its own client and session sent just before it, if unanswered when sent. */
+  behind?: Request;
+  /** Waiting behind `behind` when an import opened (a drain then marks it cancelled). */
+  queuedAtImport?: boolean;
+  /** A resend witnessed with a higher acknowledgement or held behind its own session's read. */
+  lost?: "ackAdvance" | "queued";
   /** Resent while an import the history had not ended or aborted was open. */
   resentInImport?: boolean;
   /** A `cancel` step aborted its signal before it was answered. */
   cancelledByCaller?: boolean;
-  /** How many imports had opened when it was answered. */
-  importsAtAnswer?: number;
   /** The rows a write inserts: keys no other write inserts, for the effect law. */
   rows?: { readonly table: string; readonly keys: readonly number[] };
 }
@@ -336,6 +389,10 @@ const SESSION_GONE = new Set([
   // 25P02; pinned by the #93 round 6 review's probe, not checked here).
   "TEST_CANCELLED",
 ]);
+
+/** Labels of requests that wait in a session's queue (statements, BEGIN, ROLLBACK). */
+const QUEUEABLE = (label: string): boolean =>
+  !label.startsWith("snapshot") && !label.startsWith("connect") && label !== "reconnect";
 
 /** Codes whose answer says the write took no effect. */
 const NO_EFFECT = new Set([
@@ -435,6 +492,14 @@ async function checkEffects(
     if (wrong.length > before) continue;
     if (r.resentInImport === true)
       reach.reach("a write resent during an import found as its answer states");
+    if (
+      r.lost === "ackAdvance" &&
+      r.resent === true &&
+      (r.answer?.ok === true || error?.name === "CommittedWithoutResultError")
+    )
+      reach.reach("a resend that acknowledged past its first send answered from the ledger");
+    if (r.lost === "queued" && r.resent === true && n[0] === 1)
+      reach.reach("a committed write resent queued behind its session found as its answer states");
     if (none) reach.reach("a write answered as taking no effect found absent");
   }
   for (const table of ["m", "u", "ut"])
@@ -473,8 +538,11 @@ async function run(
     load = new Hold(),
     append = new Hold(),
     /** The resent write's log append (`History.resend`), released before the steps. */
-    resend = new Hold();
-  const holds = [stream, load, append, resend];
+    resend = new Hold(),
+    /** The `lost` writer's log append (`queuedHeld`) and its read's value load once resent. */
+    lostAppend = new Hold(),
+    reread = new Hold();
+  const holds = [stream, load, append, resend, lostAppend, reread];
   const holding = () => holds.some((hold) => hold.holding);
   /** Clients that ran a held blocker, and clients that ran a commit blocker. */
   const heldClients = new Set<number>();
@@ -497,6 +565,9 @@ async function run(
       for await (const chunk of source) void chunk;
     },
   };
+  // Histories draw transaction ends but never advance time. CPU starvation must not turn a
+  // failed transaction into an idle-timeout error (seed 1026, history 59 under contention).
+  vi.spyOn(IdleTransactionTimer.prototype, "setOpen").mockImplementation(() => undefined);
   const valueParts = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "valueParts")
     ?.value as (this: ChunkReader, row: number) => AsyncGenerator<Uint8Array>;
   vi.spyOn(ChunkReader.prototype, "valueParts").mockImplementation(async function* (
@@ -516,8 +587,19 @@ async function run(
     to: number,
   ) {
     const result = loadValues.call(this, from, to) as Promise<void> | void;
+    if (reread.armed && !reread.reached) return Promise.resolve(result).then(() => reread.pass());
     if (!(result instanceof Promise) || !load.armed || load.reached) return result;
     return result.then(() => load.pass());
+  });
+  const loadValuesOf = Object.getOwnPropertyDescriptor(ChunkReader.prototype, "loadValuesOf")
+    ?.value as (this: ChunkReader, ...args: unknown[]) => unknown;
+  vi.spyOn(ChunkReader.prototype, "loadValuesOf").mockImplementation(function (
+    this: ChunkReader,
+    ...args: unknown[]
+  ) {
+    const result = loadValuesOf.apply(this, args) as Promise<void> | void;
+    if (!reread.armed || reread.reached) return result;
+    return Promise.resolve(result).then(() => reread.pass());
   });
   const appendLog = Object.getOwnPropertyDescriptor(FileStoreSession.prototype, "appendLog")
     ?.value as (this: FileStoreSession, ...args: unknown[]) => Promise<unknown>;
@@ -527,6 +609,7 @@ async function run(
   ) {
     if (device === "lost") throw new Error("the device is gone");
     await resend.pass();
+    await lostAppend.pass();
     await append.pass();
     return appendLog.apply(this, args);
   } as never);
@@ -552,14 +635,18 @@ async function run(
     rows?: Request["rows"],
   ) => {
     const request: Request = { label, client, session, promise, ...(rows && { rows }) };
+    if (QUEUEABLE(label)) {
+      const earlier = [...requests]
+        .reverse()
+        .find((e) => e.client === client && e.session === session && QUEUEABLE(e.label));
+      if (earlier !== undefined && earlier.answer === undefined) request.behind = earlier;
+    }
     promise.then(
       () => {
         request.answer = { ok: true };
-        request.importsAtAnswer = importsOpened;
       },
       (error: unknown) => {
         request.answer = { ok: false, error };
-        request.importsAtAnswer = importsOpened;
       },
     );
     requests.push(request);
@@ -776,6 +863,9 @@ async function run(
     /** Clients whose dropped connection (a reconnect) still ran a held statement. */
     const droppedHolding = new Set<number>();
     const openImport = (c: number) => {
+      for (const r of requests)
+        if (r.answer === undefined && r.behind !== undefined && r.behind.answer === undefined)
+          r.queuedAtImport = true;
       if (holding()) reach.reach("an import opened while a read or commit was held");
       if (h0.exports.includes(c as Client)) reach.reach("an import on a client that exported");
       if (importers.some((k) => ended.has(k) && k !== c))
@@ -803,7 +893,13 @@ async function run(
       clients.push(protocol);
       connectedAt.set(index, importsNow());
       const connected = record("connect", index, 0, protocol.connect(port2));
-      return (await within(connected, DEADLINE_MS)) ? index : null;
+      return ready(
+        connected.then(
+          () => index,
+          () => index,
+        ),
+        null,
+      );
     };
     /** Drops `c`'s connection and connects it again: it resends what had no answer. */
     const reconnect = (c: number): Promise<unknown> => {
@@ -832,19 +928,132 @@ async function run(
     if (h0.resend !== "none") {
       const w = await connectNew();
       if (w !== null) {
-        resend.armed = h0.resend === "held" && deviceState() === "ok";
+        resend.armed = h0.resend !== "racing" && deviceState() === "ok";
         void statement(w, `INSERT INTO m VALUES (${String(commits++)})`, 0, "commit");
         for (let i = 0; i < 64 && resend.armed && !resend.reached; i++) await turns(1);
-        const i =
-          CLIENTS.find((k) => !importers.includes(k) && !ended.has(k)) ?? (await connectNew());
+        if (h0.resend === "alone" || h0.resend === "waiting") {
+          void reconnect(w);
+          await turns(32);
+        }
+        // Keep the history's original clients available for the drawn import steps.
+        const i = h0.resend === "alone" ? null : await connectNew();
         if (i !== null) {
           openImport(i);
           if (h0.resend === "held") await turns(32);
-          void reconnect(w);
+          if (h0.resend !== "waiting") void reconnect(w);
           await turns(32);
         }
         resend.release();
         await turns(32);
+        if (i !== null) {
+          for (let t = 0; t < 64 && !opened.some((o) => o.client === i); t++) await turns(1);
+          const own = opened.find((o) => o.client === i);
+          if (own !== undefined) {
+            aborted.add(importers.lastIndexOf(i));
+            await within(admin(i, "snapshotImportAbort", [own.id]), DEADLINE_MS);
+          }
+          await turns(32);
+        }
+      }
+    }
+    if (h0.lost !== "none" && deviceState() === "ok") {
+      /** Texts whose answers the relay drops, and their first sends' sequence and acknowledgement. */
+      const dropping = new Set<string>();
+      const sent = new Map<string, { seq: number; resolvedThrough: number }>();
+      const owner = new MessageChannel(),
+        relay = new MessageChannel();
+      ports.push(owner.port1, owner.port2, relay.port1, relay.port2);
+      server.accept(owner.port1);
+      const dropped = new Set<number>();
+      const doneDropped = new Set<number>();
+      owner.port2.onmessage = (event: MessageEvent) => {
+        const { t, seq } = event.data as { t?: unknown; seq?: unknown };
+        if (typeof seq !== "number" || !dropped.has(seq)) relay.port1.postMessage(event.data);
+        else if (t === "done") doneDropped.add(seq);
+      };
+      relay.port1.onmessage = (event: MessageEvent) => {
+        const { seq, text, resolvedThrough } = event.data as {
+          seq?: unknown;
+          text?: unknown;
+          resolvedThrough?: unknown;
+        };
+        if (
+          typeof seq === "number" &&
+          typeof text === "string" &&
+          typeof resolvedThrough === "number"
+        ) {
+          sent.set(text, { seq, resolvedThrough });
+          if (dropping.has(text)) dropped.add(seq);
+        }
+        owner.port2.postMessage(event.data);
+      };
+      const protocol = new ProtocolClient();
+      const w = clients.length;
+      clients.push(protocol);
+      connectedAt.set(w, importsNow());
+      if (await within(record("connect", w, 0, protocol.connect(relay.port2)), DEADLINE_MS)) {
+        const readText = "SELECT k FROM t WHERE v = 'y'";
+        const writeText = `INSERT INTO m VALUES (${String(commits++)})`;
+        const queued = h0.lost !== "ackAdvance";
+        if (queued) dropping.add(readText);
+        dropping.add(writeText);
+        lostAppend.armed = h0.lost === "queuedHeld";
+        void statement(w, readText, 0, "lost read");
+        const result = statement(w, writeText, 0, "commit");
+        const write = requests.at(-1);
+        for (
+          let i = 0;
+          i < 64 && !(lostAppend.armed ? lostAppend.reached : dropped.size === (queued ? 2 : 1));
+          i++
+        )
+          await turns(1);
+        await turns(32);
+        const first = sent.get(writeText);
+        if (
+          !queued &&
+          write !== undefined &&
+          first !== undefined &&
+          doneDropped.has(first.seq) &&
+          protocol.resolvedThrough > first.resolvedThrough &&
+          protocol.resolvedThrough < first.seq &&
+          !importsNow().inImport
+        ) {
+          void result.then(
+            (answer) => {
+              if ((answer as ClientResult).summary.replayed) write.lost = "ackAdvance";
+            },
+            () => undefined,
+          );
+        }
+        reread.armed = queued;
+        await within(reconnect(w), DEADLINE_MS);
+        for (let i = 0; i < 64 && reread.armed && !reread.reached; i++) await turns(1);
+        if (queued && reread.holding && write !== undefined && write.answer === undefined)
+          write.lost = "queued";
+        let importer: number | null = null;
+        if (h0.lost === "queued" || h0.lost === "queuedHeld") {
+          importer = await connectNew();
+          if (importer !== null) openImport(importer);
+        } else if (h0.lost === "queuedCancel") {
+          if (first !== undefined) {
+            if (write !== undefined && write.answer === undefined) write.cancelledByCaller = true;
+            clientAt(w).cancel(first.seq);
+          }
+        }
+        await turns(32);
+        reread.release();
+        lostAppend.release();
+        await turns(32);
+        // Its import ends before the steps, so they meet no replacement of this phase's.
+        if (importer !== null) {
+          for (let i = 0; i < 64 && !opened.some((o) => o.client === importer); i++) await turns(1);
+          const own = opened.find((o) => o.client === importer);
+          if (own !== undefined) {
+            aborted.add(importers.lastIndexOf(importer));
+            await within(admin(importer, "snapshotImportAbort", [own.id]), DEADLINE_MS);
+          }
+          await turns(32);
+        }
       }
     }
     for (const step of h0.steps) {
@@ -1058,7 +1267,7 @@ async function run(
           ["commit", "failed commit", "copy", "triggerCopy"].includes(r.label) &&
           error.name === "RecordedFailureError" &&
           codeOf(error) === "MINNOW_QUERY_CANCELLED";
-        const drainedQueued = error.name === "CancelledError" && (r.importsAtAnswer ?? 0) > 0;
+        const drainedQueued = error.name === "CancelledError" && r.queuedAtImport === true;
         return (
           (error.sqlState === "57014" || codeOf(error) === "MINNOW_QUERY_CANCELLED") &&
           !resentRecorded &&
@@ -1116,10 +1325,13 @@ async function run(
     if (close === null && deviceState() === "ok") {
       for (const o of opened)
         if (!ended.has(o.client))
-          await within(admin(o.client, "snapshotImportAbort", [o.id]), DEADLINE_MS);
+          await ready(
+            admin(o.client, "snapshotImportAbort", [o.id]).catch(() => undefined),
+            undefined,
+          );
       await turns(32);
       let servedKey = 100_000;
-      /** Whether client `c` is served, within the deadline: `SELECT 1` (its failure answers the
+      /** Whether client `c` is served: `SELECT 1` (its failure answers the
        * error's code), then an `INSERT … RETURNING` with its rows, a read-write transaction and a
        * prepared statement (#93 round 7 review, F2: a late client served `SELECT 1` and none of
        * its prepared statements passed a `SELECT 1` law). "ok", the failure, or "no answer". */
@@ -1162,10 +1374,7 @@ async function run(
             ));
           return failed ?? "ok";
         })();
-        return Promise.race([
-          served,
-          new Promise<string>((resolve) => setTimeout(() => resolve("no answer"), DEADLINE_MS)),
-        ]);
+        return ready(served, "no answer");
       };
       const dead: string[] = [];
       for (let c = 0; c < clients.length; c++) {
@@ -1181,7 +1390,12 @@ async function run(
           const { port1, port2 } = new MessageChannel();
           ports.push(port1, port2);
           server.accept(port1);
-          await within(clientAt(c).reconnect(port2), DEADLINE_MS);
+          await ready(
+            clientAt(c)
+              .reconnect(port2)
+              .catch(() => undefined),
+            undefined,
+          );
           answer = await serve(c);
         }
         if (answer !== "ok") dead.push(`${String(c)}: ${answer}`);
@@ -1194,17 +1408,15 @@ async function run(
       const freshAnswer = fresh === null ? "no connect" : await serve(fresh);
       let freshImport = "no connect";
       if (fresh !== null) {
-        const opening = admin(fresh, "snapshotImportOpen");
-        freshImport = (await within(opening, DEADLINE_MS))
-          ? await opening.then(
-              async (result) => {
-                const id = (result as { value?: unknown }).value;
-                await admin(fresh, "snapshotImportAbort", [String(id)]);
-                return "ok";
-              },
-              (error: unknown) => codeOf(error),
-            )
-          : "no answer";
+        const importing = admin(fresh, "snapshotImportOpen")
+          .then((result) =>
+            admin(fresh, "snapshotImportAbort", [String((result as { value?: unknown }).value)]),
+          )
+          .then(
+            () => "ok",
+            (error: unknown) => codeOf(error),
+          );
+        freshImport = await ready(importing, "no answer");
       }
       expect({ dead, freshAnswer, freshImport }, "the database serves its clients again").toEqual({
         dead: [],
@@ -1237,7 +1449,7 @@ for (const seed of seedsFor("next-owner-close-generated", [1011, 1027]))
       }),
       {
         seed,
-        numRuns: Number(process.env.RUNS ?? 80),
+        numRuns: Number(process.env.RUNS ?? 220),
         endOnFailure: true,
       },
     );

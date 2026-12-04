@@ -11462,6 +11462,8 @@ export const OWNER_CLOSE_REACH = [
   "the owner closed at 0 B",
   "a write answered as taking no effect found absent",
   "a write resent during an import found as its answer states",
+  "a resend that acknowledged past its first send answered from the ledger",
+  "a committed write resent queued behind its session found as its answer states",
 ] as const;
 
 export const NATIVE_WRITE_GROWTH_REACH = [
