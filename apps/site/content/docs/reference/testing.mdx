@@ -1593,13 +1593,17 @@ Only PostgreSQL supplies the input count and sum of absolute inputs used to boun
 reductions. The bound accounts for [aggregate input order](https://www.postgresql.org/docs/current/sql-expressions.html#SYNTAX-AGGREGATES),
 the final division of an average and inherited window-frame error, where applicable. A singleton
 must be exact. PostgreSQL's view definition supplies the number of `ORDER BY` keys, and its plan
-supplies the keys, directions and null placement. The checker uses a disk-backed index to check
-row multiplicity and independently checks that
-the measured values are in order by their own sort keys. Equal complete keys may appear in any
-order. For ordered `LIMIT`, a single expanded PostgreSQL result supplies both the answer size and
-the margin candidates. The generator refuses a margin that ends before the cutoff ties are closed,
-an `OFFSET` that splits a tie, and a nested `LIMIT`. The checker refuses rows outside that evidence
-and rejects any omitted candidate that must sort before the measured boundary. The export and
+supplies the keys, directions and null placement. A constant `ORDER BY` item dropped from the
+plan can cause the lane to reject a legal reply. The checker uses a disk-backed index to check row
+multiplicity and independently checks that the measured values are in order by their own sort
+keys. Equal complete keys may appear in any order. For ordered `LIMIT`, a single expanded
+PostgreSQL result supplies both the answer size and the margin candidates. The generator refuses
+exact ties that cross either boundary and nested `LIMIT` clauses. It does not close `float8` ties
+across an `OFFSET` or beyond the fetched margin. A legal reply that needs an excluded candidate
+is rejected, not accepted without evidence. The generator also rejects non-finite `real`,
+`double precision`, and `numeric` results, and unsupported sort types such as `character(n)`,
+`interval`, and `real`. The checker refuses rows outside the reference evidence and rejects any
+omitted candidate that must sort before the measured boundary. The export and
 `lookup_point_pk` check every value, not just counts or keys. Only the unfiltered `SELECT * FROM events_wide LIMIT n`
 permits any distinct subset of generated rows, checked using the same column value rules. Replies
 travel in chunks; the report retains digests, not the rows.

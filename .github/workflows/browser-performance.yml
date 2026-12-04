@@ -156,7 +156,7 @@ jobs:
           MINNOW: ${{ matrix.minnow }}
           RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
           CELLS: ${{ inputs.cells || '' }}
-          MEASURE_MARGIN: ${{ matrix.margin || inputs.measure_margin || false }}
+          MEASURE_MARGIN: ${{ matrix.minnow != 'legacy' && (matrix.margin || inputs.measure_margin) || false }}
         run: |
           if [[ "$SCALE" == smoke ]]; then SCALE=W50K,S01; fi
           args=(--minnow="$MINNOW" --scale="$SCALE" --out=browser-perf-results)
