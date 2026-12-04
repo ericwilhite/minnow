@@ -84,8 +84,13 @@ const SQL_ENGINE_MODULES =
 // #110 escape strings read as PostgreSQL does under next/ (engine/escape-strings.js, the one
 // decoder, and its tokenizer branches in query.js): 1,189,835 raw / 357,544 gzip, +4,473 / +1,733
 // over main 20db82c5. Raise raw once by 4.25 KiB and gzip by 1.75 KiB; isolation stays.
-const COMPLETE_ENTRY_RAW_BUDGET = 1162 * 1024;
-const COMPLETE_ENTRY_GZIP_BUDGET = 349.25 * 1024;
+// #118 string constants continued across a newline under next/ (quoteContinuation in
+// escape-strings.js and its tokenizer calls in query.js, then the quote-continuation.js leaf),
+// measured at each of its commits on main ea9ab8b6: at most 1,190,298 raw (the head, +429) /
+// 357,706 gzip (after the UESCAPE-clause fix, +168). Raise raw once by 512 and gzip by 256;
+// isolation stays.
+const COMPLETE_ENTRY_RAW_BUDGET = 1162.5 * 1024;
+const COMPLETE_ENTRY_GZIP_BUDGET = 349.5 * 1024;
 // The engine with the larger durable adapter, OPFS.
 // JSON_TABLE metadata: 1,585,069 raw / 458,168 gzip bytes; counterfactual
 // 1,584,618 / 458,049 (+451 / +119). Raw cap +512 once, gzip cap unchanged.
@@ -118,8 +123,11 @@ const COMPLETE_ENTRY_GZIP_BUDGET = 349.25 * 1024;
 // once by 4.25 KiB and gzip by 1.75 KiB; no next/ or test input is reachable.
 // #111 foreign-key support kinds in the shared name leaf: 1,602,312 raw / 464,482 gzip (+34 / +33
 // over a1068192). Raise raw once by 256; gzip stays; no next/ or test input is reachable.
-const ENGINE_WITH_OPFS_RAW_BUDGET = 1565 * 1024;
-const ENGINE_WITH_OPFS_GZIP_BUDGET = 453.75 * 1024;
+// #118 constants continued across a newline: at most 1,602,741 raw (the head, +429 over ea9ab8b6)
+// / 464,647 gzip (after the UESCAPE-clause fix, +165; the head's 464,619 fits). Raise raw once by
+// 256 and gzip by 256; no next/ or test input is reachable.
+const ENGINE_WITH_OPFS_RAW_BUDGET = 1565.25 * 1024;
+const ENGINE_WITH_OPFS_GZIP_BUDGET = 454 * 1024;
 // The IndexedDB-only worker entry: the whole engine, the host, and one adapter, bundled without
 // code splitting the way Vite's default iife worker format does.
 // JSON_TABLE metadata: 1,581,102 raw / 455,735 gzip bytes; counterfactual
@@ -148,7 +156,9 @@ const ENGINE_WITH_OPFS_GZIP_BUDGET = 453.75 * 1024;
 // 2.25 KiB.
 // #110 escape strings: 1,598,287 raw (+4,473 over 20db82c5, which had 42 bytes left). Raise raw
 // once by 4.5 KiB.
-const INDEXEDDB_WORKER_RAW_BUDGET = 1561 * 1024;
+// #118 constants continued across a newline: at most 1,598,750 raw (the head, +429 over
+// ea9ab8b6). Raise raw once by 512.
+const INDEXEDDB_WORKER_RAW_BUDGET = 1561.5 * 1024;
 // Native trigger-name folding: 1,587,617 raw / 457,994 gzip bytes (+100 / +28).
 // The old gzip cap is exceeded by 10 bytes. Raise once by 128; raw and isolation caps stay.
 // Bounded boolean regex (3dc95943): 1,588,261 raw / 458,253 gzip bytes with the
@@ -158,7 +168,9 @@ const INDEXEDDB_WORKER_RAW_BUDGET = 1561 * 1024;
 // #99 prefix minus and trailing point: 459,295 gzip (+113 over 30caa9b6). Raise gzip once by 256.
 // #109 one seam for engine-made names: 460,080 gzip (+785 over 4b4e6462). Raise gzip once by 768.
 // #110 escape strings: 461,897 gzip (+1,689 over 20db82c5). Raise gzip once by 1.75 KiB.
-const INDEXEDDB_WORKER_GZIP_BUDGET = 451.25 * 1024;
+// #118 constants continued across a newline: at most 462,104 gzip (after the UESCAPE-clause fix,
+// +149 over ea9ab8b6; the head's 462,080 is exactly the old cap). Raise gzip once by 256.
+const INDEXEDDB_WORKER_GZIP_BUDGET = 451.5 * 1024;
 // What a page that hosts the engine in a worker ships on the main thread: the client, the schema
 // DSL and error classes, the Kysely dialect and live queries, and the React hooks, with `kysely`
 // and `react` left to the application. 105.9 KiB raw / 31.6 KiB gzip.

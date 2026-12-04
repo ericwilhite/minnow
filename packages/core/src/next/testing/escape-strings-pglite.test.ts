@@ -12,7 +12,11 @@
  * Each history builds one literal from drawn pieces (plain text, simple escapes, byte escapes
  * forming valid or invalid UTF-8 or a zero byte, Unicode escapes, pairs, lone surrogates, bad code
  * points, short escapes) and uses it in one context: a SELECT, an INSERT, a literal or expression
- * DEFAULT, a CHECK, a generated column or a view body. The last four are stored as written and
+ * DEFAULT, a CHECK, a generated column or a view body. A literal may be split into quoted parts
+ * (scan.l `quotecontinue`, ADJACENT_LITERAL_CONTINUATION): parts joined by whitespace holding a
+ * newline are one constant, read in the first part's state, also through a byte run or a U&
+ * escape; without a newline, or across a block comment, they are two constants and a syntax
+ * error. A plain '…' literal takes these splits too. The last four are stored as written and
  * parsed again when used. Or it binds a parameter that may hold a zero byte. Each statement is
  * compared with PGlite: the rows, or the SQLSTATE (and the message for 22021, which names the
  * offending bytes).
@@ -102,8 +106,42 @@ const BYTE_CODE_POINTS = [
   0x41, 0x80, 0xe9, 0x7ff, 0x800, 0x20ac, 0xd7ff, 0xe000, 0x10000, 0x1f600, 0x10ffff,
 ];
 
+/**
+ * What may join two quoted parts (scan.l `quotecontinue`): whitespace with at least one newline,
+ * `--` comments among it. Without a newline, or with a block comment, they stay two constants.
+ */
+const CONTINUES = ["\n", "\r\n", "\r", " \t\n  ", "\f\n\v", "\v\n", " -- c\n", "\n-- c\n", "\n\n"];
+const SEPARATES = [" ", "\t", " /* c */\n", "\n/* c */ "];
+/** A quote ending one part and opening the next, continued or not. */
+function gap(continued: Reached): fc.Arbitrary<Piece> {
+  return fc.oneof(
+    { weight: 3, arbitrary: fc.constantFrom(...CONTINUES).map((g) => ok(`'${g}'`, continued)) },
+    {
+      weight: 1,
+      arbitrary: fc
+        .constantFrom(...SEPARATES)
+        .map((g) => bad(`'${g}'`, "two strings without a newline between them, refused 42601")),
+    },
+  );
+}
+
 const ePiece: fc.Arbitrary<Piece> = fc.oneof(
   { weight: 4, arbitrary: fc.constantFrom(...PLAIN).map((text) => ok(text)) },
+  { weight: 2, arbitrary: gap("an E string continued across a newline, accepted") },
+  {
+    weight: 1,
+    // The bytes of one character split by a continuation: the literal is checked as a whole.
+    arbitrary: fc
+      .tuple(fc.constantFrom(0xe9, 0x20ac, 0x1f600), fc.nat(), fc.constantFrom(...CONTINUES))
+      .map(([code, at, g]) => {
+        const bytes = utf8(code).map(octal);
+        const cut = 1 + (at % (bytes.length - 1));
+        return ok(
+          `${bytes.slice(0, cut).join("")}'${g}'${bytes.slice(cut).join("")}`,
+          "a character's bytes split by a continuation, accepted",
+        );
+      }),
+  },
   {
     weight: 2,
     arbitrary: fc
@@ -192,6 +230,24 @@ function uPiece(e: string): fc.Arbitrary<Piece> {
   const escaped = (text: string) => text.replaceAll(e, e + e);
   return fc.oneof(
     { weight: 4, arbitrary: fc.constantFrom(...PLAIN, "\\").map((text) => ok(escaped(text))) },
+    { weight: 2, arbitrary: gap("a U& string continued across a newline, accepted") },
+    {
+      weight: 1,
+      // A continued part is read with the first part's escape character: an escape may span it.
+      arbitrary: fc
+        .tuple(
+          fc.constantFrom(...CODE_POINTS),
+          fc.integer({ min: 0, max: 3 }),
+          fc.constantFrom(...CONTINUES),
+        )
+        .map(([code, cut, g]) => {
+          const digits = hex4(code);
+          return ok(
+            `${e}${digits.slice(0, cut)}'${g}'${digits.slice(cut)}`,
+            "a U& escape split by a continuation, accepted",
+          );
+        }),
+    },
     { weight: 1, arbitrary: fc.constant(ok(e + e)) },
     {
       weight: 4,
@@ -229,8 +285,22 @@ function uPiece(e: string): fc.Arbitrary<Piece> {
 const VALID_UESCAPE = ["!", "#", "*", "~", "\\", "%"];
 const INVALID_UESCAPE = ["a", "+", " ", "!!", "''", "F"];
 
-/** A literal: E'…' or U&'…' [UESCAPE], from one to five pieces. */
+/** A plain '…' piece: no escapes, so a backslash is itself. */
+const plainPiece: fc.Arbitrary<Piece> = fc.oneof(
+  { weight: 4, arbitrary: fc.constantFrom(...PLAIN, "\\", "\\n").map((text) => ok(text)) },
+  { weight: 3, arbitrary: gap("a plain string continued across a newline, accepted") },
+);
+
+/** A literal: '…', E'…' or U&'…' [UESCAPE], from one to five pieces. */
 const literal = fc.oneof(
+  {
+    weight: 1,
+    arbitrary: fc.array(plainPiece, { minLength: 1, maxLength: 5 }).map((pieces) => ({
+      sql: `'${pieces.map((p) => p.sql).join("")}'`,
+      pieces,
+      form: "plain" as const,
+    })),
+  },
   {
     weight: 3,
     arbitrary: fc.array(ePiece, { minLength: 1, maxLength: 5 }).map((pieces) => ({
@@ -331,8 +401,9 @@ const CONTEXTS: Record<
   },
 };
 
-// A fresh PGlite and a fresh owner per seed: one PGlite answers 54001 after a few thousand
-// statements, and one seed's failure (a mutant's, while shrinking) must not fail the next seed.
+// A fresh owner per seed, and a fresh PGlite per seed and every 250 histories: one PGlite answers
+// 54001 after a few thousand statements (about 550 histories here), and one seed's failure (a
+// mutant's, while shrinking) must not fail the next seed.
 let pg: PGlite;
 let db: MinnowDatabaseClient;
 
@@ -383,11 +454,16 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
   it(`decodes escape strings and parameters as PostgreSQL (seed ${String(seed)})`, async () => {
     const reach = createReach("next escape strings", NEXT_ESCAPE_STRING_REACH, { minimum: 3 });
     pg = new PGlite();
+    let histories = 0;
     const owner = await publicOwner();
     db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     await fc.assert(
       fc.asyncProperty(history, async (drawn) => {
         reach.beginHistory();
+        if (++histories % 250 === 0) {
+          await pg.close();
+          pg = new PGlite();
+        }
         if ("parameter" in drawn) {
           const { value, type } = drawn.parameter;
           const sql = `SELECT $1::${type} AS v`;
@@ -437,7 +513,7 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
           if (fault?.endsWith(firstFailure ?? "")) reach.reach(fault);
         }
       }),
-      { seed, numRuns: 400 },
+      { seed, numRuns: 700 },
     );
     await pg.close();
     await owner.close();
