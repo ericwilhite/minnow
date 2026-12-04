@@ -174,4 +174,20 @@ export default tseslint.config(
     ],
     rules: { "no-restricted-imports": "off" },
   },
+  {
+    // A key delta's fields stay named (key-delta-layout.test.ts): `#` fields are keyed stores,
+    // and past 12 of them a delta can become a dictionary that holds more than it charges.
+    files: ["packages/core/src/next/write/key-hash.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "ClassDeclaration[id.name='KeyDelta'] > ClassBody > PropertyDefinition[key.type='PrivateIdentifier']",
+          message:
+            "KeyDelta's fields are TypeScript-private (`private _x`), not `#`: see its class comment.",
+        },
+      ],
+    },
+  },
 );
