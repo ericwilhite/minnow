@@ -75,6 +75,7 @@ import {
   PLAN_STALE_WAIT_ANALYSIS_REACH,
   PLAN_STALE_WAIT_ARMS_REACH,
   PLAN_STALE_WAIT_REACH,
+  PLAN_STALE_WAIT_RELEASE_REACH,
 } from "../../testing/reach.js";
 import { planStaleReset } from "./plan-stale-wait-pglite-reset.test-support.js";
 import {
@@ -105,9 +106,11 @@ export type ArmsReach = ReturnType<typeof createReach<(typeof PLAN_STALE_WAIT_AR
 type AnalysisReach = ReturnType<
   typeof createReach<(typeof PLAN_STALE_WAIT_ANALYSIS_REACH)[number]>
 >;
+type ReleaseReach = ReturnType<typeof createReach<(typeof PLAN_STALE_WAIT_RELEASE_REACH)[number]>>;
 /**
- * The campaign's reaches: its states, its pairs' and `analysisHistory`'s (generated histories
- * only; the last asserted where that property runs, part 2).
+ * The campaign's reaches: its states, its pairs', `analysisHistory`'s and those of
+ * `releaseHistory` and `quotedHistory` (generated histories only; the last two asserted where
+ * those properties run, part 2).
  */
 export const planStaleReach = () => ({
   reach: createReach("plan-stale wait", PLAN_STALE_WAIT_REACH),
@@ -120,6 +123,11 @@ export const planStaleReach = () => ({
     {
       minimum: 3,
     },
+  ),
+  release: createReach(
+    "plan-stale wait (analysis order and lock releases)",
+    PLAN_STALE_WAIT_RELEASE_REACH,
+    { minimum: 3 },
   ),
 });
 const PINNED_KEYS = new Set(PINNED.map((h) => JSON.stringify(h)));
@@ -143,6 +151,8 @@ interface Expected {
   readonly early: ReadonlySet<number>;
   /** Waiters cancelled while they wait (only those PostgreSQL does not finish at once). */
   readonly cancelled: ReadonlySet<number>;
+  /** Waiters PostgreSQL queued for a lock when they arrived (for reach). */
+  readonly waited: ReadonlySet<number>;
   readonly state: string;
   readonly heldCopy?: boolean;
   /** next/ runs after the holder a waiter PostgreSQL ran before it, on what the holder changed:
@@ -172,6 +182,14 @@ async function pgVisible(name: string): Promise<boolean> {
     name,
   ]);
   return result.rows[0]?.found === true;
+}
+/** The columns of table `name` in PostgreSQL's committed catalog now. */
+async function pgColumns(name: string): Promise<string[]> {
+  const result = await pg.query<{ c: string }>(
+    "SELECT attname AS c FROM pg_attribute WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped",
+    [name],
+  );
+  return result.rows.map((row) => row.c);
 }
 async function pgTrigger(name: string): Promise<boolean> {
   const result = await pg.query<{ n: number }>(
@@ -327,7 +345,9 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
     await pg.exec("ROLLBACK");
   }
   const holderCreates = new Set(change.creates ?? []);
-  const holderLocks = change.locks;
+  // What A holds: what its change took, then, once it rolls back to its savepoint, what it took
+  // before it (`Change.retained`).
+  let holderLocks = change.locks;
   // The lock queue: waiters that wait (their locks up to the one they wait for) or block on a
   // catalog row (all theirs, granted), in arrival order.
   interface Queued {
@@ -395,6 +415,17 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
           break;
         }
         continue;
+      }
+      // An INSERT's target columns, checked once its target's lock was granted and before its
+      // SELECT's sources are locked (transformInsertStmt): a missing or repeated one is its answer
+      // at once, whatever lock a source then needs (#69 r19 review P1-1).
+      if (step.afterTargets !== undefined) {
+        const columns = await pgColumns(step.afterTargets.table);
+        const named = step.afterTargets.columns;
+        if (named.some((c) => !columns.includes(c)) || new Set(named).size < named.length) {
+          cls = "at once";
+          break;
+        }
       }
       if (!(await pgVisible(step.lock))) {
         if (step.ifExists === true) skipped++;
@@ -476,6 +507,7 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
     };
   };
   const classes: Class[] = [];
+  const waited = new Set<number>();
   const skips = new Set<number>();
   /** Copies of row 1 held behind a queued write of it (declared above), not cancelled. */
   const heldCopies = new Set<number>();
@@ -502,6 +534,7 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
       // row 1 (301) PostgreSQL ran at once and next/ runs ahead of the scan, held back above.
       await snapshot(i, heldCopies.size > 0 ? [301] : []);
       queue.push({ i, locks, creates, rows, wants: rowsOf(i), blocked: cls === "blocked" });
+      waited.add(i);
     }
   }
   // Answered at once by next/ too: PostgreSQL's at-once answers (an error, a skip, a prepare
@@ -574,18 +607,9 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
   // else conflicts (#69 r7 review P1 4): each waiter behind it is decided again, in order, on the
   // catalog then. One answered then is no longer waiting (a later cancellation finds it done);
   // next/ answers an error or a skip at once too, and queues one PostgreSQL runs for its turn.
-  const cancelled = new Set<number>();
-  for (const i of h.waiters.keys()) {
-    const at = queue.findIndex((q) => q.i === i);
-    if (h.waiters[i]?.cancel !== true || at < 0 || early.has(i)) continue;
-    cancelled.add(i);
-    queue.splice(at, 1);
-    // A held copy cancelled stored nothing: the scans after it never see its row.
-    if (heldCopies.delete(i) && heldCopies.size === 0)
-      for (const [j, taken] of snapshots)
-        if (j > i && taken.ids !== undefined)
-          snapshots.set(j, { ids: taken.ids.filter((id) => id !== 301) });
-    for (const q of queue.slice(at)) {
+  /** Each waiter queued from `from` on, decided again in order on the catalog now. */
+  const redecide = async (from: number): Promise<void> => {
+    for (const q of queue.slice(from)) {
       const place = queue.indexOf(q);
       const again = await classify(q.i, queue.slice(0, place));
       if (again.cls === "waits" || again.cls === "blocked") {
@@ -610,6 +634,26 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
       if (atOnce && !behindRun) early.add(q.i);
       else for (const name of changed(q.i)) ranNames.add(name);
     }
+  };
+  const cancelled = new Set<number>();
+  for (const i of h.waiters.keys()) {
+    const at = queue.findIndex((q) => q.i === i);
+    if (h.waiters[i]?.cancel !== true || at < 0 || early.has(i)) continue;
+    cancelled.add(i);
+    queue.splice(at, 1);
+    // A held copy cancelled stored nothing: the scans after it never see its row.
+    if (heldCopies.delete(i) && heldCopies.size === 0)
+      for (const [j, taken] of snapshots)
+        if (j > i && taken.ids !== undefined)
+          snapshots.set(j, { ids: taken.ids.filter((id) => id !== 301) });
+    await redecide(at);
+  }
+  // A rolls back to its savepoint once every waiter arrived (`History.after`): the locks it took
+  // after it are released, and every analysis waiting on them runs again at once, in queue order,
+  // on the committed catalog; those A took before it stay (#69 r19 review P1-2).
+  if (h.after?.startsWith("rollback to s") === true) {
+    holderLocks = change.retained ?? {};
+    await redecide(0);
   }
   if (h.end === "COMMIT") {
     await pg.exec("BEGIN");
@@ -655,7 +699,7 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
       ));
   if (afterHolder && !postgresCopy) {
     const serial = await serialAfterHolder(h, { classes, answers, early, cancelled });
-    return { classes, arrival, early, cancelled, ...serial, afterHolder, heldCopy };
+    return { classes, arrival, early, cancelled, waited, ...serial, afterHolder, heldCopy };
   }
   const state = await settled((sql) => pgAnswer(sql));
   return {
@@ -664,6 +708,7 @@ async function postgres(h: History, postgresCopy = false): Promise<Expected> {
     arrival,
     early,
     cancelled,
+    waited,
     state,
     afterHolder: afterHolder && !postgresCopy,
     heldCopy,
@@ -679,6 +724,7 @@ function noteReach(
   /** Absent for a pinned history: the pairs count only where the generator drew them. */
   arms: ArmsReach | undefined,
   analysis: AnalysisReach | undefined,
+  release: ReleaseReach | undefined,
 ): void {
   const committed = h.end === "COMMIT";
   if (!committed) reach.reach("rolled back");
@@ -971,6 +1017,60 @@ function noteReach(
       if (!early && answer === "0A000")
         analysis?.reach("a prepared write still blocked after a cancellation, refused after A");
     }
+    // #69 r19 review P1-1 and P1-2 (`releaseHistory`): which relation A locked, how its lock ended.
+    if (w.verb.startsWith("insert rt")) {
+      const relation = /^(?:alter|write) (r[tspr])/u.exec(h.change)?.[1];
+      const end = h.change.startsWith("write")
+        ? "cancel"
+        : h.change.endsWith("before and after a savepoint")
+          ? "kept"
+          : h.change.endsWith("after a savepoint")
+            ? "rollback to"
+            : "end";
+      const sourceError = w.verb === "insert rt from rs's c";
+      const targetError = !sourceError && w.column === "c";
+      const waited = expected.waited.has(i);
+      const refused = answer === "42703";
+      if (targetError && early && refused && !waited) {
+        if (relation === "rs")
+          release?.reach("a target-column error answered before its SELECT's source is locked");
+        if (relation === "rp")
+          release?.reach(
+            "a target-column error answered before its foreign key's parent is locked",
+          );
+        if (relation === "rr")
+          release?.reach(
+            "a target-column error answered before the table its trigger reads is locked",
+          );
+      }
+      if (sourceError && early && refused && !waited && (relation === "rp" || relation === "rr"))
+        release?.reach("a source-column error answered before a fired action's table is locked");
+      if (targetError && relation === "rt" && !early)
+        release?.reach("an INSERT waiting for its target's lock, its columns checked after A");
+      if (sourceError && relation === "rs" && !early)
+        release?.reach("an INSERT waiting for its source's lock, its SELECT analysed after A");
+      if ((targetError || sourceError) && waited && early && refused) {
+        if (end === "rollback to")
+          release?.reach("a waiting analysis released by ROLLBACK TO, refused before A goes on");
+        if (end === "cancel")
+          release?.reach(
+            "a waiting analysis released by a cancelled waiter ahead, refused at once",
+          );
+      }
+      if ((targetError || sourceError) && waited && !early && end === "kept")
+        release?.reach("an analysis kept waiting by a lock A took before its savepoint");
+      if (!targetError && !sourceError && (relation === "rp" || relation === "rr") && waited && ok)
+        release?.reach("a valid INSERT waiting for a fired action's lock, served");
+    }
+    // #69 r19 review P2-3 (`quotedHistory`): a DDL of qp behind the RowShare A's trigger took.
+    if (w.verb === "drop qp's c" && !early)
+      release?.reach(
+        !h.change.includes('"a,b"')
+          ? "a DDL waiting for a foreign-key lock a trigger took, beside a column named ab"
+          : h.change.endsWith("quoted first")
+            ? 'a DDL waiting for a foreign-key lock a trigger took after updating "a,b"'
+            : 'a DDL waiting for a foreign-key lock a trigger took before updating "a,b"',
+      );
     // #69 r14 review (R5): a cascade's DELETE of a child row A holds FOR KEY SHARE waits for A.
     if (
       w.verb === "delete parent" &&
@@ -996,8 +1096,13 @@ function executing(answer: string): boolean {
  * what PostgreSQL's does (#69 r17 review, SINGLE_WRITER_READ_BEFORE_QUEUED_WRITE's other side).
  */
 async function settled(ask: (sql: string) => Promise<Answer>): Promise<string> {
-  const u = await ask("SELECT * FROM u ORDER BY 1");
-  return [await finalState(ask), ...(u === "42P01" ? [] : [`u: ${u}`])].join("\n");
+  const lines = [await finalState(ask)];
+  // u where a waiter created it; `releaseHistory`'s rt and `quotedHistory`'s qp and qm.
+  for (const table of ["u", "rt", "qp", "qm"]) {
+    const rows = await ask(`SELECT * FROM ${table} ORDER BY 1`);
+    if (rows !== "42P01") lines.push(`${table}: ${rows}`);
+  }
+  return lines.join("\n");
 }
 
 /** Creators of u, and statements naming what one created (`HELD_DEPENDENT_DDL`). */
@@ -1035,7 +1140,7 @@ export async function freshPostgres(): Promise<void> {
 /** One history of the campaign: PostgreSQL's schedule in PGlite, then next/, compared (header). */
 export async function checkHistory(
   h: History,
-  { reach, arms, analysis }: ReturnType<typeof planStaleReach>,
+  { reach, arms, analysis, release }: ReturnType<typeof planStaleReach>,
 ): Promise<void> {
   // PGlite 0.5.5 wears out on errors: a bare instance with no schema answers 54001 (stack depth
   // limit exceeded) after 1,701 caught `SELECT 1/0`, while 20,000 statements that succeed pass.
@@ -1046,6 +1151,7 @@ export async function checkHistory(
   reach.beginHistory();
   arms.beginHistory();
   analysis.beginHistory();
+  release.beginHistory();
   let expected = await postgres(h);
   const actual = await minnow(h, expected.cancelled, settled);
   const context = JSON.stringify(h);
@@ -1072,5 +1178,13 @@ export async function checkHistory(
   ).toEqual([...expected.early].sort());
   expect(actual.state, `${context}: t, audit and the names taken`).toBe(expected.state);
   const pinned = PINNED_KEYS.has(context);
-  noteReach(h, expected, actual, reach, pinned ? undefined : arms, pinned ? undefined : analysis);
+  noteReach(
+    h,
+    expected,
+    actual,
+    reach,
+    pinned ? undefined : arms,
+    pinned ? undefined : analysis,
+    pinned ? undefined : release,
+  );
 }

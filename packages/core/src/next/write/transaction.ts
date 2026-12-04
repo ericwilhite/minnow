@@ -139,6 +139,8 @@ export interface EngineHooks {
   checkNativeStepReady?(statement: StatementImpl): void;
   /** A statement closed (ended or rolled back): its forecasts may now be reclaimable. */
   statementEnded?(): void;
+  /** A subtransaction rolled back statements whose relation locks are gone. */
+  holderLocksReleased?(): void;
   /** The write owner's holdings, kept for whichever statement holds the writer turn. */
   writerHoldings?(): LentHoldings;
   /** What the governor has free above its reserve now (a constraint check's refusal reports it). */
@@ -469,8 +471,10 @@ export class TransactionImpl implements WriteTransaction {
     // subtransaction's locks at ROLLBACK TO (#69 r7 review P2: a later writer waited on a phantom
     // ALTER lock and then created an index PostgreSQL refused at once).
     const ran = this.#savepointStatements.get(savepoint.statement);
-    if (ran !== undefined && this.statements.length > ran)
+    if (ran !== undefined && this.statements.length > ran) {
       this.statements = this.statements.slice(0, ran);
+      this.hooks.holderLocksReleased?.();
+    }
     for (const statement of this.#savepoints.keys())
       if (statement > savepoint.statement) {
         this.#savepoints.delete(statement);

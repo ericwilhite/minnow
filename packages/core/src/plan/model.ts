@@ -338,6 +338,8 @@ export interface SelectItem {
 export interface TableSource {
   table: string;
   alias: string;
+  /** The one-row source of a block with no FROM (next/ only), not a relation of that name. */
+  noFrom?: true;
   derived?: CompiledQuery;
   union?: { blocks: CompiledQuery[]; ops: SetOperator[] };
   recursive?: RecursiveCte;

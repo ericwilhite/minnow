@@ -43,6 +43,7 @@ import {
   history,
   minnow,
   reachable,
+  RELEASE_AFTER,
   steps,
   render,
   served,
@@ -87,6 +88,8 @@ function serialState(h: History) {
 const outcome = (answer: Answer): "served" | "refused" =>
   answer.startsWith("ok ") ? "served" : "refused";
 
+/** A's statements after arrival here: not those on relations only other generators create. */
+const SERIAL_AFTER = Object.keys(AFTER).filter((key) => !(key in RELEASE_AFTER));
 /** Histories with A acting again after arrival, and foreign-key waiters, up to four waiters. */
 const drawnHistory: fc.Arbitrary<History> = history
   .chain((h) =>
@@ -94,7 +97,7 @@ const drawnHistory: fc.Arbitrary<History> = history
       .record({
         after:
           h.holder === "transaction"
-            ? fc.option(fc.constantFrom(...Object.keys(AFTER)), { nil: undefined, freq: 2 })
+            ? fc.option(fc.constantFrom(...SERIAL_AFTER), { nil: undefined, freq: 2 })
             : fc.constant(undefined),
         child: fc.array(fc.boolean(), { minLength: h.waiters.length, maxLength: h.waiters.length }),
         extra: fc.option(waiter(h.change), { nil: undefined, freq: 2 }),

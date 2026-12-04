@@ -14480,6 +14480,30 @@ export const PLAN_STALE_WAIT_ANALYSIS_REACH = [
 ] as const;
 
 /**
+ * #69 r20 (the r19 review's P1-1, P1-2 and P2-3; lead rulings #69 r20): `releaseHistory` and
+ * `quotedHistory`, in plan-stale-wait PGlite part 2. An INSERT's analysis error beside A's lock of
+ * each relation it names (target, source, foreign key's parent, trigger read), and each way that
+ * lock ends (COMMIT or ROLLBACK, ROLLBACK TO a savepoint, a lock kept from before the savepoint, a
+ * cancelled waiter ahead); and a DDL behind the lock A's trigger took through a quoted column.
+ * Generated histories only, each state at least three times a seed.
+ */
+export const PLAN_STALE_WAIT_RELEASE_REACH = [
+  "a target-column error answered before its SELECT's source is locked",
+  "a target-column error answered before its foreign key's parent is locked",
+  "a target-column error answered before the table its trigger reads is locked",
+  "a source-column error answered before a fired action's table is locked",
+  "an INSERT waiting for its target's lock, its columns checked after A",
+  "an INSERT waiting for its source's lock, its SELECT analysed after A",
+  "a waiting analysis released by ROLLBACK TO, refused before A goes on",
+  "a waiting analysis released by a cancelled waiter ahead, refused at once",
+  "an analysis kept waiting by a lock A took before its savepoint",
+  "a valid INSERT waiting for a fired action's lock, served",
+  'a DDL waiting for a foreign-key lock a trigger took after updating "a,b"',
+  'a DDL waiting for a foreign-key lock a trigger took before updating "a,b"',
+  "a DDL waiting for a foreign-key lock a trigger took, beside a column named ab",
+] as const;
+
+/**
  * A write step's hold to its last append (next/write/step-hold.test.ts, R* PR 3a): a step that
  * waits for its rows, with a request queued behind it.
  */

@@ -146,11 +146,15 @@ The 1.0 rebuild keeps one small cache that no database's budget is charged for, 
 database in the page or process shares it. While a transaction holds the writer turn, statements
 arriving on other connections are parsed to find out which tables they lock, and what was found
 is kept so the same statement is not parsed again. Only the tables and lock modes are kept, not
-the parse, and only for statements of at most 4,096 characters, at most 128 of them and 64 KiB of
-text in all. That keeps it to about 2 MB, reached by short statements that each name a few
-hundred different tables with names of one or two letters (1.9 MB measured on Node.js 22 and 24,
-1.5 MB on Node.js 26); typical statements leave far less. Longer statements, such as bulk `INSERT`s,
-are parsed again whenever they are needed.
+the parse, and only for statements of at most 4,096 characters, at most 128 of them and 65,536
+UTF-16 code units in all. A table named twice in one statement, such as in a `WITH` query
+used twice, is kept once. That keeps it under 3.5 MB of JavaScript heap. The densest statements
+measured, short locking reads (`FOR UPDATE`) that each name a few hundred tables with names of
+one or two letters, kept 2.74 MB on Node.js 22 and 24 and 2.27 MB on Node.js 26; the test suite
+checks the 3.5 MB bound on every supported Node.js version. This is a heap measurement, and
+other JavaScript engines lay out objects differently, so it varies there. Typical statements
+leave far less. Longer statements, such as bulk `INSERT`s, are parsed again whenever they are
+needed.
 
 ## Choosing numbers
 

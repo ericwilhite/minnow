@@ -152,9 +152,43 @@ it("keeps no parse of a long statement once it is gone", () => {
 }, 120_000);
 
 /**
+ * The relations a statement's lock walk keeps (owner/locks.ts `querySources`): each relation it
+ * reads once, however often its expanded `WITH` queries name it (#69 r19 review P2-1: a view over
+ * two CTEs, each used twice, kept seven steps for t), and only relations. A source the parser
+ * makes (no FROM, a VALUES list, generate_series, a recursive CTE's reference to itself) is told
+ * by its structure, not its name, so a real table named like one is a relation (#69 r19 review
+ * P2-2: `"(dual)"` was taken for the no-FROM source and its lock was lost).
+ */
+it("keeps one source step per relation a statement reads, and only relations", () => {
+  const sources = (sql: string) =>
+    (lockSteps(sql) ?? []).flatMap((step) =>
+      step.kind === "relation" && step.of === "source" ? [step.name] : [],
+    );
+  expect(
+    sources(
+      "CREATE VIEW w AS WITH c AS (SELECT id FROM t), d AS (SELECT a.id FROM c a, c b) SELECT x.id FROM d x, d y",
+    ),
+  ).toEqual(["t"]);
+  expect(sources('CREATE VIEW v AS SELECT id FROM "(dual)"')).toEqual(["(dual)"]);
+  expect(sources("CREATE VIEW v AS SELECT 1 AS one")).toEqual([]);
+  expect(
+    sources("INSERT INTO t (id) SELECT x FROM (VALUES (1), (2)) v (x) JOIN u ON u.id = x"),
+  ).toEqual(["u"]);
+  expect(sources("INSERT INTO t (id) SELECT * FROM generate_series(1, 3)")).toEqual([]);
+  expect(
+    sources(
+      "INSERT INTO t (id) WITH RECURSIVE r (n) AS (SELECT id FROM u UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r",
+    ),
+  ).toEqual(["u"]);
+});
+
+/**
  * Law (engine/memory.mdx "Outside the budgets": the parse cache keeps the tables and lock modes it
- * derives from a text, not the parse, about 2 MB at most): the texts it keeps, at their densest,
- * leave no more than 2 MB beyond the same texts a few characters longer, which it never keeps.
+ * derives from a text, not the parse, under 3.5 MB of heap on every supported Node.js): these
+ * dense shapes leave less than 3.5 MB beyond the same texts a few characters longer, which it
+ * never keeps. The bound is 20% over the largest measured (#69 r19 review P2-1: locking reads of
+ * short names kept 2,738,552 bytes on Node.js 24 and 2,738,216 on 22, 2,274,200 on 26; × 1.2 is
+ * 3,286,262), checked wherever the suite runs, so on each Node.js version CI runs.
  * The densest are texts naming as many distinct relations as fit (#69 r16 review P3: 1.1 MB for a
  * thousand in 4,096 characters, where memory.mdx said under 0.5 MB, measured on a shape naming one
  * relation again and again, which does not parse; #69 r17 review P3: 1.45 MB for names of one and
@@ -183,6 +217,8 @@ const DENSE: Record<string, (i: number, chars: number) => string> = {
     fill(`SELECT ${String(i)} FROM zz`, (r) => `,q${r.toString(36)}`, "", chars),
   "distinct relations, short names": (i, chars) =>
     fill(`SELECT ${String(i)} FROM zzzz`, (r) => `,${short(r)}`, "", chars),
+  "locking read, short names": (i, chars) =>
+    fill(`SELECT ${String(i)} FROM zzzz`, (r) => `,${short(r)}`, " FOR UPDATE", chars),
   "one-digit columns": (i, chars) =>
     fill(`SELECT ${String(i)}`, (r) => `,${String(r % 10)}`, " FROM t", chars),
 };
@@ -216,5 +252,5 @@ for (const [shape, text] of Object.entries(DENSE))
       leaves(false);
       const control = leaves(false);
       const left = leaves(true);
-      expect(left - control, JSON.stringify({ left, control })).toBeLessThan(2 * 1024 * 1024);
+      expect(left - control, JSON.stringify({ left, control })).toBeLessThan(3_500_000);
     }, 120_000);

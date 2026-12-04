@@ -4060,6 +4060,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return this.#queue.length;
   }
 
+  holderLocksReleased(): void {
+    if (this.#queue.length > 0) this.#reconsiderFrom(0);
+  }
+
   /** The catalog of the transaction holding the slot (`WritePath.holderCatalog`). */
   get holderCatalog(): Catalog | null {
     return this.#holder?.catalog ?? null;

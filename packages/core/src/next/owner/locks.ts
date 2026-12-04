@@ -22,6 +22,8 @@
  * (LOCKING-TABLES). The modes each statement takes, in order, are `lockSteps`'s.
  */
 import { relationExists } from "../lower/ddl.js";
+import { PlanningError } from "../lower/errors.js";
+import { insertTargets } from "../lower/modify.js";
 import { ownedSequenceName } from "../access/catalog-names.js";
 import { parseAny, parseQuery } from "../lower/frontend.js";
 import type { NativeStatement } from "../lower/statements.js";
@@ -76,6 +78,12 @@ export type LockStep =
       readonly of: "table" | "view" | "sequence" | "index" | "source";
       readonly mode: LockMode;
       readonly ifExists?: true;
+      /**
+       * An INSERT's explicit target columns: PostgreSQL checks them once it holds the target's
+       * lock, before it analyses the query or values that supply them (transformInsertStmt), so
+       * a missing or repeated one is its answer then (#69 r19 review P1-1).
+       */
+      readonly insertColumns?: readonly string[];
       /**
        * The row events a write of the table fires: its triggers' statements lock their targets
        * RowExclusive as they run (#69 r7 review P2: a holder's INSERT whose trigger updates another
@@ -150,7 +158,7 @@ function firedLocks(
   const seen = new Set<string>();
   const visit = (table: number, fired: readonly TriggerEvent[], columns?: readonly string[]) => {
     for (const event of fired) {
-      const at = `${String(table)}:${event}:${columns?.join(",") ?? "*"}`;
+      const at = JSON.stringify([table, event, columns ?? null]);
       if (seen.has(at)) continue;
       seen.add(at);
       const triggers = new Set(
@@ -302,44 +310,57 @@ const tableIdOf = (resolved: readonly Resolved[] | null): number | null => {
   return key?.startsWith("t") === true ? Number(key.slice(1)) : null;
 };
 
-/** The parser's source for a SELECT without FROM. */
-const DUAL = "(dual)";
-
 /**
  * The relations a parsed query reads (FROM, JOIN, subqueries), in the order they appear, at any
  * depth: every one takes part in ordering (#69 r18 review P1-2: a walk that stopped at depth 65
  * dropped a trigger body's source behind 64 nested ORs). Iterative, so no depth meets the stack.
  */
-function querySources(root: unknown, into: string[]): void {
-  const pending = [root];
+function querySources(root: unknown, into: Set<string>): void {
+  // Each node with the recursive CTE references in scope where it sits.
+  const pending: Array<readonly [unknown, ReadonlySet<string>]> = [[root, new Set()]];
   while (pending.length > 0) {
-    const node = pending.pop();
-    if (node === null || typeof node !== "object") continue;
+    const [node, recursion] = pending.pop() ?? [];
+    if (node === null || typeof node !== "object" || recursion === undefined) continue;
     const record = node as Record<string, unknown>;
     const table = record.table;
-    // The parser's `(dual)` (a SELECT without FROM) is no relation: PostgreSQL looks nothing up
-    // for it, and a later real source is still locked (#69 r7 review P1 3: taken as a missing
-    // relation, it ended the walk, so a competing CREATE OR REPLACE VIEW replaced the holder's view).
+    // The parser's one-row source of a SELECT without FROM (`noFrom`) is no relation: PostgreSQL
+    // looks nothing up for it, and a later real source is still locked (#69 r7 review P1 3: taken
+    // as a missing relation, it ended the walk, so a competing CREATE OR REPLACE VIEW replaced the
+    // holder's view). Nor is a VALUES list or generate_series in FROM (`union`, `recursive`), or a
+    // recursive CTE's reference to itself inside it: the walk reaches what they read below. Each
+    // is told by its structure, not its name: a real table named "(dual)" is a source like any
+    // other (#69 r19 review P2-2).
     if (
       typeof table === "string" &&
       typeof record.alias === "string" &&
       record.derived === undefined &&
-      table !== DUAL
+      record.union === undefined &&
+      record.recursive === undefined &&
+      record.noFrom !== true &&
+      !recursion.has(table)
     )
-      into.push(table);
+      into.add(table);
+    const reference = (record.recursive as { reference?: unknown } | undefined)?.reference;
+    const scope = typeof reference === "string" ? new Set([...recursion, reference]) : recursion;
     // LIFO in reverse property order preserves the arrival walk's order without truncating it.
     const entries = Object.entries(record);
     for (let i = entries.length - 1; i >= 0; i--) {
       const [key, value] = entries[i] ?? [];
-      if (key !== "table" && value !== null && typeof value === "object") pending.push(value);
+      if (key !== "table" && value !== null && typeof value === "object")
+        pending.push([value, scope]);
     }
   }
 }
 
 const sourcesOf = (node: unknown): Array<Extract<LockStep, { kind: "relation" }>> => {
-  const names: string[] = [];
+  const names = new Set<string>();
   querySources(node, names);
-  return names.map((name) => ({ kind: "relation", name, of: "source", mode: "AccessShare" }));
+  return Array.from(names, (name) => ({
+    kind: "relation",
+    name,
+    of: "source",
+    mode: "AccessShare",
+  }));
 };
 
 const sqlSources = (sql: string | undefined): LockStep[] => {
@@ -386,10 +407,9 @@ interface TextLocks {
  * each relation a text names (#69 r15 review P3: kept whole, the parses of 16 SELECTs of 4,096
  * characters of one-digit columns took 7.6 MB, about 115 bytes a character; what is derived from
  * them, under 0.1 MB). It is bounded by size too: a text is kept only when at most
- * `PARSE_KEPT_CHARS` long, and the kept texts total at most `PARSES_KEPT_CHARS`, about 2 MB for
- * texts each naming a few hundred distinct relations of one or two letters, the densest measured
- * (1.9 MB on Node.js 22 and 24, 1.5 MB on 26; #69 r16–r19; engine/memory.mdx "Outside the
- * budgets"; testing/holder-lock-work.test.ts).
+ * `PARSE_KEPT_CHARS` long, and the kept texts total at most `PARSES_KEPT_CHARS`. Keep one
+ * source step per distinct name in a query, not per occurrence in its expanded CTEs. The
+ * heap allowance for the measured shapes (including locking reads) is 3.5 MB, engine-dependent.
  * A longer text, a bulk INSERT, is parsed again each time it is asked for (#69 r14 review P2: by
  * count alone, 128 INSERTs of 2,000 rows kept 237 MB outside the bound engine/memory.mdx
  * promises).
@@ -454,11 +474,13 @@ function statementSteps(statement: NativeStatement): readonly LockStep[] | null 
     mode: LockMode,
     fires?: readonly TriggerEvent[],
     sets?: readonly string[],
-  ): LockStep => ({
+    insertColumns?: readonly string[],
+  ): Extract<LockStep, { kind: "relation" }> => ({
     kind: "relation",
     name,
     of: "table",
     mode,
+    ...(insertColumns !== undefined ? { insertColumns } : {}),
     ...(fires === undefined ? {} : { fires }),
     ...(fires?.some((event) => event !== "insert") === true ? { locksRows: true as const } : {}),
     ...(sets === undefined ? {} : { sets }),
@@ -478,6 +500,7 @@ function statementSteps(statement: NativeStatement): readonly LockStep[] | null 
           statement.onConflict?.action === "update"
             ? (statement.onConflict.assignments ?? []).map((assignment) => assignment.column)
             : undefined,
+          statement.columns.length > 0 ? statement.columns : undefined,
         ),
         ...sourcesOf(statement.query),
       ];
@@ -1399,6 +1422,19 @@ export function arrivalDecision(
       }
       if (queued.ranAltered(key)) pending = true;
       if (queued.heldAltered(key)) held = true;
+    }
+    // The INSERT's target columns, checked on the catalog it arrived to once the target's lock
+    // is granted: a source's lock it then waits for never delays this error (#69 r19 review P1-1:
+    // it waited behind a lock of its SELECT's table, and A then added the column it named).
+    if (!pending && !held && step.kind === "relation" && step.insertColumns !== undefined) {
+      const target = committed.tableByName(step.name);
+      if (target !== undefined)
+        try {
+          insertTargets(target, step.insertColumns);
+        } catch (error) {
+          if (error instanceof PlanningError) return { kind: "final" };
+          throw error;
+        }
     }
     // A trigger only an uncommitted writer created: its table's lock is granted at once (nothing
     // above blocked it), and the lookup then finds no committed trigger (#69 r7 review P1 4:

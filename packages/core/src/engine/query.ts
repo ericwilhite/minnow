@@ -1113,6 +1113,16 @@ interface Token {
  */
 export { DUAL_TABLE } from "../plan/model.js";
 
+/**
+ * The one-row source of a block with no FROM. Under next/ it is marked `noFrom`, so nothing that
+ * walks a parse mistakes a real relation named like it for it (#69 r19 review P2-2).
+ */
+function noFromSource(): TableSource {
+  return recordDeclaredTypes
+    ? { table: DUAL_TABLE, alias: DUAL_TABLE, noFrom: true }
+    : { table: DUAL_TABLE, alias: DUAL_TABLE };
+}
+
 /** The dual source's single row, shared by every resolution path. */
 export function dualTableRows(): DatabaseRow[] {
   return [{ [DUAL_TABLE]: 1 }];
@@ -2122,7 +2132,7 @@ export function validateDefaultExpression(sql: string, target: DefaultExpression
   }
   const plan: CompiledQuery = {
     sql: `(default ${target.name})`,
-    base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+    base: noFromSource(),
     joins: [],
     select: [{ expression, alias: "value" }],
     predicates: [],
@@ -7766,11 +7776,7 @@ function generateSeriesSource(
     alias: "(generate_series)",
     recursive: {
       reference,
-      base: block("(generate_series)", { table: DUAL_TABLE, alias: DUAL_TABLE }, [
-        first,
-        last,
-        step,
-      ]),
+      base: block("(generate_series)", noFromSource(), [first, last, step]),
       step: block("(generate_series step)", { table: reference, alias: reference }, [
         next,
         carriedStop,
@@ -10677,7 +10683,7 @@ class Parser {
       if (select.some((item) => item.expression.kind === "wildcard")) {
         throw new TypeError("SELECT * requires a FROM clause");
       }
-      base = { table: DUAL_TABLE, alias: DUAL_TABLE };
+      base = noFromSource();
     }
     const predicates: Predicate[] = groupConditions.flatMap(splitCondition);
     if (this.#isKeyword("WHERE")) {
@@ -11338,7 +11344,7 @@ class Parser {
       else if (row.length !== width) throw new TypeError("VALUES rows must share one width");
       blocks.push({
         sql: "(values)",
-        base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+        base: noFromSource(),
         joins: [],
         select: row.map((expression, index) => ({
           expression,
@@ -11439,7 +11445,7 @@ class Parser {
             : array.arguments
         ).map((expression, index): CompiledQuery => ({
           sql: "(unnest row)",
-          base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+          base: noFromSource(),
           joins: [],
           select: [
             { expression, alias },
@@ -11538,7 +11544,7 @@ class Parser {
                 })();
         const blockFor = (member: unknown, empty = false): CompiledQuery => ({
           sql: "(json table row)",
-          base: { table: DUAL_TABLE, alias: DUAL_TABLE },
+          base: noFromSource(),
           joins: [],
           select: columns.map((column) => {
             const selected = jsonAtPath(boundedJsonText(member, false), column.path, "JSON_TABLE");

@@ -110,6 +110,11 @@ export interface Change {
   readonly afterPrepare?: readonly string[];
   /** Drawn by `analysisHistory` only (its waiters and `after` are fixed by its shape). */
   readonly analysisOnly?: true;
+  /**
+   * The locks A still holds after `ROLLBACK TO SAVEPOINT s` (`History.after`): those it took
+   * before the savepoint. The others are released then (#69 r19 review P1-2).
+   */
+  readonly retained?: Readonly<Record<string, readonly Mode[]>>;
 }
 export const same = (...sql: string[]) => ({ minnow: sql, postgres: sql });
 
@@ -182,6 +187,109 @@ const TRV = {
     "CREATE TRIGGER trv_read AFTER INSERT ON trv FOR EACH ROW EXECUTE FUNCTION trv_read()",
   ],
 };
+
+/**
+ * The relations an INSERT into rt names, in the order PostgreSQL locks them (#69 r19 review P1-1
+ * and P1-2; lead rulings #69 r20): its target rt, rs (an INSERT … SELECT's source), rp (its foreign
+ * key's parent, locked RowShare by the key check as the statement ends) and rr (which its AFTER
+ * INSERT trigger reads as it fires). `releaseHistory`'s A holds a lock of one of them.
+ */
+export const RELEASE_RELATIONS = ["rt", "rs", "rp", "rr"] as const;
+export type ReleaseRelation = (typeof RELEASE_RELATIONS)[number];
+const RT_BODY =
+  "UPDATE audit SET n = n + 1 WHERE id = 1 AND EXISTS (SELECT 1 FROM rr WHERE id = 1)";
+const RELEASE_TABLES = [
+  "CREATE TABLE rp (id integer PRIMARY KEY, n integer)",
+  "INSERT INTO rp VALUES (1, 0)",
+  "CREATE TABLE rs (id integer PRIMARY KEY, n integer)",
+  "INSERT INTO rs VALUES (5, 0)",
+  "CREATE TABLE rr (id integer PRIMARY KEY, n integer)",
+  "INSERT INTO rr VALUES (1, 0)",
+  "CREATE TABLE rt (id integer PRIMARY KEY, pid integer REFERENCES rp (id), n integer)",
+];
+const RT = {
+  minnow: [
+    ...RELEASE_TABLES,
+    `CREATE TRIGGER rt_read AFTER INSERT ON rt FOR EACH ROW BEGIN ${RT_BODY}; END`,
+  ],
+  postgres: [
+    ...RELEASE_TABLES,
+    `CREATE OR REPLACE FUNCTION rt_read() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${RT_BODY}; RETURN NULL; END $$`,
+    "CREATE TRIGGER rt_read AFTER INSERT ON rt FOR EACH ROW EXECUTE FUNCTION rt_read()",
+  ],
+};
+/**
+ * A's hold of one relation of `RELEASE_RELATIONS`: an ALTER (AccessExclusive), released at its
+ * end; the same after a savepoint (released by ROLLBACK TO), and also before it (kept); or a
+ * write of no rows (RowExclusive), beside which a queued ALTER of the relation is the blocker.
+ */
+const RELEASE_CHANGES: Record<string, Change> = Object.fromEntries(
+  RELEASE_RELATIONS.flatMap((rel): Array<[string, Change]> => {
+    const base = { setup: RT.minnow, postgresSetup: RT.postgres, analysisOnly: true } as const;
+    const alter = `ALTER TABLE ${rel} ADD COLUMN z integer`;
+    return [
+      [`alter ${rel}`, { ...same(alter), ...base, locks: { [rel]: ["AX"] } }],
+      [
+        `alter ${rel} after a savepoint`,
+        { ...same("SAVEPOINT s", alter), ...base, locks: { [rel]: ["AX"] }, retained: {} },
+      ],
+      [
+        `alter ${rel} before and after a savepoint`,
+        {
+          ...same(`ALTER TABLE ${rel} ADD COLUMN y integer`, "SAVEPOINT s", alter),
+          ...base,
+          locks: { [rel]: ["AX"] },
+          retained: { [rel]: ["AX"] },
+        },
+      ],
+      [
+        `write ${rel}`,
+        { ...same(`UPDATE ${rel} SET n = n WHERE false`), ...base, locks: { [rel]: ["RX"] } },
+      ],
+    ] satisfies Array<[string, Change]>;
+  }),
+);
+
+/**
+ * qa's AFTER INSERT trigger updates qm twice, first a column named like two others joined (`"a,b"`)
+ * or one that is not (`ab`), then a and b, or the other way round: changing a, a foreign key of qp,
+ * checks qp's key, RowShare on qp (#69 r19 review P2-3: the walk's visited key joined the column
+ * names, so `["a,b"]` and `["a", "b"]` were one visit and qp's lock was lost).
+ */
+export const QUOTED_NAMES = ['"a,b"', "ab"] as const;
+const QUOTED_CHANGES: Record<string, Change> = Object.fromEntries(
+  QUOTED_NAMES.flatMap((quoted) =>
+    (["quoted", "plain"] as const).map((first) => {
+      const updates = [
+        `UPDATE qm SET ${quoted} = 1 WHERE id = 1`,
+        "UPDATE qm SET a = 2, b = 1 WHERE id = 1",
+      ];
+      const body = (first === "quoted" ? updates : updates.reverse()).join("; ");
+      const tables = [
+        "CREATE TABLE qp (id integer PRIMARY KEY)",
+        "INSERT INTO qp VALUES (1), (2)",
+        `CREATE TABLE qm (id integer PRIMARY KEY, a integer REFERENCES qp (id), b integer, ${quoted} integer)`,
+        "INSERT INTO qm VALUES (1, 1, 0, 0)",
+        "CREATE TABLE qa (id integer PRIMARY KEY)",
+      ];
+      const change: Change = {
+        ...same("INSERT INTO qa VALUES (1)"),
+        setup: [
+          ...tables,
+          `CREATE TRIGGER qa_fire AFTER INSERT ON qa FOR EACH ROW BEGIN ${body}; END`,
+        ],
+        postgresSetup: [
+          ...tables,
+          `CREATE OR REPLACE FUNCTION qa_fire() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${body}; RETURN NULL; END $$`,
+          "CREATE TRIGGER qa_fire AFTER INSERT ON qa FOR EACH ROW EXECUTE FUNCTION qa_fire()",
+        ],
+        locks: { qa: ["RX"], qm: ["RX"], qp: ["RS"] },
+        analysisOnly: true,
+      };
+      return [`qa's trigger updates ${quoted}, ${first} first`, change] as const;
+    }),
+  ),
+);
 
 /** The holder's change, while the waiters wait. */
 export const CHANGES: Record<string, Change> = {
@@ -531,6 +639,8 @@ export const CHANGES: Record<string, Change> = {
     creates: ["t_q"],
     analysisOnly: true,
   },
+  ...RELEASE_CHANGES,
+  ...QUOTED_CHANGES,
 };
 export const TRIGGERED = new Set(["add trigger", "drop trigger"]);
 
@@ -641,9 +751,23 @@ export interface Waiter {
      * An INSERT into trv, whose AFTER INSERT trigger reads t (`TRV`): with column c it names a
      * column trv lacks unless A adds it (beside `analysisHistory` only; #69 r18 review P1-1).
      */
-    | "insert trv";
+    | "insert trv"
+    /**
+     * An INSERT into rt (`releaseHistory`; #69 r19 review P1-1 and P1-2) from VALUES, or from rs:
+     * with column c, the first two name a target column rt lacks unless A adds it, and the third
+     * reads a column rs lacks unless A adds it.
+     */
+    | "insert rt"
+    | "insert rt from rs"
+    | "insert rt from rs's c"
+    /** An ALTER of `relation`, queued behind A's write of it (`releaseHistory`'s blocker). */
+    | "add w to"
+    /** Drops qp's c, which A adds after it arrived (`quotedHistory`). */
+    | "drop qp's c";
   /** The non-key column it names: t's own v, or c (added or renamed by some changes). */
   readonly column: "v" | "c";
+  /** The relation an "add w to" alters. */
+  readonly relation?: ReleaseRelation;
   readonly parameters: "none" | "key" | "key and value";
   readonly returning: "none" | "computed" | "star";
   readonly prepared: boolean;
@@ -663,6 +787,33 @@ export interface History {
    */
   readonly after?: string;
 }
+
+/**
+ * A's statements after arrival in `releaseHistory` and `quotedHistory`, on the relations their
+ * setups create (rt, rs, qp) and the savepoint their changes open. Only those generators draw them:
+ * the serial suite's setup has neither, so A would fail and roll back (#69 r20: drawn there, they
+ * also moved its seeds' draws off r19's).
+ */
+export const RELEASE_AFTER: Record<
+  string,
+  { readonly minnow: readonly string[]; readonly postgres: readonly string[] }
+> = {
+  // #69 r19 review P1-2: A rolls back to its savepoint, releasing the locks it took after it, and
+  // may then add the column a waiter named (rt's) or read (rs's).
+  "rollback to s": same("ROLLBACK TO SAVEPOINT s"),
+  "rollback to s, add c to rt": same(
+    "ROLLBACK TO SAVEPOINT s",
+    "ALTER TABLE rt ADD COLUMN c integer",
+  ),
+  "rollback to s, add c to rs": same(
+    "ROLLBACK TO SAVEPOINT s",
+    "ALTER TABLE rs ADD COLUMN c integer",
+  ),
+  "add c to rt": same("ALTER TABLE rt ADD COLUMN c integer"),
+  "add c to rs": same("ALTER TABLE rs ADD COLUMN c integer"),
+  // #69 r19 review P2-3: A adds the column a waiter drops.
+  "add c to qp": same("ALTER TABLE qp ADD COLUMN c integer"),
+};
 
 /** Statements A's transaction runs once every waiter has arrived (`History.after`). */
 export const AFTER: Record<
@@ -716,6 +867,7 @@ export const AFTER: Record<
   // A drops t's q again, so a prepared statement's shape is the one it was prepared with (#69 r18
   // review P1-3).
   "restore t's shape": same("ALTER TABLE t DROP COLUMN q"),
+  ...RELEASE_AFTER,
 };
 
 /**
@@ -1169,6 +1321,92 @@ export const analysisHistory: fc.Arbitrary<History> = fc.oneof(
   { weight: 2, arbitrary: deepReader },
 );
 
+/** How A's lock of the relation an INSERT waits for ends (`releaseHistory`). */
+export const RELEASE_KINDS = [
+  "COMMIT",
+  "ROLLBACK",
+  "ROLLBACK TO",
+  "ROLLBACK TO, lock kept",
+  "cancel",
+] as const;
+/**
+ * #69 r19 review P1-1 and P1-2 (lead rulings #69 r20). Law (PostgreSQL's analysis order,
+ * transformInsertStmt): an error PostgreSQL raises in parse analysis before it requests a lock is
+ * never delayed by that lock, whichever relation it is (the target, a source, a foreign key's
+ * parent, a trigger's read); and every release of a lock (COMMIT, ROLLBACK, ROLLBACK TO a
+ * savepoint, a cancelled waiter ahead) runs again every analysis waiting on it.
+ *
+ * One INSERT into rt (VALUES, or SELECT from rs), naming a target column rt lacks, reading a
+ * column rs lacks, or neither, while A holds a lock of rt, rs, rp or rr: an ALTER (AccessExclusive)
+ * that A's COMMIT or ROLLBACK ends, the same after a savepoint that A rolls back to, also with an
+ * earlier ALTER before the savepoint whose lock ROLLBACK TO keeps, or a write (RowExclusive) beside
+ * which an ALTER of the relation queued ahead of the INSERT is the blocker, then cancelled. A may
+ * then add the missing column (only where a column is missing, so no INSERT holding rt's
+ * RowExclusive while it waits ever meets A's ALTER of rt: a deadlock).
+ */
+export const releaseHistory: fc.Arbitrary<History> = fc
+  .record({
+    relation: fc.constantFrom(...RELEASE_RELATIONS),
+    release: fc.constantFrom(...RELEASE_KINDS),
+    error: fc.constantFrom("none", "target column", "source column"),
+    select: fc.constantFrom(true, true, false),
+    supply: fc.constantFrom(true, true, true, false),
+    end: fc.constantFrom<History["end"]>("COMMIT", "COMMIT", "ROLLBACK"),
+    parameters: fc.constantFrom<Waiter["parameters"]>("none", "none", "key"),
+  })
+  .map(({ relation, release, error, select, supply, end, parameters }): History => {
+    const verb: Waiter["verb"] =
+      error === "source column"
+        ? "insert rt from rs's c"
+        : select
+          ? "insert rt from rs"
+          : "insert rt";
+    const insert: Waiter = { ...write(verb, "none", error === "none" ? "v" : "c"), parameters };
+    const savepoint = release === "ROLLBACK TO" || release === "ROLLBACK TO, lock kept";
+    const added = error === "target column" ? "rt" : error === "source column" ? "rs" : null;
+    const supplied = supply && added !== null ? `add c to ${added}` : null;
+    const after = savepoint
+      ? supplied === null
+        ? "rollback to s"
+        : `rollback to s, ${supplied}`
+      : supplied;
+    return {
+      holder: "transaction",
+      change:
+        release === "cancel"
+          ? `write ${relation}`
+          : release === "ROLLBACK TO"
+            ? `alter ${relation} after a savepoint`
+            : release === "ROLLBACK TO, lock kept"
+              ? `alter ${relation} before and after a savepoint`
+              : `alter ${relation}`,
+      end: release === "COMMIT" || release === "ROLLBACK" ? release : end,
+      waiters:
+        release === "cancel" ? [{ ...ddl("add w to"), relation, cancel: true }, insert] : [insert],
+      ...(after === null ? {} : { after }),
+    };
+  });
+
+/**
+ * #69 r19 review P2-3: A's INSERT into qa fires a trigger that updates qm's quoted column `"a,b"`
+ * (or `ab`) and then a and b, or the other way round; a is a foreign key of qp, so A holds RowShare
+ * on qp. B's DROP of a column qp lacks waits for it (PostgreSQL), and A may then add the column.
+ */
+export const quotedHistory: fc.Arbitrary<History> = fc
+  .record({
+    quoted: fc.constantFrom(...QUOTED_NAMES),
+    first: fc.constantFrom("quoted", "plain"),
+    supply: fc.boolean(),
+    end: fc.constantFrom<History["end"]>("COMMIT", "COMMIT", "ROLLBACK"),
+  })
+  .map(({ quoted, first, supply, end }): History => ({
+    holder: "transaction",
+    change: `qa's trigger updates ${quoted}, ${first} first`,
+    end,
+    waiters: [ddl("drop qp's c")],
+    ...(supply ? { after: "add c to qp" } : {}),
+  }));
+
 /**
  * What a waiting scan read when it arrived (PostgreSQL's statement snapshot, READ COMMITTED): the
  * ids its predicate matched, or its subquery's value as a literal. PostgreSQL re-checks a target
@@ -1294,6 +1532,20 @@ export function render(
         return c === "c"
           ? `INSERT INTO trv (id, c) VALUES (${key(10 + i)}, 9)`
           : `INSERT INTO trv (id) VALUES (${key(10 + i)})`;
+      case "insert rt":
+        return c === "c"
+          ? `INSERT INTO rt (id, pid, c) VALUES (${key(20 + i)}, 1, 9)`
+          : `INSERT INTO rt (id, pid) VALUES (${key(20 + i)}, 1)`;
+      case "insert rt from rs":
+        return c === "c"
+          ? `INSERT INTO rt (id, pid, c) SELECT id + ${key(100 + 10 * i)}, 1, 9 FROM rs`
+          : `INSERT INTO rt (id, pid) SELECT id + ${key(100 + 10 * i)}, 1 FROM rs`;
+      case "insert rt from rs's c":
+        return `INSERT INTO rt (id, pid) SELECT id + ${key(100 + 10 * i)}, 1 FROM rs WHERE ${c === "c" ? "c IS NULL" : "n = 0"}`;
+      case "add w to":
+        return `ALTER TABLE ${w.relation ?? "rt"} ADD COLUMN w${String(i)} integer`;
+      case "drop qp's c":
+        return "ALTER TABLE qp DROP COLUMN c";
     }
   })();
   // next/ has no `DROP TRIGGER … ON t` (42601): PostgreSQL's form names the table.
@@ -1322,6 +1574,11 @@ export type Step =
        * P1-1).
        */
       readonly fired?: true;
+      /**
+       * An INSERT's target columns, checked once its target's lock is granted and before this
+       * lock (a source of its SELECT) is requested (transformInsertStmt; #69 r19 review P1-1).
+       */
+      readonly afterTargets?: { readonly table: string; readonly columns: readonly string[] };
     }
   | { readonly create: string; readonly ifNotExists?: true }
   | { readonly trigger: string };
@@ -1449,6 +1706,36 @@ export function steps(w: Waiter, i: number, change?: Change): readonly Step[] {
         { lock: w.verb.slice(7), mode: "RX" },
         { lock: "t", mode: "AS", fired: true },
       ];
+    // Its target; its SELECT's source after the target's columns; then, as it ends, its foreign
+    // key's check of rp (RowShare) and its AFTER INSERT trigger's read of rr (the key check's
+    // internal trigger is named RI_…, before rt_read).
+    case "insert rt":
+    case "insert rt from rs":
+    case "insert rt from rs's c":
+      return [
+        { lock: "rt", mode: "RX" },
+        ...(w.verb === "insert rt"
+          ? []
+          : [
+              {
+                lock: "rs",
+                mode: "AS",
+                afterTargets: {
+                  table: "rt",
+                  columns:
+                    w.verb === "insert rt from rs" && c === "c"
+                      ? ["id", "pid", "c"]
+                      : ["id", "pid"],
+                },
+              } as const,
+            ]),
+        { lock: "rp", mode: "RS", fired: true },
+        { lock: "rr", mode: "AS", fired: true },
+      ];
+    case "add w to":
+      return [{ lock: w.relation ?? "rt", mode: "AX" }];
+    case "drop qp's c":
+      return [{ lock: "qp", mode: "AX" }];
   }
 }
 
@@ -1692,8 +1979,6 @@ export async function minnow(
       if (Date.now() > settleBy) throw new Error("the waiters never settled after a cancellation");
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    // What was answered while the holder was there, the cancelled left out.
-    const answeredEarly = new Set([...early].filter((i) => !cancelledWaiting.has(i)));
     let holderCancelledAtOnce = false;
     // A acts once every waiter has arrived (`History.after`): each answered, a failure leaving
     // its transaction to roll back.
@@ -1703,7 +1988,18 @@ export async function minnow(
       for (const sql of AFTER[h.after]?.minnow ?? [])
         if (!holderFailed)
           holderFailed = !(await a.query(sql).then(answer, minnowState)).startsWith("ok ");
+      // A ROLLBACK TO releases locks: each waiter it released is answered or queued again
+      // (observed, not timed) before A goes on (#69 r19 review P1-2).
+      const settledBy = Date.now() + 5_000;
+      while (settledEarly + harness.path.waitingWriters < sent) {
+        if (Date.now() > settledBy)
+          throw new Error("the waiters never settled after A's statements");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
     }
+    // What was answered while the holder was there (its statements after arrival included), the
+    // cancelled left out.
+    const answeredEarly = new Set([...early].filter((i) => !cancelledWaiting.has(i)));
     if (h.holder === "transaction") {
       holderThere = false;
       if (holderFailed) await a.query("ROLLBACK");
@@ -1773,6 +2069,29 @@ export const tx = (change: string, end: History["end"], waiters: readonly Waiter
   end,
   waiters,
 });
+/**
+ * The r19 review's two histories (#69 r19 review P1-1 and P1-2): an INSERT … SELECT naming a column
+ * rt lacks, while A holds its source rs, then adds the column to rt; and an INSERT naming it while
+ * A holds rt only after a savepoint, rolls back to it, then adds the column. PostgreSQL refuses
+ * both 42703 (the first at once, the second at the ROLLBACK TO) and writes no row.
+ */
+export const RELEASE_PINNED: readonly History[] = [
+  {
+    holder: "transaction",
+    change: "alter rs",
+    end: "COMMIT",
+    waiters: [write("insert rt from rs")],
+    after: "add c to rt",
+  },
+  {
+    holder: "transaction",
+    change: "alter rt after a savepoint",
+    end: "COMMIT",
+    waiters: [write("insert rt")],
+    after: "rollback to s, add c to rt",
+  },
+];
+
 export const PINNED: readonly History[] = [
   // #69 r18 (seed 3): A's CREATE TABLE u rolls back; B's DROP COLUMN ran at once, so C's CREATE
   // INDEX u ON t is resolved after it, and C and D's CREATE TABLE u are both blocked on A's u.
