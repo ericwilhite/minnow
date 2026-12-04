@@ -22,6 +22,7 @@
  * Errors are PostgreSQL's: a NULL frame offset 22004, a negative one 22013, ntile ≤ 0 22014,
  * nth_value ≤ 0 22016.
  */
+import { integerAverage } from "./kernels/decimal-div.js";
 import { WindowFloat } from "./window-float.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 
@@ -108,6 +109,14 @@ function offsetOf(bound: FrameBound): number {
   if (offset < 0 || Number.isNaN(offset))
     throw new WindowError("frame offset must not be negative or NaN", "22013");
   return offset;
+}
+
+export function wholePartition(frame: Frame | null, ordered: boolean): boolean {
+  return frame === null
+    ? !ordered
+    : frame.start.kind === "unbounded-preceding" &&
+        frame.end.kind === "unbounded-following" &&
+        frame.exclude === "no-others";
 }
 
 /**
@@ -282,7 +291,7 @@ export interface NumberArg {
   readonly big: bigint[] | null;
 }
 
-/** Results of a numeric function: values (or bigints) and validity per row. */
+/** Numeric results and validity. Integer AVG uses `big` for coefficients, `values` for scales. */
 export interface NumberResult {
   readonly values: Float64Array;
   readonly valid: Uint8Array;
@@ -334,6 +343,43 @@ function membersOf(
 
 export type AggregateKind = "count_star" | "count" | "sum" | "avg" | "min" | "max";
 
+/** Running and whole-partition means share the quotient until a new value enters the frame. */
+function* averageFromStart(
+  arg: NumberArg,
+  n: number,
+  ends: Int32Array,
+  out: NumberResult,
+  slice: Slice,
+): SlicedJob<void> {
+  const { big: args, values, valid } = arg;
+  const coefficients = (out.big = new Array<bigint>(n));
+  const mean = { special: 0, coefficient: 0n, scale: 0 };
+  let sum = 0;
+  let big = args == null ? null : 0n;
+  let count = 0;
+  let next = 0;
+  for (let i = 0; i < n; i++) {
+    const before = count;
+    const end = ends[i] ?? -1;
+    while (next <= end) {
+      const j = next++;
+      if (valid[j] === 1) {
+        const value = values[j] ?? 0;
+        if (big !== null) big += args?.[j] ?? BigInt(value);
+        else if (Number.isSafeInteger(sum + value)) sum += value;
+        else big = BigInt(sum) + BigInt(value);
+        count++;
+      }
+      if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+    }
+    if (count !== before) integerAverage(big ?? sum, count, mean);
+    coefficients[i] = mean.coefficient;
+    out.values[i] = mean.scale;
+    out.valid[i] = count === 0 ? 0 : 1;
+    if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+  }
+}
+
 /**
  * An aggregate over each row's frame. `exact`: integer arguments (prefix sums are exact);
  * otherwise floats, added in frame order. `out.big` is set for exact sums past 2^53.
@@ -350,9 +396,14 @@ export function* aggregate(
   slice: Slice,
   work: AggregateScratch | null = null,
   narrow = false,
+  fromStart = false,
 ): SlicedJob<void> {
   if (!exact && (kind === "sum" || kind === "avg") && arg !== null) {
     yield* floatAggregate(kind, arg, peers, exclude, starts, ends, out, slice, work, narrow);
+    return;
+  }
+  if (kind === "avg" && fromStart && arg !== null) {
+    yield* averageFromStart(arg, peers.n, ends, out, slice);
     return;
   }
   const n = peers.n;
@@ -362,34 +413,37 @@ export function* aggregate(
   // Prefix counts of valid rows (count, avg's divisor, "all NULL" for sum/min/max).
   const counts = work !== null && work.counts.length > n ? work.counts : new Int32Array(n + 1);
   counts[0] = 0;
-  for (let i = 0; i < n; i++) {
-    counts[i + 1] = (counts[i] ?? 0) + (valid === null || valid[i] === 1 ? 1 : 0);
-    if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
-  }
   const countIn = (a: number, b: number) => (counts[b + 1] ?? 0) - (counts[a] ?? 0);
-  const running = exclude === "no-others" && (yield* isRunning(starts, n, slice));
+  const additive = kind === "sum" || kind === "avg";
+  const running = !additive && exclude === "no-others" && (yield* isRunning(starts, n, slice));
   // Exact sums: prefix sums in doubles while they stay exact, else bigints.
   let prefix: Float64Array | null = null;
   let bigPrefix: bigint[] | null = null;
-  if ((kind === "sum" || kind === "avg") && values !== null && valid !== null) {
-    if (exact && arg?.big !== null && arg?.big !== undefined) {
+  let prefixCount = 0;
+  if (additive && exact && values !== null && valid !== null) {
+    if (arg?.big !== null && arg?.big !== undefined) {
       bigPrefix = new Array<bigint>(n + 1);
       bigPrefix[0] = 0n;
       for (let i = 0; i < n; i++) {
-        bigPrefix[i + 1] = (bigPrefix[i] ?? 0n) + (valid[i] === 1 ? (arg.big[i] ?? 0n) : 0n);
+        const present = valid[i] === 1;
+        bigPrefix[i + 1] = (bigPrefix[i] ?? 0n) + (present ? (arg.big[i] ?? 0n) : 0n);
+        counts[i + 1] = prefixCount += present ? 1 : 0;
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
-    } else if (exact || running) {
-      // Exact integers below 2^53 in total, or floats added left to right (a running frame's
-      // members are a prefix, so its sum is the prefix itself).
+    } else {
+      // Build the invertible integer sum and count together, with bigint promotion if needed.
       prefix = work !== null && work.prefix.length > n ? work.prefix : new Float64Array(n + 1);
       prefix[0] = 0;
       let sum = 0;
       let unsafe = false;
       for (let i = 0; i < n; i++) {
-        if (valid[i] === 1) sum += values[i] ?? 0;
+        if (valid[i] === 1) {
+          sum += values[i] ?? 0;
+          prefixCount++;
+        }
+        counts[i + 1] = prefixCount;
         prefix[i + 1] = sum;
-        if (exact && !Number.isSafeInteger(sum)) unsafe = true;
+        if (!Number.isSafeInteger(sum)) unsafe = true;
         if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
       if (unsafe) {
@@ -402,6 +456,69 @@ export function* aggregate(
         prefix = null;
       }
     }
+  } else {
+    for (let i = 0; i < n; i++) {
+      counts[i + 1] = prefixCount += valid === null || valid[i] === 1 ? 1 : 0;
+      if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+    }
+  }
+  if (kind === "avg") {
+    const coefficients = (out.big = new Array<bigint>(n));
+    const quotient = { special: 0, coefficient: 0n, scale: 0 };
+    if (exclude === "no-others" && bigPrefix === null && prefix !== null) {
+      for (let i = 0; i < n; i++) {
+        const from = starts[i] ?? 0;
+        const to = ends[i] ?? -1;
+        const count = to < from ? 0 : countIn(from, to);
+        if (count === 0) out.valid[i] = 0;
+        else {
+          const right = prefix[to + 1] ?? 0;
+          const left = prefix[from] ?? 0;
+          const sum = right - left;
+          // Safe endpoints can still have an unsafe difference. Convert before subtracting.
+          const result = integerAverage(
+            Number.isSafeInteger(sum) ? sum : BigInt(right) - BigInt(left),
+            count,
+            quotient,
+          );
+          coefficients[i] = result.coefficient;
+          out.values[i] = result.scale;
+          out.valid[i] = 1;
+        }
+        if ((i & 255) === 255 && slice.due()) yield;
+      }
+      return;
+    }
+    const sumTo = (at: number) => bigPrefix?.[at] ?? BigInt(prefix?.[at] ?? 0);
+    for (let i = 0; i < n; i++) {
+      const k = membersOf(
+        exclude,
+        i,
+        starts[i] ?? 0,
+        ends[i] ?? -1,
+        peers.start[i] ?? i,
+        peers.end[i] ?? i,
+        ranges,
+      );
+      let count = 0;
+      let sum = 0n;
+      for (let r = 0; r < k; r++) {
+        const from = ranges[2 * r] ?? 0;
+        const to = ranges[2 * r + 1] ?? -1;
+        count += countIn(from, to);
+        // Even if both endpoints are safe in isolation, their difference may be unsafe.
+        sum += sumTo(to + 1) - sumTo(from);
+      }
+      if (count === 0) out.valid[i] = 0;
+      else {
+        const result = integerAverage(sum, count, quotient);
+        coefficients[i] = result.coefficient;
+        out.values[i] = result.scale;
+        out.valid[i] = 1;
+      }
+      if ((i & 255) === 255 && slice.due()) yield;
+    }
+    return;
   }
   if (bigPrefix !== null) out.big = new Array<bigint>(n);
   if (exclude === "no-others" && bigPrefix === null && kind !== "min" && kind !== "max") {
@@ -437,7 +554,7 @@ export function* aggregate(
             }
           if (e - s > 64 && slice.due()) yield;
         }
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
         out.valid[i] = 1;
       }
       if ((i & 1023) === 1023 && slice.due()) yield;
@@ -462,21 +579,21 @@ export function* aggregate(
       out.values[i] = 0;
       out.valid[i] = 0;
       if (out.big !== null) out.big[i] = 0n;
-    } else if (kind === "sum" || kind === "avg") {
+    } else if (kind === "sum") {
       if (bigPrefix !== null && out.big !== null) {
         let sum = 0n;
         for (let r = 0; r < k; r++)
           sum +=
             (bigPrefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0n) -
             (bigPrefix[ranges[2 * r] ?? 0] ?? 0n);
-        if (kind === "sum") out.big[i] = sum;
-        out.values[i] = kind === "avg" ? Number(sum) / count : Number(sum);
+        out.big[i] = sum;
+        out.values[i] = Number(sum);
       } else if (prefix !== null && (exact || running)) {
         let sum = 0;
         for (let r = 0; r < k; r++)
           sum += (prefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0) - (prefix[ranges[2 * r] ?? 0] ?? 0);
         // A running float frame's sum is the prefix itself (exact subtraction of 0).
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
       } else {
         // Floats over a moving frame: re-added from the frame's head, in order.
         let sum = 0;
@@ -488,7 +605,7 @@ export function* aggregate(
           }
           if (to - (ranges[2 * r] ?? 0) > 64 && slice.due()) yield;
         }
-        out.values[i] = kind === "avg" ? sum / count : sum;
+        out.values[i] = sum;
       }
       out.valid[i] = 1;
     } else {

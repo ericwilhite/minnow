@@ -1591,6 +1591,9 @@ class Evaluator implements Operator {
     const wide: boolean[] = [];
     let slots = 0;
     for (let a = 0; a < this.#argColumns.length; a++) {
+      // An i32 partition below this size cannot promote any subset's sum. Avoid scanning
+      // the values a second time just to reserve a bigint prefix we cannot make.
+      if (n < 2 ** 22 && this.spec.types[this.#argColumns[a] ?? -1]?.kind === "int32") continue;
       let max = 0;
       let exact = false;
       for (let k = 0; k < store.chunkCount; k++) {
@@ -1624,6 +1627,7 @@ class Evaluator implements Operator {
         (wide[a] || n * (magnitudes[a] ?? 0) > Number.MAX_SAFE_INTEGER)
       )
         slots += 2 * n + 1;
+      else if (call.fn === "avg" && call.type.kind === "decimal") slots += n;
       else if ((call.fn === "min" || call.fn === "max") && wide[a]) slots += n;
     }
     return slots * BIGINT_BYTES;
@@ -1786,6 +1790,12 @@ class Evaluator implements Operator {
         this.slice,
         scratch,
         type?.kind === "float32",
+        exact &&
+          exclude === "no-others" &&
+          (call.frame === null ||
+            (call.frame.start.kind === "unbounded-preceding" &&
+              (call.frame.end.kind === "current-row" ||
+                call.frame.end.kind === "unbounded-following"))),
       );
       scratch.big[f] = out.big;
     }
@@ -2063,6 +2073,29 @@ class Evaluator implements Operator {
         };
       }
       case "decimal": {
+        if (call.fn === "avg") {
+          return {
+            form: "flat",
+            type,
+            length: count,
+            validity,
+            data: {
+              layout: "decimal",
+              scale: null,
+              scales: Uint16Array.from(values.subarray(at, at + count)),
+              // The already charged coefficients are immutable after frame computation.
+              // Pass bigints on without unpacking each one into four separate limbs.
+              coefficients:
+                big === null
+                  ? { repr: "safe", values: values.subarray(at, at + count) }
+                  : {
+                      repr: "wide",
+                      values: at === 0 && big.length === count ? big : big.slice(at, at + count),
+                    },
+              specials: null,
+            },
+          };
+        }
         // An exact sum (scale 0): doubles while safe, else int64, else 128-bit limbs.
         let wide = false;
         let beyond64 = false;

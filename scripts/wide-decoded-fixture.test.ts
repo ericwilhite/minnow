@@ -1,4 +1,4 @@
-/** Vector metadata is authoritative; C11 integer AVG is float64, with exact SUM/COUNT inputs. */
+/** Vector metadata is authoritative; integer AVG keeps PostgreSQL's exact NUMERIC scale. */
 import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -221,10 +221,7 @@ it.each(seedsFor("wide-decoded-fixture", [0xb451, 0xb452]))(
               if (call.fn === "count_star") return "count(*)";
               if (!column) throw new Error("direct fixture argument required");
               const input = arg?.type;
-              if (call.fn === "avg" && input?.kind === "int32") {
-                reach.reach("integer-average");
-                return `(sum(${column})::float8/count(${column})::float8)`;
-              }
+              if (call.fn === "avg" && input?.kind === "int32") reach.reach("integer-average");
               if (call.fn === "max" && input?.kind === "timestamp")
                 return `round(extract(epoch from max(${column}))*1000000)::bigint`;
               return `${call.fn}(${column}${call.fn === "sum" || call.fn === "avg" ? " ORDER BY ord" : ""})`;
@@ -241,6 +238,8 @@ it.each(seedsFor("wide-decoded-fixture", [0xb451, 0xb452]))(
                   if (value === null || value === undefined) return null;
                   if (call.type.kind === "int64" || call.type.kind === "timestamp")
                     return BigInt(value);
+                  if (call.type.kind === "decimal")
+                    return [BigInt(value.replace(".", "")), value.split(".")[1]?.length ?? 0];
                   if (call.type.kind === "text") return value;
                   return Number(value);
                 }),

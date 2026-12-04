@@ -571,6 +571,19 @@ function aggregate(fn: string, values: readonly Value[], type: PhysicalType): Va
       return present.reduce<number>((sum, value) => sum + (value as number), 0);
     case "avg":
       if (present.length === 0) return null;
+      if (type.kind === "decimal" && present.every((v): v is bigint => typeof v === "bigint")) {
+        const sum = present.reduce((a, b) => a + b, 0n),
+          count = BigInt(present.length);
+        const magnitude = sum < 0n ? -sum : sum;
+        let a = magnitude,
+          b = count,
+          scale = 16;
+        for (; a >= 10000n; a /= 10000n) scale -= 4;
+        for (; b >= 10000n; b /= 10000n) scale += 4;
+        scale = Math.max(0, scale + (a <= b ? 4 : 0));
+        const rounded = (magnitude * 10n ** BigInt(scale) + count / 2n) / count;
+        return Decimal.finite(sum < 0n ? -rounded : rounded, scale);
+      }
       return present.reduce<number>((sum, value) => sum + Number(value), 0) / present.length;
     case "single_value":
       if (values.length > 1)

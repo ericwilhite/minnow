@@ -967,6 +967,19 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const jsonFrontier = new WeakMap<QueryRuntime, number | null>();
   const nativeParentIds = new Set<number>();
   const jsonDescendants = new Set<number>();
+  // Rels inside a UNION ALL arm cannot checkpoint a phase producer.
+  const unionArms = new Set<number>();
+  const markUnionArms = (rel: Rel, inArm: boolean): void => {
+    if (inArm) unionArms.add(rel.id);
+    const arm = inArm || (rel.op === "setOp" && rel.kind === "union" && rel.all);
+    if ("input" in rel) markUnionArms(rel.input, arm);
+    if ("left" in rel && "right" in rel) {
+      markUnionArms(rel.left, arm);
+      markUnionArms(rel.right, arm);
+    }
+    if ("inputs" in rel) for (const input of rel.inputs) markUnionArms(input, arm);
+  };
+  markUnionArms(plan.root, false);
   const findJson = (rel: Rel): boolean => {
     let found =
       (rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
@@ -983,19 +996,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     return found;
   };
   findJson(plan.root);
-  // Rels inside a UNION ALL arm: a phase producer there is refused (see the UNION ALL recipe).
-  const unionArms = new Set<number>();
-  const markUnionArms = (rel: Rel, inArm: boolean): void => {
-    if (inArm) unionArms.add(rel.id);
-    const arm = inArm || (rel.op === "setOp" && rel.kind === "union" && rel.all);
-    if ("input" in rel) markUnionArms(rel.input, arm);
-    if ("left" in rel && "right" in rel) {
-      markUnionArms(rel.left, arm);
-      markUnionArms(rel.right, arm);
-    }
-    if ("inputs" in rel) for (const input of rel.inputs) markUnionArms(input, arm);
-  };
-  markUnionArms(plan.root, false);
   const unionArmPhase = (): UnsupportedPlanError =>
     new UnsupportedPlanError(
       "an expression evaluated in producer phases (text concatenation, JSON expansion or a JSON aggregate) inside a UNION ALL arm (ROLLUP, CUBE and GROUPING SETS run as UNION ALL arms)",

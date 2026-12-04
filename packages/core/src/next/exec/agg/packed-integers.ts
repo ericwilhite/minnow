@@ -9,6 +9,8 @@ import type { AggregateCall } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { Batch, FlatVector, Vector } from "../../vector/vector.js";
+import { integerAverage } from "../kernels/decimal-div.js";
+import { setBigInt } from "../kernels/limbs.js";
 import { Charged, grownCapacity } from "./groups.js";
 import { accumulatorFor, type Accumulator } from "./states.js";
 
@@ -31,7 +33,7 @@ export function packedIntegerCalls(
       return [];
     if (
       ((call.fn === "sum" || call.fn === "count") && call.type.kind === "int64") ||
-      (call.fn === "avg" && call.type.kind === "float64")
+      (call.fn === "avg" && call.type.kind === "decimal")
     )
       return [{ index, call, column: arg.index }];
     return [];
@@ -98,7 +100,8 @@ export class PackedIntegers {
           ordinary.update(vector, gids, rows, count, scalar);
         },
         outputBytes: (from: number, count: number) =>
-          this.#ordinary[slot]?.outputBytes(from, count) ?? 8 * count + 4 * ((count + 31) >>> 5),
+          this.#ordinary[slot]?.outputBytes(from, count) ??
+          (slot === 6 ? 18 : 8) * count + 4 * ((count + 31) >>> 5),
         emit: (from: number, count: number) =>
           this.#ordinary[slot]?.emit(from, count) ?? this.#emit(slot, from, count),
         close: () => {
@@ -196,6 +199,8 @@ export class PackedIntegers {
   #emit(slot: number, from: number, count: number): FlatVector {
     const member = this.calls[slot];
     if (!member) throw new Error("Missing packed integer member");
+    if (slot === 6)
+      return emitPackedIntegerAverage(member.call.type, this.#state, STRIDE, slot, from, count);
     const values = new Float64Array(count),
       validity = new Uint32Array((count + 31) >>> 5),
       isCount = slot === 0 || slot === 7;
@@ -205,20 +210,56 @@ export class PackedIntegers {
         n = this.#state[at] ?? 0;
       if (!isCount && n === 0) all = false;
       else validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
-      const v = this.#state[at + slot] ?? 0;
-      values[k] = slot === 6 ? v / n : v;
+      values[k] = this.#state[at + slot] ?? 0;
     }
     return {
       form: "flat",
       type: member.call.type,
       length: count,
       validity: all ? null : validity,
-      data:
-        slot === 6
-          ? { layout: "f64", values }
-          : { layout: "int64", values: { repr: "safe", values } },
+      data: { layout: "int64", values: { repr: "safe", values } },
     };
   }
+}
+
+/** The packed banks certify the sum before storing it in f64; convert it before division. */
+export function emitPackedIntegerAverage(
+  type: PhysicalType,
+  state: Float64Array,
+  stride: number,
+  offset: number,
+  from: number,
+  count: number,
+): FlatVector {
+  const limbs = new Uint32Array(4 * count);
+  const scales = new Uint16Array(count);
+  const validity = new Uint32Array((count + 31) >>> 5);
+  let all = true;
+  for (let k = 0; k < count; k++) {
+    const at = (from + k) * stride;
+    const n = state[at] ?? 0;
+    if (n === 0) {
+      all = false;
+      continue;
+    }
+    validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+    const result = integerAverage(BigInt(state[at + offset] ?? 0), n);
+    setBigInt(limbs, k, result.coefficient);
+    scales[k] = result.scale;
+  }
+  return {
+    form: "flat",
+    type,
+    length: count,
+    validity: all ? null : validity,
+    data: {
+      layout: "decimal",
+      scale: null,
+      scales,
+      coefficients: { repr: "int128", limbs },
+      specials: null,
+    },
+  };
 }
 
 /** Bounds: rows selects valid input slots, gids comes from GroupTable.assign,

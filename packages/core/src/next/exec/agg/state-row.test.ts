@@ -97,7 +97,7 @@ const cases: ReadonlyArray<{
   { fn: "avg", input: DBL, output: DBL, kind: "float AVG Sxx" },
   { fn: "min", input: DBL, output: DBL, kind: "float extrema" },
   { fn: "sum", input: BIG, output: ANYNUM, kind: "integer carry" },
-  { fn: "avg", input: INT, output: DBL, kind: "integer AVG" },
+  { fn: "avg", input: INT, output: ANYNUM, kind: "integer AVG" },
   { fn: "sum", input: ANYNUM, output: ANYNUM, kind: "wide NUMERIC" },
   { fn: "avg", input: ANYNUM, output: ANYNUM, kind: "NUMERIC AVG" },
   { fn: "min", input: ANYNUM, output: ANYNUM, kind: "numeric extrema" },

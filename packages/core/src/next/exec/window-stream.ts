@@ -25,6 +25,7 @@
  * resident limit.
  */
 import { NumericOutOfRangeError } from "./errors.js";
+import { integerAverage, type DecimalResult } from "./kernels/decimal-div.js";
 import { WindowFloat } from "./window-float.js";
 import type { PhysicalType } from "../types.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
@@ -37,6 +38,7 @@ import type { Charge, Pool, SpillIo } from "./spill-pool.js";
 import {
   WINDOW_STEP_ROWS,
   floatRangeContains,
+  wholePartition,
   WindowError,
   type Frame,
   type FrameBound,
@@ -163,6 +165,8 @@ interface CallState {
   totalCount: number;
   totalExtreme: number;
   totalSeen: boolean;
+  /** Whole-partition integer AVG, finalized once in pass A (null for an all-NULL input). */
+  wholeMean?: DecimalResult | null;
   /** Value functions: the partition's first rows (nth / first) and its last row. */
   head: ColumnStore | null;
   last: ColumnStore | null;
@@ -251,6 +255,7 @@ export class PartitionStream {
   #ringBytes = 0;
   #resultBytes = 0;
   #resultBig: Array<bigint[] | null> = [];
+  readonly #integerQuotient = { special: 0, coefficient: 0n, scale: 0 };
   // Peer groups: each row's group, each group's first row (from `#groupBase`).
   #group = new Int32Array(0);
   #groupStarts: number[] = [];
@@ -493,6 +498,13 @@ export class PartitionStream {
       if (this.host.slice.due()) yield;
     }
     prev.close();
+    for (const state of this.#calls) {
+      if (state.call.fn === "avg" && state.exact && wholePartition(state.frame, this.#ordered))
+        state.wholeMean =
+          state.totalCount === 0
+            ? null
+            : integerAverage(state.totalBig ?? state.totalSum, state.totalCount);
+    }
     this.#n = n;
     this.#totalGroups = groups;
   }
@@ -906,9 +918,13 @@ export class PartitionStream {
 
   /** Members of row i's frame [s, e] after EXCLUDE: up to three ranges. */
   #members(s: CallState, i: number, a: number, b: number, out: number[]): number {
-    const g = this.#groupOf(i);
-    const ps = this.#groupStart(g);
-    const pe = this.#groupEnd(g);
+    const exclude = s.frame.exclude;
+    if (exclude === "no-others") {
+      if (a > b) return 0;
+      out[0] = a;
+      out[1] = b;
+      return 1;
+    }
     let k = 0;
     const push = (x: number, y: number) => {
       if (x <= y) {
@@ -916,23 +932,14 @@ export class PartitionStream {
         out[k++] = y;
       }
     };
-    switch (s.frame.exclude) {
-      case "no-others":
-        push(a, b);
-        break;
-      case "current-row":
-        push(a, Math.min(b, i - 1));
-        push(Math.max(a, i + 1), b);
-        break;
-      case "group":
-        push(a, Math.min(b, ps - 1));
-        push(Math.max(a, pe + 1), b);
-        break;
-      case "ties":
-        push(a, Math.min(b, ps - 1));
-        if (i >= a && i <= b) push(i, i);
-        push(Math.max(a, pe + 1), b);
-        break;
+    if (exclude === "current-row") {
+      push(a, Math.min(b, i - 1));
+      push(Math.max(a, i + 1), b);
+    } else {
+      const g = this.#groupOf(i);
+      push(a, Math.min(b, this.#groupStart(g) - 1));
+      if (exclude === "ties" && i >= a && i <= b) push(i, i);
+      push(Math.max(a, this.#groupEnd(g) + 1), b);
     }
     return k >>> 1;
   }
@@ -1201,27 +1208,33 @@ export class PartitionStream {
     ranges: number[],
   ): void | SlicedJob<void> {
     const fn = s.call.fn;
-    const g = this.#groupOf(i);
-    const ps = this.#groupStart(g);
-    const n = this.#n;
     valid[at] = 1;
+    if (s.wholeMean !== undefined) {
+      if (s.wholeMean === null) valid[at] = 0;
+      else {
+        (bigs[f] ??= new Array<bigint>(BATCH_ROWS))[at] = s.wholeMean.coefficient;
+        values[at] = s.wholeMean.scale;
+      }
+      return;
+    }
     switch (fn) {
       case "row_number":
         values[at] = i + 1;
         return;
       case "rank":
-        values[at] = ps + 1;
+        values[at] = this.#groupStart(this.#groupOf(i)) + 1;
         return;
       case "dense_rank":
-        values[at] = g + 1;
+        values[at] = this.#groupOf(i) + 1;
         return;
       case "percent_rank":
-        values[at] = n <= 1 ? 0 : ps / (n - 1);
+        values[at] = this.#n <= 1 ? 0 : this.#groupStart(this.#groupOf(i)) / (this.#n - 1);
         return;
       case "cume_dist":
-        values[at] = (this.#groupEnd(g) + 1) / n;
+        values[at] = (this.#groupEnd(this.#groupOf(i)) + 1) / this.#n;
         return;
       case "ntile": {
+        const n = this.#n;
         const count = typeof s.call.amount === "number" ? s.call.amount : null;
         if (count === null) {
           valid[at] = 0;
@@ -1279,17 +1292,34 @@ export class PartitionStream {
     if (fn === "sum" || fn === "avg") {
       if (s.exact) {
         const useBig = s.big !== null || s.totalBig !== null;
-        if (useBig) {
+        if (fn === "avg" && !useBig && k === 1) {
+          const left = sumTo((ranges[0] ?? 0) - 1);
+          const right = sumTo(ranges[1] ?? -1);
+          const sum = right - left;
+          const result = integerAverage(
+            Number.isSafeInteger(sum) ? sum : BigInt(right) - BigInt(left),
+            count,
+            this.#integerQuotient,
+          );
+          (bigs[f] ??= new Array<bigint>(BATCH_ROWS))[at] = result.coefficient;
+          values[at] = result.scale;
+        } else if (fn === "avg" || useBig) {
           let sum = 0n;
           for (let r = 0; r < k; r++)
             sum += bigTo(ranges[2 * r + 1] ?? -1) - bigTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? Number(sum) / count : Number(sum);
-          if (fn === "sum") exactOut(bigs, f, at, values, valid)[at] = sum;
+          if (fn === "avg") {
+            const result = integerAverage(sum, count, this.#integerQuotient);
+            (bigs[f] ??= new Array<bigint>(BATCH_ROWS))[at] = result.coefficient;
+            values[at] = result.scale;
+          } else {
+            values[at] = Number(sum);
+            exactOut(bigs, f, at, values, valid)[at] = sum;
+          }
         } else {
           let sum = 0;
           for (let r = 0; r < k; r++)
             sum += sumTo(ranges[2 * r + 1] ?? -1) - sumTo((ranges[2 * r] ?? 0) - 1);
-          values[at] = fn === "avg" ? sum / count : sum;
+          values[at] = sum;
           const out = bigs[f];
           if (out !== null && out !== undefined) out[at] = BigInt(sum);
         }

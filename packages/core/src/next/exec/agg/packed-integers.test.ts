@@ -1,4 +1,4 @@
-/** Exact integer SUM and C11 AVG=sum::float8/count::float8, judged by PostgreSQL. */
+/** Exact integer SUM and NUMERIC AVG, judged by PostgreSQL. */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -10,7 +10,7 @@ import type { Batch, Vector } from "../../vector/vector.js";
 import {
   I32,
   I64,
-  F64,
+  decimal,
   UNCHARGED,
   col,
   numbers,
@@ -41,9 +41,13 @@ const call = (fn: AggregateCall["fn"], column: number, type = I64): AggregateCal
 const calls = [
   call("count_star", -1),
   ...Array.from({ length: 5 }, (_, i) => call("sum", i)),
-  call("avg", 5, F64),
+  call("avg", 5, decimal(null, null)),
   call("count", 6),
 ];
+function pgDecimal(text: string): readonly [bigint, number] {
+  return [BigInt(text.replace(".", "")), text.split(".")[1]?.length ?? 0];
+}
+
 function make(charge: ByteCharge = UNCHARGED) {
   const selected = packedIntegerCalls(calls, input);
   if (!selected) throw new Error("Missing packed integer plan");
@@ -173,7 +177,7 @@ it.each(seedsFor("packed-integer-transitions", [0xb471, 0xb472]))(
               await pg.query<Record<string, string | null>>(`WITH inp(ord,g,c0,c1,c2,c3,c4,c5,c6) AS
             (VALUES ${values.join(",")}) SELECT g::text,count(*)::text AS a0,
             ${Array.from({ length: 5 }, (_, i) => `sum(c${String(i)})::text AS a${String(i + 1)}`).join(",")},
-            (sum(c5)::float8/count(c5)::float8)::text AS a6,count(c6)::text AS a7 FROM inp GROUP BY g ORDER BY g`)
+            avg(c5)::text AS a6,count(c6)::text AS a7 FROM inp GROUP BY g ORDER BY g`)
             ).rows;
             for (const row of expected) {
               const g = Number(row.g);
@@ -183,7 +187,11 @@ it.each(seedsFor("packed-integer-transitions", [0xb471, 0xb472]))(
                 const result = valueAt(member.accumulator.emit(g, 1), 0),
                   value = row[`a${String(slot)}`];
                 expect(result).toEqual(
-                  value === null ? null : slot === 6 ? Number(value) : BigInt(value ?? "0"),
+                  value === null
+                    ? null
+                    : slot === 6
+                      ? pgDecimal(value ?? "0")
+                      : BigInt(value ?? "0"),
                 );
               }
             }
@@ -194,7 +202,13 @@ it.each(seedsFor("packed-integer-transitions", [0xb471, 0xb472]))(
               const member = other.members[slot];
               if (!member) throw new Error("other member");
               expect(valueAt(member.accumulator.emit(0, 1), 0)).toEqual(
-                slot === 0 ? 6n : slot === 7 ? 3n : slot === 6 ? 100 : 600n,
+                slot === 0
+                  ? 6n
+                  : slot === 7
+                    ? 3n
+                    : slot === 6
+                      ? pgDecimal("100.0000000000000000")
+                      : 600n,
               );
             }
             close(other);
@@ -305,7 +319,7 @@ it.each(seedsFor("packed-integer-bound", [0xb473]))(
           const expected = (
             await pg.query<{ n: string; s: string; a: string; nullable: string }>(
               `WITH bounds(v,n) AS (VALUES ('${String(value)}'::int4::int8,${String(total)}::bigint))
-             SELECT n::text AS n,(v*n)::text AS s,((v*n)::float8/n::float8)::text AS a,
+             SELECT n::text AS n,(v*n)::text AS s,((v*n)::numeric/n::numeric)::text AS a,
              (n/2)::text AS nullable FROM bounds`,
             )
           ).rows[0];
@@ -319,7 +333,7 @@ it.each(seedsFor("packed-integer-bound", [0xb473]))(
                 : slot === 7
                   ? BigInt(expected.nullable)
                   : slot === 6
-                    ? Number(expected.a)
+                    ? pgDecimal(expected.a)
                     : BigInt(expected.s);
             expect(valueAt(member.accumulator.emit(0, 1), 0)).toEqual(want);
           }

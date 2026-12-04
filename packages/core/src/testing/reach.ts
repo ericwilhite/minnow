@@ -5038,6 +5038,55 @@ export const NUMERIC_FIXED_SQL_REACH = [
   "zero resources",
 ] as const;
 
+export const INTEGER_AVG_WINDOW_FRAMES = [
+  "whole partition",
+  "running ROWS",
+  "running RANGE",
+  "moving ROWS",
+  "moving RANGE",
+  "moving GROUPS",
+] as const;
+
+/** Integer AVG uses NUMERIC division over an exact sum and non-NULL count. */
+export const INTEGER_AVG_REACH = [
+  ...(["smallint", "integer", "bigint"] as const).flatMap((type) => [
+    `grouped ${type}` as const,
+    ...(["resident", "streamed"] as const).flatMap((route) =>
+      INTEGER_AVG_WINDOW_FRAMES.map((frame) => `${route} ${type} ${frame}` as const),
+    ),
+  ]),
+  "resident wide frame empties and refills",
+  "streamed wide frame empties and refills",
+  "beyond 2^53",
+  "mixed signs",
+  "all NULL",
+] as const;
+
+export const INTEGER_QUOTIENT_REACH = [
+  "power-of-10000 divisor",
+  "wide signed numerator",
+  "terminating safe quotient",
+  "recurring safe quotient",
+  "unsafe scaled remainder",
+  "safe numerator edge",
+  "first inexact Number numerator",
+] as const;
+
+/** Scalar consumers of an exact mean crossing the UNION ALL of grouping sets. */
+export const AVG_GROUPING_PROJECTIONS = [
+  "cast",
+  "coalesce numeric",
+  "coalesce text",
+  "is null",
+  "arithmetic",
+  "having count",
+  "having avg",
+] as const;
+export const AVG_GROUPING_INPUTS = ["populated", "empty", "where false"] as const;
+export const AGGREGATE_REGISTRY_GROUPING_CAST_REACH = AVG_GROUPING_PROJECTIONS.flatMap(
+  (projection) => AVG_GROUPING_INPUTS.map((input) => `${projection} over ${input}` as const),
+);
+
 /** PG float transitions across frames and spill pages, including errors before later specials. */
 export const WINDOW_FLOAT_REACH = [
   "signed zero",
