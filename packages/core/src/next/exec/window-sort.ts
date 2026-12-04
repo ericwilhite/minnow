@@ -28,6 +28,7 @@ import { ColumnStore, wordsOf } from "./column-store.js";
 import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 import { compareRanges, isByteCollation, mergeSortJob, type SortColumn } from "./sort-keys.js";
 import { ByteSet } from "./sort.js";
+import { WindowOwner } from "./window-owner.js";
 
 type PartKind = "bytes" | "i32" | "int64";
 
@@ -114,28 +115,22 @@ export class GroupedRows {
   readonly store: ColumnStore;
   rows = 0;
   #capacity = 0;
-  #gids = new Int32Array(0);
-  readonly #keys: KeyWords[];
-  /** Bytes charged for the per-row arrays (gids, words, headers). */
-  #arrayBytes = 0;
+  #arrays: WindowOwner<{ gids: Int32Array; keys: KeyWords[] }>;
   readonly #part: number | null;
   readonly #partKind: PartKind | null;
   readonly #bytes: ByteSet | null;
-  readonly #numbers: Map<number | bigint, number> | null;
+  readonly #numbers: WindowOwner<Map<number | bigint, number>> | null;
   /** Number-kind partition values by id (ranked at the sort). */
   readonly #values: Array<number | bigint> = [];
   #groups = 0;
   #nullGroup = -1;
   /** The last dictionary's translation, code → partition id (−1 untranslated). */
   #dictionaryId = -1;
-  #translation = new Int32Array(0);
-  #translationBytes = 0;
-  #sortBytes = 0;
+  #translated: WindowOwner<Int32Array> | null = null;
+  #sortWork: WindowOwner<object[]> | null = null;
   #closed = false;
   /** Byte-set id → partition id (the null group may sit between them). */
   readonly #byteGroup: number[] = [];
-  /** Bytes charged for the number-kind partition map. */
-  #mapBytes = 0;
   #fallbackOffsets: Int32Array | null = null;
   #fallbackSetOf = new Int32Array(0);
 
@@ -170,15 +165,25 @@ export class GroupedRows {
       charge,
     );
     this.#bytes = this.#partKind === "bytes" ? new ByteSet(charge) : null;
-    this.#numbers = this.#partKind === "i32" || this.#partKind === "int64" ? new Map() : null;
+    this.#numbers =
+      this.#partKind === "i32" || this.#partKind === "int64"
+        ? new WindowOwner(new Map<number | bigint, number>(), charge, 0)
+        : null;
     if (this.#part === null) this.#groups = 1;
-    this.#keys = orderBy.map((key) => ({
+    const keys: KeyWords[] = orderBy.map((key) => ({
       hi: new Uint32Array(0),
       lo: new Uint32Array(0),
       header: null,
       key,
       type: types[key.column] ?? { kind: "int32", bits: 32 },
     }));
+    this.#arrays = new WindowOwner({ gids: new Int32Array(0), keys }, charge, 0);
+  }
+
+  get #heldArrays(): { gids: Int32Array; keys: KeyWords[] } {
+    const arrays = this.#arrays.value;
+    if (arrays === null) throw new RangeError("Grouped window rows have been released");
+    return arrays;
   }
 
   get groups(): number {
@@ -188,7 +193,7 @@ export class GroupedRows {
   /** Bytes per row of the per-row arrays. */
   #rowBytes(): number {
     let bytes = 4;
-    for (const key of this.#keys) bytes += 8 + (key.header === null ? 0 : 1);
+    for (const key of this.#heldArrays.keys) bytes += 8 + (key.header === null ? 0 : 1);
     return bytes;
   }
 
@@ -198,8 +203,6 @@ export class GroupedRows {
     const capacity = Math.max(rows, 2 * this.#capacity, 4096);
     const bytes = capacity * this.#rowBytes();
     if (!this.charge.allocate(bytes)) return false;
-    this.charge.free(this.#arrayBytes);
-    this.#arrayBytes = bytes;
     const grow = <T extends Int32Array | Uint32Array | Uint8Array>(
       old: T,
       make: (n: number) => T,
@@ -208,11 +211,20 @@ export class GroupedRows {
       next.set(old.subarray(0, this.rows));
       return next;
     };
-    this.#gids = grow(this.#gids, (n) => new Int32Array(n));
-    for (const key of this.#keys) {
-      key.hi = grow(key.hi, (n) => new Uint32Array(n));
-      key.lo = grow(key.lo, (n) => new Uint32Array(n));
-      if (key.header !== null) key.header = grow(key.header, (n) => new Uint8Array(n).fill(1));
+    const arrays = this.#heldArrays;
+    const gids = grow(arrays.gids, (n) => new Int32Array(n));
+    const keys = arrays.keys.map((key) => ({
+      ...key,
+      hi: grow(key.hi, (n) => new Uint32Array(n)),
+      lo: grow(key.lo, (n) => new Uint32Array(n)),
+      header: key.header === null ? null : grow(key.header, (n) => new Uint8Array(n).fill(1)),
+    }));
+    this.#arrays.release();
+    this.#arrays = new WindowOwner({ gids, keys }, this.charge, bytes);
+    this.#arrays.own(gids);
+    for (const { hi, lo, header } of keys) {
+      this.#arrays.own(hi, lo);
+      if (header !== null) this.#arrays.own(header);
     }
     this.#capacity = capacity;
     return true;
@@ -221,8 +233,9 @@ export class GroupedRows {
   /** Gives key k its header array (the first NULL), charged; false when refused. */
   #headers(key: KeyWords): boolean {
     if (!this.charge.allocate(this.#capacity)) return false;
-    this.#arrayBytes += this.#capacity;
+    this.#arrays.addCharge(this.#capacity);
     key.header = new Uint8Array(this.#capacity).fill(1);
+    this.#arrays.own(key.header);
     return true;
   }
 
@@ -234,7 +247,7 @@ export class GroupedRows {
     const base = this.rows;
     if (!this.#reserve(base + count)) return false;
     if (!this.#partitionIds(batch.columns, ids, count, base)) return false;
-    for (const key of this.#keys)
+    for (const key of this.#heldArrays.keys)
       if (!this.#normalize(key, columnOf(batch.columns, key.key.column), ids, count, base))
         return false;
     const columns = this.#skipped
@@ -266,7 +279,7 @@ export class GroupedRows {
     count: number,
     base: number,
   ): boolean {
-    const gids = this.#gids;
+    const gids = this.#heldArrays.gids;
     if (this.#part === null) {
       gids.fill(0, base, base + count);
       return true;
@@ -281,17 +294,17 @@ export class GroupedRows {
     if (vector.form === "dictionary") {
       if (vector.dictionaryId !== this.#dictionaryId) {
         const size = vector.dictionary.length;
-        if (size > this.#translation.length) {
+        if (this.#translated === null || size > (this.#translated.value?.length ?? 0)) {
           const bytes = 4 * Math.max(size, 64);
           if (!this.charge.allocate(bytes)) return false;
-          this.charge.free(this.#translationBytes);
-          this.#translationBytes = bytes;
-          this.#translation = new Int32Array(bytes / 4);
+          this.#translated?.release();
+          this.#translated = new WindowOwner(new Int32Array(bytes / 4), this.charge, bytes);
         }
-        this.#translation.fill(-1, 0, size);
+        this.#translated.value?.fill(-1, 0, size);
         this.#dictionaryId = vector.dictionaryId;
       }
-      const translation = this.#translation;
+      const translation = this.#translated?.value;
+      if (translation == null) throw new RangeError("Grouped window dictionary has been released");
       const bits = vector.validity;
       for (let k = 0; k < count; k++) {
         const row = ids === null ? k : (ids[k] ?? 0);
@@ -348,8 +361,9 @@ export class GroupedRows {
       }
       return this.#byteGroup[set] ?? -1;
     }
-    const numbers = this.#numbers;
-    if (numbers === null) throw new TypeError("No partition key kind");
+    const owner = this.#numbers;
+    const numbers = owner?.value;
+    if (owner === null || numbers == null) throw new TypeError("No partition key kind");
     let value: number | bigint;
     if (data.layout === "int64") {
       const values = data.values;
@@ -363,7 +377,7 @@ export class GroupedRows {
     const known = numbers.get(value);
     if (known !== undefined) return known;
     if (!this.charge.allocate(64)) return -1;
-    this.#mapBytes += 64;
+    owner.addCharge(64);
     const id = this.#groups++;
     numbers.set(value, id);
     this.#values.push(value);
@@ -544,8 +558,9 @@ export class GroupedRows {
     const codes = new Int32Array(length);
     let validity: Uint32Array | null = null;
     const base = k * store.chunkRows;
+    const gids = this.#heldArrays.gids;
     for (let i = 0; i < length; i++) {
-      const id = setOf[this.#gids[base + i] ?? 0] ?? -1;
+      const id = setOf[gids[base + i] ?? 0] ?? -1;
       if (id < 0) {
         validity ??= new Uint32Array(Math.ceil(length / 32)).fill(0xffff_ffff);
         validity[i >>> 5] = (validity[i >>> 5] ?? 0) & ~(1 << (i & 31));
@@ -571,7 +586,7 @@ export class GroupedRows {
 
   /** Order of rows `a`, `b` by keys `from …` (−1, 0, 1). */
   #compare(a: number, b: number, from: number): number {
-    const keys = this.#keys;
+    const keys = this.#heldArrays.keys;
     for (let k = from; k < keys.length; k++) {
       const key = keys[k];
       if (key === undefined) continue;
@@ -610,13 +625,16 @@ export class GroupedRows {
     const groups = this.#groups;
     const bytes = this.sortBytes();
     if (!this.charge.allocate(bytes)) return null;
-    this.#sortBytes = bytes;
+    const allocations: object[] = [];
+    const work = (this.#sortWork = new WindowOwner(allocations, this.charge, bytes));
     // Partition ranks: ascending values, NULL last.
     const order = Array.from({ length: groups }, (_, g) => g);
     const values = this.#values;
     const set = this.#bytes;
     const nullGroup = this.#nullGroup;
     const rankOf = new Int32Array(groups);
+    allocations.push(order, rankOf);
+    work.own(rankOf);
     if (groups > 1) {
       order.sort((a, b) => {
         if (a === nullGroup || b === nullGroup) return a === nullGroup ? 1 : -1;
@@ -635,7 +653,9 @@ export class GroupedRows {
     });
     // Partition sizes, so partition r is ids[starts[r] … starts[r + 1]).
     const starts = new Int32Array(groups + 1);
-    const gids = this.#gids;
+    allocations.push(starts);
+    work.own(starts);
+    const gids = this.#heldArrays.gids;
     for (let i = 0; i < n; i++) {
       const r = (rankOf[gids[i] ?? 0] ?? 0) + 1;
       starts[r] = (starts[r] ?? 0) + 1;
@@ -645,12 +665,31 @@ export class GroupedRows {
     const ids = new Int32Array(n);
     const breaks = new Uint8Array(n);
     const radix = new RadixBuffers(n);
+    allocations.push(ids, breaks, radix);
+    work.own(
+      ids,
+      breaks,
+      radix.idsA,
+      radix.idsB,
+      radix.loA,
+      radix.loB,
+      radix.hiA,
+      radix.hiB,
+      radix.rankA,
+      radix.rankB,
+      radix.counts,
+      radix.starts,
+      radix.stack,
+    );
     yield* this.#byRank(ids, rankOf, groups, radix, slice);
     for (let r = 0; r < groups; r++) {
       yield* this.#sortRange(ids, breaks, starts[r] ?? 0, starts[r + 1] ?? 0, radix, slice);
       if (slice.due()) yield;
     }
-    return { ids, starts, breaks, groupOf: Int32Array.from(order) };
+    const groupOf = Int32Array.from(order);
+    allocations.push(groupOf);
+    work.own(groupOf);
+    return { ids, starts, breaks, groupOf };
   }
 
   /**
@@ -668,8 +707,8 @@ export class GroupedRows {
     slice: Slice,
   ): SlicedJob<void> {
     const n = this.rows;
-    const gids = this.#gids;
-    const first = this.#keys[0];
+    const { gids, keys } = this.#heldArrays;
+    const first = keys[0];
     const width = Math.max(1, Math.ceil(Math.log2(Math.max(2, groups))));
     const passes = Math.ceil(width / RANK_BITS);
     const bits = Math.ceil(width / passes);
@@ -736,7 +775,7 @@ export class GroupedRows {
     const m = e - s;
     if (m <= 0) return;
     breaks[s] = 1;
-    const keys = this.#keys;
+    const keys = this.#heldArrays.keys;
     const key = keys[0];
     if (key === undefined) return;
     if (m === 1) return;
@@ -820,8 +859,8 @@ export class GroupedRows {
 
   /** Frees the sort's arrays (after the window took the rows). */
   releaseSort(): void {
-    if (this.#sortBytes > 0) this.charge.free(this.#sortBytes);
-    this.#sortBytes = 0;
+    this.#sortWork?.release();
+    this.#sortWork = null;
   }
 
   close(): void {
@@ -830,16 +869,11 @@ export class GroupedRows {
     this.releaseSort();
     this.store.close();
     this.#bytes?.close();
-    this.charge.free(this.#arrayBytes + this.#translationBytes + this.#mapBytes);
-    this.#arrayBytes = 0;
-    this.#translationBytes = 0;
-    this.#mapBytes = 0;
-    this.#gids = new Int32Array(0);
-    for (const key of this.#keys) {
-      key.hi = new Uint32Array(0);
-      key.lo = new Uint32Array(0);
-      key.header = null;
-    }
+    this.#arrays.release();
+    this.#translated?.release();
+    this.#translated = null;
+    this.#values.length = 0;
+    this.#numbers?.release();
   }
 }
 

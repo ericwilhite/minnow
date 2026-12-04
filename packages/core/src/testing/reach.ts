@@ -5098,6 +5098,7 @@ export const WINDOW_POSITION_OFFSETS = [
 export const WINDOW_DECIMAL_BOUNDARY_REACH = {
   "frame numerator": [
     "fits",
+    "fits only at frame scale",
     "overflow",
     "cancelled",
     "moving prefix",

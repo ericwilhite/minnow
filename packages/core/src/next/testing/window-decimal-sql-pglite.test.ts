@@ -8,14 +8,29 @@ import {
   WINDOW_POSITION_OFFSETS,
 } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
+import { WindowOwner, WindowPage } from "../exec/window-owner.js";
+import type { StreamHost, StreamSpec } from "../exec/window-stream.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 
 type WindowModule = typeof import("../exec/window.js");
+type StreamModule = typeof import("../exec/window-stream.js");
 const route = vi.hoisted(() => ({
   threshold: 1,
+  retiredGroups: 0,
   operators: [] as Array<InstanceType<WindowModule["WindowOperator"]>>,
 }));
+vi.mock("../exec/window-stream.js", async (loadOriginal) => {
+  const original = await loadOriginal<StreamModule>();
+  return {
+    ...original,
+    PartitionStream: class extends original.PartitionStream {
+      constructor(spec: StreamSpec, host: StreamHost) {
+        super(spec, host, route.retiredGroups);
+      }
+    },
+  };
+});
 vi.mock("../exec/window.js", async (loadOriginal) => {
   const original = await loadOriginal<WindowModule>();
   return {
@@ -40,6 +55,83 @@ afterAll(async () => {
   await pg.close();
   route.operators.length = 0;
 });
+
+/** Walk the payload independently of the owner's detach list, so omitted registrations fail. */
+function buffersIn(payload: object): Set<ArrayBufferLike> {
+  const seen = new Set<object>();
+  const buffers = new Set<ArrayBufferLike>();
+  const stack: unknown[] = [payload];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (value === null || typeof value !== "object" || seen.has(value)) continue;
+    seen.add(value);
+    if (ArrayBuffer.isView(value)) buffers.add(value.buffer);
+    else for (const member of Object.values(value)) stack.push(member);
+  }
+  return buffers;
+}
+
+function auditRefunds() {
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Restore the exact method and forward its receiver.
+  const { release } = WindowOwner.prototype;
+  const undetached = new Set<string>();
+  const holders = new Set<string>();
+  const checked = new Set<string>();
+  let context = "";
+  WindowOwner.prototype.release = function (this: WindowOwner<object | bigint>) {
+    const payload = this.value;
+    const buffers = payload !== null && typeof payload !== "bigint" ? buffersIn(payload) : [];
+    release.call(this);
+    if (payload === null) return;
+    const label =
+      this instanceof WindowPage
+        ? "spill page"
+        : typeof payload === "bigint"
+          ? "bigint"
+          : payload.constructor.name;
+    checked.add(label);
+    for (const buffer of buffers)
+      if (buffer.byteLength > 0)
+        undetached.add(`${label}: ${String(buffer.byteLength)} bytes, ${context}`);
+    if (this.value !== null) holders.add(`${label}: ${context}`);
+  };
+  return {
+    finish() {
+      WindowOwner.prototype.release = release;
+      expect([...checked]).toEqual(expect.arrayContaining(["Scratch", "spill page"]));
+      expect([...undetached].slice(0, 20), "refunded buffers must be detached").toEqual([]);
+      expect([...holders].slice(0, 20), "released owners must clear their payload").toEqual([]);
+    },
+    forQuery: (query: string) => {
+      context = query;
+    },
+  };
+}
+
+it.each([2 ** 31 - 1, 2 ** 32])(
+  "keeps exact streamed peer ids after %i retired groups",
+  async (retired) => {
+    route.retiredGroups = retired;
+    route.threshold = 1;
+    const core = await new StorageCore().open();
+    const sql = `SELECT i, dense_rank() OVER (ORDER BY i) AS rank,
+      sum(x) OVER (ORDER BY i GROUPS BETWEEN CURRENT ROW AND CURRENT ROW) AS total
+      FROM (VALUES (1,1.5),(2,2.5),(3,3.5)) t(i,x)`;
+    try {
+      const expected = await pg.query<{ i: number; rank: number; total: string }>(sql);
+      const result = await core.execute(sql);
+      if (!("batches" in result)) throw new Error("Expected SELECT");
+      expect(oracleRows(result)).toEqual(
+        expected.rows.map(({ i, rank, total }) => ({ i, rank: retired + rank, total })),
+      );
+      expect(route.operators.at(-1)?.profile.streamedPartitions).toBe(1);
+    } finally {
+      route.retiredGroups = 0;
+      route.operators.length = 0;
+      await core.close();
+    }
+  },
+);
 
 for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
   it(`matches exact PostgreSQL numeric frames on both native routes (${String(seed)})`, async () => {
@@ -69,6 +161,7 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
     } as const;
     const kinds = ["scale zero", "mixed scales", "specials", "all NULL"] as const;
     const core = await new StorageCore().open();
+    const refundAudit = auditRefunds();
     try {
       const ddl =
         "CREATE TABLE decimal_windows(id integer primary key, peer integer, x numeric, fixed numeric(9,4))";
@@ -126,6 +219,7 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
           for (const path of ["resident", "streamed"] as const) {
             route.operators.length = 0;
             route.threshold = path === "streamed" ? 1 : 10000;
+            refundAudit.forQuery(`${path}, ${kind}: ${frame || "OVER ()"}`);
             const result = await core.execute(sql);
             if (!("batches" in result)) throw new Error("Expected SELECT rows");
             const used = route.operators.filter((operator) => operator.profile.rowsOut > 0);
@@ -149,8 +243,12 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
       }
       reach.assertReached();
     } finally {
-      await core.close();
-      await pg.exec("DROP TABLE decimal_windows");
+      try {
+        await core.close();
+        await pg.exec("DROP TABLE IF EXISTS decimal_windows");
+      } finally {
+        refundAudit.finish();
+      }
     }
   }, 60000);
 
@@ -176,9 +274,12 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
                 message: expected.message,
               });
             } else {
-              const r = await core.execute(sql).catch((cause: unknown) => {
-                throw new Error(`${threshold === 1 ? "streamed" : "resident"}: ${sql}`, { cause });
-              });
+              const query = core.execute(sql);
+              await expect(
+                query,
+                `${threshold === 1 ? "streamed" : "resident"}: ${sql}`,
+              ).resolves.toHaveProperty("batches");
+              const r = await query;
               if (!("batches" in r)) throw new Error("Expected SELECT");
               const used = route.operators.filter((op) => op.profile.rowsOut > 0);
               expect(used.length, sql).toBeGreaterThan(0);
@@ -203,6 +304,13 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
             reach.beginHistory();
             reach.reach(kind);
           }
+          // The unscaled coefficient has too many digits; the SQL value does not.
+          const fraction = `0.${"0".repeat(Math.floor(random() * 8))}1`;
+          const scaled = `(VALUES ('${String(sign * digit)}e131071'::numeric),('${fraction}'::numeric)) t(x)`;
+          for (const fn of ["sum", "avg"])
+            await check(`SELECT ${fn}(x) OVER () AS v FROM ${scaled}`);
+          reach.beginHistory();
+          reach.reach("fits only at frame scale");
           const moving = values([digit, digit, -digit, 0]);
           for (const fn of ["sum", "avg"]) {
             const prefix = `SELECT i, ${fn}(x) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) > 0 AS v FROM ${moving}`;

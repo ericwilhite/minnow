@@ -8,6 +8,7 @@ import type { DecimalResult } from "./kernels/decimal-div.js";
 import { numericDivide } from "./kernels/decimal-div.js";
 import { checkNumericRange, coefficientAt, pow10, scaleAt, specialAt } from "./kernels/numeric.js";
 import type { Slice, SlicedJob } from "./slices.js";
+import { WindowOwner, type WindowPage } from "./window-owner.js";
 
 export type DecimalWindowKind = "sum" | "avg" | "min" | "max";
 
@@ -107,10 +108,16 @@ function finishDecimalWindow(
   return summary;
 }
 
-/** Consecutive rows from the argument column, starting no later than the requested row. */
-interface DecimalChunk {
-  readonly vector: FlatVector;
-  readonly start: number;
+/** Resident input is kept for the partition; streamed input exposes only its owner. */
+export type DecimalChunk =
+  | { readonly start: number; readonly vector: FlatVector }
+  | { readonly start: number; readonly page: WindowPage; readonly column: number };
+
+function decimalChunkVector(source: DecimalChunk): FlatVector {
+  if ("vector" in source) return source.vector;
+  const vector = source.page.columns[source.column];
+  if (vector === undefined) throw new RangeError("Missing numeric window argument");
+  return vector;
 }
 
 const LEAF_ROWS = 16;
@@ -121,13 +128,14 @@ const SCALE_ENTRY_BYTES = 64;
 /** Add entering values and subtract leaving values. The scale multiset tracks the frame, not the
  * running coefficient: cancellation or removal of its last high-scale value can shrink it. */
 class MovingTotal {
-  readonly #scales = new Map<number, number>();
+  readonly #scales = new Map<number, WindowOwner<{ count: number }>>();
   readonly #specials = [0, 0, 0, 0];
-  #coefficient = 0n;
-  #coefficientBytes = 0;
+  readonly #coefficient: WindowOwner<bigint>;
   #scale = 0;
   #finite = 0;
-  constructor(readonly charge: ByteCharge) {}
+  constructor(readonly charge: ByteCharge) {
+    this.#coefficient = new WindowOwner(0n, charge, 0);
+  }
 
   change(value: DecimalResult, direction: 1 | -1): boolean {
     const special = value.special;
@@ -135,19 +143,25 @@ class MovingTotal {
       this.#specials[special] = (this.#specials[special] ?? 0) + direction;
       return true;
     }
-    const before = this.#scales.get(value.scale) ?? 0;
-    const count = before + direction;
-    if (before === 0 && !this.charge.allocate(SCALE_ENTRY_BYTES)) return false;
-    if (count === 0) {
+    const entry = this.#scales.get(value.scale);
+    const held = entry?.value;
+    if (held == null) {
+      if (!this.charge.allocate(SCALE_ENTRY_BYTES)) return false;
+      this.#scales.set(
+        value.scale,
+        new WindowOwner({ count: direction }, this.charge, SCALE_ENTRY_BYTES),
+      );
+    } else if ((held.count += direction) === 0) {
       this.#scales.delete(value.scale);
-      this.charge.free(SCALE_ENTRY_BYTES);
-    } else this.#scales.set(value.scale, count);
+      entry?.release();
+    }
     this.#finite += direction;
     const scale = Math.max(this.#scale, value.scale);
+    const coefficient = this.#coefficient.value ?? 0n;
     const left =
-      this.#scale === scale || this.#coefficient === 0n
-        ? this.#coefficient
-        : this.#coefficient * pow10(scale - this.#scale);
+      this.#scale === scale || coefficient === 0n
+        ? coefficient
+        : coefficient * pow10(scale - this.#scale);
     const right = align(value, scale);
     if (!this.#replace(direction === 1 ? left + right : left - right)) return false;
     this.#scale = scale;
@@ -165,27 +179,29 @@ class MovingTotal {
       let scale = 0;
       for (const present of this.#scales.keys()) scale = Math.max(scale, present);
       // The division is exact: all remaining terms are integral at `scale`.
-      this.#replace(this.#coefficient / pow10(this.#scale - scale));
+      this.#replace((this.#coefficient.value ?? 0n) / pow10(this.#scale - scale));
       this.#scale = scale;
     }
-    return { special: 0, coefficient: this.#coefficient, scale: this.#scale, finite: this.#finite };
+    return {
+      special: 0,
+      coefficient: this.#coefficient.value ?? 0n,
+      scale: this.#scale,
+      finite: this.#finite,
+    };
   }
 
   #replace(coefficient: bigint): boolean {
     const bytes = coefficient === 0n ? 0 : bigintBytes(coefficient);
-    const delta = bytes - this.#coefficientBytes;
+    const delta = bytes - this.#coefficient.byteLength;
     if (delta > 0 && !this.charge.allocate(delta)) return false;
-    if (delta < 0) this.charge.free(-delta);
-    this.#coefficient = coefficient;
-    this.#coefficientBytes = bytes;
+    this.#coefficient.replaceScalar(coefficient, bytes);
     return true;
   }
 
   close(): void {
-    this.charge.free(this.#scales.size * SCALE_ENTRY_BYTES + this.#coefficientBytes);
+    for (const entry of this.#scales.values()) entry.release();
     this.#scales.clear();
-    this.#coefficient = 0n;
-    this.#coefficientBytes = 0;
+    this.#coefficient.release();
   }
 }
 
@@ -199,8 +215,8 @@ export class DecimalFrame {
   // Keep large summaries separate: scanning a cold half of the partition must not evict
   // the other half's root on every row. The lower cache follows the moving endpoints.
   readonly #cache = [
-    new Map<number, { summary: DecimalSummary; bytes: number }>(),
-    new Map<number, { summary: DecimalSummary; bytes: number }>(),
+    new Map<number, WindowOwner<{ summary: DecimalSummary; bytes: number }>>(),
+    new Map<number, WindowOwner<{ summary: DecimalSummary; bytes: number }>>(),
   ] as const;
   readonly #bytes: [number, number] = [0, 0];
   readonly #size: number;
@@ -222,8 +238,8 @@ export class DecimalFrame {
     this.#moving?.close();
     this.#moving = null;
     for (const level of [0, 1] as const) {
+      for (const entry of this.#cache[level].values()) entry.release();
       this.#cache[level].clear();
-      this.charge.free(this.#bytes[level]);
       this.#bytes[level] = 0;
     }
   }
@@ -273,18 +289,27 @@ export class DecimalFrame {
         const stop = j === skipCount ? end : Math.min(end, skip[2 * j] ?? 0);
         while (row < stop) {
           const chunk = this.chunk(row);
-          const { vector, start } = "vector" in chunk ? chunk : yield* chunk;
-          const chunkEnd = Math.min(stop, start + vector.length, row + 128);
-          for (; row < chunkEnd; row++) {
-            const value = decimalWindowInput(this.kind, vector, row - start);
-            if (value !== null && !this.#moving?.change(value, direction)) return false;
-          }
+          const source = "start" in chunk ? chunk : yield* chunk;
+          row = this.#applyChunk(source, row, Math.min(stop, row + 128), direction);
+          if (row < 0) return false;
           if (this.slice.due()) yield;
         }
         if (j < skipCount) row = Math.max(row, (skip[2 * j + 1] ?? -1) + 1);
       }
     }
     return true;
+  }
+
+  // A streamed page's view never leaves this synchronous call or crosses a yield.
+  #applyChunk(source: DecimalChunk, row: number, end: number, direction: 1 | -1): number {
+    const vector = decimalChunkVector(source);
+    const start = source.start;
+    const stop = Math.min(end, start + vector.length);
+    for (; row < stop; row++) {
+      const value = decimalWindowInput(this.kind, vector, row - start);
+      if (value !== null && !this.#moving?.change(value, direction)) return -1;
+    }
+    return row;
   }
 
   *#visit(
@@ -302,7 +327,7 @@ export class DecimalFrame {
       if (cached !== undefined) {
         cache.delete(node);
         cache.set(node, cached);
-        return cached.summary;
+        return cached.value?.summary ?? null;
       }
     }
     let summary: DecimalSummary = null;
@@ -310,14 +335,13 @@ export class DecimalFrame {
       const end = Math.min(right, to);
       for (let row = Math.max(left, from); row < end;) {
         const chunk = this.chunk(row);
-        const { vector, start } = "vector" in chunk ? chunk : yield* chunk;
-        const stop = Math.min(end, start + vector.length);
-        for (; row < stop; row++)
-          summary = mergeDecimalWindow(
-            this.kind,
-            summary,
-            decimalWindowInput(this.kind, vector, row - start),
-          );
+        const source = "start" in chunk ? chunk : yield* chunk;
+        const stop = Math.min(
+          end,
+          source.start + ("vector" in source ? source.vector.length : source.page.rows),
+        );
+        summary = this.#summarizeChunk(source, row, stop, summary);
+        row = stop;
         if (this.slice.due()) yield;
       }
     } else {
@@ -334,6 +358,23 @@ export class DecimalFrame {
     return summary;
   }
 
+  #summarizeChunk(
+    source: DecimalChunk,
+    row: number,
+    stop: number,
+    summary: DecimalSummary,
+  ): DecimalSummary {
+    const vector = decimalChunkVector(source);
+    const start = source.start;
+    for (; row < stop; row++)
+      summary = mergeDecimalWindow(
+        this.kind,
+        summary,
+        decimalWindowInput(this.kind, vector, row - start),
+      );
+    return summary;
+  }
+
   #remember(level: 0 | 1, node: number, summary: DecimalSummary): void {
     const bytes = 144 + (summary === null ? 0 : bigintBytes(summary.coefficient));
     if (bytes > CACHE_BYTES) return;
@@ -342,11 +383,11 @@ export class DecimalFrame {
       const oldest = cache.entries().next().value;
       if (oldest === undefined) break;
       cache.delete(oldest[0]);
-      this.#bytes[level] -= oldest[1].bytes;
-      this.charge.free(oldest[1].bytes);
+      this.#bytes[level] -= oldest[1].value?.bytes ?? 0;
+      oldest[1].release();
     }
     if (this.charge.allocate(bytes)) {
-      cache.set(node, { bytes, summary });
+      cache.set(node, new WindowOwner({ bytes, summary }, this.charge, bytes));
       this.#bytes[level] += bytes;
     }
   }

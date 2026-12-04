@@ -36,7 +36,7 @@
  *   budget refuses it, appends write each page directly, so operators need no additional workspace beyond the
  *   page they already hold. The owner prepays the shared allocator's fixed 20 KiB workspace;
  *   ownership and free-range growth page to scratch instead of growing resident arrays. `readInto` reads into the caller's own (charged, reused)
- *   buffer; `read` returns a new array the caller must account for.
+ *   buffer; `read` borrows verified bytes that the caller accounts for but must not mutate or detach.
  *
  * ## Implementations
  * - The scratch service (storage track, phase 2: `spill/scratch-spill.ts`), for OPFS and
@@ -72,9 +72,10 @@ export interface SpillFile {
   readonly length: number;
   /** Appends one page. The caller may reuse `page` once it resolves. */
   append(page: Uint8Array): Promise<SpillPageRef>;
-  /** The page's bytes, verified; throws `SpillCorruptionError` on a checksum mismatch. */
+  /** Borrowed, verified page bytes. Do not mutate or detach the returned buffer. */
   read(ref: SpillPageRef): Promise<Uint8Array>;
-  /** Reads the page into `target` (exactly `ref.length` bytes), verified like `read`. */
+  /** Reads and verifies the page into a caller-owned, caller-charged `target` of `ref.length`
+   * bytes. The caller may mutate or detach the target after the read settles. */
   readInto(ref: SpillPageRef, target: Uint8Array): Promise<void>;
   /** Frees the file's extents for reuse. Idempotent. */
   close(): Promise<void>;

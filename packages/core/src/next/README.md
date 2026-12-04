@@ -3074,7 +3074,11 @@ the target dataset and the separate 1M-row component runs.
   globally ordered window output and demand frames incrementally. The grouped sorter ranks
   partition values ascending with NULL last; other inputs use the general ordered sorter.
   Result-key, direction/NULL/collation mismatches and computed output barriers retain their
-  blocking sort and demand every input frame. The three float states per function and AVG's
+  blocking sort and demand every input frame. A LIMIT that consumes the window directly can stop
+  after its requested rows. An intervening sort can instead raise an overflow on a later frame:
+  for example, `sum(x) OVER (ORDER BY id) > 0` with an outer `ORDER BY id LIMIT 1` can fail where
+  PostgreSQL returns the first row (`WINDOW_OUTER_ORDER_LIMIT_EAGER_OVERFLOW`). This applies to
+  NUMERIC windows too. The three float states per function and AVG's
   streamed variance ring are
   charged before allocation. Exact integer sums retain their prefix path.
 - int8 values stay exact past 2^53 on both paths, as bigints where a double would round:
