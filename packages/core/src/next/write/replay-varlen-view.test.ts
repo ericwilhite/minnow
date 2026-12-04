@@ -8,17 +8,17 @@
  * The check wraps the decoder. For every varlen vector replay decodes, it requires the values to
  * be a view of the input blob (so the test sees real sharing, not the request for it) and records
  * a WeakRef to the blob's backing buffer. It collects at the start of each later commit, before
- * that commit's body is decoded, and once more after open, and requires every surviving buffer to
- * be the control: the first blob, which the test holds itself. Then it drops the control and
- * requires nothing to survive. The control shows a collection can see a live buffer; comparing
- * identity rather than counting refs lets several blobs share one backing buffer.
+ * that commit's body is decoded, and once more after open, and requires no earlier logged blob to
+ * survive. The control is a blob outside the log that the test decodes the same way and holds: it
+ * survives the collections, so they can see a live buffer, and goes once released. No logged blob
+ * is exempt, so several blobs may share one backing buffer and the first commit is checked too.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { setFlagsFromString } from "node:v8";
 // eslint-disable-next-line no-restricted-imports -- Test-only GC access.
 import { runInNewContext } from "node:vm";
 import { expect, it, vi } from "vitest";
-import { MEMORY_CHUNK_ROWS } from "./columns.js";
+import { decodeColumn, encodeColumn, MEMORY_CHUNK_ROWS } from "./columns.js";
 import {
   Harness,
   autocommit,
@@ -36,8 +36,9 @@ const seen = vi.hoisted(() => ({
   recording: false,
   /** One per varlen vector decoded while recording: its input's buffer, and whether it is a view. */
   blobs: [] as Array<{ ref: WeakRef<ArrayBufferLike>; viewed: boolean }>,
+  /** The control: a blob outside the log, held by the test. */
   control: null as ArrayBufferLike | null,
-  /** At the start of each replayed commit: blobs decoded before it, and how many are not the control. */
+  /** At the start of each replayed commit: blobs decoded before it, and how many survive. */
   boundaries: [] as Array<{ earlier: number; kept: number }>,
 }));
 
@@ -51,7 +52,6 @@ vi.mock("../vector/column-codec.js", async (original) => {
         // The backing buffer: a blob that is a subarray of a larger buffer keeps all of it.
         const buffer = args[0].buffer;
         seen.blobs.push({ ref: new WeakRef(buffer), viewed: result.data.bytes.buffer === buffer });
-        seen.control ??= buffer;
       }
       return result;
     },
@@ -77,7 +77,7 @@ vi.mock("../format/log-frame.js", async (original) => {
             if (seen.recording && seen.blobs.length > 0)
               seen.boundaries.push({
                 earlier: seen.blobs.length,
-                kept: await keptBeyondControl(),
+                kept: await survivors(),
               });
             return sink.commit(transaction, lastLsn);
           },
@@ -91,18 +91,24 @@ vi.mock("../format/log-frame.js", async (original) => {
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
 
-/** Collects; then the number of recorded blobs that survive and are not the control. */
-async function keptBeyondControl(): Promise<number> {
+/** Collects; then the number of recorded (logged) blobs that survive. */
+async function survivors(): Promise<number> {
   for (let i = 0; i < 6; i++) {
     // A WeakRef's target stays alive until the job that dereferenced or created it ends.
     await new Promise<void>((resolve) => setImmediate(resolve));
     gc();
   }
-  return seen.blobs.filter(({ ref }) => {
-    const buffer = ref.deref();
-    return buffer !== undefined && buffer !== seen.control;
-  }).length;
+  return seen.blobs.filter(({ ref }) => ref.deref() !== undefined).length;
 }
+
+/** Holds the control: a text column the test encodes and decodes as replay does, sharing values. */
+function holdControl(): WeakRef<ArrayBufferLike> {
+  const vector = decodeColumn(encodeColumn(texts(["control"]), 0, 1), TEXT, true);
+  if (vector.data.layout !== "varlen") throw new Error("A text column is varlen");
+  seen.control = vector.data.bytes.buffer;
+  return new WeakRef(seen.control);
+}
+const alive = (ref: WeakRef<ArrayBufferLike>) => ref.deref() !== undefined;
 
 const COMMITS = 8;
 const ROWS_PER_COMMIT = 257;
@@ -156,6 +162,7 @@ it("a replayed commit's logged varlen blobs go once its rows are stored", async 
     );
   }
 
+  const control = holdControl();
   seen.recording = true;
   path = await h.crash();
   seen.recording = false;
@@ -176,14 +183,14 @@ it("a replayed commit's logged varlen blobs go once its rows are stored", async 
       "an earlier commit's logged blob still reachable while a later one replays",
     ).toEqual([]);
 
-    const kept = await keptBeyondControl();
+    const kept = await survivors();
     // The control survives the collections: the test holds it.
-    expect(seen.control).not.toBeNull();
-    expect(seen.blobs.some(({ ref }) => ref.deref() === seen.control)).toBe(true);
-    expect(kept, "logged blobs other than the control still reachable after replay").toBe(0);
-    // Released, the control goes too, while the reopened path stays open.
+    expect(alive(control), "the held control survives").toBe(true);
+    expect(kept, "logged blobs still reachable after replay").toBe(0);
+    // Released, the control goes, while the reopened path stays open.
     seen.control = null;
-    expect(await keptBeyondControl(), "logged blobs still reachable after replay").toBe(0);
+    expect(await survivors(), "logged blobs still reachable after replay").toBe(0);
+    expect(alive(control), "the released control goes").toBe(false);
 
     // The rows the memtable copied out read back as written.
     const view = path.pin();
