@@ -581,12 +581,16 @@ export function aggregateResult(
       continue;
     const result = overload.result;
     if (result === "T") {
-      if (bound !== undefined) return bound;
+      // A SQL aggregate returns an OID, not the input's typmod. single_value is the
+      // scalar-subquery implementation, where the expression keeps its type.
+      if (bound !== undefined)
+        return fn !== "single_value" && bound.kind === "decimal" ? aggregateBase(bound) : bound;
       continue;
     }
     if (result === "T[]") {
+      if (bound?.kind === "array") return bound;
       if (bound !== undefined)
-        return bound.kind === "array" ? bound : { kind: "array", element: bound };
+        return { kind: "array", element: bound.kind === "decimal" ? aggregateBase(bound) : bound };
       continue;
     }
     return typeof result === "string" ? physicalTypeOfSql(result) : result;

@@ -163,7 +163,16 @@ const VALUE: ReadonlySet<string> = new Set([
   "last_value",
   "nth_value",
 ]);
-const AGGREGATE: ReadonlySet<string> = new Set(["count", "count_star", "sum", "avg", "min", "max"]);
+const AGGREGATE: ReadonlySet<string> = new Set([
+  "count",
+  "count_star",
+  "sum",
+  "avg",
+  "min",
+  "max",
+  "bool_and",
+  "bool_or",
+]);
 
 /** Bytes a window operator needs admitted before it runs (the sort's, then its own). */
 export function windowMinimumBytes(types: readonly PhysicalType[], functions = 1): number {
@@ -220,9 +229,11 @@ export function validateWindowSpec(spec: WindowSpec): void {
       const ok =
         arg !== undefined &&
         arg !== null &&
-        (numeric(arg) ||
-          ((call.fn === "min" || call.fn === "max") &&
-            (arg.kind === "date" || arg.kind === "timestamp" || arg.kind === "time")));
+        (call.fn === "bool_and" || call.fn === "bool_or"
+          ? arg.kind === "bool"
+          : numeric(arg) ||
+            ((call.fn === "min" || call.fn === "max") &&
+              (arg.kind === "date" || arg.kind === "timestamp" || arg.kind === "time")));
       if (!ok)
         throw new TypeError(
           `Window ${call.fn} over ${arg?.kind ?? "nothing"} is not supported yet`,
@@ -1777,7 +1788,7 @@ class Evaluator implements Operator {
       }
       const arg = call.arg === null ? null : this.#argOf(args, call.arg);
       const type = call.arg === null ? null : spec.types[call.arg];
-      const exact = type !== null && type !== undefined && integral(type);
+      const exact = type !== null && type !== undefined && (integral(type) || type.kind === "bool");
       yield* aggregate(
         call.fn as AggregateKind,
         arg,
@@ -2016,6 +2027,17 @@ class Evaluator implements Operator {
     const validity = allValid ? null : output.validity;
     const type = call.type;
     switch (type.kind) {
+      case "bool": {
+        const bytes = new Uint8Array(output.i32.buffer, output.i32.byteOffset, count);
+        for (let i = 0; i < count; i++) bytes[i] = values[at + i] ?? 0;
+        return {
+          form: "flat",
+          type,
+          length: count,
+          validity,
+          data: { layout: "bool", values: bytes },
+        };
+      }
       case "int32":
       case "date":
         for (let i = 0; i < count; i++) output.i32[i] = values[at + i] ?? 0;

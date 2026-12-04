@@ -6487,6 +6487,7 @@ function mapWindowExpression(
   target.partitionBy = expression.partitionBy.map(visit);
   for (const order of target.orderBy) order.expression = visit(order.expression);
   if (expression.argument !== undefined) target.argument = visit(expression.argument);
+  if (target !== expression) copyJsonCall(expression, target);
   return mapWindowInputs(expression, target, visit);
 }
 
@@ -12810,9 +12811,8 @@ class Parser {
         return this.#orderedSetAggregate(upper);
       }
       if (statisticalAggregates.has(upper)) return this.#statisticalAggregate(upper);
-      if (upper === "EVERY" || upper === "BOOL_AND" || upper === "BOOL_OR") {
-        return this.#booleanAggregate(upper);
-      }
+      const booleanAggregate = upper === "EVERY" || upper === "BOOL_AND" || upper === "BOOL_OR";
+      if (booleanAggregate && !recordDeclaredTypes) return this.#booleanAggregate(upper);
       // SUBSTRING/CEILING/CHAR_LENGTH are standard spellings; SUBSTR/CEIL/LENGTH are the
       // canonical plan names. ANY_VALUE picks an implementation-dependent row of the group
       // (T626); MIN is one such choice and reuses its accumulator exactly.
@@ -12823,9 +12823,13 @@ class Parser {
       const name = (
         nativeJsonAggregate
           ? "JSON_ARRAYAGG"
-          : upper === "ANY_VALUE"
-            ? "MIN"
-            : (functionSpellings.get(upper) ?? upper)
+          : booleanAggregate
+            ? upper === "BOOL_OR"
+              ? "MAX"
+              : "MIN"
+            : upper === "ANY_VALUE"
+              ? "MIN"
+              : (functionSpellings.get(upper) ?? upper)
       ) as AggregateName | ScalarFunctionName;
       if (
         name === "MINNOW_TUPLE_KEY" ||
@@ -12889,7 +12893,7 @@ class Parser {
         name !== "STRING_AGG" &&
         args.length !== (jsonObjectAggregate ? 2 : 1)
       )
-        throw new TypeError(`${name} requires exactly one argument`);
+        throw new TypeError(`${booleanAggregate ? upper : name} requires exactly one argument`);
       if (name === "JSON_ARRAYAGG" && args[0]?.kind === "wildcard") {
         throw new TypeError("JSON_ARRAYAGG requires a scalar value expression");
       }
@@ -13007,6 +13011,17 @@ class Parser {
           throw new TypeError(`Unsupported DATE_TRUNC unit: ${unit.value}`);
         }
       }
+      // Bind unknown Boolean inputs before FILTER or window projection can settle them as text.
+      // The private marker leaves already-typed arguments unchanged.
+      if (booleanAggregate && args[0] !== undefined && args[0].kind !== "wildcard") {
+        const arg: Expression = {
+          kind: "call",
+          name: "CAST",
+          arguments: [args[0], { kind: "literal", value: "boolean" }],
+        };
+        rememberJsonCall(arg, "BOOL_AGG_ARG");
+        args[0] = arg;
+      }
       if (aggregateNames.has(name as AggregateName) && this.#isKeyword("FILTER")) {
         if (name === "JSON_ARRAYAGG" && !recordDeclaredTypes) {
           throw new TypeError("JSON_ARRAYAGG FILTER is not supported; filter rows in WHERE");
@@ -13048,7 +13063,7 @@ class Parser {
         // An aggregate inside a window argument — SUM(SUM(total)) OVER (PARTITION BY region) —
         // is the running total of a grouped result, and legal wherever the block is grouped.
         // The parser cannot see the GROUP BY yet, so the block assembler decides.
-        return {
+        const window: Expression = {
           kind: "window",
           name: name as AggregateName,
           partitionBy,
@@ -13056,6 +13071,8 @@ class Parser {
           ...(argument === undefined || argument.kind === "wildcard" ? {} : { argument }),
           ...(frame === undefined ? {} : { frame }),
         };
+        if (booleanAggregate) rememberJsonCall(window, upper);
+        return window;
       }
       if (upper === "ARRAY_AGG" && args[0] !== undefined) {
         args[0] = { kind: "call", name: "MINNOW_ARRAY_ELEMENT", arguments: [args[0]] };
@@ -13069,7 +13086,8 @@ class Parser {
       };
       if (
         recordDeclaredTypes &&
-        (upper.startsWith("JSON") ||
+        (booleanAggregate ||
+          upper.startsWith("JSON") ||
           upper === "TO_JSON" ||
           upper === "TO_JSONB" ||
           upper === "ROW_TO_JSON")
@@ -15767,28 +15785,26 @@ function desugarWindows(
     if (windowInputs.some(containsWindow)) {
       throw new TypeError("Window functions cannot be nested inside OVER(...)");
     }
-    windows.push(
-      completeWindowInputs(
-        expression,
-        {
-          alias,
-          name: expression.name,
-          partitionAliases: expression.partitionBy.map(hide),
-          orderAliases: expression.orderBy.map((order) => ({
-            alias: hide(order.expression),
-            direction: order.direction,
-            ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
-          })),
-          ...(expression.argument === undefined
-            ? {}
-            : { argumentAlias: hide(expression.argument) }),
-          ...(expression.offset === undefined ? {} : { offset: expression.offset }),
-          ...(expression.fallback === undefined ? {} : { fallback: expression.fallback }),
-          ...(expression.frame === undefined ? {} : { frame: expression.frame }),
-        },
-        hide,
-      ),
+    const spec = completeWindowInputs(
+      expression,
+      {
+        alias,
+        name: expression.name,
+        partitionAliases: expression.partitionBy.map(hide),
+        orderAliases: expression.orderBy.map((order) => ({
+          alias: hide(order.expression),
+          direction: order.direction,
+          ...(order.nulls === undefined ? {} : { nulls: order.nulls }),
+        })),
+        ...(expression.argument === undefined ? {} : { argumentAlias: hide(expression.argument) }),
+        ...(expression.offset === undefined ? {} : { offset: expression.offset }),
+        ...(expression.fallback === undefined ? {} : { fallback: expression.fallback }),
+        ...(expression.frame === undefined ? {} : { frame: expression.frame }),
+      },
+      hide,
     );
+    copyJsonCall(expression, spec);
+    windows.push(spec);
   };
 
   /**
@@ -16217,6 +16233,8 @@ function defaultAlias(expression: Expression): string {
     return isDatePart(expression)
       ? "date_part"
       : (jsonCallSource(expression) ?? expression.name).toLowerCase();
+  if (expression.kind === "window")
+    return jsonCallSource(expression)?.toLowerCase() ?? "expression";
   if (expression.kind === "wildcard")
     return expression.table === undefined ? "*" : `${expression.table}.*`;
   return "expression";

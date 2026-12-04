@@ -101,6 +101,8 @@ export function streamable(spec: StreamSpec, call: StreamFunction): string | nul
   const exact =
     call.fn === "count" ||
     call.fn === "count_star" ||
+    call.fn === "bool_and" ||
+    call.fn === "bool_or" ||
     ((call.fn === "sum" || call.fn === "avg") && integral(type));
   if (frame.end.kind === "unbounded-following" && !exact)
     if (frame.start.kind !== "unbounded-preceding" || frame.exclude !== "no-others")
@@ -292,11 +294,12 @@ export class PartitionStream {
       const type = call.arg === null ? undefined : spec.types[call.arg];
       const value = VALUE.has(call.fn) && call.arg !== null;
       const floating = (call.fn === "sum" || call.fn === "avg") && !integral(type);
+      const boolean = call.fn === "bool_and" || call.fn === "bool_or";
       return {
         call,
         frame: effective(call, this.#ordered),
-        exact: call.fn === "count" || call.fn === "count_star" || integral(type),
-        sums: call.fn === "sum" || call.fn === "avg",
+        exact: call.fn === "count" || call.fn === "count_star" || integral(type) || boolean,
+        sums: call.fn === "sum" || call.fn === "avg" || boolean,
         extremes: call.fn === "min" || call.fn === "max",
         vBig: null,
         extremeBig: null,
@@ -1276,6 +1279,13 @@ export class PartitionStream {
     if (count === 0) {
       values[at] = 0;
       valid[at] = 0;
+      return;
+    }
+    if (fn === "bool_and" || fn === "bool_or") {
+      let trues = 0;
+      for (let r = 0; r < k; r++)
+        trues += sumTo(ranges[2 * r + 1] ?? -1) - sumTo((ranges[2 * r] ?? 0) - 1);
+      values[at] = Number(fn === "bool_and" ? trues === count : trues !== 0);
       return;
     }
     if (fn === "sum" || fn === "avg") {

@@ -104,9 +104,9 @@ function aggregateDraft(
   const distinct = expression.distinct === true;
   const settleArg = (arg: Expression): Typed =>
     settle(lowerExpression(arg, scope, state), builder.parameters);
+  const source = jsonCallSource(expression);
   const [first] = expression.arguments;
   if (name === "JSON_ARRAYAGG") {
-    const source = jsonCallSource(expression);
     if (!source) throw unsupported("aggregate", "array_agg");
     const object = source.includes("OBJECT_AGG"),
       arity = object ? 2 : 1;
@@ -255,6 +255,17 @@ function aggregateDraft(
   }
   if (first === undefined)
     throw new PlanningError(`${name.toLowerCase()} needs an argument`, "42601");
+  if (source === "BOOL_AND" || source === "BOOL_OR" || source === "EVERY") {
+    const fn = source === "BOOL_OR" ? "bool_or" : "bool_and";
+    const arg = settleArg(first);
+    const type = aggregateResult(fn, [arg.expr.type]);
+    if (type === null)
+      throw new PlanningError(
+        `function ${source.toLowerCase()}(${arg.expr.type.kind}) does not exist`,
+        "42883",
+      );
+    return { fn, args: [arg], distinct, orderBy: [], type, nullable: true, big: false };
+  }
   const settled = settleArg(first);
   // An argument no overload takes as is casts implicitly to the one that does (sum(time) is
   // sum(interval), as PostgreSQL resolves it).
@@ -301,16 +312,15 @@ function aggregateDraft(
     case "MIN":
     case "MAX": {
       const fn = name === "MIN" ? "min" : "max";
-      // PostgreSQL has no min / max over bool, json, jsonb or uuid (42883). The result keeps
-      // the argument's modifiers (a VARCHAR(n) column's min renders as the column does).
-      if (aggregateResult(fn, [type]) === null)
+      const result = aggregateResult(fn, [type]);
+      if (result === null)
         throw new PlanningError(`function ${fn}(${type.kind}) does not exist`, "42883");
       return {
         fn,
         args: [arg],
         distinct,
         orderBy: [],
-        type,
+        type: type.kind === "text" && type.fixed === true ? type : result,
         nullable: true,
         big: arg.big,
       };

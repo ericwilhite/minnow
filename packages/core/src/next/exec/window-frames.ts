@@ -333,7 +333,8 @@ function membersOf(
   return k >>> 1;
 }
 
-export type AggregateKind = "count_star" | "count" | "sum" | "avg" | "min" | "max";
+export type AggregateKind =
+  "count_star" | "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or";
 
 /**
  * An aggregate over each row's frame. `exact`: integer arguments (prefix sums are exact);
@@ -364,13 +365,14 @@ export function* aggregate(
   const counts = work !== null && work.counts.length > n ? work.counts : new Int32Array(n + 1);
   counts[0] = 0;
   const countIn = (a: number, b: number) => (counts[b + 1] ?? 0) - (counts[a] ?? 0);
-  const additive = kind === "sum" || kind === "avg";
+  const boolean = kind === "bool_and" || kind === "bool_or";
+  const additive = kind === "sum" || kind === "avg" || boolean;
   const running = !additive && exclude === "no-others" && (yield* isRunning(starts, n, slice));
   // Exact sums: prefix sums in doubles while they stay exact, else bigints.
   let prefix: Float64Array | null = null;
   let bigPrefix: bigint[] | null = null;
   let prefixCount = 0;
-  if (additive && exact && values !== null && valid !== null) {
+  if (additive && (exact || boolean) && values !== null && valid !== null) {
     if (arg?.big !== null && arg?.big !== undefined) {
       bigPrefix = new Array<bigint>(n + 1);
       bigPrefix[0] = 0n;
@@ -504,7 +506,7 @@ export function* aggregate(
             }
           if (e - s > 64 && slice.due()) yield;
         }
-        out.values[i] = sum;
+        out.values[i] = boolean ? Number(kind === "bool_and" ? sum === count : sum !== 0) : sum;
         out.valid[i] = 1;
       }
       if ((i & 1023) === 1023 && slice.due()) yield;
@@ -529,7 +531,7 @@ export function* aggregate(
       out.values[i] = 0;
       out.valid[i] = 0;
       if (out.big !== null) out.big[i] = 0n;
-    } else if (kind === "sum") {
+    } else if (kind === "sum" || boolean) {
       if (bigPrefix !== null && out.big !== null) {
         let sum = 0n;
         for (let r = 0; r < k; r++)
@@ -543,7 +545,7 @@ export function* aggregate(
         for (let r = 0; r < k; r++)
           sum += (prefix[(ranges[2 * r + 1] ?? -1) + 1] ?? 0) - (prefix[ranges[2 * r] ?? 0] ?? 0);
         // A running float frame's sum is the prefix itself (exact subtraction of 0).
-        out.values[i] = sum;
+        out.values[i] = boolean ? Number(kind === "bool_and" ? sum === count : sum !== 0) : sum;
       } else {
         // Floats over a moving frame: re-added from the frame's head, in order.
         let sum = 0;

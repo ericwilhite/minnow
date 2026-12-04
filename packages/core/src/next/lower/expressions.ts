@@ -1119,8 +1119,10 @@ function lowerCall(
       const [operand, target] = args;
       if (operand === undefined || target === undefined)
         throw new PlanningError("Malformed CAST", "42601");
-      const input = lowerExpression(operand, scope, state),
-        type = castTargetType(target, state.catalog);
+      const input = lowerExpression(operand, scope, state);
+      if (jsonCallSource(expression) === "BOOL_AGG_ARG")
+        return input.pending === undefined ? input : asBool(input, state);
+      const type = castTargetType(target, state.catalog);
       // enum_out can change after a label rename. Assignment coercion is distinct:
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;

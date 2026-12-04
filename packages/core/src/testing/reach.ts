@@ -5066,6 +5066,21 @@ export const AGGREGATE_REGISTRY_GROUPING_CAST_REACH = [
   "populated grouping sets cast",
 ] as const;
 
+/** The registry's generated input shapes and Boolean window routes. */
+export const AGGREGATE_REGISTRY_REACH = [
+  "beyond 2^53 with mixed signs",
+  "NULL-bearing group",
+  "all-NULL group",
+  "empty input",
+  "grand total",
+  "numeric typmod",
+  "varchar typmod",
+  "bpchar typmod",
+  "resident Boolean windows",
+  "streamed Boolean windows",
+  "empty Boolean frame",
+] as const;
+
 /** PG float transitions across frames and spill pages, including errors before later specials. */
 export const WINDOW_FLOAT_REACH = [
   "signed zero",

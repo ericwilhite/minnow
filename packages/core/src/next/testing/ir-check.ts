@@ -201,6 +201,8 @@ function checkWindowCall(call: WindowCall, orderBy: readonly SortKey[], where: s
     case "max":
     case "sum":
     case "avg":
+    case "bool_and":
+    case "bool_or":
       checkAggregateSignature(call.fn, call.args, [], call.type, `${where}: window`);
       break;
     default:
