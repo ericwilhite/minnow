@@ -1,4 +1,4 @@
-/** Native JSON provenance stays outside published plan DTOs and result binding ids. */
+/** Native call and rewrite provenance stays outside published plan DTOs and binding ids. */
 interface RowField {
   readonly qualifier: string;
   readonly ordinal: number;

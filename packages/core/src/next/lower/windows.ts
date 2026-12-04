@@ -1,5 +1,6 @@
 import { windowInputsOf } from "../../engine/window-inputs.js";
 import { frameOffsetMetadata } from "../../engine/frame-offsets.js";
+import { jsonCallSource } from "../../engine/json-call-sources.js";
 /**
  * Window functions: the front end's `windowed` source (an inner block computing every
  * partition, order and argument expression as a named column, plus `WindowSpec`s naming them) as
@@ -58,6 +59,9 @@ const RANKING: Readonly<Record<string, string>> = {
   AVG: "avg",
   MIN: "min",
   MAX: "max",
+  BOOL_AND: "bool_and",
+  BOOL_OR: "bool_or",
+  EVERY: "bool_and",
 };
 
 function int(value: number | bigint, type: PhysicalType): ScalarExpr {
@@ -75,7 +79,8 @@ function signature(
   spec: WindowSpec,
   argument: RelColumn | null,
 ): { fn: string; type: PhysicalType; nullable: boolean; big: boolean } {
-  const name = RANKING[spec.name];
+  const source = jsonCallSource(spec) ?? spec.name;
+  const name = RANKING[source];
   if (name === undefined) throw unsupported("window", `window function ${spec.name.toLowerCase()}`);
   const arg = argument?.type ?? null;
   switch (name) {
@@ -96,17 +101,17 @@ function signature(
         big: false,
       };
   }
-  if (arg === null)
-    throw new PlanningError(`${spec.name.toLowerCase()} needs an argument`, "42601");
+  if (arg === null) throw new PlanningError(`${source.toLowerCase()} needs an argument`, "42601");
   // ir/functions.ts AGGREGATES (R19) types every aggregate.
   if (name === "sum") {
     const type = aggregateResult("sum", [arg]);
     if (type === null) throw new PlanningError(`function sum(${arg.kind}) does not exist`, "42883");
     return { fn: name, type, nullable: true, big: arg.kind === "int64" };
   }
-  if (name === "avg") {
-    const type = aggregateResult("avg", [arg]);
-    if (type === null) throw new PlanningError(`function avg(${arg.kind}) does not exist`, "42883");
+  if (name === "avg" || name === "bool_and" || name === "bool_or") {
+    const type = aggregateResult(name, [arg]);
+    if (type === null)
+      throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
     return { fn: name, type, nullable: true, big: false };
   }
   if (name === "min" || name === "max") {
