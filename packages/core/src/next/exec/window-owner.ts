@@ -32,6 +32,11 @@ export class WindowOwner<T extends object | bigint> {
 
   /** List only whole allocations, never the borrowed views into them. */
   own(...views: ArrayBufferView[]): void {
+    this.ownAll(views);
+  }
+
+  /** Register dynamically sized lists without expanding them into call arguments. */
+  ownAll(views: readonly ArrayBufferView[]): void {
     for (const view of views) {
       if (view.byteLength === 0) continue;
       const buffer = view.buffer;

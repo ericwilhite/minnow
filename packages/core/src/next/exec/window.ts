@@ -1648,15 +1648,15 @@ class Evaluator implements Operator {
       scratch.ends,
       scratch.counts,
       scratch.prefix,
-      ...scratch.resultValues,
-      ...scratch.resultValid,
-      ...scratch.resultErrors,
-      ...scratch.targets,
-      ...scratch.argValues,
-      ...scratch.argValid,
-      ...scratch.amountValues,
-      ...scratch.amountValid,
     );
+    this.#scratch.ownAll(scratch.resultValues);
+    this.#scratch.ownAll(scratch.resultValid);
+    this.#scratch.ownAll(scratch.resultErrors);
+    this.#scratch.ownAll(scratch.targets);
+    this.#scratch.ownAll(scratch.argValues);
+    this.#scratch.ownAll(scratch.argValid);
+    this.#scratch.ownAll(scratch.amountValues);
+    this.#scratch.ownAll(scratch.amountValid);
     current?.release();
     return scratch;
   }

@@ -1107,7 +1107,8 @@ export class PartitionStream {
     const valid = this.#calls.map(() => new Uint8Array(BATCH_ROWS));
     const bigs: Array<bigint[] | null> = this.#calls.map(() => null);
     this.#result = new WindowOwner({ values, valid, bigs }, this.host.charge, bytes);
-    this.#result.own(...values, ...valid);
+    this.#result.ownAll(values);
+    this.#result.ownAll(valid);
     // Use prepaid room at the admission floor, leaving half a MiB for spill pages and output.
     const decimalCharge = {
       allocate: (bytes: number) =>
