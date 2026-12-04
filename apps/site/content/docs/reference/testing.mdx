@@ -1611,7 +1611,8 @@ travel in chunks; the report retains digests, not the rows.
 The hosted workflow builds S01 and W50K references from public source in the same run, with an
 exact cache key for the generators, rendered SQL, PostgreSQL version and reference scripts.
 Missing, stale or corrupted evidence fails closed. Other rebuild scales cannot pass or calibrate
-until their references are qualified. For a local smoke run, generate both bundles with
+until their references are qualified. Hosted `scale=smoke` dispatches run only rebuild variants,
+even with `minnow=all`. Use `scale=default` to include legacy. For a local smoke run, generate both bundles with
 `npx vite-node scripts/browser-perf-reference.mts S01 <directory>` and the same command with
 `W50K`. Set `MINNOW_BROWSER_PERF_REFERENCE` to that directory and pass `--scale=S01,W50K`.
 

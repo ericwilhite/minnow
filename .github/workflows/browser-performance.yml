@@ -25,7 +25,7 @@ on:
         type: choice
         options: [all, legacy, next-opfs, next-idb]
       scale:
-        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (W50K, S01), or all"
+        description: "Analytics datasets: default (W1M, W500, S1), large (W5M, S5), smoke (rebuild-only: W50K, S01), or all"
         default: default
         type: choice
         options: [default, large, smoke, all]
@@ -101,19 +101,22 @@ jobs:
   lane:
     name: Browser performance lane (${{ matrix.minnow }}, ${{ matrix.scale }})
     needs: reference
-    if: always() && !cancelled()
+    # Legacy has no calibrated smoke cells; an explicit legacy/smoke request skips the lane.
+    if: always() && !cancelled() && !(inputs.scale == 'smoke' && inputs.minnow == 'legacy')
     runs-on: ubuntu-latest
     # Each variant on its own runner, with its own DuckDB and SQLite references measured there.
     strategy:
       fail-fast: false
       # BROWSER_LANE_LARGE_REFERENCES: restore the scheduled rebuild sizes and their gates
-      # together once the larger PG references qualify. Dispatch and legacy are unchanged.
+      # together once the larger PG references qualify.
       matrix: >-
         ${{ fromJSON(
           github.event_name == 'schedule' &&
             '{"include":[{"minnow":"legacy","scale":"default"},{"minnow":"next-opfs","scale":"smoke","margin":true},{"minnow":"next-idb","scale":"smoke","margin":true}]}' ||
           format('{{"minnow":{0},"scale":["{1}"]}}',
-            (inputs.minnow || 'all') == 'all' && '["legacy","next-opfs","next-idb"]' || format('["{0}"]', inputs.minnow),
+            (inputs.minnow || 'all') == 'all' &&
+              (inputs.scale == 'smoke' && '["next-opfs","next-idb"]' || '["legacy","next-opfs","next-idb"]') ||
+              format('["{0}"]', inputs.minnow),
             inputs.scale || 'default')
         ) }}
     # Measured locally (8 threads, busy): a whole default run -- the point suite, then W1M, W500 and
