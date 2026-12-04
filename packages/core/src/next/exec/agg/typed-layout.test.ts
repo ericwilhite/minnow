@@ -11,6 +11,7 @@ import {
   I64,
   F64,
   col,
+  decimal,
   numbers,
   bigints,
   dictionary,
@@ -51,7 +52,7 @@ const baseCalls = [
   call("max", 13, I32),
   call("sum", 14),
   call("sum", 15),
-  call("avg", 16),
+  call("avg", 16, decimal(null, null)),
   call("count", 17, I64),
   call("max", 18, I64),
 ];
@@ -231,8 +232,8 @@ it.each(seedsFor("typed-layout-transitions", [0xb481, 0xb482]))(
                   name = arg?.op === "column" ? `c${String(arg.index)}` : "*";
                 return c.fn === "count_star"
                   ? "count(*)"
-                  : c.fn === "avg" && arg?.op === "column" && input[arg.index]?.kind === "int32"
-                    ? `sum(${name})::float8/count(${name})::float8`
+                  : c.type.kind === "decimal"
+                    ? `avg(${name})::text`
                     : `${c.fn}(${name})`;
               });
               const result = await pg.query(
@@ -247,6 +248,17 @@ it.each(seedsFor("typed-layout-transitions", [0xb481, 0xb482]))(
                     ),
                     expected = valueAt(need(ordinary, i).emit(g, 1), 0);
                   expect(actual).toEqual(expected);
+                  if (calls[i]?.type.kind === "decimal") {
+                    const text = r[`a${String(i)}`];
+                    if (text !== null && typeof text !== "string")
+                      throw new TypeError("PGlite did not return AVG as text");
+                    expect(actual).toEqual(
+                      text === null
+                        ? null
+                        : [BigInt(text.replace(".", "")), text.split(".")[1]?.length ?? 0],
+                    );
+                    continue;
+                  }
                   // JSON from PG does not retain negative zero; ordinary state comparison does.
                   expect(
                     numeric(actual) === 0 ? 0 : numeric(actual),
@@ -453,7 +465,8 @@ it.each(seedsFor("typed-layout-prefix-limit", [0xb485, 0xb486]))(
             bank.members,
             selected.findIndex((m) => m.offset === 22),
           );
-          expect(valueAt(avg.accumulator.emit(0, 1), 0)).toBe(value);
+          // PG 18: avg(int4 extrema) has 8 fractional digits for this count and sum.
+          expect(valueAt(avg.accumulator.emit(0, 1), 0)).toEqual([BigInt(value) * 10n ** 8n, 8]);
           reach.reach("integer carry");
           reach.reach("restore");
         } finally {

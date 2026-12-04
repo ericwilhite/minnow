@@ -236,7 +236,7 @@ describe("SELECT", () => {
       ["q", "bigint", "number"],
       ["s", "numeric", "bigint"],
       ["b", "bigint", "bigint"],
-      ["a", "double precision", null],
+      ["a", "numeric", null],
       ["m", "numeric", null],
     ]);
     const aggregate = find(lowered.plan.root, "aggregate");

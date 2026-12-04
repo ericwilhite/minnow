@@ -2213,8 +2213,8 @@ for pipeline/spill cleanup; cancellation also discards handed-out frames.
 `testing/storage-core.ts` implements the existing differential adapter over strict committed
 `WritePathImpl` writes, the real extent space and page readers. Generated SQL compares it with
 PGlite and the current engine across flush/reopen. The frozen Gate B/SELECT-guide catalogue
-executes the currently supported statements and separately reports typed refusals. R21's query
-rule adapts only direct integer AVG outputs according to C11; it grants no floating tolerance.
+executes the currently supported statements and separately reports typed refusals. Integer AVG
+is compared directly with PostgreSQL's NUMERIC result, including scale.
 `scripts/next-executor-bench.mts` measures Node CPU from SQL/lowering through materialized rows
 over the real write path and flushed MemoryBackend storage. Ingestion is outside query timing;
 this is not the browser Gate B lane.
@@ -3091,7 +3091,7 @@ the target dataset and the separate 1M-row component runs.
   resident shifted segments and the streamed selection are charged and owned through readiness.
   Column and scalar-expression offsets retain the existing resident-only partition limitation. The published parser's
   constant offset/default and ORDER BY restrictions are unchanged.
-  AVG(integer) intentionally returns float64 (A1/C11), rather than PostgreSQL NUMERIC.
+  AVG of integers returns PostgreSQL NUMERIC, with the same exact-sum finish as grouped AVG.
 - A partition is held in memory and evaluated over typed arrays while the grant holds it, up
   to `streamRows` (4,194,304) rows.
 - A larger partition, or one the grant cannot hold, streams from its spilled pages. Memory is
@@ -3712,7 +3712,7 @@ not require a home cache directory.
 - Aggregates are typed by `ir/functions.ts` `AGGREGATES` (R19), the table the plan checker
   reads too: PostgreSQL's overloads, with an argument cast implicitly to the one overload it
   reaches (`sum(time)` is `sum(interval)`), and no `min` / `max` over bool, json, jsonb or uuid
-  (42883). AVG of integers and floats is double precision (C11).
+  (42883). AVG of integers returns NUMERIC; AVG of floats returns double precision.
 - Joins are ordered by cost (`from.ts`): every left-deep connected order up to 8 relations,
   greedy above, with the smaller estimate as the hash build side. Outer, semi and anti joins keep
   their place; a WHERE conjunct over one source is pushed into it unless an outer join
@@ -5572,9 +5572,9 @@ Group roots may reference independently checksummed numeric summaries. These kee
 coefficients, counts, finite display scale and special-value counts for their full immutable
 sources. Missing or oversized summaries use the ordinary scan. A consumer must prove complete
 coverage of its pinned visible generation; deletes, overlays and partial selections need scan
-fallback. Summary validation does not validate unread value pages. Integer AVG keeps C11's
-float64 output and the same final conversion and division as the ordinary scan; NUMERIC AVG
-keeps NUMERIC output. All summary reads, parses and arithmetic must be admitted before work.
+fallback. Summary validation does not validate unread value pages. Integer and NUMERIC AVG
+use the same exact NUMERIC division as the ordinary scan. All summary reads, parses and
+arithmetic must be admitted before work.
 
 The reusable trigger ordering campaign lives in `testing/trigger-ordering.test-support.ts`.
 `orderingScript(history)` supplies inline native DDL, independently compiled PostgreSQL

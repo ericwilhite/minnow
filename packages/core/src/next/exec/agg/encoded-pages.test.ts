@@ -17,7 +17,17 @@ import type { AggregateCall, Rel } from "../../ir/ir.js";
 import { ChunkReader } from "../../page/reader.js";
 import { defined, writeGroup } from "../../page/test-support.js";
 import { ColumnTarget } from "../column-target.js";
-import { F64, I32, I64, TEXT, col, cmp, lit, numbers, valueAt } from "../kernels/test-support.js";
+import {
+  I32,
+  I64,
+  TEXT,
+  col,
+  cmp,
+  decimal,
+  lit,
+  numbers,
+  valueAt,
+} from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { PAGE_CONSUMER_METADATA_BYTES } from "../page-consumer.js";
 import { drive, type Operator } from "../pipeline.js";
@@ -189,7 +199,11 @@ it.each(seedsFor("next-encoded-scan-count", [0xb4e1, 0xb4e2]))(
               ...(aggregateValues
                 ? [
                     { ...countCall(projected ? 1 : 0, I32), fn: "sum" as const, type: I64 },
-                    { ...countCall(projected ? 1 : 0, I32), fn: "avg" as const, type: F64 },
+                    {
+                      ...countCall(projected ? 1 : 0, I32),
+                      fn: "avg" as const,
+                      type: decimal(null, null),
+                    },
                   ]
                 : []),
             ],
@@ -262,12 +276,16 @@ it.each(seedsFor("next-encoded-scan-count", [0xb4e1, 0xb4e2]))(
                     `(${String(row)},${value === null ? "NULL" : String(value)},${labels[row] === null ? "NULL" : `'${labels[row] ?? ""}'`},${deleted.has(row) ? "true" : "false"})`,
                 )
                 .join(","),
-              expected = await pg.query<{ a: number; b: number; c: number; s: string | null }>(
-                `SELECT count(*)::int a,count(i)::int b,count(t)::int c,sum(i)::text s FROM (VALUES ${rows}) v(id,i,t,gone) WHERE NOT gone AND i < ${String(percent)}`,
+              expected = await pg.query<{
+                a: number;
+                b: number;
+                c: number;
+                s: string | null;
+                mean: string | null;
+              }>(
+                `SELECT count(*)::int a,count(i)::int b,count(t)::int c,sum(i)::text s,avg(i)::text mean FROM (VALUES ${rows}) v(id,i,t,gone) WHERE NOT gone AND i < ${String(percent)}`,
               );
             const answer = defined(expected.rows[0]);
-            // Integer AVG keeps its existing float64 result contract. Exact SUM/count come
-            // independently from PG; this adds no tolerance or NUMERIC output normalization.
             expect(answers).toEqual([
               [
                 BigInt(answer.a),
@@ -276,7 +294,12 @@ it.each(seedsFor("next-encoded-scan-count", [0xb4e1, 0xb4e2]))(
                 ...(aggregateValues
                   ? [
                       answer.s === null ? null : BigInt(answer.s),
-                      answer.b === 0 ? null : Number(answer.s) / answer.b,
+                      answer.mean === null
+                        ? null
+                        : [
+                            BigInt(answer.mean.replace(".", "")),
+                            answer.mean.split(".")[1]?.length ?? 0,
+                          ],
                     ]
                   : []),
               ],

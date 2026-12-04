@@ -15,7 +15,7 @@
  * observe them.
  */
 import { DEFAULT_KEY_FORWARD_RETENTION_MS } from "../../engine/key-forwards.js";
-import type { PhysicalPlan, Rel } from "../ir/ir.js";
+import type { PhysicalPlan } from "../ir/ir.js";
 
 /** The constraint class a statement failed with, or "ok". */
 export type OutcomeClass = "ok" | "unique" | "foreignKey";
@@ -340,11 +340,6 @@ export const QUERY_DIVERGENCES = [
       'PostgreSQL JSON retains numeric spelling; ->> on {"n":2.00} returns 2.00, verified in json-pglite.test.ts. The shipped engine normalizes this number text to 2. Native extraction follows PG. https://www.postgresql.org/docs/18/functions-json.html',
   },
   {
-    id: "integer-average-float64",
-    authority:
-      "next/DECISIONS.md C11: AVG of integer/float inputs returns float64; AVG(NUMERIC) stays NUMERIC. PostgreSQL's pg_typeof(avg(integer)) is numeric (PGlite probe in executor-catalogue.test.ts).",
-  },
-  {
     id: "current-null-bound-refusal",
     authority:
       "PostgreSQL 7.6 https://www.postgresql.org/docs/18/queries-limit.html: NULL LIMIT means unlimited; NULL OFFSET means zero. Verified against PGlite by executor-key-order.test.ts. The new core follows PG; the current engine's bindBlockLimits rejects NULL as nonnumeric.",
@@ -415,38 +410,6 @@ export function currentJsonNumberText(
   return one(native, raw) && one(oracle, canonical) && one(canonicalPG, canonical)
     ? "current-json-number-lexical-normalization"
     : null;
-}
-
-/** Trace an unchanged output position to the aggregate that produced it. Computed expressions,
- * joins and other transformations are deliberately outside this representation rule. */
-function integerAverage(rel: Rel, column: number): boolean {
-  if (rel.op === "project") {
-    const expr = rel.exprs[column];
-    return expr?.op === "column" && integerAverage(rel.input, expr.index);
-  }
-  if (rel.op === "sort" || rel.op === "limit" || rel.op === "filter")
-    return integerAverage(rel.input, column);
-  if (rel.op === "window" && column < rel.input.output.length)
-    return integerAverage(rel.input, column);
-  if (rel.op !== "aggregate" && rel.op !== "window") return false;
-  const call =
-    rel.op === "aggregate"
-      ? rel.aggregates[column - rel.groupBy.length]
-      : rel.functions[column - rel.input.output.length];
-  const kind = call?.args[0]?.type.kind;
-  return (
-    call?.fn === "avg" && call.type.kind === "float64" && (kind === "int32" || kind === "int64")
-  );
-}
-
-/** C11 authorizes converting this NUMERIC wire text to float64, not a tolerance or a changed
- * value. The harness then compares exact IEEE bytes. A wrong next-core value still fails.
- * No conversion for AVG(NUMERIC), an arbitrary float projection, or another aggregate. */
-export function queryAuthorityValue(plan: PhysicalPlan, column: number, value: unknown): unknown {
-  if (typeof value !== "string" || !integerAverage(plan.root, column)) return value;
-  if (!/^[+-]?\d+(?:\.\d+)?$/u.test(value)) return value;
-  const result = Number(value);
-  return Number.isFinite(result) ? result : value;
 }
 
 export const ROUND_OVERLOAD_AUTHORITY =
@@ -536,6 +499,16 @@ export const CATALOGUE_CURRENT_AUTHORITY: Readonly<Record<string, string>> = {
     "SELECT COUNT(*) AS n,SUM(rs ORDER BY id) AS total,MAX(rs) AS mx FROM(SELECT id,SUM(f06) OVER(PARTITION BY d00 ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS rs FROM events_wide)t",
   win_moving_avg:
     "SELECT SUM(ma ORDER BY id) AS s,MAX(ma) AS mx FROM(SELECT id,AVG(f07) OVER(PARTITION BY d03 ORDER BY id ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS ma FROM events_wide)t",
+  // Only released 0.x still averages integer input in double precision.
+  scan_proj3_agg:
+    "SELECT COUNT(*) AS n, SUM(f03) AS s, AVG(i05::double precision) AS a FROM events_wide WHERE i07 < 500000",
+  agg_3dims_20aggs: `SELECT d00,d01,d02,COUNT(*) AS n,
+    SUM(i10) AS s_i10,SUM(i11) AS s_i11,SUM(i12) AS s_i12,SUM(i13) AS s_i13,SUM(i15) AS s_i15,
+    AVG(f10) AS a_f10,AVG(f11) AS a_f11,AVG(f12) AS a_f12,AVG(f13) AS a_f13,AVG(f14) AS a_f14,
+    MIN(f15) AS mn_f15,MAX(f16) AS mx_f16,MIN(i16) AS mn_i16,MAX(i17) AS mx_i17,
+    SUM(f17) AS s_f17,SUM(f18) AS s_f18,AVG(i18::double precision) AS a_i18,
+    COUNT(x00) AS c_x00,MIN(d10) AS mn_d10,MAX(ts) AS mx_ts
+    FROM events_wide GROUP BY d00,d01,d02 ORDER BY d00,d01,d02`,
   S_q10:
     "SELECT p.category,COUNT(*) AS items,COUNT(r.item_id) AS returns,COUNT(r.item_id)*CAST(1.0 AS DOUBLE PRECISION)/COUNT(*) AS return_rate FROM products p JOIN order_items i ON i.product_id=p.product_id LEFT JOIN(SELECT DISTINCT item_id AS item_id FROM returns)r ON r.item_id=i.item_id GROUP BY p.category ORDER BY p.category",
 };

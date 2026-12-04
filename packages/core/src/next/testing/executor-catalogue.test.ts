@@ -22,7 +22,6 @@ import {
   ROUND_OVERLOAD_AUTHORITY,
   type CatalogueRefusal,
   CATALOGUE_CURRENT_AUTHORITY,
-  queryAuthorityValue,
 } from "./divergences.js";
 
 interface Table {
@@ -243,10 +242,8 @@ for (const [dataset, packed] of [
         activeQuery = query.id;
         accumulatorSpy?.mockClear();
         const expectedRefusal = CATALOGUE_REFUSALS[query.id];
-        let prepared: ReturnType<StorageCore["prepare"]>;
         let result: Awaited<ReturnType<StorageCore["execute"]>>;
         try {
-          prepared = core.prepare(query.sql);
           result = await core.execute(query.sql);
         } catch (error) {
           let actual: CatalogueRefusal;
@@ -284,22 +281,20 @@ for (const [dataset, packed] of [
         const expected = await pg.query<Record<string, unknown>>(
           CATALOGUE_QUERY_AUTHORITY[query.id] ?? query.sql,
         );
-        const pgRows = expected.rows.map((row) =>
-          Object.fromEntries(
-            Object.entries(row).map(([name, value], column) => [
-              name,
-              queryAuthorityValue(
-                prepared.plan,
-                column,
+        const numbersForSafeBigints = (rows: Array<Record<string, unknown>>) =>
+          rows.map((row) =>
+            Object.fromEntries(
+              Object.entries(row).map(([name, value]) => [
+                name,
                 typeof value === "bigint" &&
-                  value >= BigInt(Number.MIN_SAFE_INTEGER) &&
-                  value <= BigInt(Number.MAX_SAFE_INTEGER)
+                value >= BigInt(Number.MIN_SAFE_INTEGER) &&
+                value <= BigInt(Number.MAX_SAFE_INTEGER)
                   ? Number(value)
                   : value,
-              ),
-            ]),
-          ),
-        );
+              ]),
+            ),
+          );
+        const pgRows = numbersForSafeBigints(expected.rows);
         const actual = oracleRows(result);
         assertCatalogueOrder(
           query.sql,
@@ -324,7 +319,7 @@ for (const [dataset, packed] of [
             value !== null && (typeof value !== "object" || Object.values(value).every(nullFree));
           for (const row of pgRows)
             for (const [index, value] of Object.values(row).entries())
-              if (prepared.columns[index]?.type.kind === "json")
+              if (result.columns[index]?.type.kind === "json")
                 expect(
                   typeof value === "string" && nullFree(JSON.parse(value)),
                   "legacy compact-text witness must not remove NULL members",
@@ -333,7 +328,7 @@ for (const [dataset, packed] of [
         const legacyExpected =
           witnessSQL === undefined
             ? pgRows
-            : (await pg.query<Record<string, unknown>>(witnessSQL)).rows;
+            : numbersForSafeBigints((await pg.query<Record<string, unknown>>(witnessSQL)).rows);
         const legacy = await current.query(query.sql);
         assertCatalogueOrder(query.sql, legacy.columns, legacy.rows, legacyExpected);
         expect(

@@ -11,7 +11,6 @@ import {
 import { createReach, LOWER_M3_WINDOWS_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { oracleRows } from "./differential-adapter.js";
-import { queryAuthorityValue } from "./divergences.js";
 import { StorageCore } from "./storage-core.js";
 
 const reach = createReach("next lower M3 windows", LOWER_M3_WINDOWS_REACH, { minimum: 2 });
@@ -142,32 +141,15 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
           run: async (operation) => {
             if (operation.kind !== "sql") throw new Error("query expected");
             const result = await pg.query<Record<string, unknown>>(operation.sql);
-            // Representation metadata may inspect a successful next plan. A next preparation
-            // failure must never be relabeled as a PostgreSQL error in the RED run.
-            const plan = (() => {
-              try {
-                return core.prepare(operation.sql).plan;
-              } catch {
-                return null;
-              }
-            })();
             return {
               kind: "rows",
               columns: result.fields.map((f) => f.name),
               domains: result.fields.map(() => null),
               rows: result.rows.map((row) =>
                 Object.fromEntries(
-                  Object.entries(row).map(([key, value], index) => [
+                  Object.entries(row).map(([key, value]) => [
                     key,
-                    plan === null
-                      ? typeof value === "bigint"
-                        ? Number(value)
-                        : value
-                      : queryAuthorityValue(
-                          plan,
-                          index,
-                          typeof value === "bigint" ? Number(value) : value,
-                        ),
+                    typeof value === "bigint" ? Number(value) : value,
                   ]),
                 ),
               ),
@@ -191,12 +173,30 @@ for (const seed of seedsFor("next-lower-m3-windows", [0x7731, 0x7732]))
         let checked = 0;
         await compareEngines(
           { name: `M3 windows ${String(seed)} history ${String(history)}`, operations },
-          [authority, candidate, shipped],
+          [authority, candidate],
           (outcome) => {
             if (!outcome.ok) throw new Error("matching refusals do not prove window execution");
             const entry = cases[checked++];
             if (entry) reach.reach(entry[0]);
           },
+        );
+        await compareEngines(
+          { name: `M3 legacy windows ${String(seed)} history ${String(history)}`, operations },
+          [
+            {
+              ...authority,
+              run: (operation) =>
+                authority.run(
+                  operation.kind === "sql"
+                    ? {
+                        ...operation,
+                        sql: operation.sql.replace("AVG(i) OVER", "AVG(i::double precision) OVER"),
+                      }
+                    : operation,
+                ),
+            },
+            shipped,
+          ],
         );
         expect(checked).toBe(cases.length);
         reach.reach(history === 0 ? "empty" : history === 1 ? "singleton" : "NULL peers");

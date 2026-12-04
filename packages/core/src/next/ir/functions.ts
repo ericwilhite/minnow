@@ -486,9 +486,9 @@ const MIN_MAX_TYPES: readonly SqlType[] = [
 
 /**
  * Every aggregate the IR names, with its overloads (ruling R19: the one authority, read by
- * lowering's typing and by the plan checker). PostgreSQL's signatures, except where a ruling
- * fixes Minnow's: `avg` of integers and floats is double precision (C11), and `sum(int8)` is
- * numeric with scale 0 (R17.2). There are no `min` / `max` over bool, json, jsonb or uuid, as
+ * lowering's typing and by the plan checker). As in PostgreSQL, `avg` of integers is numeric,
+ * `avg` of floats is double precision, and `sum(int8)` is numeric with scale 0. There are no
+ * `min` / `max` over bool, json, jsonb or uuid, as
  * in PostgreSQL (42883).
  */
 export const AGGREGATES: Readonly<Record<AggregateFn, readonly AggregateOverload[]>> = {
@@ -504,10 +504,11 @@ export const AGGREGATES: Readonly<Record<AggregateFn, readonly AggregateOverload
     { args: ["interval"], result: "interval" },
   ],
   avg: [
-    ...(["int2", "int4", "int8", "float4", "float8"] as const).map((type) => ({
-      args: [type],
-      result: "float8" as const,
-    })),
+    { args: ["int2"], result: "numeric" },
+    { args: ["int4"], result: "numeric" },
+    { args: ["int8"], result: "numeric" },
+    { args: ["float4"], result: "float8" },
+    { args: ["float8"], result: "float8" },
     { args: ["numeric"], result: "numeric" },
     { args: ["interval"], result: "interval" },
   ],

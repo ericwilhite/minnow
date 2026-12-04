@@ -13605,7 +13605,11 @@ interface SelectBlockParts {
  * expression's type through schema inference. GROUPING() becomes one constant bitmask per member
  * block, distinguishing columns aggregated away by the set from data NULLs.
  */
-function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number): CompiledQuery {
+function desugarGroupingSets(
+  parts: SelectBlockParts,
+  nextSequence: () => number,
+  projected = false,
+): CompiledQuery {
   const { groupingSets, limit, offset, limitParameter, offsetParameter, ...blockParts } = parts;
   const sets = groupingSets ?? [];
   if (parts.distinct) {
@@ -13620,6 +13624,13 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
       }
     }
   }
+  if (
+    !projected &&
+    recordDeclaredTypes &&
+    (parts.select.some((item) => containsAverage(item.expression)) ||
+      parts.having.some(({ left, right }) => containsAverage(left) || containsAverage(right)))
+  )
+    return projectGroupingSetAverages(parts, nextSequence);
   const signatureOf = (expression: Expression): string => encodeQueryIdentity(expression);
   if (copyMeterActive()) {
     chargeSlotArrays([2 * groupingSetSlots(sets)]);
@@ -13721,6 +13732,82 @@ function desugarGroupingSets(parts: SelectBlockParts, nextSequence: () => number
     },
     nextSequence,
   );
+}
+
+/** The typed engine carries aggregate slots, rather than their scalar consumers, through
+ * grouping-set arms. This keeps potentially expanding computations outside the UNION ALL. */
+function projectGroupingSetAverages(
+  parts: SelectBlockParts,
+  nextSequence: () => number,
+): CompiledQuery {
+  const grouped = new Set(
+    parts.groupingSets?.flat().map((expression) => encodeQueryIdentity(expression)),
+  );
+  const inputs: SelectItem[] = [];
+  const slot = (expression: Expression): Expression => {
+    const alias = `(grouping input ${String(inputs.length + 1)})`;
+    inputs.push({ alias, expression });
+    return { kind: "column", reference: alias };
+  };
+  const lift = (expression: Expression): Expression =>
+    isAggregateCall(expression) ||
+    (expression.kind === "call" && expression.name === "GROUPING") ||
+    grouped.has(encodeQueryIdentity(expression))
+      ? slot(expression)
+      : mapChildExpressions(expression, lift);
+  const select = parts.select.map((item) =>
+    rowSelectItem(item, {
+      expression: hasAggregate(item.expression) ? lift(item.expression) : slot(item.expression),
+    }),
+  );
+  const predicates = parts.having.map((condition) => ({
+    ...condition,
+    left: lift(condition.left),
+    right: lift(condition.right),
+  }));
+  const orderBy = parts.orderBy.map((order) => {
+    if (!orderNeedsHiddenColumn(order.expression, parts)) return order;
+    const exact = parts.select.find(
+      (item) => encodeQueryIdentity(item.expression) === encodeQueryIdentity(order.expression),
+    );
+    return {
+      ...order,
+      expression:
+        exact === undefined
+          ? lift(order.expression)
+          : { kind: "column" as const, reference: exact.alias },
+    };
+  });
+  const { limit, offset, limitParameter, offsetParameter, limitWithTies, ...innerParts } = parts;
+  const inner = desugarGroupingSets(
+    { ...innerParts, select: inputs, orderBy: [], having: [] },
+    nextSequence,
+    true,
+  );
+  return assembleSelectBlock(
+    {
+      sql: parts.sql,
+      base: derivedTableSource(inner, "(grouped)", nextSequence),
+      joins: [],
+      select,
+      distinct: false,
+      predicates,
+      groupBy: [],
+      having: [],
+      orderBy,
+      ...(limit === undefined ? {} : { limit }),
+      ...(offset === undefined ? {} : { offset }),
+      ...(limitParameter === undefined ? {} : { limitParameter }),
+      ...(offsetParameter === undefined ? {} : { offsetParameter }),
+      ...(limitWithTies === undefined ? {} : { limitWithTies }),
+    },
+    nextSequence,
+  );
+}
+
+function containsAverage(expression: Expression): boolean {
+  if (isAggregateCall(expression)) return expression.name === "AVG";
+  return childExpressions(expression).some(containsAverage);
 }
 
 /** Validates and assembles one select block, applying every parser desugar. */

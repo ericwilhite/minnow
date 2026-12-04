@@ -501,8 +501,9 @@ still validates those literals while parsing. Minnow says "frame starting offset
 negative"; PostgreSQL says "invalid preceding or following size in window function". For negative float offsets outside double
 precision, Minnow reports this negative-offset error before PostgreSQL's `22003` overflow error.
 
-Window `AVG` returns a JavaScript number (float64), including for integer inputs.
-PostgreSQL returns `NUMERIC` for `AVG(integer)`; Minnow keeps its float64 result contract.
+In the released 0.x engine, window `AVG` returns a JavaScript number (float64), including for
+integer inputs. In the unreleased 1.0 rebuild, `AVG` over `smallint`, `integer`, or `bigint`
+returns `NUMERIC` at PostgreSQL's division scale, both in grouped queries and in window frames.
 
 `DISTINCT` window aggregates are not supported. Windows work in both the select list and
 `ORDER BY`; `WHERE`, `GROUP BY`, and `HAVING` cannot contain them.

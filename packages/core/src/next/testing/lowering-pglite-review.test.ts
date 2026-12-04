@@ -122,7 +122,7 @@ const FRAMES = [
   "INSERT INTO w VALUES (1, 1, 4), (2, 1, 7), (3, 2, NULL), (4, 3, 2), (5, 3, 9), (6, 3, 1), (7, 5, 6), (8, 8, 3), (9, 8, 8), (10, NULL, 5)",
 ];
 
-// AVG over integers is double precision here (ruling C11), numeric in PostgreSQL: the moving
+// The moving float-average probes deliberately use double precision: the moving
 // averages average a double precision column. A constant non-positive ntile / nth_value argument
 // is refused by the front end before execution (no 22014 / 22016 to compare).
 describe("window frames and functions against PostgreSQL (review B6-p2b finding 6)", () => {
@@ -365,8 +365,7 @@ describe("RANGE offsets over NUMERIC, float and temporal keys (review B6-p2b-3 f
 });
 
 describe("aggregate signatures against PostgreSQL (review B6-p2b-3 finding 2)", () => {
-  // Authority: PostgreSQL's aggregate overloads (pg_typeof, 42883), except the rulings
-  // ir/functions.ts AGGREGATES records: avg of integers and floats is double precision (C11).
+  // Authority: PostgreSQL's aggregate overloads (pg_typeof, 42883).
   const COLUMNS: ReadonlyArray<readonly [column: string, type: string]> = [
     ["c_bool", "boolean"],
     ["c_int2", "smallint"],
@@ -407,13 +406,6 @@ describe("aggregate signatures against PostgreSQL (review B6-p2b-3 finding 2)", 
     uuid: "uuid",
     bytea: "bytea",
   };
-  const RULED: Readonly<Record<string, SqlType>> = {
-    "avg(smallint)": "float8",
-    "avg(integer)": "float8",
-    "avg(bigint)": "float8",
-    "avg(real)": "float8",
-  };
-
   it("types or refuses (42883) sum, avg, min, max and count over every column type", async () => {
     const create = `CREATE TABLE agg (${COLUMNS.map(([c, t]) => `${c} ${t}`).join(", ")})`;
     await pg.exec("DROP TABLE IF EXISTS agg");
@@ -429,7 +421,7 @@ describe("aggregate signatures against PostgreSQL (review B6-p2b-3 finding 2)", 
             `SELECT pg_typeof(${fn}(${column}))::text AS t FROM agg`,
           );
           const name = shown.rows[0]?.t ?? "";
-          expected = RULED[`${fn}(${declared})`] ?? PG_NAMES[name] ?? `unmapped ${name}`;
+          expected = PG_NAMES[name] ?? `unmapped ${name}`;
         } catch (error) {
           expected = String((error as { code?: string }).code);
         }

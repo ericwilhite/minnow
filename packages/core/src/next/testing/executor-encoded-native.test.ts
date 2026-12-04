@@ -289,10 +289,7 @@ it.each(seedsFor("next-encoded-native", [0xb4eb, 0xb4ec]))(
   180_000,
 );
 
-it("keeps integer AVG's C11 float64 type and scan rounding on encoded pages", async () => {
-  // DECISIONS.md C11 and docs/sql/select.mdx: integer AVG is float64. The exact
-  // integer total is converted once, then divided by the non-null count; it is
-  // not PostgreSQL NUMERIC AVG and must not acquire a different result type.
+it("matches PostgreSQL integer AVG type and scale on encoded pages", async () => {
   for (const values of [
     [2_147_483_647, 2_147_483_647, 0, null],
     [-2_147_483_648, -2_147_483_648, 0, null],
@@ -322,19 +319,21 @@ it("keeps integer AVG's C11 float64 type and scan rounding on encoded pages", as
       const raw = await atGeneration(core, snapshot, "SELECT AVG(i) AS mean FROM c11_avg", true);
       expect(consumed).toBeGreaterThan(0);
       const scan = await atGeneration(core, snapshot, "SELECT AVG(i) AS mean FROM c11_avg", false),
-        finite = values.filter((value): value is number => value !== null),
-        total = finite.reduce((sum, value) => sum + BigInt(value), 0n),
-        expected = Number(total) / finite.length,
+        expected = (
+          await pg.query<{ mean: string }>(
+            `SELECT avg(i)::text AS mean FROM (VALUES ${values.map((value) => `(${value === null ? "NULL" : `'${String(value)}'`}::int4)`).join(",")}) t(i)`,
+          )
+        ).rows[0]?.mean,
         rawValue = oracleRows(raw)[0]?.mean,
         scanValue = oracleRows(scan)[0]?.mean;
-      expect(raw.columns[0]?.type).toEqual({ kind: "float64" });
+      expect(raw.columns[0]?.type).toEqual({ kind: "decimal", precision: null, scale: null });
       expect(scan.columns[0]?.type).toEqual(raw.columns[0]?.type);
       const output = raw.batches[0]?.columns[0];
       expect(output?.form).toBe("flat");
-      if (output?.form !== "flat") throw new Error("Expected flat C11 AVG output");
-      expect(output.data.layout).toBe("f64");
-      expect(Object.is(rawValue, scanValue)).toBe(true);
-      expect(Object.is(rawValue, expected)).toBe(true);
+      if (output?.form !== "flat") throw new Error("Expected flat AVG output");
+      expect(output.data.layout).toBe("decimal");
+      expect(rawValue).toBe(scanValue);
+      expect(rawValue).toBe(expected);
     } finally {
       encoded.mockRestore();
       snapshot?.release();

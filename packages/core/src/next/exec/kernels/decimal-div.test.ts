@@ -2,8 +2,12 @@
  * NUMERIC division and modulo: PostgreSQL's display scales and special values (outputs as
  * PostgreSQL 16 prints them; pglite.test.ts generates around these).
  */
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { createReach, INTEGER_QUOTIENT_REACH } from "../../../testing/reach.js";
+import { seedsFor } from "../../../testing/seeds.js";
 import { DivisionByZeroError } from "../errors.js";
+import { integerAverage, numericDivide } from "./decimal-div.js";
 import {
   batchOf,
   call,
@@ -25,6 +29,74 @@ const run = (
     call(op, D, col(0, D), col(1, D)),
     batchOf([decimals(D, [a], tier), decimals(D, [b], tier)]),
   )[0];
+
+for (const seed of seedsFor("integer-average-quotient", [47049, 47050])) {
+  it(`agrees with general NUMERIC division for integer averages, seed ${String(seed)}`, () => {
+    const reach = createReach("integer quotient", INTEGER_QUOTIENT_REACH);
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+        fc.integer({ min: 2, max: 17 }),
+        fc.bigInt({ min: 1n, max: (1n << 63n) - 1n }),
+        fc.integer({ min: 1, max: 3 }),
+        (count, smallCount, input, power) => {
+          reach.beginHistory();
+          const boundary = 10000 ** power;
+          // 1/2 terminates, but adding 1 to this numerator leaves a factor of 3 in the divisor.
+          const even = 6 * (smallCount + 16);
+          const narrow = 9007199254740991n;
+          const bigDivisor = Number(narrow) - smallCount;
+          for (const n of [
+            count,
+            smallCount,
+            even,
+            boundary - 1,
+            boundary,
+            boundary + 1,
+            bigDivisor,
+          ]) {
+            const half = BigInt(Math.floor(n / 2));
+            for (const magnitude of [
+              0n,
+              1n,
+              9_999n,
+              10_000n,
+              half,
+              half + 1n,
+              BigInt(n) - 1n,
+              BigInt(n),
+              input,
+              input * BigInt(n),
+              narrow - BigInt(smallCount),
+              narrow,
+              narrow + 1n,
+              narrow + 2n,
+              (1n << 63n) + 1n,
+            ]) {
+              for (const sum of [magnitude, -magnitude]) {
+                const expected = numericDivide(0, sum, 0, 0, BigInt(n), 0);
+                expect(integerAverage(sum, n)).toEqual(expected);
+                if (n === boundary) reach.reach("power-of-10000 divisor");
+                if (sum < -(1n << 63n)) reach.reach("wide signed numerator");
+                if (n === even && sum === half) reach.reach("terminating safe quotient");
+                if (n === even && sum === half + 1n) reach.reach("recurring safe quotient");
+                if (n === bigDivisor && sum === BigInt(n) - 1n)
+                  reach.reach("unsafe scaled remainder");
+                if (sum === narrow || sum === -narrow) reach.reach("safe numerator edge");
+                if (sum === narrow + 2n || sum === -narrow - 2n)
+                  reach.reach("first inexact Number numerator");
+                if (sum >= -narrow && sum <= narrow)
+                  expect(integerAverage(Number(sum), n)).toEqual(expected);
+              }
+            }
+          }
+        },
+      ),
+      { seed, numRuns: 96 },
+    );
+    reach.assertReached();
+  });
+}
 
 describe("NUMERIC / and %", () => {
   it("picks PostgreSQL's quotient scale", () => {
