@@ -1,4 +1,4 @@
-/** Independent golden selectors: TRUNCATE and recorded outcomes reader14/writer14, manifest17/commitBody10.
+/** Independent golden selectors: recovered ACKs reader15/writer15, manifest17/commitBody11.
  * These are development bytes, not a supported predecessor or an indexed-query claim.
  */
 import fc from "fast-check";
@@ -22,18 +22,18 @@ for (const seed of seedsFor("next-fts-selectors", [0xb817, 0xb818]))
           reach.beginHistory();
           const checkBody = () => {
             const encoded = encodeBody({ request: null, effects: [] });
-            expect([...encoded], "commit-body10 ABI").toEqual([10, 0, 0]);
+            expect([...encoded], "commit-body11 ABI").toEqual([11, 0, 0]);
             expect(decodeBody(encoded)).toEqual({ request: null, effects: [] });
-            reach.reach("commit body10");
+            reach.reach("commit body11");
           };
           if (seed & 1) checkBody();
           const encoded = encodeRootSlot(sequence, payload);
           expect((encoded[10] ?? 0) >>> 5, "u32 capability escape ABI").toBe(7);
           const view = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength);
-          expect(view.getUint32(16, true), "reader14 ABI").toBe(14);
-          reach.reach("reader14 barrier");
-          expect(view.getUint32(20, true), "writer14 ABI").toBe(14);
-          reach.reach("writer14 barrier");
+          expect(view.getUint32(16, true), "reader15 ABI").toBe(15);
+          reach.reach("reader15 barrier");
+          expect(view.getUint32(20, true), "writer15 ABI").toBe(15);
+          reach.reach("writer15 barrier");
           expect(encoded[11], "manifest17 ABI").toBe(15);
           reach.reach("manifest17 barrier");
           const decoded = decodeRootSlot(encoded);

@@ -1725,6 +1725,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         hexId(body.request.clientId),
         body.request.sequence,
         requestOutcome(body.request, lsn, this.#now()),
+        body.request.resolvedThrough,
       );
   }
 

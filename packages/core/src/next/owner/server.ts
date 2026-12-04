@@ -1619,6 +1619,7 @@ class Connection {
         ? {
             clientId: this.#clientBytes,
             sequence: request.seq,
+            resolvedThrough: request.resolvedThrough,
             sentAtMs: request.sentAtMs,
             // Its answer's columns came from this plan: a replay answers them only at this
             // catalog version (`#replay`).
@@ -2270,7 +2271,12 @@ class Connection {
       if (replaySummary(request.text, {})?.query === true) return null;
     if (this.#state === "closed") return null;
     return this.#server.engine.recordFailure(
-      { clientId: this.#clientBytes, sequence: request.seq, sentAtMs: request.sentAtMs },
+      {
+        clientId: this.#clientBytes,
+        sequence: request.seq,
+        resolvedThrough: request.resolvedThrough,
+        sentAtMs: request.sentAtMs,
+      },
       { code: errorCode(error), sqlState: sqlStateOf(error) },
     );
   }

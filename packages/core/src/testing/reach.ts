@@ -3018,6 +3018,8 @@ export const WRITE_REQUEST_BUFFER_STATES = [
   "no unowned string buffer",
   "recorded refusal",
   "recorded catalog version",
+  "streamed ACK",
+  "single-buffer ACK",
 ] as const;
 
 /** B3/B5: async sequence callers stop at cancellation before continuing batched inputs. */
@@ -6616,10 +6618,10 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader14 barrier",
-  "writer14 barrier",
+  "reader15 barrier",
+  "writer15 barrier",
   "manifest17 barrier",
-  "commit body10",
+  "commit body11",
   "wide sequence preserved",
   "checksummed roundtrip",
 ] as const;
@@ -14857,6 +14859,9 @@ export const REQUEST_OUTCOME_REACH = [
   "delete returning, its column dropped",
   "catalog changed: rows answered as lost",
 ] as const;
+
+/** The newer watermark rides every kind of durable outcome (request-outcomes.test.ts). */
+export const RECOVERED_ACK_REACH = ["no-op", "refusal", "commit"] as const;
 
 /** next/write/request-records.test.ts (#91 r4 review P1). */
 export const REQUEST_RECORDS_REACH = [
