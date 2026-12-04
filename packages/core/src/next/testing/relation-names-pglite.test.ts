@@ -496,9 +496,10 @@ const ROLES: Record<(typeof NEXT_NAME_ROLE_REACH)[number], (n: string, x: number
       `SELECT * FROM (SELECT * FROM t AS ${n}, t y) s ORDER BY 1, 3`,
       `CREATE VIEW kv AS SELECT count(*) AS c FROM (SELECT * FROM t AS ${n}, t y) s WHERE ${q}.z > 0`,
       "SELECT c FROM kv",
-      // Read through USING or NATURAL, the key is not a label, a JSON key or a view column either.
+      // Read through USING or NATURAL, from either side, the key is not a label, a JSON key or a
+      // view column either.
       `SELECT to_json(q)::text AS j FROM (SELECT * FROM (SELECT *, 7 AS k FROM t AS ${n}, t y) s JOIN (SELECT 7 AS k) u USING (k)) q ORDER BY 1`,
-      `CREATE VIEW kw AS SELECT * FROM (SELECT *, 7 AS k FROM t AS ${n}, t y) s NATURAL JOIN (SELECT 7 AS k) u`,
+      `CREATE VIEW kw AS SELECT * FROM (SELECT 7 AS k) u NATURAL JOIN (SELECT *, 7 AS k FROM t AS ${n}, t y) s`,
     ];
   },
   "view, DROP with a dependent view": (n) => [
