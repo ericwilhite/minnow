@@ -29,13 +29,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import os from "node:os";
 import path from "node:path";
 import {
-  ANALYTICS_DATASETS,
-  POINT_CELLS,
-  SMOKE_DATASETS,
   SQLITE_ANALYTICS_DATASETS,
   analyticsCells,
   analyticsDataset,
-  type AnalyticsCell,
   type AnalyticsDataset,
   type EngineId,
   type PointCellName,
@@ -60,6 +56,7 @@ import {
   requireMeasuredCalibration,
 } from "./lib/browser-perf-workload.mts";
 import { LANE_DIR_ENV, PROC_AVAILABLE, laneDirectory } from "./lib/browser-perf-host.mts";
+import { laneOptions } from "./lib/browser-perf-options.mts";
 import {
   compareResults,
   formatMs,
@@ -87,65 +84,23 @@ import {
 const BASELINE_PATH =
   process.env.MINNOW_BROWSER_PERF_BASELINE ??
   new URL("../packages/core/browser-perf-baseline.json", import.meta.url);
-const MIN_WARM = 5;
-
 // ------------------------------------------------------------------------------------------------
 // Arguments
 
-const argv = process.argv.slice(2);
-const flag = (name: string): boolean => argv.includes(`--${name}`);
-const option = (name: string): string | undefined =>
-  argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
-const known = new Set([
-  "suite",
-  "scale",
-  "only",
-  "with-sqlite",
-  "warm",
-  "timeout-ms",
-  "reload",
-  "update",
-  "provisional",
-  "final",
-  "out",
-  "no-confirm",
-]);
-for (const argument of argv) {
-  const name = argument.replace(/^--/, "").split("=")[0] ?? "";
-  if (!argument.startsWith("--") || !known.has(name))
-    throw new Error(`Unknown argument ${argument}`);
-}
-
-const suite = option("suite") ?? "all";
-if (!["point", "analytics", "all"].includes(suite))
-  throw new Error(`--suite must be point, analytics or all`);
-const update = flag("update");
-const warm = Number(option("warm") ?? MIN_WARM);
-if (!Number.isInteger(warm) || warm < 1) throw new Error("--warm must be a positive integer");
-if (warm < MIN_WARM && update)
-  throw new Error(`--update needs at least ${String(MIN_WARM)} warm runs per cell`);
-const timeoutMs = Number(option("timeout-ms") ?? 120_000);
-const only = (option("only") ?? "").split(",").filter((s) => s.length > 0);
-
-function scaleDatasets(): AnalyticsDataset[] {
-  const scale = option("scale") ?? "default";
-  if (scale === "default")
-    return ANALYTICS_DATASETS.filter((d) => !d.large && !SMOKE_DATASETS.includes(d.id));
-  if (scale === "large") return ANALYTICS_DATASETS.filter((d) => d.large);
-  if (scale === "all") return ANALYTICS_DATASETS.filter((d) => !SMOKE_DATASETS.includes(d.id));
-  return scale.split(",").map(analyticsDataset);
-}
-const datasets = suite === "point" ? [] : scaleDatasets();
-
-const matchesOnly = (cellId: string): boolean => {
-  if (only.length === 0) return true;
-  const bare = cellId.split("/")[1] ?? cellId;
-  const query = bare.split("@")[0] ?? bare;
-  return only.some((o) => o === cellId || o === bare || o === query);
-};
-const includeAnalytics = (cell: AnalyticsCell): boolean => matchesOnly(cell.id);
-const includePoint = (cell: PointCellName): boolean => matchesOnly(`point/${cell}`);
-const pointSelected = suite !== "analytics" && POINT_CELLS.some(includePoint);
+const {
+  flag,
+  option,
+  suite,
+  update,
+  warm,
+  timeoutMs,
+  only,
+  datasets,
+  pointSelected,
+  includeAnalytics,
+  includePoint,
+  selected,
+} = laneOptions(process.argv.slice(2));
 
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
   flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
@@ -492,14 +447,6 @@ async function main(): Promise<number> {
     if ((record as LaneRecord).type === "load") loads.push(record as LoadRecord);
   };
   let profile = "";
-  const selected = [
-    ...(pointSelected ? POINT_CELLS.filter(includePoint).map((c) => `point/${c}`) : []),
-    ...datasets.flatMap((d) =>
-      analyticsCells(d)
-        .filter(includeAnalytics)
-        .map((c) => c.id),
-    ),
-  ];
   if (update) for (const cell of selected) calibrationProvenance(cell, process.env);
   const started = Date.now();
   const first = await withBrowser(async (browser) => {

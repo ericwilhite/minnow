@@ -1370,7 +1370,7 @@
     },
     "linux-x64-chromium151-ci": {
       "provisional": true,
-      "recorded": "2026-11-05 on 4 threads, 16 GiB",
+      "recorded": "2026-12-03 on 4 threads, 16 GiB",
       "cells": {
         "S1/S_anti": {
           "reference": "duckdb",
@@ -1568,6 +1568,20 @@
           "ratio": 2.6,
           "threshold": 3.9,
           "workload": "6dde52a87514f6f81eb05523dd2ad9ec6fc0740f5885c48813e62e1494d2c64e"
+        },
+        "W1M/lookup_point_pk": {
+          "reference": "duckdb",
+          "workload": "16fe61baee54fbe068b96089bbbd79e4abb6e11e587708519b9946a413ad3368",
+          "status": "completes",
+          "ratio": 29.7,
+          "threshold": 56.2
+        },
+        "W1M/lookup_range_pk": {
+          "reference": "duckdb",
+          "workload": "45ff9b436a6ea5c034806b02c04b19399f441a585c03c66c470be78130488d7c",
+          "status": "completes",
+          "ratio": 0.474,
+          "threshold": 1.42
         },
         "W1M/scan_export_all": {
           "reference": "duckdb",
@@ -1800,6 +1814,20 @@
           "ratio": 2.09,
           "threshold": 6.28,
           "workload": "ae3b3cc2886df323547d088017d3ad358ff4cf1f636847953186bc8ed3e0f573"
+        },
+        "W500/lookup_point_pk": {
+          "reference": "duckdb",
+          "workload": "96471bc99b08034303d26fe162cb92c9f77761532a50aef3b5443cceb737f2eb",
+          "status": "completes",
+          "ratio": 101,
+          "threshold": 175
+        },
+        "W500/lookup_range_pk": {
+          "reference": "duckdb",
+          "workload": "441e9de19f4f185642e580fe22c01799d87c0bd629cbe8cb23dbea80d11c2905",
+          "status": "completes",
+          "ratio": 0.308,
+          "threshold": 0.923
         },
         "W500/scan_export_all": {
           "reference": "duckdb",

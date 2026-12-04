@@ -1536,18 +1536,18 @@ npm run benchmark:browser -- --suite=analytics --scale=W1M --only=scan_proj3_agg
 npm run benchmark:browser -- --suite=analytics --scale=large         # W5M and S5, hours
 ```
 
-| Option                          | Effect                                                                                        |
-| ------------------------------- | --------------------------------------------------------------------------------------------- |
-| `--suite=point\|analytics\|all` | Which suite to run; default `all`                                                             |
-| `--scale=default\|large\|<ids>` | Analytics datasets: `default` is W1M, W500 and S1; `large` is W5M and S5                      |
-| `--only=<cells>`                | Comma-separated cell ids (`W1M/scan_proj3_agg`), query ids (`scan_proj3_agg`), or point cells |
-| `--with-sqlite`                 | Adds SQLite-Wasm to the analytics suite, on W1M and S1 only                                   |
-| `--warm=<n>`                    | Warm runs per cell; at least 5 for a baseline update                                          |
-| `--timeout-ms=<ms>`             | Per-run deadline in the page; the engine's worker is terminated when it passes                |
-| `--reload`                      | Loads every dataset again instead of reusing the cached copy                                  |
-| `--update`                      | Recalibrates this runtime profile in `packages/core/browser-perf-baseline.json`               |
-| `--out=<dir>`                   | Where `cells.jsonl`, `summary.txt` and `lane.log` go                                          |
-| `--no-confirm`                  | Skips the confirmation re-run of flagged cells                                                |
+| Option                          | Effect                                                                                                                                                                                                                             |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--suite=point\|analytics\|all` | Which suite to run; default `all`                                                                                                                                                                                                  |
+| `--scale=default\|large\|<ids>` | Analytics datasets: `default` is W1M, W500 and S1; `large` is W5M and S5                                                                                                                                                           |
+| `--only=<cells>`                | Comma-separated cell ids (`W1M/scan_proj3_agg`), query ids (`scan_proj3_agg`), or point cells; a query id selects that query on every dataset of the scale. A list that names nothing, or a name that selects no cell, is an error |
+| `--with-sqlite`                 | Adds SQLite-Wasm to the analytics suite, on W1M and S1 only                                                                                                                                                                        |
+| `--warm=<n>`                    | Warm runs per cell; at least 5 for a baseline update                                                                                                                                                                               |
+| `--timeout-ms=<ms>`             | Per-run deadline in the page; the engine's worker is terminated when it passes                                                                                                                                                     |
+| `--reload`                      | Loads every dataset again instead of reusing the cached copy                                                                                                                                                                       |
+| `--update`                      | Recalibrates this runtime profile in `packages/core/browser-perf-baseline.json`                                                                                                                                                    |
+| `--out=<dir>`                   | Where `cells.jsonl`, `summary.txt` and `lane.log` go                                                                                                                                                                               |
+| `--no-confirm`                  | Skips the confirmation re-run of flagged cells                                                                                                                                                                                     |
 
 **The suites.**
 
@@ -1910,7 +1910,13 @@ current profile's cells it ran and keeps every other profile and the targets. A 
 `provisional` was calibrated on a noisy or unrepresentative host; recalibrate it on the machine
 that runs the lane, and treat that update as a code change. A new CI profile starts empty, so its
 nightly run fails as uncalibrated until the hosted workflow is run with `recalibrate=all` and the
-uploaded baseline file is committed. Use `recalibrate=S_q7` for the approved NUMERIC ROUND
+uploaded baseline file is committed. A new cell on an existing profile fails the same way until
+the hosted workflow is run with `recalibrate=cells` and `cells` naming it (cell or query ids,
+comma-separated, as `--only` takes them); that run records only the cells those names select at the
+chosen `scale`, where a query id selects that query on every dataset in it. An `--only` name
+that matches no selected cell is an error, and so is a list that names nothing (`cells=,`), which
+would otherwise select every cell; a misspelt calibration can neither record nothing nor record
+everything. Use `recalibrate=S_q7` for the approved NUMERIC ROUND
 correction from `4e7b6a0c`; its new measurements must come from the hosted runner. That cell's
 calibration records the authority and workflow run URL.
 

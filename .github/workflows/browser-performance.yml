@@ -25,10 +25,14 @@ on:
         type: choice
         options: [default, large, all]
       recalibrate:
-        description: "Hosted calibration only: S_q7 cites the 4e7b6a0c NUMERIC ROUND correction"
+        description: "Hosted calibration only: S_q7 cites the 4e7b6a0c NUMERIC ROUND correction; cells records the cells named below"
         default: none
         type: choice
-        options: [none, S_q7, all]
+        options: [none, S_q7, cells, all]
+      cells:
+        description: "With recalibrate=cells: comma-separated cell or query ids, e.g. lookup_point_pk,lookup_range_pk"
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -65,12 +69,30 @@ jobs:
           # On the runner's disk, never tmpfs; the lane refuses a memory filesystem. The `runner`
           # context is only available at step level.
           MINNOW_BROWSER_PERF_DIR: ${{ runner.temp }}/minnow-browser-perf
-        run: >-
-          npm run benchmark:browser --
-          --scale=${{ inputs.scale || 'default' }}
-          --out=browser-perf-results
-          ${{ inputs.recalibrate == 'S_q7' && '--update --suite=analytics --only=S_q7' || inputs.recalibrate == 'all' && '--update' || '' }}
-          2>&1 | tee browser-perf.txt
+          # Inputs reach the shell as variables, never as interpolated script text.
+          SCALE: ${{ inputs.scale || 'default' }}
+          RECALIBRATE: ${{ inputs.recalibrate || 'none' }}
+          CELLS: ${{ inputs.cells || '' }}
+        run: |
+          args=(--scale="$SCALE" --out=browser-perf-results)
+          if [[ -n "$CELLS" && "$RECALIBRATE" != cells ]]; then
+            echo "cells is read only with recalibrate=cells" >&2
+            exit 1
+          fi
+          case "$RECALIBRATE" in
+            none) ;;
+            S_q7) args+=(--update --suite=analytics --only=S_q7) ;;
+            # Records only the named cells; every other cell and profile keeps its calibration.
+            cells)
+              if [[ ! "$CELLS" =~ ^[A-Za-z0-9_@/,]+$ ]]; then
+                echo "recalibrate=cells needs a comma-separated list of cell or query ids" >&2
+                exit 1
+              fi
+              args+=(--update --only="$CELLS") ;;
+            all) args+=(--update) ;;
+            *) echo "Unknown recalibrate value $RECALIBRATE" >&2; exit 1 ;;
+          esac
+          npm run benchmark:browser -- "${args[@]}" 2>&1 | tee browser-perf.txt
       - name: Storage microbench (rebuild core, recorded, not judged)
         # The rebuild core's storage in real Chromium on the runner's disk, OPFS and IndexedDB:
         # cache hits, a cold coalesced slab read, publish latency, commit latency with and without
