@@ -2449,9 +2449,9 @@ function namedTails(): void {
    * keeps only the log appender's header of the commit window. It was refused at 28 MiB, asking
    * 27.9 MiB (a 1-row step charged a doubling overlap it never makes) or 27.8 MiB (the whole 6 MiB
    * commit window held through recovery). Since #70 round 8 replay also charges the value's copies
-   * (its logged frames, their concatenation, its decoded vector), which it held uncharged: the
-   * decoded value and its arena are live at once, so it needs about 29 MiB (refused at 33 MiB, with
-   * 28.9 MiB asked) and opens at 34 MiB.
+   * (its logged frames, their concatenation, its column blob), which it held uncharged: its decoded
+   * values view the blob, which stays charged beside the arena until the row is stored, so it needs
+   * 29.0 MiB (refused at 33 MiB, which leaves 28.9 MiB for it) and opens at 34 MiB.
    */
   it("replays one 9 MiB value at a 34 MiB cap", async () => {
     // writeTail records its shape; this pinned case asserts no reach.
@@ -2477,8 +2477,9 @@ function namedTails(): void {
   /**
    * The second review of #70: two tails that fit were refused. One 14 MiB value replays into one
    * 16 MiB arena; it was charged twice the value (28 MiB) for the arena and refused at 32 MiB,
-   * asking 31.9 MiB. Since #70 round 8 its decoded vector is charged too (held uncharged before),
-   * and it is live beside the arena: it is refused at 38 MiB (33.9 MiB asked) and opens at 39 MiB.
+   * asking 31.9 MiB. Since #70 round 8 its column blob is charged too (held uncharged before), and
+   * its decoded values view it beside the arena: it needs 34.0 MiB, is refused at 38 MiB (which
+   * leaves 33.3 MiB) and opens at 39 MiB.
    * A one-byte row after an 8 MiB value (a memtable full by bytes, its arena exactly full) was
    * charged a doubling of that arena, which only a row stored there makes, and refused at 28 MiB,
    * asking 28 MiB. Both open at those caps, within the cap less its reserve.

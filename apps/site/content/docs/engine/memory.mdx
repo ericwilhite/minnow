@@ -102,9 +102,9 @@ replayed from the log and stay in memory until the open finishes, with the delet
 builds logged beside them, and replay waits for memory another holder is using. Each step of
 replay asks for its memory before it stores anything, sized from what it stores and from the copies
 it makes on the way: a logged commit is read and decoded before its rows are stored, so a large
-value is in memory twice for a moment, its decoded copy beside the buffer it fills. A logged
-delete's index keys stay in the one copy decoding makes and are read from there, with no array for
-each key. One 9 MiB value
+value is in memory twice for a moment: its logged bytes, which its decoded values view, beside
+the buffer it fills. A logged delete's index keys stay in the one copy decoding makes and are read
+from there, with no array for each key. One 9 MiB value
 needs a 34 MiB cap to replay, and one 14 MiB value a 39 MiB cap. An index build reads only the
 columns it indexes, from stored groups and from rows still in memory, asks for its working memory
 before it builds it, and keeps one stored group's details at a time: beyond its rows, it holds a
