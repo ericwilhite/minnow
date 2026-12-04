@@ -110,8 +110,10 @@ function signature(
     return { fn: name, type, nullable: true, big: false };
   }
   if (name === "min" || name === "max") {
-    if (aggregateResult(name, [arg]) === null)
+    const type = aggregateResult(name, [arg]);
+    if (type === null)
       throw new PlanningError(`function ${name}(${arg.kind}) does not exist`, "42883");
+    if (arg.kind === "decimal") return { fn: name, type, nullable: true, big: false };
   }
   return { fn: name, type: arg, nullable: true, big: argument?.big ?? false };
 }

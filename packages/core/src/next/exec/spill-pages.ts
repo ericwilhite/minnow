@@ -526,6 +526,16 @@ export class SpilledRun {
   rows = 0;
   bytes = 0;
   file: SpillFile | null = null;
+  /** First row of each page, for a reader that addresses rows rather than whole pages. */
+  readonly pageStarts: number[] | null;
+  constructor(readonly rowIndexCharge: ByteCharge | null = null) {
+    this.pageStarts = rowIndexCharge === null ? null : [];
+  }
+  closeRowIndex(): void {
+    if (this.pageStarts === null || this.pageStarts.length === 0) return;
+    this.rowIndexCharge?.free(16 * this.pageStarts.length);
+    this.pageStarts.length = 0;
+  }
 }
 
 /** The operator closed its spill files: a create or append that resolves later is refused. */
@@ -680,7 +690,12 @@ export class SpillFiles {
       borrowed.add(fence);
       const ref = await run.file.append(page);
       if (this.isClosed) throw new SpillClosedError();
-      if (retain) run.pages.push(ref);
+      if (retain) {
+        if (run.rowIndexCharge?.allocate(16) === false)
+          throw new RangeError("A spill row index does not fit the grant");
+        run.pages.push(ref);
+        run.pageStarts?.push(run.rows);
+      }
       run.rows += rows;
       run.bytes += page.length;
       this.written += page.length;
@@ -697,6 +712,7 @@ export class SpillFiles {
     const file = run.file;
     run.file = null;
     run.pages.length = 0;
+    run.closeRowIndex();
     if (file === null) return;
     this.#open.delete(file);
     await this.#close(file);

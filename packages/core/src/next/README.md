@@ -3161,7 +3161,8 @@ the target dataset and the separate 1M-row component runs.
 - Functions:
   - ranking: row_number, rank, dense_rank, percent_rank, cume_dist, ntile;
   - values: lag, lead, first_value, last_value, nth_value, over any type;
-  - aggregates: count, and sum, avg, min, max of integers and floats.
+  - aggregates: count, and sum, avg, min, max of integers, floats and NUMERIC.
+    NUMERIC results are exact on both routes, with PostgreSQL's display scales and no typmod.
 - Frames follow PostgreSQL:
   - ROWS, RANGE (one numeric ORDER BY key) and GROUPS, with offsets;
   - EXCLUDE CURRENT ROW, GROUP and TIES;
