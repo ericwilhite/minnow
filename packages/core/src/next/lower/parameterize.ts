@@ -285,7 +285,8 @@ export function parameterize(text: string): ParameterizedText | null {
   if (tokens === null) return null;
   const [first] = tokens;
   if (first?.kind !== "word" || !LEADING.has(first.text)) return null;
-  // A prefixed string (`E'…'`, `B'…'`, `U&'…'`) may use escapes this scan does not model.
+  // A prefixed string (`E'…'`, `B'…'`) may use escapes this scan does not model. `U&'…'` passes
+  // (its `&` is a token of its own), but a string after `&` is never lifted, so it stays as written.
   for (const [index, token] of tokens.entries()) {
     const before = tokens[index - 1];
     if (token.kind === "string" && before?.kind === "word" && before.end === token.start)

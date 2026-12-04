@@ -19,7 +19,7 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { createReach, NEXT_ESCAPE_STRING_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -47,14 +47,59 @@ const hex8 = (code: number) => code.toString(16).padStart(8, "0");
 const PLAIN = ["a", "Zq", " ", "é", "😀", "''", "✓", "x y", "0"];
 const CODE_POINTS = [0x41, 0xe9, 0x7f, 0x20ac, 0xffff];
 const ASTRAL = [0x1f600, 0x10ffff, 0x10000];
-const INVALID_BYTES = [
-  [0x80],
-  [0xc3],
-  [0xc0, 0x80],
-  [0xed, 0xa0, 0x80],
-  [0xf5, 0x80, 0x80, 0x80],
-  [0xe2, 0x82],
-  [0xff],
+/**
+ * Bytes that are not UTF-8, one kind for each row of PostgreSQL's pg_utf8_islegal (and its
+ * length by lead byte). Each kind is drawn alike, however many spellings it has, and has its own
+ * reach state, so a validator missing any one row is seen.
+ */
+const INVALID_BYTES: ReadonlyArray<readonly [Reached, ReadonlyArray<readonly number[]>]> = [
+  [
+    "a truncated or broken UTF-8 sequence in byte escapes, refused 22021",
+    [[0x80], [0xc3], [0xe2, 0x82], [0xe2, 0x82, 0x28], [0xf0, 0x9f, 0x98, 0x28]],
+  ],
+  [
+    "an overlong two-byte form (C0, C1) in byte escapes, refused 22021",
+    [
+      [0xc0, 0x80],
+      [0xc1, 0xbf],
+    ],
+  ],
+  [
+    "an overlong three-byte form (E0 80-9F) in byte escapes, refused 22021",
+    [
+      [0xe0, 0x9f, 0xbf],
+      [0xe0, 0x80, 0x80],
+    ],
+  ],
+  [
+    "a surrogate's UTF-8 form (ED A0-BF) in byte escapes, refused 22021",
+    [
+      [0xed, 0xa0, 0x80],
+      [0xed, 0xbf, 0xbf],
+    ],
+  ],
+  [
+    "an overlong four-byte form (F0 80-8F) in byte escapes, refused 22021",
+    [
+      [0xf0, 0x8f, 0xbf, 0xbf],
+      [0xf0, 0x80, 0x80, 0x80],
+    ],
+  ],
+  [
+    "UTF-8 past U+10FFFF (F4 90-BF) in byte escapes, refused 22021",
+    [
+      [0xf4, 0x90, 0x80, 0x80],
+      [0xf4, 0xbf, 0xbf, 0xbf],
+    ],
+  ],
+  [
+    "a lead byte past F4 in byte escapes, refused 22021",
+    [[0xf5, 0x80, 0x80, 0x80], [0xff], [0xf8, 0x88, 0x80, 0x80, 0x80]],
+  ],
+];
+/** Code points at the edges of each UTF-8 length and of pg_utf8_islegal's rows. */
+const BYTE_CODE_POINTS = [
+  0x41, 0x80, 0xe9, 0x7ff, 0x800, 0x20ac, 0xd7ff, 0xe000, 0x10000, 0x1f600, 0x10ffff,
 ];
 
 const ePiece: fc.Arbitrary<Piece> = fc.oneof(
@@ -68,7 +113,7 @@ const ePiece: fc.Arbitrary<Piece> = fc.oneof(
   {
     weight: 3,
     arbitrary: fc
-      .tuple(fc.constantFrom(0xe9, 0x20ac, 0x1f600, 0x41), fc.boolean())
+      .tuple(fc.constantFrom(...BYTE_CODE_POINTS), fc.boolean())
       .map(([code, useOctal]) =>
         useOctal
           ? ok(utf8(code).map(octal).join(""), "octal bytes forming UTF-8, accepted")
@@ -76,15 +121,17 @@ const ePiece: fc.Arbitrary<Piece> = fc.oneof(
       ),
   },
   {
-    weight: 1,
+    weight: 5,
     arbitrary: fc
-      .tuple(fc.constantFrom(...INVALID_BYTES), fc.boolean())
-      .map(([bytes, useOctal]) =>
-        bad(
-          bytes.map(useOctal ? octal : hex).join(""),
-          "byte escapes forming invalid UTF-8, refused 22021",
+      .tuple(
+        fc.oneof(
+          ...INVALID_BYTES.map(([fault, spellings]) =>
+            fc.constantFrom(...spellings).map((bytes) => [bytes, fault] as const),
+          ),
         ),
-      ),
+        fc.boolean(),
+      )
+      .map(([[bytes, fault], useOctal]) => bad(bytes.map(useOctal ? octal : hex).join(""), fault)),
   },
   {
     weight: 1,
@@ -98,7 +145,7 @@ const ePiece: fc.Arbitrary<Piece> = fc.oneof(
       .constantFrom("\\501", "\\541", "\\472", "\\777")
       .map((text) =>
         text === "\\777"
-          ? bad(text, "byte escapes forming invalid UTF-8, refused 22021")
+          ? bad(text, "a lead byte past F4 in byte escapes, refused 22021")
           : ok(text, "an octal escape past \\377, low byte kept"),
       ),
   },
@@ -284,17 +331,10 @@ const CONTEXTS: Record<
   },
 };
 
-// A fresh PGlite per seed: one instance answers 54001 after a few thousand statements.
+// A fresh PGlite and a fresh owner per seed: one PGlite answers 54001 after a few thousand
+// statements, and one seed's failure (a mutant's, while shrinking) must not fail the next seed.
 let pg: PGlite;
-let owner: Awaited<ReturnType<typeof publicOwner>>;
 let db: MinnowDatabaseClient;
-beforeAll(async () => {
-  owner = await publicOwner();
-  db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
-});
-afterAll(async () => {
-  await owner.close();
-});
 
 /** The rows, or the SQLSTATE; for 22021 the message too, which spells the offending bytes. */
 const failure = (code: string, message: string) => (code === "22021" ? `${code} ${message}` : code);
@@ -343,6 +383,8 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
   it(`decodes escape strings and parameters as PostgreSQL (seed ${String(seed)})`, async () => {
     const reach = createReach("next escape strings", NEXT_ESCAPE_STRING_REACH, { minimum: 3 });
     pg = new PGlite();
+    const owner = await publicOwner();
+    db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
     await fc.assert(
       fc.asyncProperty(history, async (drawn) => {
         reach.beginHistory();
@@ -398,5 +440,6 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
       { seed, numRuns: 400 },
     );
     await pg.close();
+    await owner.close();
     reach.assertReached();
   }, 600_000);
