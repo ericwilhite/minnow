@@ -40,6 +40,7 @@ import { coerce, ParameterTypes } from "./coerce.js";
 import { declaredColumnType, type FrontEndColumn } from "./columns.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { NUL } from "../../engine/minted-names.js";
+import { minimallyQuoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
 import {
   generatedValue,
@@ -794,11 +795,12 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         throw new PlanningError(`index "${statement.index}" does not exist`, "42704");
       }
       // PostgreSQL: a PRIMARY KEY or UNIQUE constraint's index goes only with its constraint,
-      // which has the index's name (2BP01, dependency.c).
+      // which has the index's name (2BP01, dependency.c). Its message quotes the index and the
+      // table as identifiers and names the constraint raw; its hint is left out.
       if (index.role === "primary" || index.role === "unique") {
         const owner = catalog.tables.find((table) => table.id === index.tableId);
         throw new PlanningError(
-          `cannot drop index ${index.name} because constraint ${index.name} on table ${owner?.name ?? ""} requires it`,
+          `cannot drop index ${minimallyQuoteSqlIdentifier(index.name)} because constraint ${index.name} on table ${minimallyQuoteSqlIdentifier(owner?.name ?? "")} requires it`,
           "2BP01",
         );
       }
