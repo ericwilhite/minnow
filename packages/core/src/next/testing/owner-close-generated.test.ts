@@ -817,7 +817,24 @@ async function run(
           ? 0
           : session;
       if (kind === "txCopy") void record("begin", c, 3, clientAt(c).begin(3, false));
-      void statement(c, sql, inSession, kind);
+      const running = statement(c, sql, inSession, kind);
+      if (
+        kind === "wide" &&
+        blocker === h0.blockers[0] &&
+        !blocker.held &&
+        c !== 2 &&
+        h0.fail === "before"
+      ) {
+        // With no preceding request or held read, a disconnect or drain is not needed to
+        // release the producer's window. Check its own terminal before either can rescue it.
+        const terminal = await ready(
+          running.then(() => "ok", codeOf),
+          "no answer",
+        );
+        expect(terminal, "a failed wide stream answers without teardown").toBe(
+          "MINNOW_WRITE_PATH_FAILED",
+        );
+      }
       // Queued behind it in its session: answers 25P02 if the statement failed.
       if (inSession !== 0) void statement(c, "SELECT 1", inSession, "after " + kind);
       // The read-write transaction ends, so it gives the writer turn back.
