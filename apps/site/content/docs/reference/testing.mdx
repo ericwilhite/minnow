@@ -158,8 +158,8 @@ for review runs them. One job runs the format, type, lint, build, API contract,
 SQLLogicTest, and heap-plateau checks. The unit suite runs under coverage in seven Vitest parts; a
 final job merges their results and coverage and enforces the coverage floors on the whole suite,
 exactly as `npm run test:coverage` does. The `Format, types, lint, build, unit tests` check requires
-all of them, and the `Unit tests on the oldest supported Node` check requires all four of that
-suite's parts on Node 22. The first of those also runs the full `npm run build` on Node 22.
+all of them, and the `Unit tests on the oldest supported Node` check requires every Node 22 shard.
+The first Node 22 shard also runs the full `npm run build`.
 
 The parts are balanced by measured duration, not by file count. Every test file runs in exactly one
 part, and each part starts its longest files first. `scripts/test-shards.ts` does this for Vitest's
