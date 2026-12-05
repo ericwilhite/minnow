@@ -1009,6 +1009,7 @@ async function run(
           await turns(1);
         await turns(32);
         const first = sent.get(writeText);
+        const sawCommit = queued && first !== undefined && doneDropped.has(first.seq);
         if (
           !queued &&
           write !== undefined &&
@@ -1043,6 +1044,20 @@ async function run(
         await turns(32);
         reread.release();
         lostAppend.release();
+        if (sawCommit && write?.lost === "queued") {
+          const replayed = await ready(
+            result.then(
+              (answer) => (answer as ClientResult).summary.replayed,
+              (error: unknown) =>
+                error instanceof Error && error.name === "CommittedWithoutResultError",
+            ),
+            false,
+          );
+          expect(replayed, "a queued resend replays the witnessed, unacknowledged commit").toBe(
+            true,
+          );
+          reach.reach("a queued retry replayed a witnessed unacknowledged commit");
+        }
         await turns(32);
         // Its import ends before the steps, so they meet no replacement of this phase's.
         if (importer !== null) {

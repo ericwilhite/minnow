@@ -11480,6 +11480,7 @@ export const OWNER_CLOSE_REACH = [
   "a write resent during an import found as its answer states",
   "a resend that acknowledged past its first send answered from the ledger",
   "a committed write resent queued behind its session found as its answer states",
+  "a queued retry replayed a witnessed unacknowledged commit",
 ] as const;
 
 export const NATIVE_WRITE_GROWTH_REACH = [
