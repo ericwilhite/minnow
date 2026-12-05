@@ -160,6 +160,7 @@ import {
 import { simpleScalarFunctions } from "./sql-functions.js";
 import {
   decodeUnicodeString,
+  quoteContinuation,
   EscapeStringError,
   isUnicodeEscapeCharacter,
   scanEscapeString,
@@ -16468,7 +16469,12 @@ function tokenize(sql: string): Token[] {
         else if (sql[index + 1] === "'") {
           raw += "'";
           index += 2;
-        } else break;
+        } else {
+          // A continued part's escapes are read as this one's.
+          const continued = quoteContinuation(sql, index + 1);
+          if (continued < 0) break;
+          index = continued + 1;
+        }
       }
       index += 1;
       push({ kind: "string", text: raw, unicode: true, start, end: index });
@@ -16539,6 +16545,12 @@ function tokenize(sql: string): Token[] {
           value += "'";
           index += 2;
         } else if (sql[index] === "'") {
+          // next/ joins constants continued across a newline, as PostgreSQL does; 0.x does not.
+          const continued = declaredTypesActive() ? quoteContinuation(sql, index + 1) : -1;
+          if (continued >= 0) {
+            index = continued + 1;
+            continue;
+          }
           index += 1;
           closed = true;
           break;
@@ -16717,6 +16729,7 @@ function decodeUnicodeStrings(tokens: readonly Token[]): Token[] {
       continue;
     }
     let escape = "\\";
+    let end = token.end;
     const clause = tokens[index + 1];
     if (
       clause?.kind === "identifier" &&
@@ -16739,13 +16752,14 @@ function decodeUnicodeStrings(tokens: readonly Token[]): Token[] {
           named.end - named.start,
         );
       escape = named.text;
+      end = named.end;
       skip = 2;
     }
     out.push({
       kind: "string",
       text: decodeUnicodeString(token.text, escape, token.start),
       start: token.start,
-      end: token.end,
+      end,
     });
   }
   return out;

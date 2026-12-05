@@ -35,6 +35,7 @@
  * at-least-once (outcomes.ts). Only commits are exactly-once.
  */
 import { MAX_OUTSTANDING_REQUESTS } from "../format/ledger.js";
+import { quoteContinuation } from "../../quote-continuation.js";
 import type { PreparedStatementKind, Request, TransactionState } from "./protocol.js";
 
 export class RequestSequencer {
@@ -163,6 +164,11 @@ function lex(sql: string): Token[] | null {
         const d = sql[i];
         if (d === "'" && sql[i + 1] === "'") i += 2;
         else if (d === "'") {
+          const continued = quoteContinuation(sql, i + 1);
+          if (continued >= 0) {
+            i = continued + 1;
+            continue;
+          }
           i++;
           break;
         } else if (d === "\\") i += 2;

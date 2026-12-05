@@ -15,6 +15,8 @@
  * runs when the literal is complete, as PostgreSQL's scanner does.
  */
 import { SqlCompileError } from "./errors.js";
+import { quoteContinuation } from "../quote-continuation.js";
+export { quoteContinuation } from "../quote-continuation.js";
 
 /** A malformed escape string: PostgreSQL's message, its SQLSTATE, and where it is. */
 export class EscapeStringError extends SqlCompileError {
@@ -136,13 +138,26 @@ export function scanEscapeString(
     else run.push(byte);
   };
   let index = quote + 1;
+  // The next quote and backslash, each kept until the scan passes it: a native search reads each
+  // character once for each, also when one of them is far off or absent (`''` after `''` with no
+  // backslash, or many continued parts).
+  let quoteAt = -1;
+  let backslashAt = -1;
   for (;;) {
-    const special = nextSpecial(sql, index);
+    if (quoteAt < index) quoteAt = indexOrEnd(sql, "'", index);
+    if (backslashAt < index) backslashAt = indexOrEnd(sql, "\\", index);
+    const special = Math.min(quoteAt, backslashAt);
     if (special > index) append(sql.slice(index, special));
     index = special;
     if (index >= sql.length) throw unterminated();
     if (sql.charCodeAt(index) === 39) {
-      if (sql.charCodeAt(index + 1) !== 39) break;
+      if (sql.charCodeAt(index + 1) !== 39) {
+        // A continued constant keeps this one's state: its escapes, and its bytes so far.
+        const continued = quoteContinuation(sql, index + 1);
+        if (continued < 0) break;
+        index = continued + 1;
+        continue;
+      }
       append("'");
       index += 2;
       continue;
@@ -209,11 +224,9 @@ export function scanEscapeString(
   );
 }
 
-/** The next quote or backslash at or after `index`, or the text's length. */
-function nextSpecial(sql: string, index: number): number {
-  const quote = sql.indexOf("'", index);
-  const backslash = sql.indexOf("\\", index);
-  const found = quote < 0 ? backslash : backslash < 0 ? quote : Math.min(quote, backslash);
+/** Where `character` next is at or after `index`, or the text's length. */
+function indexOrEnd(sql: string, character: string, index: number): number {
+  const found = sql.indexOf(character, index);
   return found < 0 ? sql.length : found;
 }
 

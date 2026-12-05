@@ -326,7 +326,11 @@ describe("published core tarball", () => {
       // bytes (+386 over main a1068192's 1,036,403), unpacked +1,615: the simulator option's
       // docs and code, minted-names (setNativeNames, the support-index kind) and query.js.
       // Raise packed once by 300; unpacked/isolation limits stay.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_036_800);
+      // #118 string constants continued across a newline under next/: at most 1,037,113 packed
+      // bytes (the head, +324 over main ea9ab8b6's 1,036,789), unpacked +1,001: the continuation
+      // scan in escape-strings.js and query.js, and the quote-continuation.js leaf the text
+      // classifiers share. Raise packed once by 400; unpacked/isolation limits stay.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_037_200);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");
