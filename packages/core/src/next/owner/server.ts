@@ -295,6 +295,9 @@ export class OwnerServer {
     await Promise.all(
       [...this.#draining].filter((other) => other !== connection).map((other) => other.drained()),
     );
+    // An import whose connection ended during that wait no longer holds the reservation: the
+    // live sessions now open may be a later client's, which are not this import's to retire.
+    signal.throwIfAborted();
     // Live sessions are outside ordinary request slots. Drain their native cleanup and
     // detach the old feed before import admission, path close or scratch reuse.
     await this.#engine.retireLive?.();

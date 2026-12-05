@@ -730,6 +730,156 @@ it("an import whose connection ended does not wait for a later import admitted m
   }
 });
 
+// The ended import's request outlived its connection: it waited for a disconnected reader's
+// cleanup, and woke after its reservation was released and a new client subscribed. It must not
+// retire that client's live feed (`OwnerServer.reserveReplacement`: retirement belongs to the
+// import that holds the reservation).
+it("an import whose connection ended retires no later client's live subscription", async () => {
+  let publish = (): void => undefined;
+  const flushes = new Promise<void>((resolve) => {
+    publish = resolve;
+  });
+  const h = new Harness("strict", "memory", 1, undefined, { beforeFlushPublish: () => flushes });
+  Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  let waiting = false;
+  const imports: Array<{ waiting: boolean; holdings: Record<string, number> }> = [];
+  const snapshots: OwnerSnapshotOperations = {
+    governor: h.governor,
+    exportMinimumBytes: 0,
+    async export(sink) {
+      await sink.write(new Uint8Array(16));
+    },
+    importGrants: [],
+    async import(source) {
+      imports.push({ waiting, holdings: queryHoldings() });
+      for await (const chunk of source) void chunk;
+    },
+  };
+  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test", snapshots });
+  const reader = new ProtocolClient(),
+    importer = new ProtocolClient(),
+    second = new ProtocolClient();
+  const a = new MessageChannel(),
+    b = new MessageChannel(),
+    c = new MessageChannel();
+  server.accept(a.port1);
+  server.accept(b.port1);
+  await reader.connect(a.port2);
+  await importer.connect(b.port2);
+  const admin = (
+    client: ProtocolClient,
+    op:
+      | "snapshotExportOpen"
+      | "snapshotExportRead"
+      | "snapshotExportClose"
+      | "snapshotImportOpen"
+      | "snapshotImportAbort",
+    args: string[] = [],
+  ) => {
+    const sent = client.send({ t: "admin", op, args }).promise;
+    sent.catch(() => undefined);
+    return sent;
+  };
+  let hold: Hold | null = null,
+    usedAtClose: number | null = null;
+  let startClose = (): void => undefined;
+  const closing = new Promise<void>((resolve) => {
+    startClose = resolve;
+  });
+  const close = (async () => {
+    await closing;
+    for (const client of [reader, importer, second]) client.close();
+    const stop = server.quiesce("closing");
+    await stop.drained;
+    stop.finish();
+    for (const port of [a.port1, a.port2, b.port1, b.port2, c.port1, c.port2]) port.close();
+    await engine.close();
+    await h.close();
+    usedAtClose = h.governor.usedBytes;
+  })();
+  void close.catch(() => undefined);
+  try {
+    await reader.query("CREATE TABLE t (k int, v text)");
+    const table = h.path.catalog.tables.find((def) => def.name === "t");
+    if (table === undefined) throw new Error("table t missing");
+    for (const [k, v] of [
+      [1, "x".repeat(1 << 20)],
+      [2, "y"],
+    ] as const)
+      await autocommit(h.path, (statement) =>
+        statement.table(table.id).insert(batch(ints([k]), texts([v])), null),
+      );
+    await reader.begin(1, true);
+    await reader.query("SELECT k FROM t", [], { session: 1 });
+    publish();
+    await h.path.quiesce();
+    // The importer exports first (as exportSnapshot does), on the connection it then imports on.
+    const { value: exported } = await admin(importer, "snapshotExportOpen");
+    if (typeof exported !== "string") throw new TypeError("An export handle is a string");
+    while ((await admin(importer, "snapshotExportRead", [exported])).value !== null);
+    await admin(importer, "snapshotExportClose", [exported]);
+    hold = holdStream();
+    const query = reader.query(SELECT, [], { session: 1 });
+    query.catch(() => undefined);
+    expect(await reachedBefore(hold, query), "the hold was reached before the query ended").toBe(
+      true,
+    );
+    // The old query's request has ended; only its disconnected reader's cleanup remains.
+    reader.close();
+    await turns(64);
+    expect(server.inFlight.size).toBe(0);
+    waiting = true;
+    void admin(importer, "snapshotImportOpen");
+    await turns(64);
+    expect(server.inFlight.size, "the import waits for the dropped reader's cleanup").toBe(1);
+    importer.close();
+    await turns(32);
+    server.accept(c.port1);
+    expect(await answer(second.connect(c.port2)), "the second client connected").toBe("ok");
+    const deliveries: number[] = [];
+    const sub = second.subscribeLive("SELECT count(*) FROM t", [], {
+      onResult(result) {
+        deliveries.push(Number(result.rows()[0]?.[0]));
+      },
+      onError(error) {
+        throw error;
+      },
+    });
+    for (let i = 0; i < 1024 && deliveries.length === 0; i++) await turns(1);
+    expect(deliveries, "the new client's first live result").toEqual([2]);
+    waiting = false;
+    hold.release();
+    hold = null;
+    // The old import wakes now, with its connection ended.
+    for (let i = 0; i < 1024 && server.inFlight.size !== 0; i++) await turns(1);
+    expect(server.inFlight.size, "the ended import's request settled").toBe(0);
+    expect(imports, "no import was admitted").toEqual([]);
+    await second.query("INSERT INTO t VALUES (3, 'z')");
+    expect(Number((await second.query("SELECT count(*) FROM t")).rows()[0]?.[0])).toBe(3);
+    for (let i = 0; i < 1024 && deliveries.length < 2; i++) await turns(1);
+    sub.close();
+    expect(deliveries, "the new client's live subscription survives the ended import").toEqual([
+      2, 3,
+    ]);
+    startClose();
+    expect(await within(close, CLOSE_DEADLINE_MS), "the owner's close resolved").toBe(true);
+    expect(usedAtClose, "held once the owner closed").toBe(0);
+  } finally {
+    hold?.release();
+    vi.restoreAllMocks();
+    startClose();
+    await within(close, CLOSE_DEADLINE_MS);
+  }
+});
+
 // A failed result aborts its transaction also when its run had already finished: a query that
 // read its rows from the memtable, synchronously, before its first frame's durability wait.
 it("a query that finished before its result failed aborts its transaction", async () => {
