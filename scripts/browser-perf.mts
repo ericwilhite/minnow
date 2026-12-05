@@ -311,6 +311,18 @@ function judge(
     }
     const minnowOutcome = outcome(minnow) ?? { ok: false };
     const referenceOutcome = outcome(reference);
+    const cap = reference?.config?.memoryLimitBytes;
+    const capDisplay = reference?.config?.memory_limit;
+    const refusal = reference?.failure;
+    const exceededCap =
+      ref.engine === "duckdb" &&
+      analytics?.budget !== undefined &&
+      typeof cap === "number" &&
+      typeof capDisplay === "string" &&
+      refusal?.class === "out-of-memory" &&
+      (refusal.stage === "cold" || refusal.stage === "warm") &&
+      refusal.message.startsWith("Out of Memory Error: ") &&
+      refusal.message.includes(`/${capDisplay} used)`);
     const observation: CellObservation = {
       cell,
       workload: browserWorkload(cell, minnowVariant),
@@ -320,8 +332,13 @@ function judge(
         ...minnowOutcome,
         ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
         ...(check === undefined ? {} : { check }),
+        ...(exceededCap && {
+          hasAnswer:
+            minnowVariant === "legacy" ? minnow.hash !== undefined : checkedSamples(minnow),
+        }),
       },
       ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
+      ...(exceededCap && { referenceExceededCapBytes: cap }),
     };
     let verdicts = update
       ? []

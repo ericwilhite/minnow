@@ -190,8 +190,12 @@ export interface CellObservation {
     readonly reopenFailed?: boolean;
     /** Minnow's result against the reference engine's. */
     readonly check?: ResultCheck;
+    /** A captured result exists even if no competitor result exists to compare to it. */
+    readonly hasAnswer?: boolean;
   };
   readonly referenceOutcome?: EngineOutcome;
+  /** DuckDB reported exhaustion at the cap verified when the query connection opened. */
+  readonly referenceExceededCapBytes?: number;
 }
 
 export type VerdictKind =
@@ -206,6 +210,7 @@ export type VerdictKind =
   | "changed-workload"
   | "newly-completing"
   | "failure-changed"
+  | "reference-exceeded-cap"
   | "missing-evidence";
 
 export interface Verdict {
@@ -253,13 +258,10 @@ export function thresholdFor(
 
 const significant = (value: number): number => Number(value.toPrecision(3));
 
-function missingEvidence({
-  cell,
-  minnow,
-  referenceOutcome,
-  reference,
-  requireAnswer,
-}: CellObservation): string | undefined {
+function missingEvidence(
+  { cell, minnow, referenceOutcome, reference, requireAnswer }: CellObservation,
+  referenceCapRefusalAllowed = false,
+): string | undefined {
   if (
     minnow.failureStage === "transport" ||
     (cell.startsWith("point/") &&
@@ -273,13 +275,22 @@ function missingEvidence({
     return `Minnow did not complete the required ${minnow.failureStage} step`;
   if (requireAnswer === true && !minnow.ok)
     return `Minnow did not supply a worker answer (${minnow.failure ?? "unknown failure"})`;
-  if (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined)
+  if (
+    !referenceCapRefusalAllowed &&
+    (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined)
+  )
     return `${reference} did not supply a reference measurement`;
   if (
     minnow.ok &&
-    (minnow.timing === undefined || (!cell.startsWith("point/") && minnow.check === undefined))
+    (minnow.timing === undefined ||
+      (!cell.startsWith("point/") &&
+        (referenceCapRefusalAllowed ? minnow.hasAnswer !== true : minnow.check === undefined)))
   )
-    return "Minnow did not supply a result-verified measurement";
+    return referenceCapRefusalAllowed
+      ? "Minnow did not supply its own required result and timings"
+      : "Minnow did not supply a result-verified measurement";
+  if (referenceCapRefusalAllowed && !minnow.ok && minnow.failure === undefined)
+    return "Minnow did not supply a query outcome";
   return undefined;
 }
 
@@ -338,9 +349,17 @@ export function evaluate(
       true,
     );
   }
-  const missing = missingEvidence(observation);
+  const cap = observation.referenceExceededCapBytes;
+  if (cap !== undefined) {
+    add(
+      "reference-exceeded-cap",
+      `DuckDB exceeded its verified ${String(cap)}-byte cap; no reference timing`,
+      baseline?.threshold !== undefined,
+    );
+  }
+  const missing = missingEvidence(observation, cap !== undefined);
   if (missing !== undefined) add("missing-evidence", missing, true);
-  if (verdicts.length > 0) return verdicts;
+  if (verdicts.some((verdict) => verdict.fatal)) return verdicts;
   if (baseline === undefined) {
     add(
       "uncalibrated",

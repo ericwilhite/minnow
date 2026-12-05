@@ -340,9 +340,16 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       "SELECT CAST(current_setting('threads') AS INTEGER) AS threads, current_setting('memory_limit') AS memory_limit, version() AS version",
     )
   ).toArray()[0] as { toJSON(): Record<string, unknown> } | undefined;
-  if (MINNOW_VARIANT !== "legacy" && request.duckdbMemoryLimitBytes !== undefined) {
+  // Preserve the calibrated decimal cap for the frozen 0.x lane.
+  const memoryLimitBytes =
+    request.duckdbMemoryLimitBytes === undefined
+      ? undefined
+      : legacyTiming
+        ? Math.round(request.duckdbMemoryLimitBytes / 1048576) * 1_000_000
+        : request.duckdbMemoryLimitBytes;
+  if (memoryLimitBytes !== undefined) {
     const actual = settings?.toJSON().memory_limit;
-    if (actual !== `${(request.duckdbMemoryLimitBytes / 2 ** 20).toFixed(1)} MiB`)
+    if (actual !== `${(memoryLimitBytes / 2 ** 20).toFixed(1)} MiB`)
       throw new Error(`Unexpected DuckDB memory_limit: ${String(actual)}`);
   }
   const view = (result: arrow.Table | arrow.RecordBatch, timedLegacy = false): ResultView => {
@@ -387,6 +394,7 @@ async function openDuckdb(request: OpenRequest): Promise<Engine> {
       path: `opfs://${file}`,
       fileBytes: await opfsFileBytes(file),
       ...(settings?.toJSON() ?? {}),
+      ...(memoryLimitBytes === undefined ? {} : { memoryLimitBytes }),
     },
     async exec(sql) {
       await connection.query(sql);

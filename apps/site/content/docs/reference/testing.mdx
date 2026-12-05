@@ -1575,6 +1575,10 @@ npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 r
   256 MiB cap. W5M and S5 (5M rows) are not in the local default. The scheduled rebuild
   currently uses only the smaller S01 and W50K datasets.
 
+In the frozen 0.x lane, the DuckDB cells labeled `@64MiB` and `@256MiB` run at 64,000,000
+and 256,000,000 bytes, as calibrated. The `next` lanes use exact MiB (67,108,864 and
+268,435,456 bytes). The lane checks DuckDB's reported setting and records the cap with the result.
+
 Rebuild analytics check the actual worker reply for the cold run and every warm run. The timed
 DuckDB connection keeps its exact value encodings and sets spill caps in bytes. An untimed replay cannot
 replace a missing reply. The requested number of positive, finite timings must all have checked
@@ -1999,6 +2003,10 @@ options today, and the baseline says so. The lane fails when:
 - a ratio's whole sampled range (Minnow's fastest run against the reference's slowest) is past
   its threshold, and is again in a fresh browser;
 - a cell has no baseline entry on this profile.
+
+A DuckDB query that exceeds its verified cap is reported as `reference-exceeded-cap`, with no
+comparison ratio. This does not count as a Minnow failure, but a missing Minnow result still
+fails the lane. A cell with a calibrated ratio threshold still requires a reference timing.
 
 A cell that starts completing, or fails differently, is reported as a note. Thresholds pin the
 current ratio with 1.5× to 3× headroom, sized from the spread of both engines' samples. The same

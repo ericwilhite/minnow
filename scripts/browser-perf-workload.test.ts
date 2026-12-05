@@ -232,3 +232,37 @@ it("does not judge or calibrate an unexecuted or unverified analytics cell", () 
       .toContainEqual(expect.objectContaining({ kind: "missing-evidence", fatal: true }));
   }
 });
+
+it("reports DuckDB cap exhaustion without excusing missing Minnow evidence or a calibrated ratio", () => {
+  const cell = "W1M/spill_sort_wide_text@256MiB";
+  const workload = browserWorkload(cell);
+  const reference = "duckdb" as const;
+  const baseline = { workload, reference, status: "completes" as const };
+  const timing = { median: 10, best: 9, worst: 11, p95: 11, count: 5 };
+  const observation = {
+    cell,
+    workload,
+    reference,
+    minnow: { ok: true, timing, hasAnswer: true },
+    referenceExceededCapBytes: 256_000_000,
+  };
+  expect(evaluate(observation, baseline)).toEqual([
+    expect.objectContaining({ kind: "reference-exceeded-cap", fatal: false, confirmable: false }),
+  ]);
+  expect(() => calibrate(observation)).toThrow("missing evidence");
+  expect(evaluate(observation, { ...baseline, ratio: 2, threshold: 3 })).toContainEqual(
+    expect.objectContaining({ kind: "reference-exceeded-cap", fatal: true }),
+  );
+  for (const minnow of [
+    { ok: true, timing },
+    { ok: true, hasAnswer: true },
+    { ok: false, failure: "error" as const, failureStage: "transport" },
+  ]) {
+    expect(evaluate({ ...observation, minnow }, baseline)).toContainEqual(
+      expect.objectContaining({ kind: "missing-evidence", fatal: true }),
+    );
+  }
+  expect(
+    evaluate({ ...observation, minnow: { ok: false, failure: "timeout" } }, baseline),
+  ).toContainEqual(expect.objectContaining({ kind: "newly-failing", confirmable: true }));
+});

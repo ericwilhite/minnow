@@ -616,6 +616,7 @@ async function referenceAnalyticsCell(
     at: now(),
   };
   let rssAfterOpenMB: number | null = null;
+  let config: CellRecord["config"];
   const fail = (failure: FailureRecord): CellRecord => ({
     ...base,
     ok: false,
@@ -623,10 +624,12 @@ async function referenceAnalyticsCell(
     rssAfterOpenMB,
     peakRssMB: p.peak(),
     cpuMs: null,
+    ...(config === undefined ? {} : { config }),
   });
   try {
     const opened = await attempt(() => page.call("open", openFor(engine, cell), 600_000), "open");
     if (!opened.ok) return fail(opened.failure);
+    config = opened.value.config;
     rssAfterOpenMB = p.rss();
     const sql = sqlFor(cell.query, engine, principalRows(cell.dataset));
     const stream = cell.query.kind === "export";
@@ -659,7 +662,7 @@ async function referenceAnalyticsCell(
         return fail(invalidSamples(1, stage));
       const metadata = await attempt(
         () => page.call("describeMeasuredSample", undefined, ctx.timeoutMs + 60_000),
-        stage,
+        "verify",
       );
       if (!metadata.ok) return fail(metadata.failure);
       const chunks = async function* () {
