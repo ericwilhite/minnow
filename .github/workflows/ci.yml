@@ -394,10 +394,9 @@ jobs:
     name: Unit tests on the oldest supported Node (${{ matrix.shard }})
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
-    # The whole unit suite without coverage, in four parts balanced by measured file duration
-    # (scripts/test-shards.ts). Node 22 runs the fake-indexeddb simulator seeds about twice as
-    # slowly as 24 (40-76 s each); with three hash-count shards, two took ~25 of their 30 minutes
-    # and one overran on 2026-11-11.
+    # The whole unit suite without coverage, balanced by measured file duration
+    # (scripts/test-shards.ts). Four parts approached the 30-minute cap; five leave room for
+    # slow Node 22 runs without raising the timeout.
     timeout-minutes: 30
     # The first part also runs the full `npm run build` on Node 22; the rest only build what the
     # tests import. Every part gives the first one the same head start in its assignment, so the
@@ -408,11 +407,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: 1/4
+          - shard: 1/5
             build: true
-          - shard: 2/4
-          - shard: 3/4
-          - shard: 4/4
+          - shard: 2/5
+          - shard: 3/5
+          - shard: 4/5
+          - shard: 5/5
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/install
