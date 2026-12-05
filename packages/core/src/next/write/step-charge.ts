@@ -814,6 +814,152 @@ export function liveStepBound(
 }
 
 /**
+ * What `coarseLiveBound` reads of a replayed table, built once per table and catalog (write/engine.ts
+ * `#replayStepTables`): its per-column and per-index sizes, so a step reads only its input's
+ * offsets, the live chunks' arenas and the live deltas.
+ */
+export interface CoarseTable {
+  /** The stored columns' schema version (`intoLiveChunks`). */
+  readonly schemaVersion: number;
+  /** The most every stored column's chunk may allocate outside its arena (`ColumnChunk.lazyBytes`
+   * at its most). An int64 column's 8 bytes a row are also the one widening a step may hold
+   * (`WIDEN_BYTES`), and its NULL bitmap the input's (`int64Lazy`). */
+  readonly lazy: number;
+  /** The step's fixed bytes beside its rows: the key batch's first buffers and the column list
+   * (`replayEntryBytes`). */
+  readonly fixed: number;
+  /** Stored column positions whose chunks have an arena (varlen layout). */
+  readonly arenas: Int32Array;
+  /** Each valid index's id, its key bytes per row beside varlen values (marker and width,
+   * `keyValueBytes`), and its varlen key columns' positions in the indexed vectors
+   * (`keyColumns[keyStart[i]]` … `keyColumns[keyStart[i + 1] - 1]`). */
+  readonly indexIds: Int32Array;
+  readonly keyRow: Float64Array;
+  readonly keyStart: Int32Array;
+  readonly keyColumns: Int32Array;
+}
+
+/** `CoarseTable` for a step table whose key vectors are `indexed[position(columnId)]` (the current
+ * catalog's columns) and whose stored columns are `t.def.columns`. */
+export function coarseTable(
+  t: StepTable,
+  keyColumn: (columnId: number) => { readonly position: number; readonly type: PhysicalType },
+): CoarseTable {
+  const n = MEMORY_CHUNK_ROWS;
+  let lazy = 0;
+  const arenas: number[] = [];
+  for (let c = 0; c < t.def.columns.length; c++) {
+    const layout = layoutOf(need(t.def.columns[c]).type);
+    // A NULL bitmap (the chunk's, or an int64 input's), the safe array's widening and a decimal's.
+    lazy += n / 8;
+    if (layout === "int64" || layout === "decimal" || layout === "interval") lazy += n * 8;
+    if (layout === "decimal") lazy += n * 16 + n;
+    if (layout === "varlen") arenas.push(c);
+  }
+  const ids: number[] = [],
+    rows: number[] = [],
+    starts: number[] = [0],
+    keys: number[] = [];
+  for (let i = 0; i < t.def.indexes.length; i++) {
+    const index = need(t.def.indexes[i]);
+    if (t.invalid(index.id)) continue;
+    let row = 0;
+    for (let k = 0; k < index.columnIds.length; k++) {
+      const key = keyColumn(need(index.columnIds[k]));
+      row += 1 + keyValueBytes(key.type);
+      if (layoutOf(key.type) === "varlen") keys.push(key.position);
+    }
+    ids.push(index.id);
+    rows.push(row);
+    starts.push(keys.length);
+  }
+  return {
+    schemaVersion: t.def.schemaVersion,
+    lazy,
+    fixed: KEY_BATCH_BYTES + 64 + 8 * t.def.columns.length,
+    arenas: Int32Array.from(arenas),
+    indexIds: Int32Array.from(ids),
+    keyRow: Float64Array.from(rows),
+    keyStart: Int32Array.from(starts),
+    keyColumns: Int32Array.from(keys),
+  };
+}
+
+/** A flat varlen vector's bytes for rows `from` … `from + count - 1`, from its offsets; -1 for any
+ * other form, which `coarseLiveBound` does not price. */
+function flatVarlenBytes(vector: Vector | undefined, from: number, count: number): number {
+  if (vector?.form !== "flat" || vector.data.layout !== "varlen") return -1;
+  const offsets = vector.data.offsets;
+  return (offsets[from + count] ?? 0) - (offsets[from] ?? 0);
+}
+
+/**
+ * A replayed step's coarse bound (#70 round 16): an upper bound of `liveStepBound` for a step of
+ * the rows `from` … `from + count - 1` that lands in `live`'s last chunks (`intoLiveChunks`), in
+ * time constant in its rows and with no allocation. Infinity for any other step, or input it does
+ * not price (a varlen column that is not a flat vector, a key batch past its target): those take
+ * `liveStepBound` and the general charge. Write/engine.ts `#replayRows` runs a step at once when
+ * this fits the row account's free credit, and computes the precise bound only when it does not;
+ * test builds check it is at least `liveStepBound` on every step that takes it.
+ *
+ * Term by term against `liveStepBound` (each at least its counterpart):
+ * - lazy arrays: every column's most (`CoarseTable.lazy`), not its chunk's state;
+ * - arena growth: 3 × the bytes an arena wants once it must grow (`growth`: it doubles from its
+ *   length to under twice what it wants, the replaced half beside it), not each value's arrival;
+ * - key delta growth, leaves and the key batch's writer: as `liveStepBound` computes them, from the
+ *   same key bytes (each index's per-row bytes and twice its varlen input);
+ * - the key batch's first buffers, the offsets and the column list: as `replayEntryBytes`.
+ */
+export function coarseLiveBound(
+  c: CoarseTable,
+  live: Memtable,
+  columns: readonly Vector[],
+  indexed: readonly Vector[],
+  from: number,
+  count: number,
+): number {
+  if (
+    live.state !== "live" ||
+    live.schemaVersion !== c.schemaVersion ||
+    live.full ||
+    live.rowCount === 0 ||
+    live.capacity < count ||
+    Math.floor((live.rowCount + count - 1) / MEMORY_CHUNK_ROWS) >= (live.chunks[0]?.length ?? 0)
+  )
+    return Infinity;
+  let bytes = c.lazy + c.fixed + 4 * (count + 1);
+  const arenas = c.arenas;
+  for (let a = 0; a < arenas.length; a++) {
+    const position = arenas[a] ?? 0;
+    const chunk = live.chunks[position]?.at(-1);
+    const arena = chunk?.arena;
+    if (chunk === undefined || arena == null) continue;
+    const input = flatVarlenBytes(columns[position], from, count);
+    if (input < 0) return Infinity;
+    const wanted = (chunk.offsets?.[chunk.length] ?? 0) + input;
+    if (wanted > arena.length) bytes += 3 * wanted;
+  }
+  let batch = 0;
+  const ids = c.indexIds,
+    starts = c.keyStart,
+    keyColumns = c.keyColumns;
+  for (let i = 0; i < ids.length; i++) {
+    let keys = count * (c.keyRow[i] ?? 0);
+    for (let k = starts[i] ?? 0; k < (starts[i + 1] ?? 0); k++) {
+      const input = flatVarlenBytes(indexed[keyColumns[k] ?? 0], from, count);
+      if (input < 0) return Infinity;
+      keys += 2 * input;
+    }
+    if (keys > BATCH_TARGET_BYTES) return Infinity;
+    if (keys > batch) batch = keys;
+    const delta = live.deltas.get(ids[i] ?? 0);
+    if (delta !== undefined) bytes += delta.appendBytes(count, count, keys);
+    bytes += leafBytes(count, delta?.entryCount ?? 0);
+  }
+  return bytes + keyWriterBytes(batch, batch);
+}
+
+/**
  * The most a key batch's writer holds beyond its first 4 KiB (`KEY_BATCH_BYTES`) while it
  * encodes `keyBytes` of keys of at most `largestKey` bytes each (keys/key-encoding.ts
  * `KeyWriter.#ensure`). The buffer doubles from 4 KiB, a resize holding the replaced buffer beside

@@ -256,9 +256,13 @@ import {
   memtableTakes,
   replayEntryBytes,
   liveStepBound,
+  coarseLiveBound,
+  coarseTable,
+  type CoarseTable,
   stagedGroupBytes,
   stepCharge,
   tombstoneBytes,
+  type RowPlan,
   type StepTable,
 } from "./step-charge.js";
 import { IDLE_FLUSH_MS, LogAppender, type LogPosition } from "./log.js";
@@ -381,9 +385,11 @@ const CHEAP_BOUND_FACTOR = 2;
 
 /** A replay step's cheap bound was outside its exact charge's range (test builds only). */
 export class ReplayBoundError extends Error {
-  constructor(bound: number, exact: number) {
+  constructor(bound: number, exact: number, precise?: number | null) {
     super(
-      `A replay step's cheap bound (${String(bound)} B) is outside its exact charge's range (${String(exact)} B)`,
+      precise === undefined
+        ? `A replay step's cheap bound (${String(bound)} B) is outside its exact charge's range (${String(exact)} B)`
+        : `A replay step's coarse bound (${String(bound)} B) is below its live bound (${String(precise)} B) or that below its exact charge (${String(exact)} B)`,
     );
     this.name = "ReplayBoundError";
   }
@@ -419,6 +425,8 @@ interface ReplayStepTables {
   readonly fresh: StepTable;
   readonly boundStep: StepTable;
   readonly boundFresh: StepTable;
+  /** What a step's coarse bound reads of the table (`coarseLiveBound`). */
+  readonly coarse: CoarseTable;
 }
 
 interface TableState {
@@ -689,6 +697,15 @@ export const REPLAY_ACTIVITY = {
   /** Set by the allocation oracle: a bound step also computes its exact charge (`exact`). */
   observing: false,
   exact: 0,
+  /** Insert steps that ran at once on their coarse bound (`coarseLiveBound`, `#replayRows`). */
+  coarse: 0,
+  /** A step admitted on its coarse bound is running (tests read it from other work: it must
+   * never be seen, as the step never yields). */
+  coarseHeld: false,
+  /** Tests: the precise-bound engine, with no coarse path (the equivalence it keeps). */
+  precise: false,
+  /** Tests: called as each replayed insert step begins, before it is admitted. */
+  step: null as (() => void) | null,
   /** Set by the heap oracle: called as a logged commit's body is decoded, its encoded copy
    * dropped (#70 round 10 review: the decoder's working set was sampled only at the next step). */
   decoded: null as (() => void) | null,
@@ -2516,7 +2533,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
                   ? missingVector(column, inserts.rowCount)
                   : need(columns[position]);
               });
-        const { step, fresh, boundStep, boundFresh } = this.#replayStepTables(
+        const { step, fresh, boundStep, boundFresh, coarse } = this.#replayStepTables(
           def,
           state,
           physicalDef,
@@ -2525,12 +2542,77 @@ export class WritePathImpl implements WritePath, EngineHooks {
         let done = 0;
         while (done < inserts.rowCount) {
           const count = Math.min(MEMORY_CHUNK_ROWS, inserts.rowCount - done);
-          const plan = { rows: null, from: done, count };
+          REPLAY_ACTIVITY.step?.();
           // A step past a gap in row ids (a rolled-back staging's) opens a new memtable there
           // (`#liveAt`) instead of growing the live one: admit whichever it may do.
           const live = state.view.memtables.at(-1);
           const continues =
             live?.state === "live" && live.firstRowId + live.rowCount === inserts.firstRowId + done;
+          // The coarse fast path (#70 round 16): a step into the live memtable's last chunks whose
+          // coarse bound (`coarseLiveBound`: constant time in its rows, no allocation) fits the row
+          // account's free credit, with the state pin still prepaid, runs at once. The precise
+          // bound is at most the coarse one, so the precise path would run it at once too, from
+          // the same free credit and with no growth or wait, whatever waits in the governor
+          // (`#replayStepBounded`'s fast path asks no queue): admission order and waits are the
+          // precise engine's. It allocates exactly what that path does; only the bound differs.
+          // It must not yield while it runs on the coarse amount: no other work may see it. It
+          // cannot today: `#replayInsertStep` returns its count synchronously (its type), as do
+          // `liveMemtable`, `#liveAt` and `#putEntries`. A step that may yield takes the precise
+          // path instead.
+          if (continues && this.#replayPinKept && !REPLAY_ACTIVITY.precise) {
+            const grant = this.#grant;
+            const bound = coarseLiveBound(coarse, live, columns, indexed, done, count);
+            if (bound <= grant.held - grant.allocated - grant.loaned) {
+              this.#recoverySignal?.throwIfAborted();
+              REPLAY_ACTIVITY.coarse++;
+              let observed: (() => void) | null = null;
+              if (REPLAY_ACTIVITY.observing || VERIFY_CACHED_BYTES) {
+                const plan = { rows: null, from: done, count };
+                const precise = liveStepBound(boundStep, columns, plan);
+                const exact =
+                  stepCharge(step, columns, plan) + replayEntryBytes(step, columns, plan);
+                if (VERIFY_CACHED_BYTES) {
+                  REPLAY_ACTIVITY.boundChecks++;
+                  if (precise === null || bound < precise || precise < exact)
+                    throw new ReplayBoundError(bound, exact, precise);
+                }
+                REPLAY_ACTIVITY.bounded = true;
+                REPLAY_ACTIVITY.considered = true;
+                REPLAY_ACTIVITY.exact = exact;
+                // The allocation oracle sees what the precise engine admits the step for (its live
+                // bound, or its exact charge where keys make them differ): the coarse amount is
+                // never held or charged, only compared with the free credit.
+                if (REPLAY_ACTIVITY.observing)
+                  observed = this.#credits.holdRowsWhileWaiting(
+                    precise === null ||
+                      this.#keyedStep(precise, boundStep, columns, plan, live, continues)
+                      ? exact
+                      : precise,
+                  );
+              }
+              REPLAY_ACTIVITY.coarseHeld = true;
+              try {
+                done += this.#replayInsertStep(
+                  state,
+                  effect,
+                  physicalDef,
+                  def,
+                  columns,
+                  indexed,
+                  done,
+                  count,
+                  lsn,
+                );
+              } finally {
+                REPLAY_ACTIVITY.coarseHeld = false;
+                REPLAY_ACTIVITY.bounded = false;
+                REPLAY_ACTIVITY.considered = false;
+                observed?.();
+              }
+              continue;
+            }
+          }
+          const plan = { rows: null, from: done, count };
           const charge = (table: StepTable, opening: StepTable) =>
             Math.max(
               stepCharge(table, columns, plan),
@@ -2551,16 +2633,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               `A replay step's live bound (${String(fused)} B) differs from its charge (${String(charge(boundStep, boundFresh))} B)`,
             );
           const cheap = fused ?? charge(boundStep, boundFresh);
-          let keyed = false;
-          if (cheap > CHEAP_BOUND_BYTES) {
-            const keys = keyBytesBound(boundStep, columns, plan, CHEAP_BOUND_BYTES);
-            // The bound's delta growth is at most a doubling of the deltas there are and twice
-            // the step's key bytes: small deltas and keys skip computing it (wide rows' steps).
-            keyed =
-              keys > KEYED_BOUND_BYTES ||
-              (2 * (continues ? deltaBytes(live) : 0) + 2 * keys > KEYED_BOUND_BYTES &&
-                deltaGrowth(boundStep, columns, plan) > KEYED_BOUND_BYTES);
-          }
+          const keyed = this.#keyedStep(cheap, boundStep, columns, plan, live, continues);
           // Awaited only when it waits: a step that fits runs at once (#70: an await a step was a
           // turn a commit).
           const stepped = this.#replayStepBounded(
@@ -2722,6 +2795,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
+  /** Whether a replayed insert step whose cheap bound is `cheap` is admitted for its exact charge
+   * instead (`#replayRows`): past `CHEAP_BOUND_BYTES`, when its keys or the key delta growth they
+   * may bound exceed `KEYED_BOUND_BYTES`. */
+  #keyedStep(
+    cheap: number,
+    boundStep: StepTable,
+    columns: readonly Vector[],
+    plan: RowPlan,
+    live: Memtable | undefined,
+    continues: boolean,
+  ): boolean {
+    if (cheap <= CHEAP_BOUND_BYTES) return false;
+    const keys = keyBytesBound(boundStep, columns, plan, CHEAP_BOUND_BYTES);
+    // The bound's delta growth is at most a doubling of the deltas there are and twice the step's
+    // key bytes: small deltas and keys skip computing it (wide rows' steps).
+    return (
+      keys > KEYED_BOUND_BYTES ||
+      (2 * (continues ? deltaBytes(live) : 0) + 2 * keys > KEYED_BOUND_BYTES &&
+        deltaGrowth(boundStep, columns, plan) > KEYED_BOUND_BYTES)
+    );
+  }
+
   /** The tables a replayed insert's steps are charged by (`#replayRows`), built once per table,
    * catalog and stored columns while replay runs: building them, and finding each key column and
    * invalid index by a search, for every commit was about a twentieth of a replay of small commits
@@ -2759,6 +2854,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
         key: (_, columnId) => need(keys.indexed[positions.get(columnId) ?? -1]),
       };
       const fresh: StepTable = { ...step, live: () => undefined };
+      const coarse = coarseTable(step, (columnId) => {
+        const position = positions.get(columnId) ?? -1;
+        return { position, type: need(def.columns[position]).type };
+      });
       tables = {
         def,
         catalog,
@@ -2769,6 +2868,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         fresh,
         boundStep: { ...step, bound: true },
         boundFresh: { ...fresh, bound: true },
+        coarse,
       };
       this.#replaySteps.set(def.id, tables);
     }

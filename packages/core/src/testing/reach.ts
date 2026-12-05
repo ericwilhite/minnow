@@ -14821,3 +14821,28 @@ export const REPLAY_ADMISSION_REACH = [
   "nullable bigint columns tail",
   "a thousand bigint columns",
 ] as const;
+
+/** #70 round 16: the replay step shapes the coarse bound (write/step-charge.ts `coarseLiveBound`)
+ * is checked over (write/step-charge-coarse.test.ts). */
+export const REPLAY_COARSE_BOUND_REACH = [
+  "coarse priced",
+  "coarse not priced",
+  "not into live chunks",
+  "arena grows",
+  "key delta resizes",
+  "int64 widening input",
+  "null input",
+  "several indexes",
+  "varlen key",
+  "value past 64 KiB",
+] as const;
+
+/** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against
+ * precise (testing/replay-coarse-schedule.test.ts). */
+export const REPLAY_COARSE_SCHEDULE_REACH = [
+  "coarse step",
+  "precise step",
+  "admission queued during replay",
+  "admission served during replay",
+  "replay waited",
+] as const;

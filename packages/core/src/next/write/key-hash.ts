@@ -104,26 +104,6 @@ export const KEY_DELTA_INITIAL_BYTES = INITIAL_BYTES;
 const ENTRY_BYTES = 25;
 const NO_ENTRIES = new Int32Array(0);
 
-/** A delta's array sizes, for `deltaAppendBytes`. */
-interface DeltaShape {
-  readonly keys: number;
-  readonly keyCapacity: number;
-  readonly slots: number;
-  readonly entries: number;
-  readonly entryCapacity: number;
-  readonly arenaUsed: number;
-  readonly arena: number;
-}
-const FRESH_DELTA: DeltaShape = {
-  keys: 0,
-  keyCapacity: 16,
-  slots: 64,
-  entries: 0,
-  entryCapacity: 16,
-  arenaUsed: 0,
-  arena: 256,
-};
-
 /**
  * The most a delta charges at once beyond its current arrays while it takes `keys` new keys,
  * `entries` new entries and `keyBytes` key bytes. Each array grows by doubling (key arrays,
@@ -132,23 +112,33 @@ const FRESH_DELTA: DeltaShape = {
  * size plus the replaced arrays of one resize, at most half its final size: the largest of
  * those halves is added.
  */
-function deltaAppendBytes(shape: DeltaShape, keys: number, entries: number, keyBytes: number) {
-  // No closure per call (#70 round 13: every replayed step's charge asks this per index).
-  const k = grownTo(shape.keyCapacity, shape.keys + keys),
-    s = grownTo(shape.slots, 2 * (shape.keys + keys)),
-    e = grownTo(shape.entryCapacity, shape.entries + entries),
-    a = grownTo(shape.arena, shape.arenaUsed + keyBytes);
+function deltaAppendBytes(
+  // The delta's array sizes: its keys and key arrays' capacity, hash slots, entries and entry
+  // arrays' capacity, and key arena used and its length. Scalars, not an object: every replayed
+  // step's charge asks this per index (#70 rounds 13 and 16).
+  heldKeys: number,
+  keyCapacity: number,
+  slots: number,
+  heldEntries: number,
+  entryCapacity: number,
+  arenaUsed: number,
+  arena: number,
+  keys: number,
+  entries: number,
+  keyBytes: number,
+): number {
+  const k = grownTo(keyCapacity, heldKeys + keys),
+    s = grownTo(slots, 2 * (heldKeys + keys)),
+    e = grownTo(entryCapacity, heldEntries + entries),
+    a = grownTo(arena, arenaUsed + keyBytes);
   const growth =
-    (k - shape.keyCapacity) * 5 * 4 +
-    (s - shape.slots) * 4 +
-    (e - shape.entryCapacity) * ENTRY_BYTES +
-    (a - shape.arena);
+    (k - keyCapacity) * 5 * 4 + (s - slots) * 4 + (e - entryCapacity) * ENTRY_BYTES + (a - arena);
   // The replaced arrays of one resize, at most half its final size: the largest of those.
   const overlap = Math.max(
-    k > shape.keyCapacity ? (k / 2) * 5 * 4 : 0,
-    s > shape.slots ? (s / 2) * 4 : 0,
-    e > shape.entryCapacity ? (e / 2) * ENTRY_BYTES : 0,
-    a > shape.arena ? a / 2 : 0,
+    k > keyCapacity ? (k / 2) * 5 * 4 : 0,
+    s > slots ? (s / 2) * 4 : 0,
+    e > entryCapacity ? (e / 2) * ENTRY_BYTES : 0,
+    a > arena ? a / 2 : 0,
   );
   return growth + overlap;
 }
@@ -164,7 +154,7 @@ function grownTo(capacity: number, needed: number): number {
 
 /** `KeyDelta.appendBytes` for a delta a new memtable creates (from its first key). */
 export function freshDeltaAppendBytes(keys: number, entries: number, keyBytes: number): number {
-  return deltaAppendBytes(FRESH_DELTA, keys, entries, keyBytes);
+  return deltaAppendBytes(0, 16, 64, 0, 16, 0, 256, keys, entries, keyBytes);
 }
 
 /** Six big-endian bytes, zero padded, fit exactly in a JS integer. Ties still compare bytes. */
@@ -548,15 +538,13 @@ export class KeyDelta implements OrderHost {
    * `entries` new entries and `keyBytes` key bytes (`deltaAppendBytes`). */
   appendBytes(keys: number, entries: number, keyBytes: number): number {
     return deltaAppendBytes(
-      {
-        keys: this.keyCount,
-        keyCapacity: this._hashes.length,
-        slots: this._slots.length,
-        entries: this.entryCount,
-        entryCapacity: this._rowIds.length,
-        arenaUsed: this._arenaUsed,
-        arena: this._arena.length,
-      },
+      this.keyCount,
+      this._hashes.length,
+      this._slots.length,
+      this.entryCount,
+      this._rowIds.length,
+      this._arenaUsed,
+      this._arena.length,
       keys,
       entries,
       keyBytes,
