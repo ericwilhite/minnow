@@ -904,7 +904,16 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
           const previous = taskClock.now;
           let settled = false;
           try {
-            const vector = input("text", n, width, false),
+            // An oversized row after a narrow one, not just a chunk of oversized values.
+            const vector =
+                width < RUN_BYTES
+                  ? input("text", n, width, false)
+                  : texts(
+                      Array.from(
+                        { length: n },
+                        (_, k) => (k % 3 === 0 ? "" : "x".repeat(width)) + String(k),
+                      ),
+                    ),
               expected = values(vector),
               data = vector.data;
             if (data.layout !== "varlen") throw new TypeError("text fixture");
@@ -997,19 +1006,26 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             );
             settled = true;
             samples.push(copied());
+            expect(samples[0]).toBe(0);
             for (let k = 1; k < samples.length; k++) {
               const from = samples[k - 1] ?? 0,
                 to = samples[k] ?? 0;
+              if (to === from || (event === "publish" && from >= fired)) continue;
               // A run: at most RUN_ROWS rows, and every row but its last starts below RUN_BYTES.
               expect(to - from).toBeLessThanOrEqual(RUN_ROWS);
               let before = 0;
               for (let row = from; row < to - 1; row++) before += sizes[row] ?? 0;
               expect(before).toBeLessThan(RUN_BYTES);
+              const last = sizes[to - 1] ?? 0;
               if (to - from === RUN_ROWS) reach.reach("resident run rows");
-              if (to - from > 1 && to - from < RUN_ROWS && to < n)
+              if (to - from > 1 && to - from < RUN_ROWS && to < n && before + last >= RUN_BYTES)
                 reach.reach("resident run bytes");
-              if (to - from === 1 && (sizes[from] ?? 0) >= RUN_BYTES)
+              if (last > RUN_BYTES) {
+                expect(to - from, "an oversized resident value needs its own run").toBe(1);
                 reach.reach("value past run bytes");
+                if (from > 0 && (sizes[from - 1] ?? 0) < RUN_BYTES)
+                  reach.reach("oversized after narrow resident row");
+              }
             }
             expect(samples.length).toBeGreaterThan(2);
             reach.reach("task clock");
@@ -1049,6 +1065,50 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
       { seed, numRuns: 24 },
     );
   }, 240000);
+
+generated("services a task slice that expires inside the final resident run", async (width) => {
+  const h = new Harness("strict", "memory", 32);
+  await h.open();
+  let snapshot: Snapshot | undefined;
+  const previous = taskClock.now;
+  try {
+    const vector = input("text", 32, width, false),
+      t = await table(h, vector);
+    snapshot = h.path.pin();
+    const { segment, id } = memory(snapshot, t),
+      budget = new Budget();
+    const stop = new AbortController(),
+      context = { budget, pages: h.space, signal: stop.signal };
+    const hint = await segment.readHint(
+      { columns: [id], chunk: 0, startRow: 0, maxRows: 32, targetBytes: MiB },
+      context,
+    );
+    const need = hint.outputs[0];
+    if (!need) throw new Error("output");
+    const output = prepare(vector.type, need, budget);
+    try {
+      // The task wasn't due at entry; copying the first row crosses the common deadline.
+      taskClock.now = () => (output.out.flat.length === 0 ? 0 : 5);
+      beginTask();
+      const reason = new Error("queued cancel");
+      setImmediate(() => stop.abort(reason));
+      const result = await Promise.resolve(
+        segment.chunk(id, 0, output.out, 0, { hint, context }),
+      ).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(result).toBe(reason);
+    } finally {
+      output.close();
+    }
+  } finally {
+    taskClock.now = previous;
+    beginTask();
+    snapshot?.release();
+    await h.close();
+  }
+});
 
 generated("reads recovered staged groups through the caller's context", async (width) => {
   reach.beginHistory();

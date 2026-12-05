@@ -409,13 +409,11 @@ function* wait<T>(value: MaybePromise<T>): Generator<Promise<unknown>, T, unknow
 /**
  * Resident rows a chunk read copies between checkpoints (`#chunk`), and the value bytes after which
  * a run ends early. A checkpoint validates the read (`check`: the caller's signal, the snapshot) and
- * asks the task clock whether to yield (`pause`). Nothing can release the snapshot, abort the read
- * or publish the memtable while a run copies synchronously, so a run needs no check of its own: it
- * reads its resident vector once, after its checkpoint. A run's length bounds only how late a due
- * yield comes. Measured (Node, one chunk of 2,048 rows): the slowest fixed-width row, an int128
- * decimal, takes about 0.5 µs to accept and copy, and values about 0.5 ns a byte, so a run takes
- * about 0.13 ms of rows plus 0.14 ms of bytes at most, past its one value: a sixteenth of the 4 ms
- * task slice. One value larger than the byte bound is a run alone, as it was a row alone before.
+ * asks the task clock whether to yield (`pause`). The engine's native buffers do not call back
+ * into the owner: publication, release and cancellation cannot run during the synchronous copy.
+ * A run starts with a fresh view. The thresholds bound work, not wall time: on the measured Node
+ * host about 0.5 µs per int128 row and 0.5 ns per value byte, excluding any threshold-crossing
+ * value. One value larger than the byte threshold is copied whole in its own run.
  */
 const RESIDENT_RUN_ROWS = 256;
 const RESIDENT_RUN_BYTES = 256 * 1024;
@@ -1124,8 +1122,12 @@ export class MemoryReads {
       let written = 0,
         bytes = 0,
         required: MemoryOutputNeed | undefined;
-      const accept = (source: FlatVector, row: number): boolean => {
-        const nextBytes = bytes + memoryValueBytes(source, row);
+      const accept = (
+        source: FlatVector,
+        row: number,
+        size = memoryValueBytes(source, row),
+      ): boolean => {
+        const nextBytes = bytes + size;
         if (
           out.codes.length <= written ||
           !acceptsMemoryRow(out.flat, source, row, written, nextBytes)
@@ -1173,11 +1175,14 @@ export class MemoryReads {
           published = true;
           break;
         }
-        const end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
+        const runStart = written,
+          end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
           until = bytes + RESIDENT_RUN_BYTES;
         for (; written < end && bytes < until; written++) {
           const slot = missing === null ? start + written : 0;
-          if (!accept(vector, slot)) {
+          const size = memoryValueBytes(vector, slot);
+          if (written !== runStart && size > RESIDENT_RUN_BYTES) break;
+          if (!accept(vector, slot, size)) {
             full = true;
             break;
           }
@@ -1271,7 +1276,8 @@ export class MemoryReads {
           check();
         });
       }
-      check();
+      if (published) check();
+      else yield* pause(check);
       out.flat.length = written;
       const complete = start + written === length;
       return {

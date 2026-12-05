@@ -2638,6 +2638,7 @@ export const MEMORY_READ_BOUND_STATES = [
   "resident run rows",
   "resident run bytes",
   "value past run bytes",
+  "oversized after narrow resident row",
   "published between runs",
   "cancel between runs",
   "release between runs",
