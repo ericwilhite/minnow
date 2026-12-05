@@ -17,6 +17,8 @@ import type { RunReader } from "./runs.js";
 import type { PinSet, PinSpace } from "../memory/governor.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { residentEpoch } from "./resident-epoch.js";
+import { UNCHARGED, type Charge } from "./bytes.js";
+import { MarkTable } from "./mark-table.js";
 
 /**
  * Deletions of rows in durable groups: group id → position → seq. One instance per table for the
@@ -25,24 +27,68 @@ import { residentEpoch } from "./resident-epoch.js";
  * entries into bitmaps never changes what an older view sees.
  */
 export class GroupDeletes {
-  readonly byGroup = new Map<number, Map<number, number>>();
+  /** Group id → its marks, each table explicitly sized and charged (`MarkTable`). */
+  readonly byGroup = new Map<number, MarkTable>();
+  /**
+   * Pays for the marks while they live: a group's table charges each resize before it allocates
+   * and frees everything when emptied, pruned (folded into the bitmaps every reader uses) or
+   * cleared. #70 round 11 review, P1: a replay of a million deletes kept 29.6 MB the governor never
+   * saw; round 12 review, P1: priced at 32 B a mark, `Map`s just past a growth point held 25 MB
+   * more than they paid for.
+   */
+  readonly #charge: Charge;
+  #bytes = 0;
 
+  constructor(charge: Charge | null = null) {
+    const grant = charge ?? UNCHARGED;
+    this.#charge = {
+      allocate: (bytes) => {
+        if (!grant.allocate(bytes)) return false;
+        this.#bytes += bytes;
+        return true;
+      },
+      free: (bytes) => {
+        grant.free(bytes);
+        this.#bytes -= bytes;
+      },
+    };
+  }
+
+  /** Bytes charged for the marks held now. */
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  /** Marks `position` of `groupId` at `seq`; a refused resize throws `MemtableMemoryError`. */
   add(groupId: number, position: number, seq: number): void {
-    let positions = this.byGroup.get(groupId);
-    if (positions === undefined) {
-      positions = new Map();
-      this.byGroup.set(groupId, positions);
+    let marks = this.byGroup.get(groupId);
+    if (marks === undefined) {
+      marks = new MarkTable(this.#charge);
+      this.byGroup.set(groupId, marks);
     }
-    positions.set(position, seq);
+    try {
+      marks.set(position, seq);
+    } catch (error) {
+      if (marks.size === 0) this.byGroup.delete(groupId);
+      throw error;
+    }
   }
 
   remove(groupId: number, position: number): void {
-    this.byGroup.get(groupId)?.delete(position);
+    const marks = this.byGroup.get(groupId);
+    if (marks?.delete(position) === true && marks.size === 0) this.byGroup.delete(groupId);
   }
 
+  /** Frees every mark: the table's write state is gone (dropped, or the write path closed). */
+  clear(): void {
+    for (const marks of this.byGroup.values()) marks.clear();
+    this.byGroup.clear();
+  }
+
+  /** Restamps a mark it holds (never allocates). */
   restamp(groupId: number, position: number, seq: number): void {
-    const positions = this.byGroup.get(groupId);
-    if (positions?.has(position) === true) positions.set(position, seq);
+    const marks = this.byGroup.get(groupId);
+    if (marks?.has(position) === true) marks.set(position, seq);
   }
 
   /** Positions of `groupId` deleted with `after < seq ≤ bound`. */
@@ -55,15 +101,15 @@ export class GroupDeletes {
 
   /** Forgets positions deleted with seq ≤ `through` (folded into bitmaps every reader uses). */
   prune(through: number): void {
-    for (const [groupId, positions] of this.byGroup) {
-      for (const [position, seq] of positions) if (seq <= through) positions.delete(position);
-      if (positions.size === 0) this.byGroup.delete(groupId);
+    for (const [groupId, marks] of this.byGroup) {
+      marks.prune(through);
+      if (marks.size === 0) this.byGroup.delete(groupId);
     }
   }
 
   get size(): number {
     let size = 0;
-    for (const positions of this.byGroup.values()) size += positions.size;
+    for (const marks of this.byGroup.values()) size += marks.size;
     return size;
   }
 }

@@ -343,6 +343,12 @@ export class ByteReader {
   }
 
   /** A view of `count` bytes (valid while `bytes` is). */
+  /** Skips `count` bytes. */
+  skip(count: number): void {
+    this.#need(count);
+    this.offset += count;
+  }
+
   raw(count: number): Uint8Array {
     this.#need(count);
     const out = this.bytes.subarray(this.offset, this.offset + count);

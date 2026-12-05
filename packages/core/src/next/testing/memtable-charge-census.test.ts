@@ -262,7 +262,9 @@ it("bounds batches that double one arena several times in a step (the resize ove
 it("bounds one write-path batch that doubles a fresh arena several times", async () => {
   // The executor hands the write path byte-bounded batches; its `insert` takes any batch. 300
   // rows of 4,100 bytes in one: the fresh arena ends at 2 MiB with the 1 MiB one beside it, half
-  // again more than twice the input.
+  // again more than twice the input. One NULL keeps the batch on the value-by-value append, which
+  // doubles the arena as it goes (an all-non-null batch is copied at once, one resize:
+  // write/columns.ts `#appendDenseBytes`).
   const h = new Harness("strict", "memory", 1 << 16);
   Object.defineProperty(h, "governor", { value: new Governor(512 * MiB) });
   const path = await h.open();
@@ -281,11 +283,49 @@ it("bounds one write-path batch that doubles a fresh arena several times", async
     const ids = Array.from({ length: 300 }, (_, i) => i);
     watch.statement("write-path batch 300×4100");
     await autocommit(path, (s) =>
-      s.table(t).insert(batch(ints(ids), texts(ids.map(() => "w".repeat(4100)))), null),
+      s
+        .table(t)
+        .insert(
+          batch(ints(ids), texts(ids.map((i) => (i === 150 ? null : "w".repeat(4100))))),
+          null,
+        ),
     );
     watch.end();
     expect(watch.steps.length).toBe(1);
     expect(watch.steps[0]?.peak).toBeGreaterThan(3 * MiB - 4096);
+    watch.check();
+  } finally {
+    watch.restore();
+    await h.close();
+  }
+}, 60_000);
+
+it("bounds one dense write-path batch that resizes a fresh arena once", async () => {
+  // The same 300 rows, every value present: copied at once (write/columns.ts
+  // `#appendDenseBytes`), one resize to 2 MiB, within the step's charge.
+  const h = new Harness("strict", "memory", 1 << 16);
+  Object.defineProperty(h, "governor", { value: new Governor(512 * MiB) });
+  const path = await h.open();
+  const watch = census(path);
+  try {
+    let t = 0;
+    await autocommit(path, async (s) => {
+      t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("id", INT, false), column("v", TEXT)]),
+          })
+        ).id ?? 0;
+    });
+    const ids = Array.from({ length: 300 }, (_, i) => i);
+    watch.statement("dense write-path batch 300×4100");
+    await autocommit(path, (s) =>
+      s.table(t).insert(batch(ints(ids), texts(ids.map(() => "w".repeat(4100)))), null),
+    );
+    watch.end();
+    expect(watch.steps.length).toBe(1);
+    expect(watch.steps[0]?.peak).toBeGreaterThan(2 * MiB);
     watch.check();
   } finally {
     watch.restore();

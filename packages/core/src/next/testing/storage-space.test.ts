@@ -72,9 +72,9 @@ describe("extent space under the memory governor", () => {
     expect(query.tryGrow(10 * MiB)).toBe(true);
     expect(space.stats.cache.residentBytes).toBeLessThan(resident);
     expectBytes(space.peek(at(blobs, 0)), bytesOf(32_768, 0), "pinned blob");
-    entries = Math.round(
-      (space.stats.cache.residentBytes - space.stats.cache.pinnedBytes) / 32_768,
-    );
+    // The pinned entry's header stays charged to the cache (#70 round 9 review).
+    entries =
+      Math.round((space.stats.cache.residentBytes - space.stats.cache.pinnedBytes) / 32_768) + 1;
     expect(governor.usedBytes).toBe(accounted());
     pinned.release();
     query.close();

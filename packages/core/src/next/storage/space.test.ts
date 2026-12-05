@@ -580,7 +580,8 @@ describe("extent space: reads, leases and the cache", () => {
     const { blobs } = await writer.write([bytesOf(1000, 1), bytesOf(3000, 2)]);
     const budget = countingBudget(1 << 20);
     const lease = await space.read(blobs, { budget });
-    expect(memory.used).toBe(FIXED_CACHE_BYTES + space.stats.retainedBytes);
+    // Pinned: the bytes are the reader's, the entries' headers the cache's (#70 round 9 review).
+    expect(memory.used).toBe(FIXED_CACHE_BYTES + space.stats.retainedBytes + 2 * ENTRY_OVERHEAD);
     expect(space.stats.cache.pinnedBytes).toBe(4000);
     expect(memory.cache?.evictableBytes).toBe(0);
     lease.release();

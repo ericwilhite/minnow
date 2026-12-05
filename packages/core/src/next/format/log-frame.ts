@@ -539,5 +539,24 @@ export interface TableChange {
     readonly indexIds?: readonly number[];
     readonly rowIds: Float64Array;
     readonly keys: ReadonlyArray<readonly Uint8Array[]>;
+    /**
+     * A decoded body's keys, unparsed: one copy of the section's bytes, walked in place
+     * (write/body.ts `DeleteKeySection`). `keys` then builds its arrays only when read (#70 round
+     * 10 review: a view and a buffer per key, 31.4 MB for 131,072 keys behind a 934 KB charge).
+     */
+    readonly section?: DeleteKeyWalk;
   } | null;
+}
+
+/** Walks a decoded DELETE's keys in place (write/body.ts `DeleteKeySection`). */
+export interface DeleteKeyWalk {
+  /**
+   * Calls `key` for each key of rows `from` … `to - 1`, in row order: the row, the key's place in
+   * its row's list (the index), and its bytes as a range of `bytes`.
+   */
+  visit(
+    from: number,
+    to: number,
+    key: (row: number, index: number, bytes: Uint8Array, start: number, length: number) => void,
+  ): void;
 }

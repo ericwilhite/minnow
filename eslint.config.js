@@ -114,6 +114,8 @@ export default tseslint.config(
       // Reads only repository sources (holder sites, the memory README) for the holder
       // inventory. Test only.
       "packages/core/src/next/testing/holder-inventory.test.ts",
+      // Reads the docs pages whose memory sizes it checks against the sizing module.
+      "packages/core/src/next/write/step-charge-docs.test.ts",
       // Exact native byte oracle in a Node-only pool test; no production module imports it.
       "packages/core/src/next/storage/one-pass-pool.test.ts",
       // Node-only source inventory; no browser or production module imports this fixture.
@@ -151,6 +153,9 @@ export default tseslint.config(
       // Exposes the collector through node:v8/node:vm: a finished owner is collected.
       "packages/core/src/next/memory/walk-lifetime.test.ts",
       "packages/core/src/next/memory/ledger-lifetime.test.ts",
+      // The replay allocation oracle's heap side: node:v8/node:vm expose the collector so a
+      // test compares live memory with what the governor charges. Test support only.
+      "packages/core/src/next/testing/replay-heap.ts",
       // Unexported Node-only operator benchmarks read node:os for per-run host load.
       "packages/core/src/next/exec/window.bench.ts",
       "packages/core/src/next/exec/window-order.bench.ts",
@@ -170,5 +175,21 @@ export default tseslint.config(
       "scripts/**/*.{ts,mts,mjs}",
     ],
     rules: { "no-restricted-imports": "off" },
+  },
+  {
+    // A key delta's fields stay named (key-delta-layout.test.ts): `#` fields are keyed stores,
+    // and past 12 of them a delta can become a dictionary that holds more than it charges.
+    files: ["packages/core/src/next/write/key-hash.ts"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "ClassDeclaration[id.name='KeyDelta'] > ClassBody > PropertyDefinition[key.type='PrivateIdentifier']",
+          message:
+            "KeyDelta's fields are TypeScript-private (`private _x`), not `#`: see its class comment.",
+        },
+      ],
+    },
   },
 );

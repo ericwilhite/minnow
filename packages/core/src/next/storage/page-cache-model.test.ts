@@ -2,7 +2,9 @@
  * A randomized state-machine model of the real PageCache's accounting (review B2-p2e-2, the
  * reviewer's model, committed and extended). A shadow tracks each entry generation's residency,
  * pins and descriptor, and the outstanding leases; after every operation the cache's charge must
- * equal the fixed slabs, plus base bytes and overhead of every unpinned resident entry, plus the
+ * equal the fixed slabs, plus the bytes of every unpinned resident entry, plus the overhead of
+ * every cached entry that still lives (resident or pinned: #70 round 9 review, a pin no longer
+ * hands its header to a lease that never charged it), plus the
  * descriptor of every live entry (resident or pinned), and the lease budget the blob bytes of
  * the outstanding leases. Operations: cold and hot reads (ordinary and one-pass), several leases
  * on one entry, attach
@@ -127,6 +129,9 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
         pins: number;
         descriptor: number;
         resident: boolean;
+        /** Entered the cache (not a one-pass miss's private copy): its header is charged while
+         * it lives. */
+        cached: boolean;
       }
       const entries: Shadow[] = [];
       const leases: Array<{ entry: Shadow; release: () => void }> = [];
@@ -140,7 +145,8 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
             (sum, entry) =>
               sum +
               (entry.resident || entry.pins > 0 ? entry.descriptor : 0) +
-              (entry.resident && entry.pins === 0 ? BLOB + ENTRY_OVERHEAD : 0),
+              (entry.cached && (entry.resident || entry.pins > 0) ? ENTRY_OVERHEAD : 0) +
+              (entry.resident && entry.pins === 0 ? BLOB : 0),
             0,
           );
         expect(memory.used, where()).toBe(want);
@@ -159,7 +165,7 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
           const lease = await cache.read([ref], { budget, once });
           if (once) reach.reach(entry === undefined ? "once-miss" : "once-hit");
           if (entry === undefined) {
-            entry = { id, pins: 0, descriptor: 0, resident: !once };
+            entry = { id, pins: 0, descriptor: 0, resident: !once, cached: !once };
             entries.push(entry);
           }
           entry.pins++;
@@ -232,7 +238,7 @@ describe.each(SEEDS)("the page cache's accounting model (seed %i)", (seed) => {
           const two = cache.read([ref], { budget });
           const first = await one;
           await gate.entered;
-          const fresh: Shadow = { id, pins: 1, descriptor: 0, resident: true };
+          const fresh: Shadow = { id, pins: 1, descriptor: 0, resident: true, cached: true };
           entries.push(fresh);
           if (random(2) === 0 && cache.attachParsed(ref, {}, DESCRIPTOR, first.bytes[0] ?? data)) {
             fresh.descriptor = DESCRIPTOR;
@@ -292,7 +298,8 @@ describe("the page cache's accounting: the reviewer's race", () => {
     gate.unblock();
     const second = await two;
     expect(cache.parsed(ref)).not.toBeNull();
-    expect(memory.used).toBe(FIXED_CACHE_BYTES + DESCRIPTOR);
+    // Pinned: its descriptor and its header stay here, its bytes are the lease's.
+    expect(memory.used).toBe(FIXED_CACHE_BYTES + DESCRIPTOR + ENTRY_OVERHEAD);
     second.release();
     expect(memory.used).toBe(FIXED_CACHE_BYTES + DESCRIPTOR + BLOB + ENTRY_OVERHEAD);
     cache.close();

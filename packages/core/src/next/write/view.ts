@@ -240,19 +240,17 @@ class GroupSegmentImpl implements GroupSegment {
 
   /**
    * The group root, through the write path's metadata reader (cached, synchronous on a hit). The
-   * segment holds it, charged to the table snapshot's budget, until its snapshot is released.
+   * segment holds it, charged to `budget` (by default the table snapshot's), until its snapshot is
+   * released.
    */
-  root(): MaybePromise<GroupRoot> {
+  root(budget: ByteBudget = this.view.budget): MaybePromise<GroupRoot> {
     this.view.snapshot.checkRead();
     if (this.#root !== null) return this.#root;
     const got =
       this.#pending ??
       (this.portable
         ? this.#readPortableRoot()
-        : this.view.snapshot.shared.groupRoot(
-            this.directory.root(this.position),
-            this.view.budget,
-          ));
+        : this.view.snapshot.shared.groupRoot(this.directory.root(this.position), budget));
     if (got instanceof Promise && this.#pending !== got) {
       this.#pending = got;
       // A failed read is not kept: concurrent callers share its rejection, a later call retries
@@ -269,7 +267,8 @@ class GroupSegmentImpl implements GroupSegment {
       if (this.#root === null) {
         this.#root = held.value;
         if (this.portable) this.#portableRoot = held;
-        else this.view.snapshot.hold(held, held.value);
+        // Another segment's hold of the same root keeps it: this one holds nothing to drop.
+        else if (this.view.snapshot.hold(held, held.value)) this.#heldRoot = held;
       }
       return this.#root;
     });
@@ -296,6 +295,30 @@ class GroupSegmentImpl implements GroupSegment {
       };
     } finally {
       lease.release();
+    }
+  }
+
+  /** The ordinary root's charge, held by the snapshot until it is released or `dropRoot`. */
+  #heldRoot: Held<GroupRoot> | null = null;
+
+  /**
+   * Gives up this segment's root and decoded group entry before the snapshot ends: a reader that
+   * visits each segment once (replay's index build) keeps one group's, not every group's (#70
+   * round 8 review: about 2.9 KB a group, 12.6 MB at 4,096 groups). A later `root()` reads again.
+   */
+  dropRoot(): void {
+    if (this.portable) {
+      this.releaseRoot();
+      return;
+    }
+    const held = this.#heldRoot;
+    this.#heldRoot = null;
+    this.#root = null;
+    this.#pending = null;
+    this.#group = null;
+    if (held !== null) {
+      this.view.snapshot.unhold(held, held.value);
+      held.release();
     }
   }
 
@@ -1305,7 +1328,7 @@ export class SnapshotImpl implements Snapshot {
   }
 
   /** Metadata the snapshot's segments hold (group roots), released with it. */
-  #holds: Array<{ release(): void }> | null = null;
+  #holds: Set<{ release(): void }> | null = null;
 
   /** Holds by what they hold (`hold`'s `key`): one per object. */
   #heldKeys: WeakSet<object> | null = null;
@@ -1314,22 +1337,31 @@ export class SnapshotImpl implements Snapshot {
    * Keeps `held` until the snapshot is released (at once, if it already is). With a `key` (the
    * object held), a second hold of the same object is given back at once: the first keeps it until
    * the release (#82 round 3 review, P1: every stored read of a long read-only transaction added a
-   * hold of the same group root).
+   * hold of the same group root). True when the snapshot keeps `held`.
    */
-  hold(held: { release(): void }, key?: object): void {
+  hold(held: { release(): void }, key?: object): boolean {
     if (this.#released) {
       held.release();
-      return;
+      return false;
     }
     if (key !== undefined) {
       const keys = (this.#heldKeys ??= new WeakSet());
       if (keys.has(key)) {
         held.release();
-        return;
+        return false;
       }
       keys.add(key);
     }
-    (this.#holds ??= []).push(held);
+    (this.#holds ??= new Set()).add(held);
+    return true;
+  }
+
+  /**
+   * Gives `held` back to its owner's care: the snapshot's release no longer releases it, and a
+   * later hold of its `key` is kept again (a segment that dropped its root and reads it again).
+   */
+  unhold(held: { release(): void }, key?: object): void {
+    if (this.#holds?.delete(held) === true && key !== undefined) this.#heldKeys?.delete(key);
   }
 
   // Allocated only for bounded reads or range cursors; ordinary snapshots keep their existing fast path.

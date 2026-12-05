@@ -14,4 +14,20 @@ export const REACH_UNIONS = {
     ],
     union: "packages/core/src/next/write/directory-publication-compat.reach.test.ts",
   },
+  "next-replay-admission-seed-1": {
+    files: [
+      "packages/core/src/next/testing/replay-admission-generated-1.test.ts",
+      "packages/core/src/next/testing/replay-admission-generated-2.test.ts",
+      "packages/core/src/next/testing/replay-admission-generated-3.test.ts",
+    ],
+    union: "packages/core/src/next/testing/replay-admission-seed-1.reach.test.ts",
+  },
+  "next-replay-admission-seed-2": {
+    files: [
+      "packages/core/src/next/testing/replay-admission-generated-4.test.ts",
+      "packages/core/src/next/testing/replay-admission-generated-5.test.ts",
+      "packages/core/src/next/testing/replay-admission-generated-6.test.ts",
+    ],
+    union: "packages/core/src/next/testing/replay-admission-seed-2.reach.test.ts",
+  },
 } as const satisfies Record<string, { files: readonly string[]; union: string }>;

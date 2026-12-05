@@ -25,6 +25,13 @@ function witnesses(h: Harness, refs: readonly BlobRef[]) {
 }
 async function one(s: NavigationLifetimeCase) {
   const h = new Harness("strict", "memory");
+  // Evict the charged bytes, headers included, as reported to the governor.
+  const caches: Array<{ readonly evictableBytes: number }> = [];
+  const register = h.governor.registerCache.bind(h.governor);
+  h.governor.registerCache = (cache) => {
+    caches.push(cache);
+    return register(cache);
+  };
   await h.open();
   const writer = h.space.beginWrite("navigation GC witness"),
     builder = new RunBuilder();
@@ -69,7 +76,7 @@ async function one(s: NavigationLifetimeCase) {
     const weak = witnesses(h, [ref.entries, ref.fences]);
     assert.ok(weak.length >= 2);
     assert.equal(h.space.stats.cache.pinnedBytes, 0);
-    const evictable = h.space.stats.cache.residentBytes + h.space.stats.cache.poolBytes;
+    const evictable = caches.reduce((sum, cache) => sum + cache.evictableBytes, 0);
     const pressure = h.governor.tryAdmit({
       label: "evict while cursor stays OPEN",
       minimumBytes:

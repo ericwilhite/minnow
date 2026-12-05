@@ -23,10 +23,86 @@
  *     9 ftsMutation   varuint tableId, varuint schemaVersion (reference-free keyed history)
  */
 import { DURABLE_CODECS, DURABLE_FORMATS, requireTag } from "../durable-format.js";
-import type { BodyEffect, CommitFrameBody } from "../format/log-frame.js";
+import type { BodyEffect, CommitFrameBody, DeleteKeyWalk } from "../format/log-frame.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { SMALL_COMMIT_BYTES } from "./commit-buffers.js";
 import { ByteReader, ByteWriter } from "./bytes.js";
+
+/**
+ * A decoded DELETE's keys as their encoded section: per row its key count, then each key's
+ * length and bytes. Replay walks it in place, a chunk of rows at a time; the cursor remembers
+ * where the last walk began, so a chunk's passes seek it once.
+ */
+export class DeleteKeySection implements DeleteKeyWalk {
+  /** The row and byte offset the last walk began at. */
+  #row = 0;
+  #offset = 0;
+  constructor(
+    readonly bytes: Uint8Array,
+    readonly rows: number,
+  ) {}
+
+  visit(
+    from: number,
+    to: number,
+    key: (row: number, index: number, bytes: Uint8Array, start: number, length: number) => void,
+  ): void {
+    if (from < this.#row) {
+      this.#row = 0;
+      this.#offset = 0;
+    }
+    const reader = new ByteReader(this.bytes, this.#offset);
+    for (let row = this.#row; row < from; row++) {
+      const count = reader.varuint();
+      for (let i = 0; i < count; i++) reader.skip(reader.varuint());
+    }
+    this.#row = from;
+    this.#offset = reader.offset;
+    for (let row = from; row < to && row < this.rows; row++) {
+      const count = reader.varuint();
+      for (let i = 0; i < count; i++) {
+        const length = reader.varuint();
+        key(row, i, this.bytes, reader.offset, length);
+        reader.skip(length);
+      }
+    }
+  }
+
+  /** Every row's keys as arrays (the encoder's and tests' form; replay never builds them). */
+  lists(): Uint8Array[][] {
+    const lists: Uint8Array[][] = Array.from({ length: this.rows }, () => []);
+    this.visit(0, this.rows, (row, _index, bytes, start, length) => {
+      lists[row]?.push(bytes.slice(start, start + length));
+    });
+    return lists;
+  }
+}
+
+type DecodedDeletes = NonNullable<Extract<BodyEffect, { kind: "rows" }>["deletes"]>;
+
+/**
+ * A decoded delete: its keys stay in `section`, with `keys` building the lists on demand. Made
+ * outside `decodeBody` so the getter's scope holds the section alone (#70 round 11: a getter
+ * declared there kept the decoder's reader, and through it the whole encoded body, about as
+ * large again as the section and charged by no one).
+ */
+function decodedDeletes(
+  rowIds: Float64Array | readonly number[],
+  section: DeleteKeySection,
+  indexIds: readonly number[] | undefined,
+): DecodedDeletes {
+  const deletes = {
+    rowIds,
+    get keys() {
+      return section.lists();
+    },
+    ...(indexIds === undefined ? {} : { indexIds }),
+  };
+  // A second view of the same keys, not part of the logged value: not enumerable, so a decoded
+  // body still equals the body that was encoded.
+  Object.defineProperty(deletes, "section", { value: section, enumerable: false });
+  return deletes as DecodedDeletes;
+}
 
 const VERSION = DURABLE_FORMATS.commitBody.version;
 const KIND = DURABLE_CODECS.effect;
@@ -97,8 +173,10 @@ export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array
           writeIds(writer, deletes.indexIds);
           writer.varuint(deletes.rowIds.length);
           for (const rowId of deletes.rowIds) writer.f64(rowId);
+          // Read once: a decoded body's `keys` builds every row's lists from its section.
+          const lists = deletes.keys;
           for (let k = 0; k < deletes.rowIds.length; k++) {
-            const keys = deletes.keys[k] ?? [];
+            const keys = lists[k] ?? [];
             writer.varuint(keys.length);
             for (const key of keys) writer.blob(key);
           }
@@ -199,13 +277,20 @@ function decodeEffect(reader: ByteReader): BodyEffect {
         const indexIds = readIds(reader);
         const n = reader.varuint();
         const rowIds = reader.f64Array(n);
-        const keys = Array.from({ length: n }, () => {
+        // The keys stay one copy of their section, validated here and walked in place
+        // (`DeleteKeySection`): no list per row nor array per key (#70 round 10 review).
+        const start = reader.offset;
+        for (let k = 0; k < n; k++) {
           const keyCount = reader.varuint();
           if (indexIds !== undefined && keyCount !== indexIds.length)
             throw new LogCorruptionError("Logged keys differ from index ID count");
-          return Array.from({ length: keyCount }, () => reader.blob().slice());
-        });
-        deletes = { rowIds, keys, ...(indexIds === undefined ? {} : { indexIds }) };
+          for (let i = 0; i < keyCount; i++) reader.skip(reader.varuint());
+        }
+        deletes = decodedDeletes(
+          rowIds,
+          new DeleteKeySection(reader.bytes.slice(start, reader.offset), n),
+          indexIds,
+        );
       }
       return { kind: "rows", tableId, schemaVersion, inserts, deletes };
     }
