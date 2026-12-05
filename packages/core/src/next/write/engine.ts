@@ -1820,10 +1820,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
       );
       const mapping = pending instanceof Promise ? await pending : pending;
       const physicalDef = mapping.definition;
+      // A varlen column's values are a view of its logged blob, not a copy (a wide-row replay
+      // copied every value twice): the memtable copies them into its arenas and keeps no view
+      // (`ColumnChunk.append`), so the blob goes with the commit's body.
       const columns = physicalDef.columns.map((column, c) => {
         const vector = decodeColumn(
           need(inserts.columns[need(mapping.sourcePositions[c])]),
           column.type,
+          true,
         );
         if (vector.length !== inserts.rowCount)
           throw new LogCorruptionError("A logged insert column has the wrong row count");
