@@ -111,7 +111,7 @@ const BYTE_CODE_POINTS = [
  * `--` comments among it. Without a newline, or with a block comment, they stay two constants.
  */
 const CONTINUES = ["\n", "\r\n", "\r", " \t\n  ", "\f\n\v", "\v\n", " -- c\n", "\n-- c\n", "\n\n"];
-const SEPARATES = [" ", "\t", " /* c */\n", "\n/* c */ "];
+const SEPARATES = [" ", "\t", "\v", "\f", " /* c */\n", "\n/* c */ "];
 /** A quote ending one part and opening the next, continued or not. */
 function gap(continued: Reached): fc.Arbitrary<Piece> {
   return fc.oneof(
@@ -120,7 +120,14 @@ function gap(continued: Reached): fc.Arbitrary<Piece> {
       weight: 1,
       arbitrary: fc
         .constantFrom(...SEPARATES)
-        .map((g) => bad(`'${g}'`, "two strings without a newline between them, refused 42601")),
+        .map((g) =>
+          bad(
+            `'${g}'`,
+            g.includes("/*")
+              ? "two strings separated by a block comment, refused 42601"
+              : "two strings without a newline between them, refused 42601",
+          ),
+        ),
     },
   );
 }
@@ -317,8 +324,12 @@ const literal = fc.oneof(
         {
           weight: 3,
           arbitrary: fc
-            .constantFrom(...VALID_UESCAPE)
-            .map((escape) => ({ escape, clause: ` UESCAPE '${escape}'`, refused: false })),
+            .tuple(fc.constantFrom(...VALID_UESCAPE), fc.constantFrom("", ...CONTINUES))
+            .map(([escape, g]) => ({
+              escape,
+              clause: g ? ` UESCAPE ''${g}'${escape}'` : ` UESCAPE '${escape}'`,
+              refused: false,
+            })),
         },
         {
           weight: 1,
@@ -331,7 +342,11 @@ const literal = fc.oneof(
       .chain(({ escape, clause, refused }) =>
         fc.array(uPiece(escape), { minLength: 1, maxLength: 5 }).map((pieces) => ({
           sql: `U&'${pieces.map((p) => p.sql).join("")}'${clause}`,
-          pieces: refused ? [bad("", "an invalid UESCAPE character, refused 42601")] : pieces,
+          pieces: refused
+            ? [bad("", "an invalid UESCAPE character, refused 42601")]
+            : clause.startsWith(" UESCAPE ''")
+              ? [...pieces, ok("", "a continued UESCAPE operand, accepted")]
+              : pieces,
           form: clause === "" ? ("U&" as const) : ("UESCAPE" as const),
         })),
       ),
@@ -497,15 +512,20 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
           }
         } finally {
           if (use.drop !== null) {
-            await postgres(use.drop);
-            await next(use.drop);
+            const expected = await postgres(use.drop);
+            expect(await next(use.drop), use.drop).toBe(expected);
+            expect(expected, use.drop).toBe(rows([]));
           }
         }
         const faults = new Set(lit.pieces.flatMap((p) => (p.fault === null ? [] : [p.fault])));
         if (accepted) {
           for (const piece of lit.pieces) if (piece.state !== null) reach.reach(piece.state);
           if (lit.form === "UESCAPE") reach.reach("a U& string with UESCAPE, accepted");
-          if (lit.pieces.some((p) => p.state === null) && lit.pieces.some((p) => p.state !== null))
+          if (
+            lit.form !== "plain" &&
+            lit.pieces.some((p) => p.sql !== "''" && PLAIN.includes(p.sql)) &&
+            lit.pieces.some((p) => p.state !== null && p.sql !== "" && !p.sql.startsWith("'"))
+          )
             reach.reach("escapes mixed with plain text, accepted");
           if (use.state !== null) reach.reach(use.state);
         } else if (faults.size === 1) {

@@ -14807,6 +14807,8 @@ export const NEXT_ESCAPE_STRING_REACH = [
   "a character's bytes split by a continuation, accepted",
   "a U& escape split by a continuation, accepted",
   "two strings without a newline between them, refused 42601",
+  "two strings separated by a block comment, refused 42601",
+  "a continued UESCAPE operand, accepted",
   "a zero byte in a parameter, refused 22021",
   "in an INSERT",
   "in a literal DEFAULT",
