@@ -709,7 +709,9 @@ async function history(h: History, withR = true, released?: () => void): Promise
           tx.rollback();
         }
         // The statement has ended: R is served, or refused typed, never left waiting.
-        await within(queued, 6_000);
+        expect(await within(queued, 6_000), "R settles once the statement has ended").not.toBe(
+          PENDING,
+        );
         if (ended === "committed") {
           const view = path.pin();
           try {
@@ -1554,7 +1556,7 @@ async function cancelled(o: Cancelled, withA: boolean) {
       sB.rollback();
       txB.rollback();
     }
-    await within(queued, 6_000);
+    expect(await within(queued, 6_000), "R settles once B's statement has ended").not.toBe(PENDING);
     return {
       b,
       ended,
