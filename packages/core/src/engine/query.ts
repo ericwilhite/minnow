@@ -159,6 +159,12 @@ import {
 } from "./sql-semantics.js";
 import { simpleScalarFunctions } from "./sql-functions.js";
 import {
+  decodeUnicodeString,
+  EscapeStringError,
+  isUnicodeEscapeCharacter,
+  scanEscapeString,
+} from "./escape-strings.js";
+import {
   datetimeArithmeticKind,
   datetimeArithmeticValue,
   type DatetimeOperandKind,
@@ -1099,6 +1105,8 @@ interface Token {
   text: string;
   /** A `"double-quoted"` identifier: never a keyword, its text taken exactly as written. */
   quoted?: boolean;
+  /** A `U&'…'` string (next/ only) whose `text` is its body, escapes not yet decoded. */
+  unicode?: boolean;
   /**
    * Half-open character span in the tokenized text. String tokens span their quotes even though
    * `text` holds the unescaped value, so a squiggle covers what the author actually typed.
@@ -16379,6 +16387,17 @@ function tokenize(sql: string): Token[] {
     if ((character === "E" || character === "e") && sql[index + 1] === "'") {
       // E'…': a string with C-style backslash escapes.
       const start = index;
+      if (declaredTypesActive()) {
+        const scanned = scanEscapeString(
+          sql,
+          start,
+          index + 1,
+          () => new SqlCompileError("Unterminated string literal", start, sql.length - start),
+        );
+        push({ kind: "string", text: scanned.value, start, end: scanned.end });
+        index = scanned.end;
+        continue;
+      }
       index += 2;
       let value = "";
       let closed = false;
@@ -16428,6 +16447,29 @@ function tokenize(sql: string): Token[] {
         throw new SqlCompileError("Unterminated string literal", start, sql.length - start);
       }
       push({ kind: "string", text: value, start, end: index });
+      continue;
+    }
+    if (
+      (character === "U" || character === "u") &&
+      sql[index + 1] === "&" &&
+      sql[index + 2] === "'" &&
+      declaredTypesActive()
+    ) {
+      // U&'…': a string with Unicode escapes, decoded once its UESCAPE clause, if any, is read.
+      const start = index;
+      index += 3;
+      let raw = "";
+      for (;;) {
+        if (index >= sql.length)
+          throw new SqlCompileError("Unterminated string literal", start, sql.length - start);
+        if (sql[index] !== "'") raw += sql[index++] ?? "";
+        else if (sql[index + 1] === "'") {
+          raw += "'";
+          index += 2;
+        } else break;
+      }
+      index += 1;
+      push({ kind: "string", text: raw, unicode: true, start, end: index });
       continue;
     }
     if (/[A-Za-z_]/.test(character)) {
@@ -16653,7 +16695,58 @@ function tokenize(sql: string): Token[] {
     index += 1;
   }
   tokens.push({ kind: "eof", text: "", start: sql.length, end: sql.length });
-  return tokens;
+  return tokens.some((token) => token.unicode) ? decodeUnicodeStrings(tokens) : tokens;
+}
+
+/**
+ * The tokens with each `U&'…'` string decoded (next/ only): with the character its
+ * `UESCAPE '…'` clause names, which the clause's two tokens then leave the stream, else `\`.
+ */
+function decodeUnicodeStrings(tokens: readonly Token[]): Token[] {
+  const out: Token[] = [];
+  let skip = 0;
+  for (const [index, token] of tokens.entries()) {
+    if (skip > 0) {
+      skip -= 1;
+      continue;
+    }
+    if (!token.unicode) {
+      out.push(token);
+      continue;
+    }
+    let escape = "\\";
+    const clause = tokens[index + 1];
+    if (
+      clause?.kind === "identifier" &&
+      !clause.quoted &&
+      clause.text.toLowerCase() === "uescape"
+    ) {
+      const named = tokens[index + 2];
+      if (named?.kind !== "string" || named.unicode)
+        throw new EscapeStringError(
+          "UESCAPE must be followed by a simple string literal",
+          "42601",
+          named?.start ?? clause.end,
+          Math.max(1, (named?.end ?? clause.end) - (named?.start ?? clause.end)),
+        );
+      if (!isUnicodeEscapeCharacter(named.text))
+        throw new EscapeStringError(
+          "invalid Unicode escape character",
+          "42601",
+          named.start,
+          named.end - named.start,
+        );
+      escape = named.text;
+      skip = 2;
+    }
+    out.push({
+      kind: "string",
+      text: decodeUnicodeString(token.text, escape, token.start),
+      start: token.start,
+      end: token.end,
+    });
+  }
+  return out;
 }
 
 function validateSqlSource(sql: string): void {

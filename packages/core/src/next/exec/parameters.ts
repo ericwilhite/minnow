@@ -250,6 +250,7 @@ export function prepareParameters(
           `$${String(slot + 1)}: undefined is not a parameter value`,
           slot,
         );
+      checkEncoding(value, slot);
       const length =
         typeof value === "string"
           ? value.length
@@ -295,11 +296,6 @@ export function prepareParameters(
                   `invalid input value for enum ${type.name}: "${value}"`,
                   slot,
                   "22P02",
-                );
-              if (value.includes("\0"))
-                throw new ParameterBindError(
-                  `$${String(slot + 1)}: text cannot contain a zero byte`,
-                  slot,
                 );
               const length = utf8Sizes[slot];
               if (length === null || length === undefined)
@@ -368,6 +364,7 @@ export function bindParameter(
   slot: number,
   charge: ByteCharge,
 ): FlatVector {
+  checkEncoding(value, slot);
   const size = runToEnd(sizeOf(type, value, new Slice(Infinity), charge));
   return materialize(type, value, slot, prepaid(charge, size.bytes + size.scratch));
 }
@@ -411,8 +408,16 @@ export function clockParameter(type: PhysicalType, micros: bigint): FlatVector {
   });
 }
 
+/**
+ * PostgreSQL checks each parameter's encoding before its type reads it, so a zero byte in any
+ * parameter text is 22021, whatever the parameter's type.
+ */
+function checkEncoding(value: ParameterValue, slot: number): void {
+  if (typeof value === "string" && value.includes("\0"))
+    throw new ParameterBindError('invalid byte sequence for encoding "UTF8": 0x00', slot, "22021");
+}
+
 function text(value: string, type: PhysicalType = TEXT): FlatVector {
-  if (value.includes("\0")) throw new RangeError("text cannot contain a zero byte");
   const bytes = new TextEncoder().encode(value);
   return vector(type, { layout: "varlen", bytes, offsets: Int32Array.of(0, bytes.length) });
 }

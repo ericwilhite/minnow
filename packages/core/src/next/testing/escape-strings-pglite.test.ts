@@ -1,0 +1,445 @@
+/**
+ * Law (PostgreSQL 18, sql-syntax-lexical 4.1.2.2 "String Constants with C-Style Escapes" and
+ * 4.1.2.3 "String Constants with Unicode Escapes"; scan.l, parser.c str_udeescape): in `E'…'`,
+ * octal and hex escapes make bytes (octal keeps the low 8 bits) and the literal's bytes must be
+ * UTF-8 with no zero byte (22021); `\uXXXX` and `\UXXXXXXXX` make code points, a UTF-16 surrogate
+ * pair making one; a code point of 0, past U+10FFFF or an unpaired surrogate is 42601, and a short
+ * `\u`/`\U` is 22025. In `U&'…'` [UESCAPE 'c'], `cXXXX` and `c+XXXXXX` make code points with the
+ * same rules, every error 42601. A parameter holding a zero byte is 22021 whatever its type.
+ * NUL_STRING_ESCAPE_ACCEPTED, ESCAPE_STRING_BYTES_AS_CODE_POINTS (`E'\303\251'` was `Ã©`),
+ * ESCAPE_STRING_LONG_UNICODE_UNSUPPORTED and ESCAPE_STRING_BAD_UNICODE_ACCEPTED.
+ *
+ * Each history builds one literal from drawn pieces (plain text, simple escapes, byte escapes
+ * forming valid or invalid UTF-8 or a zero byte, Unicode escapes, pairs, lone surrogates, bad code
+ * points, short escapes) and uses it in one context: a SELECT, an INSERT, a literal or expression
+ * DEFAULT, a CHECK, a generated column or a view body. The last four are stored as written and
+ * parsed again when used. Or it binds a parameter that may hold a zero byte. Each statement is
+ * compared with PGlite: the rows, or the SQLSTATE (and the message for 22021, which names the
+ * offending bytes).
+ */
+import { PGlite } from "@electric-sql/pglite";
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import { createReach, NEXT_ESCAPE_STRING_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { publicOwner } from "./public-owner.test.fixture.js";
+
+type Reached = (typeof NEXT_ESCAPE_STRING_REACH)[number];
+
+/** A piece of a literal: its spelling, the state it credits, and the error it makes, if any. */
+interface Piece {
+  readonly sql: string;
+  readonly state: Reached | null;
+  readonly fault: Reached | null;
+}
+const ok = (sql: string, state: Reached | null = null): Piece => ({ sql, state, fault: null });
+const bad = (sql: string, fault: Reached): Piece => ({ sql, state: null, fault });
+
+const octal = (byte: number) => `\\${byte.toString(8).padStart(3, "0")}`;
+const hex = (byte: number) => `\\x${byte.toString(16).padStart(2, "0")}`;
+const utf8 = (code: number) => [...new TextEncoder().encode(String.fromCodePoint(code))];
+const hex4 = (code: number) => code.toString(16).padStart(4, "0");
+const hex6 = (code: number) => code.toString(16).padStart(6, "0");
+const hex8 = (code: number) => code.toString(16).padStart(8, "0");
+
+/** Plain text, one quote doubled, and characters past ASCII. */
+const PLAIN = ["a", "Zq", " ", "é", "😀", "''", "✓", "x y", "0"];
+const CODE_POINTS = [0x41, 0xe9, 0x7f, 0x20ac, 0xffff];
+const ASTRAL = [0x1f600, 0x10ffff, 0x10000];
+/**
+ * Bytes that are not UTF-8, one kind for each row of PostgreSQL's pg_utf8_islegal (and its
+ * length by lead byte). Each kind is drawn alike, however many spellings it has, and has its own
+ * reach state, so a validator missing any one row is seen.
+ */
+const INVALID_BYTES: ReadonlyArray<readonly [Reached, ReadonlyArray<readonly number[]>]> = [
+  [
+    "a truncated or broken UTF-8 sequence in byte escapes, refused 22021",
+    [[0x80], [0xc3], [0xe2, 0x82], [0xe2, 0x82, 0x28], [0xf0, 0x9f, 0x98, 0x28]],
+  ],
+  [
+    "an overlong two-byte form (C0, C1) in byte escapes, refused 22021",
+    [
+      [0xc0, 0x80],
+      [0xc1, 0xbf],
+    ],
+  ],
+  [
+    "an overlong three-byte form (E0 80-9F) in byte escapes, refused 22021",
+    [
+      [0xe0, 0x9f, 0xbf],
+      [0xe0, 0x80, 0x80],
+    ],
+  ],
+  [
+    "a surrogate's UTF-8 form (ED A0-BF) in byte escapes, refused 22021",
+    [
+      [0xed, 0xa0, 0x80],
+      [0xed, 0xbf, 0xbf],
+    ],
+  ],
+  [
+    "an overlong four-byte form (F0 80-8F) in byte escapes, refused 22021",
+    [
+      [0xf0, 0x8f, 0xbf, 0xbf],
+      [0xf0, 0x80, 0x80, 0x80],
+    ],
+  ],
+  [
+    "UTF-8 past U+10FFFF (F4 90-BF) in byte escapes, refused 22021",
+    [
+      [0xf4, 0x90, 0x80, 0x80],
+      [0xf4, 0xbf, 0xbf, 0xbf],
+    ],
+  ],
+  [
+    "a lead byte past F4 in byte escapes, refused 22021",
+    [[0xf5, 0x80, 0x80, 0x80], [0xff], [0xf8, 0x88, 0x80, 0x80, 0x80]],
+  ],
+];
+/** Code points at the edges of each UTF-8 length and of pg_utf8_islegal's rows. */
+const BYTE_CODE_POINTS = [
+  0x41, 0x80, 0xe9, 0x7ff, 0x800, 0x20ac, 0xd7ff, 0xe000, 0x10000, 0x1f600, 0x10ffff,
+];
+
+const ePiece: fc.Arbitrary<Piece> = fc.oneof(
+  { weight: 4, arbitrary: fc.constantFrom(...PLAIN).map((text) => ok(text)) },
+  {
+    weight: 2,
+    arbitrary: fc
+      .constantFrom("\\n", "\\t", "\\v", "\\b", "\\f", "\\r", "\\'", "\\\\", "\\q", "\\8", "\\xg")
+      .map((text) => ok(text)),
+  },
+  {
+    weight: 3,
+    arbitrary: fc
+      .tuple(fc.constantFrom(...BYTE_CODE_POINTS), fc.boolean())
+      .map(([code, useOctal]) =>
+        useOctal
+          ? ok(utf8(code).map(octal).join(""), "octal bytes forming UTF-8, accepted")
+          : ok(utf8(code).map(hex).join(""), "hex bytes forming UTF-8, accepted"),
+      ),
+  },
+  {
+    weight: 5,
+    arbitrary: fc
+      .tuple(
+        fc.oneof(
+          ...INVALID_BYTES.map(([fault, spellings]) =>
+            fc.constantFrom(...spellings).map((bytes) => [bytes, fault] as const),
+          ),
+        ),
+        fc.boolean(),
+      )
+      .map(([[bytes, fault], useOctal]) => bad(bytes.map(useOctal ? octal : hex).join(""), fault)),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .constantFrom("\\0", "\\00", "\\000", "\\x0", "\\x00", "\\400")
+      .map((text) => bad(text, "a zero byte escape, refused 22021")),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .constantFrom("\\501", "\\541", "\\472", "\\777")
+      .map((text) =>
+        text === "\\777"
+          ? bad(text, "a lead byte past F4 in byte escapes, refused 22021")
+          : ok(text, "an octal escape past \\377, low byte kept"),
+      ),
+  },
+  {
+    weight: 3,
+    arbitrary: fc.oneof(
+      fc
+        .constantFrom(...CODE_POINTS)
+        .map((code) => ok(`\\u${hex4(code)}`, "a \\u escape, accepted")),
+      fc
+        .constantFrom(...CODE_POINTS, ...ASTRAL)
+        .map((code) => ok(`\\U${hex8(code)}`, "a \\U escape, accepted")),
+    ),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .constantFrom("\\uD83D\\uDE00", "\\uD83D\\U0000DE00", "\\U0000D83D\\uDE00", "\\udbff\\udfff")
+      .map((text) => ok(text, "a surrogate pair, accepted")),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .constantFrom("\\uD83D", "\\uDE00", "\\uD83Dx", "\\uD800\\u0041", "\\U0000DC00", "\\uD83D\\n")
+      .map((text) => bad(text, "a lone surrogate, refused 42601")),
+  },
+  {
+    weight: 1,
+    arbitrary: fc
+      .constantFrom("\\u0000", "\\U00000000", "\\U00110000", "\\UFFFFFFFF")
+      .map((text) => bad(text, "a zero or out-of-range code point, refused 42601")),
+  },
+  {
+    weight: 1,
+    // A short escape ends at a character no hex digit can start.
+    arbitrary: fc
+      .constantFrom("\\u", "\\u0", "\\u00e", "\\U0001F60", "\\Ug", "\\U")
+      .map((text) => bad(`${text}~`, "a short \\u or \\U escape, refused 22025")),
+  },
+);
+
+/** A U& piece for escape character `e`. */
+function uPiece(e: string): fc.Arbitrary<Piece> {
+  const escaped = (text: string) => text.replaceAll(e, e + e);
+  return fc.oneof(
+    { weight: 4, arbitrary: fc.constantFrom(...PLAIN, "\\").map((text) => ok(escaped(text))) },
+    { weight: 1, arbitrary: fc.constant(ok(e + e)) },
+    {
+      weight: 4,
+      arbitrary: fc.oneof(
+        fc
+          .constantFrom(...CODE_POINTS)
+          .map((code) => ok(`${e}${hex4(code)}`, "a U& escape, accepted")),
+        fc
+          .constantFrom(...CODE_POINTS, ...ASTRAL)
+          .map((code) => ok(`${e}+${hex6(code)}`, "a U& escape, accepted")),
+        fc
+          .constantFrom(`${e}D83D${e}DE00`, `${e}+00D83D${e}DE00`)
+          .map((text) => ok(text, "a U& escape, accepted")),
+      ),
+    },
+    {
+      weight: 2,
+      arbitrary: fc
+        .constantFrom(
+          `${e}D83D`,
+          `${e}DE00`,
+          `${e}D83Dx`,
+          `${e}D83D${e}${e}`,
+          `${e}0000`,
+          `${e}+110000`,
+          `${e}12~`,
+          `${e}+12~`,
+          `${e}~`,
+        )
+        .map((text) => bad(text, "a malformed U& escape, refused 42601")),
+    },
+  );
+}
+
+const VALID_UESCAPE = ["!", "#", "*", "~", "\\", "%"];
+const INVALID_UESCAPE = ["a", "+", " ", "!!", "''", "F"];
+
+/** A literal: E'…' or U&'…' [UESCAPE], from one to five pieces. */
+const literal = fc.oneof(
+  {
+    weight: 3,
+    arbitrary: fc.array(ePiece, { minLength: 1, maxLength: 5 }).map((pieces) => ({
+      sql: `E'${pieces.map((p) => p.sql).join("")}'`,
+      pieces,
+      form: "E" as const,
+    })),
+  },
+  {
+    weight: 2,
+    arbitrary: fc
+      .oneof(
+        { weight: 2, arbitrary: fc.constant({ escape: "\\", clause: "", refused: false }) },
+        {
+          weight: 3,
+          arbitrary: fc
+            .constantFrom(...VALID_UESCAPE)
+            .map((escape) => ({ escape, clause: ` UESCAPE '${escape}'`, refused: false })),
+        },
+        {
+          weight: 1,
+          // An invalid escape character: the body is spelled with `\`, refused before decoding.
+          arbitrary: fc
+            .constantFrom(...INVALID_UESCAPE)
+            .map((escape) => ({ escape: "\\", clause: ` UESCAPE '${escape}'`, refused: true })),
+        },
+      )
+      .chain(({ escape, clause, refused }) =>
+        fc.array(uPiece(escape), { minLength: 1, maxLength: 5 }).map((pieces) => ({
+          sql: `U&'${pieces.map((p) => p.sql).join("")}'${clause}`,
+          pieces: refused ? [bad("", "an invalid UESCAPE character, refused 42601")] : pieces,
+          form: clause === "" ? ("U&" as const) : ("UESCAPE" as const),
+        })),
+      ),
+  },
+);
+
+/** Where a history uses its literal `l`: the statements, then the context's reach state. */
+const CONTEXTS: Record<
+  string,
+  {
+    readonly run: (l: string) => string[];
+    readonly drop: string | null;
+    readonly state: Reached | null;
+  }
+> = {
+  select: { run: (l) => [`SELECT ${l} AS v`], drop: null, state: null },
+  insert: {
+    run: (l) => [
+      "CREATE TABLE s (k integer, v text)",
+      `INSERT INTO s VALUES (1, ${l})`,
+      "SELECT v FROM s",
+    ],
+    drop: "DROP TABLE IF EXISTS s",
+    state: "in an INSERT",
+  },
+  "literal default": {
+    run: (l) => [
+      `CREATE TABLE d (k integer, v text DEFAULT ${l})`,
+      "INSERT INTO d (k) VALUES (1)",
+      "SELECT v FROM d",
+    ],
+    drop: "DROP TABLE IF EXISTS d",
+    state: "in a literal DEFAULT",
+  },
+  "expression default": {
+    run: (l) => [
+      `CREATE TABLE d (k integer, v text DEFAULT (${l} || '.'))`,
+      "INSERT INTO d (k) VALUES (1)",
+      "SELECT v FROM d",
+    ],
+    drop: "DROP TABLE IF EXISTS d",
+    state: "in an expression DEFAULT",
+  },
+  check: {
+    run: (l) => [
+      `CREATE TABLE c (k integer, v text CHECK (v <> ${l}))`,
+      "INSERT INTO c VALUES (1, 'plain')",
+      `INSERT INTO c VALUES (2, ${l})`,
+      "SELECT k FROM c ORDER BY 1",
+    ],
+    drop: "DROP TABLE IF EXISTS c",
+    state: "in a CHECK",
+  },
+  generated: {
+    run: (l) => [
+      `CREATE TABLE g (k integer, v text GENERATED ALWAYS AS (${l}) STORED)`,
+      "INSERT INTO g (k) VALUES (1)",
+      "SELECT v FROM g",
+    ],
+    drop: "DROP TABLE IF EXISTS g",
+    state: "in a generated column",
+  },
+  view: {
+    run: (l) => [`CREATE VIEW w AS SELECT ${l} AS v`, "SELECT v FROM w"],
+    drop: "DROP VIEW IF EXISTS w",
+    state: "in a view body",
+  },
+};
+
+// A fresh PGlite and a fresh owner per seed: one PGlite answers 54001 after a few thousand
+// statements, and one seed's failure (a mutant's, while shrinking) must not fail the next seed.
+let pg: PGlite;
+let db: MinnowDatabaseClient;
+
+/** The rows, or the SQLSTATE; for 22021 the message too, which spells the offending bytes. */
+const failure = (code: string, message: string) => (code === "22021" ? `${code} ${message}` : code);
+const rows = (values: ReadonlyArray<readonly unknown[]>) => `ok ${JSON.stringify(values)}`;
+
+async function postgres(sql: string, params: unknown[] = []): Promise<string> {
+  try {
+    return rows((await pg.query<unknown[]>(sql, params, { rowMode: "array" })).rows);
+  } catch (error) {
+    const { code, message } = error as { code?: string; message?: string };
+    return failure(String(code), String(message));
+  }
+}
+async function next(sql: string, params: readonly string[] = []): Promise<string> {
+  try {
+    return rows((await db.execute(sql, params)).tuples());
+  } catch (error) {
+    const { sqlState, message } = error as { sqlState?: string; message?: string };
+    return failure(String(sqlState), String(message));
+  }
+}
+
+/** A parameter's text, which may hold a zero byte, and the type it is read as. */
+const NUL_TEXTS = ["a\u0000b", "\u0000", "1\u0000"];
+const parameter = fc.oneof(
+  fc.record({
+    value: fc.constantFrom(...NUL_TEXTS, "plain", "é😀", "12"),
+    type: fc.constantFrom("text", "integer", "varchar"),
+  }),
+  // next/ reads date text with its own codes (22023 for 22007), so dates only hold a zero byte.
+  fc.record({ value: fc.constantFrom(...NUL_TEXTS), type: fc.constant("date") }),
+);
+
+const history = fc.oneof(
+  {
+    weight: 6,
+    arbitrary: fc.record({
+      literal,
+      context: fc.constantFrom(...Object.keys(CONTEXTS)),
+    }),
+  },
+  { weight: 1, arbitrary: fc.record({ parameter }) },
+);
+
+for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
+  it(`decodes escape strings and parameters as PostgreSQL (seed ${String(seed)})`, async () => {
+    const reach = createReach("next escape strings", NEXT_ESCAPE_STRING_REACH, { minimum: 3 });
+    pg = new PGlite();
+    const owner = await publicOwner();
+    db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    await fc.assert(
+      fc.asyncProperty(history, async (drawn) => {
+        reach.beginHistory();
+        if ("parameter" in drawn) {
+          const { value, type } = drawn.parameter;
+          const sql = `SELECT $1::${type} AS v`;
+          const expected = await postgres(sql, [value]);
+          expect({ sql, value, answer: await next(sql, [value]) }).toEqual({
+            sql,
+            value,
+            answer: expected,
+          });
+          if (value.includes("\u0000") && expected.startsWith("22021"))
+            reach.reach("a zero byte in a parameter, refused 22021");
+          return;
+        }
+        const { literal: lit, context } = drawn;
+        const use = CONTEXTS[context];
+        if (use === undefined) throw new Error(`unknown context ${context}`);
+        let accepted = true;
+        let firstFailure: string | null = null;
+        try {
+          for (const sql of use.run(lit.sql)) {
+            const expected = await postgres(sql);
+            expect({ literal: lit.sql, sql, answer: await next(sql) }).toEqual({
+              literal: lit.sql,
+              sql,
+              answer: expected,
+            });
+            if (!expected.startsWith("ok") && expected !== "23514") {
+              accepted = false;
+              firstFailure ??= expected.slice(0, 5);
+            }
+          }
+        } finally {
+          if (use.drop !== null) {
+            await postgres(use.drop);
+            await next(use.drop);
+          }
+        }
+        const faults = new Set(lit.pieces.flatMap((p) => (p.fault === null ? [] : [p.fault])));
+        if (accepted) {
+          for (const piece of lit.pieces) if (piece.state !== null) reach.reach(piece.state);
+          if (lit.form === "UESCAPE") reach.reach("a U& string with UESCAPE, accepted");
+          if (lit.pieces.some((p) => p.state === null) && lit.pieces.some((p) => p.state !== null))
+            reach.reach("escapes mixed with plain text, accepted");
+          if (use.state !== null) reach.reach(use.state);
+        } else if (faults.size === 1) {
+          const [fault] = faults;
+          if (fault?.endsWith(firstFailure ?? "")) reach.reach(fault);
+        }
+      }),
+      { seed, numRuns: 400 },
+    );
+    await pg.close();
+    await owner.close();
+    reach.assertReached();
+  }, 600_000);

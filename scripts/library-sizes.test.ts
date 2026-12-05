@@ -59,9 +59,12 @@ describe("compressed download budgets", () => {
     // one table; query.js and optimizer.js route through it): 575,478 combined gzip bytes (+760
     // over main 574,718, which had 2 bytes left). Raise once by 1 KiB; the client is
     // byte-identical and the private-input isolation stays unchanged.
+    // #110 escape strings read as PostgreSQL does under next/ (engine/escape-strings.js and the
+    // tokenizer branches in query.js): 577,368 combined gzip bytes (+1,722 over main 20db82c5).
+    // Raise once by 1.75 KiB; the client is byte-identical and the private-input isolation stays.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(562.25 * 1024);
+    ).toBeLessThanOrEqual(564 * 1024);
   });
 });

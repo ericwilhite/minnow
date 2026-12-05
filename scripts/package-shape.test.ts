@@ -318,7 +318,11 @@ describe("published core tarball", () => {
       // query.js +1,146, plan/model.d.ts +418, sql-feature-matrix.json +356, query.d.ts +265,
       // optimizer.js +131, row-locking.js -32. Raise packed once by 2,750 over main's cap;
       // unpacked/isolation limits stay unchanged and next/ does not ship.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_034_000);
+      // #110 escape strings read as PostgreSQL does under next/: 1,036,403 packed bytes (+2,501
+      // over main 20db82c5's 1,033,902), unpacked +7,465 (stripped, as packed):
+      // engine/escape-strings.js +5,764 (new; the one decoder), query.js +1,701 (E'…' and U&'…'
+      // routed through it). Raise packed once by 2,500; unpacked/isolation limits stay.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_036_500);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");
