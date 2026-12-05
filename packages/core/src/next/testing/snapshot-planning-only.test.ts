@@ -151,6 +151,7 @@ it("a prepare takes the snapshot exactly where PostgreSQL's Parse does", async (
     "CREATE TABLE z (a integer GENERATED ALWAYS AS (1) STORED)",
     // ... and when next/ cannot lower it (an unknown type), its failed prepare reads past CREATE.
     "CREATE TABLE z (a integer GENERATED ALWAYS AS (1) STORED, b no_such_type)",
+    "CREATE TABLE z (a text DEFAULT E'a'\n'\\') AS (', b no_such_type)",
     // Analysed at Parse: EXPLAIN, DECLARE, CALL (failing in next/ too). Not: DO, PREPARE.
     "EXPLAIN SELECT 1",
     "DECLARE c CURSOR FOR SELECT 1",

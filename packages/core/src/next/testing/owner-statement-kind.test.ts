@@ -51,6 +51,7 @@ const STATEMENTS: ReadonlyArray<readonly string[]> = [
   ["SELECT", "'x; COMMIT'"],
   ["SELECT", "'it''s; BEGIN'"],
   ["SELECT", "E'a\\'; COMMIT'"],
+  ["SELECT", "E'a'\n'\\'; COMMIT'"],
   ["SELECT", "$$; BEGIN $$"],
   ["SELECT", "$q$ ; END $q$"],
   ["SELECT", '"commit"', "FROM", "t"],

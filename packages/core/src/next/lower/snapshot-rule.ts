@@ -13,6 +13,7 @@
  * request) takes the snapshot in next/ unless its first word starts a statement that takes none:
  * the divergence `syntax-error-snapshot` (testing/divergences.ts).
  */
+import { quoteContinuation } from "../../quote-continuation.js";
 
 /**
  * The first words of the statements `PlannedStmtRequiresSnapshot` (utility.c, PostgreSQL 18)
@@ -234,8 +235,11 @@ function quoted(text: string, from: number, quote: string, backslash: boolean): 
   while (index < text.length) {
     if (backslash && text[index] === "\\") index += 2;
     else if (text[index] === quote && text[index + 1] === quote) index += 2;
-    else if (text[index] === quote) return index + 1;
-    else index += 1;
+    else if (text[index] === quote) {
+      const continued = quote === "'" ? quoteContinuation(text, index + 1) : -1;
+      if (continued < 0) return index + 1;
+      index = continued + 1;
+    } else index += 1;
   }
   return text.length;
 }
