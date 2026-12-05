@@ -19,11 +19,12 @@
  * starts. The step waits; R queues; the holder closes. INSERT, and UPDATE (its new row versions
  * go through the same admission and append).
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import fc from "fast-check";
 import { afterEach, expect, it } from "vitest";
 import { MAX_LSN, type Snapshot } from "../access/snapshot.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import { Governor, type Grant } from "../memory/governor.js";
+import { Governor, GovernorStallError, type Grant } from "../memory/governor.js";
 import { createReach, STEP_CANCEL_REACH, STEP_HOLD_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { need } from "./bytes.js";
@@ -67,41 +68,154 @@ const sleep = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
-/** Requests waiting in the governor now: its queues and its turnstile. */
-const waitersIn = (governor: Governor) => {
-  const q = governor.queueLengths;
-  return q.loans + q.reads + q.holders + q.session + q.admissions + governor.turnstileWaiters;
-};
+/** The row wait a step's admission makes in the governor (`#waitForRows`, engine.ts). */
+const ROW_WAIT = "write path memtable";
+/** The step a governor request is made for: the work run inside `stepTag.run(tag, …)`. */
+const stepTag = new AsyncLocalStorage<object>();
+/** One request a step waits on in the governor; `left`: when it left the queue (`clock`). */
+interface StepWait {
+  readonly label: string;
+  left?: number;
+}
+/** One step's view in `watchStepWaits`. */
+interface StepView {
+  /** Its requests waiting in the governor now, by label. */
+  own(): readonly string[];
+  /** The first request of its own that the governor's stall detector ended. */
+  stalled(): string | undefined;
+}
 /**
- * The work settles, or the step waits in the governor (a queued request or a turnstile waiter
- * beyond the `others` it did not make), whichever comes first: decided by the step's state, never
- * by a clock (STEP_HOLD_REACH_TIMING: a 200 ms window let a slow run free the step's tight
- * metadata before its freezes, so no pin came from its hold and that state went unreached; the
- * cancel property's windows decided whether A and B had waited). `parked`: the test itself holds
- * the work (a hook it awaits). The stall bound only ends a history that neither settles nor
- * waits, as `within` does after it. `waiting`: released because a waiter appeared, with the
- * count it saw (`waiters`), so a caller can check whose wait that was.
+ * Each wait a step makes in the governor, by the step that made it (STEP_HOLD_REACH_TIMING; #115
+ * review: net queue counts credited a flush begun before the step to it, and missed a waiter the
+ * stall detector replaced). An `admit` or `admitGroup` made inside `stepTag.run(tag, …)` is the
+ * step's: its row wait, its metadata growth (credits.ts `#growTo`), and the growth of a flush its
+ * relief runs on its call path. Work begun outside the step, such as an earlier write's flush
+ * still running, keeps the context it began in and is never the step's.
+ * A request is listed from its call until it leaves the queue: `onLeave`, which the governor runs
+ * as it serves or withdraws it, or its settlement. Once the microtasks have run, a listed one is
+ * queued, since the governor queues a request it cannot serve in the call itself. `tick` orders
+ * those leaves against another request's (`onLeave` of R's).
+ */
+function watchStepWaits() {
+  const prototype = Governor.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
+  const { admit, admitGroup } = prototype;
+  const waits = new Map<object, Set<StepWait>>();
+  /** The first of each step's requests the governor's stall detector ended. */
+  const stalls = new Map<object, string>();
+  let clock = 0;
+  const enter = (label: string) => {
+    const tag = stepTag.getStore();
+    if (tag === undefined) return null;
+    const list = waits.get(tag) ?? new Set<StepWait>();
+    waits.set(tag, list);
+    const wait: StepWait = { label };
+    list.add(wait);
+    const leave = () => {
+      if (list.delete(wait)) wait.left = ++clock;
+    };
+    return {
+      leave,
+      settled: (made: Promise<unknown>) => {
+        made.then(leave, (error: unknown) => {
+          leave();
+          if (error instanceof GovernorStallError && !stalls.has(tag)) stalls.set(tag, label);
+        });
+      },
+    };
+  };
+  prototype.admit = function (this: Governor, options: Parameters<Governor["admit"]>[0]) {
+    const entered = enter(options.label);
+    const made = admit.call(this, options);
+    entered?.settled(made);
+    return made;
+  };
+  prototype.admitGroup = function (this: Governor, options: Parameters<Governor["admitGroup"]>[0]) {
+    const entered = enter(options.label);
+    if (entered === null) return admitGroup.call(this, options);
+    const { onLeave } = options;
+    const made = admitGroup.call(this, {
+      ...options,
+      onLeave: () => {
+        entered.leave();
+        onLeave?.();
+      },
+    });
+    entered.settled(made);
+    return made;
+  };
+  /** The step's requests waiting now, by label. */
+  const of = (tag: object): readonly string[] =>
+    [...(waits.get(tag) ?? [])].map((wait) => wait.label);
+  return {
+    of,
+    /** The step's request with this label waiting now, if any. */
+    pending: (tag: object, label: string) =>
+      [...(waits.get(tag) ?? [])].find((wait) => wait.label === label),
+    /** The step's waits, and the request of its own the stall detector ended, if any. */
+    step: (tag: object): StepView => ({
+      own: () => of(tag),
+      stalled: () => stalls.get(tag),
+    }),
+    /** The next leave time, for a request this does not watch. */
+    tick: () => ++clock,
+    restore() {
+      prototype.admit = admit;
+      prototype.admitGroup = admitGroup;
+    },
+  };
+}
+/**
+ * The work settles, its step waits in the governor on a request of its own (`own`, from
+ * `watchStepWaits`), or the test itself holds it (`parked`: a hook it awaits), whichever comes
+ * first, checked after each timer turn: decided by the step's state, never by a clock
+ * (STEP_HOLD_REACH_TIMING: a 200 ms window let a slow run free the step's tight metadata before its
+ * freezes, so no pin came from its hold; the cancel property's windows decided whether A and B had
+ * waited). It never advances a history on the clock: a step that does none of these in 8 s fails,
+ * after one more check, with what it saw; so does one whose own wait the governor's stall detector
+ * ended (5 s, `Governor.stallAfterMs`), which only a wait this missed can reach.
  */
 async function settledOrWaiting<T>(
+  step: string,
   work: Promise<T>,
   governor: Governor,
-  others: () => number,
+  own: StepView,
   parked: () => boolean = () => false,
-) {
+): Promise<{ result: T | typeof PENDING; own: readonly string[]; parked: boolean }> {
   const outcome: { settled: boolean; value?: T } = { settled: false };
   void work.then((value) => {
     outcome.settled = true;
     outcome.value = value;
   });
-  // Checked first before any turn passes: the work has run only to its first await, so a waiter
-  // seen then is one it did not make.
-  for (const stall = Date.now() + 8_000; Date.now() < stall; await sleep(0)) {
-    if (outcome.settled) return { result: outcome.value as T, waiting: false, waiters: 0 };
-    const waiters = waitersIn(governor);
-    if (parked() || waiters > others()) return { result: PENDING, waiting: true, waiters };
+  for (const stall = Date.now() + 8_000; ;) {
+    await sleep(0);
+    const expired = Date.now() >= stall;
+    const stalled = own.stalled();
+    if (stalled !== undefined)
+      throw new Error(
+        `${step}'s wait "${stalled}" was ended by the governor's stall detector: it waited ` +
+          `unreleased, the governor's ${JSON.stringify(governor.queueLengths)}`,
+      );
+    if (outcome.settled) return { result: outcome.value as T, own: [], parked: false };
+    if (parked()) return { result: PENDING, own: [], parked: true };
+    const waits = own.own();
+    if (waits.length > 0) return { result: PENDING, own: waits, parked: false };
+    if (expired)
+      throw new Error(
+        `${step} neither settled, waited in the governor nor was parked in 8 s: its waits none, ` +
+          `the governor's ${JSON.stringify(governor.queueLengths)}, turnstile ` +
+          String(governor.turnstileWaiters),
+      );
   }
-  return { result: PENDING, waiting: false, waiters: waitersIn(governor) };
 }
+/** A release that found the step waiting found a request of the step's own (#115 review). */
+const expectOwnWait = (
+  step: string,
+  released: { result: unknown; own: readonly string[]; parked: boolean },
+) => {
+  if (released.result === PENDING && !released.parked)
+    expect(released.own, `${step} waits on a request of its own`).not.toEqual([]);
+};
 const answerOf = (error: unknown) => {
   const { name, sqlState, message } = error as {
     name?: string;
@@ -214,9 +328,13 @@ interface Outcome {
   readonly ended: string;
   /** R held its grant for good (`rHolds`, registered) while the step had not settled. */
   readonly rHeld: boolean;
-  /** The step waited for its rows in the governor at any time before it settled (`waited` looks
-   * only at its first 200 ms). */
+  /** The step waited for its rows in the governor at any time before it settled (`waited` is
+   * sampled when the test decides to release the other holder; this, after the write). */
   readonly rowWaited: boolean;
+  /** R queued behind the step's own row wait: asked while it waited, and not served at once. */
+  readonly rBehind: boolean;
+  /** R, queued behind, was served once the step's row wait had been. */
+  readonly rAfter: boolean;
 }
 
 /** One history: R queued behind the waiting step, or (`withR` false) the step alone. */
@@ -248,6 +366,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
     admits++;
     return admit.apply(this, args);
   };
+  const steps = watchStepWaits();
   probe.holdRowsWhileWaiting = function (this: WriteCredits, bytes: number) {
     const release = original.call(this, bytes);
     const pins = watched?.maintenance.stepPins ?? 0;
@@ -263,6 +382,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
   } finally {
     probe.holdRowsWhileWaiting = original;
     engine.admit = admit;
+    steps.restore();
   }
   async function run(): Promise<Outcome> {
     let flushing = false;
@@ -478,47 +598,78 @@ async function history(h: History, withR = true, released?: () => void): Promise
         let rHeldBeside = false;
         const asked = Math.max(1, Math.floor(h.share * free + idle / 2));
         let queued: Promise<void> = Promise.resolve();
+        const stepId = {};
+        // Set by `queueR` (a closure, so not narrowed here).
+        const rAsked = { behind: false };
+        let rBehind = false;
+        let rAfter = false;
         const queueR = () => {
-          queued = governor.admit({ label: "R", minimumBytes: asked, spillable: false }).then(
-            (grant) => {
-              r = "served";
-              if (h.rHolds === true && result === "pending") {
-                rGrant = grant;
-                rHeldBeside = true;
-                rLifetime = governor.registerPermanent(() => grant.held, "R");
-              } else grant.close();
-            },
-            (error: unknown) => {
-              r = answerOf(error);
-            },
-          );
+          // Behind the step: asked while its own row wait is queued (`rFirst` asks before it).
+          const ahead = steps.pending(stepId, ROW_WAIT);
+          rAsked.behind = ahead !== undefined;
+          // One grant, admitted as `admit` admits it, for `onLeave`: the governor runs it as it
+          // serves R, so the order against the step's row wait is the drain's, not the promises'.
+          let rLeft = 0;
+          queued = governor
+            .admitGroup({
+              label: "R",
+              grants: [{ label: "R", minimumBytes: asked, spillable: false }],
+              onLeave: () => {
+                rLeft = steps.tick();
+              },
+            })
+            .then(
+              ([served]) => {
+                const grant = need(served);
+                r = "served";
+                // Served after the step's row wait it queued behind left the queue.
+                if (ahead?.left !== undefined && ahead.left < rLeft) rAfter = true;
+                if (h.rHolds === true && result === "pending") {
+                  rGrant = grant;
+                  rHeldBeside = true;
+                  rLifetime = governor.registerPermanent(() => grant.held, "R");
+                } else grant.close();
+              },
+              (error: unknown) => {
+                r = answerOf(error);
+              },
+            );
         };
         if (withR && h.rFirst === true) queueR();
-        const rQueuedFirst = withR && h.rFirst === true;
         const admitsBefore = admits;
         // A refusal thrown at once (UPDATE's delete half) is the step's answer too.
-        const write = (async () => {
-          await (h.kind === "insert"
-            ? statement
-                .table(t)
-                .insert(
-                  h.fk === true ? batch(ints(ids), values, ints(ids)) : batch(ints(ids), values),
-                  null,
-                )
-            : statement
-                .table(t, { assigned: [v] })
-                .update(batch(locators(located, t), values), null));
-        })().then(
-          () => "written",
-          (error: unknown) => answerOf(error),
-        );
+        const write = stepTag
+          .run(stepId, async () => {
+            await (h.kind === "insert"
+              ? statement
+                  .table(t)
+                  .insert(
+                    h.fk === true ? batch(ints(ids), values, ints(ids)) : batch(ints(ids), values),
+                    null,
+                  )
+              : statement
+                  .table(t, { assigned: [v] })
+                  .update(batch(locators(located, t), values), null));
+          })
+          .then(
+            () => "written",
+            (error: unknown) => answerOf(error),
+          );
         // The other holder and the tight metadata stay until the step is written, refused or
-        // waiting: the freezes before its wait meet them every run, whatever the machine's speed.
-        const { result: early } = await settledOrWaiting(write, governor, () =>
-          rQueuedFirst && r === "none" ? 1 : 0,
-        );
+        // waiting on its own request: the freezes before its wait meet them every run, whatever
+        // the machine's speed.
+        const gate = await settledOrWaiting("the step", write, governor, steps.step(stepId));
+        expectOwnWait("the step", gate);
+        const early = gate.result;
         const waited = path.maintenance.rowWaits > waitsBefore;
-        if (early === PENDING && withR && h.rFirst !== true) queueR();
+        // The row wait the release saw is one the engine counted for this step.
+        if (gate.own.includes(ROW_WAIT)) expect(waited, "the step's row wait counted").toBe(true);
+        if (early === PENDING && withR && h.rFirst !== true) {
+          queueR();
+          // Queued, not served or refused at once: still pending once the microtasks have run.
+          await sleep(0);
+          rBehind = rAsked.behind && r === "none";
+        }
         await sleep(10);
         other.close();
         other = null;
@@ -584,6 +735,8 @@ async function history(h: History, withR = true, released?: () => void): Promise
           ended,
           rHeld: rHeldBeside,
           rowWaited,
+          rBehind,
+          rAfter,
         };
       } finally {
         if (result === "pending") {
@@ -1036,8 +1189,8 @@ it("keeps every waiting step's rows from requests queued behind it, generated", 
         wrong.push({ seed, ...h, beside, alone: outcome.alone, law });
       reach.reach(h.kind === "insert" ? "an INSERT step" : "an UPDATE step");
       if (beside.waited) reach.reach("a step that waited for its rows");
-      if (beside.waited && beside.r !== "none") reach.reach("a request queued behind it");
-      if (beside.waited && beside.r === "served") reach.reach("the request served after it");
+      if (beside.rBehind) reach.reach("a request queued behind it");
+      if (beside.rBehind && beside.rAfter) reach.reach("the request served after it");
       if (h.memtableRows !== undefined && h.rows > h.memtableRows)
         reach.reach("a step crossing memtables");
       if (h.tight !== undefined && beside.r !== "none")
@@ -1250,6 +1403,7 @@ async function cancelled(o: Cancelled, withA: boolean) {
   let aLate = false;
   /** A's admission, served, held by `late` until B's step is admitted. */
   let aParked = false;
+  const steps = watchStepWaits();
   engine.admit = function (this: WritePathImpl, ...args: Parameters<WritePathImpl["admit"]>) {
     if (who === "B") {
       bAdmitted = true;
@@ -1298,30 +1452,34 @@ async function cancelled(o: Cancelled, withA: boolean) {
     if (other === null) throw new Error("the other holder");
     const waitsBefore = path.maintenance.rowWaits;
     let aWaited = false;
+    /** A had its own row wait in the governor when it was rolled back. */
+    let aLiveWait = false;
     /** When A's insert settled: before B's step was admitted, while it was in flight, or after. */
     let aEnded = "before B";
     let aWrite: Promise<unknown> = Promise.resolve();
     if (sA !== null) {
       who = "A";
-      const waitersBeforeA = waitersIn(governor);
+      const aId = {};
       const ids = Array.from({ length: o.aRows }, (_, i) => 100 + i);
-      aWrite = (async () => {
-        await sA
-          .table(t)
-          .insert(batch(ints(ids), texts(ids.map(() => "a".repeat(o.aWidth)))), null);
-      })().then(
-        () => undefined,
-        () => {
-          if (bAdmitted) aEnded = bSettled ? "after B" : "in flight";
-        },
+      aWrite = stepTag
+        .run(aId, async () => {
+          await sA
+            .table(t)
+            .insert(batch(ints(ids), texts(ids.map(() => "a".repeat(o.aWidth)))), null);
+        })
+        .then(
+          () => undefined,
+          () => {
+            if (bAdmitted) aEnded = bSettled ? "after B" : "in flight";
+          },
+        );
+      // Rolled back once its insert waits in the governor on a request of its own, is held by
+      // `late`, or settled: not after a fixed 100 ms.
+      expectOwnWait(
+        "A",
+        await settledOrWaiting("A", aWrite, governor, steps.step(aId), () => aParked),
       );
-      // Rolled back once its insert waits in the governor (or settled): not after a fixed 100 ms.
-      await settledOrWaiting(
-        aWrite,
-        governor,
-        () => waitersBeforeA,
-        () => aParked,
-      );
+      aLiveWait = steps.of(aId).includes(ROW_WAIT);
       aWaited = path.maintenance.rowWaits > waitsBefore;
       sA.rollback();
       if (o.mode === "transaction") txA.rollback();
@@ -1337,14 +1495,15 @@ async function cancelled(o: Cancelled, withA: boolean) {
     sB.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
     if (o.tight && metadata !== undefined) take(metadata, undo);
     who = "B";
-    // A's wait, if it is still queued, is not B's.
-    const waitersBeforeB = waitersIn(governor);
+    // B's own requests: A's wait, still queued, is not one of them.
+    const bId = {};
     const bIds = Array.from({ length: o.bRows }, (_, i) => 1 + i);
-    const bWrite = (async () => {
-      await sB
-        .table(t)
-        .insert(batch(ints(bIds), texts(bIds.map(() => "b".repeat(o.bWidth)))), null);
-    })()
+    const bWrite = stepTag
+      .run(bId, async () => {
+        await sB
+          .table(t)
+          .insert(batch(ints(bIds), texts(bIds.map(() => "b".repeat(o.bWidth)))), null);
+      })
       .then(
         () => "written",
         (error: unknown) => answerOf(error),
@@ -1352,15 +1511,12 @@ async function cancelled(o: Cancelled, withA: boolean) {
       .finally(() => {
         bSettled = true;
       });
-    const released = await settledOrWaiting(bWrite, governor, () => waitersBeforeB);
-    // B's wait is its own: the waiter its release saw is beyond those queued before B began (A's
-    // request, still queued, is not B's).
-    if (released.waiting)
-      expect(released.waiters, "the waiter B's release saw is B's own").toBeGreaterThan(
-        waitersBeforeB,
-      );
+    const released = await settledOrWaiting("B", bWrite, governor, steps.step(bId));
+    expectOwnWait("B", released);
     const early = released.result;
     const bWaited = path.maintenance.rowWaits > waitsBefore + (aWaited ? 1 : 0);
+    // The row wait B's release saw is one the engine counted for B, not A's.
+    if (released.own.includes(ROW_WAIT)) expect(bWaited, "B's row wait counted").toBe(true);
     const asked = Math.max(1, Math.floor(o.share * free));
     const queued =
       early === PENDING
@@ -1381,7 +1537,8 @@ async function cancelled(o: Cancelled, withA: boolean) {
       ?.release(0);
     const settled = await within(bWrite, 8_000);
     const b = settled === PENDING ? "pending" : settled;
-    await within(aWrite, 2_000);
+    // The rolled-back write answers its caller (#115 review P1): a lost answer hangs it.
+    expect(await within(aWrite, 2_000), "the rolled-back write settles").not.toBe(PENDING);
     let ended = "n/a";
     if (b === "written")
       try {
@@ -1403,12 +1560,14 @@ async function cancelled(o: Cancelled, withA: boolean) {
       ended,
       bWaited,
       aWaited,
+      aLiveWait,
       aEnded,
       aLate,
       failure: path.failure === null ? "null" : answerOf(path.failure),
     };
   } finally {
     engine.admit = admit;
+    steps.restore();
     other?.close();
     for (const each of undo) each();
     await harness.close();
@@ -1485,7 +1644,8 @@ it("lets a step rolled back while it waits take nothing from the next step, gene
           ? beside.b === "written" && beside.ended === alone.ended
           : typed(alone.b) && (beside.b === "written" || typed(beside.b)));
       if (!laws) wrong.push({ seed, ...o, beside: answer(beside), alone: answer(alone) });
-      reach.reach(`a step rolled back while it waited (${o.mode})`);
+      // Credited only when A had its own row wait queued at its rollback (#115 review).
+      if (beside.aLiveWait) reach.reach(`a step rolled back while it waited (${o.mode})`);
       if (beside.aWaited && beside.aEnded !== "before B")
         reach.reach("its admission resumed after the next step began");
       if (beside.aWaited && beside.aEnded === "in flight")
@@ -1540,6 +1700,7 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
     const { allocate } = budget;
     // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (call)
     const { transferCredit } = prototype;
+    const steps = watchStepWaits();
     let armed = false;
     let pins = 0;
     let refusedPins = 0;
@@ -1628,16 +1789,24 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
       const waitsBefore = path.maintenance.rowWaits;
       armed = true;
       const ids = [1, 2];
-      const write = (async () => {
-        await statement
-          .table(t)
-          .insert(batch(ints(ids), texts(ids.map(() => "w".repeat(MiB)))), null);
-      })().then(
-        () => "written",
-        (error: unknown) => answerOf(error),
-      );
+      const stepId = {};
+      const write = stepTag
+        .run(stepId, async () => {
+          await statement
+            .table(t)
+            .insert(batch(ints(ids), texts(ids.map(() => "w".repeat(MiB)))), null);
+        })
+        .then(
+          () => "written",
+          (error: unknown) => answerOf(error),
+        );
       if (holder === "lets go") {
-        await sleep(200);
+        // The holder lets go once the step is written, refused or waiting on its own request, so
+        // relief meets it first on every machine (#115 review): not after a fixed 200 ms.
+        expectOwnWait(
+          "the step",
+          await settledOrWaiting("the step", write, governor, steps.step(stepId)),
+        );
         other.close();
         other = null;
         for (const step of undo.splice(0)) step();
@@ -1685,6 +1854,7 @@ for (const [refused, holder, shape] of RELIEF_REFUSED)
       armed = false;
       budget.allocate = allocate;
       prototype.transferCredit = transferCredit;
+      steps.restore();
       other?.close();
       for (const each of undo) each();
       await harness.close();

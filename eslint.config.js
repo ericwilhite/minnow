@@ -143,6 +143,9 @@ export default tseslint.config(
       // Attributes metadata charges to the publication past its switch through
       // node:async_hooks (no stack strings). Node-only; no production module imports it.
       "packages/core/src/next/testing/publication-funding.test.ts",
+      // Attributes governor waits to the step that made them through node:async_hooks
+      // (STEP_HOLD_REACH_TIMING). Node-only; no production module imports it.
+      "packages/core/src/next/write/step-hold.test.ts",
       // Node-only generated-test watchdog; owns/reaps its child and temporary config.
       // No browser entry point imports this fixture.
       "packages/core/src/next/testing/inactive-envelope-deadline.test.fixture.ts",
