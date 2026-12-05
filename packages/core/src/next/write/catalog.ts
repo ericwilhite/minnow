@@ -346,6 +346,10 @@ export class Catalog implements CatalogView {
       case "createIndex": {
         const input = change.index;
         const table = this.#requireTable(input.tableId);
+        // CREATE INDEX makes a user's index. A constraint's index, or one built for a foreign
+        // key, comes only with its table's definition, so a request cannot claim one's role.
+        if (input.role !== "secondary")
+          throw new CatalogChangeError(`Index ${input.name} cannot take role ${input.role}`);
         if (input.keyLimit === "scalar" && input.columnIds.length !== 1)
           throw new CatalogChangeError("A scalar index requires one column");
         if (table.indexes.some((index) => index.name === input.name))
@@ -375,8 +379,18 @@ export class Catalog implements CatalogView {
         );
         if (table === undefined)
           throw new CatalogChangeError(`Index ${String(change.indexId)} does not exist`);
-        if (table.primaryKey === change.indexId)
-          throw new CatalogChangeError("A primary key's index cannot be dropped");
+        // A PRIMARY KEY or UNIQUE constraint owns its index: it goes only with the constraint
+        // (2BP01, PostgreSQL's dependency.c). Replay applies a logged drop without this check.
+        const owned = table.indexes.find((index) => index.id === change.indexId);
+        if (
+          table.primaryKey === change.indexId ||
+          owned?.role === "primary" ||
+          owned?.role === "unique"
+        )
+          throw new CatalogChangeError(
+            `Index ${owned?.name ?? String(change.indexId)} belongs to its constraint`,
+            "2BP01",
+          );
         for (const other of this.tables)
           for (const fk of other.foreignKeys)
             if (fk.parentIndexId === change.indexId || fk.supportIndexId === change.indexId)

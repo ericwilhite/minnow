@@ -1193,7 +1193,9 @@ for (const seed of seedsFor("next-truncate-replaces-build", [0xb520, 0xb521]))
                       kind: "createIndex",
                       index: {
                         name: "iw",
-                        role: unique ? "unique" : "secondary",
+                        // A user's index, as CREATE [UNIQUE] INDEX makes it: role "unique" would
+                        // mean a UNIQUE constraint owns it, and its drop would be refused (2BP01).
+                        role: "secondary",
                         tableId: t.id,
                         columnIds: [need(t.columns[1]).id],
                         unique,
