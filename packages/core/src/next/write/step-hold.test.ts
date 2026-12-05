@@ -67,28 +67,40 @@ const sleep = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
+/** Requests waiting in the governor now: its queues and its turnstile. */
+const waitersIn = (governor: Governor) => {
+  const q = governor.queueLengths;
+  return q.loans + q.reads + q.holders + q.session + q.admissions + governor.turnstileWaiters;
+};
 /**
  * The work settles, or the step waits in the governor (a queued request or a turnstile waiter
  * beyond the `others` it did not make), whichever comes first: decided by the step's state, never
  * by a clock (STEP_HOLD_REACH_TIMING: a 200 ms window let a slow run free the step's tight
- * metadata before its freezes, so no pin came from its hold and that state went unreached). The
- * stall bound only ends a history that neither settles nor waits, as `within` does after it.
+ * metadata before its freezes, so no pin came from its hold and that state went unreached; the
+ * cancel property's windows decided whether A and B had waited). `parked`: the test itself holds
+ * the work (a hook it awaits). The stall bound only ends a history that neither settles nor
+ * waits, as `within` does after it. `waiting`: released because a waiter appeared, with the
+ * count it saw (`waiters`), so a caller can check whose wait that was.
  */
-async function settledOrWaiting<T>(work: Promise<T>, governor: Governor, others: () => number) {
+async function settledOrWaiting<T>(
+  work: Promise<T>,
+  governor: Governor,
+  others: () => number,
+  parked: () => boolean = () => false,
+) {
   const outcome: { settled: boolean; value?: T } = { settled: false };
   void work.then((value) => {
     outcome.settled = true;
     outcome.value = value;
   });
-  for (const stall = Date.now() + 8_000; Date.now() < stall;) {
-    await sleep(0);
-    if (outcome.settled) return outcome.value as T;
-    const q = governor.queueLengths;
-    const waiting =
-      q.loans + q.reads + q.holders + q.session + q.admissions + governor.turnstileWaiters;
-    if (waiting > others()) return PENDING;
+  // Checked first before any turn passes: the work has run only to its first await, so a waiter
+  // seen then is one it did not make.
+  for (const stall = Date.now() + 8_000; Date.now() < stall; await sleep(0)) {
+    if (outcome.settled) return { result: outcome.value as T, waiting: false, waiters: 0 };
+    const waiters = waitersIn(governor);
+    if (parked() || waiters > others()) return { result: PENDING, waiting: true, waiters };
   }
-  return PENDING;
+  return { result: PENDING, waiting: false, waiters: waitersIn(governor) };
 }
 const answerOf = (error: unknown) => {
   const { name, sqlState, message } = error as {
@@ -502,7 +514,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
         );
         // The other holder and the tight metadata stay until the step is written, refused or
         // waiting: the freezes before its wait meet them every run, whatever the machine's speed.
-        const early = await settledOrWaiting(write, governor, () =>
+        const { result: early } = await settledOrWaiting(write, governor, () =>
           rQueuedFirst && r === "none" ? 1 : 0,
         );
         const waited = path.maintenance.rowWaits > waitsBefore;
@@ -1236,6 +1248,8 @@ async function cancelled(o: Cancelled, withA: boolean) {
   });
   /** A's admission completed after B's step was admitted (`late`). */
   let aLate = false;
+  /** A's admission, served, held by `late` until B's step is admitted. */
+  let aParked = false;
   engine.admit = function (this: WritePathImpl, ...args: Parameters<WritePathImpl["admit"]>) {
     if (who === "B") {
       bAdmitted = true;
@@ -1244,6 +1258,7 @@ async function cancelled(o: Cancelled, withA: boolean) {
     const admitted = admit.apply(this, args);
     if (who !== "A" || !o.late) return admitted;
     return Promise.resolve(admitted).then(async () => {
+      aParked = true;
       await bAdmits;
       aLate = true;
     });
@@ -1288,6 +1303,7 @@ async function cancelled(o: Cancelled, withA: boolean) {
     let aWrite: Promise<unknown> = Promise.resolve();
     if (sA !== null) {
       who = "A";
+      const waitersBeforeA = waitersIn(governor);
       const ids = Array.from({ length: o.aRows }, (_, i) => 100 + i);
       aWrite = (async () => {
         await sA
@@ -1299,7 +1315,13 @@ async function cancelled(o: Cancelled, withA: boolean) {
           if (bAdmitted) aEnded = bSettled ? "after B" : "in flight";
         },
       );
-      await sleep(100);
+      // Rolled back once its insert waits in the governor (or settled): not after a fixed 100 ms.
+      await settledOrWaiting(
+        aWrite,
+        governor,
+        () => waitersBeforeA,
+        () => aParked,
+      );
       aWaited = path.maintenance.rowWaits > waitsBefore;
       sA.rollback();
       if (o.mode === "transaction") txA.rollback();
@@ -1315,6 +1337,8 @@ async function cancelled(o: Cancelled, withA: boolean) {
     sB.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
     if (o.tight && metadata !== undefined) take(metadata, undo);
     who = "B";
+    // A's wait, if it is still queued, is not B's.
+    const waitersBeforeB = waitersIn(governor);
     const bIds = Array.from({ length: o.bRows }, (_, i) => 1 + i);
     const bWrite = (async () => {
       await sB
@@ -1328,7 +1352,14 @@ async function cancelled(o: Cancelled, withA: boolean) {
       .finally(() => {
         bSettled = true;
       });
-    const early = await within(bWrite, 200);
+    const released = await settledOrWaiting(bWrite, governor, () => waitersBeforeB);
+    // B's wait is its own: the waiter its release saw is beyond those queued before B began (A's
+    // request, still queued, is not B's).
+    if (released.waiting)
+      expect(released.waiters, "the waiter B's release saw is B's own").toBeGreaterThan(
+        waitersBeforeB,
+      );
+    const early = released.result;
     const bWaited = path.maintenance.rowWaits > waitsBefore + (aWaited ? 1 : 0);
     const asked = Math.max(1, Math.floor(o.share * free));
     const queued =
