@@ -397,6 +397,7 @@ jobs:
     # The whole unit suite without coverage, balanced by measured file duration
     # (scripts/test-shards.ts). Four shards neared the 80% bar (24:00 of 30:00): 23:56 in
     # run 47457739667 and 23:52 in run 47452175888. Five took at most 18:37 in run 47466736486.
+    # Keep the engines-floor warning's 1260 s threshold and "30-minute" message in sync with this timeout.
     timeout-minutes: 30
     # The first part also runs the full `npm run build` on Node 22; the rest only build what the
     # tests import. Every part gives the first one the same head start in its assignment, so the
@@ -453,6 +454,7 @@ jobs:
     steps:
       - name: Warn when a Node 22 shard exceeds 70% of its timeout
         continue-on-error: true
+        timeout-minutes: 1
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -462,7 +464,7 @@ jobs:
             jq -r '
               [.[].jobs[] | select(.name | test("^Unit tests on the oldest supported Node \\([0-9]+/[0-9]+\\)$"))]
               | group_by(.name)[] | max_by(.run_attempt)
-              | select(.status == "completed" and .started_at != null and .completed_at != null)
+              | select(.status == "completed" and .runner_id > 0 and .started_at != null and .completed_at != null)
               | ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) as $seconds
               | select($seconds > 1260)
               | "::warning::\(.name) took \($seconds)s, over 70% (21:00) of its 30-minute timeout."
