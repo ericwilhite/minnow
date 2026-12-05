@@ -58,7 +58,7 @@ import {
   type StagedPart,
 } from "./memtable.js";
 import type { KeyDelta, DeltaVisitor } from "./key-hash.js";
-import { ReplayColumnMappings } from "./replay-columns.js";
+import { ReplayColumnMappings, type ReplayColumnMapping } from "./replay-columns.js";
 
 /**
  * `openWritePath`'s input plus internal tuning for tests (never a public dial): smaller memtables
@@ -833,7 +833,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #catalogHistory: Array<{ lsn: number; catalog: Catalog }> = [];
   #version: number;
   readonly #tables = new Map<number, TableState>();
-  #replayColumns: ReplayColumnMappings | null = null;
+  #replayColumns: ReplayColumnMappings<ReplayStepTables> | null = null;
   /** While replaying: the row-account bytes the commit being replayed holds (`#recover`). */
   #replayHeld: { bytes: number } | null = null;
   #state!: WriteState;
@@ -1705,7 +1705,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const held = { bytes: 0 };
     this.#replayHeld = held;
     const mappings = await this.#metadataRetry(
-      () => new ReplayColumnMappings(this.#metadataBudget),
+      () => new ReplayColumnMappings<ReplayStepTables>(this.#metadataBudget),
       this.#recoverySignal,
     );
     this.#replayColumns = mappings;
@@ -1797,7 +1797,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.maintenance.replayMappingEvictions = mappings.evictions;
       mappings.close();
       this.#replayColumns = null;
-      this.#replaySteps.clear();
       this.#replayHeld = null;
       this.maintenance.replayMappingBytes = mappings.bytes;
     }
@@ -2250,7 +2249,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       (memtable.deltas.get(index.id)?.appendBytes(added.keys, added.entries, added.keyBytes) ?? 0) +
       replayEntryBytes({ ...step, def: { ...def, indexes: [index] } }, vectors, plan);
     await this.#replayStep(bytes, () => {
-      this.#putEntries(def, [index], memtable, vectors, null, ids, seq);
+      this.#putEntries(def, [index], memtable, vectors, 0, ids.length, ids, 0, seq);
     });
   }
 
@@ -2554,9 +2553,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
                   : need(columns[position]);
               });
         const { step, fresh, boundStep, boundFresh, coarse } = this.#replayStepTables(
+          mapping,
           def,
           state,
-          physicalDef,
           indexed,
         );
         let done = 0;
@@ -2569,7 +2568,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           const continues =
             live?.state === "live" && live.firstRowId + live.rowCount === inserts.firstRowId + done;
           // The coarse fast path (#70 round 16): a step into the live memtable's last chunks whose
-          // coarse bound (`coarseLiveBound`: constant time in its rows, no allocation) fits the row
+          // coarse bound (`coarseLiveBound`: no scan of its input rows, no allocation) fits the row
           // account's free credit, with the state pin still prepaid, runs at once. The precise
           // bound is at most the coarse one, so the precise path would run it at once too, from
           // the same free credit and with no growth or wait, whatever waits in the governor
@@ -2579,6 +2578,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
           // cannot today: `#replayInsertStep` returns its count synchronously (its type), as do
           // `liveMemtable`, `#liveAt` and `#putEntries`. A step that may yield takes the precise
           // path instead.
+          // The `#replayPinKept` test is a guard, not a reachable branch today: a step the coarse
+          // bound prices lands in live chunks that hold rows, which only an earlier replayed step
+          // stored, and every step leaves the pin prepaid (`#replayStep` gives it back only while
+          // its own step waits, and prepares it again before that step's work). Removing the test
+          // changes no generated schedule (#70 round 16 review); it stays so that a later path
+          // that ends the pin cannot run a step on a pin it does not hold.
           if (continues && this.#replayPinKept && !REPLAY_ACTIVITY.precise) {
             const grant = this.#grant;
             const bound = coarseLiveBound(coarse, live, columns, indexed, done, count);
@@ -2677,8 +2682,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       } finally {
         // The cached step tables (`#replayStepTables`) give the commit's key vectors back with
         // its charge: kept, they held its decoded columns, a large value too, past the charge.
-        const tables = this.#replaySteps.get(def.id);
-        if (tables !== undefined) tables.keys.indexed = NO_VECTORS;
+        if (mapping.steps !== null) mapping.steps.keys.indexed = NO_VECTORS;
         this.#grant.free(decodedBytes);
         // The decoded vectors go with this block, and with them the blobs they viewed.
         if (held !== null && viewed > 0) {
@@ -2840,14 +2844,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** The tables a replayed insert's steps are charged by (`#replayRows`), built once per table,
    * catalog and stored columns while replay runs: building them, and finding each key column and
    * invalid index by a search, for every commit was about a twentieth of a replay of small commits
-   * (#70 round 13). Only the commit's key column vectors change. */
+   * (#70 round 13). Only the commit's key column vectors change. They live on the stored columns'
+   * mapping (`ReplayColumnMapping.steps`), which charged them before they exist and drops them
+   * with itself (#70 round 16 review, P2: a map of its own kept them, uncharged, to the end of
+   * recovery). */
   #replayStepTables(
+    mapping: ReplayColumnMapping<ReplayStepTables>,
     def: TableDef,
     state: TableState,
-    physicalDef: TableDef,
     indexed: readonly Vector[],
   ): ReplayStepTables {
-    let tables = this.#replaySteps.get(def.id);
+    let tables = mapping.steps;
+    const physicalDef = mapping.definition;
     const catalog = this.#catalog;
     if (
       tables?.def !== def ||
@@ -2890,14 +2898,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
         boundFresh: { ...fresh, bound: true },
         coarse,
       };
-      this.#replaySteps.set(def.id, tables);
+      mapping.steps = tables;
     }
     tables.keys.indexed = indexed;
     return tables;
   }
-
-  /** `#replayStepTables` by table id, while replay runs. */
-  #replaySteps = new Map<number, ReplayStepTables>();
 
   /** One admitted step of a logged insert (`#replayRows`): the rows `done` … `done + count` of
    * `columns`, into the live memtable (or a new one past a gap); returns how many it stored. */
@@ -2936,15 +2941,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const before = memtable.rowCount;
     memtable.append(columns, null, done, take);
     memtable.mark(lsn);
-    // Filled by a loop: `Array.from({ length }, fn)` and its typed form took about 1 µs a step,
-    // about 1% of a replay of small commits (#70 round 13).
-    const rowIds: number[] = [];
-    const rows = new Uint16Array(take);
-    for (let k = 0; k < take; k++) {
-      rowIds.push(memtable.firstRowId + before + k);
-      rows[k] = done + k;
-    }
-    this.#putEntries(def, def.indexes, memtable, indexed, rows, rowIds, lsn);
+    // The step's rows are `done … done + take` of the input and the row ids after `before`: a
+    // range, not lists of both (#70 round 16 review, P2: a 2,047-row step held 8 KiB of row ids
+    // and 4 KiB of rows beside its key batch, outside its coarse bound, even with no index).
+    this.#putEntries(
+      def,
+      def.indexes,
+      memtable,
+      indexed,
+      done,
+      done + take,
+      null,
+      memtable.firstRowId + before - done,
+      lsn,
+    );
     return take;
   }
 
@@ -3169,20 +3179,28 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   /** Index puts for row ids `rowIds` (physical `rows` of `vectors`, or all) into `memtable`, at `seq`. */
+  /** Rows `from … to` of `vectors` into each index's key delta. Row `at` is row id `rowIds[at]`,
+   * or `firstId + at` when `rowIds` is null. */
   #putEntries(
     def: TableDef,
     indexes: TableDef["indexes"],
     memtable: Memtable,
     vectors: readonly Vector[],
-    rows: Uint16Array | null,
-    rowIds: readonly number[],
+    from: number,
+    to: number,
+    rowIds: readonly number[] | null,
+    firstId: number,
     seq: number,
   ): void {
+    // No valid index: no key batch.
+    let work = false;
+    for (const index of indexes) work ||= index.invalid !== true;
+    if (!work) return;
     const keys = new KeyBatch(this.#grant);
     try {
       for (const index of indexes) {
         if (index.invalid === true) continue;
-        if (indexLimitViolation(index, def, vectors, rows, 0, rowIds.length) !== null) {
+        if (indexLimitViolation(index, def, vectors, null, from, to - from) !== null) {
           if (index.unique)
             throw new LogCorruptionError("Logged unique key exceeds its catalog limit");
           this.#replayInvalidationsOwed.add(index.id);
@@ -3196,17 +3214,20 @@ export class WritePathImpl implements WritePath, EngineHooks {
           while (at < def.columns.length && def.columns[at]?.id !== columnId) at++;
           columns.push({ vector: need(vectors[at]), direction: "asc", nulls: "first" });
         }
-        const length = vectors[0]?.length ?? rowIds.length;
-        const selection = rows === null ? null : { rows, count: rows.length };
-        for (let from = 0; from < rowIds.length;) {
-          const result = encodeKeyBatch("equality", columns, { length, selection }, keys, from);
+        for (let at = from; at < to;) {
+          const result = encodeKeyBatch(
+            "equality",
+            columns,
+            { length: to, selection: null },
+            keys,
+            at,
+          );
           if (!result.done && result.reason === "denied")
             throw new MemtableMemoryError(result.requiredBytes);
           if (result.encoded === 0)
             throw new LogCorruptionError("A nonempty replay key batch made no progress");
           for (let k = 0; k < result.encoded; k++) {
-            const at = from + k,
-              row = rows === null ? at : (rows[at] ?? 0);
+            const row = at + k;
             // A loop, not `some`: no closure per row (#70 round 13).
             let nulls = false;
             for (let c = 0; c < columns.length && !nulls; c++)
@@ -3216,12 +3237,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
               keys.writer.bytes,
               keys.offsets[k] ?? 0,
               keys.offsets[k + 1] ?? 0,
-              rowIds[at] ?? 0,
+              rowIds === null ? firstId + row : (rowIds[row] ?? 0),
               seq,
               false,
             );
           }
-          from += result.encoded;
+          at += result.encoded;
         }
       }
     } finally {

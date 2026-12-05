@@ -171,8 +171,8 @@ export class ColumnChunk {
     const n = MEMORY_CHUNK_ROWS;
     let bytes = this.validity === null ? n / 8 : 0;
     if (this.safe !== null && this.big === null) bytes += n * 8;
-    if (this.layout === "decimal" && this.limbs === null)
-      bytes += n * 16 + (this.specials === null ? n : 0);
+    if (this.layout === "decimal")
+      bytes += (this.limbs === null ? n * 16 : 0) + (this.specials === null ? n : 0);
     return bytes;
   }
 
@@ -584,7 +584,7 @@ export function newChunkBytes(type: PhysicalType): number {
 }
 
 /** Bytes a fresh chunk of `layout` allocates (charged before its arrays exist). */
-function initialBytes(layout: ReturnType<typeof layoutOf>, type: PhysicalType): number {
+export function initialBytes(layout: ReturnType<typeof layoutOf>, type: PhysicalType): number {
   const n = MEMORY_CHUNK_ROWS;
   switch (layout) {
     case "bool":

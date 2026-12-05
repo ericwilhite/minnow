@@ -16,9 +16,10 @@ import type {
 import { Governor, type MemoryGovernor, type Grant } from "../memory/governor.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { PhysicalType } from "../types.js";
+import { int128At } from "../vector/int128.js";
 import { int64At } from "../vector/int64.js";
 import { allocateSelection } from "../vector/validity.js";
-import { allocateFlat, type Batch, type FlatVector } from "../vector/vector.js";
+import { allocateFlat, DecimalSpecial, type Batch, type FlatVector } from "../vector/vector.js";
 import { decodeUtf8, VarlenBuilder } from "../vector/varlen.js";
 import { MEMORY_CHUNK_ROWS } from "./columns.js";
 import { WritePathImpl, type EngineInput } from "./engine.js";
@@ -373,6 +374,27 @@ function valueAt(vector: FlatVector, row: number): Value {
     }
     case "varlen":
       return decodeUtf8(data, row);
+    case "decimal": {
+      // A coefficient at the vector's scale, unscaled; a special by name.
+      const special = data.specials?.[row] ?? DecimalSpecial.finite;
+      if (special !== DecimalSpecial.finite)
+        return special === DecimalSpecial.nan
+          ? "NaN"
+          : special === DecimalSpecial.positiveInfinity
+            ? "Infinity"
+            : "-Infinity";
+      const c = data.coefficients;
+      const value =
+        c.repr === "int128"
+          ? int128At(c.limbs, row)
+          : c.repr === "wide"
+            ? (c.values[row] ?? 0n)
+            : int64At(c, row);
+      return value >= -(2n ** 53n) && value <= 2n ** 53n ? Number(value) : value;
+    }
+    case "interval":
+      // months/days/micros
+      return `${String(data.months[row] ?? 0)}/${String(data.days[row] ?? 0)}/${String(int64At(data.micros, row))}`;
     default:
       throw new Error(`test reader: ${data.layout} is not supported`);
   }

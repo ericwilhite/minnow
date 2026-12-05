@@ -16,7 +16,13 @@ import type { TableDef } from "../access/catalog.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import { BATCH_TARGET_BYTES, type FlatVector, type Vector } from "../vector/vector.js";
-import { MEMORY_CHUNK_ROWS, newChunkBytes, sourceSlot } from "./columns.js";
+import {
+  initialBytes,
+  MEMORY_CHUNK_ROWS,
+  newChunkBytes,
+  sourceSlot,
+  type ColumnChunk,
+} from "./columns.js";
 import { indexMaximumKeyBytes } from "./index-limits.js";
 import {
   freshDeltaAppendBytes,
@@ -189,28 +195,36 @@ function arenaGrowthPeak(vector: Vector, plan: RowPlan, initial: number, filled 
 }
 
 /**
- * What a replayed step's input of an int64 column can make a chunk allocate beyond its value array,
- * priced by the representation the input holds (#70 round 13 review, P1b). `bitmap`: a NULL bitmap,
- * kept, only when the input has a validity bitmap and the chunk none. `widens`: the input holds
- * BigInts and the chunk is still safe, so a value past 2^53 may widen it (`ColumnChunk`
- * `#widenToInt64`: the int64 array is charged beside the safe one, then the safe one is freed). A
- * widening leaves the chunk's bytes as they were, and the columns of a step widen one at a time, so
- * a step holds one widened array beside the rest at most (`WIDEN_BYTES`, once per step). Null for
- * any other column, any other vector form, and a live insert, which keep `newChunkBytes` /
- * `lazyBytes` (a live step's rows can arrive in any representation before it stores them).
+ * Extras for a replayed int64, decimal coefficient or interval micros vector. Count
+ * retained buffers per chunk and the replaced coefficient array once per step. A
+ * decimal's first special need not arrive when its coefficients widen. Live inserts
+ * and other layouts keep their general bounds.
  */
-function int64Lazy(
+function numericLazy(
   t: StepTable,
   vector: Vector | undefined,
-  chunk?: { readonly validity: unknown; readonly safe: unknown; readonly big: unknown },
-): { readonly bitmap: number; readonly widens: boolean } | null {
-  if (t.replay !== true || vector?.form !== "flat" || vector.data.layout !== "int64") return null;
-  const bitmap = vector.validity !== null && (chunk === undefined || chunk.validity === null);
+  chunk?: ColumnChunk,
+): { readonly retained: number; readonly widens: boolean } | null {
+  if (t.replay !== true || vector?.form !== "flat") return null;
+  const data = vector.data;
+  if (data.layout !== "int64" && data.layout !== "decimal" && data.layout !== "interval")
+    return null;
+  const n = MEMORY_CHUNK_ROWS;
+  let retained = vector.validity !== null && chunk?.validity == null ? n / 8 : 0;
+  const repr =
+    data.layout === "decimal"
+      ? data.coefficients.repr
+      : data.layout === "interval"
+        ? data.micros.repr
+        : data.values.repr;
+  if (data.layout === "decimal" && data.specials !== null && chunk?.specials == null) retained += n;
+  const limbs = (repr === "int128" || repr === "wide") && chunk?.limbs == null;
+  // Moving from 8-byte coefficients to 16-byte limbs keeps 8n more and temporarily
+  // overlaps the old 8n. Only the overlap can be shared across columns.
+  if (limbs) retained += n * 8;
   return {
-    bitmap: bitmap ? Math.ceil(MEMORY_CHUNK_ROWS / 32) * 4 : 0,
-    widens:
-      vector.data.values.repr === "int64" &&
-      (chunk === undefined || (chunk.safe !== null && chunk.big === null)),
+    retained,
+    widens: limbs || (repr === "int64" && chunk?.safe !== null),
   };
 }
 
@@ -231,10 +245,10 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
     widen = 0;
   for (let c = 0; c < columns.length; c++) {
     const column = need(columns[c]);
-    const lazy = int64Lazy(t, input[c]);
+    const lazy = numericLazy(t, input[c]);
     if (lazy === null) chunkSet += newChunkBytes(column.type);
     else {
-      chunkSet += MEMORY_CHUNK_ROWS * 8 + lazy.bitmap;
+      chunkSet += initialBytes(layoutOf(column.type), column.type) + lazy.retained;
       if (lazy.widens) widen = WIDEN_BYTES;
     }
     if (layoutOf(column.type) !== "varlen") continue;
@@ -291,6 +305,21 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
       last = Math.floor((live.rowCount + take - 1) / MEMORY_CHUNK_ROWS),
       existing = live.chunks[0]?.length ?? 0;
     bytes += chunkSet * Math.max(0, last - Math.max(first, existing) + 1);
+    // Rows that fill the live memtable's partial last chunk may allocate its lazy arrays there
+    // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it (#70
+    // round 16 review, P2: 32 columns' first bitmaps were left out when the step crossed into a
+    // new chunk).
+    if (first < existing)
+      for (let c = 0; c < columns.length; c++) {
+        const chunk = live.chunks[c]?.[first];
+        if (chunk === undefined) continue;
+        const priced = numericLazy(t, input[c], chunk);
+        if (priced === null) bytes += chunk.lazyBytes;
+        else {
+          bytes += priced.retained;
+          if (priced.widens) widen = WIDEN_BYTES;
+        }
+      }
     // A memtable charges its summaries with its first rows.
     if (live.rowCount === 0)
       bytes += memtable(live.limit) - t.def.indexes.length * freshDeltaBytes(t) - freshDeltas;
@@ -327,10 +356,10 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
     for (let c = 0; c < live.chunks.length; c++) {
       const chunk = live.chunks[c]?.at(-1);
       if (chunk === undefined) continue;
-      const priced = int64Lazy(t, columns[c], chunk);
+      const priced = numericLazy(t, columns[c], chunk);
       if (priced === null) lazy += chunk.lazyBytes;
       else {
-        lazy += priced.bitmap;
+        lazy += priced.retained;
         if (priced.widens) widen = WIDEN_BYTES;
       }
     }
@@ -785,10 +814,10 @@ export function liveStepBound(
   for (let c = 0; c < live.chunks.length; c++) {
     const chunk = live.chunks[c]?.at(-1);
     if (chunk === undefined) continue;
-    const priced = int64Lazy(t, columns[c], chunk);
+    const priced = numericLazy(t, columns[c], chunk);
     if (priced === null) lazy += chunk.lazyBytes;
     else {
-      lazy += priced.bitmap;
+      lazy += priced.retained;
       if (priced.widens) widen = WIDEN_BYTES;
     }
   }
@@ -823,7 +852,7 @@ export interface CoarseTable {
   readonly schemaVersion: number;
   /** The most every stored column's chunk may allocate outside its arena (`ColumnChunk.lazyBytes`
    * at its most). An int64 column's 8 bytes a row are also the one widening a step may hold
-   * (`WIDEN_BYTES`), and its NULL bitmap the input's (`int64Lazy`). */
+   * (`WIDEN_BYTES`), and its NULL bitmap the input's (`numericLazy`). */
   readonly lazy: number;
   /** The step's fixed bytes beside its rows: the key batch's first buffers and the column list
    * (`replayEntryBytes`). */
@@ -833,7 +862,7 @@ export interface CoarseTable {
   /** Each valid index's id, its key bytes per row beside varlen values (marker and width,
    * `keyValueBytes`), and its varlen key columns' positions in the indexed vectors
    * (`keyColumns[keyStart[i]]` … `keyColumns[keyStart[i + 1] - 1]`). */
-  readonly indexIds: Int32Array;
+  readonly indexIds: readonly number[];
   readonly keyRow: Float64Array;
   readonly keyStart: Int32Array;
   readonly keyColumns: Int32Array;
@@ -878,7 +907,7 @@ export function coarseTable(
     lazy,
     fixed: KEY_BATCH_BYTES + 64 + 8 * t.def.columns.length,
     arenas: Int32Array.from(arenas),
-    indexIds: Int32Array.from(ids),
+    indexIds: ids,
     keyRow: Float64Array.from(rows),
     keyStart: Int32Array.from(starts),
     keyColumns: Int32Array.from(keys),
@@ -895,8 +924,9 @@ function flatVarlenBytes(vector: Vector | undefined, from: number, count: number
 
 /**
  * A replayed step's coarse bound (#70 round 16): an upper bound of `liveStepBound` for a step of
- * the rows `from` … `from + count - 1` that lands in `live`'s last chunks (`intoLiveChunks`), in
- * time constant in its rows and with no allocation. Infinity for any other step, or input it does
+ * the rows `from` … `from + count - 1` that lands in `live`'s last chunks (`intoLiveChunks`),
+ * without reading its input rows (only text columns' end offsets) and with no allocation. Its
+ * work grows with the table's columns and indexes, not with the step's rows or values. Infinity for any other step, or input it does
  * not price (a varlen column that is not a flat vector, a key batch past its target): those take
  * `liveStepBound` and the general charge. Write/engine.ts `#replayRows` runs a step at once when
  * this fits the row account's free credit, and computes the precise bound only when it does not;

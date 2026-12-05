@@ -117,9 +117,11 @@ the old one until it goes. A table's first mark costs 512 bytes: the table's 128
 256 and eight slots. Beyond that a mark costs from about 21 to 43 bytes, all of it counted, in
 replay as in an ordinary write. A table whose marks were partly pruned keeps its capacity until
 it next grows, so it may hold far more than its remaining marks need. A step that adds rows to
-the newest block of rows in memory first checks a coarse bound that takes the same time however
-many rows the step has (the buffers a column makes only when needed counted at their largest, a
-growing text buffer at three times what it needs). When the memory replay already holds covers
+the newest block of rows in memory first checks a coarse bound that reads none of the step's rows:
+it looks only at the table's columns and indexes and the sizes of the step's text (the buffers a
+column makes only when needed counted at their largest, a growing text buffer at three times what
+it needs). Its cost does not grow with the rows' values, though pricing an index's in-memory key
+list still takes a few steps more as that list grows. When the memory replay already holds covers
 it, the step runs at once, and it uses exactly the memory it would otherwise. When
 there is room at once, a step asks for a quick upper bound of what it stores (every index key new,
 text keys at twice their size). Over a table with indexes, a bound above 1 MiB is kept only when

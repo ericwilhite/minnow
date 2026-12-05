@@ -41,11 +41,19 @@ import { RECOVERY_SCAN_BYTES } from "../format/log-frame.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import type { WritePath } from "../access/write-path.js";
 import { MemoryAdmissionError } from "../memory-values.js";
+import { ProtocolClient } from "../owner/client.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
 import { pinBytes } from "../storage/root-pins.js";
 import type { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { PhysicalType } from "../types.js";
-import type { FlatVector } from "../vector/vector.js";
+import { setInt128 } from "../vector/int128.js";
+import {
+  DecimalSpecial,
+  type FlatVector,
+  type Int128Values,
+  type Int64Values,
+} from "../vector/vector.js";
 import { yieldTask } from "../task.js";
 import { need } from "../write/bytes.js";
 import { WriteCredits } from "../write/credits.js";
@@ -70,6 +78,7 @@ import {
 
 const MiB = 1 << 20;
 const BIGINT: PhysicalType = { kind: "int64" };
+const INTERVAL: PhysicalType = { kind: "interval" };
 const columnBatch = (columns: FlatVector[]) => ({
   columns,
   length: columns[0]?.length ?? 0,
@@ -154,6 +163,15 @@ interface Case {
   readonly intColumns?: 16 | 128 | 512 | 1024;
   readonly intRows?: 1 | 64 | 2048;
   readonly intRepr?: "safe" | "widened" | "nullable";
+  /** Their type (#70 round 16 review, P1): BIGINT, NUMERIC (NUMERIC(18,0) unless a coefficient
+   * passes 64 bits), or INTERVAL (its micros widen as a BIGINT does). */
+  readonly intType?: "bigint" | "numeric" | "interval";
+  /** A widened NUMERIC's coefficient tier: past 2^53 (int64) or past 2^64 (128-bit limbs). A
+   * stored coefficient is at most 128 bits (write/columns.ts `#putDecimal`). */
+  readonly decimalTier?: "int64" | "int128";
+  /** A NUMERIC column's last row is NaN (its specials array; after a widened first row when
+   * there are rows after it). */
+  readonly decimalSpecial?: boolean;
 }
 
 export type Reach = ReturnType<typeof createReach<(typeof REPLAY_ADMISSION_REACH)[number]>>;
@@ -163,6 +181,12 @@ type Model = Map<number, Map<number, string | null>>;
 /** Table id → row id → every column's value, for tables whose columns beyond (id, v) are checked
  * too (`checkRows`). */
 type Full = Map<number, Map<number, readonly unknown[]>>;
+/** SQL the admitted owner must answer with exactly `rows` (each cell as a string, or null). */
+interface Lookup {
+  readonly sql: string;
+  readonly params: readonly string[];
+  readonly rows: unknown[][];
+}
 
 /** A BIGINT vector: safe integers, or with any BigInt the wide representation. */
 function int64s(values: ReadonlyArray<number | bigint | null>): FlatVector {
@@ -188,6 +212,68 @@ function int64s(values: ReadonlyArray<number | bigint | null>): FlatVector {
 }
 
 const value = (id: number, bytes: number) => String(id).padEnd(bytes, "x");
+
+/** A NUMERIC vector at scale 0: the coefficients' smallest tier (vector.ts), NaN for "NaN". */
+function numerics(type: PhysicalType, values: ReadonlyArray<number | bigint | "NaN" | null>) {
+  const nulls = values.some((v) => v === null);
+  const validity = nulls ? new Uint32Array(Math.ceil(values.length / 32)) : null;
+  const big = values.map((v) =>
+    typeof v === "number" ? BigInt(v) : typeof v === "bigint" ? v : 0n,
+  );
+  values.forEach((v, k) => {
+    if (validity !== null && v !== null)
+      validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+  });
+  const fits = (bits: bigint) => big.every((v) => v >= -(2n ** bits) && v < 2n ** bits);
+  let coefficients: Int64Values | Int128Values;
+  if (big.every((v) => v <= 2n ** 53n - 1n && v >= -(2n ** 53n - 1n)))
+    coefficients = { repr: "safe", values: Float64Array.from(big, Number) };
+  else if (fits(63n)) coefficients = { repr: "int64", values: BigInt64Array.from(big) };
+  else {
+    const limbs = new Uint32Array(4 * big.length);
+    big.forEach((v, k) => {
+      setInt128(limbs, k, v);
+    });
+    coefficients = { repr: "int128", limbs };
+  }
+  const specials = values.includes("NaN")
+    ? Uint8Array.from(values, (v) => (v === "NaN" ? DecimalSpecial.nan : DecimalSpecial.finite))
+    : null;
+  const vector: FlatVector = {
+    form: "flat",
+    type,
+    length: values.length,
+    validity,
+    data: { layout: "decimal", scale: 0, scales: null, coefficients, specials },
+  };
+  return vector;
+}
+
+/** An INTERVAL vector: months, days, and micros (safe, or with any BigInt the int64 form). */
+function intervals(values: ReadonlyArray<readonly [number, number, number | bigint] | null>) {
+  const nulls = values.some((v) => v === null);
+  const validity = nulls ? new Uint32Array(Math.ceil(values.length / 32)) : null;
+  values.forEach((v, k) => {
+    if (validity !== null && v !== null)
+      validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+  });
+  const wide = values.some((v) => typeof v?.[2] === "bigint");
+  const vector: FlatVector = {
+    form: "flat",
+    type: INTERVAL,
+    length: values.length,
+    validity,
+    data: {
+      layout: "interval",
+      months: Int32Array.from(values, (v) => v?.[0] ?? 0),
+      days: Int32Array.from(values, (v) => v?.[1] ?? 0),
+      micros: wide
+        ? { repr: "int64", values: BigInt64Array.from(values, (v) => BigInt(v?.[2] ?? 0)) }
+        : { repr: "safe", values: Float64Array.from(values, (v) => Number(v?.[2] ?? 0)) },
+    },
+  };
+  return vector;
+}
 
 /**
  * Writes a tail of `shape` and abandons the path (a crashed process). Rows written before the
@@ -243,6 +329,7 @@ async function writeTail(c: Case, reach: Reach) {
   const path = await h.open();
   const model: Model = new Map();
   const full: Full = new Map();
+  const lookups: Lookup[] = [];
   let written = 0;
   const create = async (name: string, wideKey = false) => {
     let id = 0;
@@ -773,9 +860,24 @@ async function writeTail(c: Case, reach: Reach) {
       // each column), or with a NULL in each, their count independent of the rows. Round 13
       // quoted each safe non-null column a NULL bitmap and a widened array it never makes (1,024
       // columns: 16.25 MiB more than the step allocates; refused at 40 MiB where main opened).
+      // Round 16 review (P1): the same for NUMERIC, at each coefficient tier and with specials,
+      // and INTERVAL. Round 16 quoted a safe NUMERIC column every tier's arrays (512 columns of
+      // NUMERIC(18,0): refused at 32 MiB, needing 37.2, where main opened).
       const width = c.intColumns ?? 1024,
         rows = c.intRows ?? 1,
-        repr = c.intRepr ?? "safe";
+        repr = c.intRepr ?? "safe",
+        kind = c.intType ?? "bigint",
+        tier = c.decimalTier ?? "int64",
+        special = kind === "numeric" && c.decimalSpecial === true;
+      const past = tier === "int64" ? 2n ** 60n : 2n ** 100n;
+      const type: PhysicalType =
+        kind === "bigint"
+          ? BIGINT
+          : kind === "interval"
+            ? INTERVAL
+            : repr === "widened" && tier !== "int64"
+              ? { kind: "decimal", precision: null, scale: null }
+              : { kind: "decimal", precision: 18, scale: 0 };
       let t = 0;
       await autocommit(path, async (s) => {
         t =
@@ -788,7 +890,7 @@ async function writeTail(c: Case, reach: Reach) {
                   column("id", INT, false),
                   column("v", TEXT, false),
                   ...range(0, width).map((k) =>
-                    column(`c${String(k)}`, BIGINT, repr === "nullable"),
+                    column(`c${String(k)}`, type, repr === "nullable" || special),
                   ),
                 ],
                 { primaryKey: null },
@@ -800,12 +902,34 @@ async function writeTail(c: Case, reach: Reach) {
       full.set(t, new Map());
       holding = true;
       const ids = range(0, rows);
-      const cell = (row: number, k: number): number | bigint | null =>
+      const integer = (row: number, k: number): number | bigint | null =>
         row === 0 && repr === "widened"
-          ? 2n ** 60n + BigInt(k)
+          ? (kind === "numeric" ? past : 2n ** 60n) + BigInt(k)
           : row === 0 && repr === "nullable"
             ? null
             : row * width + k;
+      const numeric = (row: number, k: number) =>
+        special && row === rows - 1 ? ("NaN" as const) : integer(row, k);
+      const interval = (row: number, k: number) => {
+        const micros = integer(row, k);
+        return micros === null ? null : ([k % 12, row, micros] as const);
+      };
+      const vectorOf = (k: number): FlatVector =>
+        kind === "bigint"
+          ? int64s(ids.map((row) => integer(row, k)))
+          : kind === "numeric"
+            ? numerics(
+                type,
+                ids.map((row) => numeric(row, k)),
+              )
+            : intervals(ids.map((row) => interval(row, k)));
+      /** A cell as the test reader returns it (write/test-support.ts `valueAt`). */
+      const cell = (row: number, k: number): unknown => {
+        if (kind === "bigint") return integer(row, k);
+        if (kind === "numeric") return numeric(row, k);
+        const v = interval(row, k);
+        return v === null ? null : v.map(String).join("/");
+      };
       await autocommit(path, (s) =>
         s
           .table(t)
@@ -813,7 +937,7 @@ async function writeTail(c: Case, reach: Reach) {
             columnBatch([
               ints(ids),
               texts(ids.map((id) => value(id, 8))),
-              ...range(0, width).map((k) => int64s(ids.map((row) => cell(row, k)))),
+              ...range(0, width).map(vectorOf),
             ]),
             null,
           ),
@@ -823,8 +947,23 @@ async function writeTail(c: Case, reach: Reach) {
         need(model.get(t)).set(id, value(id, 8));
         need(full.get(t)).set(id, [id, value(id, 8), ...range(0, width).map((k) => cell(id, k))]);
       }
-      reach.reach(`${repr} bigint columns tail`);
-      if (width === 1024) reach.reach("a thousand bigint columns");
+      if (kind === "bigint") {
+        reach.reach(`${repr} bigint columns tail`);
+        if (width === 1024) reach.reach("a thousand bigint columns");
+      } else if (kind === "interval") {
+        reach.reach(repr === "widened" ? "widened interval columns tail" : "interval columns tail");
+      } else {
+        if (repr === "safe" && !special) reach.reach("safe numeric columns tail");
+        if (repr === "nullable") reach.reach("nullable numeric columns tail");
+        if (repr === "widened")
+          reach.reach(
+            tier === "int64"
+              ? "numeric coefficients past 2^53"
+              : "numeric coefficients in 128-bit limbs",
+          );
+        if (special && repr === "widened" && rows > 1)
+          reach.reach("a numeric special after a widened coefficient");
+      }
       break;
     }
     case "nullText": {
@@ -1140,18 +1279,52 @@ async function writeTail(c: Case, reach: Reach) {
         need(model.get(k2)).set(id, String(id % 3) + "v".repeat(W));
       for (const id of [...need(model.get(k)).keys()])
         if (id % 5 === 0 || id <= 900) need(model.get(k)).delete(id);
+      // #70 round 16 review (P2): the columns replay changed (w's default and update, z's
+      // update after its ALTER) and selective lookups through the rebuilt secondary indexes,
+      // among them keys the updates and deletes made obsolete: `w = 'dflt'` of an updated row,
+      // `t` of a deleted one. The model above sees only id and t.
+      const live = [...need(model.get(k)).keys()].sort((a, b) => a - b);
+      const ids = (keep: (id: number) => boolean) => live.filter(keep).map((id) => [String(id)]);
+      lookups.push(
+        {
+          sql: "SELECT id, z FROM k ORDER BY id",
+          params: [],
+          rows: live.map((id) => [String(id), id % 6 === 1 ? String(id % 9) : null]),
+        },
+        {
+          sql: "SELECT id FROM k WHERE w = 'dflt' ORDER BY id",
+          params: [],
+          rows: ids((id) => id % 4 !== 0),
+        },
+        {
+          sql: "SELECT id FROM k WHERE w = $1 ORDER BY id",
+          params: ["3" + "w".repeat(W)],
+          rows: ids((id) => id % 4 === 0 && id % 7 === 3),
+        },
+        {
+          sql: "SELECT id FROM k WHERE z = 4 ORDER BY id",
+          params: [],
+          rows: ids((id) => id % 6 === 1 && id % 9 === 4),
+        },
+        {
+          sql: "SELECT id FROM k WHERE t = $1 ORDER BY id",
+          params: ["0" + "t".repeat(W)],
+          rows: ids((id) => id % 13 === 0),
+        },
+      );
       reach.reach("kitchen tail");
       break;
     }
   }
   await h.abandon();
   if (c.shape !== "tornTail")
-    return { h, model, full, written, reference: null, torn: null, tornFrames: 0 };
+    return { h, model, full, lookups, written, reference: null, torn: null, tornFrames: 0 };
   // The torn store is the case's (its first open replays the prefix and discards it).
   return {
     h: torn.image === null ? h : forkStore(torn.image),
     model,
     full,
+    lookups,
     written,
     reference,
     torn: torn.image,
@@ -1207,6 +1380,28 @@ async function checkView(path: WritePath, model: Model, full: Full): Promise<voi
     }
   } finally {
     view.release();
+  }
+}
+
+/** The admitted owner answers each lookup exactly, through a client of its own. */
+async function checkLookups(owner: NativeOwner, lookups: readonly Lookup[]): Promise<void> {
+  if (lookups.length === 0) return;
+  const ports = new MessageChannel();
+  const raw = new ProtocolClient();
+  owner.accept(ports.port2);
+  try {
+    await raw.connect(ports.port1);
+    const client = new MinnowDatabaseClient(raw, { ready: Promise.resolve() });
+    for (const lookup of lookups) {
+      const found = (await client.query(lookup.sql, [...lookup.params]))
+        .tuples()
+        .map((row) => row.map((cell) => (cell === null ? null : String(cell))));
+      expect(found, lookup.sql).toEqual(lookup.rows);
+    }
+  } finally {
+    raw.close();
+    ports.port1.close();
+    ports.port2.close();
   }
 }
 
@@ -1863,6 +2058,39 @@ const EXAMPLES: Array<[Case]> = [
       values: "duplicate",
     },
   ],
+  // #70 round 16 review (P1): one row of 512 NUMERIC(18,0) columns (0 … 511), which main opens at
+  // 32 MiB; round 16 quoted each column every coefficient tier's arrays and refused, asking 37.2
+  // MiB. And 64 rows whose first widens each column to 128-bit limbs and whose last is NaN (the
+  // specials array, after the limbs).
+  [
+    {
+      shape: "intColumns",
+      large: false,
+      capMiB: 32,
+      pressure: "none",
+      outcome: "complete",
+      intType: "numeric",
+      intColumns: 512,
+      intRows: 1,
+      intRepr: "safe",
+      decimalSpecial: false,
+    },
+  ],
+  [
+    {
+      shape: "intColumns",
+      large: false,
+      capMiB: 48,
+      pressure: "none",
+      outcome: "complete",
+      intType: "numeric",
+      intColumns: 128,
+      intRows: 64,
+      intRepr: "widened",
+      decimalTier: "int128",
+      decimalSpecial: true,
+    },
+  ],
 ];
 
 const caseFields = {
@@ -1897,6 +2125,9 @@ const caseFields = {
   intColumns: fc.constantFrom<16 | 128 | 512 | 1024>(16, 128, 512, 1024),
   intRows: fc.constantFrom<1 | 64 | 2048>(1, 64, 2048),
   intRepr: fc.constantFrom<"safe" | "widened" | "nullable">("safe", "widened", "nullable"),
+  intType: fc.constantFrom<"bigint" | "numeric" | "interval">("bigint", "numeric", "interval"),
+  decimalTier: fc.constantFrom<"int64" | "int128">("int64", "int128"),
+  decimalSpecial: fc.boolean(),
   nullFirst: fc.boolean(),
 };
 const caseArb: fc.Arbitrary<Case> = fc.record(caseFields);
@@ -1961,9 +2192,22 @@ const CORNERS: ReadonlyArray<Partial<Case> & { readonly shape: Shape }> = [
   { shape: "nullText", textBytes: 8 * MiB + 16, nullFirst: true },
   { shape: "tornTail", tornMiB: 36, tornFraction: 0.75 },
   { shape: "tornTail", tornFraction: null },
-  { shape: "intColumns", intColumns: 1024, intRepr: "safe" },
-  { shape: "intColumns", intRepr: "widened" },
-  { shape: "intColumns", intRepr: "nullable" },
+  { shape: "intColumns", intType: "bigint", intColumns: 1024, intRepr: "safe" },
+  { shape: "intColumns", intType: "bigint", intRepr: "widened" },
+  { shape: "intColumns", intType: "bigint", intRepr: "nullable" },
+  { shape: "intColumns", intType: "numeric", intRepr: "safe", decimalSpecial: false },
+  { shape: "intColumns", intType: "numeric", intRepr: "nullable" },
+  { shape: "intColumns", intType: "numeric", intRepr: "widened", decimalTier: "int64" },
+  {
+    shape: "intColumns",
+    intType: "numeric",
+    intRepr: "widened",
+    decimalTier: "int128",
+    decimalSpecial: true,
+    intRows: 64,
+  },
+  { shape: "intColumns", intType: "interval", intRepr: "safe" },
+  { shape: "intColumns", intType: "interval", intRepr: "widened" },
 ];
 
 /** A corner's case: its fixed dimensions, the rest drawn. */
@@ -2006,7 +2250,10 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   const fallbacks = ReplayMemoryError.fallbacks;
   // Steps that took their exact charge, as the decision counts them (`#replayStepBounded`).
   const exactSteps = REPLAY_ACTIVITY.fallbacks;
-  const { h, model, full, written, reference, torn, tornFrames } = await writeTail(c, reach);
+  const { h, model, full, lookups, written, reference, torn, tornFrames } = await writeTail(
+    c,
+    reach,
+  );
   const measured = await exactPeak(h);
   const exact = measured.peak;
   // The allocation oracle (testing/replay-allocations.ts): every byte the write owner's
@@ -2223,6 +2470,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
     // The admitted owner itself, its pressure gone, before it closes: every committed row
     // once (the generous reopen below checks the log as it was).
     await checkView(need(opened.path), model, full);
+    await checkLookups(owner, lookups);
     reach.reach("the admitted owner reads every committed row");
     await owner.close();
     expect(need(governor).usedBytes, "the closed owner holds nothing").toBe(0);

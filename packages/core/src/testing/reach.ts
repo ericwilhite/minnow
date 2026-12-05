@@ -15003,6 +15003,13 @@ export const REPLAY_ADMISSION_REACH = [
   "widened bigint columns tail",
   "nullable bigint columns tail",
   "a thousand bigint columns",
+  "safe numeric columns tail",
+  "nullable numeric columns tail",
+  "numeric coefficients past 2^53",
+  "numeric coefficients in 128-bit limbs",
+  "a numeric special after a widened coefficient",
+  "interval columns tail",
+  "widened interval columns tail",
 ] as const;
 
 /** #70 round 16: the replay step shapes the coarse bound (write/step-charge.ts `coarseLiveBound`)
@@ -15018,6 +15025,17 @@ export const REPLAY_COARSE_BOUND_REACH = [
   "several indexes",
   "varlen key",
   "value past 64 KiB",
+  // #70 round 16 review: decimal tiers and specials, intervals, index IDs past 32 bits, the
+  // step's real key entries, and a step that crosses into a new chunk.
+  "numeric coefficients past 2^53 input",
+  "numeric limbs input",
+  "numeric special input",
+  "numeric special after limbs",
+  "interval input",
+  "index id past 2^31",
+  "key entries added",
+  "crosses into a new chunk",
+  "first NULL in the old chunk while crossing",
 ] as const;
 
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against

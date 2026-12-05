@@ -46,10 +46,13 @@ function slabsBytes(leaves: number): number {
   for (let start = 1; start <= SLAB_LEAVES; start *= 2) {
     let bytes = 0,
       held = 0;
-    for (let size = start; held < leaves; size = Math.min(SLAB_LEAVES, size * 2)) {
+    let size = start;
+    for (; held < leaves && size < SLAB_LEAVES; size = Math.min(SLAB_LEAVES, size * 2)) {
       bytes += slabBytes(size);
       held += size;
     }
+    // Full slabs from there: counted, not looped (#70 round 16 review, P3).
+    if (held < leaves) bytes += Math.ceil((leaves - held) / SLAB_LEAVES) * slabBytes(SLAB_LEAVES);
     most = Math.max(most, bytes);
   }
   if (leaves < SLABS_BYTES.length) SLABS_BYTES[leaves] = most;
