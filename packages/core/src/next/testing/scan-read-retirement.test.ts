@@ -18,8 +18,25 @@
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { Governor, type Grant } from "../memory/governor.js";
 import { ChunkReader } from "../page/reader.js";
+import { taskClock } from "../task.js";
+import { MemoryReads } from "../write/memory-read.js";
+import { MemorySegmentScan } from "../exec/memory-scan.js";
 import { autocommit, batch, ints, texts } from "../write/test-support.js";
 import { StorageCore } from "./storage-core.js";
+
+/** The task yield the next armed call takes instead of the worker's (`holdHintYield`). */
+const yields = vi.hoisted(() => ({ next: null as Promise<void> | null }));
+vi.mock("../task.js", async (original) => {
+  const task = await original<typeof import("../task.js")>();
+  return {
+    ...task,
+    yieldTask: () => {
+      const held = yields.next;
+      yields.next = null;
+      return held ?? task.yieldTask();
+    },
+  };
+});
 
 const held = new Map<Grant, number>();
 Governor.observeHoldings = (grant, delta) => {
@@ -110,6 +127,58 @@ function holdValueLoad(): Hold {
   return hold;
 }
 
+/**
+ * Holds the first recent-rows sizing hint of a scan at its first task yield: the task clock is
+ * due as the hint starts, so it yields (memory-read.ts `pause`) with its scratch charged and the
+ * view's cursor watched. LIVE_CLOSE_GOVERNOR_RESIDUE: the live re-execution's scan was cancelled
+ * here on CI (`live-runtime` seed 8821), at a yield only a loaded runner takes.
+ */
+function holdHintYield(): Hold {
+  const original = Object.getOwnPropertyDescriptor(MemoryReads.prototype, "hint")?.value as (
+    this: MemoryReads,
+    ...args: unknown[]
+  ) => unknown;
+  const scanNext = Object.getOwnPropertyDescriptor(MemorySegmentScan.prototype, "next")?.value as (
+    this: MemorySegmentScan,
+    ...args: unknown[]
+  ) => unknown;
+  const hold = gate();
+  // Only the scan's own hint: the query's sizing reads hints too, and fences them already.
+  let scanning = false,
+    hit = false;
+  vi.spyOn(MemorySegmentScan.prototype, "next").mockImplementation(function (
+    this: MemorySegmentScan,
+    ...args: unknown[]
+  ) {
+    scanning = true;
+    try {
+      return scanNext.apply(this, args) as never;
+    } finally {
+      scanning = false;
+    }
+  });
+  vi.spyOn(MemoryReads.prototype, "hint").mockImplementation(function (
+    this: MemoryReads,
+    ...args: unknown[]
+  ) {
+    if (hit || !scanning) return original.apply(this, args) as never;
+    hit = true;
+    const now = taskClock.now;
+    taskClock.now = () => Number.MAX_SAFE_INTEGER;
+    yields.next = hold.wait;
+    try {
+      const result = original.apply(this, args);
+      expect(yields.next, "the hint yielded a task").toBe(null);
+      hold.reach();
+      return result as never;
+    } finally {
+      yields.next = null;
+      taskClock.now = now;
+    }
+  });
+  return hold;
+}
+
 const turns = async (count: number): Promise<void> => {
   for (let i = 0; i < count; i++) await new Promise((resolve) => setImmediate(resolve));
 };
@@ -122,8 +191,9 @@ interface Case {
   /** Values of v for k = 1, 2, …: each row its own memtable write. */
   readonly rows: readonly string[];
   /** recent: the view pinned before the flush publishes its memtable, so it reads the rows as
-   * recent rows through the published group's pages (a streamed read). stored: pinned after. */
-  readonly layout: "recent" | "stored";
+   * recent rows through the published group's pages (a streamed read). stored: pinned after.
+   * memtable: pinned while the memtables are unpublished, so it reads them in memory. */
+  readonly layout: "recent" | "stored" | "memtable";
   readonly hold: () => Hold;
   readonly abort: "cancel" | "signal";
   /** Run once in full first, so the page cache's bytes are not the query's (a warmed stored
@@ -171,6 +241,15 @@ const cases: readonly Case[] = [
     warm: false,
   },
   {
+    name: "a memtable read's sizing hint at a task yield",
+    sql: "SELECT v FROM t",
+    rows: [BIG, "y"],
+    layout: "memtable",
+    hold: holdHintYield,
+    abort: "cancel",
+    warm: false,
+  },
+  {
     // The late fetch's own TableScan (exec/late-fetch.ts), not the plan's.
     name: "a late fetch's value load",
     sql: "SELECT v FROM t ORDER BY k LIMIT 1",
@@ -191,7 +270,7 @@ it.each(cases)(
     let open: (() => void) | null = null,
       gate: Promise<void> = Promise.resolve();
     const core = await new StorageCore(1, { beforeFlushPublish: () => gate }).open();
-    if (c.layout === "recent")
+    if (c.layout !== "stored")
       gate = new Promise<void>((resolve) => {
         open = resolve;
       });
@@ -212,10 +291,10 @@ it.each(cases)(
         gate = Promise.resolve();
         (open as (() => void) | null)?.();
         await core.harness.path.quiesce();
-      } else {
+      } else if (c.layout === "stored") {
         await core.harness.path.quiesce();
         snapshot = core.harness.path.pin();
-      }
+      } else snapshot = core.harness.path.pin();
       const governor = core.harness.governor;
       const run = (queryId: number, signal: AbortSignal) =>
         prepared.execute({
@@ -272,6 +351,7 @@ it.each(cases)(
       snapshot.release();
       if (c.warm) expect(governor.usedBytes, "held once the query settled").toBe(before);
     } finally {
+      (open as (() => void) | null)?.();
       await core.close();
     }
   },
