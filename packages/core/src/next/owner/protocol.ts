@@ -110,12 +110,13 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   fails those itself).
  * - The owner answers a recorded duplicate from the ledger: a committed write gets `done` with
  *   `summary.replayed: true` and the original counts. RETURNING rows are not replayed: the client
- *   rejects with `CommittedWithoutResultError` if the caller asked for them.
+ *   rejects with `CommittedWithoutResultError` if the caller asked for them, or a refusal has
+ *   no SQL plan to establish whether the committed write returned rows.
  * - `resendable` says whether a request means the same thing on a fresh connection (sequence.ts
  *   rules). A resent request (`retry`) that the ledger admits as first sight and that is not
  *   resendable is refused with `SessionLostError` and never executed. So a transaction's
- *   statements never run outside it, and a COMMIT whose fate is unknown resolves from the ledger:
- *   committed, or definitely not.
+ *   statements never run outside it. A resend refused by a replacement or cancelled in its
+ *   session queue replays a recorded outcome; without one even a COMMIT has effect `unknown`.
  * - A session with an open transaction belongs to its connection generation (B5-p2b reviews 1
  *   to 3). What a request does to its session's transaction comes from authority: a prepared
  *   statement's kind from this owner's `prepared` reply (`statementKind`), SQL text from the

@@ -45,7 +45,9 @@ export const fromWireError = (error: WireError, registry: ErrorRegistry): Error 
 
 /**
  * The write had already committed (its reply was lost with a connection, and the retry was
- * answered from the request ledger), but the caller asked for RETURNING rows, which are not kept.
+ * answered from the request ledger). Requested RETURNING rows are not kept. When refusing a
+ * resend without its SQL plan, the owner cannot tell whether it returned rows and may also
+ * report this for a plain INSERT. The error does not prove that the write returned any rows.
  * `counts` are the original affected rows per table.
  */
 export class CommittedWithoutResultError extends Error {

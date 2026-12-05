@@ -184,7 +184,10 @@ const NO_ALLOCATION: ByteBudget = { allocate: () => false, free: () => undefined
 const sizingJobs = new WeakMap<AbortSignal, Set<Promise<unknown>>>();
 
 /** Resource fence for the native execution's signal, separate from outcome completion. */
-/** Registers an asynchronous sizing job so `sizingSettled` waits for its readers to unwind. */
+/** Registers an asynchronous sizing job so `sizingSettled` waits for its readers to unwind; also
+ * an aborted table scan's read still in flight (exec/table-scan.ts `retire`). Only an
+ * Execution's own signal is awaited for it (exec/run.ts), and a native input's
+ * (owner/native-input.ts). */
 export function trackSizing<T>(signal: AbortSignal, result: MaybePromise<T>): MaybePromise<T> {
   if (result instanceof Promise) {
     let jobs = sizingJobs.get(signal);

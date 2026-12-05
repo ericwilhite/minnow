@@ -47,6 +47,9 @@ export interface OwnerLedger {
    * ended (or it was never admitted), so a retry is `sessionLost`.
    */
   record(clientId: string, sequence: number, outcome: Outcome): boolean;
+  /** The outcome it holds for a request, read without admitting anything (a resend refused
+   * during a replacement is answered with it). */
+  recorded(clientId: string, sequence: number): Outcome | undefined;
   /**
    * Generations ≤ `generation` of the session ended: drop their `transaction`-scope requests and
    * outcomes; its standalone requests (commits in progress) and every other session keep theirs.

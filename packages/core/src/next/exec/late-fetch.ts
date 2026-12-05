@@ -2,6 +2,7 @@
  * This is a pipeline stage, not the general RowFetcher/IR fetch API. Read in physical order,
  * then restore the narrow sort's order using a charged, spillable ordinal sort of survivors.
  */
+import { trackSizing } from "../page/read-bounds.js";
 import type {
   DeletionVector,
   GroupSegment,
@@ -476,6 +477,10 @@ export class LateFetchOperator implements Operator {
         targetBytes: context.targetBytes,
         boundedMemory: context.boundedMemory === true,
         loans: { borrow: (n) => context.grant.borrow(n, this.#abort.signal) },
+        // An aborted fetch's read in flight settles before the execution does (as plan.ts).
+        retire: (work) => {
+          trackSizing(context.signal, work);
+        },
       });
       this.#scan = scan;
       let at = 0;

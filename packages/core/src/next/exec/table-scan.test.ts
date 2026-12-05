@@ -1715,6 +1715,38 @@ describe("review B4-p2c-3: loans under the real governor", () => {
     return { rows, table };
   }
 
+  it("does not keep the last released owned result alive while the scan object lives", async () => {
+    const space = new MemoryExtentSpace();
+    const { table } = await hugeRows(space, 2);
+    const { grant, loans } = await grantOf();
+    const scan = scanOf(table, space, null, {
+      budget: grant,
+      loans,
+      targetBytes: 65536,
+      transferOutputs: true,
+    });
+    const ref = await (async () => {
+      const item = await scan.next();
+      if (!item?.transfer?.detachableBuffers) throw new Error("missing owned result");
+      const bytes = [...item.transfer.detachableBuffers].find((b) => b.byteLength >= 200000);
+      if (!bytes) throw new Error("missing large dedicated buffer");
+      item.transfer.release();
+      return new WeakRef(bytes);
+    })();
+    scan.close();
+    const { setFlagsFromString } = await import("node:v8");
+    const { runInNewContext } = await import("node:vm");
+    setFlagsFromString("--expose-gc");
+    const collect = runInNewContext("gc") as () => void;
+    for (let i = 0; i < 8; ++i) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      collect();
+    }
+    expect(scan.memoryStats.ownedOutputBytes).toBe(0);
+    expect(ref.deref()?.byteLength, "released buffer is still strongly held").toBeUndefined();
+    grant.close();
+  });
+
   it.each(seedsFor("next-owned-scan-loans", [0xb2a7, 0xb2a8]))(
     "detached loan-backed output holds its credit until release (seed %i)",
     async (seed) => {

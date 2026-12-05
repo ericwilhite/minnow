@@ -280,12 +280,24 @@ export class OwnerServer {
         other.drainForReplacement(other === connection ? seq : null),
       ),
     );
+    // An import whose connection ended meanwhile stops here: its reservation may already be
+    // released (end() closes the connection's snapshot transport), and a later import's request,
+    // which waits for this one, must not be waited for in turn.
+    signal.throwIfAborted();
     await Promise.all(
       [...this.#inFlight].filter(([key]) => key !== current).map(([, done]) => done),
     );
+    signal.throwIfAborted();
     // Disconnected clients can still own started native cleanup after their request
     // has settled. Never close/reuse the native path or scratch beneath that work.
-    await Promise.all([...this.#draining].map((other) => other.drained()));
+    // Not the importer's own connection: it is drained only once this request has ended, so
+    // waiting for it would wait for itself (its runs' cleanup was awaited by its drain above).
+    await Promise.all(
+      [...this.#draining].filter((other) => other !== connection).map((other) => other.drained()),
+    );
+    // An import whose connection ended during that wait no longer holds the reservation: the
+    // live sessions now open may be a later client's, which are not this import's to retire.
+    signal.throwIfAborted();
     // Live sessions are outside ordinary request slots. Drain their native cleanup and
     // detach the old feed before import admission, path close or scratch reuse.
     await this.#engine.retireLive?.();
@@ -311,6 +323,9 @@ export class OwnerServer {
     // Connection generations and request sequences belong to this database incarnation.
     if (connection.databaseId !== this.#engine.databaseId) this.#generations.clear();
     for (const old of [...this.#connections]) {
+      // Not greeted yet (its hello is still queued): it belongs to no incarnation, and its hello
+      // is answered with the current database's identity.
+      if (old.databaseId === 0n) continue;
       old.post(
         old.databaseId === this.#engine.databaseId
           ? { t: "connectionReset" }
@@ -415,6 +430,8 @@ class Connection {
   readonly #sessions = new Map<number, SessionSlot>();
   readonly #prepared: ReturnType<OwnerEngine["createPreparedCache"]>;
   readonly #running = new Map<number, Running>();
+  /** Runs whose outcome is answered but whose resources are still retiring (`Run.cleaned`). */
+  readonly #cleaning = new Set<Promise<void>>();
   /** Requests waiting behind their session, by seq: a cancel marks them. */
   readonly #queued = new Map<number, { cancelled: boolean; close: boolean }>();
   readonly #streams = new Map<number, Stream>();
@@ -449,6 +466,9 @@ class Connection {
   /** Drain old work without closing the import command's port. Pending commit I/O settles;
    * result production is discarded as on disconnect, so credits cannot hold up replacement. */
   async drainForReplacement(except: number | null): Promise<void> {
+    // Not greeted yet: it has run nothing, and replacement leaves it open for its hello
+    // (`finishReplacement`), so it must not be left drained (every later result refused).
+    if (this.#state === "handshake") return;
     this.#drainingForRestore = true;
     for (const handle of this.#live.values()) handle.close();
     this.#live.clear();
@@ -483,6 +503,9 @@ class Connection {
     }
     // Abandonment may already have moved a live connection's handle into cleanup.
     if (except === null) await this.#snapshotClosing;
+    // A cancelled statement's read may still be running on the path this import replaces: wait
+    // until every run this connection started has retired (`Run.cleaned`), as owner close does.
+    while (this.#cleaning.size !== 0) await Promise.all(this.#cleaning);
   }
 
   /** Snapshot transport has generation-scoped handles, not replayable ledger outcomes.
@@ -850,14 +873,59 @@ class Connection {
     return true;
   }
 
-  #request(request: Request): void {
-    if (this.#refuseReplaced(request)) return;
-    if (!this.#server.replacementAllows(this, request)) {
+  /**
+   * A replacement in progress refuses the request. A request sent for the first time has run
+   * nowhere: "replacement in progress", nothing took effect. A resent one may already have run on
+   * its old connection (an autocommit write past its commit point commits there, #93 round 7
+   * review, P1): it is answered from the ledger when the ledger holds its outcome, and otherwise
+   * with an unknown effect, never "nothing took effect".
+   */
+  #refuseForReplacement(request: Request, slot: SessionSlot | null): void {
+    if (!request.retry) {
       this.post({
         t: "error",
         seq: request.seq,
         error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
       });
+      return;
+    }
+    const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
+    if (outcome === undefined) {
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new SessionLostError("result", request.seq, "unknown")),
+      });
+      return;
+    }
+    // Its plan says whether it returned rows (`#replay`), from a session the connection already
+    // has: a refusal opens none. Without one, a statement that asked for rows and committed is
+    // answered as committed with its rows lost, never as one that returned none.
+    let planned: PlannedStatement | null = null;
+    if (request.t === "statement" && slot?.engine != null)
+      try {
+        planned = this.#planStatement(slot.engine, request.text, request.prepared);
+      } catch {
+        planned = null;
+      }
+    const succeeded =
+      outcome.kind === "committed" || (outcome.kind === "statement" && outcome.status === "ok");
+    if (planned === null && succeeded && request.t === "statement" && request.result.wantRows) {
+      this.post({
+        t: "error",
+        seq: request.seq,
+        error: toWireError(new CommittedWithoutResultError(outcome.counts)),
+      });
+      return;
+    }
+    this.#replay(request, outcome, planned, slot);
+  }
+
+  #request(request: Request): void {
+    if (this.#refuseReplaced(request)) return;
+    if (!this.#server.replacementAllows(this, request)) {
+      const session = "session" in request ? (request.session ?? 0) : 0;
+      this.#refuseForReplacement(request, this.#sessions.get(session) ?? null);
       return;
     }
     if (request.t === "admin" && isSnapshotOp(request.op)) {
@@ -931,10 +999,14 @@ class Connection {
     const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
-      // Cancelled while it waited behind its session: never admitted, never run.
+      // A cancelled queued request never ran here. A resend may have run on its old connection:
+      // whether a replacement's drain or its caller cancelled it, answer its recorded outcome or
+      // an unknown effect, never "cancelled before it took effect".
       if (queued.cancelled) {
         unblock();
-        this.#answerCancelledBeforeStart(request, slot, queued.close);
+        if (request.retry) {
+          if (!this.#refuseReplaced(request)) this.#refuseForReplacement(request, slot);
+        } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
       let result: void | Promise<void>;
@@ -1052,11 +1124,7 @@ class Connection {
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request)) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
-      });
+      this.#refuseForReplacement(request, slot);
       return;
     }
     const server = this.#server;
@@ -1481,6 +1549,16 @@ class Connection {
     }
     goAsync();
     running.run = run;
+    const cleaned = run.cleaned;
+    if (cleaned !== undefined) {
+      // Drain (owner close) also waits for the run's resources, not only its outcome.
+      const fence = cleaned.catch(() => undefined);
+      this.#cleaning.add(fence);
+      void fence.then(() => {
+        this.#cleaning.delete(fence);
+        this.#checkDrained();
+      });
+    }
     return this.#stream(request, planned, run, session, before, running).finally(finish);
   }
 
@@ -1801,9 +1879,19 @@ class Connection {
       // The stream fails as a consequence when the run itself failed (a failed commit discards
       // the RETURNING spool): report the run's error, not the stream's.
       let failure: unknown = error;
+      // Nobody takes the rest of this result (a failed durability wait after a write-path
+      // failure, a failed post): cancel it now, so its frames go back, a producer waiting for
+      // window credit ends (a query's `done` waits for its last frame to be offered), and the
+      // run's delivery ends, and with it `cleaned`, which the drain waits for. The cancel this
+      // causes is not the run's own error: the stream's is reported then.
+      run.results.cancel(error);
       await run.done.catch((runError: unknown) => {
-        failure = runError;
+        if (!(runError instanceof QueryCancelledError && runError.cause === error))
+          failure = runError;
       });
+      // An error inside a transaction aborts it, also when its run had finished before its
+      // result failed (its `done` resolved, so `#abortOnFailure` never saw an error).
+      if (before !== "idle") session?.fail();
       this.#finishLedger(request, planned, before, session, null, true, failure, run);
       this.post({
         t: "error",
@@ -2200,6 +2288,7 @@ class Connection {
     return (
       this.#state === "closed" &&
       this.#running.size === 0 &&
+      this.#cleaning.size === 0 &&
       this.#sessions.size === 0 &&
       this.#snapshotClosing === undefined
     );

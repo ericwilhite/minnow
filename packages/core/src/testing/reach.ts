@@ -11438,6 +11438,51 @@ export const NATIVE_ROOT_LIST_FUNDING_REACH = [
   "zero final charge",
 ] as const;
 
+/** Where a query's cancellation meets one of its reads (next/testing/scan-read-retirement). */
+export const SCAN_ABORT_POINT_REACH = [
+  "open inside",
+  "open suspended",
+  "together inside",
+  "together suspended",
+  "load inside",
+  "load suspended",
+  "part inside",
+  "part suspended",
+  "recent",
+  "stored",
+  "caller signal",
+  "execution cancel",
+] as const;
+
+/** next/testing/owner-close-generated: close and replacement histories (#93). */
+export const OWNER_CLOSE_REACH = [
+  "a read or commit held",
+  "the write path failed while a read or commit was held",
+  "an import opened while a read or commit was held",
+  "an import on a client that exported",
+  "an import opened after an earlier importer's client ended",
+  "an importer's client ended while it waited",
+  "a second import while an ended importer that exported waited",
+  "both importers' clients ended behind a commit whose client ended",
+  "an import on a client whose dropped connection still ran a held statement",
+  "the owner closed while a read or commit was held",
+  "the owner closed during an import",
+  "an import admitted",
+  "a connection greeted after an import began",
+  "a connection accepted before an import began, greeted after it ended, then served",
+  "every remaining client served again after an import",
+  "a read in a transaction failed with the write path",
+  "a result beyond its window failed with the write path",
+  "a read that had finished failed with the write path",
+  "a statement after an error in its transaction answered 25P02",
+  "the owner closed at 0 B",
+  "a write answered as taking no effect found absent",
+  "a write resent during an import found as its answer states",
+  "a resend that acknowledged past its first send answered from the ledger",
+  "a committed write resent queued behind its session found as its answer states",
+  "a queued retry replayed a witnessed unacknowledged commit",
+] as const;
+
 export const NATIVE_WRITE_GROWTH_REACH = [
   "other native accounts own real buffers",
   "unused working floors surrendered",

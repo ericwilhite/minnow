@@ -246,6 +246,17 @@ export interface TableScanOptions {
   readonly targetBytes?: number;
   /** Executor admission includes B3's complete publication-stable memory step. */
   readonly boundedMemory?: boolean;
+  /**
+   * Given the step in flight when the scan is aborted, which still holds what it reads (a read of
+   * recent rows keeps its view's pin and charges the scan's grant) until it unwinds: the caller's
+   * resource fence waits for it (exec/plan.ts registers it with the execution's retirement,
+   * `trackSizing`; exec/late-fetch.ts likewise). LIVE-RUNTIME-GOVERNOR-LEAK: without it a
+   * cancelled live re-execution settled while its scan still streamed a value, and 4,409,396 B
+   * stayed held after the owner closed. A caller that aborts only once its awaited `next()` has
+   * settled (a point fetch, a domain probe), or whose close awaits that `next()` (prefix images,
+   * command checks), has no step in flight to hand over.
+   */
+  readonly retire?: (work: Promise<unknown>) => void;
   /** A streaming consumer's remaining demand, including OFFSET. Bounds emitted rows and
    * payload decode; predicates/deletions inspect vectorized ranges first. Zero ends the source.
    * Update between batches. A breaker or separate filter starts a new domain. Default: full batches. */
@@ -445,8 +456,8 @@ export class TableScan implements BatchSource {
   readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
   #aborted = false;
   #released = false;
-  /** A step is suspended on a Promise (an access in flight). */
-  #suspended = false;
+  /** The suspended step's resumption, settled once it has run to its end (`retire`). */
+  #inFlight: Promise<unknown> | null = null;
 
   constructor(options: TableScanOptions) {
     this.#options = options;
@@ -549,7 +560,7 @@ export class TableScan implements BatchSource {
     failure?: { error: unknown },
   ): MaybePromise<SourceItem | null> {
     let result: IteratorResult<Promise<unknown>, SourceItem | null>;
-    this.#suspended = false;
+    this.#inFlight = null;
     try {
       if (failure !== undefined) result = step.throw(this.#aborted ? ABORTED : failure.error);
       else result = step.next(input);
@@ -562,11 +573,14 @@ export class TableScan implements BatchSource {
       if (this.#aborted) this.#settleAborted();
       return result.value;
     }
-    this.#suspended = true;
-    return result.value.then(
+    const resumed = result.value.then(
       (value) => this.#run(step, value),
       (error: unknown) => this.#run(step, undefined, { error }),
     );
+    this.#inFlight = resumed;
+    // An injected read may have aborted us synchronously before it returned its promise.
+    if (this.#aborted) this.#options.retire?.(resumed);
+    return resumed;
   }
 
   /**
@@ -1625,6 +1639,8 @@ export class TableScan implements BatchSource {
    * `next()` still pending then resolves null without reading or decoding more. Never throws.
    */
   abort(): void {
+    // A step still reading: what it holds comes back when it unwinds (`retire`).
+    if (this.#inFlight !== null && !this.#aborted) this.#options.retire?.(this.#inFlight);
     this.#aborted = true;
     this.#readAbort.abort(SCAN_ABORTED);
     for (const wake of this.#ownedWaiters) wake();
@@ -1639,7 +1655,7 @@ export class TableScan implements BatchSource {
    */
   close(): void {
     this.abort();
-    if (!this.#suspended) this.#repay();
+    if (this.#inFlight === null) this.#repay();
   }
 }
 

@@ -3142,7 +3142,9 @@ and keeps its wire sequence unresolved for late terminal collection. Late result
 frames return credit without being decoded or retained. A mutation rejected after
 ledger expiry gets `OutcomeUnknownError` with the original typed expiry cause.
 A committed replay with requested RETURNING rows gets `CommittedWithoutResultError`
-and original counts, rather than an empty result or a cancellation reason.
+and original counts, rather than an empty result or a cancellation reason. During a snapshot
+restore, if the new connection has no plan for a resent SQL write, it cannot tell whether the
+statement returns rows, so it may report `CommittedWithoutResultError` even for a plain INSERT.
 Never-sent requests retain proven no effect; low-level reads keep their existing
 reachability errors. `ProtocolClientOptions.errorRegistry` copies client-side domain
 prototypes once, with owner builtins protected. Wire code, SQLSTATE, identity fields
@@ -3393,8 +3395,11 @@ not require a home cache directory.
   against the session's catalog, a transaction's own DDL included; plans of uncommitted schema
   stay private to the session.
 - A hello whose generation is not newer than one already seen from the client is refused
-  (`staleGeneration`). A retried write whose RETURNING rows are lost fails with
-  `CommittedWithoutResultError`, never an empty result.
+  (`staleGeneration`). A hello read while the owner steps down is refused (`steppingDown`, or
+  `superseded`); a connection the owner ends before reading its hello gets only `stepDown`, and
+  the client refuses its own handshake the same way. A retried write whose RETURNING rows are lost fails with
+  `CommittedWithoutResultError`, never an empty result; during a snapshot restore the same error
+  can report a committed write without RETURNING when the new connection has no plan for it.
 - Result frames are the executor's payloads, pulled and transferred without a copy, and charged
   until the client releases them. Dictionaries are per stream, sent as frame-level deltas.
 - An ordinary message whose buffers total less than `TRANSFER_MIN_BYTES` (1 KiB) is cloned, not
@@ -3412,8 +3417,12 @@ not require a home cache directory.
 - After a reconnect every sent, unanswered request goes back unchanged, in send order, and the
   new owner's ledger resolves it: a recorded outcome is delivered; a retry it has no outcome for
   is refused, never run, with `SessionLostError.effect` `none` for a BEGIN, COMMIT or ROLLBACK
-  (a commit records its outcome atomically with its effect) and `unknown` otherwise. The client
-  itself decides only "never sent" (`none`). A session open at the loss, or with a BEGIN or
+  (a commit records its outcome atomically with its effect) and `unknown` otherwise. During a
+  snapshot restore every such retry, BEGIN, COMMIT and ROLLBACK included, is `unknown`: its first
+  send may still be in flight. A resend cancelled while it waits behind its session (by a
+  restore's drain or by its caller) gets its saved outcome or effect `unknown`, never
+  `CancelledError`: its first send may have taken effect. The client itself decides only "never
+  sent" (`none`). A session open at the loss, or with a BEGIN or
   unknown request unanswered, refuses new requests until the owner confirms a ROLLBACK.
 - `close()` settles everything it interrupts: requests and cursors fail with
   `ClientClosedError`, and so does a `start()` still electing, discovering or waiting for its

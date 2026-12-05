@@ -83,7 +83,26 @@ vectors and queued replacements, even if application code retains the closed han
 and reconnect preserve the captured parameters. Active consumer jobs retain their receiving
 charges until they drain. Dispose cancels admission/execution and owner close drains it. Internal `Run.cleaned`
 forwards `Execution.settled()`, including deferred launch, program, delivery and sizing-job
-cleanup. The cohort launcher installs its work fence before synchronous planning/admission,
+cleanup, and a cancelled table scan's read still in flight (it holds its view's pin and its
+grant until it unwinds). Owner close waits for every run's `cleaned`, and a run without one is retired by its `done`.
+Queries and cursors (a continued point read aside), autocommit writes, and writes in a
+transaction that fire no trigger have `cleaned` (`Execution.settled()`; an autocommit write's
+follows its `done`, since its execution starts once it wins the writer slot). A continued point
+read (`runNow`) is covered by `done` (its index fetch closes before `executed`), as is a
+trigger-firing write, whose native command awaits its root's close. DDL's follow-up write
+(`CREATE TABLE … AS`) awaits only its execution's outcome: its reads are not fenced. A stream
+that fails (a durability wait after a write-path failure, a failed post) cancels the rest of its
+run's result before it awaits the run's `done`, so a producer waiting for window credit ends and
+the run retires; the client gets the stream's error (the run's own, when the run failed by itself).
+A snapshot import's drain also waits for every cancelled run's `cleaned` on the connections it
+keeps open before it admits the import, its own included; it never waits for its own
+connection's drain, which ends only after the import request has, so an import whose connection
+ends while it waits fails and lets the owner close. It checks for that after each of its waits, so
+an import that ended never waits for a later import in turn. Replacement ends every greeted
+connection and leaves one whose hello is not read yet open: that hello is answered with the
+database's identity then, the replacement's when the import was installed and the unchanged
+database's when it ended without replacing anything, and the connection is served. A failed stream inside a transaction aborts it (25P02 for the
+next statement; COMMIT rolls back), whether or not its run had already finished. The cohort launcher installs its work fence before synchronous planning/admission,
 so reentrant close cannot resolve with diagnostic scratch still held. Retirement stays fenced
 through result-copy admission and delivery too: a reentrant disposal returns newly acquired
 copy credit without installing or delivering the staged result. `Run.done` alone is the producer/outcome boundary and does not guarantee retirement.
@@ -148,7 +167,10 @@ changes no stored encoding, memory admission policy or published export.
 Successful portable import replaces the database incarnation. The replacement barrier closes
 all connection live handles, drains `engine.retireLive()` before import admission/path close,
 and discards the old feed attachment. A new live runtime is lazy and uses the recovered path's
-feed. Even an unacknowledged delivery cannot retain owner live charge across replacement.
+feed. `retireLive` detaches the runtime before it waits for that runtime's reads: an import whose
+connection ends meanwhile releases the reservation, and a subscription a later client opens then
+starts on a new runtime, never on the closing one. Owner close waits for both.
+Even an unacknowledged delivery cannot retain owner live charge across replacement.
 
 The existing `databaseReplaced` message has terminal live-reset semantics.
 `ClientLiveOptions.onReset("databaseReplaced")` runs synchronously before the typed error,
