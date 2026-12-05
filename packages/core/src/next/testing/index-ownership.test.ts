@@ -93,19 +93,22 @@ it("replays a logged drop of a constraint's index from the WAL", async () => {
       } as LoggedChange;
       return { catalog: this.apply(entry, version), logged: [entry], id: null };
     });
+    let logged: Outcome;
     try {
-      await core.write((statement) =>
-        statement.changeCatalog({ kind: "dropIndex", indexId: index.id }),
+      logged = await outcome(() =>
+        core.write((statement) =>
+          statement.changeCatalog({ kind: "dropIndex", indexId: index.id }),
+        ),
       );
     } finally {
       writer.mockRestore();
     }
+    expect(logged, "the writer logs the drop").toEqual({ state: null, message: null });
+    const path = core.harness.path;
+    const dropLsn = path.appliedLsn;
     await core.execute("INSERT INTO t VALUES (2, 1)");
     // The drop is in the WAL, not a checkpoint: the reopen replays it.
-    const path = core.harness.path;
-    expect(path.state().root.globalLsn, "no checkpoint since the drop").toBeLessThan(
-      path.appliedLsn,
-    );
+    expect(path.state().root.globalLsn, "no checkpoint covers the drop").toBeLessThan(dropLsn);
     const reopened = await outcome(() => core.reopen());
     expect(reopened, "the reopen replays the logged drop").toEqual({ state: null, message: null });
     expect(
