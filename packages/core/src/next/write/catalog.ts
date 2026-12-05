@@ -49,6 +49,7 @@ import {
 } from "../types.js";
 import type { PhysicalType } from "../types.js";
 import { resolveDependencies, tableUsesObject } from "../access/catalog-dependencies.js";
+import { mint } from "../../engine/minted-names.js";
 import { ownedSequenceName } from "../access/catalog-names.js";
 import {
   decodeCatalogStream,
@@ -569,8 +570,22 @@ export class Catalog implements CatalogView {
         if (prior.missing !== column.missing && (prior.missing !== null || column.missing !== null))
           throw new CatalogChangeError("ALTER cannot replace a frozen missing value");
       }
+    // PG's DROP COLUMN takes the table's own indexes and constraints on the column with it
+    // (their dependencies on it are automatic); anything else that needs it refuses with 2BP01.
+    const removed = (ids: readonly number[]) => ids.some((id) => !seen.has(id));
+    const dropped = before.indexes.filter((index) => removed(index.columnIds));
+    const droppedIds = new Set(dropped.map((index) => index.id));
+    for (const table of this.tables)
+      for (const key of table.foreignKeys)
+        if (droppedIds.has(key.parentIndexId) && !(table.id === tableId && removed(key.columnIds)))
+          throw new CatalogChangeError(
+            `Constraint ${key.name} depends on a dropped column`,
+            "2BP01",
+          );
     const currentPrimary =
-      before.indexes.find((index) => index.id === before.primaryKey)?.columnIds ?? [];
+      before.primaryKey === null || droppedIds.has(before.primaryKey)
+        ? []
+        : (before.indexes.find((index) => index.id === before.primaryKey)?.columnIds ?? []);
     const nextPrimary = input.primaryKey?.map((position) => input.columns[position]?.id) ?? [];
     if (
       currentPrimary.length !== nextPrimary.length ||
@@ -580,9 +595,6 @@ export class Catalog implements CatalogView {
     for (const column of before.columns)
       if (!seen.has(column.id)) {
         if (
-          before.indexes.some((index) => index.columnIds.includes(column.id)) ||
-          before.checks.some((check) => check.columnIds.includes(column.id)) ||
-          before.foreignKeys.some((key) => key.columnIds.includes(column.id)) ||
           before.columns.some((other) =>
             other.generatedDependencies?.columnIds.includes(column.id),
           ) ||
@@ -599,7 +611,9 @@ export class Catalog implements CatalogView {
       }
     // Existing constraints are stable; adding/changing row constraints needs data validation.
     if (
-      input.unique.length !== before.indexes.filter((index) => index.role === "unique").length ||
+      input.unique.length !==
+        before.indexes.filter((index) => index.role === "unique" && !droppedIds.has(index.id))
+          .length ||
       input.unique.some(
         (key) =>
           !before.indexes.some(
@@ -613,7 +627,7 @@ export class Catalog implements CatalogView {
     )
       throw new CatalogChangeError("Changing UNIQUE constraints requires an index build");
     if (
-      input.checks.length !== before.checks.length ||
+      input.checks.length !== before.checks.filter((check) => !removed(check.columnIds)).length ||
       input.checks.some(
         (check) =>
           !before.checks.some(
@@ -640,7 +654,10 @@ export class Catalog implements CatalogView {
       )
     )
       throw new CatalogChangeError("Changing enforced foreign keys requires data validation");
-    const operations = this.#planCreateTable(input, before);
+    const operations = this.#planCreateTable(input, {
+      ...before,
+      indexes: before.indexes.filter((index) => !droppedIds.has(index.id)),
+    });
     for (const op of operations)
       if (op.op === "createTable") {
         try {
@@ -661,9 +678,35 @@ export class Catalog implements CatalogView {
           throw error;
         }
       }
-    return operations.map((operation) =>
-      operation.op === "createTable" ? { ...operation, op: "alterTable" as const } : operation,
+    // A kept foreign key whose supporting index went with the column moves to another index on
+    // its columns, or gets a new one (`#planCreateTable`), built from the rows like CREATE INDEX.
+    const built = operations.flatMap((operation) =>
+      operation.op === "createTable"
+        ? operation.table.indexes
+            .filter((index) => !before.indexes.some((prior) => prior.id === index.id))
+            .map((index) => ({ op: "createIndex" as const, index }))
+        : [],
     );
+    // A built support no enforced key uses any more is dropped in the same change.
+    const unused = operations.flatMap((operation) =>
+      operation.op === "createTable"
+        ? before.indexes.filter(
+            (index) =>
+              !droppedIds.has(index.id) && !operation.table.indexes.some((i) => i.id === index.id),
+          )
+        : [],
+    );
+    return [
+      ...[...dropped, ...unused].map((index) => ({
+        op: "dropIndex" as const,
+        tableId,
+        indexId: index.id,
+      })),
+      ...built,
+      ...operations.map((operation) =>
+        operation.op === "createTable" ? { ...operation, op: "alterTable" as const } : operation,
+      ),
+    ];
   }
 
   #planCreateTable(input: TableInput, previous?: TableDef): CatalogOperation[] {
@@ -878,17 +921,37 @@ export class Catalog implements CatalogView {
       });
       let supportIndexId: number | null = null;
       if (input_.enforced) {
-        const covering = indexes.find(
-          (index) =>
-            index.columnIds.length >= columnIds.length &&
-            columnIds.every((columnId, k) => index.columnIds[k] === columnId),
-        );
+        // A support index must hold every referencing row. Postings omit a row with any NULL
+        // key component (transaction.ts `#hasNullKey`), and a row with a NULL foreign-key column
+        // references nothing (MATCH SIMPLE), so the key's trailing columns must be NOT NULL.
+        const complete = (index: IndexDef) =>
+          index.columnIds.length >= columnIds.length &&
+          columnIds.every((columnId, k) => index.columnIds[k] === columnId) &&
+          index.columnIds
+            .slice(columnIds.length)
+            .every((id) => columns.find((column) => column.id === id)?.nullable === false);
+        // Only the primary key's index or one next/ built may support the key, never a UNIQUE
+        // constraint's or a user's (#111 r2 ruling (a)): PostgreSQL lets a user drop their own
+        // index, a unique one included, whatever foreign keys the table has.
+        const reusable = (index: IndexDef) =>
+          index.role === "primary" || index.role === "foreignKey";
+        // The first one: the primary key's, then the built supports in build order. An ALTER
+        // that changes no key keeps each key's support. A managed-schema migration that makes a
+        // column NOT NULL can complete an earlier built support, which the key then takes, and
+        // its own built support goes; no statement's answer tells the two apart (#111 r3).
+        // An invalid one still serves: an exact scan of the key's columns takes over
+        // (access/catalog.ts), and a rebuild over the same rows would be invalid too.
+        const covering = indexes.find((index) => reusable(index) && complete(index));
         if (covering !== undefined) supportIndexId = covering.id;
         else {
+          // PostgreSQL builds no index for a foreign key, so this one takes no name a user can
+          // write or collide with (#109 S3): CREATE INDEX of any name succeeds beside it, and
+          // DROP INDEX cannot reach it. Its id is never reused, so neither is its name.
+          const id = counters.nextIndexId++;
           const index = this.#indexDef(
             shape,
-            counters.nextIndexId++,
-            `${input.name}_${input_.name}_fkey_idx`,
+            id,
+            mint("foreign key index", id),
             columnIds,
             false,
             "foreignKey",
@@ -928,6 +991,8 @@ export class Catalog implements CatalogView {
         ? {}
         : { dependencies: resolveDependencies(check.dependencies, ids) }),
     }));
+    // A support next/ built goes once no enforced key uses it (PostgreSQL has no such index).
+    const supports = new Set(foreignKeys.map((key) => key.supportIndexId));
     const table: TableDef = {
       id: tableId,
       name: input.name,
@@ -935,7 +1000,7 @@ export class Catalog implements CatalogView {
       ...(input.managed === undefined ? {} : { managed: input.managed }),
       columns,
       primaryKey,
-      indexes,
+      indexes: indexes.filter((index) => index.role !== "foreignKey" || supports.has(index.id)),
       foreignKeys,
       checks,
     };

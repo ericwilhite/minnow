@@ -1716,14 +1716,32 @@ export class WritePathImpl implements WritePath, EngineHooks {
       throw new LogCorruptionError("A logged index reuses a retired index id");
     if (change.op === "alterTable" || change.op === "createTable") {
       const prior = this.#catalog.table(change.table.id);
+      const listed = new Set<number>();
       for (const index of change.table.indexes) {
         const old = prior?.indexes.find((candidate) => candidate.id === index.id);
-        // A table definition names its own indexes or fresh ones, never another's or a retired id.
-        if (old === undefined && index.id < this.#catalog.counters.nextIndexId)
+        // A table definition names its own indexes or fresh ones, each once, never another's or a
+        // retired id.
+        if (
+          listed.has(index.id) ||
+          (old === undefined && index.id < this.#catalog.counters.nextIndexId)
+        )
           throw new LogCorruptionError("A logged index reuses a retired index id");
+        listed.add(index.id);
+        // An ALTER builds no index itself: the writer logs each index an ALTER adds (a rebuilt
+        // foreign-key support index) as a createIndex before it (`#planAlterTable`), whose
+        // replay builds its entries. A fresh id in the ALTER would name an index with none.
+        if (old === undefined && change.op === "alterTable")
+          throw new LogCorruptionError("A logged ALTER adds an index it did not build");
         if (index.invalid !== true && old?.invalid === true)
           throw new LogCorruptionError("A logged ALTER presents an invalid index as valid");
       }
+      // Nor does an ALTER drop one itself: each index it removes is logged as a dropIndex before it
+      // (`#planAlterTable`), which replay has applied, so it lists every index the table has now.
+      if (
+        change.op === "alterTable" &&
+        prior?.indexes.some((index) => !listed.has(index.id)) === true
+      )
+        throw new LogCorruptionError("A logged ALTER leaves out an index it did not drop");
     }
     const catalog = this.#catalog.apply(change, change.version);
     this.#replayColumns?.synchronize(catalog);

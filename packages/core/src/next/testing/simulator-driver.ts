@@ -61,6 +61,8 @@ export async function createNextDriver(
     // Decision D14: the 1.0 rebuild keeps no key forwards (testing/divergences.ts
     // `key-forwarding`); a rekeyed-away key is free at once, as in PostgreSQL.
     keyForwarding: false,
+    // PostgreSQL's DROP COLUMN takes the column's own indexes and constraints (lower/ddl.ts).
+    dropColumnTakesOwnObjects: true,
     listedGap: (error) => listedGap(error)?.id ?? null,
     open: async (): Promise<SimulatedConnection> => {
       let entry = await connect();

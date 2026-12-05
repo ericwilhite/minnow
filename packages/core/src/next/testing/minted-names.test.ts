@@ -58,7 +58,7 @@ describe("engine-made names", () => {
     // #109 r4 sweep: a template that joins a name and a suffix (`${base}_${n}`, `corr_${n}`)
     // made a name SQL text could spell. The only joins left are names PostgreSQL itself makes
     // in the user's namespace (constraint, key and sequence names, the RI trigger sort name),
-    // the FK support index (#111 mints it), and benchmark data.
+    // and benchmark data.
     // Each template is matched whole against the exact list: a suffix such as `_key` or a second
     // template on the line must not let another join through (#109 r4 gate). It reads each line
     // on its own, so it does not see a join written with `+`, `.join` or another separator, a
@@ -77,7 +77,6 @@ describe("engine-made names", () => {
       "`${input.name}_pkey`",
       "`${clip(table, a)}_${clip(column, b)}_${suffix}`",
       '`RI_ConstraintTrigger_${kind.startsWith("child") ? "c" : "a"}_${String(id).padStart(16, "0")}`',
-      "`${input.name}_${input_.name}_fkey_idx`",
       "`d${String(k)}_${String(v)}`",
     ]);
     expect(

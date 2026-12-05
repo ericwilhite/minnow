@@ -58,7 +58,14 @@ const SETS: ReadonlyArray<[string, InteractionPlanOptions, readonly number[]]> =
   ],
   [
     "schema changes",
-    { length: 120, connections: 2, tables: 2, keySpace: 16, schemaChanges: true },
+    {
+      length: 120,
+      connections: 2,
+      tables: 2,
+      keySpace: 16,
+      schemaChanges: true,
+      dropColumnTakesOwnObjects: true,
+    },
     seedsFor("interaction-simulator-next-schema", [1, 2, 3, 4]),
   ],
   [

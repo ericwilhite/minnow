@@ -8735,7 +8735,7 @@
               "name": "InteractionPlanOptions",
               "kind": "type",
               "declarations": [
-                "export interface InteractionPlanOptions {\n    readonly length?: number;\n    readonly connections?: number;\n    readonly tables?: number;\n    readonly keySpace?: number;\n    readonly faultPoints?: readonly FaultPointName[];\n    readonly rekeying?: boolean;\n    readonly constraints?: boolean;\n    readonly schemaChanges?: boolean;\n    readonly fullText?: boolean;\n    readonly burstCommits?: number;\n}"
+                "export interface InteractionPlanOptions {\n    readonly length?: number;\n    readonly connections?: number;\n    readonly tables?: number;\n    readonly keySpace?: number;\n    readonly faultPoints?: readonly FaultPointName[];\n    readonly rekeying?: boolean;\n    readonly constraints?: boolean;\n    readonly schemaChanges?: boolean;\n    readonly dropColumnTakesOwnObjects?: boolean;\n    readonly fullText?: boolean;\n    readonly burstCommits?: number;\n}"
               ]
             },
             {
@@ -8945,7 +8945,7 @@
               "name": "SimulationDriver",
               "kind": "type",
               "declarations": [
-                "export interface SimulationDriver {\n    open(connection: number): Promise<SimulatedConnection>;\n    listedGap?(error: unknown): string | null;\n    readonly faults?: SimulatedFaults;\n    readonly keyForwarding?: boolean;\n    close?(): Promise<void>;\n}"
+                "export interface SimulationDriver {\n    open(connection: number): Promise<SimulatedConnection>;\n    listedGap?(error: unknown): string | null;\n    readonly faults?: SimulatedFaults;\n    readonly keyForwarding?: boolean;\n    readonly dropColumnTakesOwnObjects?: boolean;\n    close?(): Promise<void>;\n}"
               ]
             },
             {
