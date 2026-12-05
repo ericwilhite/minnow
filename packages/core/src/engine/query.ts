@@ -16729,6 +16729,7 @@ function decodeUnicodeStrings(tokens: readonly Token[]): Token[] {
       continue;
     }
     let escape = "\\";
+    let end = token.end;
     const clause = tokens[index + 1];
     if (
       clause?.kind === "identifier" &&
@@ -16751,13 +16752,14 @@ function decodeUnicodeStrings(tokens: readonly Token[]): Token[] {
           named.end - named.start,
         );
       escape = named.text;
+      end = named.end;
       skip = 2;
     }
     out.push({
       kind: "string",
       text: decodeUnicodeString(token.text, escape, token.start),
       start: token.start,
-      end: token.end,
+      end,
     });
   }
   return out;

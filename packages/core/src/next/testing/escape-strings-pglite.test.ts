@@ -353,23 +353,25 @@ const literal = fc.oneof(
   },
 );
 
-/** Where a history uses its literal `l`: the statements, then the context's reach state. */
+/** A statement both engines run, or one next/ runs where PostgreSQL runs `pg`, in order. */
+type Step = string | { readonly next: string; readonly pg: readonly string[] };
+/** Where a history uses its literal `l`: the statements, the cleanup, then the reach state. */
 const CONTEXTS: Record<
   string,
   {
-    readonly run: (l: string) => string[];
-    readonly drop: string | null;
+    readonly run: (l: string) => Step[];
+    readonly drop: readonly string[];
     readonly state: Reached | null;
   }
 > = {
-  select: { run: (l) => [`SELECT ${l} AS v`], drop: null, state: null },
+  select: { run: (l) => [`SELECT ${l} AS v`], drop: [], state: null },
   insert: {
     run: (l) => [
       "CREATE TABLE s (k integer, v text)",
       `INSERT INTO s VALUES (1, ${l})`,
       "SELECT v FROM s",
     ],
-    drop: "DROP TABLE IF EXISTS s",
+    drop: ["DROP TABLE IF EXISTS s"],
     state: "in an INSERT",
   },
   "literal default": {
@@ -378,7 +380,7 @@ const CONTEXTS: Record<
       "INSERT INTO d (k) VALUES (1)",
       "SELECT v FROM d",
     ],
-    drop: "DROP TABLE IF EXISTS d",
+    drop: ["DROP TABLE IF EXISTS d"],
     state: "in a literal DEFAULT",
   },
   "expression default": {
@@ -387,7 +389,7 @@ const CONTEXTS: Record<
       "INSERT INTO d (k) VALUES (1)",
       "SELECT v FROM d",
     ],
-    drop: "DROP TABLE IF EXISTS d",
+    drop: ["DROP TABLE IF EXISTS d"],
     state: "in an expression DEFAULT",
   },
   check: {
@@ -397,7 +399,7 @@ const CONTEXTS: Record<
       `INSERT INTO c VALUES (2, ${l})`,
       "SELECT k FROM c ORDER BY 1",
     ],
-    drop: "DROP TABLE IF EXISTS c",
+    drop: ["DROP TABLE IF EXISTS c"],
     state: "in a CHECK",
   },
   generated: {
@@ -406,13 +408,33 @@ const CONTEXTS: Record<
       "INSERT INTO g (k) VALUES (1)",
       "SELECT v FROM g",
     ],
-    drop: "DROP TABLE IF EXISTS g",
+    drop: ["DROP TABLE IF EXISTS g"],
     state: "in a generated column",
   },
   view: {
     run: (l) => [`CREATE VIEW w AS SELECT ${l} AS v`, "SELECT v FROM w"],
-    drop: "DROP VIEW IF EXISTS w",
+    drop: ["DROP VIEW IF EXISTS w"],
     state: "in a view body",
+  },
+  // The literal ends the body's statement, whose text next/ saves and compiles again, as PL/pgSQL
+  // compiles its function's body: the saved text must hold the whole constant, UESCAPE clause too.
+  trigger: {
+    run: (l) => [
+      "CREATE TABLE src (k integer)",
+      "CREATE TABLE dst (k integer PRIMARY KEY, v text)",
+      "INSERT INTO dst VALUES (1, 'old')",
+      {
+        next: `CREATE TRIGGER tr AFTER INSERT ON src BEGIN UPDATE dst SET v = ${l}; END`,
+        pg: [
+          `CREATE OR REPLACE FUNCTION tr() RETURNS trigger LANGUAGE plpgsql AS $body$BEGIN UPDATE dst SET v = ${l}; RETURN NULL; END$body$`,
+          "CREATE TRIGGER tr AFTER INSERT ON src FOR EACH ROW EXECUTE FUNCTION tr()",
+        ],
+      },
+      "INSERT INTO src VALUES (1)",
+      "SELECT v FROM dst",
+    ],
+    drop: ["DROP TABLE IF EXISTS src", "DROP TABLE IF EXISTS dst"],
+    state: "in a trigger body",
   },
 };
 
@@ -459,7 +481,16 @@ const history = fc.oneof(
     weight: 6,
     arbitrary: fc.record({
       literal,
-      context: fc.constantFrom(...Object.keys(CONTEXTS)),
+      context: fc.constantFrom(...Object.keys(CONTEXTS).filter((name) => name !== "trigger")),
+    }),
+  },
+  {
+    // PL/pgSQL reports some faults only when its trigger fires (E'\xff' at the INSERT), where
+    // next/ refuses them at CREATE TRIGGER: a trigger body holds constants with no fault.
+    weight: 1,
+    arbitrary: fc.record({
+      literal: literal.filter((lit) => lit.pieces.every((p) => p.fault === null)),
+      context: fc.constant("trigger"),
     }),
   },
   { weight: 1, arbitrary: fc.record({ parameter }) },
@@ -498,8 +529,13 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
         let accepted = true;
         let firstFailure: string | null = null;
         try {
-          for (const sql of use.run(lit.sql)) {
-            const expected = await postgres(sql);
+          for (const step of use.run(lit.sql)) {
+            const sql = typeof step === "string" ? step : step.next;
+            let expected = "";
+            for (const each of typeof step === "string" ? [step] : step.pg) {
+              expected = await postgres(each);
+              if (!expected.startsWith("ok")) break;
+            }
             expect({ literal: lit.sql, sql, answer: await next(sql) }).toEqual({
               literal: lit.sql,
               sql,
@@ -511,16 +547,18 @@ for (const seed of seedsFor("next-escape-strings", [0xe5c1, 0xe5c2]))
             }
           }
         } finally {
-          if (use.drop !== null) {
-            const expected = await postgres(use.drop);
-            expect(await next(use.drop), use.drop).toBe(expected);
-            expect(expected, use.drop).toBe(rows([]));
+          for (const drop of use.drop) {
+            const expected = await postgres(drop);
+            expect(await next(drop), drop).toBe(expected);
+            expect(expected, drop).toBe(rows([]));
           }
         }
         const faults = new Set(lit.pieces.flatMap((p) => (p.fault === null ? [] : [p.fault])));
         if (accepted) {
           for (const piece of lit.pieces) if (piece.state !== null) reach.reach(piece.state);
           if (lit.form === "UESCAPE") reach.reach("a U& string with UESCAPE, accepted");
+          if (lit.form === "UESCAPE" && context === "trigger")
+            reach.reach("a U& string with UESCAPE ending a trigger body, accepted");
           if (
             lit.form !== "plain" &&
             lit.pieces.some((p) => p.sql !== "''" && PLAIN.includes(p.sql)) &&

@@ -14816,4 +14816,6 @@ export const NEXT_ESCAPE_STRING_REACH = [
   "in a CHECK",
   "in a generated column",
   "in a view body",
+  "in a trigger body",
+  "a U& string with UESCAPE ending a trigger body, accepted",
 ] as const;

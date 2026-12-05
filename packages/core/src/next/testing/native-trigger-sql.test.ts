@@ -61,6 +61,24 @@ it("enables ordinary row-trigger SQL and refuses statement-level/transaction-con
   expect(owner.core.harness.governor.usedBytes).toBe(0);
 });
 
+it("replays the entire UESCAPE clause at the end of a trigger body", async () => {
+  const owner = await publicOwner();
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    await db.execute("CREATE TABLE src (id int)");
+    await db.execute("CREATE TABLE dst (id int PRIMARY KEY, v text)");
+    await db.execute("INSERT INTO dst VALUES (1, 'old')");
+    await db.execute(
+      "CREATE TRIGGER tr AFTER INSERT ON src BEGIN UPDATE dst SET v=U&'!00'\n'41' UESCAPE ''\n'!'; END",
+    );
+    await db.execute("INSERT INTO src VALUES (1)");
+    expect((await db.query("SELECT v FROM dst")).tuples()).toEqual([["A"]]);
+  } finally {
+    await db.close();
+    await owner.close();
+  }
+});
+
 for (const seed of seedsFor("next-native-trigger-sql", [46976, 46977])) {
   const reach = createReach("guarded native SQL", NATIVE_TRIGGER_SQL_REACH);
   const ledgers = [
