@@ -67,6 +67,29 @@ const sleep = (ms: number) =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, ms);
   });
+/**
+ * The work settles, or the step waits in the governor (a queued request or a turnstile waiter
+ * beyond the `others` it did not make), whichever comes first: decided by the step's state, never
+ * by a clock (STEP_HOLD_REACH_TIMING: a 200 ms window let a slow run free the step's tight
+ * metadata before its freezes, so no pin came from its hold and that state went unreached). The
+ * stall bound only ends a history that neither settles nor waits, as `within` does after it.
+ */
+async function settledOrWaiting<T>(work: Promise<T>, governor: Governor, others: () => number) {
+  const outcome: { settled: boolean; value?: T } = { settled: false };
+  void work.then((value) => {
+    outcome.settled = true;
+    outcome.value = value;
+  });
+  for (const stall = Date.now() + 8_000; Date.now() < stall;) {
+    await sleep(0);
+    if (outcome.settled) return outcome.value as T;
+    const q = governor.queueLengths;
+    const waiting =
+      q.loans + q.reads + q.holders + q.session + q.admissions + governor.turnstileWaiters;
+    if (waiting > others()) return PENDING;
+  }
+  return PENDING;
+}
 const answerOf = (error: unknown) => {
   const { name, sqlState, message } = error as {
     name?: string;
@@ -459,6 +482,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
           );
         };
         if (withR && h.rFirst === true) queueR();
+        const rQueuedFirst = withR && h.rFirst === true;
         const admitsBefore = admits;
         // A refusal thrown at once (UPDATE's delete half) is the step's answer too.
         const write = (async () => {
@@ -476,7 +500,11 @@ async function history(h: History, withR = true, released?: () => void): Promise
           () => "written",
           (error: unknown) => answerOf(error),
         );
-        const early = await within(write, 200);
+        // The other holder and the tight metadata stay until the step is written, refused or
+        // waiting: the freezes before its wait meet them every run, whatever the machine's speed.
+        const early = await settledOrWaiting(write, governor, () =>
+          rQueuedFirst && r === "none" ? 1 : 0,
+        );
         const waited = path.maintenance.rowWaits > waitsBefore;
         if (early === PENDING && withR && h.rFirst !== true) queueR();
         await sleep(10);
