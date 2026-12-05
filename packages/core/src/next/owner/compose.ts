@@ -551,6 +551,8 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   #live: LiveRuntime | null = null;
+  /** Runtimes `retireLive` detached whose cleanup is still running: `close` waits for them too. */
+  readonly #retiring = new Set<Promise<void>>();
   get live(): LiveRuntime {
     const feed = this.#options.writePath.changes;
     if (feed === undefined)
@@ -560,8 +562,18 @@ class ComposedEngine implements CatalogOwnerEngine {
 
   async retireLive(): Promise<void> {
     const live = this.#live;
-    await live?.close();
+    if (live === null) return;
+    // Detach before waiting: a restore whose connection ended while this cleanup runs no longer
+    // holds the reservation, and a subscription a later client opens meanwhile starts on a new
+    // runtime, not on this closing one.
     this.#live = null;
+    const closing = live.close();
+    this.#retiring.add(closing);
+    try {
+      await closing;
+    } finally {
+      this.#retiring.delete(closing);
+    }
   }
 
   onCommit(listener: (tables: readonly number[]) => void): () => void {
@@ -654,7 +666,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 
   async close(): Promise<void> {
-    await this.#live?.close();
+    await Promise.all([...this.#retiring, this.#live?.close()]);
     try {
       await this.#options.writePath.close();
     } finally {

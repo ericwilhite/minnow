@@ -167,7 +167,10 @@ changes no stored encoding, memory admission policy or published export.
 Successful portable import replaces the database incarnation. The replacement barrier closes
 all connection live handles, drains `engine.retireLive()` before import admission/path close,
 and discards the old feed attachment. A new live runtime is lazy and uses the recovered path's
-feed. Even an unacknowledged delivery cannot retain owner live charge across replacement.
+feed. `retireLive` detaches the runtime before it waits for that runtime's reads: an import whose
+connection ends meanwhile releases the reservation, and a subscription a later client opens then
+starts on a new runtime, never on the closing one. Owner close waits for both.
+Even an unacknowledged delivery cannot retain owner live charge across replacement.
 
 The existing `databaseReplaced` message has terminal live-reset semantics.
 `ClientLiveOptions.onReset("databaseReplaced")` runs synchronously before the typed error,

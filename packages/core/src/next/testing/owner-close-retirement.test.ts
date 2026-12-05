@@ -880,6 +880,133 @@ it("an import whose connection ended retires no later client's live subscription
   }
 });
 
+// The same law while the import retires the live runtime: that waits for a live re-execution's
+// read in flight, and the importer's connection can end meanwhile, releasing the reservation. A
+// later client's subscription must start on a runtime of its own, not on the one being closed.
+it("an import whose connection ended while it retired live queries fails no later subscription", async () => {
+  const h = new Harness("strict", "memory", 1);
+  Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+  await h.open();
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    spill: new MemorySpillService(),
+    reads: chunkReads,
+  });
+  const imports: Array<Record<string, number>> = [];
+  const snapshots: OwnerSnapshotOperations = {
+    governor: h.governor,
+    exportMinimumBytes: 0,
+    async export(sink) {
+      await sink.write(new Uint8Array(16));
+    },
+    importGrants: [],
+    async import(source) {
+      imports.push(queryHoldings());
+      for await (const chunk of source) void chunk;
+    },
+  };
+  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test", snapshots });
+  const watcher = new ProtocolClient(),
+    importer = new ProtocolClient(),
+    second = new ProtocolClient();
+  const a = new MessageChannel(),
+    b = new MessageChannel(),
+    c = new MessageChannel();
+  server.accept(a.port1);
+  server.accept(b.port1);
+  await watcher.connect(a.port2);
+  await importer.connect(b.port2);
+  const admin = (
+    op: "snapshotExportOpen" | "snapshotExportRead" | "snapshotExportClose" | "snapshotImportOpen",
+    args: string[] = [],
+  ) => {
+    const sent = importer.send({ t: "admin", op, args }).promise;
+    sent.catch(() => undefined);
+    return sent;
+  };
+  let hold: Hold | null = null,
+    usedAtClose: number | null = null,
+    closing: Promise<void> | null = null;
+  const close = () =>
+    (closing ??= (async () => {
+      for (const client of [watcher, importer, second]) client.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      for (const port of [a.port1, a.port2, b.port1, b.port2, c.port1, c.port2]) port.close();
+      await engine.close();
+      await h.close();
+      usedAtClose = h.governor.usedBytes;
+    })());
+  try {
+    await watcher.query("CREATE TABLE t (k int, v text)");
+    const table = h.path.catalog.tables.find((def) => def.name === "t");
+    if (table === undefined) throw new Error("table t missing");
+    for (const [k, v] of [
+      [1, "x".repeat(1 << 20)],
+      [2, "y"],
+    ] as const)
+      await autocommit(h.path, (statement) =>
+        statement.table(table.id).insert(batch(ints([k]), texts([v])), null),
+      );
+    await h.path.quiesce();
+    // The importer exports first, so its connection's end closes a snapshot transport, which
+    // releases the reservation.
+    const { value: exported } = await admin("snapshotExportOpen");
+    if (typeof exported !== "string") throw new TypeError("An export handle is a string");
+    while ((await admin("snapshotExportRead", [exported])).value !== null);
+    await admin("snapshotExportClose", [exported]);
+    hold = holdValueLoad();
+    const watched: string[] = [];
+    watcher.subscribeLive("SELECT v FROM t", [], {
+      onResult(result) {
+        watched.push(String(result.rows().length));
+      },
+      onError(error) {
+        watched.push(String(error));
+      },
+    });
+    expect(await reachedBefore(hold, new Promise(() => undefined)), "the live read is held").toBe(
+      true,
+    );
+    void admin("snapshotImportOpen");
+    await turns(64);
+    expect(server.inFlight.size, "the import waits for the held live read").toBe(1);
+    importer.close();
+    await turns(32);
+    server.accept(c.port1);
+    expect(await answer(second.connect(c.port2)), "the second client connected").toBe("ok");
+    const deliveries: string[] = [];
+    const sub = second.subscribeLive("SELECT count(*) FROM t", [], {
+      onResult(result) {
+        deliveries.push(String(result.rows()[0]?.[0]));
+      },
+      onError(error) {
+        deliveries.push(String(error));
+      },
+    });
+    for (let i = 0; i < 1024 && deliveries.length === 0; i++) await turns(1);
+    expect(deliveries, "the new client's first live result").toEqual(["2"]);
+    hold.release();
+    hold = null;
+    for (let i = 0; i < 1024 && server.inFlight.size !== 0; i++) await turns(1);
+    expect(server.inFlight.size, "the ended import's request settled").toBe(0);
+    expect(imports, "no import was admitted").toEqual([]);
+    expect(await answer(second.query("INSERT INTO t VALUES (3, 'z')"))).toBe("ok");
+    for (let i = 0; i < 1024 && deliveries.length < 2; i++) await turns(1);
+    sub.close();
+    expect(deliveries, "the new client's live subscription keeps publishing").toEqual(["2", "3"]);
+    expect(await within(close(), CLOSE_DEADLINE_MS), "the owner's close resolved").toBe(true);
+    expect(usedAtClose, "held once the owner closed").toBe(0);
+  } finally {
+    hold?.release();
+    vi.restoreAllMocks();
+    await within(close(), CLOSE_DEADLINE_MS);
+  }
+});
+
 // A failed result aborts its transaction also when its run had already finished: a query that
 // read its rows from the memtable, synchronously, before its first frame's durability wait.
 it("a query that finished before its result failed aborts its transaction", async () => {
@@ -1156,47 +1283,56 @@ it("an import whose connection ended does not wait for a later import's dropped 
 // A connection accepted but not greeted when the owner closes: the close ends it before its hello
 // is read, and the owner's only answer is `stepDown`. The client's handshake must settle with that
 // refusal (as a hello read while stepping down is answered), not wait for a welcome that never
-// comes.
-it("a connection the owner's close ended before its hello was read refuses its handshake", async () => {
-  const h = new Harness("strict", "memory");
-  await h.open();
-  const engine = composeEngine({
-    planner: createLowerer(),
-    writePath: h.path,
-    governor: h.governor,
-    spill: new MemorySpillService(),
-    reads: chunkReads,
-  });
-  const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test" });
-  const late = new ProtocolClient();
-  const { port1, port2 } = new MessageChannel();
-  try {
-    server.accept(port1);
-    const stop = server.quiesce("closing");
-    expect(await within(stop.drained, CLOSE_DEADLINE_MS), "the close drained").toBe(true);
-    stop.finish();
-    const connected = late.connect(port2);
-    connected.catch(() => undefined);
-    expect(await within(connected, CLOSE_DEADLINE_MS), "the late client's handshake answered").toBe(
-      true,
-    );
-    await expect(connected).rejects.toMatchObject({
-      code: "MINNOW_CONNECTION_REFUSED",
-      reason: "steppingDown",
+// comes. Its reason is the one a hello read then gets: a superseded owner's sends the client to
+// `superseded` (the connector stops), any other step-down to `steppingDown` (it tries again).
+it.each([
+  ["closing", "steppingDown"],
+  ["lockLost", "steppingDown"],
+  ["superseded", "superseded"],
+] as const)(
+  "a connection the owner's close (%s) ended before its hello was read refuses its handshake (%s)",
+  async (stepDown, refused) => {
+    const h = new Harness("strict", "memory");
+    await h.open();
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: h.path,
+      governor: h.governor,
+      spill: new MemorySpillService(),
+      reads: chunkReads,
     });
-  } finally {
-    late.close();
-    port1.close();
-    port2.close();
-    await within(
-      (async () => {
-        await engine.close();
-        await h.close();
-      })(),
-      CLOSE_DEADLINE_MS,
-    );
-  }
-});
+    const server = new OwnerServer(engine, { ownerId: "test", epoch: 1, build: "test" });
+    const late = new ProtocolClient();
+    const { port1, port2 } = new MessageChannel();
+    try {
+      server.accept(port1);
+      const stop = server.quiesce(stepDown);
+      expect(await within(stop.drained, CLOSE_DEADLINE_MS), "the close drained").toBe(true);
+      stop.finish();
+      const connected = late.connect(port2);
+      connected.catch(() => undefined);
+      expect(
+        await within(connected, CLOSE_DEADLINE_MS),
+        "the late client's handshake answered",
+      ).toBe(true);
+      await expect(connected).rejects.toMatchObject({
+        code: "MINNOW_CONNECTION_REFUSED",
+        reason: refused,
+      });
+    } finally {
+      late.close();
+      port1.close();
+      port2.close();
+      await within(
+        (async () => {
+          await engine.close();
+          await h.close();
+        })(),
+        CLOSE_DEADLINE_MS,
+      );
+    }
+  },
+);
 
 // A client's autocommit INSERT is past its commit point (its log append held) when its connection
 // is dropped; it reconnects and resends the INSERT while an import is reserving or admitted (#93
