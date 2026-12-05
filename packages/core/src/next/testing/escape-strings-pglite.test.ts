@@ -108,9 +108,21 @@ const BYTE_CODE_POINTS = [
 
 /**
  * What may join two quoted parts (scan.l `quotecontinue`): whitespace with at least one newline,
- * `--` comments among it. Without a newline, or with a block comment, they stay two constants.
+ * `--` comments among it, each ended by a line feed or a carriage return (scan.l `newline`).
+ * Without a newline, or with a block comment, they stay two constants.
  */
-const CONTINUES = ["\n", "\r\n", "\r", " \t\n  ", "\f\n\v", "\v\n", " -- c\n", "\n-- c\n", "\n\n"];
+const CONTINUES = [
+  "\n",
+  "\r\n",
+  "\r",
+  " \t\n  ",
+  "\f\n\v",
+  "\v\n",
+  " -- c\n",
+  " -- c\r",
+  "\n-- c\n",
+  "\n\n",
+];
 const SEPARATES = [" ", "\t", "\v", "\f", " /* c */\n", "\n/* c */ "];
 /** A quote ending one part and opening the next, continued or not. */
 function gap(continued: Reached): fc.Arbitrary<Piece> {
@@ -485,11 +497,11 @@ const history = fc.oneof(
     }),
   },
   {
-    // PL/pgSQL reports some faults only when its trigger fires (E'\xff' at the INSERT), where
-    // next/ refuses them at CREATE TRIGGER: a trigger body holds constants with no fault.
+    // PL/pgSQL compiles the body at CREATE FUNCTION (check_function_bodies), so a faulty constant
+    // is refused there, as next/ refuses it at CREATE TRIGGER; the INSERT then fires nothing.
     weight: 1,
     arbitrary: fc.record({
-      literal: literal.filter((lit) => lit.pieces.every((p) => p.fault === null)),
+      literal,
       context: fc.constant("trigger"),
     }),
   },
