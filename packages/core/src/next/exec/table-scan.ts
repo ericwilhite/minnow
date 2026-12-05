@@ -456,8 +456,6 @@ export class TableScan implements BatchSource {
   readonly #groupLinks = new Map<GroupSegment, IoLink[]>();
   #aborted = false;
   #released = false;
-  /** A step is suspended on a Promise (an access in flight). */
-  #suspended = false;
   /** The suspended step's resumption, settled once it has run to its end (`retire`). */
   #inFlight: Promise<unknown> | null = null;
 
@@ -562,7 +560,7 @@ export class TableScan implements BatchSource {
     failure?: { error: unknown },
   ): MaybePromise<SourceItem | null> {
     let result: IteratorResult<Promise<unknown>, SourceItem | null>;
-    this.#suspended = false;
+    this.#inFlight = null;
     try {
       if (failure !== undefined) result = step.throw(this.#aborted ? ABORTED : failure.error);
       else result = step.next(input);
@@ -575,12 +573,13 @@ export class TableScan implements BatchSource {
       if (this.#aborted) this.#settleAborted();
       return result.value;
     }
-    this.#suspended = true;
     const resumed = result.value.then(
       (value) => this.#run(step, value),
       (error: unknown) => this.#run(step, undefined, { error }),
     );
     this.#inFlight = resumed;
+    // An injected read may have aborted us synchronously before it returned its promise.
+    if (this.#aborted) this.#options.retire?.(resumed);
     return resumed;
   }
 
@@ -1641,8 +1640,7 @@ export class TableScan implements BatchSource {
    */
   abort(): void {
     // A step still reading: what it holds comes back when it unwinds (`retire`).
-    if (this.#suspended && this.#inFlight !== null && !this.#aborted)
-      this.#options.retire?.(this.#inFlight);
+    if (this.#inFlight !== null && !this.#aborted) this.#options.retire?.(this.#inFlight);
     this.#aborted = true;
     this.#readAbort.abort(SCAN_ABORTED);
     for (const wake of this.#ownedWaiters) wake();
@@ -1657,7 +1655,7 @@ export class TableScan implements BatchSource {
    */
   close(): void {
     this.abort();
-    if (!this.#suspended) this.#repay();
+    if (this.#inFlight === null) this.#repay();
   }
 }
 

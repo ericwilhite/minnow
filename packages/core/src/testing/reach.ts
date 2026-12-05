@@ -11438,6 +11438,22 @@ export const NATIVE_ROOT_LIST_FUNDING_REACH = [
   "zero final charge",
 ] as const;
 
+/** Where a query's cancellation meets one of its reads (next/testing/scan-read-retirement). */
+export const SCAN_ABORT_POINT_REACH = [
+  "open inside",
+  "open suspended",
+  "together inside",
+  "together suspended",
+  "load inside",
+  "load suspended",
+  "part inside",
+  "part suspended",
+  "recent",
+  "stored",
+  "caller signal",
+  "execution cancel",
+] as const;
+
 /** next/testing/owner-close-generated: close and replacement histories (#93). */
 export const OWNER_CLOSE_REACH = [
   "a read or commit held",
