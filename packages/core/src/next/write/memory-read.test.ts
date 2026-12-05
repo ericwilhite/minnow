@@ -874,47 +874,272 @@ for (const seed of seedsFor("next-bounded-memory-cancel", [0xca11]))
     );
   }, 60000);
 
-generated("checks the shared task clock during resident row copies", async (width) => {
-  reach.beginHistory();
-  const h = new Harness("strict", "memory", 128);
+/**
+ * The bound `#chunk` promises between checkpoints of a resident read (memory-read.ts
+ * `RESIDENT_RUN_ROWS`, `RESIDENT_RUN_BYTES`), restated here so a changed bound fails: at most this
+ * many rows, and a run ends once its values reach this many bytes.
+ */
+const RUN_ROWS = 256,
+  RUN_BYTES = 256 * 1024;
+for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
+  it(`checks the shared task clock between bounded resident runs (seed ${String(seed)})`, async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.record({
+          width: fc.oneof(
+            fc.integer({ min: 1, max: 64 }),
+            fc.integer({ min: 1000, max: 8192 }),
+            // Divisors of RUN_BYTES, as exact widths: a run's bytes land exactly on the bound.
+            fc.constantFrom(1024, 4096, 16384),
+            fc.integer({ min: RUN_BYTES, max: RUN_BYTES + 64 * 1024 }),
+          ),
+          rows: fc.integer({ min: 2 * RUN_ROWS + 1, max: 2048 }),
+          // The read's first row: a continuation read starts inside the chunk.
+          from: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: RUN_ROWS - 1 })),
+          // An output one value short: the read refuses its last row (`need`).
+          short: fc.boolean(),
+          event: fc.constantFrom("none", "publish", "cancel", "release"),
+        }),
+        async ({ width, rows: wanted, from: drawn, short, event }) => {
+          reach.beginHistory();
+          // Below the memtable's byte freeze (memtable.ts `MEMTABLE_BYTES`): one resident chunk.
+          const n = Math.max(3, Math.min(wanted, Math.floor((6 * MiB) / (width + 8))));
+          const start = Math.min(drawn, n - 3),
+            exact = width >= 1024 && RUN_BYTES % width === 0;
+          const h = new Harness("strict", "memory", n);
+          await h.open();
+          let snapshot: Snapshot | undefined;
+          const previous = taskClock.now;
+          let settled = false;
+          try {
+            // An oversized row after a narrow one, not just a chunk of oversized values.
+            const vector =
+                width < RUN_BYTES
+                  ? exact
+                    ? texts(Array.from({ length: n }, (_, k) => String(k).padStart(width, "x")))
+                    : input("text", n, width, false)
+                  : texts(
+                      Array.from(
+                        { length: n },
+                        (_, k) => (k % 3 === 0 ? "" : "x".repeat(width)) + String(k),
+                      ),
+                    ),
+              expected = values(vector),
+              data = vector.data;
+            if (data.layout !== "varlen") throw new TypeError("text fixture");
+            const sizes = Array.from(
+              { length: n },
+              (_, k) => (data.offsets[k + 1] ?? 0) - (data.offsets[k] ?? 0),
+            );
+            const t = await table(h, vector);
+            snapshot = h.path.pin();
+            const { segment, id } = memory(snapshot, t);
+            const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+            const budget = new Budget(),
+              stop = new AbortController();
+            let reads = 0;
+            const pages: SpaceReader = {
+              peek: () => null,
+              read: (refs, options) => {
+                reads++;
+                return h.space.read(refs, options);
+              },
+            };
+            const context = { budget, pages, signal: stop.signal };
+            const hint = await hintFor(
+              segment,
+              { columns: [id], chunk: 0, startRow: start, maxRows: n, targetBytes: 32 * MiB },
+              context,
+              { kind: "text" },
+            );
+            const total = n - start,
+              admitted = short ? total - 1 : total;
+            expect(hint.rowCount).toBe(total);
+            const full = hint.outputs[0];
+            if (!full) throw new Error("output");
+            const required = short
+              ? memoryNeed(id, start, total, full.shape, full.varlenBytes - (sizes[n - 1] ?? 0))
+              : full;
+            const resident = memtable.chunks,
+              arenas = resident.flatMap((list) => (list[0]?.arena ? [list[0].arena] : []));
+            let publish = (): void => undefined;
+            if (event === "publish") {
+              // A real publication of this memtable, held back so it lands between two runs: a
+              // borrow keeps its chunks until then (a publishing flush needs turns of its own that
+              // a read between runs does not give it). Landing it is what publication does to a
+              // resident reader: the view stops lending chunks, which go back to the arena pool.
+              memtable.borrow(0, -1);
+              await autocommit(h.path, (s) =>
+                s.table(t).insert(batch(ints([n]), input("text", 1, 1, false, n)), null),
+              );
+              await h.path.quiesce();
+              const published = memtable.published;
+              expect(published).not.toBeNull();
+              expect(h.path.stats().repointPins).toBeGreaterThan(0);
+              memtable.published = null;
+              memtable.chunks = resident;
+              publish = () => {
+                memtable.published = published;
+                memtable.chunks = memtable.columns.map(() => []);
+                memtable.unborrow(0);
+                // A later memtable may take a pooled arena: stand in for that reuse.
+                for (const arena of arenas) arena.fill(0xee);
+              };
+            }
+            const output = prepare({ kind: "text" }, required, budget);
+            output.out.codes.fill(-1);
+            const copied = () => {
+              const at = output.out.codes.indexOf(-1);
+              return at < 0 ? total : at;
+            };
+            // Every checkpoint is due, so each one yields, and a sample between turns sees exactly
+            // the rows copied before that checkpoint.
+            let now = 0;
+            taskClock.now = () => (now += 5);
+            beginTask();
+            const samples: number[] = [];
+            let fired = -1,
+              still = 0;
+            const cancellation = new Error("test cancellation"),
+              stalled = new Error("no row copied across 64 turns");
+            const tick = () => {
+              if (settled) return;
+              const at = copied();
+              if (samples[samples.length - 1] !== at) {
+                samples.push(at);
+                still = 0;
+              } else if (++still > 64) stop.abort(stalled);
+              if (fired < 0 && at > 0 && event !== "none") {
+                fired = at;
+                if (event === "cancel") stop.abort(cancellation);
+                else if (event === "release") snapshot?.release();
+                else publish();
+              }
+              setImmediate(tick);
+            };
+            setImmediate(tick);
+            const outcome = await Promise.resolve(
+              segment.chunk(id, 0, output.out, start, { hint, context }),
+            ).then(
+              (r) => r,
+              (error: unknown) => error,
+            );
+            settled = true;
+            // Progress: every checkpoint yields to the sampler, so a run that copies no row and
+            // does not end the read would repeat forever.
+            expect(outcome, "each run copies a row or ends the read").not.toBe(stalled);
+            samples.push(copied());
+            expect(samples[0]).toBe(0);
+            for (let k = 1; k < samples.length; k++) {
+              const from = samples[k - 1] ?? 0,
+                to = samples[k] ?? 0;
+              if (to === from || (event === "publish" && from >= fired)) continue;
+              // A run: at most RUN_ROWS rows, and every row but its last starts below RUN_BYTES.
+              expect(to - from).toBeLessThanOrEqual(RUN_ROWS);
+              let before = 0;
+              for (let row = from; row < to - 1; row++) before += sizes[start + row] ?? 0;
+              expect(before).toBeLessThan(RUN_BYTES);
+              const last = sizes[start + to - 1] ?? 0;
+              if (to - from === RUN_ROWS) {
+                reach.reach("resident run rows");
+                if (start > 0) reach.reach("resident run rows from a start row");
+              }
+              if (
+                to - from > 1 &&
+                to - from < RUN_ROWS &&
+                to < admitted &&
+                before + last >= RUN_BYTES
+              ) {
+                reach.reach("resident run bytes");
+                if (before + last === RUN_BYTES) reach.reach("resident run bytes at the bound");
+              }
+              if (last > RUN_BYTES) {
+                expect(to - from, "an oversized resident value needs its own run").toBe(1);
+                reach.reach("value past run bytes");
+                if (from > 0 && (sizes[start + from - 1] ?? 0) < RUN_BYTES)
+                  reach.reach("oversized after narrow resident row");
+              }
+            }
+            expect(samples.length).toBeGreaterThan(2);
+            reach.reach("task clock");
+            if (event !== "none") {
+              expect(fired).toBeGreaterThan(0);
+              expect(fired).toBeLessThan(admitted);
+            }
+            if (event === "cancel" || event === "release") {
+              expect(outcome).toBeInstanceOf(Error);
+              if (event === "cancel") expect(outcome).toBe(cancellation);
+              else expect((outcome as Error).name).toBe("SnapshotReleasedError");
+              // The next checkpoint refuses the read: no row is copied after the event.
+              expect(copied()).toBe(fired);
+              reach.reach(`${event} between runs`);
+            } else {
+              if (outcome instanceof Error) throw outcome;
+              const r = outcome as Awaited<ReturnType<MemorySegment["chunk"]>>;
+              expect(r.rowCount).toBe(admitted);
+              expect(r.reason).toBe(short ? "need" : null);
+              if (short) reach.reach("resident runs end at a refused row");
+              expect(values(r.vector as FlatVector)).toEqual(
+                expected.slice(start, start + admitted),
+              );
+              if (event === "publish") {
+                // Rows after the publication come from the published group, not the old arenas.
+                expect(reads).toBeGreaterThan(0);
+                reach.reach("published between runs");
+              } else expect(reads).toBe(0);
+            }
+            output.close();
+            expect(budget.used).toBe(0);
+          } finally {
+            settled = true;
+            taskClock.now = previous;
+            beginTask();
+            snapshot?.release();
+            await h.close();
+          }
+        },
+      ),
+      { seed, numRuns: 24 },
+    );
+  }, 240000);
+
+generated("services a task slice that expires inside the final resident run", async (width) => {
+  const h = new Harness("strict", "memory", 32);
   await h.open();
   let snapshot: Snapshot | undefined;
   const previous = taskClock.now;
-  let settled = false,
-    turns = 0;
   try {
-    const t = await table(h, input("text", 64, width, false));
+    const vector = input("text", 32, width, false),
+      t = await table(h, vector);
     snapshot = h.path.pin();
-    const { segment, id } = memory(snapshot, t);
-    const budget = new Budget(),
-      context = { budget, pages: h.space, signal: new AbortController().signal };
-    const hint = await hintFor(
-      segment,
-      { columns: [id], chunk: 0, startRow: 0, maxRows: 64, targetBytes: MiB },
+    const { segment, id } = memory(snapshot, t),
+      budget = new Budget();
+    const stop = new AbortController(),
+      context = { budget, pages: h.space, signal: stop.signal };
+    const hint = await segment.readHint(
+      { columns: [id], chunk: 0, startRow: 0, maxRows: 32, targetBytes: MiB },
       context,
-      { kind: "text" },
     );
-    const required = hint.outputs[0];
-    if (!required) throw new Error("output");
-    const output = prepare({ kind: "text" }, required, budget);
-    let now = 0;
-    taskClock.now = () => (now += 3);
-    beginTask();
-    const tick = () => {
-      if (!settled) {
-        turns++;
-        setImmediate(tick);
-      }
-    };
-    setImmediate(tick);
-    const r = await segment.chunk(id, 0, output.out, 0, { hint, context });
-    settled = true;
-    expect(r.rowCount).toBe(64);
-    expect(turns).toBeGreaterThan(0);
-    reach.reach("task clock");
-    output.close();
+    const need = hint.outputs[0];
+    if (!need) throw new Error("output");
+    const output = prepare(vector.type, need, budget);
+    try {
+      // The task wasn't due at entry; copying the first row crosses the common deadline.
+      taskClock.now = () => (output.out.flat.length === 0 ? 0 : 5);
+      beginTask();
+      const reason = new Error("queued cancel");
+      setImmediate(() => stop.abort(reason));
+      const result = await Promise.resolve(
+        segment.chunk(id, 0, output.out, 0, { hint, context }),
+      ).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(result).toBe(reason);
+    } finally {
+      output.close();
+    }
   } finally {
-    settled = true;
     taskClock.now = previous;
     beginTask();
     snapshot?.release();

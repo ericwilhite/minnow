@@ -2193,7 +2193,10 @@ and execution grant close. The [governor README](memory/README.md) states the li
 external progress assumptions and the legacy isolated-grant boundary.
 Production memory reads size publication-stable byte/row prefixes through `readHint`,
 prepare charged native output buffers, and pass the complete step into `chunk`. Whole
-multi-blob values and old/new output overlap are included. The provider's conservative
+multi-blob values and old/new output overlap are included. `chunk` copies resident rows in
+runs of at most 256 rows, ending a run once its values reach 256 KiB (one larger value is a run
+alone); between runs it checks cancellation, the snapshot and the memtable's publication, and
+asks the shared task clock whether to yield. The provider's conservative
 2,048-row/200-column uncompressed reference envelope is about 25.6 MiB including I/O,
 before outputs/downstream buffers, so small caps can still
 be below the admitted minimum even for small resident input. Legacy direct fixtures keep

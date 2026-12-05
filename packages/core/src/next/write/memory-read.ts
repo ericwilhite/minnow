@@ -406,6 +406,18 @@ function run<T>(work: Generator<Promise<unknown>, T, unknown>): MaybePromise<T> 
 function* wait<T>(value: MaybePromise<T>): Generator<Promise<unknown>, T, unknown> {
   return value instanceof Promise ? ((yield value) as T) : value;
 }
+/**
+ * Resident rows a chunk read copies between checkpoints (`#chunk`), and the value bytes after which
+ * a run ends early. A checkpoint validates the read (`check`: the caller's signal, the snapshot) and
+ * asks the task clock whether to yield (`pause`). The engine's native buffers do not call back
+ * into the owner: publication, release and cancellation cannot run during the synchronous copy.
+ * A run starts with a fresh view. The thresholds bound work, not wall time: on the measured Node
+ * host about 0.5 µs per int128 row and 0.5 ns per value byte, excluding any threshold-crossing
+ * value. One value larger than the byte threshold is copied whole in its own run.
+ */
+const RESIDENT_RUN_ROWS = 256;
+const RESIDENT_RUN_BYTES = 256 * 1024;
+
 function* pause(check: () => void): Generator<Promise<unknown>, void, unknown> {
   check();
   if (taskClock.due()) {
@@ -1110,8 +1122,12 @@ export class MemoryReads {
       let written = 0,
         bytes = 0,
         required: MemoryOutputNeed | undefined;
-      const accept = (source: FlatVector, row: number): boolean => {
-        const nextBytes = bytes + memoryValueBytes(source, row);
+      const accept = (
+        source: FlatVector,
+        row: number,
+        size = memoryValueBytes(source, row),
+      ): boolean => {
+        const nextBytes = bytes + size;
         if (
           out.codes.length <= written ||
           !acceptsMemoryRow(out.flat, source, row, written, nextBytes)
@@ -1148,14 +1164,31 @@ export class MemoryReads {
         return true;
       };
       let published = false;
-      for (; written < hint.rowCount; written++) {
+      // Resident rows in runs between checkpoints (`RESIDENT_RUN_ROWS`): each run reads the
+      // resident vector once, after its checkpoint, and copies its rows in one straight loop.
+      // Capacity and layout are still accepted row by row.
+      for (let full = false; written < hint.rowCount && !full;) {
         yield* pause(check);
-        const copied = this.#copyResident(columnId, r, written, out, accept);
-        if (copied === null) {
+        const missing = this.source.missing?.(columnId) ?? null;
+        const vector = missing ?? this.source.resident(columnId, r.chunk);
+        if (vector === null) {
           published = true;
           break;
         }
-        if (!copied) break;
+        const runStart = written,
+          end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
+          until = bytes + RESIDENT_RUN_BYTES;
+        for (; written < end && bytes < until; written++) {
+          const slot = missing === null ? start + written : 0;
+          const size = memoryValueBytes(vector, slot);
+          if (written !== runStart && size > RESIDENT_RUN_BYTES) break;
+          if (!accept(vector, slot, size)) {
+            full = true;
+            break;
+          }
+          copyMemoryRow(vector, slot, out.flat, written);
+          out.codes[written] = written;
+        }
       }
       if (published) {
         if (retained) throw new Error("Retained source recipe lost its resident storage");
@@ -1243,7 +1276,8 @@ export class MemoryReads {
           check();
         });
       }
-      check();
+      if (published) check();
+      else yield* pause(check);
       out.flat.length = written;
       const complete = start + written === length;
       return {
@@ -1257,22 +1291,6 @@ export class MemoryReads {
     } finally {
       context.budget.free(work);
     }
-  }
-  #copyResident(
-    columnId: number,
-    r: MemoryReadRequest,
-    row: number,
-    out: ChunkOutput,
-    accept: (source: FlatVector, row: number) => boolean,
-  ): boolean | null {
-    const missing = this.source.missing?.(columnId);
-    const vector = missing ?? this.source.resident(columnId, r.chunk);
-    if (vector === null) return null;
-    const slot = missing ? 0 : r.startRow + row;
-    if (!accept(vector, slot)) return false;
-    copyMemoryRow(vector, slot, out.flat, row);
-    out.codes[row] = row;
-    return true;
   }
 }
 
