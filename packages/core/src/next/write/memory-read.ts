@@ -406,6 +406,20 @@ function run<T>(work: Generator<Promise<unknown>, T, unknown>): MaybePromise<T> 
 function* wait<T>(value: MaybePromise<T>): Generator<Promise<unknown>, T, unknown> {
   return value instanceof Promise ? ((yield value) as T) : value;
 }
+/**
+ * Resident rows a chunk read copies between checkpoints (`#chunk`), and the value bytes after which
+ * a run ends early. A checkpoint validates the read (`check`: the caller's signal, the snapshot) and
+ * asks the task clock whether to yield (`pause`). Nothing can release the snapshot, abort the read
+ * or publish the memtable while a run copies synchronously, so a run needs no check of its own: it
+ * reads its resident vector once, after its checkpoint. A run's length bounds only how late a due
+ * yield comes. Measured (Node, one chunk of 2,048 rows): the slowest fixed-width row, an int128
+ * decimal, takes about 0.5 µs to accept and copy, and values about 0.5 ns a byte, so a run takes
+ * about 0.13 ms of rows plus 0.14 ms of bytes at most, past its one value: a sixteenth of the 4 ms
+ * task slice. One value larger than the byte bound is a run alone, as it was a row alone before.
+ */
+const RESIDENT_RUN_ROWS = 256;
+const RESIDENT_RUN_BYTES = 256 * 1024;
+
 function* pause(check: () => void): Generator<Promise<unknown>, void, unknown> {
   check();
   if (taskClock.due()) {
@@ -1148,14 +1162,28 @@ export class MemoryReads {
         return true;
       };
       let published = false;
-      for (; written < hint.rowCount; written++) {
+      // Resident rows in runs between checkpoints (`RESIDENT_RUN_ROWS`): each run reads the
+      // resident vector once, after its checkpoint, and copies its rows in one straight loop.
+      // Capacity and layout are still accepted row by row.
+      for (let full = false; written < hint.rowCount && !full;) {
         yield* pause(check);
-        const copied = this.#copyResident(columnId, r, written, out, accept);
-        if (copied === null) {
+        const missing = this.source.missing?.(columnId) ?? null;
+        const vector = missing ?? this.source.resident(columnId, r.chunk);
+        if (vector === null) {
           published = true;
           break;
         }
-        if (!copied) break;
+        const end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
+          until = bytes + RESIDENT_RUN_BYTES;
+        for (; written < end && bytes < until; written++) {
+          const slot = missing === null ? start + written : 0;
+          if (!accept(vector, slot)) {
+            full = true;
+            break;
+          }
+          copyMemoryRow(vector, slot, out.flat, written);
+          out.codes[written] = written;
+        }
       }
       if (published) {
         if (retained) throw new Error("Retained source recipe lost its resident storage");
@@ -1257,22 +1285,6 @@ export class MemoryReads {
     } finally {
       context.budget.free(work);
     }
-  }
-  #copyResident(
-    columnId: number,
-    r: MemoryReadRequest,
-    row: number,
-    out: ChunkOutput,
-    accept: (source: FlatVector, row: number) => boolean,
-  ): boolean | null {
-    const missing = this.source.missing?.(columnId);
-    const vector = missing ?? this.source.resident(columnId, r.chunk);
-    if (vector === null) return null;
-    const slot = missing ? 0 : r.startRow + row;
-    if (!accept(vector, slot)) return false;
-    copyMemoryRow(vector, slot, out.flat, row);
-    out.codes[row] = row;
-    return true;
   }
 }
 
