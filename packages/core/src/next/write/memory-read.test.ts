@@ -889,15 +889,23 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
           width: fc.oneof(
             fc.integer({ min: 1, max: 64 }),
             fc.integer({ min: 1000, max: 8192 }),
+            // Divisors of RUN_BYTES, as exact widths: a run's bytes land exactly on the bound.
+            fc.constantFrom(1024, 4096, 16384),
             fc.integer({ min: RUN_BYTES, max: RUN_BYTES + 64 * 1024 }),
           ),
           rows: fc.integer({ min: 2 * RUN_ROWS + 1, max: 2048 }),
+          // The read's first row: a continuation read starts inside the chunk.
+          from: fc.oneof(fc.constant(0), fc.integer({ min: 1, max: RUN_ROWS - 1 })),
+          // An output one value short: the read refuses its last row (`need`).
+          short: fc.boolean(),
           event: fc.constantFrom("none", "publish", "cancel", "release"),
         }),
-        async ({ width, rows: wanted, event }) => {
+        async ({ width, rows: wanted, from: drawn, short, event }) => {
           reach.beginHistory();
           // Below the memtable's byte freeze (memtable.ts `MEMTABLE_BYTES`): one resident chunk.
           const n = Math.max(3, Math.min(wanted, Math.floor((6 * MiB) / (width + 8))));
+          const start = Math.min(drawn, n - 3),
+            exact = width >= 1024 && RUN_BYTES % width === 0;
           const h = new Harness("strict", "memory", n);
           await h.open();
           let snapshot: Snapshot | undefined;
@@ -907,7 +915,9 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             // An oversized row after a narrow one, not just a chunk of oversized values.
             const vector =
                 width < RUN_BYTES
-                  ? input("text", n, width, false)
+                  ? exact
+                    ? texts(Array.from({ length: n }, (_, k) => String(k).padStart(width, "x")))
+                    : input("text", n, width, false)
                   : texts(
                       Array.from(
                         { length: n },
@@ -938,13 +948,18 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             const context = { budget, pages, signal: stop.signal };
             const hint = await hintFor(
               segment,
-              { columns: [id], chunk: 0, startRow: 0, maxRows: n, targetBytes: 32 * MiB },
+              { columns: [id], chunk: 0, startRow: start, maxRows: n, targetBytes: 32 * MiB },
               context,
               { kind: "text" },
             );
-            expect(hint.rowCount).toBe(n);
-            const required = hint.outputs[0];
-            if (!required) throw new Error("output");
+            const total = n - start,
+              admitted = short ? total - 1 : total;
+            expect(hint.rowCount).toBe(total);
+            const full = hint.outputs[0];
+            if (!full) throw new Error("output");
+            const required = short
+              ? memoryNeed(id, start, total, full.shape, full.varlenBytes - (sizes[n - 1] ?? 0))
+              : full;
             const resident = memtable.chunks,
               arenas = resident.flatMap((list) => (list[0]?.arena ? [list[0].arena] : []));
             let publish = (): void => undefined;
@@ -975,7 +990,7 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             output.out.codes.fill(-1);
             const copied = () => {
               const at = output.out.codes.indexOf(-1);
-              return at < 0 ? n : at;
+              return at < 0 ? total : at;
             };
             // Every checkpoint is due, so each one yields, and a sample between turns sees exactly
             // the rows copied before that checkpoint.
@@ -983,12 +998,17 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             taskClock.now = () => (now += 5);
             beginTask();
             const samples: number[] = [];
-            let fired = -1;
-            const cancellation = new Error("test cancellation");
+            let fired = -1,
+              still = 0;
+            const cancellation = new Error("test cancellation"),
+              stalled = new Error("no row copied across 64 turns");
             const tick = () => {
               if (settled) return;
               const at = copied();
-              if (samples[samples.length - 1] !== at) samples.push(at);
+              if (samples[samples.length - 1] !== at) {
+                samples.push(at);
+                still = 0;
+              } else if (++still > 64) stop.abort(stalled);
               if (fired < 0 && at > 0 && event !== "none") {
                 fired = at;
                 if (event === "cancel") stop.abort(cancellation);
@@ -999,12 +1019,15 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             };
             setImmediate(tick);
             const outcome = await Promise.resolve(
-              segment.chunk(id, 0, output.out, 0, { hint, context }),
+              segment.chunk(id, 0, output.out, start, { hint, context }),
             ).then(
               (r) => r,
               (error: unknown) => error,
             );
             settled = true;
+            // Progress: every checkpoint yields to the sampler, so a run that copies no row and
+            // does not end the read would repeat forever.
+            expect(outcome, "each run copies a row or ends the read").not.toBe(stalled);
             samples.push(copied());
             expect(samples[0]).toBe(0);
             for (let k = 1; k < samples.length; k++) {
@@ -1014,16 +1037,26 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
               // A run: at most RUN_ROWS rows, and every row but its last starts below RUN_BYTES.
               expect(to - from).toBeLessThanOrEqual(RUN_ROWS);
               let before = 0;
-              for (let row = from; row < to - 1; row++) before += sizes[row] ?? 0;
+              for (let row = from; row < to - 1; row++) before += sizes[start + row] ?? 0;
               expect(before).toBeLessThan(RUN_BYTES);
-              const last = sizes[to - 1] ?? 0;
-              if (to - from === RUN_ROWS) reach.reach("resident run rows");
-              if (to - from > 1 && to - from < RUN_ROWS && to < n && before + last >= RUN_BYTES)
+              const last = sizes[start + to - 1] ?? 0;
+              if (to - from === RUN_ROWS) {
+                reach.reach("resident run rows");
+                if (start > 0) reach.reach("resident run rows from a start row");
+              }
+              if (
+                to - from > 1 &&
+                to - from < RUN_ROWS &&
+                to < admitted &&
+                before + last >= RUN_BYTES
+              ) {
                 reach.reach("resident run bytes");
+                if (before + last === RUN_BYTES) reach.reach("resident run bytes at the bound");
+              }
               if (last > RUN_BYTES) {
                 expect(to - from, "an oversized resident value needs its own run").toBe(1);
                 reach.reach("value past run bytes");
-                if (from > 0 && (sizes[from - 1] ?? 0) < RUN_BYTES)
+                if (from > 0 && (sizes[start + from - 1] ?? 0) < RUN_BYTES)
                   reach.reach("oversized after narrow resident row");
               }
             }
@@ -1031,7 +1064,7 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             reach.reach("task clock");
             if (event !== "none") {
               expect(fired).toBeGreaterThan(0);
-              expect(fired).toBeLessThan(n);
+              expect(fired).toBeLessThan(admitted);
             }
             if (event === "cancel" || event === "release") {
               expect(outcome).toBeInstanceOf(Error);
@@ -1043,8 +1076,12 @@ for (const seed of seedsFor("next-bounded-memory-runs", [0x7a5c]))
             } else {
               if (outcome instanceof Error) throw outcome;
               const r = outcome as Awaited<ReturnType<MemorySegment["chunk"]>>;
-              expect(r.rowCount).toBe(n);
-              expect(values(r.vector as FlatVector)).toEqual(expected);
+              expect(r.rowCount).toBe(admitted);
+              expect(r.reason).toBe(short ? "need" : null);
+              if (short) reach.reach("resident runs end at a refused row");
+              expect(values(r.vector as FlatVector)).toEqual(
+                expected.slice(start, start + admitted),
+              );
               if (event === "publish") {
                 // Rows after the publication come from the published group, not the old arenas.
                 expect(reads).toBeGreaterThan(0);
