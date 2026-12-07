@@ -3434,7 +3434,10 @@ not require a home cache directory.
   restore's drain or by its caller) gets its saved outcome or effect `unknown`, never
   `CancelledError`: its first send may have taken effect. A restore or a cancel asks the ledger
   first, whatever the request's `retry` flag says: a request delivered twice is answered with its
-  saved outcome, never with an effect of none. The client itself decides only "never
+  saved outcome while the ledger holds it, and waits for its first send while that still runs. A
+  transaction's statement outcomes are dropped when its connection generation ends, which a
+  restore's drain does: a statement delivered again without `retry` after that is not recognized
+  as a duplicate. The client itself decides only "never
   sent" (`none`). A session open at the loss, or with a BEGIN or
   unknown request unanswered, refuses new requests until the owner confirms a ROLLBACK.
 - `close()` settles everything it interrupts: requests and cursors fail with

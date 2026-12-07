@@ -152,7 +152,11 @@ export interface Result<TRow = Row> {
   readonly rowCount: number;
   /** Rows written by INSERT/UPDATE/DELETE/MERGE, else null. */
   readonly affectedRows: number | null;
-  /** This answer came from the request ledger after a reconnect: the write had committed. */
+  /**
+   * This answer came from the request ledger: the request had already run (its reply was lost,
+   * or it was delivered twice). An autocommit statement or a COMMIT had committed; a statement of a
+   * transaction that is still open takes effect only if that transaction commits.
+   */
   readonly replayed: boolean;
   /** One contiguous view (concatenated once if the result has several frames).
    * Duplicate labels require an ordinal; name lookup throws AmbiguousResultColumnError. */

@@ -248,8 +248,8 @@ export class RequestLedger {
 
   /**
    * The outcome recorded for a client's request, if the ledger still holds it. Reads only: no
-   * admission, acknowledgement or in-flight entry. A resend refused during a replacement asks it
-   * (owner/server.ts `#refuseForReplacement`).
+   * admission, acknowledgement or in-flight entry. A request refused rather than run asks `peek`
+   * instead, which applies admission's checks first.
    */
   recorded(clientId: string, sequence: number): Outcome | undefined {
     return this.#clients.get(clientId)?.outcomes.get(sequence)?.outcome;

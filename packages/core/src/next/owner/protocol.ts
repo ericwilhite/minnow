@@ -601,7 +601,11 @@ export interface StatementSummary {
   readonly counts: Readonly<Record<string, number>> | null;
   /** The commit's log sequence number, when this request committed. */
   readonly lsn: number | null;
-  /** This reply comes from the ledger: the request had already committed. No rows follow. */
+  /**
+   * This reply comes from the ledger: the request had already run. No rows follow. It had
+   * committed when `lsn` is set; a statement of a transaction still open (`lsn` null) takes effect
+   * only if that transaction commits.
+   */
   readonly replayed: boolean;
   /** A cursor or subscription ended by `cancel { close: true }`. */
   readonly closedEarly: boolean;

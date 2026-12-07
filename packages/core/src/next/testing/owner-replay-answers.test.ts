@@ -10,6 +10,7 @@ import { chunkReads } from "../exec/scan.js";
 import { CLIENT_RETRY_WINDOW_MS } from "../format/ledger.js";
 import { createLowerer } from "../lower/create.js";
 import { composeEngine } from "../owner/compose.js";
+import { fromWireError, ownerErrorRegistry, StatementWithoutResultError } from "../owner/errors.js";
 import type { OwnerMessage } from "../owner/protocol.js";
 import { decodeResult } from "../owner/result.js";
 import { OwnerServer } from "../owner/server.js";
@@ -298,6 +299,51 @@ it.each(["held", "durable"] as const)(
 );
 
 /**
+ * The original's log append fails past its commit boundary while its duplicate waits for it
+ * during a replacement. The ledger settles the original without recording it (owner/outcomes.ts
+ * `ledgerAction`: a commit that fails after its boundary is unknown until the owner reopens), so
+ * the waiting duplicate is answered effect unknown (`SessionLostError`), never "nothing took
+ * effect" (`SnapshotHandleError`), which a first sight would get.
+ */
+it("a duplicate during a replacement whose original's append failed: unknown", async () => {
+  const h = new Harness("strict", "memory");
+  await h.open();
+  const s = serve(h);
+  const gate = phaseGate();
+  try {
+    const peer = raw(s.server, clientId),
+      other = raw(s.server, otherId);
+    await done(peer, 1, "CREATE TABLE m (k int)");
+    vi.spyOn(FileStoreSession.prototype, "appendLog").mockImplementationOnce(async () => {
+      await gate.wait();
+      throw new Error("the device is gone");
+    });
+    const write = peer.statement(2, "INSERT INTO m VALUES (10)");
+    peer.deliver(write);
+    await gate.entered;
+    expect(s.server.inFlight.has(`${clientId}:2`)).toBe(true);
+    other.deliver({ ...other.statement(1, ""), t: "admin", op: "snapshotImportOpen", args: [] });
+    const before = peer.replies.length;
+    peer.deliver(write);
+    const early = peer.replies.slice(before).map(answerOf);
+    gate.release();
+    for (let turn = 0; turn < 64; turn++) await new Promise((r) => setImmediate(r));
+    const answers = peer.replies
+      .filter((m) => "seq" in m && m.seq === 2 && (m.t === "done" || m.t === "error"))
+      .map(answerOf);
+    expect(early).toEqual([]);
+    expect(s.engine.ledger.recorded(clientId, 2)).toBeUndefined();
+    // The original's answer, then its duplicate's.
+    expect(answers).toEqual(["error SessionLostError", "error SessionLostError"]);
+  } finally {
+    gate.release();
+    vi.restoreAllMocks();
+    await s.close();
+    await h.close();
+  }
+});
+
+/**
  * A duplicate of a statement that returned rows inside a transaction that is still open: its
  * rows are not kept, and it is not committed. Its answer says the rows are lost without asserting
  * the write committed (owner/errors.ts `StatementWithoutResultError`, not
@@ -325,6 +371,11 @@ it("a provisional RETURNING statement's duplicate does not claim a commit", asyn
       t: "error",
       error: { name: "StatementWithoutResultError" },
     });
+    // A client decodes it as the typed error with its counts (owner/errors.ts registry).
+    if (duplicate.t !== "error") throw new Error(JSON.stringify(duplicate));
+    const decoded = fromWireError(duplicate.error, ownerErrorRegistry);
+    expect(decoded).toBeInstanceOf(StatementWithoutResultError);
+    expect({ ...(decoded as StatementWithoutResultError).counts }).toEqual({ m: 2 });
     await done(peer, 4, "ROLLBACK");
     expect(summaryOf(await done(peer, 5, "SELECT k FROM m")).rowCount).toBe(0);
   } finally {
