@@ -33,8 +33,13 @@ export class StorageCore implements NextCore {
   readonly spill = new MemorySpillService();
   #queryId = 0;
 
-  constructor(memtableRows?: number, tuning?: ConstructorParameters<typeof Harness>[4]) {
-    this.harness = new Harness("strict", "memory", memtableRows, undefined, tuning);
+  constructor(
+    memtableRows?: number,
+    tuning?: ConstructorParameters<typeof Harness>[4],
+    /** An open harness to run SQL over instead of a new one (its `open` is not called again). */
+    harness?: Harness,
+  ) {
+    this.harness = harness ?? new Harness("strict", "memory", memtableRows, undefined, tuning);
   }
   async open(): Promise<this> {
     await this.harness.open();

@@ -1,0 +1,692 @@
+/**
+ * A replayed step's coarse bound (write/step-charge.ts `coarseLiveBound`, #70 round 16) is at least
+ * what the step's precise bound (`liveStepBound`) and its exact charge (`stepCharge` +
+ * `replayEntryBytes`) price, and at least what its rows allocate in the live memtable's chunks.
+ *
+ * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists, and replay
+ * admits a step before it stores it (write/engine.ts `#replayRows`). A step that fits its coarse
+ * bound runs at once on it, so the coarse bound must cover every term of the precise one: the
+ * chunks' lazy arrays (`ColumnChunk.lazyBytes`, an int64 input's bitmap and widening), the arenas'
+ * growth, each valid index's key delta growth and ordered-entry leaves, and the key batch. It is
+ * coarse in the first two only (the lazy arrays at their most, an arena's growth at three times
+ * what it wants); the others it computes as the precise bound does. Where it does not price a step
+ * (not into the live chunks, input not flat, keys past the batch target) it is Infinity, and that
+ * step takes the precise path.
+ *
+ * Generated over step shapes: column layouts (int32, int64 in either representation, text, NUMERIC
+ * at each coefficient tier with or without specials, INTERVAL), NULLs in the input and in the
+ * chunk, one or several indexes on fixed and varlen columns, invalid indexes, index IDs past 32
+ * bits, live chunks and key deltas filled to any point, and values up to past 64 KiB. What a step
+ * allocates is measured on the real memtable append and the real key entries (`KeyBatch`, each
+ * index's `KeyDelta.add`, as write/engine.ts `#putEntries` stores them), and must be within the
+ * precise bound too: a step the coarse bound declines takes the precise one (#70 round 16 review,
+ * P1 and P2). A step that crosses into a new chunk is not priced by either bound; its exact
+ * charge (`stepCharge` + `replayEntryBytes`) must cover what it allocates.
+ */
+import fc from "fast-check";
+import { expect, it } from "vitest";
+import type { ColumnDef, TableDef } from "../access/catalog.js";
+import {
+  createReach,
+  REPLAY_COARSE_BOUND_REACH,
+  REPLAY_CROSSING_ARENA_REACH,
+} from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import type { PhysicalType } from "../types.js";
+import type { FlatVector, Vector } from "../vector/vector.js";
+import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import { setInt128 } from "../vector/int128.js";
+import { DecimalSpecial } from "../vector/vector.js";
+import { need } from "./bytes.js";
+import { isNullAt } from "./columns.js";
+import { Memtable } from "./memtable.js";
+import { orderedSlabBytes } from "./ordered-entries.js";
+import {
+  coarseLiveBound,
+  coarseTable,
+  liveStepBound,
+  replayEntryBytes,
+  stepCharge,
+  takesRows,
+  type StepTable,
+} from "./step-charge.js";
+import { column, INT, ints, TEXT, texts } from "./test-support.js";
+
+const BIGINT: PhysicalType = { kind: "int64" };
+type Kind = "int" | "bigint" | "text" | "numeric" | "interval";
+const TYPES: Record<Kind, PhysicalType> = {
+  int: INT,
+  bigint: BIGINT,
+  text: TEXT,
+  numeric: { kind: "decimal", precision: null, scale: null },
+  interval: { kind: "interval" },
+};
+/** A NUMERIC vector's coefficient tier (vector/vector.ts). */
+type Tier = "safe" | "int64" | "int128";
+
+/** An int64 vector: safe integers, or (`wide`) the BigInt representation. */
+function int64s(values: ReadonlyArray<number | null>, wide: boolean): FlatVector {
+  const vector = ints(values, BIGINT);
+  if (!wide || vector.data.layout !== "int64") return vector;
+  return {
+    ...vector,
+    data: {
+      layout: "int64",
+      values: { repr: "int64", values: BigInt64Array.from(values, (v) => BigInt(v ?? 0)) },
+    },
+  };
+}
+
+interface Shape {
+  readonly kinds: readonly Kind[];
+  readonly indexes: ReadonlyArray<{
+    readonly columns: readonly number[];
+    readonly invalid: boolean;
+  }>;
+  /** Rows in the live memtable before the step; its key deltas' entries. */
+  readonly filled: number;
+  readonly deltaKeys: number;
+  readonly from: number;
+  readonly count: number;
+  /** Value lengths: small, up to 4 KiB, or one past 64 KiB. */
+  readonly lengths: readonly number[];
+  readonly nulls: boolean;
+  readonly filledNulls: boolean;
+  readonly wide: boolean;
+  /** NUMERIC coefficients' tier in the step's input and in the rows before it, and whether
+   * either holds a special (NaN). */
+  readonly tier: Tier;
+  readonly filledTier: Tier;
+  readonly specials: boolean;
+  readonly filledSpecials: boolean;
+  /** The first index's ID (the others follow it): ordinary, or past 2^31 or 2^32. */
+  readonly idBase: number;
+}
+
+const shapes: fc.Arbitrary<Shape> = fc
+  .record({
+    // Mixed layouts, or one layout in every column (several NUMERIC columns' lazy arrays sum past
+    // the step's fixed slack).
+    kinds: fc.oneof(
+      fc.array(fc.constantFrom<Kind>("int", "bigint", "text", "text", "numeric", "interval"), {
+        minLength: 1,
+        maxLength: 4,
+      }),
+      fc
+        .tuple(
+          fc.constantFrom<Kind>("int", "bigint", "text", "numeric", "interval"),
+          fc.integer({ min: 2, max: 4 }),
+        )
+        .map(([kind, n]) => Array.from({ length: n }, () => kind)),
+    ),
+    indexCount: fc.integer({ min: 0, max: 3 }),
+    indexPicks: fc.array(fc.array(fc.nat(), { minLength: 1, maxLength: 2 }), {
+      minLength: 3,
+      maxLength: 3,
+    }),
+    invalid: fc.array(fc.boolean(), { minLength: 3, maxLength: 3 }),
+    filled: fc.oneof(fc.integer({ min: 1, max: 64 }), fc.integer({ min: 1, max: 2047 })),
+    deltaKeys: fc.oneof(
+      fc.constant(0),
+      fc.integer({ min: 1, max: 40 }),
+      fc.integer({ min: 1, max: 3000 }),
+    ),
+    from: fc.integer({ min: 0, max: 8 }),
+    count: fc.oneof(fc.integer({ min: 1, max: 40 }), fc.integer({ min: 1, max: 2100 })),
+    length: fc.oneof(
+      fc.integer({ min: 0, max: 64 }),
+      fc.integer({ min: 0, max: 4096 }),
+      fc.integer({ min: 64 * 1024 + 1, max: 300 * 1024 }),
+    ),
+    spread: fc.integer({ min: 0, max: 512 }),
+    nulls: fc.boolean(),
+    filledNulls: fc.boolean(),
+    wide: fc.boolean(),
+    tier: fc.constantFrom<Tier>("safe", "int64", "int128"),
+    filledTier: fc.constantFrom<Tier>("safe", "safe", "int64", "int128"),
+    specials: fc.boolean(),
+    filledSpecials: fc.boolean(),
+    idBase: fc.constantFrom(100, 100, 2 ** 31, 2 ** 32 + 7),
+  })
+  .map((r) => {
+    const indexes = r.indexPicks.slice(0, r.indexCount).map((picks, i) => ({
+      columns: [...new Set(picks.map((p) => p % r.kinds.length))],
+      invalid: r.invalid[i] === true,
+    }));
+    // A long value is one row's; the others stay small, so a step's keys may still fit a batch.
+    const lengths = Array.from({ length: r.from + r.count }, (_, k) =>
+      r.length > 64 * 1024
+        ? k === r.from
+          ? r.length
+          : (k * 7) % 64
+        : r.length + ((k * 7919) % (r.spread + 1)),
+    );
+    return { ...r, indexes, lengths };
+  });
+
+/** A NUMERIC vector at scale 0 of `values` in `tier`, NaN where `special(k)`. */
+function numerics(
+  values: ReadonlyArray<number | null>,
+  tier: Tier,
+  special: (k: number) => boolean,
+): FlatVector {
+  const base = ints(values, INT);
+  const big = values.map(
+    (v) => BigInt(v ?? 0) + (tier === "int64" ? 2n ** 60n : tier === "int128" ? 2n ** 100n : 0n),
+  );
+  let coefficients;
+  if (tier === "safe")
+    coefficients = { repr: "safe" as const, values: Float64Array.from(big, Number) };
+  else if (tier === "int64")
+    coefficients = { repr: "int64" as const, values: BigInt64Array.from(big) };
+  else {
+    const limbs = new Uint32Array(4 * big.length);
+    big.forEach((v, k) => {
+      setInt128(limbs, k, v);
+    });
+    coefficients = { repr: "int128" as const, limbs };
+  }
+  const specials = values.some((_, k) => special(k))
+    ? Uint8Array.from(values, (_, k) => (special(k) ? DecimalSpecial.nan : DecimalSpecial.finite))
+    : null;
+  return {
+    form: "flat",
+    type: TYPES.numeric,
+    length: values.length,
+    validity: base.validity,
+    data: { layout: "decimal", scale: 0, scales: null, coefficients, specials },
+  };
+}
+
+/** An INTERVAL vector: micros safe, or (`wide`) the int64 representation. */
+function intervals(values: ReadonlyArray<number | null>, wide: boolean): FlatVector {
+  const base = ints(values, INT);
+  return {
+    form: "flat",
+    type: TYPES.interval,
+    length: values.length,
+    validity: base.validity,
+    data: {
+      layout: "interval",
+      months: Int32Array.from(values, (v) => (v ?? 0) % 12),
+      days: Int32Array.from(values, (v) => (v ?? 0) % 31),
+      micros: wide
+        ? { repr: "int64", values: BigInt64Array.from(values, (v) => BigInt(v ?? 0)) }
+        : { repr: "safe", values: Float64Array.from(values, (v) => v ?? 0) },
+    },
+  };
+}
+
+function vectorOf(
+  kind: Kind,
+  rows: number,
+  s: Pick<Shape, "lengths" | "wide" | "tier" | "specials">,
+  nulls: boolean,
+  offset: number,
+): Vector {
+  const isNull = (k: number) => nulls && (k + offset) % 5 === 3;
+  if (kind === "text")
+    return texts(
+      Array.from({ length: rows }, (_, k) =>
+        isNull(k) ? null : String(k + offset).padEnd(s.lengths[k % s.lengths.length] ?? 0, "x"),
+      ),
+    );
+  const values = Array.from({ length: rows }, (_, k) => (isNull(k) ? null : (k + offset) * 977));
+  if (kind === "numeric")
+    return numerics(values, s.tier, (k) => s.specials && !isNull(k) && (k + offset) % 7 === 5);
+  if (kind === "interval") return intervals(values, s.wide);
+  return kind === "bigint" ? int64s(values, s.wide) : ints(values, INT);
+}
+
+/**
+ * The step's key entries, as write/engine.ts `#putEntries` stores them: one key batch for the
+ * step, each valid index's keys encoded from it into the index's key delta.
+ */
+function putEntries(
+  memtable: Memtable,
+  indexes: ReadonlyArray<{ readonly id: number; readonly columnIds: readonly number[] }>,
+  invalid: ReadonlySet<number>,
+  input: readonly Vector[],
+  from: number,
+  to: number,
+  charge: { allocate(bytes: number): boolean; free(bytes: number): void },
+): number {
+  if (indexes.every((index) => invalid.has(index.id))) return 0;
+  let added = 0;
+  const keys = new KeyBatch(charge);
+  try {
+    for (const index of indexes) {
+      if (invalid.has(index.id)) continue;
+      const delta = need(memtable.deltas.get(index.id));
+      const columns = index.columnIds.map((c) => ({
+        vector: need(input[c]),
+        direction: "asc" as const,
+        nulls: "first" as const,
+      }));
+      for (let at = from; at < to;) {
+        const result = encodeKeyBatch(
+          "equality",
+          columns,
+          { length: to, selection: null },
+          keys,
+          at,
+        );
+        if (result.encoded === 0) throw new Error("no key progress");
+        for (let k = 0; k < result.encoded; k++) {
+          const row = at + k;
+          if (columns.some((column) => isNullAt(column.vector, row))) continue;
+          delta.add(
+            keys.writer.bytes,
+            keys.offsets[k] ?? 0,
+            keys.offsets[k + 1] ?? 0,
+            row,
+            1,
+            false,
+          );
+          added++;
+        }
+        at += result.encoded;
+      }
+    }
+  } finally {
+    keys.close();
+  }
+  return added;
+}
+
+/** Records the most a charge held past its start. */
+function counting() {
+  let held = 0,
+    peak = 0;
+  return {
+    charge: {
+      allocate(bytes: number): boolean {
+        held += bytes;
+        peak = Math.max(peak, held);
+        return true;
+      },
+      free(bytes: number): void {
+        held -= bytes;
+      },
+    },
+    mark(): void {
+      peak = held;
+    },
+    peakFrom: (start: number) => peak - start,
+    held: () => held,
+  };
+}
+
+const reach = createReach("replay coarse bound", REPLAY_COARSE_BOUND_REACH);
+
+for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03]))
+  it(`a replay step's coarse bound covers its precise bound and its stored rows (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(shapes, (s) => {
+        reach.beginHistory();
+        const columns = s.kinds.map(
+          (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
+        );
+        const indexes = s.indexes.map((index, i) => ({
+          id: s.idBase + i,
+          tableId: 1,
+          columnIds: index.columns,
+          unique: false,
+          role: "secondary",
+        }));
+        const invalid = new Set(
+          s.indexes.flatMap((index, i) => (index.invalid ? [s.idBase + i] : [])),
+        );
+        const def = { id: 1, schemaVersion: 1, columns, indexes } as unknown as TableDef;
+        const counter = counting();
+        const memtable = new Memtable(
+          1,
+          0,
+          1,
+          columns,
+          indexes.map((index) => index.id),
+          counter.charge,
+        );
+        // The live memtable as earlier steps left it: `filled` rows, and key deltas of
+        // `deltaKeys` keys.
+        const before = s.kinds.map((kind) =>
+          vectorOf(
+            kind,
+            s.filled,
+            {
+              lengths: [3, 40, 200],
+              wide: false,
+              tier: s.filledTier,
+              specials: s.filledSpecials,
+            },
+            s.filledNulls,
+            10_000,
+          ),
+        );
+        memtable.append(before, null, 0, s.filled);
+        for (const index of indexes) {
+          const delta = need(memtable.deltas.get(index.id));
+          for (let k = 0; k < s.deltaKeys; k++) {
+            const key = new TextEncoder().encode(`key-${String(k)}`.padEnd(8 + (k % 23), "k"));
+            delta.add(key, 0, key.length, k, 1, false);
+          }
+        }
+        const input = s.kinds.map((kind) => vectorOf(kind, s.from + s.count, s, s.nulls, 0));
+        const t: StepTable = {
+          def,
+          invalid: (id) => invalid.has(id),
+          live: () => memtable,
+          memtableRows: undefined,
+          replay: true,
+          key: (vectors, columnId) => need(vectors[columnId]),
+        };
+        const bound: StepTable = { ...t, bound: true };
+        const plan = { rows: null, from: s.from, count: s.count };
+        const coarse = coarseLiveBound(
+          coarseTable(t, (columnId) => ({
+            position: columnId,
+            type: need(columns[columnId]).type,
+          })),
+          memtable,
+          input,
+          input,
+          s.from,
+          s.count,
+        );
+        const precise = liveStepBound(bound, input, plan);
+        /** What the step's rows and key entries allocate, measured on the real memtable. */
+        const allocate = () => {
+          const start = counter.held();
+          counter.mark();
+          memtable.append(input, null, s.from, s.count);
+          const append = counter.peakFrom(start);
+          if (
+            putEntries(
+              memtable,
+              indexes,
+              invalid,
+              input,
+              s.from,
+              s.from + s.count,
+              counter.charge,
+            ) > 0
+          )
+            reach.reach("key entries added");
+          return { append, total: counter.peakFrom(start) };
+        };
+        if (s.kinds.includes("numeric")) {
+          if (s.tier === "int64") reach.reach("numeric coefficients past 2^53 input");
+          if (s.tier === "int128") reach.reach("numeric limbs input");
+          if (s.specials) reach.reach("numeric special input");
+          if (s.specials && s.filledTier === "int128" && !s.filledSpecials)
+            reach.reach("numeric special after limbs");
+        }
+        if (s.kinds.includes("interval")) reach.reach("interval input");
+        if (indexes.length - invalid.size > 0 && s.idBase > 2 ** 31)
+          reach.reach("index id past 2^31");
+        if (precise === null) {
+          reach.reach("not into live chunks");
+          expect(coarse, "a step the precise bound does not price is not priced").toBe(Infinity);
+          // A step that fills the live memtable's last chunk and opens the next: its exact charge.
+          if (memtable.capacity < s.count || memtable.rowCount % 2048 === 0) return;
+          reach.reach("crosses into a new chunk");
+          if (s.nulls && !s.filledNulls) reach.reach("first NULL in the old chunk while crossing");
+          const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+          const used = allocate().total;
+          expect(used, "a crossing step allocates within its exact charge").toBeLessThanOrEqual(
+            exact,
+          );
+          // Its exact charge is what a wait or a refusal names: at most the replay campaign's
+          // factor over what it uses plus one step's slack (testing/replay-admission.test-support.ts
+          // `QUOTE_FACTOR`, `slackBound`; docs/engine/memory.mdx "Opening after a crash"). Rows
+          // that stay in the old chunk do not grow the new chunk's arena, nor the rows past it
+          // the old one's.
+          const valid = indexes.filter((index) => !invalid.has(index.id)).length;
+          const slack =
+            1.5 * 2 ** 20 +
+            64 * 1024 +
+            valid * (orderedSlabBytes(2049) + 512 + 16 * (2049 + Math.ceil(s.deltaKeys / 32)));
+          expect(
+            exact,
+            "a crossing step's exact charge within the quote factor and one step's slack of its use",
+          ).toBeLessThanOrEqual(1.25 * used + slack);
+          return;
+        }
+        if (coarse === Infinity) {
+          reach.reach("coarse not priced");
+          return;
+        }
+        reach.reach("coarse priced");
+        if (indexes.length - invalid.size > 1) reach.reach("several indexes");
+        // The engine decides "no valid index" from every index, not the first (#70 round 17 gate).
+        const first = indexes[0];
+        if (first !== undefined && invalid.has(first.id) && invalid.size < indexes.length)
+          reach.reach("first index invalid, a later one valid");
+        if (
+          s.indexes.some(
+            (index) => !index.invalid && index.columns.some((c) => s.kinds[c] === "text"),
+          )
+        )
+          reach.reach("varlen key");
+        if (s.nulls) reach.reach("null input");
+        if (s.wide && s.kinds.includes("bigint")) reach.reach("int64 widening input");
+        if (s.lengths.some((length, k) => k >= s.from && length > 64 * 1024))
+          reach.reach("value past 64 KiB");
+        const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+        expect(coarse, "at least the precise bound").toBeGreaterThanOrEqual(precise);
+        expect(coarse, "at least the exact charge").toBeGreaterThanOrEqual(exact);
+        // What the step's rows allocate in the live chunks (its arenas and lazy arrays): the
+        // memtable's own charge while it appends them.
+        const arenas = memtable.chunks.map((chunks) => chunks.at(-1)?.arena?.length ?? 0);
+        // A key delta the step's entries resize (its arrays' capacity, as the bound prices them).
+        for (const index of indexes)
+          if (
+            !invalid.has(index.id) &&
+            need(memtable.deltas.get(index.id)).appendBytes(s.count, s.count, 0) > 0
+          )
+            reach.reach("key delta resizes");
+        // The same rows inserted live (not replayed): their charge (`stepCharge`), which prices a
+        // chunk's lazy arrays by `ColumnChunk.lazyBytes`, covers what the append allocates.
+        const live = stepCharge({ ...t, replay: false }, input, plan);
+        const { append, total: used } = allocate();
+        expect(append, "a live insert's charge covers its append").toBeLessThanOrEqual(live);
+        if (
+          memtable.chunks.some(
+            (chunks, c) => (chunks.at(-1)?.arena?.length ?? 0) > (arenas[c] ?? 0),
+          )
+        )
+          reach.reach("arena grows");
+        expect(used, "at least what the rows allocate").toBeLessThanOrEqual(coarse);
+        expect(used, "the precise bound covers what the step allocates").toBeLessThanOrEqual(
+          precise,
+        );
+      }),
+      { seed, numRuns: 200 },
+    );
+  }, 120_000);
+
+it("reaches the step shapes it checks", () => {
+  reach.assertReached();
+});
+
+/**
+ * A step that fills the live memtable's last chunk and opens the next (#70 round 17 gate, P2):
+ * `Memtable.append` splits it there, so the old chunk's arenas take only the rows that fit them and
+ * reach their peak first, then hold their final size while the new chunk's arenas grow. Its exact
+ * charge prices that order: the old arenas' growth to their peak, or their final growth beside the
+ * new arenas' peak, whichever is larger (`stepCharge`); not the step's every row in each chunk
+ * (the gate's 505×), and not the two peaks summed (the gate's candidate, up to the new arena more).
+ *
+ * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists; and the
+ * memory page (docs/engine/memory.mdx "Opening after a crash"): a step is sized exactly but for its
+ * named parts sized at their peaks. Here the step has one of those parts only (one varlen column,
+ * INT columns, no index: no key batch, key delta, entries or widening arrays): each column's list
+ * of NULLs, 256 B in each of the two chunks, charged even when no NULL arrives (up to 65 columns:
+ * 33,280 B). So its exact charge is at least what it allocates at its peak, measured on the real
+ * `Memtable.append`, and at most that plus the fixed arrays' slack of 64 KiB.
+ */
+const crossingReach = createReach("replay crossing arenas", REPLAY_CROSSING_ARENA_REACH);
+const crossings = fc.record({
+  // INT columns beside the text one: a few, or enough that the new chunk's fixed arrays (8 KiB
+  // each) pass the law's 64 KiB (#70 round 18 gate: summed beside the old arenas' peak, 8 MiB
+  // over at 1,020 columns).
+  ints: fc.oneof(fc.integer({ min: 0, max: 2 }), fc.integer({ min: 8, max: 64 })),
+  filled: fc.integer({ min: 1, max: 2047 }),
+  filledLength: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
+  // The rows past the old chunk: 1 to `filled` (a step takes at most 2,048 rows).
+  past: fc.integer({ min: 1, max: 2047 }),
+  from: fc.integer({ min: 0, max: 8 }),
+  length: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
+  spread: fc.integer({ min: 0, max: 512 }),
+  nulls: fc.boolean(),
+});
+
+for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13]))
+  it(`a step that crosses into a new chunk is charged its arenas in order (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(crossings, (c) => {
+        crossingReach.beginHistory();
+        const kinds: Kind[] = ["text", ...Array.from({ length: c.ints }, () => "int" as const)];
+        const columns = kinds.map(
+          (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
+        );
+        const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+        const counter = counting();
+        const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
+        const lengthsOf = (length: number, rows: number) =>
+          Array.from({ length: rows }, (_, k) => length + ((k * 7919) % (c.spread + 1)));
+        const fixed = { wide: false, tier: "safe" as const, specials: false };
+        memtable.append(
+          kinds.map((kind) =>
+            vectorOf(
+              kind,
+              c.filled,
+              { ...fixed, lengths: lengthsOf(c.filledLength, c.filled) },
+              false,
+              10_000,
+            ),
+          ),
+          null,
+          0,
+          c.filled,
+        );
+        const count = 2048 - c.filled + Math.min(c.past, c.filled);
+        const lengths = lengthsOf(c.length, c.from + count);
+        const input = kinds.map((kind) =>
+          vectorOf(kind, c.from + count, { ...fixed, lengths }, c.nulls, 0),
+        );
+        const t: StepTable = {
+          def,
+          invalid: () => false,
+          live: () => memtable,
+          memtableRows: undefined,
+          replay: true,
+          key: (vectors, columnId) => need(vectors[columnId]),
+        };
+        const plan = { rows: null, from: c.from, count };
+        // The live memtable takes the step only as the engine admits it (a full one is replaced).
+        if (!takesRows(t, memtable, count)) return;
+        expect(liveStepBound({ ...t, bound: true }, input, plan), "not into the live chunks").toBe(
+          null,
+        );
+        const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+        const old = need(memtable.chunks[0]?.at(-1));
+        const before = old.arena?.length ?? 0;
+        const start = counter.held();
+        counter.mark();
+        memtable.append(input, null, c.from, count);
+        const used = counter.peakFrom(start);
+        const opened = need(memtable.chunks[0]?.at(-1));
+        expect(opened, "the step opened a new chunk").not.toBe(old);
+        crossingReach.reach("crosses into a new chunk");
+        const grew = (old.arena?.length ?? 0) > before;
+        const fresh = (opened.arena?.length ?? 0) >= 64 * 1024;
+        if (grew) crossingReach.reach("old arena resizes");
+        if (fresh) crossingReach.reach("new arena past 64 KiB");
+        if (grew && fresh) crossingReach.reach("both arenas grow");
+        if (c.nulls) crossingReach.reach("NULL input");
+        if (c.ints > 0) crossingReach.reach("INT columns beside the varlen one");
+        if (c.ints >= 8 && grew)
+          crossingReach.reach("a new chunk's INT arrays past 64 KiB beside a resize");
+        expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+        expect(
+          exact,
+          "its exact charge within 64 KiB of what it allocates at its peak",
+        ).toBeLessThanOrEqual(used + 64 * 1024);
+      }),
+      { seed, numRuns: 100 },
+    );
+  });
+
+it("reaches the crossing shapes it checks", () => {
+  crossingReach.assertReached();
+});
+
+/**
+ * The long row at the chunk boundary (#70 round 18 gate, P3-1): 2,000 rows of 10 bytes in the
+ * live memtable, then a step with one 1 MiB row. Row 47 fills the chunk: the step ends there (it
+ * lands in the live chunk) or two rows more open the next chunk. Row 48 is the next chunk's first.
+ * The old chunk's arena is priced for the rows that fit it (`arenaGrowth`'s `room`), and a new
+ * chunk's from the rows after them (`openingParts`' `skip`), the long one included in each: one
+ * row off either way, the step is charged a few KB for the 2 MiB arena it grows. Law: memtable
+ * rule 2 (write/memtable.ts): every buffer is charged before it exists.
+ */
+it.each([
+  [48, 47, false],
+  [48, 47, true],
+  [50, 47, false],
+  [50, 47, true],
+  [50, 48, false],
+  [50, 48, true],
+] as const)(
+  "charges a long row at the chunk boundary (a step of %i rows, row %i long, NULLs %s)",
+  (count, long, nulls) => {
+    const columns = [{ ...column("v", TEXT), id: 0 } as unknown as ColumnDef];
+    const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+    const counter = counting();
+    const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
+    memtable.append(
+      [texts(Array.from({ length: 2000 }, (_, k) => String(k).padEnd(10, "x")))],
+      null,
+      0,
+      2000,
+    );
+    const input = [
+      texts(
+        Array.from({ length: count }, (_, k) =>
+          k === long
+            ? "y".repeat(2 ** 20)
+            : nulls && k % 5 === 3
+              ? null
+              : String(k).padEnd(10, "x"),
+        ),
+      ),
+    ];
+    const t: StepTable = {
+      def,
+      invalid: () => false,
+      live: () => memtable,
+      memtableRows: undefined,
+      replay: true,
+      key: (vectors, columnId) => need(vectors[columnId]),
+    };
+    const plan = { rows: null, from: 0, count };
+    const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+    const precise = liveStepBound({ ...t, bound: true }, input, plan);
+    const start = counter.held();
+    counter.mark();
+    memtable.append(input, null, 0, count);
+    const used = counter.peakFrom(start);
+    expect(used, "the arena grows for the long row").toBeGreaterThanOrEqual(2 ** 21);
+    expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+    // And no more than 64 KiB past it: one row too many priced into the old chunk charges the
+    // long row's arena twice (#70 round 19 gate: 4,174,876 B for 2,105,604 B used).
+    expect(exact, "its exact charge within 64 KiB of its peak").toBeLessThanOrEqual(
+      used + 64 * 1024,
+    );
+    if (count === 48) {
+      expect(memtable.chunks[0]?.length, "the step stays in the live chunk").toBe(1);
+      expect(used, "within its precise bound").toBeLessThanOrEqual(need(precise));
+    } else expect(memtable.chunks[0]?.length, "the step opens the next chunk").toBe(2);
+  },
+);

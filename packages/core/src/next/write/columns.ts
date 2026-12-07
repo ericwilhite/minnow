@@ -171,8 +171,8 @@ export class ColumnChunk {
     const n = MEMORY_CHUNK_ROWS;
     let bytes = this.validity === null ? n / 8 : 0;
     if (this.safe !== null && this.big === null) bytes += n * 8;
-    if (this.layout === "decimal" && this.limbs === null)
-      bytes += n * 16 + (this.specials === null ? n : 0);
+    if (this.layout === "decimal")
+      bytes += (this.limbs === null ? n * 16 : 0) + (this.specials === null ? n : 0);
     return bytes;
   }
 
@@ -242,6 +242,20 @@ export class ColumnChunk {
    * the slots before it appended (`Memtable.append` takes them back).
    */
   append(vector: Vector, rows: Uint16Array | null, from: number, to: number): void {
+    if (
+      rows === null &&
+      this.layout === "varlen" &&
+      this.validity === null &&
+      vector.form === "flat" &&
+      vector.validity === null &&
+      vector.data.layout === "varlen" &&
+      from < to &&
+      to <= vector.length &&
+      this.length + (to - from) <= MEMORY_CHUNK_ROWS
+    ) {
+      this.#appendDenseBytes(vector.data.bytes, vector.data.offsets, from, to);
+      return;
+    }
     const slot = this.#slot;
     try {
       for (let k = from; k < to; k++) {
@@ -400,10 +414,29 @@ export class ColumnChunk {
     setInt128(need(this.limbs), at, value);
   }
 
-  #putBytes(at: number, source: Uint8Array, start: number, end: number): void {
-    this.#pageBoundsValid = false;
+  /**
+   * Appends non-null values `from … to` of a flat byte vector in one copy (#70 round 10 review:
+   * wide rows copied value by value). The arena grows, charged, before anything changes, so a
+   * refusal appends nothing.
+   */
+  #appendDenseBytes(bytes: Uint8Array, source: Int32Array, from: number, to: number): void {
+    const at = this.length;
     const offsets = need(this.offsets);
-    const used = offsets[at] ?? 0;
+    const start = source[from] ?? 0;
+    const base = (offsets[at] ?? 0) - start;
+    this.#copyBytes(offsets[at] ?? 0, bytes, start, source[to] ?? 0);
+    for (let j = from + 1; j <= to; j++) offsets[at + j - from] = base + (source[j] ?? 0);
+    this.length = at + (to - from);
+  }
+
+  #putBytes(at: number, source: Uint8Array, start: number, end: number): void {
+    const offsets = need(this.offsets);
+    offsets[at + 1] = this.#copyBytes(offsets[at] ?? 0, source, start, end);
+  }
+
+  /** Copies `source[start … end)` to the arena at `used`, growing it; returns the new end. */
+  #copyBytes(used: number, source: Uint8Array, start: number, end: number): number {
+    this.#pageBoundsValid = false;
     const total = used + (end - start);
     let arena = need(this.arena);
     if (total > arena.length) {
@@ -420,7 +453,7 @@ export class ColumnChunk {
       this.arena = grown;
     }
     copyRange(arena, used, source, start, end);
-    offsets[at + 1] = total;
+    return total;
   }
 
   /** Drops slots from `length` on (rows no reader can see). */
@@ -551,7 +584,7 @@ export function newChunkBytes(type: PhysicalType): number {
 }
 
 /** Bytes a fresh chunk of `layout` allocates (charged before its arrays exist). */
-function initialBytes(layout: ReturnType<typeof layoutOf>, type: PhysicalType): number {
+export function initialBytes(layout: ReturnType<typeof layoutOf>, type: PhysicalType): number {
   const n = MEMORY_CHUNK_ROWS;
   switch (layout) {
     case "bool":

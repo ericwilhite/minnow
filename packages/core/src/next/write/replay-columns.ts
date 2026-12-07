@@ -3,25 +3,43 @@ import type { CatalogView, ColumnDef, TableDef } from "../access/catalog.js";
 import { LogCorruptionError } from "../format/log-frame.js";
 import { charged, need, type Charge } from "./bytes.js";
 
-export interface ReplayColumnMapping {
+export interface ReplayColumnMapping<S = unknown> {
   readonly definition: TableDef;
   readonly sourceIds: Float64Array;
   readonly sourcePositions: Int32Array;
   readonly indexPositions: Int32Array;
+  /** The caller's per-version step descriptors (write/engine.ts `#replayStepTables`), or null
+   * until it builds them. Charged with the entry (`stepBytes`) and dropped with it, so they live
+   * no longer than their charge: a catalog change, pressure or close (#70 round 16 review, P2). */
+  steps: S | null;
 }
-interface Entry extends ReplayColumnMapping {
+interface Entry<S> extends ReplayColumnMapping<S> {
   readonly bytes: number;
   readonly sortedIds: Float64Array;
   readonly seen: Uint32Array;
 }
-interface TableMappings {
+interface TableMappings<S> {
   readonly definition: TableDef;
   readonly columns: Map<number, number>;
-  readonly versions: Map<number, Entry>;
+  readonly versions: Map<number, Entry<S>>;
   bytes: number;
 }
 
 const BASE = 256;
+
+/**
+ * Most a version's step descriptors hold (write/engine.ts `#replayStepTables`): the column
+ * positions map and the invalid-index set, five step tables with their closures and the table
+ * copy they share, and the coarse table's arrays (write/step-charge.ts `coarseTable`). V8 (Node 26)
+ * retains about 2.3 KiB of objects for a one-column table and 30 bytes a column more
+ * (testing/replay-marks-heap.test.ts; #70 round 17 gate, P3-2: a 2,048-byte base left one to four
+ * columns up to 300 bytes short).
+ */
+export function stepBytes(def: TableDef): number {
+  let keyColumns = 0;
+  for (const index of def.indexes) keyColumns += index.columnIds.length;
+  return 3072 + 72 * def.columns.length + 96 * def.indexes.length + 4 * keyColumns;
+}
 
 function sortedIndex(ids: Float64Array, id: number): number {
   let lo = 0,
@@ -38,8 +56,8 @@ function sortedIndex(ids: Float64Array, id: number): number {
  * Arrays and map capacities are reserved before construction. Under pressure discard
  * inactive mappings before retrying; the caller then uses its cancellable metadata policy.
  * A memtable must copy any non-catalog column array before the cache can be invalidated. */
-export class ReplayColumnMappings {
-  readonly #tables: Map<number, TableMappings>;
+export class ReplayColumnMappings<S = unknown> {
+  readonly #tables: Map<number, TableMappings<S>>;
   #bytes: number;
   #closed = false;
   builds = 0;
@@ -56,7 +74,7 @@ export class ReplayColumnMappings {
     return this.#bytes;
   }
 
-  get(def: TableDef, schemaVersion: number, ids?: readonly number[]): ReplayColumnMapping {
+  get(def: TableDef, schemaVersion: number, ids?: readonly number[]): ReplayColumnMapping<S> {
     if (this.#closed) throw new TypeError("Replay column mappings are closed");
     for (let retry = 0; ; retry++) {
       let table = this.#tables.get(def.id);
@@ -97,7 +115,7 @@ export class ReplayColumnMappings {
       }
       // Headers, hash-table capacity, source IDs, physical/index positions, and column refs.
       const tableBytes = table === undefined ? 256 + def.columns.length * 64 : 0;
-      const entryBytes = 768 + count * 32 + def.columns.length * 8;
+      const entryBytes = 768 + count * 32 + def.columns.length * 8 + stepBytes(def);
       const bytes = tableBytes + entryBytes;
       try {
         charged(this.charge, bytes);
@@ -131,7 +149,7 @@ export class ReplayColumnMappings {
         const aligned =
           columns.length === def.columns.length &&
           columns.every((column, c) => column === def.columns[c]);
-        const entry: Entry = {
+        const entry: Entry<S> = {
           definition: { ...def, schemaVersion, columns: aligned ? def.columns : columns },
           sourceIds,
           sourcePositions,
@@ -139,6 +157,7 @@ export class ReplayColumnMappings {
           sortedIds: sourceIds.slice().sort(),
           seen: new Uint32Array(Math.ceil(count / 32)),
           bytes: entryBytes,
+          steps: null,
         };
         table.versions.set(schemaVersion, entry);
         table.bytes += entryBytes;
@@ -159,7 +178,7 @@ export class ReplayColumnMappings {
     for (const [id, table] of this.#tables)
       if (catalog.table(id) !== table.definition) this.#invalidate(id, table);
   }
-  #invalidate(id: number, table: TableMappings): void {
+  #invalidate(id: number, table: TableMappings<S>): void {
     this.#tables.delete(id);
     this.#bytes -= table.bytes;
     this.charge.free(table.bytes);

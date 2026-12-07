@@ -102,6 +102,8 @@ export const DURABLE_LONG_KEY_REACH = [
   "same manifest reader refusal",
   "WAL-only invalidation",
   "replayed invalidation",
+  // #70 round 17 gate, P3-2.
+  "valid index replayed behind an invalidated one",
   "memory",
   "sim",
   "13107-unit boundary",
@@ -14873,4 +14875,192 @@ export const NEXT_ESCAPE_STRING_REACH = [
   "in a view body",
   "in a trigger body",
   "a U& string with UESCAPE ending a trigger body, accepted",
+] as const;
+
+/** next/write/mark-table.test.ts (#70 round 12 review: deletion marks in explicitly sized tables). */
+export const MARK_TABLE_REACH = [
+  "a mark restamped",
+  "a resize refused",
+  "a quoted batch",
+  // #70 round 13 review (P2): a batch beside the tombstones of a partial prune.
+  "a quoted batch after a partial prune",
+  "a prune",
+  "emptied",
+  "a table of 1,024 slots or more",
+] as const;
+
+/** next/write/ordered-entries.test.ts (#70 round 9 review: leaves in shared slabs). */
+export const ORDERED_SLABS_REACH = [
+  "leaves in slabs",
+  "more than one slab",
+  "a split",
+  "a slab freed",
+  "a freed slab's place reused",
+  // #70 round 10 review: a refused slab leaves the order valid, and the add succeeds after.
+  "a refused slab retried",
+  // #70 round 11 review, P3: each kind of allocation refused alone (the slab's credit came from
+  // any refusal); the list after a granted slab, which gives the slab back.
+  "a refused leaf list retried",
+  "a refused directory retried",
+] as const;
+
+/** write/live-refusal-retry.test.ts (#70 round 10 review: a refused slab poisoned the next INSERT). */
+export const LIVE_REFUSAL_RETRY_REACH = [
+  "committed",
+  "an ordered leaf refused",
+  "past the cap",
+  "every table written after a refusal",
+] as const;
+
+/** next/testing/replay-admission.test-support.ts: crash tails replayed through the native open, each
+ * seed's reach counted over its drawn histories alone (pinned examples assert none). */
+export const REPLAY_ADMISSION_REACH = [
+  "multi-row tail",
+  "large value tail",
+  // #70 round 11 review (P1): several wide values in one multi-row step.
+  "large values in one step tail",
+  "multi-step commit tail",
+  "delete-only tail",
+  "index backfill tail",
+  "staged rollback gap tail",
+  "huge value tail",
+  "row after a full memtable",
+  "replay waited",
+  "opened beside a temporary holder",
+  "opened beside a queued admission",
+  "refused 53200",
+  "refusal is a lower bound",
+  "cancelled mid-wait",
+  "crashed mid-wait",
+  "every committed row after",
+  "the admitted owner reads every committed row",
+  "opened at the exact fit",
+  "refusal within the exact peak",
+  // #70 round 4: an index build composed with later rows, its backfill filling an empty memtable
+  // past its byte limit before the rows land in it, and every replay step held to its charge.
+  "index build then rows tail",
+  "every step within its charge",
+  // #70 round 5: index tails over duplicate and identical values, a backfill of wide rows (its
+  // reads refused by the chunk reader), a committed staged transaction, composite narrow keys
+  // with duplicates and NULLs, and the row account allocating nothing outside a step.
+  "duplicate index values",
+  "identical index values",
+  "wide rows index backfill",
+  "staged commit tail",
+  "composite narrow keys",
+  "duplicate keys",
+  "null keys",
+  // #70 round 9: text keys with 0x00 bytes, escaped by the key encoding.
+  "keys with 0x00 bytes",
+  "refused read retried",
+  // #70 round 6: tails with ALTER and index builds on the new columns, and deletes of rows that
+  // share wide index keys.
+  "alter tail",
+  "shared-key deletes tail",
+  // #70 round 7: the allocation oracle (every byte admitted, steps charged 0 and read attempts
+  // included).
+  "nothing unadmitted",
+  "a step charged 0",
+  "a read attempt",
+  "opened at the exact fit beside a queued admission",
+  "one-row groups index backfill",
+  "small groups index backfill",
+  "index backfill past the row floor",
+  "stored deletions under a tail index",
+  // #70 round 8: a holder that leaves on a timer, and the kitchen-sink tail.
+  "a timed holder left while the open ran",
+  "opened beside a timed holder",
+  "kitchen tail",
+  "heap within the governor's holdings",
+  "an index build's heap independent of its groups",
+  "heap sampled near the end",
+  "a step charged its bound",
+  "a step charged exactly",
+  // #70 round 9 review: an index build over a wide table's rows in memory, and the heap sampled
+  // inside read attempts.
+  "index over a wide memtable",
+  "one of 32 columns indexed",
+  "heap sampled inside reads",
+  // #70 round 10 review: one DELETE commit over one to eight indexes, sampled at decode.
+  "delete × index count tail",
+  // #70 round 11 review (P1): durable rows deleted with no index (only the marks grow).
+  "delete with no index tail",
+  "a heap sample at a decoder's return",
+  // #70 round 12 review (P1): deletion marks replayed into memtables and partly deleted durable
+  // groups, each table just past a growth point; a nullable text step at an arena growth point.
+  "memtable deletes tail",
+  "memtables deleted just past half",
+  "partly deleted durable groups tail",
+  "groups deleted just past half",
+  "mixed-validity text tail",
+  "NULL before a value past an arena growth point",
+  // #70 round 13 review (P1a, P1b): a multipart transaction cut inside by a power loss, or whole;
+  // BIGINT columns stored safe, widened or with NULLs, their count apart from the rows.
+  "torn multipart tail",
+  "torn past half its frames",
+  "torn prefix past half its smallest cap",
+  "whole multipart transaction tail",
+  "torn tail opens where its committed state opens",
+  "safe bigint columns tail",
+  "widened bigint columns tail",
+  "nullable bigint columns tail",
+  "a thousand bigint columns",
+  "safe numeric columns tail",
+  "nullable numeric columns tail",
+  "numeric coefficients past 2^53",
+  "numeric coefficients in 128-bit limbs",
+  "a numeric special after a widened coefficient",
+  "interval columns tail",
+  "widened interval columns tail",
+] as const;
+
+/** #70 round 16: the replay step shapes the coarse bound (write/step-charge.ts `coarseLiveBound`)
+ * is checked over (write/step-charge-coarse.test.ts). */
+export const REPLAY_COARSE_BOUND_REACH = [
+  "coarse priced",
+  "coarse not priced",
+  "not into live chunks",
+  "arena grows",
+  "key delta resizes",
+  "int64 widening input",
+  "null input",
+  "several indexes",
+  "varlen key",
+  "value past 64 KiB",
+  // #70 round 16 review: decimal tiers and specials, intervals, index IDs past 32 bits, the
+  // step's real key entries, and a step that crosses into a new chunk.
+  "numeric coefficients past 2^53 input",
+  "numeric limbs input",
+  "numeric special input",
+  "numeric special after limbs",
+  "interval input",
+  "index id past 2^31",
+  "key entries added",
+  "crosses into a new chunk",
+  "first NULL in the old chunk while crossing",
+  // #70 round 17 gate, P3-2.
+  "first index invalid, a later one valid",
+] as const;
+
+/** #70 round 17 gate, P2: a replayed step that fills a chunk and opens the next
+ * (next/write/step-charge-coarse.test.ts, "a step that crosses into a new chunk"). */
+export const REPLAY_CROSSING_ARENA_REACH = [
+  "crosses into a new chunk",
+  "old arena resizes",
+  "new arena past 64 KiB",
+  "both arenas grow",
+  "NULL input",
+  "INT columns beside the varlen one",
+  // #70 round 18 gate.
+  "a new chunk's INT arrays past 64 KiB beside a resize",
+] as const;
+
+/** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against
+ * precise (testing/replay-coarse-schedule.test.ts). */
+export const REPLAY_COARSE_SCHEDULE_REACH = [
+  "coarse step",
+  "precise step",
+  "admission queued during replay",
+  "admission served during replay",
+  "replay waited",
 ] as const;

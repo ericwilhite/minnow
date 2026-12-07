@@ -86,9 +86,13 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
     await reader.load(pages.map((_, page) => page));
     expect(refs.every((ref) => space.parsed?.(ref) != null)).toBe(true);
     // The reader holds its pages (leases: blob bytes) and its parsed directory; the cache, the
-    // descriptors.
+    // descriptors and the entries' headers (#70 round 9 review: kept while pinned).
     expect(memory.used + budget.used - before).toBe(
-      stored + descriptors + directoryCharge(reader.directory) + DECODE_MEMO_BYTES,
+      stored +
+        pages.length * ENTRY_OVERHEAD +
+        descriptors +
+        directoryCharge(reader.directory) +
+        DECODE_MEMO_BYTES,
     );
     reader.close();
     // Cached: the blobs and their descriptors.
@@ -96,10 +100,10 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
     expect(cached + budget.used - before).toBe(
       stored + pages.length * ENTRY_OVERHEAD + descriptors,
     );
-    // A lease moves the blob bytes (and overhead) to the budget; the descriptors stay charged.
+    // A lease moves the blob bytes to the budget; the headers and descriptors stay charged.
     const lease = await space.read(refs, { budget });
     expect(budget.used).toBe(stored);
-    expect(cached - memory.used).toBe(stored + pages.length * ENTRY_OVERHEAD);
+    expect(cached - memory.used).toBe(stored);
     expect(refs.every((ref) => space.parsed?.(ref) != null)).toBe(true);
     lease.release();
     expect(memory.used).toBe(cached);
@@ -119,12 +123,13 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
     const other = await ChunkReader.open(space, chunk, { budget });
     await other.load(pages.map((_, page) => page));
     expect(refs.every((ref) => space.parsed?.(ref) != null)).toBe(true);
-    expect(memory.used - base).toBe(descriptors); // once, though four holders hold each blob
+    // Once, though four holders hold each blob; with each entry's header.
+    expect(memory.used - base).toBe(pages.length * ENTRY_OVERHEAD + descriptors);
     expect(budget.used).toBeGreaterThanOrEqual(4 * stored); // two leases, two readers' peeks
     reader.close();
     other.close();
     first.release();
-    expect(memory.used - base).toBe(descriptors); // still pinned by `second`
+    expect(memory.used - base).toBe(pages.length * ENTRY_OVERHEAD + descriptors); // pinned by `second`
     second.release();
     expect(memory.used - base).toBe(stored + pages.length * ENTRY_OVERHEAD + descriptors);
     expect(budget.used).toBe(0);
@@ -148,8 +153,8 @@ describe("review B2-p2e #1: descriptors are charged continuously, pinned or not"
     const { space, budget, chunk, pages, refs } = await table(memory);
     const base = memory.used;
     const reader = await ChunkReader.open(space, chunk, { budget });
-    await reader.load(pages.map((_, page) => page)); // pinned; descriptors charged
-    expect(memory.used - base).toBe(pages.length * PAGE_DESCRIPTOR_BYTES);
+    await reader.load(pages.map((_, page) => page)); // pinned; headers and descriptors charged
+    expect(memory.used - base).toBe(pages.length * (ENTRY_OVERHEAD + PAGE_DESCRIPTOR_BYTES));
     memory.limit = memory.used; // the blobs cannot come back into the cache
     reader.close();
     expect(refs.some((ref) => space.parsed?.(ref) != null)).toBe(false);

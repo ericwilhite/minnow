@@ -297,8 +297,9 @@ export interface GroupSegment extends SegmentBase {
   readonly group: GroupRef;
   /** True for rows of the open transaction written as a group (visible to it alone). */
   readonly staged: boolean;
-  /** The group root (decoded once, cached, checksum verified when read). */
-  root(): MaybePromise<GroupRoot>;
+  /** The group root (decoded once, cached, checksum verified when read), its first read charged
+   * to `budget` when given (a replay read's: write/engine.ts `#replayRead`). */
+  root(budget?: ByteBudget): MaybePromise<GroupRoot>;
   /** End this scan step's metadata borrow after its chunk readers close. */
   releaseRoot?(): void;
   /**

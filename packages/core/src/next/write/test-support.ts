@@ -16,9 +16,10 @@ import type {
 import { Governor, type MemoryGovernor, type Grant } from "../memory/governor.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
 import type { PhysicalType } from "../types.js";
+import { int128At } from "../vector/int128.js";
 import { int64At } from "../vector/int64.js";
 import { allocateSelection } from "../vector/validity.js";
-import { allocateFlat, type Batch, type FlatVector } from "../vector/vector.js";
+import { allocateFlat, DecimalSpecial, type Batch, type FlatVector } from "../vector/vector.js";
 import { decodeUtf8, VarlenBuilder } from "../vector/varlen.js";
 import { MEMORY_CHUNK_ROWS } from "./columns.js";
 import { WritePathImpl, type EngineInput } from "./engine.js";
@@ -171,6 +172,8 @@ export class Harness {
   ownerHoldings: (() => number) | null = null;
   /** Called with the extent space before the write path opens over it (tests instrument reads). */
   onSpace: ((space: ExtentSpace) => void) | null = null;
+  /** The next open's signal (`EngineInput.options.signal`): cancels an open that waits. */
+  signal: AbortSignal | undefined = undefined;
   /** Wall time of the last open's two phases: the extent space (its walk), then the write path. */
   lastOpen = { spaceMs: 0, pathMs: 0 };
 
@@ -217,7 +220,10 @@ export class Harness {
         session,
         space: this.space,
         governor: this.governor,
-        options: { durability: this.durability },
+        options: {
+          durability: this.durability,
+          ...(this.signal === undefined ? {} : { signal: this.signal }),
+        },
         ...(this.extentDeltas === null ? {} : { extentDeltas: this.extentDeltas }),
         ...(this.ownerHoldings === null ? {} : { ownerHoldings: this.ownerHoldings }),
         tuning: {
@@ -248,11 +254,18 @@ export class Harness {
 
   /** Abandons the write path without closing it (no final header), then opens again. */
   async crash(): Promise<WritePathImpl> {
+    await this.abandon();
+    return this.open();
+  }
+
+  /** Abandons the write path as a crashed process does (no final header), leaving the store for
+   * any next opener (this harness, or `openNativeOwner` over `backend`). */
+  async abandon(): Promise<void> {
     await this.path.flush();
     WritePathImpl.abandonForCrash(this.path);
     await this.#release?.();
+    this.#release = null;
     if (this.backend instanceof SimBackend) this.backend.restart();
-    return this.open();
   }
 
   async close(): Promise<void> {
@@ -361,24 +374,52 @@ function valueAt(vector: FlatVector, row: number): Value {
     }
     case "varlen":
       return decodeUtf8(data, row);
+    case "decimal": {
+      // A coefficient at the vector's scale, unscaled; a special by name.
+      const special = data.specials?.[row] ?? DecimalSpecial.finite;
+      if (special !== DecimalSpecial.finite)
+        return special === DecimalSpecial.nan
+          ? "NaN"
+          : special === DecimalSpecial.positiveInfinity
+            ? "Infinity"
+            : "-Infinity";
+      const c = data.coefficients;
+      const value =
+        c.repr === "int128"
+          ? int128At(c.limbs, row)
+          : c.repr === "wide"
+            ? (c.values[row] ?? 0n)
+            : int64At(c, row);
+      return value >= -(2n ** 53n) && value <= 2n ** 53n ? Number(value) : value;
+    }
+    case "interval":
+      // months/days/micros
+      return `${String(data.months[row] ?? 0)}/${String(data.days[row] ?? 0)}/${String(int64At(data.micros, row))}`;
     default:
       throw new Error(`test reader: ${data.layout} is not supported`);
   }
 }
 
-/** Every live row of a table in a view, as value arrays in catalog order (segment order). */
-export async function rowsOf(view: Snapshot, tableId: number): Promise<Value[][]> {
-  return (await locatedRowsOf(view, tableId)).map((row) => row.values);
+/** Every live row of `tableId` in `view`: its first `width` columns (all by default; fewer when a
+ * table altered since its rows were stored has columns they lack). */
+export async function rowsOf(
+  view: Snapshot,
+  tableId: number,
+  width = Infinity,
+): Promise<Value[][]> {
+  return (await locatedRowsOf(view, tableId, width)).map((row) => row.values);
 }
 
-/** The live rows of `tableId`, each with its locator (segment × 65,536 + position). */
+/** The live rows of `tableId`, each with its locator (segment × 65,536 + position), as `rowsOf`. */
 export async function locatedRowsOf(
   view: Snapshot,
   tableId: number,
+  width = Infinity,
 ): Promise<Array<{ readonly locator: number; readonly values: Value[] }>> {
   const table: TableSnapshot = await view.table(tableId, {
     budget: { allocate: () => true, free: () => undefined },
   });
+  const columns = table.columns.slice(0, width);
   const out: Array<{ readonly locator: number; readonly values: Value[] }> = [];
   const live = allocateSelection(MEMORY_CHUNK_ROWS);
   for (const [segmentIndex, segment] of table.segments.entries()) {
@@ -388,7 +429,7 @@ export async function locatedRowsOf(
         const from = chunk * MEMORY_CHUNK_ROWS;
         const length = Math.min(MEMORY_CHUNK_ROWS, segment.rowCount - from);
         const vectors: FlatVector[] = [];
-        for (const def of table.columns) {
+        for (const def of columns) {
           const output = {
             flat: allocateFlat(def.type, MEMORY_CHUNK_ROWS),
             codes: new Int32Array(MEMORY_CHUNK_ROWS),
@@ -420,7 +461,7 @@ export async function locatedRowsOf(
     const { ChunkReader } = await import("../page/reader.js");
     await segment.root();
     const vectors: FlatVector[] = [];
-    for (const def of table.columns) {
+    for (const def of columns) {
       const chunk = segment.chunk(def.id);
       if (chunk === null) throw new Error("test reader: missing column");
       const reader = await ChunkReader.open(view.pages, chunk, {

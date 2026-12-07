@@ -7,7 +7,7 @@ import { taskClock, beginTask } from "../exec/pipeline.js";
 import { Governor } from "../memory/governor.js";
 import { MetadataBudget } from "./budget.js";
 import { need, type Charge } from "./bytes.js";
-import { KeyDelta } from "./key-hash.js";
+import { KEY_DELTA_OBJECT_BYTES, KeyDelta } from "./key-hash.js";
 
 const reach = createReach("native delta allocation ownership", WRITE_DELTA_ACCOUNTING_STATES);
 function ledger() {
@@ -91,21 +91,36 @@ it("pays the initial arrays before field constructors run", async () => {
   reach.beginHistory();
   const paid = ledger();
   let actual = 0,
+    arrays = 0,
     delta: KeyDelta | undefined;
   await nativeAllocations(
     () => {
       delta = new KeyDelta(paid.charge);
       expect(actual).toBeGreaterThan(0);
+      expect(arrays).toBe(12);
       expect(paid.bytes).toBe(actual);
       reach.reach("constructor precharge");
     },
     (_kind, bytes) => {
       actual += bytes;
+      arrays++;
       expect(paid.bytes, "precharge at initial native constructor").toBeGreaterThanOrEqual(actual);
     },
   );
   delta?.releaseCharge();
   delta?.releaseCharge();
+  expect(paid.bytes).toBe(0);
+});
+
+it("charges a delta's objects beside its arrays when asked (replay's staged memtables)", () => {
+  // #70 round 8: twelve arrays' headers and the delta, freed with the rest.
+  const paid = ledger();
+  const plain = ledger();
+  const delta = new KeyDelta(paid.charge, KEY_DELTA_OBJECT_BYTES);
+  const other = new KeyDelta(plain.charge);
+  expect(paid.bytes).toBe(plain.bytes + KEY_DELTA_OBJECT_BYTES);
+  delta.releaseCharge();
+  other.releaseCharge();
   expect(paid.bytes).toBe(0);
 });
 it.each([1, 6, 11, 12])("refunds a constructor failure at initial array %i", async (at) => {

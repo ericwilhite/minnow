@@ -342,6 +342,12 @@ export class ByteReader {
     return BigInt(text);
   }
 
+  /** Skips `count` bytes. */
+  skip(count: number): void {
+    this.#need(count);
+    this.offset += count;
+  }
+
   /** A view of `count` bytes (valid while `bytes` is). */
   raw(count: number): Uint8Array {
     this.#need(count);

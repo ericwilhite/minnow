@@ -826,6 +826,9 @@ for (const seed of seedsFor("next-write-stream-order-accounting", [0xb3cd]))
             expect(delta.entryCount).toBe(1);
           }
           delta.add(low, 0, width, 2, 1, false);
+          // One native array, paid first: the first leaf's slab, held alone with no leaf list of
+          // its own (#70 round 11 review, P2: the first slab, its list and the directory cost
+          // about 1 KB an order; round 9: leaves share slabs).
           expect(constructed).toBe(1);
           orderReach.reach("funded retry");
           expect(delta.entryCount).toBe(2);

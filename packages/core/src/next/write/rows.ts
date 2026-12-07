@@ -8,37 +8,153 @@
 import type { MaybePromise } from "../access/key-index.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { ChunkReader } from "../page/reader.js";
+import type { ByteBudget } from "../storage/extents.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
+import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 import { missingVector } from "./missing-value.js";
-import { allocateData } from "../vector/vector.js";
+import { allocateData, dataBytes } from "../vector/vector.js";
+import { OBJECT_OVERHEAD_BYTES } from "../memory-values.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import { ColumnChunk, MEMORY_CHUNK_ROWS } from "./columns.js";
 import { groupRootOf, type Memtable } from "./memtable.js";
 import type { TableSnapshotImpl } from "./view.js";
 
 const ONE = new Uint16Array(1);
 
-/** Rows `rowIds` (≤ MEMORY_CHUNK_ROWS) of `table`, every column in catalog order. */
+/** A row's share of a replay read's workspace: its segment entry (an object and a list slot), and
+ * its source (a list slot and an index). */
+const ROW_WORKSPACE_BYTES = OBJECT_OVERHEAD_BYTES + 32;
+
+/** One memtable chunk's or durable group's share: its list of column vectors, and each wanted
+ * column's view (a vector and its data descriptor). */
+function groupWorkspaceBytes(columns: number, wanted: number): number {
+  return 2 * OBJECT_OVERHEAD_BYTES + columns * 8 + wanted * 2 * OBJECT_OVERHEAD_BYTES;
+}
+
+/** The column vectors one memtable chunk or durable group supplies: a column the read does not
+ * want has no entry (#70 round 9 review: a placeholder vector for every unused column of every
+ * row, 9.9 MB for 512 rows of 32 columns). */
+type SourceVectors = ReadonlyArray<Vector | undefined>;
+
+/**
+ * Rows `rowIds` (≤ MEMORY_CHUNK_ROWS) of `table`, every column in catalog order. Durable pages are
+ * charged to `budget`, by default the table's. A replay read (`budget` capped at its admission)
+ * passes `shareDirectories` false: each attempt parses its chunk directories on its own budget, so
+ * a refused attempt leaves none in the owner's cache and its retry needs the same.
+ */
 export function readRows(
   table: TableSnapshotImpl,
   rowIds: readonly number[],
+  budget: ByteBudget = table.snapshot.shared.budget,
+  shareDirectories = true,
 ): MaybePromise<FlatVector[]> {
+  return readColumns(table, rowIds, budget, shareDirectories, null) as MaybePromise<FlatVector[]>;
+}
+
+/**
+ * Rows `rowIds` of `table` as `readRows` reads them for replay, but only the columns in `read`
+ * (an index build's key columns): every other column is its missing value, a constant, so no
+ * page of it is read and nothing of it is copied (#70 round 8: an index build read every
+ * column). Vectors stay in catalog order.
+ */
+export function readIndexedRows(
+  table: TableSnapshotImpl,
+  rowIds: readonly number[],
+  budget: ByteBudget,
+  read: ReadonlySet<number>,
+): MaybePromise<{ readonly vectors: Vector[]; readonly charged: number }> {
+  // Replay charges what it gathers (#70 round 8: an index build's vectors were uncharged, 8 MiB
+  // a chunk of 4 KiB keys): each group's gathered vectors while they are assembled, then the
+  // assembled chunk, which stays charged to `budget` until the caller frees `charged`.
+  const charges = { gathered: 0, assembled: 0 };
+  const done = (vectors: Vector[]) => ({ vectors, charged: charges.assembled });
+  const got = readColumns(table, rowIds, budget, false, read, charges);
+  return got instanceof Promise ? got.then(done) : done(got);
+}
+
+function readColumns(
+  table: TableSnapshotImpl,
+  rowIds: readonly number[],
+  budget: ByteBudget,
+  shareDirectories: boolean,
+  read: ReadonlySet<number> | null,
+  /** When set, the vectors gathered and assembled are charged to `budget` (replay). */
+  charges: { gathered: number; assembled: number } | null = null,
+): MaybePromise<Vector[]> {
   if (rowIds.length > MEMORY_CHUNK_ROWS) throw new RangeError("readRows reads one chunk of rows");
   const columns = table.columns;
-  const out = columns.map((column) => new ColumnChunk(column.type));
+  const wanted = (columnId: number) => read === null || read.has(columnId);
+  // Replay charges the assembled chunks' real arrays to `budget` before each is allocated (their
+  // full capacity and every arena growth: #70 round 8 review, a one-integer key held 8,192 bytes
+  // against 260 charged). A refusal is the read's own (`ReadDeniedError`): its retry is admitted
+  // more.
+  const assembledCharge: Charge | undefined =
+    charges === null
+      ? undefined
+      : {
+          allocate: (bytes) => {
+            if (!budget.allocate(bytes)) return false;
+            charges.assembled += bytes;
+            return true;
+          },
+          free: (bytes) => {
+            budget.free(bytes);
+            charges.assembled -= bytes;
+          },
+        };
+  const chunks = (): Array<ColumnChunk | null> =>
+    columns.map((column) =>
+      wanted(column.id) ? new ColumnChunk(column.type, assembledCharge) : null,
+    );
+  // Replay funds the read's workspace before building it (#70 round 9 review: it grew 9.9 MB
+  // before the read's first charge): first each row's share, then each chunk's or group's.
+  let workspace = 0;
+  const fund = (bytes: number): void => {
+    if (charges === null) return;
+    if (!budget.allocate(bytes)) {
+      budget.free(workspace);
+      workspace = 0;
+      throw new ReadDeniedError(bytes);
+    }
+    workspace += bytes;
+  };
+  const unfund = (): void => {
+    if (workspace === 0) return;
+    budget.free(workspace);
+    workspace = 0;
+  };
+  fund(rowIds.length * ROW_WORKSPACE_BYTES);
   // Group the rows by segment, keeping their output slots.
   const bySegment = new Map<number, Array<{ slot: number; position: number }>>();
+  const groups = new Set<number>();
+  // (A row id that names no row gives back the rows' share.)
+  const located = (rowId: number): number => {
+    try {
+      return table.locator(rowId);
+    } catch (error) {
+      unfund();
+      throw error;
+    }
+  };
   rowIds.forEach((rowId, slot) => {
-    const locator = table.locator(rowId);
+    const locator = located(rowId);
     const segment = Math.floor(locator / 65_536);
     let list = bySegment.get(segment);
     if (list === undefined) {
       list = [];
       bySegment.set(segment, list);
     }
-    list.push({ slot, position: locator % 65_536 });
+    const position = locator % 65_536;
+    list.push({ slot, position });
+    groups.add(segment * 64 + Math.floor(position / MEMORY_CHUNK_ROWS));
   });
+  fund(
+    groups.size *
+      groupWorkspaceBytes(columns.length, columns.filter((column) => wanted(column.id)).length),
+  );
   // Each output column is filled slot by slot in request order: stage per-slot sources first.
-  const sources = new Array<{ vectors: Vector[]; index: number } | undefined>(rowIds.length);
+  const sources = new Array<SourceVectors | undefined>(rowIds.length);
+  const sourceIndex = new Int32Array(rowIds.length);
   const pending: Array<Promise<void>> = [];
   const borrowed = new Map<Memtable, Set<number>>();
   const release = (): void => {
@@ -53,71 +169,224 @@ export function readRows(
         const memtable = (segment as unknown as { memtable: import("./memtable.js").Memtable })
           .memtable;
         if (memtable.published === null) {
+          // One list of views per chunk, shared by its rows: only the wanted columns' (an index
+          // build's keys: #70 round 8 review, 96 unsolicited views over 32 rows of four
+          // columns); the rest are never read and have no entry.
+          const views = new Map<number, SourceVectors>();
           for (const { slot, position } of rows) {
             const chunk = Math.floor(position / MEMORY_CHUNK_ROWS);
-            let chunks = borrowed.get(memtable);
-            if (chunks === undefined) borrowed.set(memtable, (chunks = new Set()));
-            if (!chunks.has(chunk)) {
-              memtable.borrow(chunk, -1);
-              chunks.add(chunk);
+            let vectors = views.get(chunk);
+            if (vectors === undefined) {
+              let chunks = borrowed.get(memtable);
+              if (chunks === undefined) borrowed.set(memtable, (chunks = new Set()));
+              if (!chunks.has(chunk)) {
+                memtable.borrow(chunk, -1);
+                chunks.add(chunk);
+              }
+              vectors = columns.map((column, position) => {
+                if (!wanted(column.id)) return undefined;
+                const c =
+                  memtable.schemaVersion === table.schemaVersion
+                    ? position
+                    : memtable.columns.findIndex((stored) => stored.id === column.id);
+                if (c < 0) return missingVector(column, MEMORY_CHUNK_ROWS);
+                const stored = memtable.chunks[c]?.[chunk];
+                if (stored === undefined) throw new RangeError("A memtable row is missing");
+                return stored.view();
+              });
+              views.set(chunk, vectors);
             }
-            const vectors = columns.map((column, position) => {
-              const c =
-                memtable.schemaVersion === table.schemaVersion
-                  ? position
-                  : memtable.columns.findIndex((stored) => stored.id === column.id);
-              if (c < 0) return missingVector(column, MEMORY_CHUNK_ROWS);
-              const stored = memtable.chunks[c]?.[chunk];
-              if (stored === undefined) throw new RangeError("A memtable row is missing");
-              return stored.view();
-            });
-            sources[slot] = { vectors, index: position % MEMORY_CHUNK_ROWS };
+            sources[slot] = vectors;
+            sourceIndex[slot] = position % MEMORY_CHUNK_ROWS;
           }
           continue;
         }
-        const root = groupRootOf(memtable.published.groupRoot);
+        const root = groupRootOf(memtable.published.groupRoot, budget);
         pending.push(
           root instanceof Promise
-            ? root.then((resolved) => readGroupRows(table, resolved, rows, sources))
-            : readGroupRows(table, root, rows, sources),
+            ? root.then((resolved) =>
+                readGroupRows(
+                  table,
+                  resolved,
+                  rows,
+                  sources,
+                  sourceIndex,
+                  budget,
+                  shareDirectories,
+                  wanted,
+                  charges,
+                ),
+              )
+            : readGroupRows(
+                table,
+                root,
+                rows,
+                sources,
+                sourceIndex,
+                budget,
+                shareDirectories,
+                wanted,
+                charges,
+              ),
         );
         continue;
       }
-      const root = segment.root();
+      const root = segment.root(budget);
       if (root instanceof Promise)
-        pending.push(root.then((resolved) => readGroupRows(table, resolved, rows, sources)));
-      else pending.push(readGroupRows(table, root, rows, sources));
+        pending.push(
+          root.then((resolved) =>
+            readGroupRows(
+              table,
+              resolved,
+              rows,
+              sources,
+              sourceIndex,
+              budget,
+              shareDirectories,
+              wanted,
+              charges,
+            ),
+          ),
+        );
+      else
+        pending.push(
+          readGroupRows(
+            table,
+            root,
+            rows,
+            sources,
+            sourceIndex,
+            budget,
+            shareDirectories,
+            wanted,
+            charges,
+          ),
+        );
     }
-    const assemble = (): FlatVector[] => {
+    const assemble = (): Vector[] => {
+      let out: Array<ColumnChunk | null>;
+      try {
+        out = chunks();
+        fill(out);
+      } catch (error) {
+        if (error instanceof MemtableMemoryError) throw new ReadDeniedError(error.bytes);
+        throw error;
+      }
+      // An unused column's placeholder is one small object over its column's shared NULL scalar,
+      // charged with the chunk until the caller frees the read (#70 round 10 review: uncharged,
+      // 645,736 B for 1,024 columns).
+      if (charges !== null) {
+        let unused = 0;
+        for (const chunk of out) if (chunk === null) unused++;
+        const placeholders = unused * OBJECT_OVERHEAD_BYTES;
+        if (placeholders > 0 && assembledCharge?.allocate(placeholders) !== true)
+          throw new ReadDeniedError(placeholders);
+      }
+      const vectors = out.map((chunk, c) =>
+        chunk === null ? missingVector(need(columns[c]), rowIds.length) : chunk.view(),
+      );
+      // The groups' gathered vectors, and the workspace, are garbage once assembled.
+      if (charges !== null && charges.gathered > 0) {
+        budget.free(charges.gathered);
+        charges.gathered = 0;
+      }
+      unfund();
+      return vectors;
+    };
+    const fill = (out: ReadonlyArray<ColumnChunk | null>): void => {
       for (let slot = 0; slot < rowIds.length; slot++) {
         const source = sources[slot];
         if (source === undefined) throw new RangeError("A row was not read");
-        ONE[0] = source.index;
+        ONE[0] = sourceIndex[slot] ?? 0;
         out.forEach((chunk, c) => {
-          const vector = source.vectors[c];
+          if (chunk === null) return;
+          const vector = source[c];
           if (vector === undefined) throw new RangeError("A row lacks a column");
           chunk.append(vector, ONE, 0, 1);
         });
       }
-      return out.map((chunk) => chunk.view());
+    };
+    // A failed read gives back what it charged (its retry charges again).
+    const unwind = (error: unknown): never => {
+      if (charges !== null) {
+        budget.free(charges.gathered + charges.assembled);
+        charges.gathered = charges.assembled = 0;
+      }
+      unfund();
+      throw error;
     };
     if (pending.length === 0) {
-      const result = assemble();
+      let result: Vector[];
+      try {
+        result = assemble();
+      } catch (error) {
+        return unwind(error);
+      }
       release();
       return result;
     }
-    return Promise.all(pending).then(assemble).finally(release);
+    // Every segment's read settles before the first refusal is thrown: a denied read is
+    // retried with its need admitted (engine.ts #replayRead), and the other segments' pages
+    // must be back in the account by then, or the retry counts them twice (#70 round 6).
+    return Promise.allSettled(pending)
+      .then((settled) => {
+        for (const result of settled) if (result.status === "rejected") throw result.reason;
+        return assemble();
+      })
+      .catch(unwind)
+      .finally(release);
   } catch (error) {
     release();
+    unfund();
     throw error;
   }
+}
+
+/**
+ * Reads (and keeps, as `readRows` does) the group roots of the durable segments `rowIds` are in,
+ * charged to `budget`. Replay reads them in a step of their own before the rows, so that a denied
+ * rows read is retried with the same need (a root read by a denied attempt stays held).
+ */
+export function readRowRoots(
+  table: TableSnapshotImpl,
+  rowIds: readonly number[],
+  budget: ByteBudget,
+): MaybePromise<void> {
+  const pending: Array<Promise<unknown>> = [];
+  const seen = new Set<number>();
+  for (const rowId of rowIds) {
+    const segmentIndex = Math.floor(table.locator(rowId) / 65_536);
+    if (seen.has(segmentIndex)) continue;
+    seen.add(segmentIndex);
+    const segment = table.segments[segmentIndex];
+    if (segment === undefined) throw new RangeError("A row id names no segment");
+    if (segment.kind === "memory") {
+      const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+      if (memtable.published === null) continue;
+      const root = groupRootOf(memtable.published.groupRoot, budget);
+      if (root instanceof Promise) pending.push(root);
+      continue;
+    }
+    const root = segment.root(budget);
+    if (root instanceof Promise) pending.push(root);
+  }
+  if (pending.length === 0) return;
+  // Settled before the first refusal is thrown, as readRows is.
+  return Promise.allSettled(pending).then((settled) => {
+    for (const result of settled) if (result.status === "rejected") throw result.reason;
+  });
 }
 
 async function readGroupRows(
   table: TableSnapshotImpl,
   root: import("../format/manifest.js").GroupRoot,
   rows: ReadonlyArray<{ slot: number; position: number }>,
-  sources: Array<{ vectors: Vector[]; index: number } | undefined>,
+  sources: Array<SourceVectors | undefined>,
+  sourceIndex: Int32Array,
+  budget: ByteBudget,
+  shareDirectories: boolean,
+  wanted: (columnId: number) => boolean,
+  charges: { gathered: number; assembled: number } | null,
 ): Promise<void> {
   const shared = table.snapshot.shared;
   const positions = Int32Array.from(
@@ -125,18 +394,22 @@ async function readGroupRows(
     (row) => row.position,
   );
   const order = [...rows].sort((a, b) => a.position - b.position);
-  const vectors: Vector[] = [];
+  const vectors: Array<Vector | undefined> = [];
   // The owner's parsed directories: an UPDATE that completes rows one at a time (ON CONFLICT DO
   // UPDATE) reads the same group's chunks again for every row.
-  const directories = directoryCacheFor(shared.space);
+  const directories = shareDirectories ? directoryCacheFor(shared.space) : undefined;
   for (const column of table.columns) {
     const stored = root.columns.find((chunk) => chunk.columnId === column.id);
+    if (!wanted(column.id)) {
+      vectors.push(undefined);
+      continue;
+    }
     if (stored === undefined) {
       vectors.push(missingVector(column, positions.length));
       continue;
     }
     const reader = await ChunkReader.open(shared.space, stored, {
-      budget: shared.budget,
+      budget,
       ...(directories === undefined ? {} : { directories }),
     });
     try {
@@ -144,6 +417,15 @@ async function readGroupRows(
       // Out-of-line values decode only once loaded.
       await reader.loadValuesOf(positions);
       const bytes = reader.gatherBytes(positions);
+      if (charges !== null) {
+        // Charged before it is allocated (freed once the chunk is assembled).
+        const gathered =
+          dataBytes(column.type, positions.length, bytes) +
+          (stored.statistics.nullCount === 0 ? 0 : Math.ceil(positions.length / 32) * 4) +
+          2 * OBJECT_OVERHEAD_BYTES;
+        if (!budget.allocate(gathered)) throw new ReadDeniedError(gathered);
+        charges.gathered += gathered;
+      }
       const target: FlatVector = {
         form: "flat",
         type: column.type,
@@ -164,6 +446,7 @@ async function readGroupRows(
     }
   }
   order.forEach((row, k) => {
-    sources[row.slot] = { vectors, index: k };
+    sources[row.slot] = vectors;
+    sourceIndex[row.slot] = k;
   });
 }
