@@ -372,13 +372,20 @@ function tableRoot(pool: readonly ExtentRef[], tableId: number): fc.Arbitrary<Ta
 
 /**
  * Strings a decoder must keep byte for byte (review B2-p2a #3, #4): a leading byte-order mark,
- * which a default TextDecoder strips, and keys that name Object.prototype members.
+ * which a default TextDecoder strips, and keys that name Object.prototype members. And each
+ * outcome's RETURNING flag in both states and its command tag (#121 review P3-11): a nonempty tag,
+ * and two outcomes of one root whose tags differ, so a codec that dropped, fixed or shared the tag
+ * would not round-trip.
  */
 const BOM = "\ufeff";
 const ledgerReach = createReach("next-manifest-codecs ledger strings", [
   "client id with a leading BOM",
   "count key __proto__",
   "count key with a leading BOM",
+  "outcome that returned rows",
+  "outcome that returned none",
+  "outcome with a nonempty command tag",
+  "outcomes of one root with different command tags",
 ]);
 const clientId = fc.oneof(
   fc.string({ unit: "grapheme", maxLength: 40 }),
@@ -408,14 +415,22 @@ const client: fc.Arbitrary<ClientLedgerEntry> = fc.record({
 /** Marks the ledger strings a generated root holds. */
 function reachLedger(root: ManifestRoot): void {
   ledgerReach.beginHistory();
+  const tags = new Set<string>();
   for (const entry of root.clients) {
     if (entry.clientId.startsWith(BOM)) ledgerReach.reach("client id with a leading BOM");
-    for (const outcome of entry.outcomes)
+    for (const outcome of entry.outcomes) {
+      ledgerReach.reach(
+        outcome.returning ? "outcome that returned rows" : "outcome that returned none",
+      );
+      if (outcome.command !== "") ledgerReach.reach("outcome with a nonempty command tag");
+      tags.add(outcome.command);
       for (const key of Object.keys(outcome.counts)) {
         if (key === "__proto__") ledgerReach.reach("count key __proto__");
         if (key.startsWith(BOM)) ledgerReach.reach("count key with a leading BOM");
       }
+    }
   }
+  if (tags.size > 1) ledgerReach.reach("outcomes of one root with different command tags");
 }
 
 afterAll(() => {
