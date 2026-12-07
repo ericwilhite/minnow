@@ -140,7 +140,8 @@ parts sized at their most: the buffer that encodes its index keys (up to 1.5 MiB
 peak apart), the index leaves its rows may split (per index, about 1.2 MiB, plus 16 bytes for
 every 32 entries the index already holds in memory: about 1.6 MiB at a million), and the list of
 NULLs a block of rows makes at its first NULL (256 bytes a column for each block the step adds
-rows to, counted even when no NULL arrives). So a cap a
+rows to, counted even when no NULL arrives, except in a BIGINT, TIME, TIMESTAMP, NUMERIC or
+INTERVAL column, which counts it only when the step brings it a NULL). So a cap a
 little above the peak can still be refused, by at most that much. Reads that replay makes from
 stored rows (an index build's) read one stored group at a time, each with no more memory than it
 was given; when one runs out of that memory it is tried again with more, so the amount a refusal
