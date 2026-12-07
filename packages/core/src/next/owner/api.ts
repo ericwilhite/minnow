@@ -31,7 +31,9 @@
  *   `unknown` (it may have taken effect: check before retrying). A session that lost its
  *   transaction refuses every request until the app sends ROLLBACK and the owner confirms it.
  *   A retried write whose RETURNING rows were lost fails with `CommittedWithoutResultError` (it
- *   did commit).
+ *   did commit). A duplicate statement of a transaction that is still open, whose RETURNING rows
+ *   were lost, fails with `StatementWithoutResultError` (it takes effect only if the transaction
+ *   commits).
  * - A frozen owner fails reads with `OwnerUnresponsiveError` after `unresponsiveAfterMs`, and
  *   writes in flight with `OutcomeUnknownError { reason: "unresponsive" }`: they may still commit.
  */

@@ -3152,7 +3152,10 @@ write gets its original command tag and counts, a write that returned rows gets
 `CommittedWithoutResultError`, and a saved failure gets `RecordedFailureError`. The
 refusal applies admission's checks first: a resend past the retry window gets
 `RequestExpiredError` whether or not a restore is in progress, and a duplicate whose original is
-still running waits for it instead of being told that nothing took effect.
+still running waits for it instead of being told that nothing took effect. A duplicate of a
+statement inside a transaction that is still open, whose RETURNING rows were asked for, gets
+`StatementWithoutResultError`: its rows are lost, and it takes effect only if the transaction
+commits.
 Never-sent requests retain proven no effect; low-level reads keep their existing
 reachability errors. `ProtocolClientOptions.errorRegistry` copies client-side domain
 prototypes once, with owner builtins protected. Wire code, SQLSTATE, identity fields

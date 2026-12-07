@@ -45,10 +45,10 @@ export const fromWireError = (error: WireError, registry: ErrorRegistry): Error 
 
 /**
  * The write had already committed (its reply was lost with a connection, and the retry was
- * answered from the request ledger). Requested RETURNING rows are not kept. When refusing a
- * resend without its SQL plan, the owner cannot tell whether it returned rows and may also
- * report this for a plain INSERT. The error does not prove that the write returned any rows.
- * `counts` are the original affected rows per table.
+ * answered from the request ledger), and it returned rows the caller asked for. Requested
+ * RETURNING rows are not kept. Only a committed write is reported this way; a statement of a
+ * transaction that is still open gets `StatementWithoutResultError`. `counts` are the original
+ * affected rows per table.
  */
 export class CommittedWithoutResultError extends Error {
   readonly code = "MINNOW_COMMITTED_WITHOUT_RESULT";
@@ -56,6 +56,25 @@ export class CommittedWithoutResultError extends Error {
   readonly counts: Readonly<Record<string, number>>;
   constructor(counts: Readonly<Record<string, number>>) {
     super("The write committed, but its returned rows were lost with the connection");
+    this.counts = counts;
+  }
+}
+
+/**
+ * A statement of a transaction that is still open had already run (its reply was lost, and the
+ * duplicate was answered from the request ledger), and it returned rows the caller asked for.
+ * Its returned rows are not kept. It says nothing about durability: the statement takes effect
+ * only if its transaction commits, and a ROLLBACK undoes it. `counts` are the statement's affected
+ * rows per table.
+ */
+export class StatementWithoutResultError extends Error {
+  readonly code = "MINNOW_STATEMENT_WITHOUT_RESULT";
+  override readonly name = "StatementWithoutResultError";
+  readonly counts: Readonly<Record<string, number>>;
+  constructor(counts: Readonly<Record<string, number>>) {
+    super(
+      "The statement ran in the open transaction, but its returned rows were lost; it takes effect only if the transaction commits",
+    );
     this.counts = counts;
   }
 }
@@ -335,6 +354,7 @@ export const ownerErrorRegistry: ErrorRegistry = new Map<string, new (...args: n
   ["OwnerUnresponsiveError", OwnerUnresponsiveError],
   ["SessionLostError", SessionLostError],
   ["CommittedWithoutResultError", CommittedWithoutResultError],
+  ["StatementWithoutResultError", StatementWithoutResultError],
   ["OutcomeUnknownError", OutcomeUnknownError],
   ["ImportOutcomeUnknownError", ImportOutcomeUnknownError],
   ["ImportNotPublishedError", ImportNotPublishedError],

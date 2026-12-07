@@ -65,6 +65,7 @@ import {
   CancelledError,
   CommittedWithoutResultError,
   RecordedFailureError,
+  StatementWithoutResultError,
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
@@ -1333,10 +1334,15 @@ class Connection {
       (request.t === "statement" && request.result.wantRows && outcome.returning) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
     if (wantedRows) {
+      // Only a commit proves durability: a statement of an open transaction may still roll back.
       this.post({
         t: "error",
         seq: request.seq,
-        error: toWireError(new CommittedWithoutResultError(counts)),
+        error: toWireError(
+          outcome.kind === "committed"
+            ? new CommittedWithoutResultError(counts)
+            : new StatementWithoutResultError(counts),
+        ),
       });
       return;
     }

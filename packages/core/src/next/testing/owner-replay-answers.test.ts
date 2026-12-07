@@ -295,3 +295,39 @@ it.each(["held", "durable"] as const)(
     }
   },
 );
+
+/**
+ * A duplicate of a statement that returned rows inside a transaction that is still open: its
+ * rows are not kept, and it is not committed. Its answer says the rows are lost without asserting
+ * the write committed (owner/errors.ts `StatementWithoutResultError`, not
+ * `CommittedWithoutResultError`); the ROLLBACK after it leaves no row.
+ */
+it("a provisional RETURNING statement's duplicate does not claim a commit", async () => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId);
+    await done(peer, 1, "CREATE TABLE m (k int)");
+    await done(peer, 2, "BEGIN");
+    const write = peer.statement(3, "INSERT INTO m VALUES (1), (2) RETURNING k");
+    peer.deliver(write);
+    expect(summaryOf(await peer.reply(3))).toMatchObject({ command: "INSERT", rowCount: 2 });
+    expect(s.engine.ledger.recorded(clientId, 3)).toMatchObject({
+      kind: "statement",
+      status: "ok",
+    });
+    peer.replies.length = 0;
+    peer.deliver(write);
+    const duplicate = await peer.reply(3);
+    expect(duplicate).toMatchObject({
+      t: "error",
+      error: { name: "StatementWithoutResultError" },
+    });
+    await done(peer, 4, "ROLLBACK");
+    expect(summaryOf(await done(peer, 5, "SELECT k FROM m")).rowCount).toBe(0);
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});
