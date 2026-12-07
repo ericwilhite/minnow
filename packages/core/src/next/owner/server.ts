@@ -874,14 +874,16 @@ class Connection {
   }
 
   /**
-   * A replacement in progress refuses the request. A request sent for the first time has run
-   * nowhere: "replacement in progress", nothing took effect. A resent one may already have run on
-   * its old connection (an autocommit write past its commit point commits there, #93 round 7
-   * review, P1): it is answered from the ledger when the ledger holds its outcome, and otherwise
-   * with an unknown effect, never "nothing took effect".
+   * A replacement in progress refuses the request. The ledger is asked first, whatever the sender
+   * says: a request whose outcome it holds took effect, and is answered from it ("Exactly-once";
+   * a peer may deliver one request twice without `retry`, #93 round 9 review). Otherwise a request
+   * sent for the first time has run nowhere: "replacement in progress", nothing took effect. A
+   * resent one may already have run on its old connection (an autocommit write past its commit
+   * point commits there, #93 round 7 review, P1): an unknown effect, never "nothing took effect".
    */
   #refuseForReplacement(request: Request, slot: SessionSlot | null): void {
-    if (!request.retry) {
+    const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
+    if (!request.retry && outcome === undefined) {
       this.post({
         t: "error",
         seq: request.seq,
@@ -889,7 +891,6 @@ class Connection {
       });
       return;
     }
-    const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
     if (outcome === undefined) {
       this.post({
         t: "error",
@@ -999,12 +1000,16 @@ class Connection {
     const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
-      // A cancelled queued request never ran here. A resend may have run on its old connection:
-      // whether a replacement's drain or its caller cancelled it, answer its recorded outcome or
-      // an unknown effect, never "cancelled before it took effect".
+      // A cancelled queued request never ran here. A resend may have run on its old connection,
+      // and a request the ledger holds an outcome for ran already, however it was sent: whether a
+      // replacement's drain or its caller cancelled it, answer its recorded outcome or an unknown
+      // effect, never "cancelled before it took effect".
       if (queued.cancelled) {
         unblock();
-        if (request.retry) {
+        if (
+          request.retry ||
+          this.#server.engine.ledger.recorded(this.clientId, request.seq) !== undefined
+        ) {
           if (!this.#refuseReplaced(request)) this.#refuseForReplacement(request, slot);
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;

@@ -370,3 +370,181 @@ for (const { shape, returning } of cases)
       /^(?:ok(?: |$)|CommittedWithoutResultError\(|SessionLostError\([^)]*effect unknown\))/u,
     );
   });
+
+/**
+ * A request delivered twice on one connection with `retry: false` after it committed (#93 round 9
+ * review). `ProtocolClient` never does this, but the owner's contract is the ledger's, not the
+ * sender's flag: a duplicate whose outcome the ledger holds took effect, so the replacement gate
+ * and the queued-cancel gate must not answer it "nothing took effect" (SnapshotHandleError,
+ * CancelledError). Shapes: control (no gate), replacement (an import is open when the duplicate
+ * arrives), queuedCancel (the duplicate queues behind a held read and is cancelled there).
+ */
+it.each(["control", "replacement", "queuedCancel"] as const)(
+  "a committed write delivered again without retry is answered from the ledger: %s",
+  async (shape) => {
+    let publish = (): void => undefined;
+    const flushes = new Promise<void>((resolve) => {
+      publish = resolve;
+    });
+    const h = new Harness("strict", "memory", 1, undefined, { beforeFlushPublish: () => flushes });
+    Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+    await h.open();
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: h.path,
+      governor: h.governor,
+      spill: new MemorySpillService(),
+      reads: chunkReads,
+    });
+    const snapshots: OwnerSnapshotOperations = {
+      governor: h.governor,
+      exportMinimumBytes: 0,
+      export: () => Promise.reject(new Error("no export here")),
+      importGrants: [],
+      async import(source) {
+        for await (const chunk of source) void chunk;
+      },
+    };
+    const load = new Hold();
+    for (const name of ["loadValues", "loadValuesOf"] as const) {
+      const original = Object.getOwnPropertyDescriptor(ChunkReader.prototype, name)?.value as (
+        this: ChunkReader,
+        ...args: unknown[]
+      ) => unknown;
+      vi.spyOn(ChunkReader.prototype, name).mockImplementation(function (
+        this: ChunkReader,
+        ...args: unknown[]
+      ) {
+        const result = original.apply(this, args) as Promise<void> | void;
+        if (!load.armed || load.reached) return result;
+        return Promise.resolve(result).then(() => load.pass());
+      });
+    }
+    const server = new OwnerServer(engine, { ownerId: "o", epoch: 1, build: "t", snapshots });
+    const ports: MessagePort[] = [];
+    const direct = (): MessagePort => {
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1, port2);
+      server.accept(port1);
+      return port2;
+    };
+    // The writer's only connection, through a relay that keeps what it sent by text and every
+    // owner answer by seq, drops the answers of `dropText`, and lets the test post to the owner.
+    const writeText = "INSERT INTO m VALUES (10)";
+    const readText = "SELECT k FROM t WHERE v = 'y'";
+    const sent = new Map<string, Record<string, unknown>>();
+    const answers = new Map<number, string[]>();
+    const owner = new MessageChannel(),
+      client = new MessageChannel();
+    ports.push(owner.port1, owner.port2, client.port1, client.port2);
+    server.accept(owner.port1);
+    let dropSeq: number | null = null;
+    owner.port2.onmessage = (event: MessageEvent) => {
+      const data = event.data as { t: string; seq?: unknown; error?: { name?: string } };
+      if (typeof data.seq === "number") {
+        const said = data.t === "error" ? `error ${String(data.error?.name)}` : data.t;
+        answers.set(data.seq, [...(answers.get(data.seq) ?? []), said]);
+        if (data.seq === dropSeq) return;
+      }
+      client.port1.postMessage(event.data);
+    };
+    client.port1.onmessage = (event: MessageEvent) => {
+      const data = event.data as Record<string, unknown>;
+      if (typeof data.text === "string") {
+        sent.set(data.text, data);
+        if (data.text === writeText && shape === "queuedCancel" && typeof data.seq === "number")
+          dropSeq = data.seq;
+      }
+      owner.port2.postMessage(event.data);
+    };
+    const writer = new ProtocolClient(),
+      other = new ProtocolClient();
+    const record: Record<string, string> = { shape };
+    let open: Promise<{ value?: unknown }> | null = null;
+    try {
+      await writer.connect(client.port2);
+      await other.connect(direct());
+      await writer.query("CREATE TABLE t (k int, v text)");
+      await writer.query("CREATE TABLE m (k int)");
+      const table = h.path.catalog.tables.find((def) => def.name === "t");
+      if (table === undefined) throw new Error("table t missing");
+      for (const [k, v] of [
+        [1, "x".repeat(1 << 20)],
+        [2, "y"],
+      ] as const)
+        await autocommit(h.path, (s) =>
+          s.table(table.id).insert(batch(ints([k]), texts([v])), null),
+        );
+      publish();
+      await h.path.quiesce();
+      // queuedCancel: W's answer is dropped, so the writer's later read does not acknowledge W
+      // and the ledger still holds W's outcome when the duplicate arrives.
+      const first = writer.query(writeText);
+      void first.catch(() => undefined);
+      if (shape === "queuedCancel") await turns(64);
+      else record.first = await settle(first);
+      const captured = sent.get(writeText);
+      if (captured === undefined) throw new Error("W not captured");
+      const seq = captured.seq as number;
+      const again = { ...captured, retry: false };
+      if (shape === "replacement") {
+        open = other.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+        await turns(16);
+      }
+      let read: Promise<unknown> | null = null;
+      if (shape === "queuedCancel") {
+        load.armed = true;
+        read = writer.query(readText);
+        void read.catch(() => undefined);
+        for (let i = 0; i < 200 && !load.reached; i++) await turns(1);
+        record.readHeld = String(load.reached);
+      }
+      record.ledgerHeld = String(engine.ledger.recorded(writer.clientId, seq) !== undefined);
+      owner.port2.postMessage(again);
+      if (shape === "queuedCancel") {
+        await turns(8);
+        owner.port2.postMessage({ t: "cancel", target: seq, close: false });
+        await turns(8);
+        load.release();
+        if (read !== null) record.read = await settle(read);
+      }
+      await turns(64);
+      record.duplicate = JSON.stringify((answers.get(seq) ?? []).slice(1));
+      if (open !== null) {
+        const id = await open.then(
+          (r) => r.value,
+          () => null,
+        );
+        if (typeof id === "string")
+          record.abort = await settle(
+            other.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise,
+          );
+      }
+      await turns(16);
+      const fresh = new ProtocolClient();
+      await fresh.connect(direct());
+      record.table = await settle(fresh.query("SELECT k FROM m ORDER BY k"));
+      fresh.close();
+    } finally {
+      load.release();
+      vi.restoreAllMocks();
+      writer.close();
+      other.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      for (const p of ports) p.close();
+      await engine.close();
+      await h.close();
+    }
+    const trace = JSON.stringify(record);
+    // The schedule first: a missed hold or a forgotten outcome must not pass as a correct answer.
+    if (shape === "queuedCancel") expect(record.readHeld, trace).toBe("true");
+    if (shape === "replacement") expect(record.abort, trace).toBe("ok []");
+    expect(record.ledgerHeld, trace).toBe("true");
+    expect(record.table, trace).toBe("ok [[10]]");
+    // W committed: its duplicate gets one answer from the ledger (replayed, or committed with its
+    // rows lost where the refusal has no plan to tell), never "no effect".
+    expect(record.duplicate, trace).toMatch(/^\["(?:done|error CommittedWithoutResultError)"\]$/u);
+  },
+);
