@@ -7,17 +7,24 @@
  * - Partial deletes across many durable groups: priced at 32 B a mark, `Map`s just past a growth
  *   point held 25 MB more than they paid for. Each group's marks are a `MarkTable` that charges
  *   each resize before it allocates.
+ * - A version's replay step descriptors (#70 round 17 gate, P3-2): charged `stepBytes` with
+ *   their mapping entry, which left small tables up to about 300 B short.
  *
  * Law: memory/governor.ts rule 2 (an owner keeps a charge for as long as it keeps the memory).
  * Each case samples live memory (testing/replay-heap.ts) against what the write path's grants
  * hold, from the first mark replayed to the last: the gap stays within 8 MiB, the review's bound.
  */
 import { expect, it } from "vitest";
+import type { TableDef } from "../access/catalog.js";
+import type { Vector } from "../vector/vector.js";
 import { openNativeOwner } from "../owner/native-boot.js";
 import { WriteCredits } from "../write/credits.js";
 import { WritePathImpl } from "../write/engine.js";
 import type { MarkTable } from "../write/mark-table.js";
+import { need } from "../write/bytes.js";
+import { stepBytes } from "../write/replay-columns.js";
 import { GroupDeletes } from "../write/state.js";
+import { coarseTable, type StepTable } from "../write/step-charge.js";
 import {
   autocommit,
   batch,
@@ -27,6 +34,7 @@ import {
   ints,
   locators,
   tableInput,
+  TEXT,
 } from "../write/test-support.js";
 import { liveBytes, simDiskBytes } from "./replay-heap.js";
 
@@ -205,3 +213,83 @@ it("charges partially occupied durable groups' deletion marks", async () => {
     WriteCredits.open = open;
   }
 }, 600_000);
+
+/**
+ * A version's step descriptors (write/engine.ts `#replayStepTables`) live as long as its mapping
+ * entry, which charges them `stepBytes` (#70 round 17 gate, P3-2). Law: memtable rule 2
+ * (write/memtable.ts), every buffer is charged before it exists. The same objects, rebuilt as the
+ * engine builds them and retained 1,000 times after full collections (`liveBytes`), hold at most that charge, for
+ * one column through 1,024 and no index through 32.
+ */
+it.each([
+  [1, 0, 0],
+  [4, 1, 1],
+  [16, 4, 2],
+  [64, 32, 4],
+  [1024, 0, 0],
+  [1024, 8, 2],
+] as const)(
+  "charges a version's step descriptors what they retain (%i columns, %i indexes)",
+  (width, indexCount, keyColumns) => {
+    const def = {
+      id: 1,
+      schemaVersion: 1,
+      columns: Array.from({ length: width }, (_, c) => ({
+        ...column(`c${String(c)}`, c % 2 === 0 ? TEXT : INT),
+        id: c + 1,
+      })),
+      indexes: Array.from({ length: indexCount }, (_, i) => ({
+        id: 1000 + i,
+        tableId: 1,
+        columnIds: Array.from({ length: keyColumns }, (_, k) => ((i + k) % width) + 1),
+        unique: false,
+        role: "secondary",
+      })),
+    } as unknown as TableDef;
+    // As `#replayStepTables` builds them: the positions map, the invalid set, the key holder, four
+    // step tables sharing one table copy, and the coarse table.
+    const build = () => {
+      const positions = new Map(def.columns.map((c, at) => [c.id, at]));
+      const invalid = new Set(
+        def.indexes.filter((index) => index.invalid === true).map((i) => i.id),
+      );
+      const keys = { indexed: [] as Vector[] };
+      const step: StepTable = {
+        def: { ...def, indexes: def.indexes },
+        invalid: (indexId) => invalid.has(indexId),
+        live: () => undefined,
+        memtableRows: undefined,
+        replay: true,
+        key: (_, columnId) => need(keys.indexed[positions.get(columnId) ?? -1]),
+      };
+      const fresh: StepTable = { ...step, live: () => undefined };
+      const coarse = coarseTable(step, (columnId) => {
+        const position = positions.get(columnId) ?? -1;
+        return { position, type: need(def.columns[position]).type };
+      });
+      return {
+        def,
+        catalog: null,
+        state: null,
+        physicalDef: def,
+        keys,
+        step,
+        fresh,
+        boundStep: { ...step, bound: true },
+        boundFresh: { ...fresh, bound: true },
+        coarse,
+      };
+    };
+    build();
+    // Other work only adds to a measurement: the least of three.
+    let retained = Infinity;
+    for (let rep = 0; rep < 3; rep++) {
+      const kept: unknown[] = [];
+      const before = liveBytes();
+      for (let k = 0; k < 1000; k++) kept.push(build());
+      retained = Math.min(retained, (liveBytes() - before) / kept.length);
+    }
+    expect(retained, "the descriptors retain something").toBeGreaterThan(0);
+    expect(retained, "the descriptors within their charge").toBeLessThanOrEqual(stepBytes(def));
+  },
+);

@@ -30,12 +30,15 @@ const BASE = 256;
 /**
  * Most a version's step descriptors hold (write/engine.ts `#replayStepTables`): the column
  * positions map and the invalid-index set, five step tables with their closures and the table
- * copy they share, and the coarse table's arrays (write/step-charge.ts `coarseTable`).
+ * copy they share, and the coarse table's arrays (write/step-charge.ts `coarseTable`). V8 (Node 26)
+ * retains about 2.3 KiB of objects for a one-column table and 30 bytes a column more
+ * (testing/replay-marks-heap.test.ts; #70 round 17 gate, P3-2: a 2,048-byte base left one to four
+ * columns up to 300 bytes short).
  */
 export function stepBytes(def: TableDef): number {
   let keyColumns = 0;
   for (const index of def.indexes) keyColumns += index.columnIds.length;
-  return 2048 + 72 * def.columns.length + 96 * def.indexes.length + 4 * keyColumns;
+  return 3072 + 72 * def.columns.length + 96 * def.indexes.length + 4 * keyColumns;
 }
 
 function sortedIndex(ids: Float64Array, id: number): number {
