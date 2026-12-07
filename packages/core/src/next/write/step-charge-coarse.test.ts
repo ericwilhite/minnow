@@ -526,7 +526,10 @@ it("reaches the step shapes it checks", () => {
  */
 const crossingReach = createReach("replay crossing arenas", REPLAY_CROSSING_ARENA_REACH);
 const crossings = fc.record({
-  ints: fc.integer({ min: 0, max: 2 }),
+  // INT columns beside the text one: a few, or enough that the new chunk's fixed arrays (8 KiB
+  // each) pass the law's 64 KiB (#70 round 18 gate: summed beside the old arenas' peak, 8 MiB
+  // over at 1,020 columns).
+  ints: fc.oneof(fc.integer({ min: 0, max: 2 }), fc.integer({ min: 8, max: 64 })),
   filled: fc.integer({ min: 1, max: 2047 }),
   filledLength: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
   // The rows past the old chunk: 1 to `filled` (a step takes at most 2,048 rows).
@@ -602,6 +605,8 @@ for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13
         if (grew && fresh) crossingReach.reach("both arenas grow");
         if (c.nulls) crossingReach.reach("NULL input");
         if (c.ints > 0) crossingReach.reach("INT columns beside the varlen one");
+        if (c.ints >= 8 && grew)
+          crossingReach.reach("a new chunk's INT arrays past 64 KiB beside a resize");
         expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
         expect(
           exact,

@@ -15051,6 +15051,8 @@ export const REPLAY_CROSSING_ARENA_REACH = [
   "both arenas grow",
   "NULL input",
   "INT columns beside the varlen one",
+  // #70 round 18 gate.
+  "a new chunk's INT arrays past 64 KiB beside a resize",
 ] as const;
 
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against
