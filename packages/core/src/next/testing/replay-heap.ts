@@ -36,28 +36,47 @@ let collect: (() => void) | null = null;
  * default 2), and a compile job running in the background keeps what it compiles against until the
  * main thread installs its result. Either keeps a prototype and what it holds. So the first call
  * sets the flag to 0, and each collection first waits for and installs the background jobs (V8's
- * `%FinalizeOptimization`, compiled once with natives syntax, which is then off again).
+ * `%FinalizeOptimization`, called with natives syntax on only while it runs).
  *
  * Why both, and why this way (#70 round 19; a prototype holding 8 MiB, read by optimized code,
- * dropped, then read as `live()` reads; stale trials of 200 to 400 on Node 22 / 24 / 26): with
- * neither, 200, 173 and 155 of 200; the flag only, 0, 70 and 25 of 200; the install only, 400, 400
- * and 398 of 400; both, 0 of 400 on each. Turning background compilation off instead works only
- * as a startup flag (0 of 400; set here at run time, 1 to 6 of 200 stayed stale, as V8 sets its
- * compile threads up at startup), so the heap files would need their own Vitest project with
- * `execArgv`, which moves every shard's weights (scripts/test-shards.ts keys them by project).
- * That project is the fallback if V8 drops `%FinalizeOptimization`: compiling it then throws a
- * SyntaxError here. V8 ignores a flag it no longer knows; testing/replay-heap.test.ts fails on a
- * Node where either part stops working. Vitest runs each test file in its own process, so this
- * reaches only files that measure the heap.
+ * dropped, then read as `live()` reads; stale trials of 200 to 400 on Node 22 / 24 / 26, on an
+ * idle machine): with neither, 200, 173 and 155 of 200; the flag only, 0, 70 and 25 of 200; the
+ * install only, 400, 400 and 398 of 400; both, 0 of 400 on each.
+ *
+ * And Maglev off (`--no-maglev`, Node 22's default). Under load the two parts above still left the
+ * dropped 8 MiB counted now and then on Node 24 and 26 (#70 round 19 gate): 10 of 3,800 trials on
+ * Node 24, and 3 of 2,600 on Node 26; with Maglev off too, 0 of 3,000 and 0 of 1,200 (Node 22,
+ * Maglev off by default: 0 of 800). That link is a measured correlation, and weak on Node 26; the
+ * mechanism is not known. With Maglev off, removing the install leaves 0 to 3 of 60 trials stale
+ * on Node 24 and 26, against 17 to 28 with it on, so what the install covers there is mostly
+ * Maglev's compile jobs.
+ *
+ * All three are set at run time. Turning background compilation off instead works only as a
+ * startup flag (0 of 400; set here at run time, 1 to 6 of 200 stayed stale, as V8 sets its compile
+ * threads up at startup), so the heap files would need their own Vitest project with `execArgv`,
+ * which moves every shard's weights (scripts/test-shards.ts keys them by project). That project is
+ * the fallback if a run-time flag stops working, if stale readings come back on some Node, or if
+ * V8 drops `%FinalizeOptimization`: the install then throws a SyntaxError ("is not defined"), the
+ * only SyntaxError it can throw, since it always compiles with natives syntax on. V8 ignores a
+ * flag it no longer knows; testing/replay-heap.test.ts fails on a Node where the retained-maps
+ * flag or the install stops working, but it sees Maglev left on only in about 1 run of 6 on
+ * Node 24.
+ *
+ * Only files that read the heap call this: testing/*-heap.test.ts, key-delta-layout.test.ts and
+ * the replay campaign's parts (through testing/replay-allocations.ts). Vitest runs each test file
+ * in its own process (the default `forks` pool, isolated), so these flags never reach other files.
  */
 function gc(): void {
   if (collect === null) {
     setFlagsFromString("--expose-gc");
     setFlagsFromString("--retain-maps-for-n-gc=0");
+    // And no new Maglev code, as on Node 22, where Maglev is off by default (see above: a
+    // measured correlation, mechanism unknown).
+    setFlagsFromString("--no-maglev");
     setFlagsFromString("--allow-natives-syntax");
     const source = "(function () { %FinalizeOptimization(); })";
     const install = runInNewContext(source) as () => void;
-    // Called once while natives syntax is on, so it is compiled before it goes off again.
+    // Called once at setup: a SyntaxError here means V8 dropped the function.
     install();
     setFlagsFromString("--no-allow-natives-syntax");
     // And off it is: no other code in the process may call V8's runtime functions. Other source
@@ -72,7 +91,16 @@ function gc(): void {
     if (!off) throw new Error("V8 natives syntax stayed on after the heap oracle compiled");
     const full = runInNewContext("gc") as () => void;
     collect = () => {
-      install();
+      // With natives syntax on while it runs: V8 flushes the bytecode of a function that has not
+      // run during six of the collections it starts itself (`--bytecode-old-age`), and compiles it
+      // again from source at its next call (#70 round 19 gate: a SyntaxError at the next reading
+      // whenever the engine collected that often within the oracle's first few readings).
+      setFlagsFromString("--allow-natives-syntax");
+      try {
+        install();
+      } finally {
+        setFlagsFromString("--no-allow-natives-syntax");
+      }
       full();
     };
   }

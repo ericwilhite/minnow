@@ -519,10 +519,11 @@ it("reaches the step shapes it checks", () => {
  *
  * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists; and the
  * memory page (docs/engine/memory.mdx "Opening after a crash"): a step is sized exactly but for its
- * named parts sized at their peaks. Here the step has none of those parts (one varlen column,
- * INT columns, no index: no key batch, key delta, entries or widening arrays), so its exact charge
- * is at least what it allocates at its peak, measured on the real `Memtable.append`, and at most
- * that plus the fixed arrays' slack of 64 KiB.
+ * named parts sized at their peaks. Here the step has one of those parts only (one varlen column,
+ * INT columns, no index: no key batch, key delta, entries or widening arrays): each column's list
+ * of NULLs, 256 B in each of the two chunks, charged even when no NULL arrives (up to 65 columns:
+ * 33,280 B). So its exact charge is at least what it allocates at its peak, measured on the real
+ * `Memtable.append`, and at most that plus the fixed arrays' slack of 64 KiB.
  */
 const crossingReach = createReach("replay crossing arenas", REPLAY_CROSSING_ARENA_REACH);
 const crossings = fc.record({
@@ -678,6 +679,11 @@ it.each([
     const used = counter.peakFrom(start);
     expect(used, "the arena grows for the long row").toBeGreaterThanOrEqual(2 ** 21);
     expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+    // And no more than 64 KiB past it: one row too many priced into the old chunk charges the
+    // long row's arena twice (#70 round 19 gate: 4,174,876 B for 2,105,604 B used).
+    expect(exact, "its exact charge within 64 KiB of its peak").toBeLessThanOrEqual(
+      used + 64 * 1024,
+    );
     if (count === 48) {
       expect(memtable.chunks[0]?.length, "the step stays in the live chunk").toBe(1);
       expect(used, "within its precise bound").toBeLessThanOrEqual(need(precise));

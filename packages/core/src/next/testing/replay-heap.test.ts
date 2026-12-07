@@ -11,10 +11,48 @@
  * runtime function against them; V8 ignores a flag it no longer knows, so this checks on whatever
  * Node runs it that the reading still leaves such garbage out.
  */
+import { GCProfiler } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
 import { liveBytes } from "./replay-heap.js";
 
 const MiB = 2 ** 20;
+
+/** Whether code compiled now may call V8's runtime functions (only the oracle's own call may). */
+function nativesSyntax(): boolean {
+  try {
+    runInNewContext("%FinalizeOptimization()");
+    return true;
+  } catch (error) {
+    // Thrown in the new context, so not an instance of this realm's SyntaxError.
+    if ((error as { name?: unknown }).name === "SyntaxError") return false;
+    throw error;
+  }
+}
+
+/**
+ * First in this file: the oracle's install call has run only a few times, so V8 keeps it as
+ * bytecode, and flushes that bytecode once six collections V8 starts on its own pass without it
+ * running (`--bytecode-old-age`). Its next call compiles it again from source (#70 round 19 gate:
+ * with natives syntax off, a SyntaxError at the next reading). The engine's own work between two
+ * samples runs far more collections than that (up to 590 in one replay campaign part).
+ */
+it("reads again after V8 has collected on its own", async () => {
+  liveBytes();
+  const profiler = new GCProfiler();
+  profiler.start();
+  // The last 8 arrays kept, so they reach old space and drive its collections.
+  const ring: Uint8Array[] = [];
+  for (let round = 0; round < 256; round++) {
+    ring[round % 8] = new Uint8Array(16 * MiB);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  ring.length = 0;
+  const majors = profiler.stop().statistics.filter((s) => s.gcType === "MarkSweepCompact").length;
+  expect(majors, "full collections V8 ran on its own").toBeGreaterThanOrEqual(8);
+  expect(liveBytes(), "a reading").toBeGreaterThan(0);
+  expect(nativesSyntax(), "natives syntax off again").toBe(false);
+});
 
 /** A prototype holding `bytes`, read 300,000 times by its own new code, then dropped. */
 function trial(bytes: number, held: (o: object) => void): void {

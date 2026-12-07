@@ -159,6 +159,8 @@ export default tseslint.config(
       // The replay allocation oracle's heap side: node:v8/node:vm expose the collector so a
       // test compares live memory with what the governor charges. Test support only.
       "packages/core/src/next/testing/replay-heap.ts",
+      // Its guard counts V8's own collections (node:v8) and checks natives syntax (node:vm).
+      "packages/core/src/next/testing/replay-heap.test.ts",
       // Unexported Node-only operator benchmarks read node:os for per-run host load.
       "packages/core/src/next/exec/window.bench.ts",
       "packages/core/src/next/exec/window-order.bench.ts",
