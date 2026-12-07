@@ -29,11 +29,52 @@ export function simDiskBytes(disk: SimDisk): number {
 }
 
 let collect: (() => void) | null = null;
-/** A full collection (V8's gc(), exposed once per process). */
+/**
+ * A full collection (V8's gc(), exposed once per process), with nothing kept alive that V8 frees
+ * only later (`live()`). V8 keeps garbage past two collections in two ways: a map that optimized
+ * code used stays alive for two old-space collections after it dies (`--retain-maps-for-n-gc`,
+ * default 2), and a compile job running in the background keeps what it compiles against until the
+ * main thread installs its result. Either keeps a prototype and what it holds. So the first call
+ * sets the flag to 0, and each collection first waits for and installs the background jobs (V8's
+ * `%FinalizeOptimization`, compiled once with natives syntax, which is then off again).
+ *
+ * Why both, and why this way (#70 round 19; a prototype holding 8 MiB, read by optimized code,
+ * dropped, then read as `live()` reads; stale trials of 200 to 400 on Node 22 / 24 / 26): with
+ * neither, 200, 173 and 155 of 200; the flag only, 0, 70 and 25 of 200; the install only, 400, 400
+ * and 398 of 400; both, 0 of 400 on each. Turning background compilation off instead works only
+ * as a startup flag (0 of 400; set here at run time, 1 to 6 of 200 stayed stale, as V8 sets its
+ * compile threads up at startup), so the heap files would need their own Vitest project with
+ * `execArgv`, which moves every shard's weights (scripts/test-shards.ts keys them by project).
+ * That project is the fallback if V8 drops `%FinalizeOptimization`: compiling it then throws a
+ * SyntaxError here. V8 ignores a flag it no longer knows; testing/replay-heap.test.ts fails on a
+ * Node where either part stops working. Vitest runs each test file in its own process, so this
+ * reaches only files that measure the heap.
+ */
 function gc(): void {
   if (collect === null) {
     setFlagsFromString("--expose-gc");
-    collect = runInNewContext("gc") as () => void;
+    setFlagsFromString("--retain-maps-for-n-gc=0");
+    setFlagsFromString("--allow-natives-syntax");
+    const source = "(function () { %FinalizeOptimization(); })";
+    const install = runInNewContext(source) as () => void;
+    // Called once while natives syntax is on, so it is compiled before it goes off again.
+    install();
+    setFlagsFromString("--no-allow-natives-syntax");
+    // And off it is: no other code in the process may call V8's runtime functions. Other source
+    // than `source`, which V8's compilation cache would return compiled without parsing it again.
+    let off = false;
+    try {
+      runInNewContext("%FinalizeOptimization()");
+    } catch (error) {
+      // Thrown in the new context, so not an instance of this realm's Error.
+      off = (error as { name?: unknown }).name === "SyntaxError";
+    }
+    if (!off) throw new Error("V8 natives syntax stayed on after the heap oracle compiled");
+    const full = runInNewContext("gc") as () => void;
+    collect = () => {
+      install();
+      full();
+    };
   }
   collect();
 }
@@ -44,11 +85,12 @@ export function liveBytes(): number {
 }
 
 function live(): number {
-  // Until two readings agree: V8 sweeps freed ArrayBuffers' backing stores on a background
+  // Until two readings agree. V8 sweeps freed ArrayBuffers' backing stores on a background
   // thread, and `arrayBuffers` keeps counting them until that sweep ends; the next full collection
-  // completes it first. One collection reported 14 frame buffers a log scan had dropped as live
-  // (round 8); two still reported 3.5 MB of an ALTER tail's dropped buffers in about one sample of
-  // ten under load, which a third collection returned (round 9).
+  // completes it first: one collection reported 14 frame buffers a log scan had dropped as live
+  // (round 8). Garbage that outlived two collections (see gc()) passed as two agreeing
+  // readings: on Node 22, a decoded body's 9.5 MB, freed only by the third (round 19; round 9 saw
+  // the same, 3.5 MB of an ALTER tail's buffers).
   gc();
   let last = reading();
   for (let collections = 1; collections < 8; collections++) {
