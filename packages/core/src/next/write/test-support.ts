@@ -15,6 +15,7 @@ import type {
 } from "../access/write-path.js";
 import { Governor, type MemoryGovernor, type Grant } from "../memory/governor.js";
 import { SimBackend, SimDisk } from "../storage/sim-disk.js";
+import { linkSignals, ownedController } from "../signals.js";
 import type { PhysicalType } from "../types.js";
 import { int128At } from "../vector/int128.js";
 import { int64At } from "../vector/int64.js";
@@ -190,18 +191,40 @@ export class Harness {
   }
 
   async open(): Promise<WritePathImpl> {
+    const stop = ownedController();
     const lease = await this.backend.acquire();
+    // The caller's signal for this open (`signal`), if any, joined with the refusal's own abort;
+    // released with the rest.
+    const linked = this.signal === undefined ? null : linkSignals([this.signal, stop.signal]);
     // What the open has taken so far, released in reverse when it is refused at any point
     // (HARNESS_OPEN_LEASE: a refused extent space kept the lease and the startup grant, so the
     // next open waited for the lock).
     let session: StoreSession | null = null,
       startup: Grant | null = null,
-      space: ExtentSpace | null = null;
-    const release = async () => {
-      await space?.close();
-      startup?.close();
-      await session?.close();
-      await lease.release();
+      space: ExtentSpace | null = null,
+      opening: Promise<WritePathImpl> | undefined;
+    const release = async (cancelled?: Promise<WritePathImpl>) => {
+      const errors: unknown[] = [];
+      for (const close of [
+        () =>
+          cancelled?.then(
+            (path) => path.close(),
+            () => undefined,
+          ),
+        () => space?.close(),
+        () => startup?.close(),
+        () => session?.close(),
+        () => lease.release(),
+        () => linked?.release(),
+      ]) {
+        try {
+          await close();
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+      if (errors.length === 1) throw errors[0];
+      if (errors.length > 1) throw new AggregateError(errors, "Harness cleanup failed");
     };
     try {
       session = await this.backend.open(lease);
@@ -222,14 +245,11 @@ export class Harness {
       });
       const spaceDone = performance.now();
       this.onSpace?.(this.space);
-      const opening = WritePathImpl.open({
+      opening = WritePathImpl.open({
         session,
         space: this.space,
         governor: this.governor,
-        options: {
-          durability: this.durability,
-          ...(this.signal === undefined ? {} : { signal: this.signal }),
-        },
+        options: { durability: this.durability, signal: linked?.signal ?? stop.signal },
         ...(this.extentDeltas === null ? {} : { extentDeltas: this.extentDeltas }),
         ...(this.ownerHoldings === null ? {} : { ownerHoldings: this.ownerHoldings }),
         tuning: {
@@ -243,8 +263,13 @@ export class Harness {
       this.path = await opening;
       this.lastOpen = { spaceMs: spaceDone - started, pathMs: performance.now() - spaceDone };
     } catch (error) {
-      // A refused open leaves nothing held: the next open can take the lock.
-      await release();
+      // The startup handoff can fail with a writer still waiting. Settle it before storage closes.
+      stop.abort(error);
+      try {
+        await release(opening);
+      } catch (closing) {
+        console.error("Harness open cleanup failed", closing);
+      }
       throw error;
     }
     this.#release = release;

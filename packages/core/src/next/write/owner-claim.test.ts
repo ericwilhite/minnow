@@ -11,11 +11,35 @@ import { yieldTask } from "../task.js";
 import { WriteCredits } from "./credits.js";
 import { WritePathImpl } from "./engine.js";
 import { claimWriteOwner, WriteOwnerConflictError } from "./owner-claim.js";
-import { Harness, autocommit, column, INT, tableInput } from "./test-support.js";
+import { Harness, autocommit, column, INT, tableInput, watchGrants } from "./test-support.js";
 
 const assertClaimed = (governor: MemoryGovernor) =>
   expect(() => claimWriteOwner(governor)).toThrow(WriteOwnerConflictError);
 const assertFree = (governor: MemoryGovernor) => claimWriteOwner(governor).release();
+
+it("a refused startup handoff leaves no writer waiting for unrelated credit", async () => {
+  const h = new Harness();
+  const failure = new Error("startup handoff failed");
+  // Leave room for startup but not the whole write minimum, even after storage cleanup.
+  const other = await h.governor.admit({
+    label: "unrelated holder",
+    minimumBytes: h.governor.capBytes - h.governor.reserveBytes - (15 << 20),
+    spillable: false,
+  });
+  watchGrants(h.governor, (g) => {
+    if (g.label === "startup")
+      g.release = () => {
+        throw failure;
+      };
+  });
+  try {
+    await expect(h.open()).rejects.toBe(failure);
+    assertFree(h.governor);
+    expect(h.governor.usedBytes).toBe(other.held);
+  } finally {
+    other.close();
+  }
+});
 
 it("refuses a second write engine on a governor and frees it on close and crash", async () => {
   const h = new Harness("strict", "sim");
