@@ -2,7 +2,12 @@
 import type { ColumnView, Result, Row, Value } from "./api.js";
 import { resultColumn } from "./api.js";
 import { StreamDictionaries, type FramePayload, type WireVector, type WireFlat } from "./frame.js";
-import { ProtocolError, type WireColumnMeta, type StatementSummary } from "./protocol.js";
+import {
+  countsAffectedRows,
+  ProtocolError,
+  type WireColumnMeta,
+  type StatementSummary,
+} from "./protocol.js";
 import { scalarValue, required } from "./result-values.js";
 import { columnView, materialize, valid, type Slot } from "./result-columns.js";
 export interface ResultInput {
@@ -65,9 +70,7 @@ class NativeResult<TRow> implements Result<TRow> {
     this.columns = input.columns.map(resultColumn);
     this.command = input.summary.command;
     this.replayed = input.summary.replayed;
-    this.affectedRows = /^(?:INSERT|UPDATE|DELETE|MERGE)$/u.test(this.command)
-      ? input.summary.rowCount
-      : null;
+    this.affectedRows = countsAffectedRows(this.command) ? input.summary.rowCount : null;
     this.#dictionaries = input.dictionaries ?? new StreamDictionaries();
     let count = 0;
     for (const frame of this.#frames) {

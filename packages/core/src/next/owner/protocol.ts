@@ -587,6 +587,10 @@ export interface WireColumnMeta {
   readonly render: "bigint" | "number" | null;
 }
 
+/** Whether a command tag's `rowCount` counts affected rows: INSERT, UPDATE, DELETE and MERGE. */
+export const countsAffectedRows = (command: string): boolean =>
+  /^(?:INSERT|UPDATE|DELETE|MERGE)$/u.test(command);
+
 export interface StatementSummary {
   /** PostgreSQL command tag word: `SELECT`, `INSERT`, `CREATE TABLE`, `BEGIN`, … */
   readonly command: string;

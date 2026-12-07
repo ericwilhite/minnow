@@ -331,3 +331,47 @@ it("a provisional RETURNING statement's duplicate does not claim a commit", asyn
     await h.close();
   }
 });
+
+/**
+ * A replayed COMMIT says what its first answer said (owner/protocol.ts `StatementSummary`:
+ * `rowCount` is a count only for INSERT, UPDATE, DELETE and MERGE, else null). Its counts are the
+ * transaction's per-table changes, not its row count. Pinned for the whole summary through both
+ * reopens; and the row count of an autocommit DDL statement, whose tag has none either.
+ */
+it.each(["wal", "checkpoint"] as const)(
+  "a replayed COMMIT has no row count: through %s",
+  async (via) => {
+    const { first, replay } = await commitThenReopen(via, "m", async (peer, setup) => {
+      await done(setup, 1, "CREATE TABLE m (k int)");
+      await done(peer, 1, "BEGIN");
+      await done(peer, 2, "INSERT INTO m VALUES (41), (42)");
+    });
+    expect(first).toMatchObject({ command: "COMMIT", rowCount: null, counts: { m: 2 } });
+    expect(replay).toEqual({ ...first, replayed: true });
+  },
+);
+
+it("a replayed DDL statement has no row count", async () => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId);
+    const create = peer.statement(1, "CREATE TABLE m (k int)");
+    peer.deliver(create);
+    const first = summaryOf(await peer.reply(1));
+    expect(first).toMatchObject({ command: "CREATE TABLE", rowCount: null });
+    peer.replies.length = 0;
+    peer.deliver(create);
+    // Its counts differ (`{}` from the ledger for `null`): not this pin's concern.
+    expect(summaryOf(await peer.reply(1))).toMatchObject({
+      command: "CREATE TABLE",
+      rowCount: null,
+      lsn: first.lsn,
+      replayed: true,
+    });
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});

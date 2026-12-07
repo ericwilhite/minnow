@@ -78,6 +78,7 @@ import {
 } from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
+  countsAffectedRows,
   ALIVE_INTERVAL_MS,
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
   DEFAULT_RESULT_WINDOW_BYTES,
@@ -1346,8 +1347,13 @@ class Connection {
       });
       return;
     }
-    let rows = 0;
-    for (const value of Object.values(counts)) rows += value;
+    // A DML tag reports its affected rows, the sum of its counts; any other tag (COMMIT, DDL)
+    // has no row count, as its first answer had none.
+    let rows: number | null = null;
+    if (countsAffectedRows(outcome.command)) {
+      rows = 0;
+      for (const value of Object.values(counts)) rows += value;
+    }
     this.post({
       t: "done",
       seq: request.seq,
