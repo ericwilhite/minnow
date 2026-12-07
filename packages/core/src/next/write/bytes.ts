@@ -342,13 +342,13 @@ export class ByteReader {
     return BigInt(text);
   }
 
-  /** A view of `count` bytes (valid while `bytes` is). */
   /** Skips `count` bytes. */
   skip(count: number): void {
     this.#need(count);
     this.offset += count;
   }
 
+  /** A view of `count` bytes (valid while `bytes` is). */
   raw(count: number): Uint8Array {
     this.#need(count);
     const out = this.bytes.subarray(this.offset, this.offset + count);

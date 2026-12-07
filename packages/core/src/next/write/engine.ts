@@ -3178,9 +3178,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     state.view.groupDeletes.add(groups.groupId(at), rowId - groups.firstRowId(at), seq);
   }
 
-  /** Index puts for row ids `rowIds` (physical `rows` of `vectors`, or all) into `memtable`, at `seq`. */
-  /** Rows `from … to` of `vectors` into each index's key delta. Row `at` is row id `rowIds[at]`,
-   * or `firstId + at` when `rowIds` is null. */
+  /** Rows `from … to` of `vectors` into each valid index's key delta at `seq`. Row `at` is row id
+   * `rowIds[at]`, or `firstId + at` when `rowIds` is null. */
   #putEntries(
     def: TableDef,
     indexes: TableDef["indexes"],
