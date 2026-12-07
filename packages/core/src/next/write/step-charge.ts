@@ -239,8 +239,38 @@ const WIDEN_BYTES = MEMORY_CHUNK_ROWS * 8;
  * takes what it cannot.
  */
 export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): number {
+  return openingParts(t, input, plan).bytes;
+}
+
+/**
+ * `opening`, and the part of it that is replay's new arenas at their peaks (`arenas`), which a
+ * crossing step's charge prices after the old chunk's arenas finish (`stepCharge`).
+ */
+function openingParts(
+  t: StepTable,
+  input: readonly Vector[],
+  plan: RowPlan,
+): { readonly bytes: number; readonly arenas: number } {
   const columns = t.def.columns;
+  const live = t.live();
+  // Replay: the rows the live memtable's partial last chunk takes reach no new chunk's arena
+  // (`Memtable.append` splits a step at a chunk boundary); a new chunk's arena is sized from
+  // the rows after them.
+  let fresh = plan;
+  if (
+    t.replay === true &&
+    takesRows(t, live, plan.count) &&
+    live.rowCount % MEMORY_CHUNK_ROWS > 0
+  ) {
+    const skip = Math.min(
+      plan.count,
+      live.capacity,
+      MEMORY_CHUNK_ROWS - (live.rowCount % MEMORY_CHUNK_ROWS),
+    );
+    fresh = { rows: plan.rows, from: plan.from + skip, count: plan.count - skip };
+  }
   let chunkSet = 0,
+    arenaSet = 0,
     varlen = 0,
     widen = 0;
   for (let c = 0; c < columns.length; c++) {
@@ -262,12 +292,12 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
     // one-row resize in `stepCharge`.
     // A dense append (`denseAppend`; a fresh chunk has no nulls) resizes once: no half.
     const vector = need(input[c]);
-    const data = inputBytes(vector, plan);
+    const data = inputBytes(vector, fresh);
     if (data > 256) {
       let size = 512;
       while (size < data) size *= 2;
-      const half = plan.count > 1 && !denseAppend(vector, plan, false) ? size / 2 : 0;
-      chunkSet +=
+      const half = fresh.count > 1 && !denseAppend(vector, fresh, false) ? size / 2 : 0;
+      const arena =
         t.replay === true
           ? plan.count > 1
             ? // Replay's exact charge follows the arena as its values arrive, one resize at a
@@ -277,9 +307,11 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
               // quote other work waits behind.
               half === 0
               ? size - 256
-              : arenaGrowthPeak(vector, plan, 256) - 256
+              : arenaGrowthPeak(vector, fresh, 256) - 256
             : 0
           : Math.max(0, size + half - 256 - 2 * data);
+      chunkSet += arena;
+      if (t.replay === true) arenaSet += arena;
     }
   }
   // A new memtable's key deltas start empty: their growth for the rows it may take.
@@ -296,15 +328,17 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
     freshDeltas +
     columns.length * 4 +
     2 * 8 * varlen * Math.ceil(limit / MEMORY_CHUNK_ROWS);
-  const live = t.live();
   let bytes = 0,
+    arenas = 0,
     rest = plan.count;
   if (takesRows(t, live, plan.count) && rest > 0) {
     const take = Math.min(rest, live.capacity);
     const first = Math.floor(live.rowCount / MEMORY_CHUNK_ROWS),
       last = Math.floor((live.rowCount + take - 1) / MEMORY_CHUNK_ROWS),
       existing = live.chunks[0]?.length ?? 0;
-    bytes += chunkSet * Math.max(0, last - Math.max(first, existing) + 1);
+    const opened = Math.max(0, last - Math.max(first, existing) + 1);
+    bytes += chunkSet * opened;
+    arenas += arenaSet * opened;
     // Rows that fill the live memtable's partial last chunk may allocate its lazy arrays there
     // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it (#70
     // round 16 review, P2: 32 columns' first bitmaps were left out when the step crossed into a
@@ -325,12 +359,13 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
       bytes += memtable(live.limit) - t.def.indexes.length * freshDeltaBytes(t) - freshDeltas;
     rest -= take;
   }
-  if (rest > 0)
-    bytes +=
-      memtable(t.memtableRows ?? live?.limit ?? MEMORY_CHUNK_ROWS) +
-      chunkSet * Math.ceil(rest / MEMORY_CHUNK_ROWS);
+  if (rest > 0) {
+    const opened = Math.ceil(rest / MEMORY_CHUNK_ROWS);
+    bytes += memtable(t.memtableRows ?? live?.limit ?? MEMORY_CHUNK_ROWS) + chunkSet * opened;
+    arenas += arenaSet * opened;
+  }
   // A new chunk may widen as its rows arrive: one widened array beside the step's chunks at most.
-  return bytes > 0 ? bytes + widen : bytes;
+  return { bytes: bytes > 0 ? bytes + widen : bytes, arenas };
 }
 
 /**
@@ -366,17 +401,28 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
     lazy += widen;
     return growth(t, columns, plan) + lazy + deltaGrowth(t, columns, plan);
   }
+  const open = openingParts(t, columns, plan);
+  const grown = arenaGrowth(t, columns, plan);
+  if (t.replay === true && plan.count > 1)
+    // Replay of several rows grows the live chunk's arenas, then any new chunk's: a step that
+    // fills the live memtable's last chunk and opens the next (`Memtable.append` splits it there)
+    // peaks at the old arenas' peak (a replaced half beside each resize), or at their final sizes
+    // beside the new arenas' peak, whichever is larger. Not their sum (#70 round 17 gate, P2
+    // residual): the old arenas' replaced halves are gone before the new arenas grow. A step
+    // with no new chunk (`open.arenas` 0) is charged the old arenas' peak, as before.
+    return (
+      open.bytes -
+      open.arenas +
+      Math.max(grown.peak, grown.final + open.arenas) +
+      deltaGrowth(t, columns, plan)
+    );
   let fresh = 0;
   for (let c = 0; c < columns.length; c++) {
     const data = inputBytes(need(columns[c]), plan);
     // Replay: a one-row step's one resize; several rows' arenas are charged in `opening`.
     fresh += t.replay === true ? (plan.count === 1 ? oneRowArenaBytes(data) : 0) : 2 * data;
   }
-  return (
-    opening(t, columns, plan) +
-    Math.max(fresh, growth(t, columns, plan)) +
-    deltaGrowth(t, columns, plan)
-  );
+  return open.bytes + Math.max(fresh, grown.peak) + deltaGrowth(t, columns, plan);
 }
 
 /** Whether `liveMemtable` keeps `live` for the step and every row lands in its last chunk,
@@ -669,12 +715,31 @@ function sameKey(
  * it is never made), or its last chunk has no row left.
  */
 export function growth(t: StepTable, columns: readonly Vector[], plan: RowPlan): number {
+  return arenaGrowth(t, columns, plan).peak;
+}
+
+const NO_GROWTH = { peak: 0, final: 0 } as const;
+
+/**
+ * `growth` (`peak`), and how much larger the live arenas are once the step's rows are in
+ * (`final`): no replaced half then.
+ */
+function arenaGrowth(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+): { readonly peak: number; readonly final: number } {
   const live = t.live();
   if (t.replay === true) {
-    if (!takesRows(t, live, plan.count)) return 0;
-    if (live.rowCount >= (live.chunks[0]?.length ?? 0) * MEMORY_CHUNK_ROWS) return 0;
-  } else if (live?.state !== "live") return 0;
-  let bytes = 0;
+    if (!takesRows(t, live, plan.count)) return NO_GROWTH;
+    if (live.rowCount >= (live.chunks[0]?.length ?? 0) * MEMORY_CHUNK_ROWS) return NO_GROWTH;
+    // Only the rows that fit the last chunk reach its arena (`Memtable.append` splits a step at
+    // a chunk boundary); the rest are the next chunk's, priced in `opening`.
+    const room = MEMORY_CHUNK_ROWS - (live.rowCount % MEMORY_CHUNK_ROWS);
+    if (room < plan.count) plan = { rows: plan.rows, from: plan.from, count: room };
+  } else if (live?.state !== "live") return NO_GROWTH;
+  let bytes = 0,
+    final = 0;
   for (let c = 0; c < columns.length; c++) {
     const chunk = live.chunks[c]?.at(-1),
       arena = chunk?.arena;
@@ -684,6 +749,7 @@ export function growth(t: StepTable, columns: readonly Vector[], plan: RowPlan):
     if (wanted <= arena.length) continue;
     let size = arena.length * 2;
     while (size < wanted) size *= 2;
+    final += size - arena.length;
     // One row resizes an arena once (`ColumnChunk.#putBytes` jumps to the size it needs), and
     // so does a dense append of several (`denseAppend`).
     const once = plan.count === 1 || denseAppend(vector, plan, chunk.validity !== null);
@@ -696,7 +762,7 @@ export function growth(t: StepTable, columns: readonly Vector[], plan: RowPlan):
     }
     bytes += size + (once ? 0 : Math.max(0, size / 2 - arena.length));
   }
-  return bytes;
+  return { peak: bytes, final };
 }
 
 /** Only key-bearing input needs the new byte-sliced ingress. Large unindexed payloads keep

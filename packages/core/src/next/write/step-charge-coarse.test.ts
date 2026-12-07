@@ -26,7 +26,11 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { ColumnDef, TableDef } from "../access/catalog.js";
-import { createReach, REPLAY_COARSE_BOUND_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  REPLAY_COARSE_BOUND_REACH,
+  REPLAY_CROSSING_ARENA_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { PhysicalType } from "../types.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
@@ -36,12 +40,14 @@ import { DecimalSpecial } from "../vector/vector.js";
 import { need } from "./bytes.js";
 import { isNullAt } from "./columns.js";
 import { Memtable } from "./memtable.js";
+import { orderedSlabBytes } from "./ordered-entries.js";
 import {
   coarseLiveBound,
   coarseTable,
   liveStepBound,
   replayEntryBytes,
   stepCharge,
+  takesRows,
   type StepTable,
 } from "./step-charge.js";
 import { column, INT, ints, TEXT, texts } from "./test-support.js";
@@ -426,10 +432,24 @@ for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03])
           reach.reach("crosses into a new chunk");
           if (s.nulls && !s.filledNulls) reach.reach("first NULL in the old chunk while crossing");
           const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+          const used = allocate().total;
+          expect(used, "a crossing step allocates within its exact charge").toBeLessThanOrEqual(
+            exact,
+          );
+          // Its exact charge is what a wait or a refusal names: at most the replay campaign's
+          // factor over what it uses plus one step's slack (testing/replay-admission.test-support.ts
+          // `QUOTE_FACTOR`, `slackBound`; docs/engine/memory.mdx "Opening after a crash"). Rows
+          // that stay in the old chunk do not grow the new chunk's arena, nor the rows past it
+          // the old one's.
+          const valid = indexes.filter((index) => !invalid.has(index.id)).length;
+          const slack =
+            1.5 * 2 ** 20 +
+            64 * 1024 +
+            valid * (orderedSlabBytes(2049) + 512 + 16 * (2049 + Math.ceil(s.deltaKeys / 32)));
           expect(
-            allocate().total,
-            "a crossing step allocates within its exact charge",
-          ).toBeLessThanOrEqual(exact);
+            exact,
+            "a crossing step's exact charge within the quote factor and one step's slack of its use",
+          ).toBeLessThanOrEqual(1.25 * used + slack);
           return;
         }
         if (coarse === Infinity) {
@@ -483,4 +503,111 @@ for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03])
 
 it("reaches the step shapes it checks", () => {
   reach.assertReached();
+});
+
+/**
+ * A step that fills the live memtable's last chunk and opens the next (#70 round 17 gate, P2):
+ * `Memtable.append` splits it there, so the old chunk's arenas take only the rows that fit them and
+ * reach their peak first, then hold their final size while the new chunk's arenas grow. Its exact
+ * charge prices that order: the old arenas' growth to their peak, or their final growth beside the
+ * new arenas' peak, whichever is larger (`stepCharge`); not the step's every row in each chunk
+ * (the gate's 505×), and not the two peaks summed (the gate's candidate, up to the new arena more).
+ *
+ * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists; and the
+ * memory page (docs/engine/memory.mdx "Opening after a crash"): a step is sized exactly but for its
+ * named parts sized at their peaks. Here the step has none of those parts (one varlen column,
+ * INT columns, no index: no key batch, key delta, entries or widening arrays), so its exact charge
+ * is at least what it allocates at its peak, measured on the real `Memtable.append`, and at most
+ * that plus the fixed arrays' slack of 64 KiB.
+ */
+const crossingReach = createReach("replay crossing arenas", REPLAY_CROSSING_ARENA_REACH);
+const crossings = fc.record({
+  ints: fc.integer({ min: 0, max: 2 }),
+  filled: fc.integer({ min: 1, max: 2047 }),
+  filledLength: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
+  // The rows past the old chunk: 1 to `filled` (a step takes at most 2,048 rows).
+  past: fc.integer({ min: 1, max: 2047 }),
+  from: fc.integer({ min: 0, max: 8 }),
+  length: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
+  spread: fc.integer({ min: 0, max: 512 }),
+  nulls: fc.boolean(),
+});
+
+for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13]))
+  it(`a step that crosses into a new chunk is charged its arenas in order (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(crossings, (c) => {
+        crossingReach.beginHistory();
+        const kinds: Kind[] = ["text", ...Array.from({ length: c.ints }, () => "int" as const)];
+        const columns = kinds.map(
+          (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
+        );
+        const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+        const counter = counting();
+        const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
+        const lengthsOf = (length: number, rows: number) =>
+          Array.from({ length: rows }, (_, k) => length + ((k * 7919) % (c.spread + 1)));
+        const fixed = { wide: false, tier: "safe" as const, specials: false };
+        memtable.append(
+          kinds.map((kind) =>
+            vectorOf(
+              kind,
+              c.filled,
+              { ...fixed, lengths: lengthsOf(c.filledLength, c.filled) },
+              false,
+              10_000,
+            ),
+          ),
+          null,
+          0,
+          c.filled,
+        );
+        const count = 2048 - c.filled + Math.min(c.past, c.filled);
+        const lengths = lengthsOf(c.length, c.from + count);
+        const input = kinds.map((kind) =>
+          vectorOf(kind, c.from + count, { ...fixed, lengths }, c.nulls, 0),
+        );
+        const t: StepTable = {
+          def,
+          invalid: () => false,
+          live: () => memtable,
+          memtableRows: undefined,
+          replay: true,
+          key: (vectors, columnId) => need(vectors[columnId]),
+        };
+        const plan = { rows: null, from: c.from, count };
+        // The live memtable takes the step only as the engine admits it (a full one is replaced).
+        if (!takesRows(t, memtable, count)) return;
+        expect(liveStepBound({ ...t, bound: true }, input, plan), "not into the live chunks").toBe(
+          null,
+        );
+        const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+        const old = need(memtable.chunks[0]?.at(-1));
+        const before = old.arena?.length ?? 0;
+        const start = counter.held();
+        counter.mark();
+        memtable.append(input, null, c.from, count);
+        const used = counter.peakFrom(start);
+        const opened = need(memtable.chunks[0]?.at(-1));
+        expect(opened, "the step opened a new chunk").not.toBe(old);
+        crossingReach.reach("crosses into a new chunk");
+        const grew = (old.arena?.length ?? 0) > before;
+        const fresh = (opened.arena?.length ?? 0) >= 64 * 1024;
+        if (grew) crossingReach.reach("old arena resizes");
+        if (fresh) crossingReach.reach("new arena past 64 KiB");
+        if (grew && fresh) crossingReach.reach("both arenas grow");
+        if (c.nulls) crossingReach.reach("NULL input");
+        if (c.ints > 0) crossingReach.reach("INT columns beside the varlen one");
+        expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+        expect(
+          exact,
+          "its exact charge within 64 KiB of what it allocates at its peak",
+        ).toBeLessThanOrEqual(used + 64 * 1024);
+      }),
+      { seed, numRuns: 100 },
+    );
+  });
+
+it("reaches the crossing shapes it checks", () => {
+  crossingReach.assertReached();
 });

@@ -15038,6 +15038,17 @@ export const REPLAY_COARSE_BOUND_REACH = [
   "first NULL in the old chunk while crossing",
 ] as const;
 
+/** #70 round 17 gate, P2: a replayed step that fills a chunk and opens the next
+ * (next/write/step-charge-coarse.test.ts, "a step that crosses into a new chunk"). */
+export const REPLAY_CROSSING_ARENA_REACH = [
+  "crosses into a new chunk",
+  "old arena resizes",
+  "new arena past 64 KiB",
+  "both arenas grow",
+  "NULL input",
+  "INT columns beside the varlen one",
+] as const;
+
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against
  * precise (testing/replay-coarse-schedule.test.ts). */
 export const REPLAY_COARSE_SCHEDULE_REACH = [
