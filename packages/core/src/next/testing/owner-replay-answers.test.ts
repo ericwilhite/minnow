@@ -5,21 +5,24 @@
  * truer or falser than the first answer was. Reopens go both ways the ledger lives: the log tail
  * (no root covers the commit) and the root's checkpoint (the root covers it).
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { chunkReads } from "../exec/scan.js";
+import { CLIENT_RETRY_WINDOW_MS } from "../format/ledger.js";
 import { createLowerer } from "../lower/create.js";
 import { composeEngine } from "../owner/compose.js";
 import type { OwnerMessage } from "../owner/protocol.js";
 import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
+import { FileStoreSession } from "../storage/file-store.js";
 import { Harness } from "../write/test-support.js";
+import { phaseGate } from "./mutation-owner.test-support.js";
 import { raw } from "./owner-harness.js";
 
 const clientId = "c1".repeat(16);
 const otherId = "c2".repeat(16);
 const setupId = "c3".repeat(16);
 
-function serve(h: Harness) {
+function serve(h: Harness, now: () => number = Date.now) {
   const engine = composeEngine({
     planner: createLowerer(),
     writePath: h.path,
@@ -31,6 +34,7 @@ function serve(h: Harness) {
     ownerId: "o",
     epoch: 1,
     build: "t",
+    now,
     snapshots: {
       governor: h.governor,
       exportMinimumBytes: 0,
@@ -156,3 +160,138 @@ it.each([
   expect(entries(replay)).toBe(last);
   expect(replay.replayed).toBe(true);
 });
+
+/**
+ * Opens an import on `peer`: a replacement is in progress from delivery (it waits for running
+ * requests before it answers) until the returned `abort` (seq + 1).
+ */
+async function openImport(peer: Peer, seq: number, meanwhile?: () => void) {
+  peer.deliver({ ...peer.statement(seq, ""), t: "admin", op: "snapshotImportOpen", args: [] });
+  meanwhile?.();
+  const opened = await peer.reply(seq);
+  if (opened.t !== "value") throw new Error(`no import: ${JSON.stringify(opened)}`);
+  return async () => {
+    peer.deliver({
+      ...peer.statement(seq + 1, ""),
+      t: "admin",
+      op: "snapshotImportAbort",
+      args: [opened.value],
+    });
+    await peer.reply(seq + 1);
+  };
+}
+const answerOf = (answer: OwnerMessage) =>
+  answer.t === "error"
+    ? `error ${answer.error.name}`
+    : answer.t === "done"
+      ? `done ${answer.summary.command} replayed=${String(answer.summary.replayed)}`
+      : answer.t;
+
+/**
+ * A request past the retry window is expired, whichever way it reaches the owner (format/ledger.ts
+ * `admit`: expiry is checked before anything the ledger holds). The same recorded INSERT is resent
+ * at the same owner clock, once through ordinary admission and once while another client's import
+ * holds the database (the refusal path, which answered from the held outcome).
+ */
+it.each(["ordinary", "replacement"] as const)(
+  "a recorded request past the retry window is expired: %s",
+  async (path) => {
+    const h = new Harness();
+    await h.open();
+    let now = Date.now();
+    const s = serve(h, () => now);
+    try {
+      const peer = raw(s.server, clientId),
+        other = raw(s.server, otherId);
+      await done(peer, 1, "CREATE TABLE m (k int)");
+      const write = peer.statement(2, "INSERT INTO m VALUES (7)");
+      write.sentAtMs = now;
+      peer.deliver(write);
+      expect(answerOf(await peer.reply(2))).toBe("done INSERT replayed=false");
+      expect(s.engine.ledger.recorded(clientId, 2)?.kind).toBe("committed");
+      const abort = path === "replacement" ? await openImport(other, 1) : null;
+      now = write.sentAtMs + CLIENT_RETRY_WINDOW_MS + 1;
+      peer.replies.length = 0;
+      peer.deliver({ ...write, retry: true });
+      const answer = answerOf(await peer.reply(2));
+      await abort?.();
+      expect(answer).toBe("error RequestExpiredError");
+    } finally {
+      await s.close();
+      await h.close();
+    }
+  },
+);
+
+/**
+ * A duplicate of a write whose original is still running is never told "nothing took effect"
+ * (owner/errors.ts `SnapshotHandleError`): the original may commit. The original INSERT is held in
+ * its log append, past the autocommit boundary, while another client opens an import, and the
+ * same message is delivered again without `retry`. Before durability (`held`) the duplicate waits
+ * for the original and is answered from its outcome; after it (`durable`) it is answered from the
+ * ledger at once. Either way: one row, one answer, `INSERT` replayed, and no refusal recorded.
+ */
+it.each(["held", "durable"] as const)(
+  "a duplicate during a replacement while its original commits: %s",
+  async (side) => {
+    const h = new Harness("strict", "memory");
+    await h.open();
+    const s = serve(h);
+    const gate = phaseGate();
+    try {
+      const peer = raw(s.server, clientId),
+        other = raw(s.server, otherId);
+      await done(peer, 1, "CREATE TABLE m (k int)");
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver.
+      const append = FileStoreSession.prototype.appendLog;
+      vi.spyOn(FileStoreSession.prototype, "appendLog").mockImplementationOnce(async function (
+        this: FileStoreSession,
+        ...args
+      ) {
+        if (side === "held") await gate.wait();
+        return append.apply(this, args);
+      });
+      const write = peer.statement(2, "INSERT INTO m VALUES (10)");
+      peer.deliver(write);
+      if (side === "held") {
+        await gate.entered;
+        expect(s.engine.ledger.recorded(clientId, 2)).toBeUndefined();
+        expect(s.server.inFlight.has(`${clientId}:2`)).toBe(true);
+      } else {
+        await peer.reply(2);
+        expect(s.engine.ledger.recorded(clientId, 2)?.kind).toBe("committed");
+      }
+      // The import is reserved at once and waits for W: W's duplicate arrives meanwhile.
+      const before = peer.replies.length;
+      let early: string[] = [];
+      const abort = await openImport(other, 1, () => {
+        peer.deliver(write);
+        early = peer.replies.slice(before).map(answerOf);
+        gate.release();
+      });
+      const answers = async () => {
+        for (let turn = 0; turn < 64; turn++) await new Promise((r) => setImmediate(r));
+        return peer.replies
+          .filter((m) => "seq" in m && m.seq === 2 && (m.t === "done" || m.t === "error"))
+          .map(answerOf);
+      };
+      const all = await answers();
+      await abort();
+      // Nothing was answered before the original settled; then the original and its duplicate.
+      expect(side === "held" ? early : []).toEqual([]);
+      expect(all).toEqual(["done INSERT replayed=false", "done INSERT replayed=true"]);
+      expect(s.engine.ledger.recorded(clientId, 2)).toMatchObject({
+        kind: "committed",
+        counts: { m: 1 },
+      });
+      const fresh = raw(s.server, setupId);
+      fresh.deliver(fresh.statement(1, "SELECT count(*) FROM m"));
+      expect(await fresh.reply(1)).toMatchObject({ t: "done", summary: { rowCount: 1 } });
+    } finally {
+      gate.release();
+      vi.restoreAllMocks();
+      await s.close();
+      await h.close();
+    }
+  },
+);

@@ -3149,7 +3149,10 @@ was renamed. The outcome also keeps the write's command tag, so a replay reports
 `UPDATE` and so on with its original row count even when it no longer plans. A resend refused
 during a snapshot restore is answered from that saved outcome too, without planning: a plain
 write gets its original command tag and counts, a write that returned rows gets
-`CommittedWithoutResultError`, and a saved failure gets `RecordedFailureError`.
+`CommittedWithoutResultError`, and a saved failure gets `RecordedFailureError`. The
+refusal applies admission's checks first: a resend past the retry window gets
+`RequestExpiredError` whether or not a restore is in progress, and a duplicate whose original is
+still running waits for it instead of being told that nothing took effect.
 Never-sent requests retain proven no effect; low-level reads keep their existing
 reachability errors. `ProtocolClientOptions.errorRegistry` copies client-side domain
 prototypes once, with owner builtins protected. Wire code, SQLSTATE, identity fields

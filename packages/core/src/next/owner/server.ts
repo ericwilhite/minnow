@@ -68,7 +68,13 @@ import {
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
-import { ledgerAction, ledgerIdentity, ledgerScope, type AnsweredRequest } from "./outcomes.js";
+import {
+  ledgerAction,
+  ledgerIdentity,
+  ledgerScope,
+  type AnsweredRequest,
+  type OwnerLedger,
+} from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
   ALIVE_INTERVAL_MS,
@@ -878,44 +884,75 @@ class Connection {
     return true;
   }
 
+  /** What admission would answer this request, without admitting it (`RequestLedger.peek`). */
+  #peek(request: Request): ReturnType<OwnerLedger["peek"]> {
+    return this.#server.engine.ledger.peek(
+      {
+        clientId: this.clientId,
+        sequence: request.seq,
+        sentAtMs: request.sentAtMs,
+        resolvedThrough: request.resolvedThrough,
+      },
+      this.#server.now(),
+    );
+  }
+
   /**
-   * A replacement in progress refuses the request. The ledger is asked first, whatever the sender
-   * says: a request whose outcome it holds took effect, and is answered from it ("Exactly-once";
-   * a peer may deliver one request twice without `retry`, #93 round 9 review). Otherwise a request
-   * sent for the first time has run nowhere: "replacement in progress", nothing took effect. A
-   * resent one may already have run on its old connection (an autocommit write past its commit
-   * point commits there, #93 round 7 review, P1): an unknown effect, never "nothing took effect".
-   * A held outcome is answered from the ledger record alone (`#replay`), with no plan and no
-   * catalog: a failure as `RecordedFailureError`, a write that returned rows as
-   * `CommittedWithoutResultError` when rows were asked for, any other commit as `done` with its
+   * A replacement in progress (or a cancel before it ran) refuses the request. The ledger is
+   * asked first, whatever the sender says, with admission's own checks (`RequestLedger.peek`) and
+   * in its order: an expired request is expired here too, and a stale one is not answered. A
+   * request whose outcome the ledger holds took effect, and is answered from it ("Exactly-once";
+   * a peer may deliver one request twice without `retry`, #93 round 9 review). A request whose
+   * original is still running has an effect no one knows yet: it waits for the original, then is
+   * answered from the ledger, or as an unknown effect if nothing was recorded; the refusal records
+   * nothing. Otherwise a request sent for the first time has run nowhere: "replacement in
+   * progress", nothing took effect. A resent one may already have run on its old connection (an
+   * autocommit write past its commit point commits there, #93 round 7 review, P1): an unknown
+   * effect, never "nothing took effect". A held outcome is answered from the ledger record
+   * (`#replay`), not from a plan: a failure as `RecordedFailureError`, a write that returned rows
+   * as `CommittedWithoutResultError` when rows were asked for, any other commit as `done` with its
    * recorded command tag and counts.
    */
-  #refuseForReplacement(request: Request, slot: SessionSlot | null): void {
-    const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
-    if (!request.retry && outcome === undefined) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
-      });
-      return;
+  #refuseForReplacement(
+    request: Request,
+    slot: SessionSlot | null,
+    waited = false,
+  ): void | Promise<void> {
+    const known = this.#peek(request);
+    switch (known.kind) {
+      case "expired":
+      case "stale":
+      case "window":
+      case "duplicate":
+        return this.#answerAdmission(request, known, slot);
+      case "inFlight": {
+        const original = this.#server.inFlight.get(`${this.clientId}:${String(request.seq)}`);
+        if (original !== undefined && !waited)
+          return original.then(() => this.#refuseForReplacement(request, slot, true));
+        break;
+      }
+      case "none":
+        if (!request.retry && !waited) {
+          this.post({
+            t: "error",
+            seq: request.seq,
+            error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
+          });
+          return;
+        }
     }
-    if (outcome === undefined) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new SessionLostError("result", request.seq, "unknown")),
-      });
-      return;
-    }
-    this.#replay(request, outcome, slot);
+    this.post({
+      t: "error",
+      seq: request.seq,
+      error: toWireError(new SessionLostError("result", request.seq, "unknown")),
+    });
   }
 
   #request(request: Request): void {
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request)) {
       const session = "session" in request ? (request.session ?? 0) : 0;
-      this.#refuseForReplacement(request, this.#sessions.get(session) ?? null);
+      void this.#refuseForReplacement(request, this.#sessions.get(session) ?? null);
       return;
     }
     if (request.t === "admin" && isSnapshotOp(request.op)) {
@@ -990,16 +1027,13 @@ class Connection {
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
       // A cancelled queued request never ran here. A resend may have run on its old connection,
-      // and a request the ledger holds an outcome for ran already, however it was sent: whether a
-      // replacement's drain or its caller cancelled it, answer its recorded outcome or an unknown
-      // effect, never "cancelled before it took effect".
+      // and a request the ledger knows (held, running, expired or stale) is answered as admission
+      // would, however it was sent: whether a replacement's drain or its caller cancelled it,
+      // answer from the ledger or as an unknown effect, never "cancelled before it took effect".
       if (queued.cancelled) {
         unblock();
-        if (
-          request.retry ||
-          this.#server.engine.ledger.recorded(this.clientId, request.seq) !== undefined
-        ) {
-          if (!this.#refuseReplaced(request)) this.#refuseForReplacement(request, slot);
+        if (request.retry || this.#peek(request).kind !== "none") {
+          if (!this.#refuseReplaced(request)) void this.#refuseForReplacement(request, slot);
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
@@ -1117,10 +1151,8 @@ class Connection {
   #serveOne(request: Request, slot: SessionSlot | null): void | Promise<void> {
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
-    if (!this.#server.replacementAllows(this, request)) {
-      this.#refuseForReplacement(request, slot);
-      return;
-    }
+    if (!this.#server.replacementAllows(this, request))
+      return this.#refuseForReplacement(request, slot);
     const server = this.#server;
     const engine = server.engine;
     // Plan first (synchronous, cached): the scope depends on what the statement is.

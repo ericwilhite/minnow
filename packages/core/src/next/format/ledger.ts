@@ -200,12 +200,8 @@ export class RequestLedger {
     const client = this.#client(request.clientId, nowMs);
     client.lastSeenMs = nowMs;
     this.#acknowledge(client, request.resolvedThrough);
-    if (request.sequence <= client.resolvedThrough) return { kind: "stale" };
-    if (request.sequence > client.resolvedThrough + MAX_OUTSTANDING_REQUESTS)
-      return { kind: "window" };
-    const held = client.outcomes.get(request.sequence);
-    if (held !== undefined) return { kind: "duplicate", outcome: held.outcome };
-    if (client.inFlight.has(request.sequence)) return { kind: "inFlight" };
+    const known = this.#known(client, request.sequence, client.resolvedThrough);
+    if (known !== null) return known;
     if (
       request.scope === "transaction" &&
       request.generation <= (client.ended.get(request.sessionId)?.generation ?? 0)
@@ -217,6 +213,37 @@ export class RequestLedger {
       scope: request.scope,
     });
     return { kind: "execute" };
+  }
+
+  /**
+   * What `admit` would answer a request without admitting it, for a request the owner refuses
+   * rather than runs (owner/server.ts `#refuseForReplacement`): the same checks in the same order,
+   * expiry first, then stale and window against the newer of the recorded and the request's
+   * acknowledgement, the held outcome, the original in flight. `none` where `admit` would execute.
+   * Reads only: no acknowledgement, no in-flight entry, nothing recorded.
+   */
+  peek(
+    request: Pick<RequestIdentity, "clientId" | "sequence" | "sentAtMs" | "resolvedThrough">,
+    nowMs: number,
+  ): Exclude<Admission, { kind: "execute" | "sessionLost" }> | { readonly kind: "none" } {
+    if (nowMs - request.sentAtMs > CLIENT_RETRY_WINDOW_MS) return { kind: "expired" };
+    const client = this.#clients.get(request.clientId);
+    const through = Math.max(client?.resolvedThrough ?? 0, request.resolvedThrough);
+    return this.#known(client, request.sequence, through) ?? { kind: "none" };
+  }
+
+  /** Admission's checks after expiry that run nothing: stale, window, held, in flight. */
+  #known(
+    client: ClientState | undefined,
+    sequence: number,
+    resolvedThrough: number,
+  ): Exclude<Admission, { kind: "execute" | "expired" | "sessionLost" }> | null {
+    if (sequence <= resolvedThrough) return { kind: "stale" };
+    if (sequence > resolvedThrough + MAX_OUTSTANDING_REQUESTS) return { kind: "window" };
+    const held = client?.outcomes.get(sequence);
+    if (held !== undefined) return { kind: "duplicate", outcome: held.outcome };
+    if (client?.inFlight.has(sequence) === true) return { kind: "inFlight" };
+    return null;
   }
 
   /**

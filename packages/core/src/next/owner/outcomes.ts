@@ -47,8 +47,15 @@ export interface OwnerLedger {
    * ended (or it was never admitted), so a retry is `sessionLost`.
    */
   record(clientId: string, sequence: number, outcome: Outcome): boolean;
-  /** The outcome it holds for a request, read without admitting anything (a resend refused
-   * during a replacement is answered with it). */
+  /**
+   * What `admit` would answer, without admitting: expiry, stale, window, held, in flight, or
+   * `none` (a request refused during a replacement or cancelled before it ran is answered so).
+   */
+  peek(
+    request: Pick<RequestIdentity, "clientId" | "sequence" | "sentAtMs" | "resolvedThrough">,
+    nowMs: number,
+  ): Exclude<Admission, { kind: "execute" | "sessionLost" }> | { readonly kind: "none" };
+  /** The outcome it holds for a request, read without admitting anything. */
   recorded(clientId: string, sequence: number): Outcome | undefined;
   /**
    * Generations ≤ `generation` of the session ended: drop their `transaction`-scope requests and

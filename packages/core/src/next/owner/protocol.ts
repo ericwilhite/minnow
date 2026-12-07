@@ -119,6 +119,9 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   resendable is refused with `SessionLostError` and never executed. So a transaction's
  *   statements never run outside it. A resend refused by a replacement or cancelled in its
  *   session queue replays a recorded outcome; without one even a COMMIT has effect `unknown`.
+ *   Such a refusal asks the ledger what admission would answer, without admitting: a request
+ *   past the retry window is `RequestExpiredError` there too, and a duplicate whose original is
+ *   still running waits for it and is answered from its outcome, never "nothing took effect".
  * - A session with an open transaction belongs to its connection generation (B5-p2b reviews 1
  *   to 3). What a request does to its session's transaction comes from authority: a prepared
  *   statement's kind from this owner's `prepared` reply (`statementKind`), SQL text from the
