@@ -54,8 +54,9 @@ it("a store in main's development layout is refused, typed, and not changed", as
     "the refused open let go of the lock",
   ).toEqual([]);
   expect(h.governor.usedBytes, "the refused open gave back its startup grant").toBe(0);
-  // A secondary failure reporting the grant close must not replace the format refusal or skip
-  // the lease release. The first attempt above exercises the ordinary, fault-free unwind.
+  // A secondary failure reporting the grant close must not hide the format refusal or skip the
+  // lease release: the refusal comes first, then the close's failure. The first attempt above
+  // exercises the ordinary, fault-free unwind.
   watchGrants(h.governor, (grant) => {
     if (grant.label !== "startup") return;
     const close = grant.close.bind(grant);
@@ -65,8 +66,11 @@ it("a store in main's development layout is refused, typed, and not changed", as
     };
   });
   await expect(h.open()).rejects.toMatchObject({
-    name: "DurableFormatError",
-    code: "MINNOW_FORMAT_UNSUPPORTED",
+    name: "AggregateError",
+    errors: [
+      { name: "DurableFormatError", code: "MINNOW_FORMAT_UNSUPPORTED" },
+      { message: "startup close failed" },
+    ],
   });
   expect(await (h.backend as SimBackend).locks.query()).toEqual([]);
   expect(h.governor.usedBytes).toBe(0);

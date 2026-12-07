@@ -8,6 +8,9 @@
  * (eight closes with eight queued writers each left 56 listeners and all eight closed paths
  * reachable), and a write path whose open fails after it registered its commit listener removes
  * it from the signal it was added to (eight failed opens left eight on the caller's follower).
+ *
+ * #122 round 3: a Harness open joins its caller's signal (`Harness.signal`) with its own abort, and
+ * releases that join when the open is refused and when its engine closes.
  */
 // eslint-disable-next-line no-restricted-imports -- Test-only listener count.
 import { getEventListeners } from "node:events";
@@ -135,4 +138,35 @@ it("a write path whose open fails late leaves no listener on its signal", async 
       getEventListeners(ownedSignal(caller.signal), "abort").length,
   }).toEqual({ listeners: 0 });
   caller.abort();
+});
+
+it("a harness open takes its caller's signal, and lets go of it however the open ends", async () => {
+  const listeners = (signal: AbortSignal) =>
+    getEventListeners(signal, "abort").length +
+    getEventListeners(ownedSignal(signal), "abort").length;
+  // A caller that has already given up: the open is refused with its reason, holding nothing.
+  const stopped = new AbortController();
+  const reason = new Error("open cancelled");
+  stopped.abort(reason);
+  const cancelled = new Harness();
+  cancelled.signal = stopped.signal;
+  await expect(cancelled.open()).rejects.toBe(reason);
+  expect(cancelled.governor.usedBytes).toBe(0);
+  // A live caller: refused late (after the engine listens), and opened then closed.
+  const caller = new AbortController();
+  for (let i = 0; i < 8; i++) {
+    const h = new Harness();
+    h.signal = caller.signal;
+    const failure = new Error("registration failed");
+    vi.spyOn(h.governor, "registerPermanent").mockImplementationOnce(() => {
+      throw failure;
+    });
+    await expect(h.open()).rejects.toBe(failure);
+    expect(listeners(caller.signal), "after a refused open").toBe(0);
+    await h.open();
+    expect(listeners(caller.signal), "while the engine is open").toBeGreaterThan(0);
+    await h.close();
+    expect(listeners(caller.signal), "after its close").toBe(0);
+  }
+  expect(caller.signal.aborted).toBe(false);
 });

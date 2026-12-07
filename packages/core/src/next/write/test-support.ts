@@ -268,7 +268,11 @@ export class Harness {
       try {
         await release(opening);
       } catch (closing) {
-        console.error("Harness open cleanup failed", closing);
+        // The refusal first, then what its cleanup failed to let go, as the native open reports
+        // it (owner/native-boot.ts): a test that expects the refusal alone fails and sees both.
+        throw new AggregateError([error, closing], "Harness open and cleanup failed", {
+          cause: closing,
+        });
       }
       throw error;
     }
