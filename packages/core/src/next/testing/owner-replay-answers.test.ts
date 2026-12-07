@@ -1,0 +1,158 @@
+/**
+ * A recorded duplicate's answer, against the composed engine (owner/compose.ts) over the write
+ * path. The law (owner/protocol.ts "Exactly-once"): a committed duplicate is answered from its
+ * ledger record with the first answer's summary (`replayed: true`), and nothing it says may be
+ * truer or falser than the first answer was. Reopens go both ways the ledger lives: the log tail
+ * (no root covers the commit) and the root's checkpoint (the root covers it).
+ */
+import { expect, it } from "vitest";
+import { chunkReads } from "../exec/scan.js";
+import { createLowerer } from "../lower/create.js";
+import { composeEngine } from "../owner/compose.js";
+import type { OwnerMessage } from "../owner/protocol.js";
+import { OwnerServer } from "../owner/server.js";
+import { MemorySpillService } from "../spill/memory-spill.js";
+import { Harness } from "../write/test-support.js";
+import { raw } from "./owner-harness.js";
+
+const clientId = "c1".repeat(16);
+const otherId = "c2".repeat(16);
+const setupId = "c3".repeat(16);
+
+function serve(h: Harness) {
+  const engine = composeEngine({
+    planner: createLowerer(),
+    writePath: h.path,
+    governor: h.governor,
+    reads: chunkReads,
+    spill: new MemorySpillService(),
+  });
+  const server = new OwnerServer(engine, {
+    ownerId: "o",
+    epoch: 1,
+    build: "t",
+    snapshots: {
+      governor: h.governor,
+      exportMinimumBytes: 0,
+      importGrants: [],
+      export: () => Promise.reject(new Error("no export here")),
+      async import(source) {
+        for await (const chunk of source) void chunk;
+      },
+    },
+  });
+  return {
+    server,
+    engine,
+    async close() {
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      await engine.close();
+    },
+  };
+}
+
+type Peer = ReturnType<typeof raw>;
+async function done(peer: Peer, seq: number, text: string) {
+  peer.deliver(peer.statement(seq, text));
+  const answer = await peer.reply(seq);
+  if (answer.t !== "done") throw new Error(`${text}: ${JSON.stringify(answer)}`);
+  return answer;
+}
+const summaryOf = (answer: OwnerMessage) => {
+  if (answer.t !== "done") throw new Error(JSON.stringify(answer));
+  return answer.summary;
+};
+
+/**
+ * Opens a store, runs `before` on a client, then sends `seq`'s COMMIT and returns its first
+ * answer; reopens by the log tail or by a covering checkpoint, and returns the duplicate's answer.
+ */
+async function commitThenReopen(
+  via: "wal" | "checkpoint",
+  table: string,
+  before: (peer: Peer, setup: Peer) => Promise<void>,
+) {
+  const h = new Harness("strict", "sim", via === "checkpoint" ? 1 : undefined);
+  await h.open();
+  let s = serve(h);
+  try {
+    const peer = raw(s.server, clientId);
+    await before(peer, raw(s.server, setupId));
+    const commit = peer.statement(90, "COMMIT");
+    peer.deliver(commit);
+    const first = summaryOf(await peer.reply(90));
+    if (first.lsn === null) throw new Error("COMMIT did not commit");
+    // A later commit on another client, then a flush: the root then covers the COMMIT.
+    if (via === "checkpoint") {
+      await done(raw(s.server, otherId), 1, `INSERT INTO ${table} VALUES (7)`);
+      await h.path.quiesce();
+    }
+    await s.close();
+    await h.reopen();
+    s = serve(h);
+    expect(h.path.state().root.globalLsn >= first.lsn).toBe(via === "checkpoint");
+    const again = raw(s.server, clientId, 2);
+    again.deliver({ ...commit, retry: true });
+    return { first, replay: summaryOf(await again.reply(90)) };
+  } finally {
+    await s.close();
+    await h.close();
+  }
+}
+
+/**
+ * A transaction's COMMIT reports the rows it changed per table. The tally is a map with no
+ * prototype: a table may be named "constructor" (a count read through an inherited member became
+ * "function Object() { … }2", then NaN from the checkpoint's f64) or "__proto__" (a count assigned
+ * through the inherited setter vanished). Each place the tally starts afresh is reached in its
+ * own transaction of one session: the session's first, the next one after a COMMIT, and one whose
+ * ROLLBACK TO restores a savepoint taken before the table was touched. The last is reopened.
+ */
+it.each([
+  ["wal", "constructor"],
+  ["checkpoint", "constructor"],
+  ["wal", "__proto__"],
+  ["checkpoint", "__proto__"],
+] as const)("a COMMIT's counts for a table named like a member: %s, %s", async (via, name) => {
+  const table = `"${name}"`;
+  const entries = (answer: OwnerMessage | { counts: Record<string, number> | null }) => {
+    const counts = "t" in answer ? summaryOf(answer).counts : answer.counts;
+    return JSON.stringify(Object.entries(counts ?? {}).sort(([a], [b]) => (a < b ? -1 : 1)));
+  };
+  const earlier: string[] = [];
+  const { first, replay } = await commitThenReopen(via, table, async (peer, setup) => {
+    // Another client makes the tables: BEGIN is this session's first statement.
+    await done(setup, 1, `CREATE TABLE ${table} (k int)`);
+    await done(setup, 2, "CREATE TABLE m (k int)");
+    await done(peer, 1, "BEGIN");
+    await done(peer, 2, `INSERT INTO ${table} VALUES (1), (2)`);
+    await done(peer, 3, "INSERT INTO m VALUES (3)");
+    earlier.push(entries(await done(peer, 4, "COMMIT")));
+    await done(peer, 5, "BEGIN");
+    await done(peer, 6, `INSERT INTO ${table} VALUES (4)`);
+    earlier.push(entries(await done(peer, 7, "COMMIT")));
+    await done(peer, 8, "BEGIN");
+    await done(peer, 9, "SAVEPOINT a");
+    await done(peer, 10, `INSERT INTO ${table} VALUES (8)`);
+    await done(peer, 11, "ROLLBACK TO SAVEPOINT a");
+    await done(peer, 12, `INSERT INTO ${table} VALUES (5), (6)`);
+    await done(peer, 13, "INSERT INTO m VALUES (9)");
+  });
+  expect(earlier).toEqual([
+    JSON.stringify([
+      [name, 2],
+      ["m", 1],
+    ]),
+    JSON.stringify([[name, 1]]),
+  ]);
+  // The rolled-back row is not counted: 2 rows, not 3.
+  const last = JSON.stringify([
+    [name, 2],
+    ["m", 1],
+  ]);
+  expect(entries(first)).toBe(last);
+  expect(entries(replay)).toBe(last);
+  expect(replay.replayed).toBe(true);
+});

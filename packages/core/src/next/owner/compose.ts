@@ -308,6 +308,14 @@ function countsOf(
   return { [name]: summary.rowCount };
 }
 
+/**
+ * A map of affected rows per table, with no prototype: a table may be named "constructor" or
+ * "__proto__", and its count must start from nothing rather than from an inherited member.
+ */
+function countMap(from?: Readonly<Record<string, number>>): Record<string, number> {
+  return Object.assign(Object.create(null) as Record<string, number>, from);
+}
+
 /** Owner-local schema entry point; the transport client remains a separate composition. */
 export interface CatalogOwnerEngine extends OwnerEngine {
   /** Exclusive replacement only: no session or execution may survive this swap. */
@@ -765,7 +773,7 @@ class ComposedSession implements EngineSession {
   /** Rules against this transaction's own schema changes, on the same lifetime as its plans. */
   #txRules: RuleCache | null = null;
   /** Affected rows per table of the open transaction, for its COMMIT's frame and outcome. */
-  #txCounts: Record<string, number> = {};
+  #txCounts: Record<string, number> = countMap();
 
   constructor(engine: ComposedEngine, generation: number, sessionId: string) {
     this.#engine = engine;
@@ -949,7 +957,7 @@ class ComposedSession implements EngineSession {
     this.#savepoints = [];
     this.#privatePlans?.clear();
     this.#txRules?.clear();
-    this.#txCounts = {};
+    this.#txCounts = countMap();
   }
 
   #guard(statement: PlannedStatement): Error | null {
@@ -1569,7 +1577,7 @@ class ComposedSession implements EngineSession {
           name: lowered.savepoint ?? "",
           savepoint: this.#tx?.savepoint() ?? null,
           modes: { ...this.#modes },
-          counts: { ...this.#txCounts },
+          counts: countMap(this.#txCounts),
           hasWrites: this.#hasWrites,
         });
         return done(lowered.command);
@@ -1590,7 +1598,7 @@ class ComposedSession implements EngineSession {
           // Undoes everything after it; it stays, later ones go; counts as they were then.
           if (entry.savepoint !== null) this.#tx?.rollbackTo(entry.savepoint);
           this.#savepoints.length = index + 1;
-          this.#txCounts = { ...entry.counts };
+          this.#txCounts = countMap(entry.counts);
           this.#hasWrites = entry.hasWrites;
           this.#privatePlans?.clear();
           this.#txRules?.clear();
