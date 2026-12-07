@@ -688,6 +688,8 @@ class Connection {
   #hello(hello: Hello): void {
     const server = this.#server;
     const protocol = server.options.protocol ?? PROTOCOL_VERSION;
+    // A refusal is terminal: the connection ends here, whether or not the client says `bye`
+    // (a refused client drops its port, owner/client.ts `#refuseHandshake`).
     if (hello.protocol !== protocol) {
       this.post({
         t: "refused",
@@ -695,6 +697,7 @@ class Connection {
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
+      this.end("refused");
       return;
     }
     if (server.steppingDown !== null) {
@@ -704,6 +707,7 @@ class Connection {
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
+      this.end("refused");
       return;
     }
     if (typeof hello.clientId !== "string" || !/^[0-9a-f]{32}$/u.test(hello.clientId)) {
@@ -730,7 +734,7 @@ class Connection {
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
-      this.end("reconnected");
+      this.end("refused");
       return;
     }
     this.#databaseId = server.engine.databaseId;
@@ -742,6 +746,7 @@ class Connection {
         ownerProtocol: PROTOCOL_VERSION,
         ownerBuild: server.options.build,
       });
+      this.end("refused");
       return;
     }
     this.clientId = hello.clientId;
@@ -2202,7 +2207,10 @@ class Connection {
 
   // ---- ending ----
 
-  end(reason: "bye" | "reconnected" | "livenessLost" | "stepDown", keepPort = false): void {
+  end(
+    reason: "bye" | "reconnected" | "livenessLost" | "stepDown" | "refused",
+    keepPort = false,
+  ): void {
     if (this.#state === "closed") return;
     this.#state = "closed";
     for (const handle of this.#live.values()) handle.close();
