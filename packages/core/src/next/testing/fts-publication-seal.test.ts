@@ -136,6 +136,8 @@ for (const boundary of ["preflight", "streaming", "deferred append"] as const)
                         ["x".repeat(boundary === "streaming" ? SMALL_COMMIT_BYTES + 64 : 100000)]:
                           n,
                       },
+                      returning: false,
+                      command: "INSERT",
                     };
               const receipt = await tx.commit(request);
               cleanup();

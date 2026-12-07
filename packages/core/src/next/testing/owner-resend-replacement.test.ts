@@ -548,3 +548,143 @@ it.each(["control", "replacement", "queuedCancel"] as const)(
     expect(record.duplicate, trace).toMatch(/^\["(?:done|error CommittedWithoutResultError)"\]$/u);
   },
 );
+
+/**
+ * A committed RETURNING write whose duplicate no longer plans: another client renamed the
+ * returned column before the duplicate arrived (#93 round 9 review). The law (owner/protocol.ts
+ * "Exactly-once", next/README.md): a committed replay whose caller asked for RETURNING rows gets
+ * `CommittedWithoutResultError`, never a result with no rows. Whether rows were returned is the
+ * commit's own fact, kept with its outcome; it does not depend on the duplicate still planning.
+ * Shapes: W as SQL text or as a prepared statement; its duplicate as the client's resend after a
+ * reconnect, or as the same message delivered again on the same connection. A plain INSERT
+ * (no RETURNING) is the control: its duplicate is replayed as done. A plain INSERT that names the
+ * renamed column no longer plans either: its duplicate is replayed with the command tag and row
+ * count the commit recorded, never the request kind ("STATEMENT", which `affectedRows` reads as
+ * no row count).
+ */
+const renamed: Array<{
+  form: "text" | "prepared" | "plain" | "named";
+  path: "resend" | "duplicate";
+}> = [
+  { form: "text", path: "resend" },
+  { form: "text", path: "duplicate" },
+  { form: "prepared", path: "resend" },
+  { form: "prepared", path: "duplicate" },
+  { form: "plain", path: "duplicate" },
+  { form: "named", path: "duplicate" },
+];
+it.each(renamed)(
+  "a committed write's duplicate after its column was renamed: $form, $path",
+  async ({ form, path }) => {
+    const h = new Harness("strict", "memory", 1);
+    Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+    await h.open();
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: h.path,
+      governor: h.governor,
+      spill: new MemorySpillService(),
+      reads: chunkReads,
+    });
+    const server = new OwnerServer(engine, { ownerId: "o", epoch: 1, build: "t" });
+    const ports: MessagePort[] = [];
+    const direct = (): MessagePort => {
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1, port2);
+      server.accept(port1);
+      return port2;
+    };
+    // The writer's first connection goes through a relay that drops W's answers (so the writer
+    // resends it after a reconnect), keeps W's message, and keeps every owner answer by seq.
+    let armed = false;
+    let captured: Record<string, unknown> | null = null;
+    const answers = new Map<number, string[]>();
+    const owner = new MessageChannel(),
+      client = new MessageChannel();
+    ports.push(owner.port1, owner.port2, client.port1, client.port2);
+    server.accept(owner.port1);
+    owner.port2.onmessage = (event: MessageEvent) => {
+      const data = event.data as {
+        t: string;
+        seq?: unknown;
+        error?: { name?: string };
+        summary?: { replayed?: boolean; command?: string; rowCount?: number };
+      };
+      if (typeof data.seq === "number") {
+        // A replayed `done` also says its command tag and row count (the ledger's record).
+        const said =
+          data.t === "error"
+            ? `error ${String(data.error?.name)}`
+            : data.t === "done" && data.summary?.replayed === true
+              ? `done ${String(data.summary.command)} ${String(data.summary.rowCount)}`
+              : data.t;
+        answers.set(data.seq, [...(answers.get(data.seq) ?? []), said]);
+        if (data.seq === captured?.seq) return;
+      }
+      client.port1.postMessage(event.data);
+    };
+    client.port1.onmessage = (event: MessageEvent) => {
+      const data = event.data as Record<string, unknown>;
+      if (armed && data.t === "statement" && captured === null) captured = data;
+      owner.port2.postMessage(event.data);
+    };
+    const writer = new ProtocolClient(),
+      other = new ProtocolClient();
+    const record: Record<string, string> = { form, path };
+    try {
+      await writer.connect(client.port2);
+      await other.connect(direct());
+      await writer.query("CREATE TABLE m (k int)");
+      const text =
+        form === "named"
+          ? "INSERT INTO m (k) VALUES ($1)"
+          : `INSERT INTO m VALUES ($1)${form === "plain" ? "" : " RETURNING k"}`;
+      const prepared = form === "prepared" ? await writer.prepare(text) : null;
+      armed = true;
+      const write =
+        prepared === null ? writer.query(text, [10]) : writer.execute(prepared.id, [10]);
+      void write.catch(() => undefined);
+      await turns(64);
+      const w = captured as Record<string, unknown> | null;
+      if (w === null) throw new Error("W not captured");
+      const seq = w.seq as number;
+      const ends = (said: string) => said === "done" || said.startsWith("error");
+      const first = () => (answers.get(seq) ?? []).findIndex(ends);
+      record.first = (answers.get(seq) ?? [])[first()] ?? "none";
+      record.rename = await settle(other.query("ALTER TABLE m RENAME COLUMN k TO j"));
+      if (path === "resend") {
+        record.reconnect = await settle(writer.reconnect(direct()));
+        record.write = await settle(write);
+      } else {
+        owner.port2.postMessage({ ...w, retry: false });
+        await turns(64);
+        record.duplicate = JSON.stringify((answers.get(seq) ?? []).slice(first() + 1));
+      }
+      record.table = await settle(other.query("SELECT j FROM m"));
+    } finally {
+      writer.close();
+      other.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      for (const p of ports) p.close();
+      await engine.close();
+      await h.close();
+    }
+    const trace = JSON.stringify(record);
+    // The schedule first: W committed once and was answered on the old connection only.
+    expect(record.first, trace).toBe("done");
+    expect(record.rename, trace).toMatch(/^ok/u);
+    expect(record.table, trace).toBe("ok [[10]]");
+    if (path === "resend") {
+      expect(record.reconnect, trace).toBe("ok");
+      expect(record.write, trace).toMatch(/^CommittedWithoutResultError\(/u);
+    } else
+      expect(record.duplicate, trace).toBe(
+        // A plain INSERT is replayed with the tag and count the ledger recorded, planned or not.
+        form === "plain" || form === "named"
+          ? '["done INSERT 1"]'
+          : '["error CommittedWithoutResultError"]',
+      );
+  },
+);

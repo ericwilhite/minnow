@@ -102,10 +102,10 @@ export interface RunContext {
   readonly signal: AbortSignal;
   /**
    * The request identity for the commit frame, or null if this run commits nothing itself. The
-   * composition adds the affected-row counts it learns at execution and passes the whole B3
-   * `CommitRequest` to `commit()`.
+   * composition adds the affected-row counts it learns at execution, whether the statement
+   * returned rows and its command tag, and passes the whole B3 `CommitRequest` to `commit()`.
    */
-  readonly request: Omit<CommitRequest, "counts"> | null;
+  readonly request: Omit<CommitRequest, "counts" | "returning" | "command"> | null;
   /** Unreleased frame bytes allowed: the executor's `resultWindowBytes`. */
   readonly windowBytes: number;
   /** Upper bound on rows per frame, or null. */

@@ -589,7 +589,7 @@ const noRules: TableRules = {
 async function autocommitInsert(
   writePath: Pick<WritePath, "begin" | "durability">,
   batch: Batch,
-  request: Omit<CommitRequest, "counts">,
+  request: Omit<CommitRequest, "counts" | "returning" | "command">,
 ): Promise<number> {
   const transaction = await writePath.begin({ label: "client#1/request#7" });
   try {
@@ -602,7 +602,12 @@ async function autocommitInsert(
       statement.rollback();
       throw error;
     }
-    const receipt = await transaction.commit({ ...request, counts: { inserted } });
+    const receipt = await transaction.commit({
+      ...request,
+      counts: { inserted },
+      returning: false,
+      command: "INSERT",
+    });
     // `receipt.wrote` false: nothing committed; the owner settles the request (ledger.settle).
     if (writePath.durability === "strict") await receipt.durable; // relaxed: acknowledge now
     return inserted;

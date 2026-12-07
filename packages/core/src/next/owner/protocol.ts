@@ -108,10 +108,12 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - After a reconnect, the client resends every request it has no terminal reply for, unchanged
  *   (same seq, same `sentAtMs`, same cloned input), except those it already saw frames of (it
  *   fails those itself).
- * - The owner answers a recorded duplicate from the ledger: a committed write gets `done` with
- *   `summary.replayed: true` and the original counts. RETURNING rows are not replayed: the client
- *   rejects with `CommittedWithoutResultError` if the caller asked for them, or a refusal has
- *   no SQL plan to establish whether the committed write returned rows.
+ * - The owner answers a recorded duplicate from the ledger record alone, with no plan: a
+ *   committed write gets `done` with `summary.replayed: true`, its original command tag and its
+ *   original counts. RETURNING rows are not replayed: the
+ *   outcome records whether the write returned rows, and the client rejects with
+ *   `CommittedWithoutResultError` if it did and the caller asked for them, or a refusal has no
+ *   SQL plan to establish whether the committed write returned rows.
  * - `resendable` says whether a request means the same thing on a fresh connection (sequence.ts
  *   rules). A resent request (`retry`) that the ledger admits as first sight and that is not
  *   resendable is refused with `SessionLostError` and never executed. So a transaction's

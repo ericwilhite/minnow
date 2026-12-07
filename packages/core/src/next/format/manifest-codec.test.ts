@@ -398,6 +398,8 @@ const client: fc.Arbitrary<ClientLedgerEntry> = fc.record({
       lsn,
       counts: fc.dictionary(countKey, fc.double(), { maxKeys: 4 }),
       recordedAtMs: fc.double(),
+      returning: fc.boolean(),
+      command: fc.string({ unit: "grapheme", maxLength: 12 }),
     }),
     { maxLength: 5 },
   ),

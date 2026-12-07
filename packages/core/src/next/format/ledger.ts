@@ -26,7 +26,9 @@
  * - `inFlight`: the same request is executing: the duplicate waits for that execution's outcome.
  * - `duplicate`: the outcome is recorded: a committed write answers "already committed" with its
  *   original affected-row counts (RETURNING rows are not replayed: the duplicate gets counts
- *   only); a failure answers with the same error code.
+ *   only, and the outcome records whether the statement returned rows, so a caller that asked
+ *   for them is told they are lost even when the duplicate no longer plans); a failure answers
+ *   with the same error code.
  * - `sessionLost`: a `transaction`-scope request of a generation that has ended (and no outcome
  *   is held for it). Never executed: its transaction rolled back with the generation; the receiver
  *   answers `SessionLostError` (next/errors.ts).
@@ -106,6 +108,10 @@ export type Outcome =
       readonly kind: "committed";
       readonly lsn: number;
       readonly counts: Readonly<Record<string, number>>;
+      /** Whether the committed statement returned rows (RETURNING), which the ledger does not keep. */
+      readonly returning: boolean;
+      /** Its command tag (`INSERT`, `COMMIT`, …): a duplicate is answered with it, planned or not. */
+      readonly command: string;
       readonly recordedAtMs: number;
     }
   | { readonly kind: "failed"; readonly code: string; readonly recordedAtMs: number }
@@ -114,6 +120,10 @@ export type Outcome =
       readonly kind: "statement";
       readonly status: "ok" | "failed";
       readonly counts: Readonly<Record<string, number>>;
+      /** Whether the statement returned rows (RETURNING), which the ledger does not keep. */
+      readonly returning: boolean;
+      /** Its command tag, for a duplicate's answer. */
+      readonly command: string;
       readonly code?: string;
       readonly recordedAtMs: number;
     };
@@ -133,6 +143,8 @@ export interface ClientLedgerEntry {
     readonly lsn: number;
     readonly counts: Readonly<Record<string, number>>;
     readonly recordedAtMs: number;
+    readonly returning: boolean;
+    readonly command: string;
   }>;
 }
 
@@ -328,6 +340,8 @@ export class RequestLedger {
                 lsn: outcome.lsn,
                 counts: outcome.counts,
                 recordedAtMs: outcome.recordedAtMs,
+                returning: outcome.returning,
+                command: outcome.command,
               },
             ]
           : [],
@@ -347,6 +361,8 @@ export class RequestLedger {
             kind: "committed",
             lsn: outcome.lsn,
             counts: outcome.counts,
+            returning: outcome.returning,
+            command: outcome.command,
             recordedAtMs: outcome.recordedAtMs,
           },
           owner: null,

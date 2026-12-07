@@ -1428,7 +1428,15 @@ class ComposedSession implements EngineSession {
         context.signal.throwIfAborted();
         run.reachedCommit = true;
         const receipt = await tx.commit(
-          context.request === null ? null : { ...context.request, counts: executed.counts ?? {} },
+          context.request === null
+            ? null
+            : {
+                ...context.request,
+                counts: executed.counts ?? {},
+                // Its RETURNING columns: the ledger keeps whether rows were returned (#replay).
+                returning: columns.length > 0,
+                command: executed.command,
+              },
         );
         if (writePath.durability === "strict") await receipt.durable;
         started.acknowledge();
@@ -1731,7 +1739,9 @@ class ComposedSession implements EngineSession {
       try {
         const counts = this.#txCounts;
         const receipt = await tx.commit(
-          context.request === null ? null : { ...context.request, counts },
+          context.request === null
+            ? null
+            : { ...context.request, counts, returning: false, command: "COMMIT" },
         );
         if (writePath.durability === "strict") await receipt.durable;
         if (receipt.wrote) this.#lastCommitLsn = receipt.lsn;

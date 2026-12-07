@@ -295,7 +295,9 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
         {
           clientId: "x",
           resolvedThrough: 0,
-          outcomes: [{ sequence: 1, lsn: 1, counts, recordedAtMs: 0 }],
+          outcomes: [
+            { sequence: 1, lsn: 1, counts, recordedAtMs: 0, returning: false, command: "INSERT" },
+          ],
         },
       ],
     };
@@ -306,7 +308,7 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
     expect(Object.getPrototypeOf(got)).toBeNull();
     expect(encodeManifestRoot(decoded)).toEqual(bytes);
     // Crafted: the same key twice, and two keys out of order.
-    const keysAt = (keys: string[]): Uint8Array => {
+    const keysAt = (keys: string[], returning = 0): Uint8Array => {
       const out = new ByteWriter();
       out.u32(MAGIC.root);
       out.u8(1);
@@ -330,6 +332,8 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
         out.f64(1);
       }
       out.f64(0); // recorded at
+      out.u8(returning); // whether it returned rows (manifest 17)
+      out.string("INSERT"); // its command tag (manifest 17)
       out.uint(0); // no extent list pages (ruling R25)
       out.u8(0); // no FTS checkpoint (manifest 9)
       out.u8(0); // no staged FTS preparation
@@ -338,6 +342,12 @@ describe("review B2-p2a #3, #4: strings and ledger keys decode as written", () =
     const valid = decodeManifestRoot(keysAt(["__proto__", "a"]), UNLIMITED).value;
     expect(valid.databaseId).toBe(1n);
     expect(valid.clients).toHaveLength(1);
+    expect(valid.clients[0]?.outcomes[0]?.returning).toBe(false);
+    expect(
+      decodeManifestRoot(keysAt(["a"], 1), UNLIMITED).value.clients[0]?.outcomes[0],
+    ).toMatchObject({ returning: true });
+    // The flag is a boolean byte: any other value is corruption, not "returned rows".
+    expect(() => decodeManifestRoot(keysAt(["a"], 2), UNLIMITED)).toThrow(ManifestCorruptionError);
     expect(() => decodeManifestRoot(keysAt(["__proto__", "__proto__"]), UNLIMITED)).toThrow(
       ManifestCorruptionError,
     );

@@ -899,9 +899,9 @@ class Connection {
       });
       return;
     }
-    // Its plan says whether it returned rows (`#replay`), from a session the connection already
-    // has: a refusal opens none. Without one, a statement that asked for rows and committed is
-    // answered as committed with its rows lost, never as one that returned none.
+    // A plan comes only from a session the connection already has: a refusal opens none. Without
+    // one, a statement that asked for rows and committed is answered as committed with its rows
+    // lost, never as one that returned none.
     let planned: PlannedStatement | null = null;
     if (request.t === "statement" && slot?.engine != null)
       try {
@@ -919,7 +919,7 @@ class Connection {
       });
       return;
     }
-    this.#replay(request, outcome, planned, slot);
+    this.#replay(request, outcome, slot);
   }
 
   #request(request: Request): void {
@@ -1171,8 +1171,7 @@ class Connection {
     const identity = ledgerIdentity(this.clientId, request, slot?.id ?? 0, scope);
     const now = server.now();
     const admission = engine.ledger.admit(identity, now);
-    if (admission.kind !== "execute")
-      return this.#answerAdmission(request, admission, planned, slot);
+    if (admission.kind !== "execute") return this.#answerAdmission(request, admission, slot);
     if (request.retry && !request.resendable) {
       // First sight of a request that depended on its old connection: never run it here. What
       // the ledger's silence proves depends on the request. A BEGIN, COMMIT or ROLLBACK leaves
@@ -1243,7 +1242,6 @@ class Connection {
   #answerAdmission(
     request: Request,
     admission: Exclude<Admission, { kind: "execute" }>,
-    planned: PlannedStatement | null,
     slot: SessionSlot | null,
   ): void | Promise<void> {
     const seq = request.seq;
@@ -1287,17 +1285,13 @@ class Connection {
         return original.then(() => this.#serveOne(request, slot));
       }
       case "duplicate":
-        this.#replay(request, admission.outcome, planned, slot);
+        this.#replay(request, admission.outcome, slot);
         return;
     }
   }
 
-  #replay(
-    request: Request,
-    outcome: Outcome,
-    planned: PlannedStatement | null,
-    slot: SessionSlot | null,
-  ): void {
+  /** Answers a recorded duplicate from its ledger record alone: no plan, no catalog. */
+  #replay(request: Request, outcome: Outcome, slot: SessionSlot | null): void {
     if (
       outcome.kind === "failed" ||
       (outcome.kind === "statement" && outcome.status === "failed")
@@ -1312,12 +1306,10 @@ class Connection {
     }
     const counts = outcome.counts;
     // Rows the caller asked for are not kept by the ledger: say so, never answer with none.
+    // Whether the statement returned rows is the outcome's own record, not the duplicate's plan:
+    // a column renamed since, or a prepared statement, may no longer plan (#93 round 9 review).
     const wantedRows =
-      (request.t === "statement" &&
-        request.result.wantRows &&
-        planned !== null &&
-        planned.kind === "modify" &&
-        planned.columns.length > 0) ||
+      (request.t === "statement" && request.result.wantRows && outcome.returning) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
     if (wantedRows) {
       this.post({
@@ -1335,8 +1327,8 @@ class Connection {
       columns: null,
       frames: [],
       summary: {
-        command:
-          planned?.lowered.command ?? (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
+        // The tag the first execution reported, from the ledger: the duplicate may no longer plan.
+        command: outcome.command,
         rowCount: rows,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
@@ -1998,6 +1990,8 @@ class Connection {
           kind: "statement",
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
+          returning: planned?.kind === "modify" && planned.columns.length > 0,
+          command: planned?.lowered.command ?? request.t.toUpperCase(),
           ...(failed ? { code: errorCode(error) } : {}),
           recordedAtMs: now,
         });

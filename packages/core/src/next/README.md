@@ -3142,7 +3142,11 @@ and keeps its wire sequence unresolved for late terminal collection. Late result
 frames return credit without being decoded or retained. A mutation rejected after
 ledger expiry gets `OutcomeUnknownError` with the original typed expiry cause.
 A committed replay with requested RETURNING rows gets `CommittedWithoutResultError`
-and original counts, rather than an empty result or a cancellation reason. During a snapshot
+and original counts, rather than an empty result or a cancellation reason. Whether the write
+returned rows is saved with its outcome when it commits (durably, with its counts), so this holds
+for prepared statements and when the replay no longer plans, such as after a column it returned
+was renamed. The outcome also keeps the write's command tag, so a replay reports `INSERT`,
+`UPDATE` and so on with its original row count even when it no longer plans. During a snapshot
 restore, if the new connection has no plan for a resent SQL write, it cannot tell whether the
 statement returns rows, so it may report `CommittedWithoutResultError` even for a plain INSERT.
 Never-sent requests retain proven no effect; low-level reads keep their existing

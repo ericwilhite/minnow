@@ -218,6 +218,8 @@ class Toy {
       kind: "committed",
       lsn,
       counts: { rowCount },
+      returning: false,
+      command: "INSERT",
       recordedAtMs: NOW,
     });
   }

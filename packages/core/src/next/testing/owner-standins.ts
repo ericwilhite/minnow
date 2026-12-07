@@ -511,6 +511,8 @@ export class StandinWritePath implements WritePath {
       kind: "committed",
       lsn,
       counts: request.counts,
+      returning: request.returning,
+      command: request.command,
       recordedAtMs: this.#now(),
     });
   }
