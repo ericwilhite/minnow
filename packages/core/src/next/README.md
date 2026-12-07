@@ -3146,9 +3146,10 @@ and original counts, rather than an empty result or a cancellation reason. Wheth
 returned rows is saved with its outcome when it commits (durably, with its counts), so this holds
 for prepared statements and when the replay no longer plans, such as after a column it returned
 was renamed. The outcome also keeps the write's command tag, so a replay reports `INSERT`,
-`UPDATE` and so on with its original row count even when it no longer plans. During a snapshot
-restore, if the new connection has no plan for a resent SQL write, it cannot tell whether the
-statement returns rows, so it may report `CommittedWithoutResultError` even for a plain INSERT.
+`UPDATE` and so on with its original row count even when it no longer plans. A resend refused
+during a snapshot restore is answered from that saved outcome too, without planning: a plain
+write gets its original command tag and counts, a write that returned rows gets
+`CommittedWithoutResultError`, and a saved failure gets `RecordedFailureError`.
 Never-sent requests retain proven no effect; low-level reads keep their existing
 reachability errors. `ProtocolClientOptions.errorRegistry` copies client-side domain
 prototypes once, with owner builtins protected. Wire code, SQLSTATE, identity fields
@@ -3402,8 +3403,8 @@ not require a home cache directory.
   (`staleGeneration`). A hello read while the owner steps down is refused (`steppingDown`, or
   `superseded`); a connection the owner ends before reading its hello gets only `stepDown`, and
   the client refuses its own handshake the same way. A retried write whose RETURNING rows are lost fails with
-  `CommittedWithoutResultError`, never an empty result; during a snapshot restore the same error
-  can report a committed write without RETURNING when the new connection has no plan for it.
+  `CommittedWithoutResultError`, never an empty result, during a snapshot restore too; a retried
+  write without RETURNING is answered with its original counts.
 - Result frames are the executor's payloads, pulled and transferred without a copy, and charged
   until the client releases them. Dictionaries are per stream, sent as frame-level deltas.
 - An ordinary message whose buffers total less than `TRANSFER_MIN_BYTES` (1 KiB) is cloned, not

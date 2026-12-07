@@ -19,7 +19,7 @@
  * - recorded: W is held past its commit point, another client opens an import, the old
  *   connection's answers are lost, W commits and records, and only then does the writer
  *   reconnect, so its resend meets the replacement gate with the outcome recorded and no session
- *   on the new connection.
+ *   on the new connection: it is answered from the ledger record (rows lost only for RETURNING).
  * - txCommit: BEGIN, INSERT, COMMIT on session 1; the COMMIT held past its commit point; another
  *   client opens an import; answers lost; released; the writer reconnects (COMMIT resent).
  * - prepared: a prepared INSERT executed and held past its commit point; another client opens an
@@ -365,7 +365,10 @@ for (const { shape, returning } of cases)
     if (shape === "recorded") expect(record.admittedBeforeReconnect, trace).toBe("1");
     expect(record.table, trace).toBe("ok [[10]]");
     const said = record.write;
-    if (shape === "recorded") expect(said, trace).toMatch(/^CommittedWithoutResultError\(/u);
+    // Answered from the ledger record (no plan on the new connection): rows lost only if W
+    // returned them; a plain INSERT is replayed with its counts.
+    if (shape === "recorded")
+      expect(said, trace).toMatch(returning ? /^CommittedWithoutResultError\(/u : /^ok(?: |$)/u);
     expect(said, trace).toMatch(
       /^(?:ok(?: |$)|CommittedWithoutResultError\(|SessionLostError\([^)]*effect unknown\))/u,
     );
@@ -543,9 +546,8 @@ it.each(["control", "replacement", "queuedCancel"] as const)(
     if (shape === "replacement") expect(record.abort, trace).toBe("ok []");
     expect(record.ledgerHeld, trace).toBe("true");
     expect(record.table, trace).toBe("ok [[10]]");
-    // W committed: its duplicate gets one answer from the ledger (replayed, or committed with its
-    // rows lost where the refusal has no plan to tell), never "no effect".
-    expect(record.duplicate, trace).toMatch(/^\["(?:done|error CommittedWithoutResultError)"\]$/u);
+    // W committed and returned no rows: its duplicate is replayed from the ledger, never "no effect".
+    expect(record.duplicate, trace).toBe('["done"]');
   },
 );
 
@@ -686,5 +688,131 @@ it.each(renamed)(
           ? '["done INSERT 1"]'
           : '["error CommittedWithoutResultError"]',
       );
+  },
+);
+
+/**
+ * A resend that meets the replacement gate with its outcome recorded is answered from the ledger
+ * record alone (the lead's ruling on #93 round 9 review): the new connection has no session, so
+ * nothing plans, and none is needed. A plain write gets `done` with its recorded counts (replayed);
+ * a write that returned rows gets `CommittedWithoutResultError`; a recorded failure gets
+ * `RecordedFailureError`. Shapes: W is a plain INSERT, an INSERT … RETURNING, or an INSERT whose
+ * first send failed (a duplicate key). W's answer is lost on the old connection; another client
+ * opens an import; the writer reconnects and resends W.
+ */
+it.each(["plain", "returning", "failed"] as const)(
+  "a resend refused by a replacement is answered from the ledger record: %s",
+  async (form) => {
+    const h = new Harness("strict", "memory", 1);
+    Object.defineProperty(h, "governor", { value: new Governor(64 * 1024 * 1024) });
+    await h.open();
+    const engine = composeEngine({
+      planner: createLowerer(),
+      writePath: h.path,
+      governor: h.governor,
+      spill: new MemorySpillService(),
+      reads: chunkReads,
+    });
+    const snapshots: OwnerSnapshotOperations = {
+      governor: h.governor,
+      exportMinimumBytes: 0,
+      export: () => Promise.reject(new Error("no export here")),
+      importGrants: [],
+      async import(source) {
+        for await (const chunk of source) void chunk;
+      },
+    };
+    const server = new OwnerServer(engine, { ownerId: "o", epoch: 1, build: "t", snapshots });
+    const ports: MessagePort[] = [];
+    const direct = (): MessagePort => {
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1, port2);
+      server.accept(port1);
+      return port2;
+    };
+    // The writer's first connection: W's answers never reach it.
+    const writeText = `INSERT INTO m VALUES (10)${form === "returning" ? " RETURNING k" : ""}`;
+    let wSeq: number | null = null;
+    const owner = new MessageChannel(),
+      client = new MessageChannel();
+    ports.push(owner.port1, owner.port2, client.port1, client.port2);
+    server.accept(owner.port1);
+    owner.port2.onmessage = (event: MessageEvent) => {
+      if ((event.data as { seq?: unknown }).seq === wSeq) return;
+      client.port1.postMessage(event.data);
+    };
+    client.port1.onmessage = (event: MessageEvent) => {
+      const data = event.data as { seq?: unknown; text?: unknown };
+      if (data.text === writeText && typeof data.seq === "number") wSeq = data.seq;
+      owner.port2.postMessage(event.data);
+    };
+    const writer = new ProtocolClient(),
+      other = new ProtocolClient();
+    const record: Record<string, string> = { form };
+    try {
+      await writer.connect(client.port2);
+      await other.connect(direct());
+      await writer.query("CREATE TABLE m (k int PRIMARY KEY)");
+      // The failed form's W meets a row already there: its first send fails, and is recorded.
+      if (form === "failed") await other.query("INSERT INTO m VALUES (10)");
+      const write = writer.query(writeText);
+      void write.catch(() => undefined);
+      await turns(64);
+      const seq = wSeq as number | null;
+      if (seq === null) throw new Error("W not captured");
+      record.recorded = String(engine.ledger.recorded(writer.clientId, seq)?.kind);
+      const open = other.send({ t: "admin", op: "snapshotImportOpen", args: [] }).promise;
+      await turns(16);
+      record.reconnect = await settle(writer.reconnect(direct()));
+      record.write = await Promise.race([
+        write.then(
+          (value) => {
+            const summary = (
+              value as {
+                summary: { replayed: boolean; command: string; rowCount: number; counts: unknown };
+              }
+            ).summary;
+            return `ok replayed=${String(summary.replayed)} ${summary.command} ${String(summary.rowCount)} counts=${JSON.stringify(summary.counts)}`;
+          },
+          (error: unknown) => (error as Error).name,
+        ),
+        new Promise<string>((resolve) => setTimeout(() => resolve("NO ANSWER"), DEADLINE)),
+      ]);
+      const id = await open.then(
+        (r) => r.value,
+        () => null,
+      );
+      if (typeof id === "string")
+        record.abort = await settle(
+          other.send({ t: "admin", op: "snapshotImportAbort", args: [id] }).promise,
+        );
+      await turns(16);
+      const fresh = new ProtocolClient();
+      await fresh.connect(direct());
+      record.table = await settle(fresh.query("SELECT k FROM m"));
+      fresh.close();
+    } finally {
+      writer.close();
+      other.close();
+      const stop = server.quiesce("closing");
+      await stop.drained;
+      stop.finish();
+      for (const p of ports) p.close();
+      await engine.close();
+      await h.close();
+    }
+    const trace = JSON.stringify(record);
+    // The schedule first: W's outcome was recorded before the resend, which met the import.
+    expect(record.recorded, trace).toBe(form === "failed" ? "failed" : "committed");
+    expect(record.reconnect, trace).toBe("ok");
+    expect(record.abort, trace).toBe("ok []");
+    expect(record.table, trace).toBe("ok [[10]]");
+    expect(record.write, trace).toBe(
+      form === "plain"
+        ? 'ok replayed=true INSERT 1 counts={"m":1}'
+        : form === "returning"
+          ? "CommittedWithoutResultError"
+          : "RecordedFailureError",
+    );
   },
 );

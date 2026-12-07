@@ -880,6 +880,10 @@ class Connection {
    * sent for the first time has run nowhere: "replacement in progress", nothing took effect. A
    * resent one may already have run on its old connection (an autocommit write past its commit
    * point commits there, #93 round 7 review, P1): an unknown effect, never "nothing took effect".
+   * A held outcome is answered from the ledger record alone (`#replay`), with no plan and no
+   * catalog: a failure as `RecordedFailureError`, a write that returned rows as
+   * `CommittedWithoutResultError` when rows were asked for, any other commit as `done` with its
+   * recorded command tag and counts.
    */
   #refuseForReplacement(request: Request, slot: SessionSlot | null): void {
     const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
@@ -896,26 +900,6 @@ class Connection {
         t: "error",
         seq: request.seq,
         error: toWireError(new SessionLostError("result", request.seq, "unknown")),
-      });
-      return;
-    }
-    // A plan comes only from a session the connection already has: a refusal opens none. Without
-    // one, a statement that asked for rows and committed is answered as committed with its rows
-    // lost, never as one that returned none.
-    let planned: PlannedStatement | null = null;
-    if (request.t === "statement" && slot?.engine != null)
-      try {
-        planned = this.#planStatement(slot.engine, request.text, request.prepared);
-      } catch {
-        planned = null;
-      }
-    const succeeded =
-      outcome.kind === "committed" || (outcome.kind === "statement" && outcome.status === "ok");
-    if (planned === null && succeeded && request.t === "statement" && request.result.wantRows) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new CommittedWithoutResultError(outcome.counts)),
       });
       return;
     }

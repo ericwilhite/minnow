@@ -112,8 +112,8 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   committed write gets `done` with `summary.replayed: true`, its original command tag and its
  *   original counts. RETURNING rows are not replayed: the
  *   outcome records whether the write returned rows, and the client rejects with
- *   `CommittedWithoutResultError` if it did and the caller asked for them, or a refusal has no
- *   SQL plan to establish whether the committed write returned rows.
+ *   `CommittedWithoutResultError` if it did and the caller asked for them. A resend refused by a
+ *   replacement is answered the same way, from the ledger record alone, with no plan.
  * - `resendable` says whether a request means the same thing on a fresh connection (sequence.ts
  *   rules). A resent request (`retry`) that the ledger admits as first sight and that is not
  *   resendable is refused with `SessionLostError` and never executed. So a transaction's
