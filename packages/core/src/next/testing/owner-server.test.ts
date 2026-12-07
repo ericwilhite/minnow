@@ -6,10 +6,12 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionLostError } from "../errors.js";
 import {
   CancelledError,
+  ConnectionRefusedError,
   InFailedTransactionError,
   RecordedFailureError,
   TransactionIdleTimeoutError,
 } from "../owner/errors.js";
+import { ProtocolClient } from "../owner/client.js";
 import { PROTOCOL_VERSION, type OwnerMessage } from "../owner/protocol.js";
 import type { ServerPort } from "../owner/server.js";
 import { taskClock } from "../exec/pipeline.js";
@@ -55,6 +57,37 @@ describe("handshake", () => {
       ownerProtocol: PROTOCOL_VERSION,
     });
   });
+
+  // `connected` is "welcomed and not lost" (owner/client.ts): a handshake the owner refused, or
+  // ended with a step-down before its welcome, leaves no connection open (#93 round 9 review).
+  it.each(["refused", "stepDown", "steppedDownOwner"] as const)(
+    "a handshake answered with %s leaves the client not connected",
+    async (answer) => {
+      const { server } = harness();
+      const { port1, port2 } = new MessageChannel();
+      const client = new ProtocolClient();
+      try {
+        if (answer === "steppedDownOwner") {
+          server.stepDown("closing");
+          server.accept(port1);
+        } else
+          port1.onmessage = (event: MessageEvent) => {
+            if ((event.data as { t: string }).t !== "hello") return;
+            port1.postMessage(
+              answer === "refused"
+                ? { t: "refused", reason: "steppingDown", ownerProtocol: client.protocol }
+                : { t: "stepDown", reason: "closing" },
+            );
+          };
+        await expect(client.connect(port2)).rejects.toBeInstanceOf(ConnectionRefusedError);
+        expect(client.connected).toBe(false);
+      } finally {
+        client.close();
+        port1.close();
+        port2.close();
+      }
+    },
+  );
 });
 
 describe("statements end to end", () => {
