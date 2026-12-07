@@ -620,3 +620,67 @@ for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13
 it("reaches the crossing shapes it checks", () => {
   crossingReach.assertReached();
 });
+
+/**
+ * The long row at the chunk boundary (#70 round 18 gate, P3-1): 2,000 rows of 10 bytes in the
+ * live memtable, then a step with one 1 MiB row. Row 47 fills the chunk: the step ends there (it
+ * lands in the live chunk) or two rows more open the next chunk. Row 48 is the next chunk's first.
+ * The old chunk's arena is priced for the rows that fit it (`arenaGrowth`'s `room`), and a new
+ * chunk's from the rows after them (`openingParts`' `skip`), the long one included in each: one
+ * row off either way, the step is charged a few KB for the 2 MiB arena it grows. Law: memtable
+ * rule 2 (write/memtable.ts): every buffer is charged before it exists.
+ */
+it.each([
+  [48, 47, false],
+  [48, 47, true],
+  [50, 47, false],
+  [50, 47, true],
+  [50, 48, false],
+  [50, 48, true],
+] as const)(
+  "charges a long row at the chunk boundary (a step of %i rows, row %i long, NULLs %s)",
+  (count, long, nulls) => {
+    const columns = [{ ...column("v", TEXT), id: 0 } as unknown as ColumnDef];
+    const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+    const counter = counting();
+    const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
+    memtable.append(
+      [texts(Array.from({ length: 2000 }, (_, k) => String(k).padEnd(10, "x")))],
+      null,
+      0,
+      2000,
+    );
+    const input = [
+      texts(
+        Array.from({ length: count }, (_, k) =>
+          k === long
+            ? "y".repeat(2 ** 20)
+            : nulls && k % 5 === 3
+              ? null
+              : String(k).padEnd(10, "x"),
+        ),
+      ),
+    ];
+    const t: StepTable = {
+      def,
+      invalid: () => false,
+      live: () => memtable,
+      memtableRows: undefined,
+      replay: true,
+      key: (vectors, columnId) => need(vectors[columnId]),
+    };
+    const plan = { rows: null, from: 0, count };
+    const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+    const precise = liveStepBound({ ...t, bound: true }, input, plan);
+    const start = counter.held();
+    counter.mark();
+    memtable.append(input, null, 0, count);
+    const used = counter.peakFrom(start);
+    expect(used, "the arena grows for the long row").toBeGreaterThanOrEqual(2 ** 21);
+    expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+    if (count === 48) {
+      expect(memtable.chunks[0]?.length, "the step stays in the live chunk").toBe(1);
+      expect(used, "within its precise bound").toBeLessThanOrEqual(need(precise));
+    } else expect(memtable.chunks[0]?.length, "the step opens the next chunk").toBe(2);
+  },
+);
