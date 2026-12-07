@@ -25,7 +25,7 @@ import { MEMORY_CHUNK_ROWS } from "./columns.js";
 import { WritePathImpl, type EngineInput } from "./engine.js";
 import type { StatementImpl } from "./transaction.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
-import type { StorageBackend } from "../storage/contract.js";
+import type { StorageBackend, StoreSession } from "../storage/contract.js";
 import type { ExtentSpace } from "../storage/extents.js";
 import { MemoryBackend } from "../storage/memory-store.js";
 import { openExtentSpace } from "../storage/space.js";
@@ -191,31 +191,37 @@ export class Harness {
 
   async open(): Promise<WritePathImpl> {
     const lease = await this.backend.acquire();
-    const session = await this.backend.open(lease);
-    const startup = await this.governor.admit({
-      label: "startup",
-      minimumBytes: 8 * 1024 * 1024,
-      spillable: true,
-    });
-    const started = performance.now();
-    // Ruling R25: startup reads the roots' extent lists; every open (and audit) cross-checks
-    // them against the full walk.
-    this.space = await openExtentSpace(session, {
-      reachable: listedRootExtents(),
-      walk: reachableExtents(),
-      verifyAtOpen: true,
-      budget: startup,
-      registerCache: (cache) => this.governor.registerCache(cache),
-    });
-    const spaceDone = performance.now();
-    this.onSpace?.(this.space);
+    // What the open has taken so far, released in reverse when it is refused at any point
+    // (HARNESS_OPEN_LEASE: a refused extent space kept the lease and the startup grant, so the
+    // next open waited for the lock).
+    let session: StoreSession | null = null,
+      startup: Grant | null = null,
+      space: ExtentSpace | null = null;
     const release = async () => {
-      await this.space.close();
-      startup.close();
-      await session.close();
+      await space?.close();
+      startup?.close();
+      await session?.close();
       await lease.release();
     };
     try {
+      session = await this.backend.open(lease);
+      startup = await this.governor.admit({
+        label: "startup",
+        minimumBytes: 8 * 1024 * 1024,
+        spillable: true,
+      });
+      const started = performance.now();
+      // Ruling R25: startup reads the roots' extent lists; every open (and audit) cross-checks
+      // them against the full walk.
+      space = this.space = await openExtentSpace(session, {
+        reachable: listedRootExtents(),
+        walk: reachableExtents(),
+        verifyAtOpen: true,
+        budget: startup,
+        registerCache: (cache) => this.governor.registerCache(cache),
+      });
+      const spaceDone = performance.now();
+      this.onSpace?.(this.space);
       const opening = WritePathImpl.open({
         session,
         space: this.space,
@@ -235,13 +241,13 @@ export class Harness {
       // yields at write admission; allocated buffers and loans keep their original ownership.
       startup.release(startup.held - startup.allocated - startup.loaned);
       this.path = await opening;
+      this.lastOpen = { spaceMs: spaceDone - started, pathMs: performance.now() - spaceDone };
     } catch (error) {
       // A refused open leaves nothing held: the next open can take the lock.
       await release();
       throw error;
     }
     this.#release = release;
-    this.lastOpen = { spaceMs: spaceDone - started, pathMs: performance.now() - spaceDone };
     return this.path;
   }
 
