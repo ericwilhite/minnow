@@ -1997,7 +1997,10 @@ class Connection {
       (request.t === "begin" || planned?.control === "begin");
     const action = ledgerAction({
       kind: request.t,
-      plan: planned?.kind ?? null,
+      plan:
+        planned?.lowered.kind === "utility" && planned.lowered.show !== null
+          ? "show"
+          : (planned?.kind ?? null),
       control: planned?.control ?? null,
       before,
       opened,

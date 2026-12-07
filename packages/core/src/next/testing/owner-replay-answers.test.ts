@@ -375,3 +375,36 @@ it("a replayed DDL statement has no row count", async () => {
     await h.close();
   }
 });
+
+/**
+ * A SHOW inside a transaction is a read (format/ledger.ts: reads are at-least-once and run
+ * again): its duplicate gets the setting's row again, not a replayed empty result.
+ */
+it("a SHOW's duplicate inside a transaction returns its row", async () => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId);
+    await done(peer, 1, "BEGIN");
+    const show = peer.statement(2, "SHOW timezone");
+    const rows = () =>
+      peer.replies.flatMap((m) =>
+        (m.t === "rows" || m.t === "done") && m.seq === 2 ? m.frames.map((f) => f.rowCount) : [],
+      );
+    peer.deliver(show);
+    expect(summaryOf(await peer.reply(2))).toMatchObject({ command: "SHOW", rowCount: 1 });
+    expect(rows()).toEqual([1]);
+    peer.replies.length = 0;
+    peer.deliver(show);
+    expect(summaryOf(await peer.reply(2))).toMatchObject({
+      command: "SHOW",
+      rowCount: 1,
+      replayed: false,
+    });
+    expect(rows()).toEqual([1]);
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});

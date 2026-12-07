@@ -54,6 +54,11 @@ describe("ledgerAction", () => {
 
   it("settles queries inside a transaction, ROLLBACK, and a read-only COMMIT", () => {
     expect(ledgerAction({ ...base, before: "open" })).toBe("settle");
+    // SHOW reads a setting: settled like a query. A failed SHOW aborts the transaction and is
+    // recorded; any other utility statement is recorded.
+    expect(ledgerAction({ ...base, before: "open", plan: "show" })).toBe("settle");
+    expect(ledgerAction({ ...base, before: "open", plan: "show", failed: true })).toBe("statement");
+    expect(ledgerAction({ ...base, before: "open", plan: "utility" })).toBe("statement");
     expect(ledgerAction({ ...base, kind: "rollback", plan: null, before: "open" })).toBe("settle");
     expect(
       ledgerAction({ ...base, plan: "transactionControl", control: "rollback", before: "failed" }),

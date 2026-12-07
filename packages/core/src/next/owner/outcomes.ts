@@ -15,8 +15,9 @@
  *   DML, DDL, transaction control other than COMMIT/ROLLBACK (`BEGIN`, `SAVEPOINT`, `RELEASE`,
  *   `ROLLBACK TO`). A failing statement always changes it: it aborts the transaction (25P02), so
  *   re-running it would report 25P02 instead of the original error.
- * - A successful query inside a transaction is settled: re-running it reads the same transaction
- *   state, and a recorded outcome could not carry its rows.
+ * - A successful query or SHOW inside a transaction is settled: re-running it reads the same
+ *   transaction state, and a recorded outcome could not carry its rows. Other utility statements
+ *   are recorded.
  * - Only commits are exactly-once. A standalone `SELECT nextval(…)` is at-least-once: a lost reply
  *   and a retry skip a value, a gap PostgreSQL also allows.
  * - `statement` outcomes are in memory, keyed by (client, engine session, generation): a
@@ -73,8 +74,11 @@ export interface OwnerLedger {
 
 export interface AnsweredRequest {
   readonly kind: Request["t"];
-  /** The planned statement's kind, for `statement` requests (null for other kinds). */
-  readonly plan: PlannedStatement["kind"] | null;
+  /**
+   * The planned statement's kind, for `statement` requests (null for other kinds). A SHOW, a
+   * utility statement that only reads a setting, is `show`.
+   */
+  readonly plan: PlannedStatement["kind"] | "show" | null;
   /** For SQL transaction control (`statement` requests): what it does; null otherwise. */
   readonly control: PlannedStatement["control"];
   /** The session's transaction state when the request started. */
@@ -111,7 +115,8 @@ export function ledgerAction(request: AnsweredRequest): LedgerAction {
   const inTransaction = request.before !== "idle" || request.opened;
   if (!inTransaction) return "settle";
   if (request.failed || request.opened) return "statement";
-  return request.plan === "query" ? "settle" : "statement";
+  // A read (a query, or SHOW) runs again on a duplicate: it changed nothing to replay.
+  return request.plan === "query" || request.plan === "show" ? "settle" : "statement";
 }
 
 /** What the owner knows about a request when it admits it (before running it). */
