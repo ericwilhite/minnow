@@ -26,7 +26,9 @@
  * - `inFlight`: the same request is executing: the duplicate waits for that execution's outcome.
  * - `duplicate`: the outcome is recorded: a committed write answers "already committed" with its
  *   original affected-row counts (RETURNING rows are not replayed: the duplicate gets counts
- *   only); a failure answers with the same error code.
+ *   only, and the outcome records whether the statement returned rows, so a caller that asked
+ *   for them is told they are lost even when the duplicate no longer plans); a failure answers
+ *   with the same error code.
  * - `sessionLost`: a `transaction`-scope request of a generation that has ended (and no outcome
  *   is held for it). Never executed: its transaction rolled back with the generation; the receiver
  *   answers `SessionLostError` (next/errors.ts).
@@ -106,6 +108,10 @@ export type Outcome =
       readonly kind: "committed";
       readonly lsn: number;
       readonly counts: Readonly<Record<string, number>>;
+      /** Whether the committed statement returned rows (RETURNING), which the ledger does not keep. */
+      readonly returning: boolean;
+      /** Its command tag (`INSERT`, `COMMIT`, …): a duplicate is answered with it, planned or not. */
+      readonly command: string;
       readonly recordedAtMs: number;
     }
   | { readonly kind: "failed"; readonly code: string; readonly recordedAtMs: number }
@@ -114,6 +120,10 @@ export type Outcome =
       readonly kind: "statement";
       readonly status: "ok" | "failed";
       readonly counts: Readonly<Record<string, number>>;
+      /** Whether the statement returned rows (RETURNING), which the ledger does not keep. */
+      readonly returning: boolean;
+      /** Its command tag, for a duplicate's answer. */
+      readonly command: string;
       readonly code?: string;
       readonly recordedAtMs: number;
     };
@@ -133,6 +143,8 @@ export interface ClientLedgerEntry {
     readonly lsn: number;
     readonly counts: Readonly<Record<string, number>>;
     readonly recordedAtMs: number;
+    readonly returning: boolean;
+    readonly command: string;
   }>;
 }
 
@@ -188,12 +200,8 @@ export class RequestLedger {
     const client = this.#client(request.clientId, nowMs);
     client.lastSeenMs = nowMs;
     this.#acknowledge(client, request.resolvedThrough);
-    if (request.sequence <= client.resolvedThrough) return { kind: "stale" };
-    if (request.sequence > client.resolvedThrough + MAX_OUTSTANDING_REQUESTS)
-      return { kind: "window" };
-    const held = client.outcomes.get(request.sequence);
-    if (held !== undefined) return { kind: "duplicate", outcome: held.outcome };
-    if (client.inFlight.has(request.sequence)) return { kind: "inFlight" };
+    const known = this.#known(client, request.sequence, client.resolvedThrough);
+    if (known !== null) return known;
     if (
       request.scope === "transaction" &&
       request.generation <= (client.ended.get(request.sessionId)?.generation ?? 0)
@@ -208,9 +216,40 @@ export class RequestLedger {
   }
 
   /**
+   * What `admit` would answer a request without admitting it, for a request the owner refuses
+   * rather than runs (owner/server.ts `#refuseForReplacement`): the same checks in the same order,
+   * expiry first, then stale and window against the newer of the recorded and the request's
+   * acknowledgement, the held outcome, the original in flight. `none` where `admit` would execute.
+   * Reads only: no acknowledgement, no in-flight entry, nothing recorded.
+   */
+  peek(
+    request: Pick<RequestIdentity, "clientId" | "sequence" | "sentAtMs" | "resolvedThrough">,
+    nowMs: number,
+  ): Exclude<Admission, { kind: "execute" | "sessionLost" }> | { readonly kind: "none" } {
+    if (nowMs - request.sentAtMs > CLIENT_RETRY_WINDOW_MS) return { kind: "expired" };
+    const client = this.#clients.get(request.clientId);
+    const through = Math.max(client?.resolvedThrough ?? 0, request.resolvedThrough);
+    return this.#known(client, request.sequence, through) ?? { kind: "none" };
+  }
+
+  /** Admission's checks after expiry that run nothing: stale, window, held, in flight. */
+  #known(
+    client: ClientState | undefined,
+    sequence: number,
+    resolvedThrough: number,
+  ): Exclude<Admission, { kind: "execute" | "expired" | "sessionLost" }> | null {
+    if (sequence <= resolvedThrough) return { kind: "stale" };
+    if (sequence > resolvedThrough + MAX_OUTSTANDING_REQUESTS) return { kind: "window" };
+    const held = client?.outcomes.get(sequence);
+    if (held !== undefined) return { kind: "duplicate", outcome: held.outcome };
+    if (client?.inFlight.has(sequence) === true) return { kind: "inFlight" };
+    return null;
+  }
+
+  /**
    * The outcome recorded for a client's request, if the ledger still holds it. Reads only: no
-   * admission, acknowledgement or in-flight entry. A resend refused during a replacement asks it
-   * (owner/server.ts `#refuseForReplacement`).
+   * admission, acknowledgement or in-flight entry. A request refused rather than run asks `peek`
+   * instead, which applies admission's checks first.
    */
   recorded(clientId: string, sequence: number): Outcome | undefined {
     return this.#clients.get(clientId)?.outcomes.get(sequence)?.outcome;
@@ -328,6 +367,8 @@ export class RequestLedger {
                 lsn: outcome.lsn,
                 counts: outcome.counts,
                 recordedAtMs: outcome.recordedAtMs,
+                returning: outcome.returning,
+                command: outcome.command,
               },
             ]
           : [],
@@ -347,6 +388,8 @@ export class RequestLedger {
             kind: "committed",
             lsn: outcome.lsn,
             counts: outcome.counts,
+            returning: outcome.returning,
+            command: outcome.command,
             recordedAtMs: outcome.recordedAtMs,
           },
           owner: null,

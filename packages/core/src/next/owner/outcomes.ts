@@ -15,8 +15,9 @@
  *   DML, DDL, transaction control other than COMMIT/ROLLBACK (`BEGIN`, `SAVEPOINT`, `RELEASE`,
  *   `ROLLBACK TO`). A failing statement always changes it: it aborts the transaction (25P02), so
  *   re-running it would report 25P02 instead of the original error.
- * - A successful query inside a transaction is settled: re-running it reads the same transaction
- *   state, and a recorded outcome could not carry its rows.
+ * - A successful query or SHOW inside a transaction is settled: re-running it reads the same
+ *   transaction state, and a recorded outcome could not carry its rows. Other utility statements
+ *   are recorded.
  * - Only commits are exactly-once. A standalone `SELECT nextval(…)` is at-least-once: a lost reply
  *   and a retry skip a value, a gap PostgreSQL also allows.
  * - `statement` outcomes are in memory, keyed by (client, engine session, generation): a
@@ -47,8 +48,15 @@ export interface OwnerLedger {
    * ended (or it was never admitted), so a retry is `sessionLost`.
    */
   record(clientId: string, sequence: number, outcome: Outcome): boolean;
-  /** The outcome it holds for a request, read without admitting anything (a resend refused
-   * during a replacement is answered with it). */
+  /**
+   * What `admit` would answer, without admitting: expiry, stale, window, held, in flight, or
+   * `none` (a request refused during a replacement or cancelled before it ran is answered so).
+   */
+  peek(
+    request: Pick<RequestIdentity, "clientId" | "sequence" | "sentAtMs" | "resolvedThrough">,
+    nowMs: number,
+  ): Exclude<Admission, { kind: "execute" | "sessionLost" }> | { readonly kind: "none" };
+  /** The outcome it holds for a request, read without admitting anything. */
   recorded(clientId: string, sequence: number): Outcome | undefined;
   /**
    * Generations ≤ `generation` of the session ended: drop their `transaction`-scope requests and
@@ -66,8 +74,11 @@ export interface OwnerLedger {
 
 export interface AnsweredRequest {
   readonly kind: Request["t"];
-  /** The planned statement's kind, for `statement` requests (null for other kinds). */
-  readonly plan: PlannedStatement["kind"] | null;
+  /**
+   * The planned statement's kind, for `statement` requests (null for other kinds). A SHOW, a
+   * utility statement that only reads a setting, is `show`.
+   */
+  readonly plan: PlannedStatement["kind"] | "show" | null;
   /** For SQL transaction control (`statement` requests): what it does; null otherwise. */
   readonly control: PlannedStatement["control"];
   /** The session's transaction state when the request started. */
@@ -104,7 +115,8 @@ export function ledgerAction(request: AnsweredRequest): LedgerAction {
   const inTransaction = request.before !== "idle" || request.opened;
   if (!inTransaction) return "settle";
   if (request.failed || request.opened) return "statement";
-  return request.plan === "query" ? "settle" : "statement";
+  // A read (a query, or SHOW) runs again on a duplicate: it changed nothing to replay.
+  return request.plan === "query" || request.plan === "show" ? "settle" : "statement";
 }
 
 /** What the owner knows about a request when it admits it (before running it). */

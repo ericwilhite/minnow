@@ -1185,13 +1185,15 @@ function writeClient(out: ByteWriter, client: ClientLedgerEntry): void {
       out.f64(value);
     }
     out.f64(outcome.recordedAtMs);
+    out.u8(outcome.returning ? 1 : 0);
+    out.string(outcome.command);
   }
 }
 
 function readClient(reader: ByteReader): ClientLedgerEntry {
   const clientId = reader.string();
   const resolvedThrough = reader.uint();
-  const count = reader.count(11);
+  const count = reader.count(13);
   const outcomes: Array<ClientLedgerEntry["outcomes"][number]> = [];
   for (let k = 0; k < count; k++) {
     const sequence = reader.uint();
@@ -1206,7 +1208,9 @@ function readClient(reader: ByteReader): ClientLedgerEntry {
       previous = key;
       counts[key] = reader.f64();
     }
-    outcomes.push({ sequence, lsn, counts, recordedAtMs: reader.f64() });
+    const recordedAtMs = reader.f64();
+    const returning = readFlag(reader);
+    outcomes.push({ sequence, lsn, counts, recordedAtMs, returning, command: reader.string() });
   }
   return { clientId, resolvedThrough, outcomes };
 }

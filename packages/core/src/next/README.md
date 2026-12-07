@@ -3142,9 +3142,20 @@ and keeps its wire sequence unresolved for late terminal collection. Late result
 frames return credit without being decoded or retained. A mutation rejected after
 ledger expiry gets `OutcomeUnknownError` with the original typed expiry cause.
 A committed replay with requested RETURNING rows gets `CommittedWithoutResultError`
-and original counts, rather than an empty result or a cancellation reason. During a snapshot
-restore, if the new connection has no plan for a resent SQL write, it cannot tell whether the
-statement returns rows, so it may report `CommittedWithoutResultError` even for a plain INSERT.
+and original counts, rather than an empty result or a cancellation reason. Whether the write
+returned rows is saved with its outcome when it commits (durably, with its counts), so this holds
+for prepared statements and when the replay no longer plans, such as after a column it returned
+was renamed. The outcome also keeps the write's command tag, so a replay reports `INSERT`,
+`UPDATE` and so on with its original row count even when it no longer plans. A resend refused
+during a snapshot restore is answered from that saved outcome too, and is not planned: a plain
+write gets its original command tag and counts, a write that returned rows gets
+`CommittedWithoutResultError`, and a saved failure gets `RecordedFailureError`. The
+refusal applies admission's checks first: a resend past the retry window gets
+`RequestExpiredError` whether or not a restore is in progress, and a duplicate whose original is
+still running waits for it instead of being told that nothing took effect. A duplicate of a
+statement inside a transaction that is still open, whose RETURNING rows were asked for, gets
+`StatementWithoutResultError`: its rows are lost, and it takes effect only if the transaction
+commits.
 Never-sent requests retain proven no effect; low-level reads keep their existing
 reachability errors. `ProtocolClientOptions.errorRegistry` copies client-side domain
 prototypes once, with owner builtins protected. Wire code, SQLSTATE, identity fields
@@ -3398,8 +3409,8 @@ not require a home cache directory.
   (`staleGeneration`). A hello read while the owner steps down is refused (`steppingDown`, or
   `superseded`); a connection the owner ends before reading its hello gets only `stepDown`, and
   the client refuses its own handshake the same way. A retried write whose RETURNING rows are lost fails with
-  `CommittedWithoutResultError`, never an empty result; during a snapshot restore the same error
-  can report a committed write without RETURNING when the new connection has no plan for it.
+  `CommittedWithoutResultError`, never an empty result, during a snapshot restore too; a retried
+  write without RETURNING is answered with its original counts.
 - Result frames are the executor's payloads, pulled and transferred without a copy, and charged
   until the client releases them. Dictionaries are per stream, sent as frame-level deltas.
 - An ordinary message whose buffers total less than `TRANSFER_MIN_BYTES` (1 KiB) is cloned, not
@@ -3421,7 +3432,12 @@ not require a home cache directory.
   snapshot restore every such retry, BEGIN, COMMIT and ROLLBACK included, is `unknown`: its first
   send may still be in flight. A resend cancelled while it waits behind its session (by a
   restore's drain or by its caller) gets its saved outcome or effect `unknown`, never
-  `CancelledError`: its first send may have taken effect. The client itself decides only "never
+  `CancelledError`: its first send may have taken effect. A restore or a cancel asks the ledger
+  first, whatever the request's `retry` flag says: a request delivered twice is answered with its
+  saved outcome while the ledger holds it, and waits for its first send while that still runs. A
+  transaction's statement outcomes are dropped when its connection generation ends, which a
+  restore's drain does: a statement delivered again without `retry` after that is not recognized
+  as a duplicate. The client itself decides only "never
   sent" (`none`). A session open at the loss, or with a BEGIN or
   unknown request unanswered, refuses new requests until the owner confirms a ROLLBACK.
 - `close()` settles everything it interrupts: requests and cursors fail with

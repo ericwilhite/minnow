@@ -100,7 +100,14 @@ describe("RequestSequencer", () => {
       expect(admission.kind).not.toBe("stale");
       expect(admission.kind).toBe("execute");
       executed++;
-      ledger.record("c", seq, { kind: "committed", lsn: seq, counts: { t: 1 }, recordedAtMs: now });
+      ledger.record("c", seq, {
+        kind: "committed",
+        lsn: seq,
+        counts: { t: 1 },
+        returning: false,
+        command: "INSERT",
+        recordedAtMs: now,
+      });
       // The reply was lost once in a while: the retry is answered from the ledger.
       if (random() < 0.2) {
         const retry = ledger.admit(

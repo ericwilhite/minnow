@@ -1690,6 +1690,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
         kind: "committed",
         lsn,
         counts: body.request.counts,
+        returning: body.request.returning,
+        command: body.request.command,
         recordedAtMs: this.#now(),
       });
   }
@@ -5041,6 +5043,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
           kind: "committed",
           lsn,
           counts: request.counts,
+          returning: request.returning,
+          command: request.command,
           recordedAtMs: this.#now(),
         });
       };

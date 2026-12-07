@@ -39,6 +39,8 @@ for (const seed of seedsFor("next-callback-ledger-retirement", [0xb766, 0xb767])
                 kind: "statement",
                 status: "ok",
                 counts: {},
+                returning: false,
+                command: "INSERT",
                 recordedAtMs: 0,
               });
               const commit = identity(session, "standalone");
@@ -47,6 +49,8 @@ for (const seed of seedsFor("next-callback-ledger-retirement", [0xb766, 0xb767])
                 kind: "committed",
                 lsn: commit.sequence,
                 counts: { t: 1 },
+                returning: false,
+                command: "INSERT",
                 recordedAtMs: 0,
               } as const;
               ledger.record("callback", commit.sequence, outcome);

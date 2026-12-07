@@ -153,6 +153,8 @@ function manifestRoot(tables: number): ManifestRoot {
         lsn: s + 100,
         counts: { inserted: 1 },
         recordedAtMs: 1.7e12,
+        returning: false,
+        command: "INSERT",
       })),
     })),
   };

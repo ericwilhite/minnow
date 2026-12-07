@@ -6676,10 +6676,10 @@ export const FTS_CODEC_REACH = [
 ] as const;
 
 export const FTS_SELECTOR_REACH = [
-  "reader13 barrier",
-  "writer13 barrier",
-  "manifest16 barrier",
-  "commit body9",
+  "reader14 barrier",
+  "writer14 barrier",
+  "manifest17 barrier",
+  "commit body10",
   "wide sequence preserved",
   "checksummed roundtrip",
 ] as const;

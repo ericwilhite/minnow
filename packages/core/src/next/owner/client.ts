@@ -1765,6 +1765,16 @@ export class ProtocolClient {
     return error;
   }
 
+  /** A handshake the owner answered without a welcome: its connection never opened. */
+  #refuseHandshake(error: Error): void {
+    const welcome = this.#welcome;
+    if (welcome === null) return;
+    this.#welcome = null;
+    this.#port?.close();
+    this.#port = null;
+    welcome.reject(error);
+  }
+
   #receive(message: OwnerMessage): void {
     this.#lastHeardAt = this.#now();
     this.#lastMessageAt = this.#lastHeardAt;
@@ -1808,8 +1818,7 @@ export class ProtocolClient {
           this.#markDatabaseReplaced();
           return;
         }
-        this.#welcome?.reject(new ConnectionRefusedError(message.reason, message.ownerProtocol));
-        this.#welcome = null;
+        this.#refuseHandshake(new ConnectionRefusedError(message.reason, message.ownerProtocol));
         return;
       case "live": {
         const state = this.#liveBySeq.get(message.seq);
@@ -2029,9 +2038,7 @@ export class ProtocolClient {
       case "stepDown": {
         // An owner stepping down before it read our hello (its quiesce ended the connection
         // ungreeted) answers nothing else: the handshake is refused as its hello would be.
-        const welcome = this.#welcome;
-        this.#welcome = null;
-        welcome?.reject(
+        this.#refuseHandshake(
           new ConnectionRefusedError(
             message.reason === "superseded" ? "superseded" : "steppingDown",
             this.protocol,

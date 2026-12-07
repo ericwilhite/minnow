@@ -46,6 +46,8 @@ export function encodeBody(body: CommitFrameBody, into?: ByteWriter): Uint8Array
     writer.blob(request.clientId);
     writer.varuint(request.sequence);
     writer.f64(request.sentAtMs);
+    writer.u8(request.returning ? 1 : 0);
+    writer.string(request.command);
     const release = writer.allocator?.reserve?.(24 + 2 * (SMALL_COMMIT_BYTES + 16));
     try {
       writer.string(JSON.stringify(request.counts));
@@ -137,8 +139,10 @@ export function decodeBody(bytes: Uint8Array): CommitFrameBody {
       const clientId = reader.blob().slice();
       const sequence = reader.varuint();
       const sentAtMs = reader.f64();
+      const returning = readFlag(reader);
+      const command = reader.string();
       const counts = JSON.parse(reader.string()) as Record<string, number>;
-      request = { clientId, sequence, sentAtMs, counts };
+      request = { clientId, sequence, sentAtMs, counts, returning, command };
     }
     const effects: BodyEffect[] = [];
     const count = reader.varuint();

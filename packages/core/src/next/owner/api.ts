@@ -31,7 +31,9 @@
  *   `unknown` (it may have taken effect: check before retrying). A session that lost its
  *   transaction refuses every request until the app sends ROLLBACK and the owner confirms it.
  *   A retried write whose RETURNING rows were lost fails with `CommittedWithoutResultError` (it
- *   did commit).
+ *   did commit). A duplicate statement of a transaction that is still open, whose RETURNING rows
+ *   were lost, fails with `StatementWithoutResultError` (it takes effect only if the transaction
+ *   commits).
  * - A frozen owner fails reads with `OwnerUnresponsiveError` after `unresponsiveAfterMs`, and
  *   writes in flight with `OutcomeUnknownError { reason: "unresponsive" }`: they may still commit.
  */
@@ -150,7 +152,11 @@ export interface Result<TRow = Row> {
   readonly rowCount: number;
   /** Rows written by INSERT/UPDATE/DELETE/MERGE, else null. */
   readonly affectedRows: number | null;
-  /** This answer came from the request ledger after a reconnect: the write had committed. */
+  /**
+   * This answer came from the request ledger: the request had already run (its reply was lost,
+   * or it was delivered twice). An autocommit statement or a COMMIT had committed; a statement of a
+   * transaction that is still open takes effect only if that transaction commits.
+   */
   readonly replayed: boolean;
   /** One contiguous view (concatenated once if the result has several frames).
    * Duplicate labels require an ordinal; name lookup throws AmbiguousResultColumnError. */

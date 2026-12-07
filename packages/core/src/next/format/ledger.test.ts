@@ -18,7 +18,14 @@ const request = (sequence: number, extra: Partial<RequestIdentity> = {}): Reques
   ...extra,
 });
 const committed = (lsn: number, rowCount: number, at = T0) =>
-  ({ kind: "committed", lsn, counts: { rowCount }, recordedAtMs: at }) as const;
+  ({
+    kind: "committed",
+    lsn,
+    counts: { rowCount },
+    returning: false,
+    command: "INSERT",
+    recordedAtMs: at,
+  }) as const;
 
 describe("exactly-once request ledger", () => {
   it("answers a committed duplicate with its original counts and never re-executes it", () => {
@@ -125,7 +132,14 @@ describe("settling requests with no durable effect (Phase B ruling)", () => {
 
 describe("statements inside an open transaction (review A1-4 finding 3)", () => {
   const statement = (rowCount: number) =>
-    ({ kind: "statement", status: "ok", counts: { rowCount }, recordedAtMs: T0 }) as const;
+    ({
+      kind: "statement",
+      status: "ok",
+      counts: { rowCount },
+      returning: false,
+      command: "INSERT",
+      recordedAtMs: T0,
+    }) as const;
   const inTransaction = (sequence: number, extra: Partial<RequestIdentity> = {}) =>
     request(sequence, { scope: "transaction", ...extra });
 
@@ -161,6 +175,8 @@ describe("session generations (review A1-5 finding 2, rulings R16.1 and R16.2)",
     kind: "statement",
     status: "ok",
     counts: { rows: 1 },
+    returning: false,
+    command: "INSERT",
     recordedAtMs: T0 + 1,
   } as const;
   const inTransaction = (sequence: number, extra: Partial<RequestIdentity> = {}) =>

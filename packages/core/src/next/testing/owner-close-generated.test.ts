@@ -75,8 +75,8 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import { FileStoreSession } from "../storage/file-store.js";
 import { Harness, autocommit, batch, ints, texts } from "../write/test-support.js";
 
-/** Far above any answer or close once its holds are released (a few ms here), far below the
- * test's timeout: a request or close that never ends fails by assertion. */
+/** Bounds only the waits that steer a history (a connect, a reconnect, an import abort) and the
+ * cleanup close; a request, close or failed commit is bounded in turns (`settles`). */
 const DEADLINE_MS = 5000;
 
 // Statement grants' holdings, per history: a grant counts only in the history that charged it
@@ -122,6 +122,16 @@ async function ready<T>(work: Promise<T>, fallback: T): Promise<T> {
   for (let i = 0; i < 8192 && !state.done; i++) await turns(1);
   return state.done ? work : fallback;
 }
+
+/** Whether `work` settles within `ready`'s turn bound: the same on a fast or a paused machine. */
+const settles = (work: Promise<unknown>): Promise<boolean> =>
+  ready(
+    work.then(
+      () => true,
+      () => true,
+    ),
+    false,
+  );
 
 /** Whether `work` settles within `ms`. */
 const within = async (work: Promise<unknown>, ms: number): Promise<boolean> => {
@@ -779,10 +789,11 @@ async function run(
     const fail = async () => {
       device = "lost";
       // The next commit fails the write path; every later durability wait rejects. Behind a held
-      // writer (a held copy or read-write transaction) it fails only once that is released.
-      await within(
+      // writer (a held copy or read-write transaction) it fails only once that is released, so
+      // the history moves on without it. Turns, not time: whether it moves on before the failure
+      // must not depend on the machine's speed, or a seed would not replay its history.
+      await settles(
         statement(2, `INSERT INTO m VALUES (${String(commits++)})`, 0, "failed commit"),
-        250,
       );
     };
     if (h0.fail === "before") await fail();
@@ -1250,12 +1261,12 @@ async function run(
       );
     }
 
-    // Every request answers within the deadline, typed.
-    const settled = await Promise.all(requests.map((r) => within(r.promise, DEADLINE_MS)));
+    // Every request answers within the turn bound, typed.
+    const settled = await Promise.all(requests.map((r) => settles(r.promise)));
     const unanswered = requests
       .filter((_, i) => settled[i] !== true)
       .map((r) => `${String(r.client)}:${r.label}`);
-    expect(unanswered, "requests with no answer within the deadline").toEqual([]);
+    expect(unanswered, "requests with no answer within the turn bound").toEqual([]);
     const untyped = requests
       .filter(
         (r) =>
@@ -1458,7 +1469,7 @@ async function run(
       if (importers.length > 0) reach.reach("every remaining client served again after an import");
     }
     close ??= closeOwner();
-    expect(await within(close, DEADLINE_MS), "the owner's close resolved").toBe(true);
+    expect(await settles(close), "the owner's close resolved").toBe(true);
     expect(usedAtClose, "held once the owner closed").toBe(0);
     reach.reach("the owner closed at 0 B");
     await checkEffects(h, requests, reach);

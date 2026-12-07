@@ -122,6 +122,8 @@ for (const seed of seedsFor("next-utf8-durability", [49523, 49524]))
                 sequence: 1,
                 sentAtMs: Date.now(),
                 counts,
+                returning: false,
+                command: "INSERT",
               });
               await receipt.durable;
             } catch (error) {

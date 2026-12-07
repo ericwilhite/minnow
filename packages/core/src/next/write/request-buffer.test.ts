@@ -93,6 +93,8 @@ for (const seed of seedsFor("next-write-request-buffers", [0xb0d1]))
               sequence: 1,
               sentAtMs: 1234,
               counts,
+              returning: false,
+              command: "INSERT",
             };
             const expected = encodeBody({ request, effects: tx.effects(new ByteWriter()) });
             const large = expected.length > SMALL_COMMIT_BYTES;

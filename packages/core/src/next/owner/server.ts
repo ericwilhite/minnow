@@ -65,12 +65,20 @@ import {
   CancelledError,
   CommittedWithoutResultError,
   RecordedFailureError,
+  StatementWithoutResultError,
   toWireError,
 } from "./errors.js";
 import { transferFor, type FramePayload } from "./frame.js";
-import { ledgerAction, ledgerIdentity, ledgerScope, type AnsweredRequest } from "./outcomes.js";
+import {
+  ledgerAction,
+  ledgerIdentity,
+  ledgerScope,
+  type AnsweredRequest,
+  type OwnerLedger,
+} from "./outcomes.js";
 import {
   ABANDONED_STREAM_MS,
+  countsAffectedRows,
   ALIVE_INTERVAL_MS,
   DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS,
   DEFAULT_RESULT_WINDOW_BYTES,
@@ -688,6 +696,8 @@ class Connection {
   #hello(hello: Hello): void {
     const server = this.#server;
     const protocol = server.options.protocol ?? PROTOCOL_VERSION;
+    // A refusal is terminal: the connection ends here, whether or not the client says `bye`
+    // (a refused client drops its port, owner/client.ts `#refuseHandshake`).
     if (hello.protocol !== protocol) {
       this.post({
         t: "refused",
@@ -695,6 +705,7 @@ class Connection {
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
+      this.end("refused");
       return;
     }
     if (server.steppingDown !== null) {
@@ -704,6 +715,7 @@ class Connection {
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
+      this.end("refused");
       return;
     }
     if (typeof hello.clientId !== "string" || !/^[0-9a-f]{32}$/u.test(hello.clientId)) {
@@ -730,7 +742,7 @@ class Connection {
         ownerProtocol: protocol,
         ownerBuild: server.options.build,
       });
-      this.end("reconnected");
+      this.end("refused");
       return;
     }
     this.#databaseId = server.engine.databaseId;
@@ -742,6 +754,7 @@ class Connection {
         ownerProtocol: PROTOCOL_VERSION,
         ownerBuild: server.options.build,
       });
+      this.end("refused");
       return;
     }
     this.clientId = hello.clientId;
@@ -873,59 +886,75 @@ class Connection {
     return true;
   }
 
+  /** What admission would answer this request, without admitting it (`RequestLedger.peek`). */
+  #peek(request: Request): ReturnType<OwnerLedger["peek"]> {
+    return this.#server.engine.ledger.peek(
+      {
+        clientId: this.clientId,
+        sequence: request.seq,
+        sentAtMs: request.sentAtMs,
+        resolvedThrough: request.resolvedThrough,
+      },
+      this.#server.now(),
+    );
+  }
+
   /**
-   * A replacement in progress refuses the request. A request sent for the first time has run
-   * nowhere: "replacement in progress", nothing took effect. A resent one may already have run on
-   * its old connection (an autocommit write past its commit point commits there, #93 round 7
-   * review, P1): it is answered from the ledger when the ledger holds its outcome, and otherwise
-   * with an unknown effect, never "nothing took effect".
+   * A replacement in progress (or a cancel before it ran) refuses the request. The ledger is
+   * asked first, whatever the sender says, with admission's own checks (`RequestLedger.peek`) and
+   * in its order: an expired request is expired here too, and a stale one is not answered. A
+   * request whose outcome the ledger holds took effect, and is answered from it ("Exactly-once";
+   * a peer may deliver one request twice without `retry`, #93 round 9 review). A request whose
+   * original is still running has an effect no one knows yet: it waits for the original, then is
+   * answered from the ledger, or as an unknown effect if nothing was recorded; the refusal records
+   * nothing. Otherwise a request sent for the first time has run nowhere: "replacement in
+   * progress", nothing took effect. A resent one may already have run on its old connection (an
+   * autocommit write past its commit point commits there, #93 round 7 review, P1): an unknown
+   * effect, never "nothing took effect". A held outcome is answered from the ledger record
+   * (`#replay`), not from a plan: a failure as `RecordedFailureError`, a write that returned rows
+   * as `CommittedWithoutResultError` when rows were asked for, any other commit as `done` with its
+   * recorded command tag and counts.
    */
-  #refuseForReplacement(request: Request, slot: SessionSlot | null): void {
-    if (!request.retry) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
-      });
-      return;
-    }
-    const outcome = this.#server.engine.ledger.recorded(this.clientId, request.seq);
-    if (outcome === undefined) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new SessionLostError("result", request.seq, "unknown")),
-      });
-      return;
-    }
-    // Its plan says whether it returned rows (`#replay`), from a session the connection already
-    // has: a refusal opens none. Without one, a statement that asked for rows and committed is
-    // answered as committed with its rows lost, never as one that returned none.
-    let planned: PlannedStatement | null = null;
-    if (request.t === "statement" && slot?.engine != null)
-      try {
-        planned = this.#planStatement(slot.engine, request.text, request.prepared);
-      } catch {
-        planned = null;
+  #refuseForReplacement(
+    request: Request,
+    slot: SessionSlot | null,
+    waited = false,
+  ): void | Promise<void> {
+    const known = this.#peek(request);
+    switch (known.kind) {
+      case "expired":
+      case "stale":
+      case "window":
+      case "duplicate":
+        return this.#answerAdmission(request, known, slot);
+      case "inFlight": {
+        const original = this.#server.inFlight.get(`${this.clientId}:${String(request.seq)}`);
+        if (original !== undefined && !waited)
+          return original.then(() => this.#refuseForReplacement(request, slot, true));
+        break;
       }
-    const succeeded =
-      outcome.kind === "committed" || (outcome.kind === "statement" && outcome.status === "ok");
-    if (planned === null && succeeded && request.t === "statement" && request.result.wantRows) {
-      this.post({
-        t: "error",
-        seq: request.seq,
-        error: toWireError(new CommittedWithoutResultError(outcome.counts)),
-      });
-      return;
+      case "none":
+        if (!request.retry && !waited) {
+          this.post({
+            t: "error",
+            seq: request.seq,
+            error: toWireError(new SnapshotHandleError("Database replacement is in progress")),
+          });
+          return;
+        }
     }
-    this.#replay(request, outcome, planned, slot);
+    this.post({
+      t: "error",
+      seq: request.seq,
+      error: toWireError(new SessionLostError("result", request.seq, "unknown")),
+    });
   }
 
   #request(request: Request): void {
     if (this.#refuseReplaced(request)) return;
     if (!this.#server.replacementAllows(this, request)) {
       const session = "session" in request ? (request.session ?? 0) : 0;
-      this.#refuseForReplacement(request, this.#sessions.get(session) ?? null);
+      void this.#refuseForReplacement(request, this.#sessions.get(session) ?? null);
       return;
     }
     if (request.t === "admin" && isSnapshotOp(request.op)) {
@@ -999,13 +1028,14 @@ class Connection {
     const earlier = slot.bypassing.size === 0 ? null : [...slot.bypassing];
     const serve = (): void | Promise<void> => {
       this.#queued.delete(request.seq);
-      // A cancelled queued request never ran here. A resend may have run on its old connection:
-      // whether a replacement's drain or its caller cancelled it, answer its recorded outcome or
-      // an unknown effect, never "cancelled before it took effect".
+      // A cancelled queued request never ran here. A resend may have run on its old connection,
+      // and a request the ledger knows (held, running, expired or stale) is answered as admission
+      // would, however it was sent: whether a replacement's drain or its caller cancelled it,
+      // answer from the ledger or as an unknown effect, never "cancelled before it took effect".
       if (queued.cancelled) {
         unblock();
-        if (request.retry) {
-          if (!this.#refuseReplaced(request)) this.#refuseForReplacement(request, slot);
+        if (request.retry || this.#peek(request).kind !== "none") {
+          if (!this.#refuseReplaced(request)) void this.#refuseForReplacement(request, slot);
         } else this.#answerCancelledBeforeStart(request, slot, queued.close);
         return;
       }
@@ -1123,10 +1153,8 @@ class Connection {
   #serveOne(request: Request, slot: SessionSlot | null): void | Promise<void> {
     // A queued request may have arrived before replacement. Check again at execution.
     if (this.#refuseReplaced(request)) return;
-    if (!this.#server.replacementAllows(this, request)) {
-      this.#refuseForReplacement(request, slot);
-      return;
-    }
+    if (!this.#server.replacementAllows(this, request))
+      return this.#refuseForReplacement(request, slot);
     const server = this.#server;
     const engine = server.engine;
     // Plan first (synchronous, cached): the scope depends on what the statement is.
@@ -1166,8 +1194,7 @@ class Connection {
     const identity = ledgerIdentity(this.clientId, request, slot?.id ?? 0, scope);
     const now = server.now();
     const admission = engine.ledger.admit(identity, now);
-    if (admission.kind !== "execute")
-      return this.#answerAdmission(request, admission, planned, slot);
+    if (admission.kind !== "execute") return this.#answerAdmission(request, admission, slot);
     if (request.retry && !request.resendable) {
       // First sight of a request that depended on its old connection: never run it here. What
       // the ledger's silence proves depends on the request. A BEGIN, COMMIT or ROLLBACK leaves
@@ -1238,7 +1265,6 @@ class Connection {
   #answerAdmission(
     request: Request,
     admission: Exclude<Admission, { kind: "execute" }>,
-    planned: PlannedStatement | null,
     slot: SessionSlot | null,
   ): void | Promise<void> {
     const seq = request.seq;
@@ -1282,17 +1308,18 @@ class Connection {
         return original.then(() => this.#serveOne(request, slot));
       }
       case "duplicate":
-        this.#replay(request, admission.outcome, planned, slot);
+        this.#replay(request, admission.outcome, slot);
         return;
     }
   }
 
-  #replay(
-    request: Request,
-    outcome: Outcome,
-    planned: PlannedStatement | null,
-    slot: SessionSlot | null,
-  ): void {
+  /**
+   * Answers a recorded duplicate from its ledger record: its tag, counts, RETURNING flag or failure
+   * code come from the record, never from a plan of the duplicate. (An ordinary duplicate may
+   * still have been planned before admission, and that plan may fail; the answer is the same.
+   * The envelope reads the session's or engine's current catalog version.)
+   */
+  #replay(request: Request, outcome: Outcome, slot: SessionSlot | null): void {
     if (
       outcome.kind === "failed" ||
       (outcome.kind === "statement" && outcome.status === "failed")
@@ -1307,31 +1334,39 @@ class Connection {
     }
     const counts = outcome.counts;
     // Rows the caller asked for are not kept by the ledger: say so, never answer with none.
+    // Whether the statement returned rows is the outcome's own record, not the duplicate's plan:
+    // a column renamed since, or a prepared statement, may no longer plan (#93 round 9 review).
     const wantedRows =
-      (request.t === "statement" &&
-        request.result.wantRows &&
-        planned !== null &&
-        planned.kind === "modify" &&
-        planned.columns.length > 0) ||
+      (request.t === "statement" && request.result.wantRows && outcome.returning) ||
       (request.t === "write" && request.returning !== null && request.result.wantRows);
     if (wantedRows) {
+      // Only a commit proves durability: a statement of an open transaction may still roll back.
       this.post({
         t: "error",
         seq: request.seq,
-        error: toWireError(new CommittedWithoutResultError(counts)),
+        error: toWireError(
+          outcome.kind === "committed"
+            ? new CommittedWithoutResultError(counts)
+            : new StatementWithoutResultError(counts),
+        ),
       });
       return;
     }
-    let rows = 0;
-    for (const value of Object.values(counts)) rows += value;
+    // A DML tag reports its affected rows, the sum of its counts; any other tag (COMMIT, DDL)
+    // has no row count, as its first answer had none.
+    let rows: number | null = null;
+    if (countsAffectedRows(outcome.command)) {
+      rows = 0;
+      for (const value of Object.values(counts)) rows += value;
+    }
     this.post({
       t: "done",
       seq: request.seq,
       columns: null,
       frames: [],
       summary: {
-        command:
-          planned?.lowered.command ?? (request.t === "commit" ? "COMMIT" : request.t.toUpperCase()),
+        // The tag the first execution reported, from the ledger: the duplicate may no longer plan.
+        command: outcome.command,
         rowCount: rows,
         counts,
         lsn: outcome.kind === "committed" ? outcome.lsn : null,
@@ -1967,7 +2002,10 @@ class Connection {
       (request.t === "begin" || planned?.control === "begin");
     const action = ledgerAction({
       kind: request.t,
-      plan: planned?.kind ?? null,
+      plan:
+        planned?.lowered.kind === "utility" && planned.lowered.show !== null
+          ? "show"
+          : (planned?.kind ?? null),
       control: planned?.control ?? null,
       before,
       opened,
@@ -1993,6 +2031,8 @@ class Connection {
           kind: "statement",
           status: failed ? "failed" : "ok",
           counts: outcome?.counts ?? {},
+          returning: planned?.kind === "modify" && planned.columns.length > 0,
+          command: planned?.lowered.command ?? request.t.toUpperCase(),
           ...(failed ? { code: errorCode(error) } : {}),
           recordedAtMs: now,
         });
@@ -2219,7 +2259,10 @@ class Connection {
 
   // ---- ending ----
 
-  end(reason: "bye" | "reconnected" | "livenessLost" | "stepDown", keepPort = false): void {
+  end(
+    reason: "bye" | "reconnected" | "livenessLost" | "stepDown" | "refused",
+    keepPort = false,
+  ): void {
     if (this.#state === "closed") return;
     this.#state = "closed";
     for (const handle of this.#live.values()) handle.close();

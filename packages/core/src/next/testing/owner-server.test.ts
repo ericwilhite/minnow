@@ -6,10 +6,12 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionLostError } from "../errors.js";
 import {
   CancelledError,
+  ConnectionRefusedError,
   InFailedTransactionError,
   RecordedFailureError,
   TransactionIdleTimeoutError,
 } from "../owner/errors.js";
+import { ProtocolClient } from "../owner/client.js";
 import { PROTOCOL_VERSION, type OwnerMessage } from "../owner/protocol.js";
 import type { ServerPort } from "../owner/server.js";
 import { taskClock } from "../exec/pipeline.js";
@@ -55,6 +57,81 @@ describe("handshake", () => {
       ownerProtocol: PROTOCOL_VERSION,
     });
   });
+
+  // `connected` is "welcomed and not lost" (owner/client.ts): a handshake the owner refused, or
+  // ended with a step-down before its welcome, leaves no connection open (#93 round 9 review).
+  it.each(["refused", "stepDown", "steppedDownOwner"] as const)(
+    "a handshake answered with %s leaves the client not connected",
+    async (answer) => {
+      const { server } = harness();
+      const { port1, port2 } = new MessageChannel();
+      const client = new ProtocolClient();
+      try {
+        if (answer === "steppedDownOwner") {
+          server.stepDown("closing");
+          server.accept(port1);
+        } else
+          port1.onmessage = (event: MessageEvent) => {
+            if ((event.data as { t: string }).t !== "hello") return;
+            port1.postMessage(
+              answer === "refused"
+                ? { t: "refused", reason: "steppingDown", ownerProtocol: client.protocol }
+                : { t: "stepDown", reason: "closing" },
+            );
+          };
+        await expect(client.connect(port2)).rejects.toBeInstanceOf(ConnectionRefusedError);
+        expect(client.connected).toBe(false);
+      } finally {
+        client.close();
+        port1.close();
+        port2.close();
+      }
+    },
+  );
+
+  // A refusal is terminal on both ends: the owner ends the connection it refused, whether or not
+  // the client says `bye` (a refused client closes its port and has nothing to say it on).
+  // Three refusals in a row, so one leaked connection per handshake would be counted.
+  it.each(["version", "steppingDown", "staleGeneration"] as const)(
+    "a handshake refused for %s leaves no owner connection behind",
+    async (reason) => {
+      const { server } = harness();
+      const ports: MessagePort[] = [];
+      const clientId = "d".repeat(32);
+      const holder = new ProtocolClient({ clientId });
+      try {
+        if (reason === "steppingDown") server.stepDown("closing");
+        if (reason === "staleGeneration") {
+          // The same client id already holds generation 1: another generation 1 is stale.
+          const { port1, port2 } = new MessageChannel();
+          ports.push(port1, port2);
+          server.accept(port1);
+          await holder.connect(port2);
+        }
+        const baseline = server.stats.connections;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const { port1, port2 } = new MessageChannel();
+          ports.push(port1, port2);
+          server.accept(port1);
+          const client = new ProtocolClient(
+            reason === "version" ? { protocol: PROTOCOL_VERSION + 1 } : { clientId },
+          );
+          await expect(client.connect(port2)).rejects.toMatchObject({
+            name: "ConnectionRefusedError",
+            reason,
+          });
+          client.close();
+          expect(client.connected).toBe(false);
+        }
+        for (let turn = 0; turn < 20; turn++) await flushTasks();
+        expect(server.stats.connections).toBe(baseline);
+      } finally {
+        holder.close();
+        for (const port of ports) port.close();
+        server.stepDown("closing");
+      }
+    },
+  );
 });
 
 describe("statements end to end", () => {

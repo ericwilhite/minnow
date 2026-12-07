@@ -108,15 +108,22 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - After a reconnect, the client resends every request it has no terminal reply for, unchanged
  *   (same seq, same `sentAtMs`, same cloned input), except those it already saw frames of (it
  *   fails those itself).
- * - The owner answers a recorded duplicate from the ledger: a committed write gets `done` with
- *   `summary.replayed: true` and the original counts. RETURNING rows are not replayed: the client
- *   rejects with `CommittedWithoutResultError` if the caller asked for them, or a refusal has
- *   no SQL plan to establish whether the committed write returned rows.
+ * - The owner answers a recorded duplicate from the ledger record, not from its plan (the owner
+ *   may still plan the text before admission; whether that succeeds changes nothing): a
+ *   committed write gets `done` with `summary.replayed: true`, its original command tag and its
+ *   original counts. RETURNING rows are not replayed: the outcome records whether the write
+ *   returned rows, and the client rejects with `CommittedWithoutResultError` if it did and the
+ *   caller asked for them; a statement of a transaction still open gets
+ *   `StatementWithoutResultError`, which claims no commit. A resend refused by a replacement is
+ *   answered the same way, from the ledger record, and is not planned.
  * - `resendable` says whether a request means the same thing on a fresh connection (sequence.ts
  *   rules). A resent request (`retry`) that the ledger admits as first sight and that is not
  *   resendable is refused with `SessionLostError` and never executed. So a transaction's
  *   statements never run outside it. A resend refused by a replacement or cancelled in its
  *   session queue replays a recorded outcome; without one even a COMMIT has effect `unknown`.
+ *   Such a refusal asks the ledger what admission would answer, without admitting: a request
+ *   past the retry window is `RequestExpiredError` there too, and a duplicate whose original is
+ *   still running waits for it and is answered from its outcome, never "nothing took effect".
  * - A session with an open transaction belongs to its connection generation (B5-p2b reviews 1
  *   to 3). What a request does to its session's transaction comes from authority: a prepared
  *   statement's kind from this owner's `prepared` reply (`statementKind`), SQL text from the
@@ -581,6 +588,10 @@ export interface WireColumnMeta {
   readonly render: "bigint" | "number" | null;
 }
 
+/** Whether a command tag's `rowCount` counts affected rows: INSERT, UPDATE, DELETE and MERGE. */
+export const countsAffectedRows = (command: string): boolean =>
+  /^(?:INSERT|UPDATE|DELETE|MERGE)$/u.test(command);
+
 export interface StatementSummary {
   /** PostgreSQL command tag word: `SELECT`, `INSERT`, `CREATE TABLE`, `BEGIN`, … */
   readonly command: string;
@@ -590,7 +601,11 @@ export interface StatementSummary {
   readonly counts: Readonly<Record<string, number>> | null;
   /** The commit's log sequence number, when this request committed. */
   readonly lsn: number | null;
-  /** This reply comes from the ledger: the request had already committed. No rows follow. */
+  /**
+   * This reply comes from the ledger: the request had already run. No rows follow. It had
+   * committed when `lsn` is set; a statement of a transaction still open (`lsn` null) takes effect
+   * only if that transaction commits.
+   */
   readonly replayed: boolean;
   /** A cursor or subscription ended by `cancel { close: true }`. */
   readonly closedEarly: boolean;

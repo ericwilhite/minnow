@@ -54,6 +54,11 @@ describe("ledgerAction", () => {
 
   it("settles queries inside a transaction, ROLLBACK, and a read-only COMMIT", () => {
     expect(ledgerAction({ ...base, before: "open" })).toBe("settle");
+    // SHOW reads a setting: settled like a query. A failed SHOW aborts the transaction and is
+    // recorded; any other utility statement is recorded.
+    expect(ledgerAction({ ...base, before: "open", plan: "show" })).toBe("settle");
+    expect(ledgerAction({ ...base, before: "open", plan: "show", failed: true })).toBe("statement");
+    expect(ledgerAction({ ...base, before: "open", plan: "utility" })).toBe("statement");
     expect(ledgerAction({ ...base, kind: "rollback", plan: null, before: "open" })).toBe("settle");
     expect(
       ledgerAction({ ...base, plan: "transactionControl", control: "rollback", before: "failed" }),
@@ -90,6 +95,8 @@ describe("the reviewer's double-execute probe (R12)", () => {
       kind: "statement",
       status: "ok",
       counts: { counter: 1 },
+      returning: false,
+      command: "INSERT",
       recordedAtMs: nowMs,
     };
     if (action === "statement") ledger.record("c1", sequence, outcome);
@@ -120,6 +127,8 @@ describe("the reviewer's double-execute probe (R12)", () => {
       kind: "statement",
       status: "ok",
       counts: { t: 1 },
+      returning: false,
+      command: "INSERT",
       recordedAtMs: 5,
     };
     const s1 = { ...inTransaction, sessionId: "1" };
@@ -146,7 +155,14 @@ describe("the reviewer's double-execute probe (R12)", () => {
     expect(ledger.record("c1", 3, statement)).toBe(false);
     expect(ledger.admit({ ...s1, sequence: 3 }, 7).kind).toBe("sessionLost");
     // The COMMIT in progress completes and records; its retry gets the commit.
-    const committed: Outcome = { kind: "committed", lsn: 9, counts: { t: 1 }, recordedAtMs: 7 };
+    const committed: Outcome = {
+      kind: "committed",
+      lsn: 9,
+      counts: { t: 1 },
+      returning: false,
+      command: "INSERT",
+      recordedAtMs: 7,
+    };
     expect(ledger.record("c1", 4, committed)).toBe(true);
     expect(ledger.admit({ ...s1, scope: "standalone", sequence: 4 }, 8)).toEqual({
       kind: "duplicate",

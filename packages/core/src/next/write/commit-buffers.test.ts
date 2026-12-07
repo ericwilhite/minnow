@@ -55,6 +55,9 @@ async function commitHistory(
         sequence: 7,
         sentAtMs: 1234.5,
         counts: { inserted: count, "emoji😀": 1 },
+        // Set, so both encoders' flag byte is compared at its non-default value.
+        returning: true,
+        command: "INSERT",
       }
     : null;
   reach.beginHistory();

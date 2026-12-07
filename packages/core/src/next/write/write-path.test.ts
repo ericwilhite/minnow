@@ -411,6 +411,8 @@ describe("transactions", () => {
       sequence: 1,
       sentAtMs: 0,
       counts: {},
+      returning: false,
+      command: "INSERT",
     });
     expect(receipt.wrote).toBe(false);
     expect(path.appliedLsn).toBe(before);
@@ -441,13 +443,76 @@ describe("transactions", () => {
       sequence: 3,
       sentAtMs: identity.sentAtMs,
       counts: { inserted: 1 },
+      returning: true,
+      command: "INSERT",
     });
     await receipt.durable;
     await Promise.resolve();
-    expect(path.ledger.admit(identity, Date.now()).kind).toBe("duplicate");
-    // The outcome survives a reopen (replayed from the frame's request).
+    const duplicate = {
+      kind: "duplicate",
+      outcome: { kind: "committed", counts: { inserted: 1 }, returning: true, command: "INSERT" },
+    };
+    expect(path.ledger.admit(identity, Date.now())).toMatchObject(duplicate);
+    // The outcome, whether it returned rows included, survives a reopen: replayed from the
+    // frame's request (no root covers the commit yet).
     const reopened = await harness.reopen();
-    expect(reopened.ledger.admit(identity, Date.now()).kind).toBe("duplicate");
+    expect(reopened.state().root.globalLsn).toBeLessThan(receipt.lsn);
+    expect(reopened.ledger.admit(identity, Date.now())).toMatchObject(duplicate);
+    await harness.close();
+  });
+
+  it("keeps a committed outcome's RETURNING flag in the root's ledger checkpoint", async () => {
+    // One row per memtable: the commit flushes, and the root that covers it checkpoints the
+    // ledger, so the reopen restores the outcome from the root rather than replaying the frame.
+    const harness = new Harness("strict", "sim", 1);
+    const path = await harness.open();
+    const t = await createTable(path, [column("id", INT, false)]);
+    const identity = {
+      clientId: "08".repeat(16),
+      sessionId: "s",
+      generation: 1,
+      sequence: 4,
+      sentAtMs: Date.now(),
+      resolvedThrough: 0,
+      scope: "standalone" as const,
+    };
+    for (const returning of [true, false]) {
+      const sequence = identity.sequence + (returning ? 0 : 1);
+      expect(path.ledger.admit({ ...identity, sequence }, Date.now()).kind).toBe("execute");
+      const tx = await path.begin();
+      const s = tx.statement({ rules });
+      await s.table(t).insert(batch(ints([sequence])), null);
+      await s.end();
+      const receipt = await tx.commit({
+        clientId: new Uint8Array(16).fill(8),
+        sequence,
+        sentAtMs: identity.sentAtMs,
+        counts: { inserted: 1 },
+        returning,
+        command: returning ? "INSERT" : "MERGE",
+      });
+      await receipt.durable;
+    }
+    await path.quiesce();
+    const covered = path.state().root.globalLsn;
+    const reopened = await harness.reopen();
+    expect(reopened.state().root.globalLsn).toBe(covered);
+    expect(reopened.state().root.clients[0]?.outcomes.map((o) => [o.returning, o.command])).toEqual(
+      [
+        [true, "INSERT"],
+        [false, "MERGE"],
+      ],
+    );
+    for (const returning of [true, false])
+      expect(
+        reopened.ledger.admit(
+          { ...identity, sequence: identity.sequence + (returning ? 0 : 1) },
+          Date.now(),
+        ),
+      ).toMatchObject({
+        kind: "duplicate",
+        outcome: { kind: "committed", returning, command: returning ? "INSERT" : "MERGE" },
+      });
     await harness.close();
   });
 });

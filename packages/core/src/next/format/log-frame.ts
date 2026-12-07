@@ -473,6 +473,13 @@ export interface CommitFrameBody {
     readonly sentAtMs: number;
     /** Affected-row counts reported to the client, replayed for a duplicate. */
     readonly counts: Readonly<Record<string, number>>;
+    /** Whether the statement returned rows (RETURNING). The ledger keeps counts only, so a
+     * duplicate whose caller asks for rows is told they are lost (`CommittedWithoutResultError`),
+     * whether or not it still plans (a column renamed since, a prepared statement). */
+    readonly returning: boolean;
+    /** The statement's command tag (`INSERT`, `COMMIT`, …), replayed for a duplicate, which may
+     * no longer plan. */
+    readonly command: string;
   } | null;
   readonly effects: readonly BodyEffect[];
 }

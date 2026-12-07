@@ -315,6 +315,8 @@ export async function streamBody(
     writer.blob(request.clientId);
     writer.varuint(request.sequence);
     writer.f64(request.sentAtMs);
+    writer.u8(request.returning ? 1 : 0);
+    writer.string(request.command);
     // counts uses ordinary JSON.stringify, not encodeJson's tagged values. Counts are numbers.
     await jsonBlob(writer, request.counts, check, false);
   }
