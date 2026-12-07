@@ -34,6 +34,7 @@ import {
   ints,
   texts,
   rowsOf,
+  locatedRowsOf,
 } from "../write/test-support.js";
 import { need, UNCHARGED } from "../write/bytes.js";
 const reach = createReach("durable long-key integration", DURABLE_LONG_KEY_REACH);
@@ -180,6 +181,87 @@ for (const seed of seedsFor("next-durable-long-key-recovery", [0xb531]))
       },
     );
   });
+/**
+ * Replay enters a step's keys into every valid index, whichever of the table's indexes come first
+ * (write/engine.ts `#putEntries`; #70 round 17 gate, P3-2: a shortcut that decided "no valid index"
+ * from the first index alone dropped every later index's entries behind an invalidated one).
+ */
+it("replays a valid index's entries behind an invalidated one", async () => {
+  reach.beginHistory();
+  const h = new Harness("strict", "memory", 1024, undefined, { merges: { mode: "off" } });
+  await h.open();
+  try {
+    let table = 0,
+      invalidated = 0,
+      valid = 0;
+    await autocommit(h.path, async (s) => {
+      table = need(
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            // No primary key: the invalidated index is the table's first.
+            table: tableInput("t", [column("id", INT, false), column("k", TEXT, false)], {
+              primaryKey: null,
+            }),
+          })
+        ).id,
+      );
+      const columns = need(s.catalog.table(table)).columns;
+      const index = async (name: string, at: number) =>
+        need(
+          (
+            await s.changeCatalog({
+              kind: "createIndex",
+              index: {
+                tableId: table,
+                name,
+                columnIds: [need(columns[at]).id],
+                unique: false,
+                role: "secondary",
+              },
+            })
+          ).id,
+        );
+      invalidated = await index("k", 1);
+      valid = await index("id", 0);
+    });
+    await autocommit(h.path, (s) =>
+      s.table(table).insert(batch(ints([1]), texts(["x".repeat(16384)])), null),
+    );
+    // The invalidation reaches the stored catalog; the next rows are in the log only.
+    await h.path.quiesce();
+    await autocommit(h.path, (s) =>
+      s.table(table).insert(batch(ints([2, 3]), texts(["b", "c"])), null),
+    );
+    await h.reopen();
+    expect(
+      h.path.catalog.table(table)?.indexes.map((index) => [index.id, index.invalid === true]),
+    ).toEqual([
+      [invalidated, true],
+      [valid, false],
+    ]);
+    const view = h.path.pin(),
+      cursor = view.index(table, valid).range({ lower: null, upper: null }, "asc");
+    try {
+      const out = new Float64Array(8),
+        found: number[] = [];
+      for (let n; (n = await cursor.next(out)) > 0;) found.push(...out.subarray(0, n));
+      // In key order: ids 1, 2 and 3, as the rows were written.
+      const rows = await locatedRowsOf(view, table);
+      expect(rows.map((row) => row.values[0])).toEqual([1, 2, 3]);
+      expect(found, "the valid index holds every replayed row").toEqual(
+        rows.map((row) => row.locator),
+      );
+    } finally {
+      cursor.close();
+      view.release();
+    }
+    reach.reach("valid index replayed behind an invalidated one");
+  } finally {
+    await h.close();
+    expect(h.governor.usedBytes).toBe(0);
+  }
+});
 for (const seed of seedsFor("next-durable-older-long-key-reader", [0xb532]))
   it(`reader1 refuses the emitted minimum before any native write (seed ${String(seed)})`, async () => {
     await fc.assert(

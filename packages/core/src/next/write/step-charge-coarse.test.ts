@@ -151,7 +151,7 @@ const shapes: fc.Arbitrary<Shape> = fc
   .map((r) => {
     const indexes = r.indexPicks.slice(0, r.indexCount).map((picks, i) => ({
       columns: [...new Set(picks.map((p) => p % r.kinds.length))],
-      invalid: r.invalid[i] === true && i > 0,
+      invalid: r.invalid[i] === true,
     }));
     // A long value is one row's; the others stay small, so a step's keys may still fit a batch.
     const lengths = Array.from({ length: r.from + r.count }, (_, k) =>
@@ -458,6 +458,10 @@ for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03])
         }
         reach.reach("coarse priced");
         if (indexes.length - invalid.size > 1) reach.reach("several indexes");
+        // The engine decides "no valid index" from every index, not the first (#70 round 17 gate).
+        const first = indexes[0];
+        if (first !== undefined && invalid.has(first.id) && invalid.size < indexes.length)
+          reach.reach("first index invalid, a later one valid");
         if (
           s.indexes.some(
             (index) => !index.invalid && index.columns.some((c) => s.kinds[c] === "text"),

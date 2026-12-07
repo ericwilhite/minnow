@@ -102,6 +102,8 @@ export const DURABLE_LONG_KEY_REACH = [
   "same manifest reader refusal",
   "WAL-only invalidation",
   "replayed invalidation",
+  // #70 round 17 gate, P3-2.
+  "valid index replayed behind an invalidated one",
   "memory",
   "sim",
   "13107-unit boundary",
@@ -15036,6 +15038,8 @@ export const REPLAY_COARSE_BOUND_REACH = [
   "key entries added",
   "crosses into a new chunk",
   "first NULL in the old chunk while crossing",
+  // #70 round 17 gate, P3-2.
+  "first index invalid, a later one valid",
 ] as const;
 
 /** #70 round 17 gate, P2: a replayed step that fills a chunk and opens the next
