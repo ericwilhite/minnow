@@ -48,6 +48,7 @@ import {
   type EngineId,
   type PointCellName,
 } from "./browser-perf/catalogue.ts";
+import legacySpillAnswers from "./browser-perf/legacy-spill-answers.json" with { type: "json" };
 import {
   browserPerfProfile,
   calibrate,
@@ -118,6 +119,14 @@ const measureMargin = flag("measure-margin");
 const checkedSamples = (record: CellRecord): boolean =>
   record.referenceDigests?.length === warm + 1 &&
   record.referenceDigests.every((hash) => /^[0-9a-f]{64}$/.test(hash));
+
+const spillAnswers = new Map(Object.entries(legacySpillAnswers));
+// Full first lines from DuckDB v1.4.3 StandardBufferManager::EvictBlocksOrThrow.
+// The separate max_temp_directory_size error also reports an OOM with a usage denominator.
+const memorySize = String.raw`\d+(?:\.\d+)? (?:bytes?|[KMGTP]iB)`;
+const bufferRefusal = new RegExp(
+  `^Out of Memory Error: (?:(?:could not allocate block|failed to (?:allocate data|reserve memory data|pin block)) of size ${memorySize}|failed to resize block from ${memorySize} to ${memorySize}) \\(${memorySize}/(${memorySize}) used\\)$`,
+);
 
 const analyticsEngines = (dataset: AnalyticsDataset): EngineId[] =>
   flag("with-sqlite") && SQLITE_ANALYTICS_DATASETS.includes(dataset.id)
@@ -311,17 +320,60 @@ function judge(
     }
     const minnowOutcome = outcome(minnow) ?? { ok: false };
     const referenceOutcome = outcome(reference);
+    const cap = reference?.config?.memoryLimitBytes;
+    const capDisplay = reference?.config?.memory_limit;
+    const refusal = reference?.failure;
+    const budget = analytics?.budget?.bytes;
+    const exceededCap =
+      ref.engine === "duckdb" &&
+      (minnowVariant === "legacy" || measureMargin) &&
+      budget !== undefined &&
+      typeof cap === "number" &&
+      cap === (minnowVariant === "legacy" ? (budget / 2 ** 20) * 1_000_000 : budget) &&
+      capDisplay === `${(cap / 2 ** 20).toFixed(1)} MiB` &&
+      refusal?.class === "out-of-memory" &&
+      (refusal.stage === "cold" || refusal.stage === "warm") &&
+      bufferRefusal.exec(refusal.message.split(/\r?\n/, 1)[0] ?? "")?.[1] === capDisplay;
+    const workload = browserWorkload(cell, minnowVariant);
+    const failure = minnow.failure;
+    const observedCapFailure =
+      exceededCap &&
+      minnowVariant === "legacy" &&
+      minnow.reopen?.ok === true &&
+      (failure?.stage === "cold" || failure?.stage === "warm") &&
+      ((failure.class === "spill-limit" && failure.name === "StorageResourceLimitError") ||
+        (failure.class === "budget" && failure.name === "QueryMemoryBudgetError") ||
+        failure.pageDeadline === true);
+    if (exceededCap && (minnow.ok || minnow.hash !== undefined)) {
+      if (minnowVariant !== "legacy") {
+        if (checkedSamples(minnow)) check = "match";
+      } else if (refusal.stage === "warm" && reference !== undefined) {
+        check = compareLegacyResults(reference, minnow, analytics?.query.ordered === true);
+      } else {
+        const expected = spillAnswers.get(workload);
+        check =
+          expected === undefined
+            ? "mismatch-unverifiable"
+            : minnow.hash === expected.hash &&
+                minnow.rows === expected.rows &&
+                minnow.columns === expected.columns
+              ? "match"
+              : "mismatch";
+      }
+    }
     const observation: CellObservation = {
       cell,
-      workload: browserWorkload(cell, minnowVariant),
+      workload,
       reference: ref.engine,
       ...(analytics !== undefined && minnowVariant !== "legacy" ? { requireAnswer: true } : {}),
       minnow: {
         ...minnowOutcome,
         ...(minnow.reopen?.ok === false ? { reopenFailed: true } : {}),
         ...(check === undefined ? {} : { check }),
+        ...(observedCapFailure && { observedCapFailure }),
       },
       ...(referenceOutcome === undefined ? {} : { referenceOutcome }),
+      ...(exceededCap && { referenceExceededCapBytes: cap }),
     };
     let verdicts = update
       ? []
