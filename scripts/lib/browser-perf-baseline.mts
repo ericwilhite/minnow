@@ -188,10 +188,14 @@ export interface CellObservation {
   readonly minnow: EngineOutcome & {
     /** The store would not reopen after this cell failed. */
     readonly reopenFailed?: boolean;
-    /** Minnow's result against the reference engine's. */
+    /** Minnow's result against the reference engine or independent expected answer. */
     readonly check?: ResultCheck;
+    /** An explicit legacy query outcome, followed by a successful reopen. */
+    readonly observedCapFailure?: true;
   };
   readonly referenceOutcome?: EngineOutcome;
+  /** DuckDB reported exhaustion at the cap verified when the query connection opened. */
+  readonly referenceExceededCapBytes?: number;
 }
 
 export type VerdictKind =
@@ -206,6 +210,7 @@ export type VerdictKind =
   | "changed-workload"
   | "newly-completing"
   | "failure-changed"
+  | "reference-exceeded-cap"
   | "missing-evidence";
 
 export interface Verdict {
@@ -253,13 +258,10 @@ export function thresholdFor(
 
 const significant = (value: number): number => Number(value.toPrecision(3));
 
-function missingEvidence({
-  cell,
-  minnow,
-  referenceOutcome,
-  reference,
-  requireAnswer,
-}: CellObservation): string | undefined {
+function missingEvidence(
+  { cell, minnow, referenceOutcome, reference, requireAnswer }: CellObservation,
+  referenceCapRefusalAllowed = false,
+): string | undefined {
   if (
     minnow.failureStage === "transport" ||
     (cell.startsWith("point/") &&
@@ -273,7 +275,10 @@ function missingEvidence({
     return `Minnow did not complete the required ${minnow.failureStage} step`;
   if (requireAnswer === true && !minnow.ok)
     return `Minnow did not supply a worker answer (${minnow.failure ?? "unknown failure"})`;
-  if (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined)
+  if (
+    !referenceCapRefusalAllowed &&
+    (referenceOutcome?.ok !== true || referenceOutcome.timing === undefined)
+  )
     return `${reference} did not supply a reference measurement`;
   if (
     minnow.ok &&
@@ -334,13 +339,32 @@ export function evaluate(
         ? referenceOutcome?.failure === "wrong-result"
           ? `${observation.reference} failed the PostgreSQL reference check`
           : "Minnow failed the PostgreSQL reference check"
-        : `Minnow's result differs from ${observation.reference}'s (${String(minnow.check)})`,
+        : observation.referenceExceededCapBytes === undefined
+          ? `Minnow's result differs from ${observation.reference}'s (${String(minnow.check)})`
+          : `Minnow's result did not match a checked answer (${String(minnow.check)})`,
       true,
     );
   }
-  const missing = missingEvidence(observation);
+  const cap = observation.referenceExceededCapBytes;
+  const missing = missingEvidence(observation, cap !== undefined);
+  if (cap !== undefined) {
+    add(
+      "reference-exceeded-cap",
+      `DuckDB exceeded its verified ${String(cap)}-byte cap; no reference timing`,
+      baseline?.threshold !== undefined,
+    );
+    if (
+      missing === undefined &&
+      !minnow.ok &&
+      (minnow.observedCapFailure !== true ||
+        baseline?.status !== "fails" ||
+        baseline.failure !== minnow.failure)
+    ) {
+      add("missing-evidence", "Minnow did not supply its expected legacy query outcome", true);
+    }
+  }
   if (missing !== undefined) add("missing-evidence", missing, true);
-  if (verdicts.length > 0) return verdicts;
+  if (verdicts.some((verdict) => verdict.fatal)) return verdicts;
   if (baseline === undefined) {
     add(
       "uncalibrated",

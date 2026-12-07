@@ -57,6 +57,8 @@ export interface FailureRecord {
   readonly name: string;
   readonly message: string;
   readonly knownIssue?: number;
+  /** The page's own deadline fired, not a lost driver call or worker fault. */
+  readonly pageDeadline?: true;
   /** Where it failed: open, cold, warm, or the point operation. */
   readonly stage: string;
 }
@@ -180,6 +182,7 @@ function failureRecord(stage: string, failure: PageFailure): FailureRecord {
     class: classifyFailure(failure),
     name: failure.name,
     message: failure.message,
+    ...(failure.timeout && !failure.infrastructure ? { pageDeadline: true as const } : {}),
     stage: failure.infrastructure === true ? "transport" : stage,
   };
 }
@@ -503,6 +506,10 @@ function invalidSamples(reps: number, stage: string): FailureRecord {
   };
 }
 
+function validTimes(times: readonly number[], count: number): boolean {
+  return times.length === count && times.every((ms) => Number.isFinite(ms) && ms > 0);
+}
+
 async function legacyAnalyticsCell(
   ctx: LaneContext,
   engine: EngineId,
@@ -529,6 +536,17 @@ async function legacyAnalyticsCell(
     at: now(),
     ...extra,
   });
+  const closeFailure = async (prior?: FailureRecord): Promise<FailureRecord | undefined> => {
+    // The deadline has already terminated the worker. An unacknowledged call is already fatal.
+    if (prior?.pageDeadline || prior?.stage === "transport") return undefined;
+    try {
+      // Stop a failed query's engine without a graceful close, so the reopen sees a killed worker.
+      await page.call("close", prior === undefined ? undefined : true, 60_000);
+      return undefined;
+    } catch (error) {
+      return thrownFailure("transport", error);
+    }
+  };
   try {
     const opened = await attempt(() => page.call("open", openFor(engine, cell), 600_000), "open");
     if (!opened.ok) return fail(opened.failure);
@@ -558,7 +576,12 @@ async function legacyAnalyticsCell(
       config: opened.value.config,
       rssAfterOpenMB: rssAfterOpen,
     };
-    if (!cold.ok) return fail(cold.failure, { ...shared, peakRssMB: p.peak() });
+    if (!cold.ok)
+      return fail((await closeFailure(cold.failure)) ?? cold.failure, {
+        ...shared,
+        peakRssMB: p.peak(),
+      });
+    if (!validTimes(cold.value.times, 1)) return fail(invalidSamples(1, "cold"), shared);
     const reps = ctx.warm;
     const warm = await attempt(
       () =>
@@ -578,8 +601,11 @@ async function legacyAnalyticsCell(
       ...(cold.value.dump === undefined ? {} : { dump: cold.value.dump }),
       coldCpuMs: delta(cpu0, cpu1),
     };
+    const failure = await closeFailure(warm.ok ? undefined : warm.failure);
+    if (failure !== undefined) return fail(failure, { ...shared, ...digest, peakRssMB: p.peak() });
     if (!warm.ok) return fail(warm.failure, { ...shared, ...digest, peakRssMB: p.peak() });
-    await page.call("close", undefined, 60_000).catch(() => undefined);
+    if (!validTimes(warm.value.times, reps))
+      return fail(invalidSamples(reps, "warm"), { ...shared, ...digest });
     const samples = warm.value.times.map((t) => Number(t.toFixed(2)));
     return {
       ...base,
@@ -616,6 +642,7 @@ async function referenceAnalyticsCell(
     at: now(),
   };
   let rssAfterOpenMB: number | null = null;
+  let config: CellRecord["config"];
   const fail = (failure: FailureRecord): CellRecord => ({
     ...base,
     ok: false,
@@ -623,10 +650,12 @@ async function referenceAnalyticsCell(
     rssAfterOpenMB,
     peakRssMB: p.peak(),
     cpuMs: null,
+    ...(config === undefined ? {} : { config }),
   });
   try {
     const opened = await attempt(() => page.call("open", openFor(engine, cell), 600_000), "open");
     if (!opened.ok) return fail(opened.failure);
+    config = opened.value.config;
     rssAfterOpenMB = p.rss();
     const sql = sqlFor(cell.query, engine, principalRows(cell.dataset));
     const stream = cell.query.kind === "export";
@@ -659,7 +688,7 @@ async function referenceAnalyticsCell(
         return fail(invalidSamples(1, stage));
       const metadata = await attempt(
         () => page.call("describeMeasuredSample", undefined, ctx.timeoutMs + 60_000),
-        stage,
+        "verify",
       );
       if (!metadata.ok) return fail(metadata.failure);
       const chunks = async function* () {
