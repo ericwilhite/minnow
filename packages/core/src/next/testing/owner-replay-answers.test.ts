@@ -11,6 +11,7 @@ import { CLIENT_RETRY_WINDOW_MS } from "../format/ledger.js";
 import { createLowerer } from "../lower/create.js";
 import { composeEngine } from "../owner/compose.js";
 import type { OwnerMessage } from "../owner/protocol.js";
+import { decodeResult } from "../owner/result.js";
 import { OwnerServer } from "../owner/server.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { FileStoreSession } from "../storage/file-store.js";
@@ -446,6 +447,41 @@ it.each([
     // The duplicate's failed plan did not abort the transaction: it was never admitted to run.
     if (scope === "transaction")
       expect(summaryOf(await done(peer, 4, "SELECT 1")).transaction).toBe("open");
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});
+
+/**
+ * A duplicate of a statement inside a transaction (a session-scoped `statement` outcome) answers
+ * with the tag and count its first answer had: an UPDATE of 2 rows is `UPDATE 2`, distinct from
+ * the request kind and from an INSERT's tag, so a wrong tag on this outcome kind shows. The
+ * public `affectedRows` follows the tag (owner/result.ts).
+ */
+it("a transaction's UPDATE duplicate keeps its tag and count", async () => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId);
+    await done(peer, 1, "CREATE TABLE m (k int)");
+    await done(peer, 2, "BEGIN");
+    await done(peer, 3, "INSERT INTO m VALUES (1), (2), (5)");
+    const update = peer.statement(4, "UPDATE m SET k = k + 10 WHERE k < 3");
+    peer.deliver(update);
+    const first = summaryOf(await peer.reply(4));
+    expect(first).toMatchObject({ command: "UPDATE", rowCount: 2, replayed: false });
+    expect(s.engine.ledger.recorded(clientId, 4)).toMatchObject({ kind: "statement" });
+    peer.replies.length = 0;
+    peer.deliver(update);
+    const replay = summaryOf(await peer.reply(4));
+    expect(replay).toMatchObject({ command: "UPDATE", rowCount: 2, replayed: true });
+    expect(decodeResult({ columns: [], frames: [], summary: replay }).affectedRows).toBe(2);
+    // Ran once: 11 and 12, not 21 and 22.
+    await done(peer, 5, "COMMIT");
+    peer.deliver(peer.statement(6, "SELECT k FROM m WHERE k > 10"));
+    expect(summaryOf(await peer.reply(6)).rowCount).toBe(2);
   } finally {
     await s.close();
     await h.close();
