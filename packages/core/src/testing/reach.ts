@@ -15071,6 +15071,8 @@ export const REPLAY_STEP_KEYS_REACH = [
   "NULL keys",
   "two indexes over the text column",
   "two key arenas resize",
+  "larger key arena first",
+  "larger key arena last",
   "a key arena resize past 1 MiB",
   "a text arena resize beside a key arena resize",
 ] as const;

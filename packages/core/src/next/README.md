@@ -209,7 +209,7 @@ would reach the open typed the same way (`ReplayMemoryError.fromEscaped`, counte
 multiple of it (`StepTable.replay`): one row's fresh arena is its one resize, a memtable that does
 not take the step's rows (`memtableTakes`, the rule `liveMemtable` decides by) grows nothing, index
 keys are their encoded bytes (a marker and each column's encoded width, a varlen value with its
-escaped 0x00 bytes), a key delta grows by the step's distinct non-NULL keys (`deltaKeys`), put once its rows are in and one index after another (`#putEntries`: the deltas peak at their growths and the largest one replaced half, beside every chunk at its final size), and a
+escaped 0x00 bytes), a key delta grows by the step's distinct non-NULL keys (`deltaKeys`); an inserted step's keys go in once its rows are in, one index after another (`#putEntries`: each delta peaks beside the deltas filled before it at their final growth, and beside every chunk at its final size); and a
 key batch and a fresh arena by their exact growth. A step whose quick upper bound fits the account at once is admitted that bound (`StepTable.bound`: every entry a new key, a varlen key at twice its bytes, `#replayStepBounded`); the exact charge is sized only when the step must wait or be refused, so a refusal names the same amount. A hold that fits the credit the account already holds takes no step (`#replayHold`). Live inserts keep the wider bounds: their
 slack also covers admitted rows reclaimed before a step stores them and the rollback pin no step
 charges, which exact charges expose there. While recovering, the commit account keeps only the log appender's header

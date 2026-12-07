@@ -336,22 +336,21 @@ function openingParts(
       settled += fixed + kept;
     } else chunkSet += fixed + arena;
   }
-  // A new memtable's key deltas start empty: their growth for the rows it may take. Replay fills
-  // them one after another (`deltaCharge`): their growths and the largest one replaced half.
+  // Replay fills each delta while the preceding deltas are at their final sizes.
   let freshDeltas = 0,
-    freshOverlap = 0;
+    freshPeak = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
     if (!t.invalid(index.id)) {
       const added = deltaKeys(t, input, plan, index.columnIds);
       freshDeltas += freshDeltaAppendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
       if (t.replay === true) {
+        freshPeak = Math.max(freshPeak, freshDeltas);
         freshDeltas -= OVERLAP.overlap;
-        freshOverlap = Math.max(freshOverlap, OVERLAP.overlap);
       }
     }
   }
-  freshDeltas += freshOverlap;
+  if (t.replay === true) freshDeltas = freshPeak;
   const memtable = (limit: number) =>
     t.def.indexes.length * freshDeltaBytes(t) +
     freshDeltas +
@@ -593,8 +592,8 @@ const OVERLAP: DeltaOverlap = { overlap: 0 };
 
 /**
  * `deltaGrowth`, or with `sequential`, replay's: `#putEntries` puts a step's keys one index after
- * another, so the deltas' resizes never overlap, and they peak at each delta's growth plus the
- * largest one replaced half (`KeyDelta.appendBytes`' `overlap`), not every delta's own peak
+ * another, so each delta reaches its peak beside the preceding deltas' final growth. No later
+ * delta has grown at that point. Maximize over these prefixes, not over the replaced halves alone
  * (`REPLAY_DUP_TEXT_INDEX_SLACK`: two indexes over one text column of 8 KiB values were charged
  * two replaced 8 MiB halves).
  */
@@ -612,7 +611,7 @@ function deltaCharge(
   // delta arrays are its opening's.
   if (!usable && t.replay === true) return 0;
   let bytes = 0,
-    overlap = 0;
+    peak = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
@@ -627,8 +626,8 @@ function deltaCharge(
           OVERLAP,
         );
         if (sequential) {
+          peak = Math.max(peak, bytes);
           bytes -= OVERLAP.overlap;
-          overlap = Math.max(overlap, OVERLAP.overlap);
         }
       }
       continue;
@@ -637,8 +636,8 @@ function deltaCharge(
     if (delta !== undefined) {
       bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
       if (sequential) {
+        peak = Math.max(peak, bytes);
         bytes -= OVERLAP.overlap;
-        overlap = Math.max(overlap, OVERLAP.overlap);
       }
     }
     // A live step's ordered-entry growth, as its order now stands, or from none for a memtable
@@ -648,7 +647,7 @@ function deltaCharge(
       bytes +=
         delta === undefined ? freshOrderBytes(added.entries) : delta.orderBytes(added.entries);
   }
-  return bytes + overlap;
+  return sequential ? peak : bytes;
 }
 
 /**
@@ -977,9 +976,9 @@ export function liveStepBound(
   // `intoLiveChunks` implies `takesRows` (the live memtable takes the step), so `growth`,
   // `deltaCharge` and `replayEntryBytes` all size by `live`.
   let bytes = lazy + widen;
-  // `stepCharge`'s keys, put once the rows are in: the deltas' growth and largest replaced half.
+  // `stepCharge`'s keys: each delta peaks beside the deltas filled before it.
   let deltas = 0,
-    overlap = 0;
+    peak = 0;
   let batch = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
@@ -988,8 +987,9 @@ export function liveStepBound(
     const delta = live.deltas.get(index.id);
     // `deltaCharge`'s bound: every row a new key.
     if (delta !== undefined) {
-      deltas += delta.appendBytes(plan.count, plan.count, keys, OVERLAP) - OVERLAP.overlap;
-      overlap = Math.max(overlap, OVERLAP.overlap);
+      deltas += delta.appendBytes(plan.count, plan.count, keys, OVERLAP);
+      peak = Math.max(peak, deltas);
+      deltas -= OVERLAP.overlap;
     }
     // `replayEntryBytes`: the key batch and the ordered-entry leaves.
     batch = Math.max(
@@ -999,7 +999,7 @@ export function liveStepBound(
     bytes += leafBytes(plan.count, delta?.entryCount ?? 0);
   }
   const grown = arenaGrowth(t, columns, plan);
-  bytes += Math.max(grown.peak, grown.final + deltas + overlap);
+  bytes += Math.max(grown.peak, grown.final + peak);
   return bytes + KEY_BATCH_BYTES + batch + 4 * (plan.count + 1) + 64 + 8 * t.def.columns.length;
 }
 

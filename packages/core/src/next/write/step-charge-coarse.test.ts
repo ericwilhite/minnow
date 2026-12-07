@@ -667,10 +667,36 @@ const keySteps = fc.record({
   nulls: fc.boolean(),
 });
 
-for (const seed of seedsFor("next-step-charge-keys", [0x7c21, 0x7c22, 0x7c23]))
-  it(`a replay step is charged its keys after its rows (seed ${String(seed)})`, () => {
+// The scalar key fits a power-of-two arena. Adding the INT to the same text key tips
+// the composite into the next size. Generate both index orders; their peaks differ.
+const unequalKeySteps = fc
+  .record({
+    mode: fc.constantFrom("into" as const, "cross" as const, "fresh" as const),
+    largeFirst: fc.boolean(),
+    capacity: fc.constantFrom(4 * 2 ** 20, 8 * 2 ** 20, 16 * 2 ** 20),
+    below: fc.integer({ min: 1, max: 4 }),
+  })
+  .map(({ mode, largeFirst, capacity, below }) => ({
+    mode,
+    indexes: largeFirst ? [[0, 1], [0]] : [[0], [0, 1]],
+    filled: 1,
+    filledLength: 1,
+    rows: 2048,
+    length: Math.floor(capacity / (mode === "into" ? 2047 : 2048)) - 3 - below,
+    spread: 0,
+    nulls: false,
+  }));
+
+for (const { seed, label, steps, numRuns } of seedsFor(
+  "next-step-charge-keys",
+  [0x7c21, 0x7c22, 0x7c23],
+).flatMap((seed) => [
+  { seed, label: "", steps: keySteps, numRuns: 100 },
+  { seed, label: " with unequal key arenas", steps: unequalKeySteps, numRuns: 20 },
+]))
+  it(`a replay step is charged its keys after its rows${label} (seed ${String(seed)})`, () => {
     fc.assert(
-      fc.property(keySteps, (c) => {
+      fc.property(steps, (c) => {
         keysReach.beginHistory();
         const kinds: Kind[] = ["text", "int"];
         const columns = kinds.map(
@@ -743,18 +769,26 @@ for (const seed of seedsFor("next-step-charge-keys", [0x7c21, 0x7c22, 0x7c23]))
           c.mode !== "into",
         );
         const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+        // The fused bound is the general bound charge, its keys in the same prefix order (the
+        // engine's test-build check, write/engine.ts `#replayRows`).
+        if (precise !== null) {
+          const bound = { ...t, bound: true };
+          expect(precise, "the fused bound is the bound charge").toBe(
+            stepCharge(bound, input, plan) + replayEntryBytes(bound, input, plan),
+          );
+        }
         const arenas = () =>
           indexes.map((index) => need(memtable.deltas.get(index.id)).keyArena().length);
-        const keysBefore = c.mode === "fresh" ? indexes.map(() => 0) : arenas();
         const text = memtable.chunks[0]?.at(-1)?.arena?.length ?? 0;
         const start = counter.held();
         counter.mark();
         if (c.mode === "fresh") memtable = create();
+        const keysBefore = arenas();
         const chunks = memtable.chunks[0]?.length ?? 0;
         memtable.append(input, null, 0, count);
         const textGrew =
           c.mode === "into" && (memtable.chunks[0]?.at(-1)?.arena?.length ?? 0) > text;
-        putEntries(memtable, indexes, none, input, 0, count, counter.charge);
+        const added = putEntries(memtable, indexes, none, input, 0, count, counter.charge);
         const used = counter.peakFrom(start);
         keysReach.reach(
           c.mode === "into"
@@ -767,8 +801,7 @@ for (const seed of seedsFor("next-step-charge-keys", [0x7c21, 0x7c22, 0x7c23]))
           expect(memtable.chunks[0]?.length, "the step opened a new chunk").toBe(chunks + 1);
         if (indexes.some((index) => index.columnIds.includes(1)))
           keysReach.reach("an index on the INT column");
-        if (c.nulls && indexes.some((index) => index.columnIds.includes(0)))
-          keysReach.reach("NULL keys");
+        if (added < count * indexes.length) keysReach.reach("NULL keys");
         const textIndexes = c.indexes.filter((ids) => ids.includes(0)).length;
         keysReach.reach(
           indexes.length === 1
@@ -790,6 +823,12 @@ for (const seed of seedsFor("next-step-charge-keys", [0x7c21, 0x7c22, 0x7c23]))
         const keysAfter = arenas();
         const grew = keysAfter.filter((after, i) => after > (keysBefore[i] ?? 0)).length;
         if (textIndexes > 1 && grew > 1) keysReach.reach("two key arenas resize");
+        if (textIndexes === 2 && indexes.length === 2 && grew === 2) {
+          const first = need(keysAfter[0]),
+            second = need(keysAfter[1]);
+          if (first > second && second >= 2 ** 21) keysReach.reach("larger key arena first");
+          if (second > first && first >= 2 ** 21) keysReach.reach("larger key arena last");
+        }
         if (keysAfter.some((after, i) => after > (keysBefore[i] ?? 0) && after >= 2 ** 21))
           keysReach.reach("a key arena resize past 1 MiB");
         if (textGrew && grew > 0) keysReach.reach("a text arena resize beside a key arena resize");
@@ -805,7 +844,7 @@ for (const seed of seedsFor("next-step-charge-keys", [0x7c21, 0x7c22, 0x7c23]))
           "its exact charge within one step's slack of what it allocates at its peak",
         ).toBeLessThanOrEqual(used + slack);
       }),
-      { seed, numRuns: 100 },
+      { seed, numRuns },
     );
   }, 300_000);
 
