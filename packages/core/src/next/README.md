@@ -3147,7 +3147,7 @@ returned rows is saved with its outcome when it commits (durably, with its count
 for prepared statements and when the replay no longer plans, such as after a column it returned
 was renamed. The outcome also keeps the write's command tag, so a replay reports `INSERT`,
 `UPDATE` and so on with its original row count even when it no longer plans. A resend refused
-during a snapshot restore is answered from that saved outcome too, without planning: a plain
+during a snapshot restore is answered from that saved outcome too, and is not planned: a plain
 write gets its original command tag and counts, a write that returned rows gets
 `CommittedWithoutResultError`, and a saved failure gets `RecordedFailureError`. The
 refusal applies admission's checks first: a resend past the retry window gets

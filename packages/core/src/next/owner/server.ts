@@ -1313,7 +1313,12 @@ class Connection {
     }
   }
 
-  /** Answers a recorded duplicate from its ledger record alone: no plan, no catalog. */
+  /**
+   * Answers a recorded duplicate from its ledger record: its tag, counts, RETURNING flag or failure
+   * code come from the record, never from a plan of the duplicate. (An ordinary duplicate may
+   * still have been planned before admission, and that plan may fail; the answer is the same.
+   * The envelope reads the session's or engine's current catalog version.)
+   */
   #replay(request: Request, outcome: Outcome, slot: SessionSlot | null): void {
     if (
       outcome.kind === "failed" ||

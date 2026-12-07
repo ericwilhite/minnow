@@ -408,3 +408,46 @@ it("a SHOW's duplicate inside a transaction returns its row", async () => {
     await h.close();
   }
 });
+
+/**
+ * A duplicate's answer does not depend on whether it still plans. The owner plans a statement
+ * before admission (for its scope and the read bypass) and keeps the error; a duplicate is
+ * answered from the ledger before that error is used. Here the table W wrote is dropped before
+ * the duplicate arrives, so its text fails to plan, with and without `retry`: by another client
+ * after an autocommit W, and by W's own transaction after W (a session-scoped `statement`
+ * outcome; the transaction's catalog no longer has the table).
+ */
+it.each([
+  ["autocommit", false],
+  ["autocommit", true],
+  ["transaction", false],
+] as const)("a duplicate whose table was dropped since: %s, retry %s", async (scope, retry) => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId),
+      other = raw(s.server, otherId);
+    await done(other, 1, "CREATE TABLE m (k int)");
+    await done(other, 2, "CREATE TABLE n (k int)");
+    if (scope === "transaction") await done(peer, 1, "BEGIN");
+    const write = peer.statement(2, "INSERT INTO n (k) VALUES (12), (13)");
+    peer.deliver(write);
+    expect(summaryOf(await peer.reply(2))).toMatchObject({ command: "INSERT", rowCount: 2 });
+    if (scope === "transaction") await done(peer, 3, "DROP TABLE n");
+    else await done(other, 3, "DROP TABLE n");
+    peer.replies.length = 0;
+    peer.deliver({ ...write, retry });
+    const answer = await peer.reply(2);
+    expect(answer).toMatchObject({
+      t: "done",
+      summary: { command: "INSERT", rowCount: 2, counts: { n: 2 }, replayed: true },
+    });
+    // The duplicate's failed plan did not abort the transaction: it was never admitted to run.
+    if (scope === "transaction")
+      expect(summaryOf(await done(peer, 4, "SELECT 1")).transaction).toBe("open");
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});
