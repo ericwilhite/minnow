@@ -30,6 +30,7 @@ import {
   createReach,
   REPLAY_COARSE_BOUND_REACH,
   REPLAY_CROSSING_ARENA_REACH,
+  REPLAY_STEP_KEYS_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { PhysicalType } from "../types.js";
@@ -39,7 +40,8 @@ import { setInt128 } from "../vector/int128.js";
 import { DecimalSpecial } from "../vector/vector.js";
 import { need } from "./bytes.js";
 import { isNullAt } from "./columns.js";
-import { Memtable } from "./memtable.js";
+import { KEY_DELTA_OBJECT_BYTES } from "./key-hash.js";
+import { Memtable, MEMTABLE_ROWS } from "./memtable.js";
 import { orderedSlabBytes } from "./ordered-entries.js";
 import {
   coarseLiveBound,
@@ -620,6 +622,195 @@ for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13
 
 it("reaches the crossing shapes it checks", () => {
   crossingReach.assertReached();
+});
+
+/**
+ * A replayed step's keys (REPLAY_DUP_TEXT_INDEX_SLACK): write/engine.ts `#replayRows` appends a
+ * step's rows (`Memtable.append`), then puts their keys (`#putEntries`), one index's key delta
+ * after another. A resize charges its new arrays before it frees the old ones, so the step peaks at
+ * its arenas' peak, or at every chunk at its final size beside the key deltas' growths and the
+ * largest replaced half of any one of them, whichever is larger. Its exact charge used to sum each
+ * at its own peak: two indexes over one text column of 4 KiB values, each key arena's replaced
+ * 8 MiB half beside the other's and the text arena's, charged up to 1.08 MB past even the replay
+ * campaign's 1.25 times its use plus `slackBound` (#70 round 18 gate, P3-2).
+ *
+ * Law: memtable rule 2 (write/memtable.ts): every buffer is charged before it exists, so what the
+ * step allocates at its peak, measured on the real `Memtable.append` and `KeyDelta.add`, is within
+ * its exact charge (`stepCharge` + `replayEntryBytes`); and the memory page
+ * (docs/engine/memory.mdx "Opening after a crash"): a step is sized exactly, each buffer as it
+ * grows in the order its values and keys arrive, but for the key batch (up to 1.5 MiB), the
+ * leaves its rows may split (per index, about 1.2 MiB plus 16 bytes for every 32 entries) and the
+ * lists of NULLs (256 B a column per block; two columns here, inside the 64 KiB), so its exact
+ * charge is at most what it uses plus those and the fixed arrays' 64 KiB (the replay
+ * campaign's `slackBound`, testing/replay-admission.test-support.ts, without its quote factor: a
+ * step's keys at their own peaks beside the arenas' replaced halves stayed within the factor).
+ * Generated over steps that stay in the live chunk, cross into the next, or open a new memtable,
+ * with one to three indexes on a text column, an INT column or both, and keys up to 8 KiB.
+ */
+const keysReach = createReach("replay step keys", REPLAY_STEP_KEYS_REACH);
+const keySteps = fc.record({
+  // Each index on the text column (often), the INT column, or both.
+  indexes: fc.array(fc.constantFrom<readonly number[]>([0], [0], [1], [0, 1]), {
+    minLength: 1,
+    maxLength: 3,
+  }),
+  filled: fc.oneof(fc.integer({ min: 1, max: 64 }), fc.integer({ min: 1, max: 2047 })),
+  filledLength: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
+  mode: fc.constantFrom("into" as const, "cross" as const, "fresh" as const),
+  rows: fc.integer({ min: 1, max: 2048 }),
+  length: fc.oneof(
+    fc.integer({ min: 0, max: 64 }),
+    fc.integer({ min: 0, max: 8192 }),
+    fc.integer({ min: 4096, max: 8192 }),
+  ),
+  spread: fc.integer({ min: 0, max: 512 }),
+  nulls: fc.boolean(),
+});
+
+for (const seed of seedsFor("next-step-charge-keys", [0x7c21, 0x7c22, 0x7c23]))
+  it(`a replay step is charged its keys after its rows (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(keySteps, (c) => {
+        keysReach.beginHistory();
+        const kinds: Kind[] = ["text", "int"];
+        const columns = kinds.map(
+          (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
+        );
+        const indexes = c.indexes.map((columnIds, i) => ({
+          id: 100 + i,
+          tableId: 1,
+          columnIds,
+          unique: false,
+          role: "secondary",
+        }));
+        const def = { id: 1, schemaVersion: 1, columns, indexes } as unknown as TableDef;
+        const counter = counting();
+        // Replay's memtables charge their key deltas' objects (`KEY_DELTA_OBJECT_BYTES`).
+        const create = () =>
+          new Memtable(
+            1,
+            0,
+            1,
+            columns,
+            indexes.map((index) => index.id),
+            counter.charge,
+            MEMTABLE_ROWS,
+            undefined,
+            false,
+            undefined,
+            KEY_DELTA_OBJECT_BYTES,
+          );
+        const lengthsOf = (length: number, rows: number) =>
+          Array.from({ length: rows }, (_, k) => length + ((k * 7919) % (c.spread + 1)));
+        const fixed = { wide: false, tier: "safe" as const, specials: false };
+        const none = new Set<number>();
+        // The live memtable as earlier steps left it: their rows, then their keys.
+        let memtable = create();
+        const before = kinds.map((kind) =>
+          vectorOf(
+            kind,
+            c.filled,
+            { ...fixed, lengths: lengthsOf(c.filledLength, c.filled) },
+            false,
+            10_000,
+          ),
+        );
+        memtable.append(before, null, 0, c.filled);
+        putEntries(memtable, indexes, none, before, 0, c.filled, counter.charge);
+        const room = 2048 - c.filled;
+        const count =
+          c.mode === "into"
+            ? Math.min(c.rows, room)
+            : c.mode === "cross"
+              ? room + 1 + ((c.rows - 1) % c.filled)
+              : c.rows;
+        const input = kinds.map((kind) =>
+          vectorOf(kind, count, { ...fixed, lengths: lengthsOf(c.length, count) }, c.nulls, 0),
+        );
+        const t: StepTable = {
+          def,
+          invalid: () => false,
+          live: () => (c.mode === "fresh" ? undefined : memtable),
+          memtableRows: MEMTABLE_ROWS,
+          replay: true,
+          key: (vectors, columnId) => need(vectors[columnId]),
+        };
+        const plan = { rows: null, from: 0, count };
+        // The live memtable takes the step only as the engine admits it (a full one is replaced).
+        if (c.mode !== "fresh" && !takesRows(t, memtable, count)) return;
+        const precise = liveStepBound({ ...t, bound: true }, input, plan);
+        expect(precise === null, "into the live chunks only when the step stays there").toBe(
+          c.mode !== "into",
+        );
+        const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+        const arenas = () =>
+          indexes.map((index) => need(memtable.deltas.get(index.id)).keyArena().length);
+        const keysBefore = c.mode === "fresh" ? indexes.map(() => 0) : arenas();
+        const text = memtable.chunks[0]?.at(-1)?.arena?.length ?? 0;
+        const start = counter.held();
+        counter.mark();
+        if (c.mode === "fresh") memtable = create();
+        const chunks = memtable.chunks[0]?.length ?? 0;
+        memtable.append(input, null, 0, count);
+        const textGrew =
+          c.mode === "into" && (memtable.chunks[0]?.at(-1)?.arena?.length ?? 0) > text;
+        putEntries(memtable, indexes, none, input, 0, count, counter.charge);
+        const used = counter.peakFrom(start);
+        keysReach.reach(
+          c.mode === "into"
+            ? "into the live chunks"
+            : c.mode === "cross"
+              ? "crosses into a new chunk"
+              : "opens a new memtable",
+        );
+        if (c.mode === "cross")
+          expect(memtable.chunks[0]?.length, "the step opened a new chunk").toBe(chunks + 1);
+        if (indexes.some((index) => index.columnIds.includes(1)))
+          keysReach.reach("an index on the INT column");
+        if (c.nulls && indexes.some((index) => index.columnIds.includes(0)))
+          keysReach.reach("NULL keys");
+        const textIndexes = c.indexes.filter((ids) => ids.includes(0)).length;
+        keysReach.reach(
+          indexes.length === 1
+            ? "one index"
+            : indexes.length === 2
+              ? "two indexes"
+              : "three indexes",
+        );
+        if (textIndexes > 1) {
+          keysReach.reach("two indexes over the text column");
+          keysReach.reach(
+            c.mode === "into"
+              ? "two indexes over the text column into the live chunks"
+              : c.mode === "cross"
+                ? "two indexes over the text column crossing into a new chunk"
+                : "two indexes over the text column in a new memtable",
+          );
+        }
+        const keysAfter = arenas();
+        const grew = keysAfter.filter((after, i) => after > (keysBefore[i] ?? 0)).length;
+        if (textIndexes > 1 && grew > 1) keysReach.reach("two key arenas resize");
+        if (keysAfter.some((after, i) => after > (keysBefore[i] ?? 0) && after >= 2 ** 21))
+          keysReach.reach("a key arena resize past 1 MiB");
+        if (textGrew && grew > 0) keysReach.reach("a text arena resize beside a key arena resize");
+        expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+        if (precise !== null) expect(used, "within its precise bound").toBeLessThanOrEqual(precise);
+        const slack =
+          1.5 * 2 ** 20 +
+          64 * 1024 +
+          indexes.length *
+            (orderedSlabBytes(2049) + 512 + 16 * (2049 + Math.ceil((c.filled + count) / 32)));
+        expect(
+          exact,
+          "its exact charge within one step's slack of what it allocates at its peak",
+        ).toBeLessThanOrEqual(used + slack);
+      }),
+      { seed, numRuns: 100 },
+    );
+  }, 300_000);
+
+it("reaches the key shapes it checks", () => {
+  keysReach.assertReached();
 });
 
 /**

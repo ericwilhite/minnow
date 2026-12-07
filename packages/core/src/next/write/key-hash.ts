@@ -110,7 +110,8 @@ const NO_ENTRIES = new Int32Array(0);
  * slots, entry arrays, key arena), and a resize charges its new arrays before it frees the old
  * ones. When several resize in one step, the peak is at most every array's growth to its final
  * size plus the replaced arrays of one resize, at most half its final size: the largest of
- * those halves is added.
+ * those halves is added. `out`, when given, gets that half (`overlap`): deltas that grow one
+ * after another (replay's `#putEntries`) peak at their growths plus the largest one half.
  */
 function deltaAppendBytes(
   // The delta's array sizes: its keys and key arrays' capacity, hash slots, entries and entry
@@ -126,6 +127,7 @@ function deltaAppendBytes(
   keys: number,
   entries: number,
   keyBytes: number,
+  out?: DeltaOverlap,
 ): number {
   const k = grownTo(keyCapacity, heldKeys + keys),
     s = grownTo(slots, 2 * (heldKeys + keys)),
@@ -140,7 +142,14 @@ function deltaAppendBytes(
     e > entryCapacity ? (e / 2) * ENTRY_BYTES : 0,
     a > arena ? a / 2 : 0,
   );
+  if (out !== undefined) out.overlap = overlap;
   return growth + overlap;
+}
+
+/** Where `KeyDelta.appendBytes` puts the replaced arrays of its largest resize, which its result
+ * includes. */
+export interface DeltaOverlap {
+  overlap: number;
 }
 
 /** An array of `capacity` grown by doubling until it holds `needed` (from one slot when empty). */
@@ -153,8 +162,13 @@ function grownTo(capacity: number, needed: number): number {
 }
 
 /** `KeyDelta.appendBytes` for a delta a new memtable creates (from its first key). */
-export function freshDeltaAppendBytes(keys: number, entries: number, keyBytes: number): number {
-  return deltaAppendBytes(0, 16, 64, 0, 16, 0, 256, keys, entries, keyBytes);
+export function freshDeltaAppendBytes(
+  keys: number,
+  entries: number,
+  keyBytes: number,
+  out?: DeltaOverlap,
+): number {
+  return deltaAppendBytes(0, 16, 64, 0, 16, 0, 256, keys, entries, keyBytes, out);
 }
 
 /** Six big-endian bytes, zero padded, fit exactly in a JS integer. Ties still compare bytes. */
@@ -536,7 +550,7 @@ export class KeyDelta implements OrderHost {
    * No arrays are allocated or changed; a freeze can make this estimate unnecessary. */
   /** The most this delta charges at once beyond its arrays now while it takes `keys` new keys,
    * `entries` new entries and `keyBytes` key bytes (`deltaAppendBytes`). */
-  appendBytes(keys: number, entries: number, keyBytes: number): number {
+  appendBytes(keys: number, entries: number, keyBytes: number, out?: DeltaOverlap): number {
     return deltaAppendBytes(
       this.keyCount,
       this._hashes.length,
@@ -548,6 +562,7 @@ export class KeyDelta implements OrderHost {
       keys,
       entries,
       keyBytes,
+      out,
     );
   }
 
