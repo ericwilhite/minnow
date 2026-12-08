@@ -11,11 +11,59 @@ import { yieldTask } from "../task.js";
 import { WriteCredits } from "./credits.js";
 import { WritePathImpl } from "./engine.js";
 import { claimWriteOwner, WriteOwnerConflictError } from "./owner-claim.js";
-import { Harness, autocommit, column, INT, tableInput } from "./test-support.js";
+import { Harness, autocommit, column, INT, tableInput, watchGrants } from "./test-support.js";
 
 const assertClaimed = (governor: MemoryGovernor) =>
   expect(() => claimWriteOwner(governor)).toThrow(WriteOwnerConflictError);
 const assertFree = (governor: MemoryGovernor) => claimWriteOwner(governor).release();
+
+// With a caller's signal (`Harness.signal`), the refusal's own abort must still reach the writer:
+// an open that passed the caller's signal alone left it waiting (#122 round 3).
+it.each([false, true])(
+  "a refused startup handoff leaves no writer waiting for unrelated credit (caller's signal: %s)",
+  async (withCaller) => {
+    const h = new Harness();
+    const caller = new AbortController();
+    if (withCaller) h.signal = caller.signal;
+    const failure = new Error("startup handoff failed");
+    // Leave room for startup but not the whole write minimum, even after storage cleanup.
+    const other = await h.governor.admit({
+      label: "unrelated holder",
+      minimumBytes: h.governor.capBytes - h.governor.reserveBytes - (15 << 20),
+      spillable: false,
+    });
+    let fault!: () => void;
+    const faulted = new Promise<void>((resolve) => (fault = resolve));
+    watchGrants(h.governor, (g) => {
+      if (g.label === "startup")
+        g.release = () => {
+          fault();
+          throw failure;
+        };
+    });
+    const open = { settled: false };
+    const refused = h.open().then(
+      () => null,
+      (error: unknown) => error,
+    );
+    void refused.then(() => (open.settled = true));
+    try {
+      // Once the handoff fails, the refusal needs nothing the unrelated holder keeps (it settles in
+      // one task): a writer left waiting for that credit keeps the open pending until `other` closes.
+      await Promise.race([faulted, refused]);
+      for (let turn = 0; turn < 16 && !open.settled; turn++) await yieldTask();
+      expect(open.settled, "the refused open settled while the unrelated credit stayed held").toBe(
+        true,
+      );
+      expect(await refused).toBe(failure);
+      assertFree(h.governor);
+      expect(h.governor.usedBytes).toBe(other.held);
+    } finally {
+      other.close();
+      await refused;
+    }
+  },
+);
 
 it("refuses a second write engine on a governor and frees it on close and crash", async () => {
   const h = new Harness("strict", "sim");
