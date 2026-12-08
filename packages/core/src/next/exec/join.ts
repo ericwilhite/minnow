@@ -1018,25 +1018,38 @@ class Level {
     slice: Slice = this.shared.slice,
   ): SlicedJob<boolean> {
     const shared = this.shared;
-    this.#dropTable();
-    this.#tableCharge = charge;
-    const table = yield* JoinTable.buildJob(
-      this.store,
-      shared.spec.buildKeys,
-      shared.layout,
-      this.level,
-      this.#tableCharge,
-      shared.scratch,
-      slice,
-      { direct: shared.context.direct !== false },
-    );
-    if (table === null) return false;
-    this.table = table;
-    if (shared.spec.oldestFirst) yield* table.oldestFirst(slice);
-    if (shared.kind === "mark") shared.resetKeys();
-    shared.profile.table = table.kind;
+    const floating = shared.layout.types[0]?.kind === "float64";
+    // A resident subset of a partitioned build cannot certify the whole float key domain.
+    let direct = shared.context.direct !== false && (!floating || this.parts === null);
+    for (;;) {
+      this.#dropTable();
+      this.#tableCharge = charge;
+      const table = yield* JoinTable.buildJob(
+        this.store,
+        shared.spec.buildKeys,
+        shared.layout,
+        this.level,
+        charge,
+        shared.scratch,
+        slice,
+        { direct },
+      );
+      if (table === null) return false;
+      this.table = table;
+      if (shared.spec.oldestFirst) yield* table.oldestFirst(slice);
+      if (shared.kind === "mark") shared.resetKeys();
+      shared.profile.table = table.kind;
+      if (yield* this.#buildMatchState(slice)) return true;
+      if (!floating || table.kind !== "direct") return this.#dropTable();
+      // Optional float heads fit on their own. Free them and any match state before trying words.
+      direct = false;
+    }
+  }
+
+  *#buildMatchState(slice: Slice): SlicedJob<boolean> {
+    const shared = this.shared;
     if (shared.kind === "right" || shared.kind === "full") {
-      if (!this.#tableCharge.allocate(this.store.rows)) return this.#dropTable();
+      if (!this.#tableCharge.allocate(this.store.rows)) return false;
       this.#extraBytes += this.store.rows;
       this.matched = new Uint8Array(this.store.rows);
       if (shared.initialMatchColumn >= 0)
@@ -1047,8 +1060,7 @@ class Level {
           if (slice.due()) yield;
         }
     }
-    if (shared.kind === "mark" && !(yield* this.#buildGroups(slice))) return this.#dropTable();
-    return true;
+    return shared.kind !== "mark" || (yield* this.#buildGroups(slice));
   }
 
   #dropTable(): false {

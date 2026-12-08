@@ -6,9 +6,14 @@
  */
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReach, JOIN_SHORT_SQL_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  JOIN_INTEGRAL_FLOAT_REACH,
+  JOIN_SHORT_SQL_REACH,
+} from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import {
+  DBL,
   INT,
   TEXT,
   canonical,
@@ -290,4 +295,109 @@ describe("B9 short text boundaries against PostgreSQL", () => {
       }
     }, 120_000);
   it("meets declared short-key SQL reach", () => reach.assertReached());
+});
+
+describe("dense integral double precision keys against PostgreSQL", () => {
+  const reach = createReach("integral float join keys", JOIN_INTEGRAL_FLOAT_REACH);
+  for (const seed of seedsFor("next-join-integral-float", [0xf641, 0xf642]))
+    it(`certifies the complete build or uses words (seed ${String(seed)})`, async () => {
+      const random = mulberry32(seed);
+      for (let round = 0; round < 6; round++) {
+        const origin = -2 - Math.floor(12 * random());
+        const dense = [origin, -0, 0, 1, origin + 1, 0];
+        const sign = round % 2 === 0 ? 1 : -1;
+        const bound = sign * Number.MAX_SAFE_INTEGER;
+        const inside = bound + sign * origin;
+        const outside = bound + sign * (1 - 2 * origin);
+        const probe = [
+          -0,
+          0,
+          -(2 ** -54),
+          NaN,
+          null,
+          origin,
+          origin - 1,
+          1.5,
+          1,
+          6000,
+          bound,
+          inside,
+          outside,
+        ];
+        await pg.exec(
+          "DROP TABLE IF EXISTS p,b; CREATE TABLE p(k float8,id int); CREATE TABLE b(k float8,id int)",
+        );
+        // Cast the input spelling in PG so it sees the real signed zero and NaN, not JSON null.
+        const loadFloat = async (name: "b" | "p", keys: ReadonlyArray<number | null>) => {
+          for (const [id, key] of keys.entries())
+            await pg.query(`INSERT INTO ${name} VALUES ($1::text::float8,$2)`, [
+              key === null ? null : Object.is(key, -0) ? "-0" : String(key),
+              id,
+            ]);
+        };
+        await loadFloat("p", probe);
+        for (const [state, keys, nullSafe] of [
+          ["dense direct", dense, false],
+          ["sparse words", [...dense, 6000], false],
+          ["nonintegral words", [...dense, 1.5], false],
+          ["special words", [...dense, NaN], false],
+          ["nullable words", [...dense, null], false],
+          ["null-safe words", [...dense, null], true],
+          ["null-free null-safe words", dense, true],
+          ["safe bound direct", [bound, inside, bound], false],
+          ["unsafe integral words", [outside, outside], false],
+        ] as const) {
+          reach.beginHistory();
+          await pg.exec("TRUNCATE b");
+          await loadFloat("b", keys);
+          const types = [DBL, INT];
+          const spec: HashJoinSpec = {
+            kind: "full",
+            probeTypes: types,
+            buildTypes: types,
+            probeKeys: [0],
+            buildKeys: [0],
+            nullSafe: [nullSafe],
+            residual: null,
+            publishes: [],
+          };
+          const b = keys.map((key, id) => [key, id]);
+          const p = probe.map((key, id) => [key, id]);
+          const result = await runJoin(spec, b, p, { batchRows: 3, skip: 3 });
+          const expected = await postgres(
+            nullSafe
+              ? "SELECT p.id,b.id FROM p LEFT JOIN b ON p.k IS NOT DISTINCT FROM b.k UNION ALL SELECT NULL,b.id FROM b WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.k IS NOT DISTINCT FROM b.k)"
+              : "SELECT p.id,b.id FROM p FULL JOIN b ON p.k=b.k",
+          );
+          expect(
+            canonical(result.rows.map((row) => [row[1] ?? null, row[3] ?? null])),
+            state,
+          ).toEqual(canonical(expected));
+          expect(result.join.profile.table, state).toBe(
+            state.endsWith("direct") ? "direct" : "words",
+          );
+          expect(result.governor.usedBytes).toBe(0);
+          reach.reach(state);
+          if (state === "special words") {
+            expect(expected).toContainEqual([3, dense.length]);
+            reach.reach("NaN miss and match");
+          }
+          if (state !== "dense direct") continue;
+          expect(expected.filter(([id]) => id === 0)).toHaveLength(3);
+          expect(expected).toContainEqual([2, null]);
+          expect(expected).toContainEqual([3, null]);
+          reach.reach("duplicate zero");
+          reach.reach("rounded fractional miss");
+
+          const mark = await runJoin({ ...spec, kind: "mark" }, b, p, { batchRows: 3, skip: 3 });
+          expect(canonical(mark.rows.map((row) => [row[1] ?? null, row[2] ?? null]))).toEqual(
+            canonical(await postgres("SELECT id,k IN (SELECT k FROM b) FROM p")),
+          );
+          expect(mark.join.profile.table).toBe("direct");
+          expect(mark.governor.usedBytes).toBe(0);
+          reach.reach("mark scratch");
+        }
+      }
+    }, 30_000);
+  it("reaches every declared float join case", () => reach.assertReached());
 });

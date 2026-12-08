@@ -12,7 +12,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
-import { INT, TEXT, batchesOf, type Row } from "./join-fixtures.js";
+import { DBL, INT, TEXT, batchesOf, CollectSink, type Row } from "./join-fixtures.js";
 import { JoinRuntimeFilter } from "./join-filter.js";
 import {
   KEY_STEP_BYTES,
@@ -105,6 +105,83 @@ async function pushAll(operator: Operator, types: readonly PhysicalType[], rows:
   for (const batch of batchesOf(types, rows))
     if (operator.push(batch) === "blocked") await operator.ready();
 }
+
+describe("dense float allocation at the resident boundary", () => {
+  it.each([
+    ["full", 2],
+    ["right", 2],
+    ["mark", 10],
+  ] as const)(
+    "%s retries words when direct heads leave too little room for match state",
+    async (kind, state) => {
+      const s = spec(kind, [DBL]);
+      // One stored double chunk (including validity), then 1,024 heads. FULL/RIGHT use
+      // one matched byte per row; MARK uses a null byte and a four-byte memo per row.
+      const heads = 16_640 + 4_096;
+      for (const [slack, expectedTable] of [
+        [heads - 1, "words"],
+        [heads + state - 1, "words"],
+        [heads + state, "direct"],
+      ] as const) {
+        const { join, governor, spill } = await setup(s, { slack });
+        try {
+          await pushAll(join.build, s.buildTypes, [[0], [1023]]);
+          await join.build.finish();
+          expect(join.profile.spilledBytes, `slack ${String(slack)}`).toBe(0);
+          expect(join.profile.table).toBe(expectedTable);
+          const out = new CollectSink();
+          const probe = join.probe(out);
+          if (kind === "mark") await pushAll(probe, s.probeTypes, [[null], [-1]]);
+          await probe.finish();
+          expect(out.rows).toEqual(
+            kind === "mark"
+              ? [
+                  [null, null],
+                  [-1, false],
+                ]
+              : [
+                  [null, 0],
+                  [null, 1023],
+                ],
+          );
+        } finally {
+          join.abort(new Error("cleanup"));
+          await join.closed;
+          expect([governor.usedBytes, spill.bytesInUse]).toEqual([0, 0]);
+        }
+      }
+    },
+  );
+
+  it("refuses a partial float certificate when the only fraction is in spill", async () => {
+    const s = spec("inner", [DBL], { buildTypes: [DBL, TEXT] });
+    const { join, governor, spill } = await setup(s, { slack: 42_000 });
+    // The wide payload forces this row out of the resident table, leaving only key 2.
+    const wide = "x".repeat(65_537);
+    try {
+      await pushAll(join.build, s.buildTypes, [
+        [2, "x"],
+        [0.5, wide],
+      ]);
+      await join.build.finish();
+      expect(join.profile.spilledBytes).toBeGreaterThan(0);
+      // Check level zero before replay can overwrite the table kind.
+      expect.soft(join.profile.table).toBe("words");
+      const out = new CollectSink();
+      const probe = join.probe(out);
+      await pushAll(probe, s.probeTypes, [[2], [0.5]]);
+      await probe.finish();
+      expect(out.rows).toEqual([
+        [2, 2, "x"],
+        [0.5, 0.5, wide],
+      ]);
+    } finally {
+      join.abort(new Error("cleanup"));
+      await join.closed;
+      expect([governor.usedBytes, spill.bytesInUse]).toEqual([0, 0]);
+    }
+  });
+});
 
 /** Runs `phase` with a zero-delay timer set just before it; whether the timer ran first. */
 async function servicedDuring(phase: () => unknown): Promise<boolean> {
@@ -293,6 +370,33 @@ describe("R23.2/R23.3: the join checks the abort signal", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
+  it("cancels a sliced dense float build before it can emit", async () => {
+    const controller = new AbortController();
+    const s = spec("inner", [DBL, INT]);
+    const { join, governor, spill } = await setup(s, { signal: controller.signal });
+    const sink = new CountSink();
+    join.probe(sink);
+    await pushAll(
+      join.build,
+      s.buildTypes,
+      Array.from({ length: 6000 }, (_, i) => [i, i]),
+    );
+    const due = vi.spyOn(taskClock, "due").mockReturnValue(true);
+    try {
+      const finished = join.build.finish();
+      expect(finished).toBeInstanceOf(Promise);
+      controller.abort(new Error("cancel integral float build"));
+      await expect(finished).rejects.toThrow("cancel integral float build");
+    } finally {
+      due.mockRestore();
+      join.abort(new Error("cleanup"));
+      await join.closed;
+    }
+    expect(sink.pushes).toBe(0);
+    expect(governor.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+  });
+
   for (const spilled of [false, true])
     it(`an abort before finishProbe rejects (${spilled ? "spilled" : "resident"} right join)`, async () => {
       const controller = new AbortController();
@@ -390,6 +494,62 @@ describe("R23.2: the join's sliced jobs yield per store chunk", () => {
     );
     expect(value).not.toBeNull();
     expect(yields).toBeGreaterThanOrEqual(20);
+  });
+
+  it("a fraction in the last chunk disqualifies a dense float prefix", () => {
+    const store = new ColumnStore([DBL], FREE);
+    const rows = Array.from({ length: 2049 }, (_, i) => [i === 2048 ? 0.5 : i]);
+    for (const batch of batchesOf([DBL], rows))
+      expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
+    expect(store.chunkCount).toBe(2);
+    const layout = new KeyLayout([DBL], [false]);
+    const scratch = new KeyScratch(layout, 2048, FREE);
+    const table = JoinTable.build(store, [0], layout, 0, FREE, scratch);
+    expect(table?.kind).toBe("words");
+    const [probe] = batchesOf([DBL], [[0.5], [0], [2048]]);
+    if (probe === undefined) throw new Error("no batch");
+    expect(extractKeys(probe.columns, null, 0, 3, scratch, true)).toBe(3);
+    const heads = new Int32Array(3);
+    expect(table?.lookup(scratch, 3, heads)).toBe(2);
+    expect([...heads]).toEqual([2049, 1, 0]);
+    table?.close();
+    store.close();
+  });
+
+  it.each([240, 250])("retries the words table after a float allocation refusal (%i B)", (cap) => {
+    const store = new ColumnStore([DBL], FREE);
+    const [batch] = batchesOf([DBL], [[-30], [30], [-30], [30]]);
+    if (batch === undefined) throw new Error("no batch");
+    expect(store.append(batch.columns, null, 0, batch.length)).toBe(4);
+    const layout = new KeyLayout([DBL], [false]);
+    const scratch = new KeyScratch(layout, 4, FREE);
+    let held = 0;
+    const refused: number[] = [];
+    const charge = {
+      allocate(bytes: number) {
+        if (held + bytes > cap) {
+          refused.push(bytes);
+          return false;
+        }
+        held += bytes;
+        return true;
+      },
+      free(bytes: number) {
+        held -= bytes;
+      },
+    };
+    const table = JoinTable.build(store, [0], layout, 0, charge, scratch);
+    // The 244 B heads either fail up front or fit and leave less than the 16 B chain costs.
+    expect(refused).toEqual([cap === 240 ? 244 : 16]);
+    expect(table?.kind).toBe("words");
+    const heads = new Int32Array(4);
+    expect(extractKeys(batch.columns, null, 0, 4, scratch, true)).toBe(4);
+    expect(table?.lookup(scratch, 4, heads)).toBe(4);
+    expect([...heads]).toEqual([3, 4, 3, 4]);
+    expect([...(table?.next ?? [])]).toEqual([0, 0, 1, 2]);
+    table?.close();
+    store.close();
+    expect(held).toBe(0);
   });
 });
 

@@ -2,7 +2,8 @@
  * The hash join's table over the rows of a `ColumnStore` (track B7).
  *
  * ## Shapes (chosen at build from the exact build size, design-joins-agg-spill.md "Tables")
- * - **Direct**: one integer key column whose non-null values span at most
+ * - **Direct**: one integer key column (or a null-free double column of certified safe integers)
+ *   whose values span at most
  *   `max(1,024, 4 × rows)` (and ≤ 2^26) values: `heads[key − min]`. No hashing, one read.
  * - **Inline words**: open addressing, linear probing, ≤ 70 % load. A slot is `[head, w0 …]`:
  *   the key's canonical words (join-keys.ts) sit next to the head, so a probe touches one cache
@@ -194,21 +195,30 @@ export class JoinTable {
   ): SlicedJob<JoinTable | null | undefined> {
     const rows = store.rows;
     const wide = layout.parts[0] === "w2i";
+    const floating = layout.parts[0] === "w2f";
     let min = Infinity;
     let max = -Infinity;
-    // Stored chunks are flat: read int32 / safe int64 values directly when the column allows.
+    // Certify the complete float build; do not use the integer scratch scan for floats.
     const column = keyColumns[0] ?? 0;
     const fast = store.tier(column) === 0 && !store.hasNulls(column);
+    if (floating && (!fast || rows === 0)) return undefined;
     if (fast)
       for (let k = 0; k < store.chunkCount; k++) {
         const vector = store.chunk(column, k);
-        const values = directValues(vector);
-        if (values === null) break;
+        const values = directValues(vector, floating);
+        if (values === null) {
+          if (floating) return undefined;
+          break;
+        }
         for (let i = 0; i < vector.length; i++) {
           const value = values[i] ?? 0;
+          if (floating && !Number.isSafeInteger(value)) return undefined;
           if (value < min) min = value;
           if (value > max) max = value;
         }
+        // The span can only grow. Do not certify more chunks of an already sparse float build.
+        if (floating && max - min + 1 > Math.min(DIRECT_LIMIT, Math.max(1024, 4 * rows)))
+          return undefined;
         if (slice.due()) yield;
       }
     else
@@ -239,14 +249,22 @@ export class JoinTable {
       !(Math.abs(min) <= Number.MAX_SAFE_INTEGER && Math.abs(max) <= Number.MAX_SAFE_INTEGER)
     )
       return undefined;
-    const table = new JoinTable("direct", store, keyColumns, layout, 0, charge, scratch.capacity);
-    if (!table.#allocate(range * 4)) return null;
+    const table = new JoinTable(
+      "direct",
+      store,
+      keyColumns,
+      layout,
+      0,
+      charge,
+      floating ? 0 : scratch.capacity,
+    );
+    if (!table.#allocate(range * 4)) return floating ? undefined : null;
     table.#heads = new Int32Array(range);
     table.#min = min;
     table.#range = range;
     if (!(yield* table.#insertAll(scratch, slice))) {
       table.close();
-      return null;
+      return floating ? undefined : null;
     }
     return table;
   }
@@ -261,9 +279,10 @@ export class JoinTable {
     if (this.kind === "direct" && store.tier(column) === 0 && !store.hasNulls(column)) {
       const heads = this.#heads;
       const min = this.#min;
+      const floating = this.#layout.parts[0] === "w2f";
       for (let k = 0; k < store.chunkCount; k++) {
         const vector = store.chunk(column, k);
-        const values = directValues(vector);
+        const values = directValues(vector, floating);
         if (values === null) break;
         const base = k * store.chunkRows;
         for (let i = 0; i < vector.length; i++) {
@@ -539,20 +558,30 @@ export class JoinTable {
    * `heads[0 … count)`. Returns how many keys matched.
    */
   /**
-   * Direct tables over a flat int32 or safe int64 key vector: first matches of rows
+   * Direct tables over a flat integer or double key vector: first matches of rows
    * `rows[0 … count)` read straight from the vector (no canonical words). Returns the match
    * count, or −1 when this shape does not apply (the caller extracts keys and calls `lookup`).
    */
   lookupVector(vector: Vector, rows: Uint16Array, count: number, heads: Int32Array): number {
     if (this.kind !== "direct") return -1;
-    const values = directValues(vector);
+    const floating = this.#layout.parts[0] === "w2f";
+    const values = directValues(vector, floating);
     if (values === null) return -1;
     const table = this.#heads;
     const min = this.#min;
     const range = this.#range;
     const validity = vector.form === "flat" ? vector.validity : null;
     let matched = 0;
-    if (values instanceof Int32Array) {
+    if (floating) {
+      for (let k = 0; k < count; k++) {
+        const row = rows[k] ?? 0;
+        const index = floatIndex(values[row] ?? NaN, min);
+        let head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+        if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) head = 0;
+        heads[k] = head;
+        if (head !== 0) matched++;
+      }
+    } else if (values instanceof Int32Array) {
       for (let k = 0; k < count; k++) {
         const row = rows[k] ?? 0;
         const index = (values[row] ?? 0) - min;
@@ -588,7 +617,19 @@ export class JoinTable {
       const table = this.#heads;
       const min = this.#min;
       const range = this.#range;
-      if (this.#layout.parts[0] === "w1") {
+      if (this.#layout.parts[0] === "w2f") {
+        // Strict single-column double keys are two native f64 words, with no null-mask word.
+        const values = new Float64Array(words.buffer, words.byteOffset, count);
+        for (let k = 0; k < count; k++) {
+          const index = floatIndex(values[k] ?? NaN, min);
+          const head =
+            ((nulls[k] ?? 0) & strict) === 0 && index >= 0 && index < range
+              ? (table[index] ?? 0)
+              : 0;
+          heads[k] = head;
+          if (head !== 0) matched++;
+        }
+      } else if (this.#layout.parts[0] === "w1") {
         for (let k = 0; k < count; k++) {
           const index = (words[k] ?? 0) - min;
           const head =
@@ -843,10 +884,19 @@ export class JoinTable {
   }
 }
 
-/** The values of a flat boolean, int32/date or safe int64-family vector (direct addressing), else null. */
-function directValues(vector: Vector): Uint8Array | Int32Array | Float64Array | null {
+/** Check before subtracting: a fractional probe (e.g. −2⁻⁵⁴ with min = −2) can round to a slot. */
+function floatIndex(key: number, min: number): number {
+  return Number.isSafeInteger(key) ? key - min : -1;
+}
+
+/** The flat numeric lanes that direct addressing can read without decoding words. */
+function directValues(
+  vector: Vector,
+  floating: boolean,
+): Uint8Array | Int32Array | Float64Array | null {
   if (vector.form !== "flat") return null;
   const data = vector.data;
+  if (floating) return data.layout === "f64" ? data.values : null;
   if (data.layout === "bool" || data.layout === "i32") return data.values;
   if (data.layout === "int64" && data.values.repr === "safe") return data.values.values;
   return null;
