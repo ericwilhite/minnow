@@ -3262,6 +3262,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     } finally {
       keys.close();
+      this.#lookup?.forget();
     }
   }
 

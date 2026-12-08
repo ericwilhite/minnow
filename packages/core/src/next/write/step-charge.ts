@@ -723,7 +723,9 @@ export function deltaKeys(
  * distinct keys and their bytes (a decimal's at `keyValueBytes`' bound), its distinct rows by
  * hash, and the rows that repeat an earlier one's key, each beside that row. Its own function and
  * no more than this: every replay step runs its byte loop, and in a larger function V8 compiled
- * that loop a third slower (#124 r3).
+ * that loop a third slower (#124 r3). Merged back into `deltaKeys` with no other change, replay
+ * of the boundary and slack shapes was 3.0% and 9.0% slower over 36 opens each. Before changing
+ * this function's shape, re-time the boundary, slack and narrow replay shapes against main.
  */
 function distinctKeys(
   vectors: readonly Vector[],
@@ -841,19 +843,24 @@ function storedKeys(
       pendingBytes -= end - start;
       const key = stored.find(lookup.writer.bytes, start, end);
       if (key < 0) continue;
-      if (held !== undefined) {
-        found.hit(need(distinct[k]), key);
-        held.set(need(distinct[k]), key);
-      }
+      held?.set(need(distinct[k]), key);
       // What the pass above counted for it: its encoded length.
       keys++;
       bytes += end - start;
       charge = stored.appendBytes(counted - keys, entries, countedBytes - bytes);
     }
-  if (held !== undefined)
-    for (let r = 0; r < repeats.length; r += 2) {
-      const key = held.get(need(repeats[r + 1]));
-      if (key !== undefined) found.hit(need(repeats[r]), key);
+  // Recorded by row, ascending, as the put adds them: a held key's row and each row repeating it
+  // (`repeats` is ascending). Recording in the buckets' order made the put's sort quadratic when a
+  // held key's repeats came before later held keys (#124 r3 gate: 1.9 ms a 2,048-row step).
+  if (held !== undefined && held.size > 0)
+    for (let row = plan.from, r = 0; row < plan.from + plan.count; row++) {
+      let first = row;
+      if (repeats[r] === row) {
+        first = need(repeats[r + 1]);
+        r += 2;
+      }
+      const key = held.get(first);
+      if (key !== undefined) found.hit(row, key);
     }
   return { keys, bytes };
 }
@@ -1075,23 +1082,19 @@ export class KeyLookup {
       return null;
     const rows = this.#rows,
       keys = this.#keys;
-    // Ascending by row (pricing records them in its buckets' order, nearly ascending).
-    for (let i = segment.start + 1; i < segment.end; i++) {
-      const row = rows[i] ?? 0,
-        key = keys[i] ?? 0;
-      let j = i - 1;
-      while (j >= segment.start && (rows[j] ?? 0) > row) {
-        rows[j + 1] = rows[j] ?? 0;
-        keys[j + 1] = keys[j] ?? 0;
-        j--;
-      }
-      rows[j + 1] = row;
-      keys[j + 1] = key;
-    }
-    // Rows past `to` (a put of fewer rows than were priced) stay unused.
+    // Ascending by row, as pricing records them (`storedKeys`). Rows past `to` (a put of fewer
+    // rows than were priced) stay unused.
     let end = segment.start;
     while (end < segment.end && (rows[end] ?? 0) < to) end++;
     return { rows, keys, start: segment.start, end };
+  }
+
+  /** Drops what pricing recorded: a record lives one step, so one its put never took (a put into
+   * another memtable's delta past a row-id gap, an index skipped over its key limit) keeps no
+   * commit's key vectors and no count that stops later steps' records (#124 r3 gate P2-1). */
+  forget(): void {
+    this.#segments.length = 0;
+    this.#count = 0;
   }
 
   close(): void {

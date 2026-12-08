@@ -15104,6 +15104,18 @@ export const REPLAY_STEP_KEYS_REACH = [
   "a NULL tuple past the batch target beside a held key",
 ] as const;
 
+/** #124 r3 gate P3-1: replay's slot reuse checked against a fresh encode
+ * (next/write/key-lookup-reuse.test.ts). */
+export const REPLAY_SLOT_REUSE_REACH = [
+  "a step finds held keys",
+  "a step priced twice",
+  "a held key's repeat before a later held key",
+  "a step past the record's rows",
+  "a put of fewer rows than were priced",
+  "a put skipped, its record left",
+  "two indexes over the same columns",
+] as const;
+
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against
  * precise (testing/replay-coarse-schedule.test.ts). */
 export const REPLAY_COARSE_SCHEDULE_REACH = [
