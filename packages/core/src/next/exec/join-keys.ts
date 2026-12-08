@@ -132,13 +132,13 @@ export class KeyLayout {
     this.encodedColumns = raw.flatMap((yes, c) => (yes ? [] : [c]));
   }
 
-  /** A single integer column (int32-family or int64-family): eligible for direct addressing. */
+  /** A single integer column or a double that the table can certify as integral. */
   get directable(): boolean {
     return (
       this.family === "words" &&
       this.parts.length === 1 &&
       this.nullSafeMask === 0 &&
-      (this.parts[0] === "w1" || this.parts[0] === "w2i")
+      (this.parts[0] === "w1" || this.parts[0] === "w2i" || this.types[0]?.kind === "float64")
     );
   }
 }

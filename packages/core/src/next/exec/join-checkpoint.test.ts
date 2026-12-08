@@ -8,7 +8,7 @@ import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec } from "./join.js";
 import type { JoinCheckpoint } from "./join-checkpoint.js";
-import { INT, TEXT, batchesOf, CollectSink, residualOf, type Row } from "./join-fixtures.js";
+import { DBL, INT, TEXT, batchesOf, CollectSink, residualOf, type Row } from "./join-fixtures.js";
 import type { Operator } from "./pipeline.js";
 const reach = createReach("join checkpoints", RETAINED_JOIN_REACH);
 let pg: PGlite;
@@ -20,8 +20,8 @@ afterAll(async () => {
   await pg.close();
   reach.assertReached();
 });
-async function push(op: Operator, rows: readonly Row[]) {
-  for (const b of batchesOf([INT, TEXT], rows, { batchRows: 7, dictionary: true, skip: 3 }))
+async function push(op: Operator, rows: readonly Row[], key: typeof DBL) {
+  for (const b of batchesOf([key, TEXT], rows, { batchRows: 7, dictionary: true, skip: 3 }))
     if (op.push(b) === "blocked") await op.ready();
 }
 for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
@@ -34,8 +34,11 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
           spill: fc.boolean(),
           keyless: fc.boolean(),
           residual: fc.boolean(),
+          float: fc.boolean(),
         }),
-        async ({ n, cutBuild, spill, keyless, residual }) => {
+        async ({ n, cutBuild, spill, keyless, residual, float }) => {
+          const key = float ? DBL : INT;
+          const pgKey = float ? "float8" : "int";
           for (const kind of ["inner", "left", "right", "full", "semi", "anti", "mark"] as const) {
             reach.beginHistory();
             const governor = new Governor(64 * 1024 * 1024),
@@ -55,8 +58,8 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
                 : null;
             const spec: HashJoinSpec = {
               kind,
-              probeTypes: [INT, TEXT],
-              buildTypes: [INT, TEXT],
+              probeTypes: [key, TEXT],
+              buildTypes: [key, TEXT],
               probeKeys: noKeys ? [] : [0],
               buildKeys: noKeys ? [] : [0],
               nullSafe: noKeys ? [] : [false],
@@ -64,7 +67,7 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
               publishes: [],
             };
             const build: Row[] = Array.from({ length: n }, (_, i) => [
-              i % 5 === 0 ? null : n > 100 ? i : i % 3,
+              !float && i % 5 === 0 ? null : n > 100 ? i : i % 3,
               `b${String(i)}${"x".repeat(spill ? 2048 : 2)}`,
             ]);
             const probe: Row[] = Array.from({ length: n }, (_, i) => [
@@ -72,7 +75,7 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
               `p${String(i)}`,
             ]);
             await pg.exec(
-              "DROP TABLE IF EXISTS b,p; CREATE TABLE b(k int,v text); CREATE TABLE p(k int,v text)",
+              `DROP TABLE IF EXISTS b,p; CREATE TABLE b(k ${pgKey},v text); CREATE TABLE p(k ${pgKey},v text)`,
             );
             for (const [table, rows] of [
               ["b", build],
@@ -91,8 +94,10 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
                   : `SELECT p.k,p.v,b.k,b.v FROM p ${kind.toUpperCase()} JOIN b ON p.k=b.k${extra}`;
             const expected = (await pg.query(sql, [], { rowMode: "array" })).rows;
             const busy = await governor.admit({ label: "busy", minimumBytes: 0, spillable: true });
-            const pending: { saved: JoinCheckpoint | undefined } = { saved: undefined };
-            let spilledPrefix = false;
+            const pending: { saved: JoinCheckpoint | undefined; spilledPrefix: boolean } = {
+              saved: undefined,
+              spilledPrefix: false,
+            };
             let cuts = 0;
             const make = async (checkpoint?: JoinCheckpoint) => {
               const grant = await governor.admit({
@@ -114,34 +119,38 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
               ).toBe(true);
             const rotate = async () => {
               if (cuts++ === 0 && join.profile.spilledBytes === 0) reach.reach("resident");
-              spilledPrefix ||= join.profile.spilledBytes > 0;
-              if (join.profile.spilledBytes > 0) reach.reach("spilled");
+              if (join.profile.spilledBytes > 0) {
+                pending.spilledPrefix = true;
+                reach.reach("spilled");
+              }
               pending.saved = await join.checkpoint();
               expect(pending.saved.buildComplete).toBe(!cutBuild);
+              const direct = join.profile.table === "direct";
               join.abort(new Error("retire"));
               await join.closed;
+              if (float && direct) reach.reach("retired direct float");
               join = await make(pending.saved);
               await join.restore(pending.saved);
               pending.saved = undefined;
             };
             try {
               if (cutBuild) {
-                await push(join.build, build.slice(0, 2));
+                await push(join.build, build.slice(0, 2), key);
                 await rotate();
-                await push(join.build, build.slice(2, 3));
+                await push(join.build, build.slice(2, 3), key);
                 await rotate();
-                await push(join.build, build.slice(3));
+                await push(join.build, build.slice(3), key);
                 await join.build.finish();
-                await push(join.probe(sink), probe);
+                await push(join.probe(sink), probe, key);
                 reach.reach("build cut");
               } else {
-                await push(join.build, build);
+                await push(join.build, build, key);
                 await join.build.finish();
-                await push(join.probe(sink), probe.slice(0, 2));
+                await push(join.probe(sink), probe.slice(0, 2), key);
                 await rotate();
-                await push(join.probe(sink), probe.slice(2, 3));
+                await push(join.probe(sink), probe.slice(2, 3), key);
                 await rotate();
-                await push(join.probe(sink), probe.slice(3));
+                await push(join.probe(sink), probe.slice(3), key);
                 reach.reach("probe cut");
               }
               await join.finishProbe();
@@ -150,7 +159,8 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
                 rows.map((r) => JSON.stringify(r)).sort();
               expect(canonical(sink.rows)).toEqual(canonical(expected));
 
-              if (n > 100) expect(spilledPrefix).toBe(true);
+              if (n > 100) expect(pending.spilledPrefix).toBe(true);
+              if (float && pending.spilledPrefix) reach.reach("replayed spilled float");
               reach.reach("multiple cuts");
               reach.reach("NULL keys");
               reach.reach("duplicates");
@@ -173,10 +183,21 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
         seed,
         numRuns: 8,
         examples: [
-          [{ n: 9, cutBuild: false, spill: false, keyless: true, residual: true }],
-          [{ n: 2000, cutBuild: false, spill: true, keyless: false, residual: false }],
-          [{ n: 9, cutBuild: false, spill: false, keyless: false, residual: false }],
-          [{ n: 9, cutBuild: true, spill: true, keyless: false, residual: false }],
+          [{ n: 9, cutBuild: false, spill: false, keyless: true, residual: true, float: false }],
+          [
+            {
+              n: 2000,
+              cutBuild: false,
+              spill: true,
+              keyless: false,
+              residual: false,
+              float: false,
+            },
+          ],
+          [{ n: 9, cutBuild: false, spill: false, keyless: false, residual: false, float: false }],
+          [{ n: 9, cutBuild: true, spill: true, keyless: false, residual: false, float: false }],
+          [{ n: 9, cutBuild: false, spill: false, keyless: false, residual: true, float: true }],
+          [{ n: 2000, cutBuild: false, spill: true, keyless: false, residual: false, float: true }],
         ],
       },
     );

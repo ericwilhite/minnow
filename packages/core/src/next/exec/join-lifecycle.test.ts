@@ -12,7 +12,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
-import { INT, TEXT, batchesOf, type Row } from "./join-fixtures.js";
+import { DBL, INT, TEXT, batchesOf, type Row } from "./join-fixtures.js";
 import { JoinRuntimeFilter } from "./join-filter.js";
 import {
   KEY_STEP_BYTES,
@@ -293,6 +293,33 @@ describe("R23.2/R23.3: the join checks the abort signal", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
+  it("cancels a sliced dense float build before it can emit", async () => {
+    const controller = new AbortController();
+    const s = spec("inner", [DBL, INT]);
+    const { join, governor, spill } = await setup(s, { signal: controller.signal });
+    const sink = new CountSink();
+    join.probe(sink);
+    await pushAll(
+      join.build,
+      s.buildTypes,
+      Array.from({ length: 6000 }, (_, i) => [i, i]),
+    );
+    const due = vi.spyOn(taskClock, "due").mockReturnValue(true);
+    try {
+      const finished = join.build.finish();
+      expect(finished).toBeInstanceOf(Promise);
+      controller.abort(new Error("cancel integral float build"));
+      await expect(finished).rejects.toThrow("cancel integral float build");
+    } finally {
+      due.mockRestore();
+      join.abort(new Error("cleanup"));
+      await join.closed;
+    }
+    expect(sink.pushes).toBe(0);
+    expect(governor.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+  });
+
   for (const spilled of [false, true])
     it(`an abort before finishProbe rejects (${spilled ? "spilled" : "resident"} right join)`, async () => {
       const controller = new AbortController();
@@ -390,6 +417,62 @@ describe("R23.2: the join's sliced jobs yield per store chunk", () => {
     );
     expect(value).not.toBeNull();
     expect(yields).toBeGreaterThanOrEqual(20);
+  });
+
+  it("a fraction in the last chunk disqualifies a dense float prefix", () => {
+    const store = new ColumnStore([DBL], FREE);
+    const rows = Array.from({ length: 2049 }, (_, i) => [i === 2048 ? 0.5 : i]);
+    for (const batch of batchesOf([DBL], rows))
+      expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
+    expect(store.chunkCount).toBe(2);
+    const layout = new KeyLayout([DBL], [false]);
+    const scratch = new KeyScratch(layout, 2048, FREE);
+    const table = JoinTable.build(store, [0], layout, 0, FREE, scratch);
+    expect(table?.kind).toBe("words");
+    const [probe] = batchesOf([DBL], [[0.5], [0], [2048]]);
+    if (probe === undefined) throw new Error("no batch");
+    expect(extractKeys(probe.columns, null, 0, 3, scratch, true)).toBe(3);
+    const heads = new Int32Array(3);
+    expect(table?.lookup(scratch, 3, heads)).toBe(2);
+    expect([...heads]).toEqual([2049, 1, 0]);
+    table?.close();
+    store.close();
+  });
+
+  it.each([240, 250])("retries the words table after a float allocation refusal (%i B)", (cap) => {
+    const store = new ColumnStore([DBL], FREE);
+    const [batch] = batchesOf([DBL], [[-30], [30], [-30], [30]]);
+    if (batch === undefined) throw new Error("no batch");
+    expect(store.append(batch.columns, null, 0, batch.length)).toBe(4);
+    const layout = new KeyLayout([DBL], [false]);
+    const scratch = new KeyScratch(layout, 4, FREE);
+    let held = 0;
+    const refused: number[] = [];
+    const charge = {
+      allocate(bytes: number) {
+        if (held + bytes > cap) {
+          refused.push(bytes);
+          return false;
+        }
+        held += bytes;
+        return true;
+      },
+      free(bytes: number) {
+        held -= bytes;
+      },
+    };
+    const table = JoinTable.build(store, [0], layout, 0, charge, scratch);
+    // The 244 B heads either fail up front or fit and leave less than the 16 B chain costs.
+    expect(refused).toEqual([cap === 240 ? 244 : 16]);
+    expect(table?.kind).toBe("words");
+    const heads = new Int32Array(4);
+    expect(extractKeys(batch.columns, null, 0, 4, scratch, true)).toBe(4);
+    expect(table?.lookup(scratch, 4, heads)).toBe(4);
+    expect([...heads]).toEqual([3, 4, 3, 4]);
+    expect([...(table?.next ?? [])]).toEqual([0, 0, 1, 2]);
+    table?.close();
+    store.close();
+    expect(held).toBe(0);
   });
 });
 

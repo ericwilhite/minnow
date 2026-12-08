@@ -1732,6 +1732,20 @@ export const JOIN_BOOLEAN_REACH = [
   "released",
 ] as const;
 
+/** PostgreSQL bags through both the certified float table and rejected build domains. */
+export const JOIN_INTEGRAL_FLOAT_REACH = [
+  "dense direct",
+  "sparse words",
+  "nonintegral words",
+  "special words",
+  "nullable words",
+  "null-safe words",
+  "duplicate zero",
+  "rounded fractional miss",
+  "NaN miss and match",
+  "mark scratch",
+] as const;
+
 /** Invalid bound-kind order differs from a legal same-kind frame with no members. */
 export const WINDOW_FRAME_ORDER_REACH = [
   "shorthand",
@@ -4561,6 +4575,8 @@ export const RETAINED_JOIN_REACH = [
   "probe cut",
   "resident",
   "spilled",
+  "retired direct float",
+  "replayed spilled float",
   "multiple cuts",
   "NULL keys",
   "duplicates",

@@ -10,6 +10,8 @@ compatibility policy and release process.
 
 ## Unreleased
 
+The unexported 1.0 rebuild can skip hashing when one `DOUBLE PRECISION` join key on the build side contains only non-null safe integers in a compact range. If the values do not fit that rule or the lookup table cannot fit in memory, the join uses its usual hash table. Results and released 0.x behavior are unchanged. No stored-format change or migration is required.
+
 The unexported 1.0 rebuild now answers a duplicate `SHOW` inside a transaction with its row. When the same `SHOW` statement reached the owner twice in an open transaction, the duplicate was replayed from the request ledger as a result with no rows. `SHOW` is now treated as a read there, like a query: it runs again and returns the setting. Released 0.x behavior is unchanged, and there is no stored-format change.
 
 The unexported 1.0 rebuild no longer tells a duplicate `RETURNING` statement inside an open transaction that its write committed. When the same statement reached the owner twice in a transaction that was still open, the duplicate was answered `CommittedWithoutResultError`, which says the write committed, although a later `ROLLBACK` still undid it. It now gets the new `StatementWithoutResultError`, which says its returned rows were lost and that it takes effect only if the transaction commits. Released 0.x behavior is unchanged, and there is no stored-format change.
