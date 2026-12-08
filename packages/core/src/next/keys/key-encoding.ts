@@ -156,6 +156,15 @@ export function enumRank(type: EnumType, bytes: Uint8Array, start: number, end: 
   throw new RangeError(`A value is not a label of enum ${type.name}`);
 }
 
+/** A safe integer's decimal digits while `KeyWriter.decimal` encodes it (at most 16; the call is
+ * synchronous, so writers share it, as `floatScratch`). */
+const SAFE_DIGITS = new Uint8Array(16);
+
+/** Digit `index` of a decimal: of `text`, or of `SAFE_DIGITS` when it is null. */
+function digitAt(text: string | null, index: number): number {
+  return text === null ? (SAFE_DIGITS[index] ?? 0) : text.charCodeAt(index) - 48;
+}
+
 /** A reusable key buffer (see "Interfaces"). */
 /** Thrown inside a writer when a key would pass its limit or its grant refuses the bytes. */
 class KeyWriterStop extends Error {
@@ -182,7 +191,6 @@ export class KeyWriter {
   target = Infinity;
   readonly #charge: ByteCharge | null;
   readonly #initialBytes: number;
-  readonly #digits = new Uint8Array(32);
 
   constructor(initialBytes = 256, charge: ByteCharge | null = null) {
     this.#charge = charge;
@@ -306,40 +314,40 @@ export class KeyWriter {
 
   /** A finite decimal: `coefficient` (safe number or bigint) × 10^−scale. */
   decimal(coefficient: number | bigint, scale: number): void {
-    // Digits of |coefficient| into the scratch buffer, most significant first.
+    // |coefficient|'s digits, most significant first: a safe integer's (at most 16) in the shared
+    // digit buffer, a bigint's read from its decimal text. No buffer per writer or per value (#124
+    // review P3-1: each writer built 32 uncharged bytes before its charge could refuse it).
     let count = 0;
-    let digits = this.#digits;
+    let text: string | null = null;
     if (typeof coefficient === "number" && Number.isSafeInteger(coefficient)) {
       if (coefficient === 0) return this.byte(0x03);
       let magnitude = Math.abs(coefficient);
       while (magnitude > 0) {
-        digits[count++] = magnitude % 10;
+        SAFE_DIGITS[count++] = magnitude % 10;
         magnitude = Math.floor(magnitude / 10);
       }
       for (let left = 0, right = count - 1; left < right; left++, right--) {
-        const swap = digits[left] ?? 0;
-        digits[left] = digits[right] ?? 0;
-        digits[right] = swap;
+        const swap = SAFE_DIGITS[left] ?? 0;
+        SAFE_DIGITS[left] = SAFE_DIGITS[right] ?? 0;
+        SAFE_DIGITS[right] = swap;
       }
     } else {
       const big = BigInt(coefficient);
       if (big === 0n) return this.byte(0x03);
-      const text = (big < 0n ? -big : big).toString();
-      if (text.length > digits.length) digits = new Uint8Array(text.length);
-      for (let index = 0; index < text.length; index++) digits[index] = text.charCodeAt(index) - 48;
+      text = (big < 0n ? -big : big).toString();
       count = text.length;
     }
     const negative = typeof coefficient === "number" ? coefficient < 0 : coefficient < 0n;
     let significant = count;
-    while (significant > 1 && digits[significant - 1] === 0) significant -= 1;
+    while (significant > 1 && digitAt(text, significant - 1) === 0) significant -= 1;
     const exponent = count - scale;
     if (Math.abs(exponent) > 0x3fff_ffff) throw new RangeError("NUMERIC exponent out of range");
     this.byte(negative ? 0x02 : 0x04);
     const start = this.length;
     this.#u32((exponent ^ 0x8000_0000) >>> 0);
     for (let index = 0; index < significant; index += 2) {
-      const high = digits[index] ?? 0;
-      const low = index + 1 < significant ? (digits[index + 1] ?? 0) : 0;
+      const high = digitAt(text, index);
+      const low = index + 1 < significant ? digitAt(text, index + 1) : 0;
       this.byte(high * 10 + low + 1);
     }
     this.byte(0x00);

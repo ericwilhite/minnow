@@ -15098,6 +15098,10 @@ export const REPLAY_STEP_KEYS_REACH = [
   "stored keys repeated in a new memtable",
   "a repeated key at a full key arena",
   "a repeated key at a full key arena beside a new key",
+  // #124 review P1-1: composite keys NULL in one column only, and a tuple with a NULL beside text
+  // past the batch target, after held keys (replay must not encode it).
+  "a composite key NULL in one column only",
+  "a NULL tuple past the batch target beside a held key",
 ] as const;
 
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against

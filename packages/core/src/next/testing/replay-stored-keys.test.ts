@@ -15,7 +15,10 @@
  */
 import { expect, it } from "vitest";
 import { RECOVERY_SCAN_BYTES } from "../format/log-frame.js";
+import { Governor, type Grant } from "../memory/governor.js";
+import { allocateFlat } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
+import { REPLAY_ACTIVITY } from "../write/engine.js";
 import { orderedSlabBytes } from "../write/ordered-entries.js";
 import {
   autocommit,
@@ -79,6 +82,304 @@ it("charges a replayed key its live delta holds no key growth", async () => {
     // Its text chunk's arena doubles (4 MiB used); neither key arena does.
     const last = need(steps.at(-1));
     expect(last.exact - last.used, "no key arena doubled").toBeLessThan(2 ** 20);
+    expect(watch.unadmitted()).toEqual([]);
+  } finally {
+    watch.stop();
+    await fork.close();
+  }
+}, 120_000);
+
+/** The slack a step's exact charge may take beyond its use (docs/engine/memory.mdx "Opening after a
+ * crash"): the key batch (1.5 MiB), the fixed arrays' 64 KiB, and each index's leaves. */
+const slackOf = (indexes: number, entries: number) =>
+  1.5 * 2 ** 20 +
+  65536 +
+  indexes * (orderedSlabBytes(2049) + 512 + 16 * (2049 + Math.ceil(entries / 32)));
+
+/** A store with a table `items(v TEXT, i INT)`, no primary key, and an index over each column list
+ * of `indexes` (0 is v, 1 is i). */
+async function itemsStore(indexes: ReadonlyArray<readonly number[]>) {
+  const h = new Harness("strict", "sim", undefined, undefined, {
+    merges: { mode: "off" },
+    logRecycleBytes: 1 << 30,
+  });
+  const path = await h.open();
+  let table = 0;
+  await autocommit(path, async (s) => {
+    table =
+      (
+        await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("items", [column("v", TEXT), column("i", INT)], { primaryKey: null }),
+        })
+      ).id ?? 0;
+  });
+  const columns = need(path.catalog.table(table)).columns;
+  for (const [i, ids] of indexes.entries())
+    await autocommit(path, async (s) => {
+      await s.changeCatalog({
+        kind: "createIndex",
+        index: {
+          name: `ix${String(i)}`,
+          tableId: table,
+          columnIds: ids.map((k) => need(columns[k]).id),
+          unique: false,
+          role: "secondary",
+        },
+      });
+    });
+  return {
+    h,
+    insert: (vs: Array<string | null>, is: Array<number | null>) =>
+      autocommit(path, (s) => s.table(table).insert(batch(texts(vs), ints(is)), null)),
+  };
+}
+
+/** Reopens a power-loss image of `h` under the allocation oracle; `check` sees its steps. */
+async function reopen(
+  h: Harness,
+  check: (steps: ReturnType<typeof watchReplayAllocations>["steps"]) => void,
+): Promise<void> {
+  const fork = new Harness("strict", "sim", undefined, powerLossImage(h.disk), {
+    merges: { mode: "off" },
+  });
+  await h.close();
+  const watch = watchReplayAllocations(RECOVERY_SCAN_BYTES);
+  try {
+    await fork.open();
+    watch.opened();
+    check(watch.steps.filter((step) => !step.read));
+    expect(watch.unadmitted()).toEqual([]);
+  } finally {
+    watch.stop();
+    await fork.close();
+  }
+}
+
+/**
+ * A NULL tuple is never encoded (#124 review P1-1). An index over (v, i): 256 rows of 8,183-byte
+ * text, each key 8,191 bytes, leaving 256 bytes of its 2 MiB key arena; then one commit repeating
+ * the first row beside (2 MiB of text, NULL). The tuple has no entry, so the writer takes it at any
+ * size; replay encoded it whole before skipping it, growing the key batch past the catalog key
+ * limit that sizes it: 10,492,683 B used for 9,967,844 B charged. Alone, (1 MiB, NULL) in an empty
+ * table: 3,163,159 used for 2,644,828.
+ *
+ * Law: memtable rule 2 (write/memtable.ts): what a step allocates is within its charge; the step
+ * law above bounds the charge.
+ */
+it("never encodes an index tuple with a NULL, beside a held key or alone", async () => {
+  {
+    const { h, insert } = await itemsStore([[0, 1]]);
+    const vs = Array.from({ length: 256 }, (_, k) => String(k).padEnd(8183, "x"));
+    await insert(
+      vs,
+      vs.map((_, k) => k),
+    );
+    await insert([need(vs[0]), "x".repeat(2 ** 21)], [0, null]);
+    await reopen(h, (steps) => {
+      expect(steps.length).toBeGreaterThanOrEqual(2);
+      for (const step of steps) {
+        expect(step.used, "within its exact charge").toBeLessThanOrEqual(step.exact);
+        expect(step.exact, "the step law").toBeLessThanOrEqual(step.used + slackOf(1, 258));
+      }
+    });
+  }
+  {
+    const { h, insert } = await itemsStore([[0, 1]]);
+    await insert(["x".repeat(2 ** 20)], [null]);
+    await reopen(h, (steps) => {
+      const last = need(steps.at(-1));
+      expect(last.used, "within its exact charge").toBeLessThanOrEqual(last.exact);
+    });
+  }
+}, 120_000);
+
+/**
+ * Pricing does not depend on credit the row account can give back (#124 review P2-1). Two indexes
+ * over v, 256 distinct 8,188-byte values filling each key arena to 256 bytes short of 2 MiB, then
+ * the first again. Before each step the row grant's own reclaimer returns its idle credit, as the
+ * governor may. The lookup borrowed that credit; refused, the repeated key was priced new in both
+ * deltas: charged 8,439,876 B for 4,194,304 used, and at a 19 MiB cap the open was refused. Its
+ * lookup batch is now admitted for the whole replay.
+ *
+ * Law: the step law, on what the step is admitted (`charged`), not only its exact charge; and the
+ * open fits at the cap it fits without the reclaim.
+ */
+it("prices a held key the same after idle row credit is reclaimed", async () => {
+  const { h, insert } = await itemsStore([[0], [0]]);
+  const vs = Array.from({ length: 256 }, (_, k) => String(k).padEnd(8188, "x"));
+  await insert(
+    vs,
+    vs.map((_, k) => k),
+  );
+  await insert([need(vs[0])], [0]);
+  const image = powerLossImage(h.disk);
+  await h.close();
+  for (const reclaim of [false, true]) {
+    const fork = new Harness("strict", "sim", undefined, powerLossImage(image), {
+      merges: { mode: "off" },
+    });
+    Object.defineProperty(fork, "governor", { value: new Governor(19 * 2 ** 20) });
+    let rows: Grant | undefined;
+    const previous = Governor.observeHoldings;
+    Governor.observeHoldings = (grant, delta) => {
+      previous?.(grant, delta);
+      if ((grant as Grant & { label: string }).label === "write path") rows = grant;
+    };
+    let reclaimed = 0;
+    REPLAY_ACTIVITY.step = () => {
+      if (!reclaim || rows === undefined) return;
+      const free = rows.held - rows.allocated - rows.loaned;
+      if (free > 0) reclaimed++;
+      (rows as unknown as { reclaim(bytes: number): unknown }).reclaim(free);
+    };
+    const watch = watchReplayAllocations(RECOVERY_SCAN_BYTES);
+    let opened = false;
+    try {
+      await fork.open();
+      opened = true;
+      watch.opened();
+      if (reclaim) expect(reclaimed, "idle credit was reclaimed").toBeGreaterThan(0);
+      const last = need(watch.steps.filter((step) => !step.read).at(-1));
+      expect(last.used, "within its charge").toBeLessThanOrEqual(last.charged);
+      expect(last.charged, "the step law on what it is admitted").toBeLessThanOrEqual(
+        last.used + slackOf(2, 257),
+      );
+      expect(watch.unadmitted()).toEqual([]);
+    } finally {
+      REPLAY_ACTIVITY.step = null;
+      Governor.observeHoldings = previous;
+      watch.stop();
+      if (opened) await fork.close();
+    }
+  }
+}, 120_000);
+
+/**
+ * A NUMERIC key is priced at its encoded width (#124 review P2-2). An index over (v TEXT, n
+ * NUMERIC): 256 keys whose n is 0 fill the key arena to 256 bytes short of 2 MiB; then ("s", 0)
+ * again and (251 bytes, 0), a key of exactly 256 bytes. Each NUMERIC component was priced 33
+ * bytes, 0's two: the new key 287 bytes, the arena doubled. 4,218,084 B charged for 20,996 used.
+ */
+it("prices a NUMERIC key at its encoded width", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, {
+    merges: { mode: "off" },
+    logRecycleBytes: 1 << 30,
+  });
+  const path = await h.open();
+  const numeric = { kind: "decimal", precision: null, scale: null } as const;
+  let table = 0;
+  await autocommit(path, async (s) => {
+    table =
+      (
+        await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("t", [column("v", TEXT), column("n", numeric)], { primaryKey: null }),
+        })
+      ).id ?? 0;
+  });
+  await autocommit(path, async (s) => {
+    await s.changeCatalog({
+      kind: "createIndex",
+      index: {
+        name: "ix",
+        tableId: table,
+        columnIds: need(path.catalog.table(table)).columns.map((c) => c.id),
+        unique: false,
+        role: "secondary",
+      },
+    });
+  });
+  // Zeros: a freshly allocated NUMERIC vector.
+  const insert = (vs: string[]) =>
+    autocommit(path, (s) =>
+      s
+        .table(table)
+        .insert(batch(texts(vs), { ...allocateFlat(numeric, vs.length), length: vs.length }), null),
+    );
+  // Each (text, 0) key is its text and five bytes; 256 of them leave 256 bytes of 2 MiB.
+  const other = 2 ** 21 - 256 - 256 * 5 - 1;
+  await insert(
+    Array.from({ length: 256 }, (_, k) =>
+      k === 0 ? "s" : String(k).padEnd(Math.floor(other / 255) + Number(k <= other % 255), "x"),
+    ),
+  );
+  await insert(["s", "y".repeat(251)]);
+  await reopen(h, (steps) => {
+    const last = need(steps.at(-1));
+    expect(last.used, "within its exact charge").toBeLessThanOrEqual(last.exact);
+    expect(last.exact, "the step law").toBeLessThanOrEqual(last.used + slackOf(1, 258));
+  });
+}, 120_000);
+
+/**
+ * A held key at six full key arrays (#124 review P3-3). Replay reaches more deltas than a
+ * row-filled memtable holds: indexes created over stored rows backfill a row-empty memtable,
+ * which takes a step whatever its bytes (`memtableTakes`). 32,768 stored INTs, six indexes
+ * created after the log is recycled, then one stored INT again, before the flush publishes. Its
+ * step adds an entry to each of six deltas of 32,768 keys. Priced as a new key in each, every
+ * delta's key arrays doubled: 11,382,800 B for 11,125,300 allowed, even with the generic slack.
+ */
+it("charges a held key beside six backfilled deltas of full key arrays no key growth", async () => {
+  let block = false;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const h = new Harness("strict", "sim", undefined, undefined, {
+    merges: { mode: "off" },
+    logRecycleBytes: 1 << 30,
+    beforeFlushPublish: () => (block ? gate : Promise.resolve()),
+  });
+  const path = await h.open();
+  let table = 0;
+  await autocommit(path, async (s) => {
+    table =
+      (
+        await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("t", [column("v", INT)], { primaryKey: null }),
+        })
+      ).id ?? 0;
+  });
+  const put = (vs: number[]) =>
+    autocommit(path, (s) => s.table(table).insert(batch(ints(vs)), null));
+  for (let k = 0; k < 32_768; k += 2048) await put(Array.from({ length: 2048 }, (_, j) => k + j));
+  await path.quiesce();
+  await path.recycleLog();
+  block = true;
+  const v = need(need(path.catalog.table(table)).columns[0]).id;
+  for (let i = 0; i < 6; i++)
+    await autocommit(path, async (s) => {
+      await s.changeCatalog({
+        kind: "createIndex",
+        index: {
+          name: `ix${String(i)}`,
+          tableId: table,
+          columnIds: [v],
+          unique: false,
+          role: "secondary",
+        },
+      });
+    });
+  await put([1]);
+  const fork = new Harness("strict", "sim", undefined, powerLossImage(h.disk), {
+    merges: { mode: "off" },
+  });
+  release();
+  await h.close();
+  const watch = watchReplayAllocations(RECOVERY_SCAN_BYTES);
+  try {
+    const reopened = await fork.open();
+    watch.opened();
+    const memtable = reopened.liveMemtable(table, 0).memtable;
+    expect(memtable.rowCount).toBe(1);
+    expect(Array.from(memtable.deltas.values(), (d) => [d.keyCount, d.entryCount])).toEqual(
+      Array.from({ length: 6 }, () => [32_768, 32_769]),
+    );
+    const last = need(watch.steps.filter((step) => !step.read).at(-1));
+    expect(last.used, "within its exact charge").toBeLessThanOrEqual(last.exact);
+    expect(last.exact, "the step law").toBeLessThanOrEqual(last.used + slackOf(6, 32_769));
     expect(watch.unadmitted()).toEqual([]);
   } finally {
     watch.stop();
