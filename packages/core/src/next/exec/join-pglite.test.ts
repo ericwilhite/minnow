@@ -308,7 +308,8 @@ describe("dense integral double precision keys against PostgreSQL", () => {
         const sign = round % 2 === 0 ? 1 : -1;
         const bound = sign * Number.MAX_SAFE_INTEGER;
         const inside = bound + sign * origin;
-        const outside = bound + sign * (1 - 2 * origin);
+        // Rounds 0 and 1 use ±2^53, the first unsafe integer; the others are farther out.
+        const outside = bound + sign * (round < 2 ? 1 : 1 - 2 * origin);
         const probe = [
           -0,
           0,
