@@ -10,8 +10,8 @@
  * it stores, sized exactly, but for the key batch (up to 1.5 MiB), each index's leaves (its
  * slab of 2,049 leaves, a 512-byte summary, and 16 bytes for each 32 entries) and the fixed
  * arrays' 64 KiB, so its exact charge is at most what it uses plus those; and memtable rule 2: what
- * it uses is within its charge. The lookup that finds the key borrows only credit the row
- * account holds (`#replayScratch`), so the allocation oracle finds nothing unadmitted.
+ * it uses is within its charge. The lookup that finds the key is the batch replay holds, admitted
+ * before it is built (`#holdLookup`), so the allocation oracle finds nothing unadmitted.
  */
 import { expect, it } from "vitest";
 import { RECOVERY_SCAN_BYTES } from "../format/log-frame.js";
@@ -20,6 +20,7 @@ import { allocateFlat } from "../vector/vector.js";
 import { need } from "../write/bytes.js";
 import { REPLAY_ACTIVITY } from "../write/engine.js";
 import { orderedSlabBytes } from "../write/ordered-entries.js";
+import { LookupBytes, lookupBatchBytes } from "../write/step-charge.js";
 import {
   autocommit,
   batch,
@@ -194,6 +195,21 @@ it("never encodes an index tuple with a NULL, beside a held key or alone", async
   }
 }, 120_000);
 
+/** The image of the held-key case: two indexes over v, 256 rows of 8,188-byte values filling
+ * each key arena to 256 bytes short of 2 MiB, then the first row again. Replay holds a lookup. */
+async function heldImage() {
+  const { h, insert } = await itemsStore([[0], [0]]);
+  const vs = Array.from({ length: 256 }, (_, k) => String(k).padEnd(8188, "x"));
+  await insert(
+    vs,
+    vs.map((_, k) => k),
+  );
+  await insert([need(vs[0])], [0]);
+  const image = powerLossImage(h.disk);
+  await h.close();
+  return image;
+}
+
 /**
  * Pricing does not depend on credit the row account can give back (#124 review P2-1). Two indexes
  * over v, 256 distinct 8,188-byte values filling each key arena to 256 bytes short of 2 MiB, then
@@ -206,15 +222,7 @@ it("never encodes an index tuple with a NULL, beside a held key or alone", async
  * open fits at the cap it fits without the reclaim.
  */
 it("prices a held key the same after idle row credit is reclaimed", async () => {
-  const { h, insert } = await itemsStore([[0], [0]]);
-  const vs = Array.from({ length: 256 }, (_, k) => String(k).padEnd(8188, "x"));
-  await insert(
-    vs,
-    vs.map((_, k) => k),
-  );
-  await insert([need(vs[0])], [0]);
-  const image = powerLossImage(h.disk);
-  await h.close();
+  const image = await heldImage();
   for (const reclaim of [false, true]) {
     const fork = new Harness("strict", "sim", undefined, powerLossImage(image), {
       merges: { mode: "off" },
@@ -253,6 +261,123 @@ it("prices a held key the same after idle row credit is reclaimed", async () => 
       if (opened) await fork.close();
     }
   }
+}, 120_000);
+
+/** Every `LookupBytes` replay allocates from, while `watch` runs, and each allocation. */
+async function watchLookups<T>(
+  watch: () => Promise<T>,
+  allocated?: (bytes: number) => void,
+): Promise<{ readonly result: T; readonly lookups: ReadonlySet<LookupBytes> }> {
+  const lookups = new Set<LookupBytes>();
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+  const allocate = LookupBytes.prototype.allocate;
+  LookupBytes.prototype.allocate = function (this: LookupBytes, bytes: number) {
+    lookups.add(this);
+    allocated?.(bytes);
+    return allocate.call(this, bytes);
+  };
+  try {
+    return { result: await watch(), lookups };
+  } finally {
+    LookupBytes.prototype.allocate = allocate;
+  }
+}
+
+/**
+ * Replay gives its lookup batch back when it ends, whether the store opens, the open is cancelled
+ * or it is refused (#124 r2 gate P3-2: without the release, 39–49 KB of row credit stayed
+ * allocated for the engine's lifetime; released only on success, a cancelled or refused open kept
+ * it). Refusals at caps from 13 to 18 MiB: those past the lookup's hold count.
+ */
+it("gives the lookup batch back on success, cancel and refusal", async () => {
+  const image = await heldImage();
+  const cases: Array<["opens" | "cancelled" | "refused", number]> = [
+    ["opens", 256],
+    ["cancelled", 256],
+    ...[13, 14, 15, 16, 17, 18].map((cap): ["refused", number] => ["refused", cap]),
+  ];
+  let refusedHolding = 0;
+  for (const [outcome, cap] of cases) {
+    const fork = new Harness("strict", "sim", undefined, powerLossImage(image), {
+      merges: { mode: "off" },
+    });
+    if (outcome === "refused")
+      Object.defineProperty(fork, "governor", { value: new Governor(cap * 2 ** 20) });
+    const stop = new AbortController();
+    fork.signal = stop.signal;
+    let steps = 0;
+    REPLAY_ACTIVITY.step = () => {
+      // The first insert step runs after the lookup is held; cancel at the second.
+      if (outcome === "cancelled" && ++steps === 2) stop.abort(new Error("cancelled by the test"));
+    };
+    let failure: unknown = null;
+    const { result: opened, lookups } = await watchLookups(async () => {
+      try {
+        await fork.open();
+        return true;
+      } catch (error) {
+        failure = error;
+        return false;
+      } finally {
+        REPLAY_ACTIVITY.step = null;
+      }
+    });
+    // A refusal before the lookup was held, or a cap the store opens at, shows nothing here.
+    if (outcome === "refused" && (opened || lookups.size === 0)) {
+      if (opened) await fork.close();
+      continue;
+    }
+    if (outcome === "refused") refusedHolding++;
+    expect(opened, `${outcome}: ${String(failure)}`).toBe(outcome === "opens");
+    expect(lookups.size, `${outcome}: a lookup was held`).toBeGreaterThan(0);
+    for (const lookup of lookups)
+      expect([lookup.size, lookup.used], `${outcome}: given back`).toEqual([0, 0]);
+    if (opened) await fork.close();
+    else expect(fork.governor.usedBytes, `${outcome}: nothing left held`).toBe(0);
+  }
+  expect(refusedHolding, "a refusal after the lookup was held").toBeGreaterThan(0);
+}, 120_000);
+
+/**
+ * The lookup batch is built only after its hold is allocated in the row account (memory/governor.ts:
+ * every byte is admitted before it exists). The allocation oracle sees the grant's events, not the
+ * lookup's, so building the batch first and holding it after passes every other test (#124 r2 gate
+ * P3-2). Here the write path's allocations during replay and the lookup's, in order.
+ */
+it("builds the lookup batch only after its hold is allocated", async () => {
+  const image = await heldImage();
+  const fork = new Harness("strict", "sim", undefined, powerLossImage(image), {
+    merges: { mode: "off" },
+  });
+  const events: string[] = [];
+  const watched = new WeakSet();
+  const previous = Governor.observeHoldings;
+  Governor.observeHoldings = (grant, delta) => {
+    previous?.(grant, delta);
+    if ((grant as Grant & { label: string }).label !== "write path" || watched.has(grant)) return;
+    watched.add(grant);
+    const allocate = grant.allocate.bind(grant);
+    grant.allocate = (bytes: number) => {
+      const ok = allocate(bytes);
+      if (ok && REPLAY_ACTIVITY.replaying > 0) events.push(`grant ${String(bytes)}`);
+      return ok;
+    };
+  };
+  try {
+    await watchLookups(
+      () => fork.open(),
+      (bytes) => events.push(`lookup ${String(bytes)}`),
+    );
+  } finally {
+    Governor.observeHoldings = previous;
+  }
+  await fork.close();
+  // Two secondary text indexes: tuple-limited keys of up to 39,342 bytes (`lookupWidth`).
+  const first = events.findIndex((event) => event.startsWith("lookup "));
+  expect(first, "the lookup batch was built").toBeGreaterThanOrEqual(0);
+  expect(events.slice(0, first), "its hold is allocated first").toContain(
+    `grant ${String(lookupBatchBytes(39_342))}`,
+  );
 }, 120_000);
 
 /**

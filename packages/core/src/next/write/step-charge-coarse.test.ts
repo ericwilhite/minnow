@@ -24,7 +24,7 @@
  * charge (`stepCharge` + `replayEntryBytes`) must cover what it allocates.
  */
 import fc from "fast-check";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { ColumnDef, TableDef } from "../access/catalog.js";
 import {
   createReach,
@@ -48,8 +48,10 @@ import {
   decimalKeyBytes,
   deltaKeys,
   liveStepBound,
+  KeyLookup,
   LookupBytes,
   lookupBatchBytes,
+  LOOKUP_HITS,
   lookupWidth,
   putKeys,
   replayEntryBytes,
@@ -258,6 +260,7 @@ function putEntries(
   from: number,
   to: number,
   charge: { allocate(bytes: number): boolean; free(bytes: number): void },
+  lookup?: KeyLookup,
 ): number {
   if (indexes.every((index) => invalid.has(index.id))) return 0;
   let added = 0;
@@ -271,7 +274,7 @@ function putEntries(
         direction: "asc" as const,
         nulls: "first" as const,
       }));
-      added += putKeys(delta, columns, from, to, keys, null, 0, 1);
+      added += putKeys(delta, columns, from, to, keys, null, 0, 1, lookup);
     }
   } finally {
     keys.close();
@@ -282,10 +285,9 @@ function putEntries(
 /** Records the most a charge held past its start. */
 /** Replay's lookup batch for `def` (write/engine.ts `#holdLookup`), here uncounted: pricing runs
  * before the step and holds nothing it allocates. */
-function lookupOf(def: TableDef): () => KeyBatch {
-  const width = lookupWidth(def);
-  const batch = new KeyBatch({ allocate: () => true, free: () => undefined }, width, width);
-  return () => batch;
+function lookupOf(def: TableDef): () => KeyLookup {
+  const lookup = new KeyLookup({ allocate: () => true, free: () => undefined }, lookupWidth(def));
+  return () => lookup;
 }
 
 function counting() {
@@ -875,13 +877,14 @@ for (const { seed, label, steps, numRuns } of seedsFor(
                   INT,
                 ),
         );
+        const lookup = lookupOf(def);
         const t: StepTable = {
           def,
           invalid: () => false,
           live: () => (c.mode === "fresh" ? undefined : memtable),
           memtableRows: MEMTABLE_ROWS,
           replay: true,
-          lookup: lookupOf(def),
+          lookup,
           key: (vectors, columnId) => need(vectors[columnId]),
         };
         const plan = { rows: null, from: 0, count };
@@ -924,7 +927,16 @@ for (const { seed, label, steps, numRuns } of seedsFor(
         memtable.append(input, null, 0, count);
         const textGrew =
           c.mode === "into" && (memtable.chunks[0]?.at(-1)?.arena?.length ?? 0) > text;
-        const added = putEntries(memtable, indexes, none, input, 0, count, counter.charge);
+        const added = putEntries(
+          memtable,
+          indexes,
+          none,
+          input,
+          0,
+          count,
+          counter.charge,
+          lookup(),
+        );
         const used = counter.peakFrom(start);
         keysReach.reach(
           c.mode === "into"
@@ -1063,13 +1075,14 @@ it("a replay step repeating a stored key at full key arrays is charged no key gr
   }
   // Row 12,345's key again.
   const input = [vectorOf("int", 1, shape, false, 10_000 + 12_345)];
+  const lookup = lookupOf(def);
   const t: StepTable = {
     def,
     invalid: () => false,
     live: () => memtable,
     memtableRows: MEMTABLE_ROWS,
     replay: true,
-    lookup: lookupOf(def),
+    lookup,
     key: (vectors, columnId) => need(vectors[columnId]),
   };
   expect(takesRows(t, memtable, 1), "the live memtable takes the step").toBe(true);
@@ -1084,7 +1097,7 @@ it("a replay step repeating a stored key at full key arrays is charged no key gr
   const start = counter.held();
   counter.mark();
   memtable.append(input, null, 0, 1);
-  putEntries(memtable, indexes, none, input, 0, 1, counter.charge);
+  putEntries(memtable, indexes, none, input, 0, 1, counter.charge, lookup());
   const used = counter.peakFrom(start);
   expect(delta.keyCount, "the key was stored").toBe(32_768);
   const slack =
@@ -1325,7 +1338,9 @@ it("refuses a key longer than its lookup batch within the bytes admitted for it"
       workspace.free(bytes);
     },
   };
-  const lookup = new KeyBatch(charge, width, width);
+  const lookup = new KeyLookup(charge, width);
+  // Built charged: its key writer and the two hit arrays (`KeyLookup.hit`) a put reuses.
+  expect(workspace.used).toBeGreaterThanOrEqual(width + 2 * 4 * LOOKUP_HITS);
   const long = texts(["x".repeat(2 * width)]);
   const key = encodedKey([long], 0);
   const delta = new KeyDelta();
@@ -1354,4 +1369,222 @@ it("refuses a key longer than its lookup batch within the bytes admitted for it"
   expect(deltaKeys(t, [fits], { rows: null, from: 0, count: 1 }, [0], delta).keys).toBe(0);
   lookup.close();
   expect(workspace.used).toBe(0);
+});
+
+/**
+ * A step's put reuses what its pricing found (#124 r2 ruling, P2-3): rows whose keys pricing found
+ * held are added to those keys without being encoded, hashed or compared again, and the delta ends
+ * exactly as when every key is encoded (the same keys, entries and row ids by key). A put of other
+ * key vectors than were priced takes nothing and finds its own keys.
+ */
+it("adds the held keys its pricing found without finding them again", () => {
+  const free = { allocate: () => true, free: () => undefined };
+  const stored = Array.from({ length: 16 }, (_, k) => `held ${String(k)}`);
+  const fill = () => {
+    const delta = new KeyDelta();
+    stored.forEach((value, k) => {
+      const key = encodedKey([texts([value])], 0);
+      delta.add(key, 0, key.length, k, 1, false);
+    });
+    return delta;
+  };
+  // Held keys, a NULL, a new key between held rows and a held key again; 16 keys fill the delta's
+  // first arrays. The new key is looked up last, so every held key's find changes the charge
+  // (before it, the lookup would stop: one new key alone grows the arrays).
+  const values = ["held 3", "held 9", null, "held 15", "new", "held 3"];
+  const input = texts(values);
+  const t = (lookup: KeyLookup) =>
+    ({
+      replay: true,
+      lookup: () => lookup,
+      key: (vectors: readonly Vector[], columnId: number) => need(vectors[columnId]),
+    }) as unknown as StepTable;
+  const put = (delta: KeyDelta, lookup: KeyLookup | undefined, vector = input) => {
+    const keys = new KeyBatch(free);
+    try {
+      return putKeys(
+        delta,
+        [{ vector, direction: "asc", nulls: "first" }],
+        0,
+        values.length,
+        keys,
+        [50, 51, 52, 53, 54, 55],
+        0,
+        2,
+        lookup,
+      );
+    } finally {
+      keys.close();
+    }
+  };
+  const chains = (delta: KeyDelta) =>
+    [...stored, "new"].map((value) => {
+      const slot = delta.find(encodedKey([texts([value])], 0));
+      const ids: number[] = [];
+      for (let e = slot < 0 ? -1 : delta.head(slot); e >= 0; e = delta.nextEntry(e))
+        ids.push(delta.rowId(e));
+      return ids;
+    });
+  const plain = fill();
+  expect(put(plain, undefined)).toBe(5);
+  const reused = fill(),
+    lookup = new KeyLookup(free, 4096);
+  expect(reused.appendBytes(4, 5, 40), "new keys would grow the delta").toBeGreaterThan(
+    reused.appendBytes(0, 5, 0),
+  );
+  expect(deltaKeys(t(lookup), [input], { rows: null, from: 0, count: 6 }, [0], reused).keys).toBe(
+    1,
+  );
+  const find = vi.spyOn(reused, "find");
+  expect(put(reused, lookup)).toBe(5);
+  // One find, the new key's (`add`); the held rows, the repeated "held 3" too, took their
+  // slots from pricing.
+  expect(find).toHaveBeenCalledTimes(1);
+  expect([reused.keyCount, reused.entryCount]).toEqual([plain.keyCount, plain.entryCount]);
+  expect(chains(reused)).toEqual(chains(plain));
+  // Priced over one vector, put from another of the same shape: nothing reused.
+  const other = fill(),
+    again = new KeyLookup(free, 4096);
+  deltaKeys(t(again), [input], { rows: null, from: 0, count: 6 }, [0], other);
+  const swapped = texts(["held 4", "held 8", null, "held 14", "new", "held 4"]);
+  expect(put(other, again, swapped)).toBe(5);
+  const expected = fill();
+  put(expected, undefined, swapped);
+  expect(chains(other)).toEqual(chains(expected));
+  lookup.close();
+  again.close();
+});
+
+/**
+ * Pricing stops looking keys up once no find can change the step's charge (#124 r2 gate P2-1: an
+ * ordinary narrow-key log looked up 53,248 keys on reopen and found none). `appendBytes` is
+ * monotone in keys and key bytes, so when the charge with every key not yet looked up found equals
+ * the charge with none found, the rest stay counted new and the charge is still exact.
+ */
+it("stops looking keys up once no find can change the charge", () => {
+  const free = { allocate: () => true, free: () => undefined };
+  const delta = new KeyDelta();
+  for (let k = 0; k < 16; k++) {
+    const key = encodedKey([texts([`held ${String(k)}`])], 0);
+    delta.add(key, 0, key.length, k, 1, false);
+  }
+  // 64 new keys and, last, a held one: the new keys alone grow the delta, past its full arrays.
+  const values = [...Array.from({ length: 64 }, (_, k) => `new ${String(k)}`), "held 7"];
+  const input = texts(values);
+  const lookup = new KeyLookup(free, 4096);
+  const t = {
+    replay: true,
+    lookup: () => lookup,
+    key: (vectors: readonly Vector[], columnId: number) => need(vectors[columnId]),
+  } as unknown as StepTable;
+  const find = vi.spyOn(delta, "find");
+  const priced = deltaKeys(t, [input], { rows: null, from: 0, count: values.length }, [0], delta);
+  const finds = find.mock.calls.length;
+  find.mockRestore();
+  // Every key looked up: 64 new, one held, and their encoded bytes.
+  let held = 0,
+    heldBytes = 0,
+    all = 0;
+  values.forEach((value) => {
+    const key = encodedKey([texts([value])], 0);
+    all += key.length;
+    if (delta.find(key) >= 0) {
+      held++;
+      heldBytes += key.length;
+    }
+  });
+  expect(held).toBe(1);
+  // It stops at the first miss after which the charge with every key left found is the charge
+  // with none found, before the held key, which is never looked up.
+  const sizes = values.map((value) => encodedKey([texts([value])], 0).length);
+  const none = delta.appendBytes(values.length, values.length, all);
+  let stop = 0,
+    seen = 0;
+  while (delta.appendBytes(stop, values.length, seen) !== none) seen += sizes[stop++] ?? 0;
+  expect(stop).toBeGreaterThan(1);
+  expect(stop).toBeLessThan(values.length - 1);
+  expect(finds).toBe(stop);
+  expect(priced.entries).toBe(values.length);
+  expect(
+    delta.appendBytes(priced.keys, priced.entries, priced.keyBytes),
+    "the same charge as finding every held key",
+  ).toBe(delta.appendBytes(values.length - held, values.length, all - heldBytes));
+  lookup.close();
+});
+
+/**
+ * The record a step's put reuses is bounded and charged (#124 r2 gate P2-1): `KeyLookup` builds
+ * its two arrays of `LOOKUP_HITS` rows from its charge, before any hit, and allocates nothing
+ * more. Held rows past them are not recorded; the put encodes and finds those as before, and the
+ * delta ends the same.
+ */
+it("records at most LOOKUP_HITS held rows and encodes the rest", () => {
+  let used = 0;
+  const charge = {
+    allocate: (bytes: number) => {
+      used += bytes;
+      return true;
+    },
+    free: (bytes: number) => {
+      used -= bytes;
+    },
+  };
+  const free = { allocate: () => true, free: () => undefined };
+  const fill = () => {
+    const delta = new KeyDelta();
+    for (let k = 0; k < 16; k++) {
+      const key = encodedKey([texts([`held ${String(k)}`])], 0);
+      delta.add(key, 0, key.length, k, 1, false);
+    }
+    return delta;
+  };
+  // 100 held rows past the record: 16 held keys, each repeated.
+  const rows = LOOKUP_HITS + 100;
+  const input = texts(Array.from({ length: rows }, (_, k) => `held ${String(k % 16)}`));
+  const put = (delta: KeyDelta, lookup: KeyLookup | undefined) => {
+    const keys = new KeyBatch(free);
+    try {
+      return putKeys(
+        delta,
+        [{ vector: input, direction: "asc", nulls: "first" }],
+        0,
+        rows,
+        keys,
+        null,
+        100,
+        2,
+        lookup,
+      );
+    } finally {
+      keys.close();
+    }
+  };
+  const lookup = new KeyLookup(charge, 4096);
+  const built = used;
+  expect(built, "its arrays charged when built").toBeGreaterThanOrEqual(4096 + 8 * LOOKUP_HITS);
+  const t = {
+    replay: true,
+    lookup: () => lookup,
+    key: (vectors: readonly Vector[], columnId: number) => need(vectors[columnId]),
+  } as unknown as StepTable;
+  const reused = fill();
+  expect(deltaKeys(t, [input], { rows: null, from: 0, count: rows }, [0], reused).keys).toBe(0);
+  const find = vi.spyOn(reused, "find");
+  expect(put(reused, lookup)).toBe(rows);
+  expect(find.mock.calls.length, "only the rows past the record found again").toBe(100);
+  find.mockRestore();
+  expect(used, "nothing allocated past what it was built with").toBe(built);
+  const plain = fill();
+  put(plain, undefined);
+  const chains = (delta: KeyDelta) =>
+    Array.from({ length: 16 }, (_, k) => {
+      const ids: number[] = [];
+      const slot = delta.find(encodedKey([texts([`held ${String(k)}`])], 0));
+      for (let e = delta.head(slot); e >= 0; e = delta.nextEntry(e)) ids.push(delta.rowId(e));
+      return ids;
+    });
+  expect([reused.keyCount, reused.entryCount]).toEqual([plain.keyCount, plain.entryCount]);
+  expect(chains(reused)).toEqual(chains(plain));
+  lookup.close();
+  expect(used, "every byte given back").toBe(0);
 });

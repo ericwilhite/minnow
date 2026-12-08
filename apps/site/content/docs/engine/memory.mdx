@@ -130,9 +130,12 @@ the step's index keys and the growth of the in-memory key lists they join each s
 than the step, and it is sized exactly as below. If that does not
 fit at the memory cap, the open is refused with SQLSTATE 53200 (`MINNOW_MEMORY_ADMISSION`) and a
 message saying how much memory the replay needs and how much the cap leaves for it. The amount is
-replay's actual peak plus at most what one step may ask beyond what it uses. Replay of a table
-with indexes holds one buffer, as long as the longest key those indexes accept (about 48 KiB
-for a text key), to find a step's keys among those already in memory; it counts in the peak. A step of up to
+replay's actual peak plus at most what one step may ask beyond what it uses. From its first insert
+into a table with indexes until it ends, replay holds one buffer to find a step's keys among those
+already in memory, whether or not a step needs it, across every table it replays: room for the
+longest key the indexes accept, plus a record of the keys it found so they are not encoded again
+(about 55 KiB for a text secondary index, 64 KiB for a text primary key; the widest table's). It
+counts in the peak. A step of up to
 2,048 rows is sized exactly by its rows' bytes, its index keys as they are encoded (a key shared
 by several rows once, inserted or deleted, a key the index already holds in memory as one more
 entry for it, a row with a NULL in any key column not at all, however long its other values),

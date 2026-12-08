@@ -257,6 +257,7 @@ import {
   putKeys,
   replayEntryBytes,
   liveStepBound,
+  KeyLookup,
   LookupBytes,
   lookupBatchBytes,
   lookupWidth,
@@ -2346,19 +2347,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * credit reclaimed the lookup was refused, every key priced new, and a store that reopens
    * without the reclaim was refused at 19 MiB).
    */
-  #lookup: KeyBatch | undefined = undefined;
+  #lookup: KeyLookup | undefined = undefined;
   readonly #lookupBytes = new LookupBytes();
 
   /** Holds a lookup batch as wide as the longest key `def`'s indexes accept (`lookupWidth`),
    * admitted as a replay hold; a wider table later grows it. */
   #holdLookup(def: TableDef): MaybePromise<void> {
     const width = lookupWidth(def);
-    if (width === 0 || (this.#lookup?.targetBytes ?? 0) >= width) return;
+    if (width === 0 || (this.#lookup?.width ?? 0) >= width) return;
     const bytes = lookupBatchBytes(width) - this.#lookupBytes.size;
     const build = () => {
       this.#lookup?.close();
       this.#lookupBytes.size += bytes;
-      this.#lookup = new KeyBatch(this.#lookupBytes, width, width);
+      this.#lookup = new KeyLookup(this.#lookupBytes, width);
     };
     const hold = this.#replayHold(bytes);
     if (hold === undefined) build();
@@ -3257,7 +3258,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           while (at < def.columns.length && def.columns[at]?.id !== columnId) at++;
           columns.push({ vector: need(vectors[at]), direction: "asc", nulls: "first" });
         }
-        putKeys(delta, columns, from, to, keys, rowIds, firstId, seq);
+        putKeys(delta, columns, from, to, keys, rowIds, firstId, seq, this.#lookup);
       }
     } finally {
       keys.close();
