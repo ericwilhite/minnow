@@ -511,3 +511,66 @@ it("charges a held key beside six backfilled deltas of full key arrays no key gr
     await fork.close();
   }
 }, 120_000);
+
+/**
+ * The same in an index backfill (INDEX_BACKFILL_EXISTING_KEY_RECHARGE): 1,280 rows of 8,188-byte
+ * values, the first 256 distinct and the rest the first value again, then CREATE INDEX over them
+ * in the log. Replay backfills the index a chunk at a time, one per memtable segment (a memtable
+ * holds 8 MiB): the first fills the key arena with all 256 keys, the second only repeats the
+ * first key. Its exact charge priced that key as new, the key arena doubled: 5,820,376 B for
+ * 1,605,592 used, 4,214,784 B past the step law.
+ */
+it("charges a backfill chunk's keys an earlier chunk stored no key growth", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, {
+    merges: { mode: "off" },
+    logRecycleBytes: 1 << 30,
+  });
+  const path = await h.open();
+  let table = 0;
+  await autocommit(path, async (s) => {
+    table =
+      (
+        await s.changeCatalog({
+          kind: "createTable",
+          table: tableInput("items", [column("v", TEXT), column("i", INT)], { primaryKey: null }),
+        })
+      ).id ?? 0;
+  });
+  const v = need(need(path.catalog.table(table)).columns[0]).id;
+  const value = (k: number) => ("v" + String(k)).padEnd(8188, "x");
+  const insert = (ids: number[]) =>
+    autocommit(path, (s) => s.table(table).insert(batch(texts(ids.map(value)), ints(ids)), null));
+  await insert(Array.from({ length: 256 }, (_, k) => k));
+  for (let r = 0; r < 8; r++) await insert(Array.from({ length: 128 }, () => 0));
+  await autocommit(path, async (s) => {
+    await s.changeCatalog({
+      kind: "createIndex",
+      index: { name: "a", tableId: table, columnIds: [v], unique: false, role: "secondary" },
+    });
+  });
+  const fork = new Harness("strict", "sim", undefined, powerLossImage(h.disk), {
+    merges: { mode: "off" },
+  });
+  await h.close();
+  const watch = watchReplayAllocations(RECOVERY_SCAN_BYTES);
+  try {
+    await fork.open();
+    watch.opened();
+    const slack = 1.5 * 2 ** 20 + 65536 + orderedSlabBytes(2049) + 512 + 16 * (2049 + 40);
+    const steps = watch.steps.filter((step) => !step.read);
+    for (const step of steps) {
+      expect(step.used, "within its exact charge").toBeLessThanOrEqual(step.exact);
+      expect(step.exact, "the step law on crash replay").toBeLessThanOrEqual(step.used + slack);
+    }
+    // The backfill's last chunk, which only repeats the first key: its key arena does not double.
+    // Its charge, not what it uses: the put adds the key at the slot its pricing found (#124 r3)
+    // and encodes nothing, so the key batch charged at its most is never built (55,556 B used).
+    // A doubled 2 MiB arena alone is charged 4 MiB (5,820,376 B before the fix).
+    const last = need(steps.at(-1));
+    expect(last.exact, "no key arena doubled").toBeLessThan(2 ** 21);
+    expect(watch.unadmitted()).toEqual([]);
+  } finally {
+    watch.stop();
+    await fork.close();
+  }
+}, 120_000);

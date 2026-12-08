@@ -2158,6 +2158,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const def = this.#catalog.table(tableId);
     const index = def?.indexes.find((candidate) => candidate.id === indexId);
     if (def === undefined || index === undefined) return;
+    // The lookup batch its chunks' keys are found in (`#holdLookup`), before the snapshot.
+    {
+      const hold = this.#holdLookup(def);
+      if (hold !== undefined) await hold;
+    }
     const snapshot = this.#internalSnapshot();
     let wrappers = 0;
     try {
@@ -2178,6 +2183,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         memtableRows: this.#memtableRows,
         replay: true,
         backfill: true,
+        lookup: () => this.#lookup,
         key: (vectors, columnId) =>
           need(vectors[def.columns.findIndex((column) => column.id === columnId)]),
       };
@@ -2248,11 +2254,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
     seq: number,
   ): Promise<void> {
     // The chunk's entries, from the values just read: the index's delta growth, the key batch
-    // that encodes them and their leaves.
+    // that encodes them and their leaves. A key an earlier chunk stored adds an entry, not a key
+    // (INDEX_BACKFILL_EXISTING_KEY_RECHARGE: a chunk repeating one stored key was charged a key
+    // arena's doubling).
     const plan = { rows: null, from: 0, count: ids.length };
-    const added = deltaKeys(step, vectors, plan, index.columnIds);
+    const delta = memtable.deltas.get(index.id);
+    const added = deltaKeys(step, vectors, plan, index.columnIds, delta);
     const bytes =
-      (memtable.deltas.get(index.id)?.appendBytes(added.keys, added.entries, added.keyBytes) ?? 0) +
+      (delta?.appendBytes(added.keys, added.entries, added.keyBytes) ?? 0) +
       replayEntryBytes({ ...step, def: { ...def, indexes: [index] } }, vectors, plan);
     await this.#replayStep(bytes, () => {
       this.#putEntries(def, [index], memtable, vectors, 0, ids.length, ids, 0, seq);

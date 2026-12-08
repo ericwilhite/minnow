@@ -129,8 +129,13 @@ interface Case {
   readonly outcome: Outcome;
   /** The "huge" tail's one value (MiB); 14 when absent. */
   readonly valueMiB?: number;
-  /** The index tails' values (#70 round 5): one per row, few, or one for every row. */
-  readonly values?: "distinct" | "duplicate" | "identical";
+  /** The index tails' values (#70 round 5): one per row, few, or one for every row; or
+   * (INDEX_BACKFILL_EXISTING_KEY_RECHARGE) `recurringKeys` of them in turn, so a backfill's later
+   * chunks repeat the keys its first chunk stored. */
+  readonly values?: "distinct" | "duplicate" | "identical" | "recurring";
+  /** How many: up to 1,023, whose 4 KiB keys fill a key arena of up to 4 MiB, more than half (a
+   * delta grows its arena by doubling); 511 fill 2 MiB to 2,563 bytes short. */
+  readonly recurringKeys?: number;
   /** The "keys" tail's index (#70 round 5): its column count and type, and NULL keys. "nul" is
    * distinct text keys led by eight 0x00 bytes, which the key encoding escapes to two bytes each
    * (round 9: a step's upper bound must cover them). */
@@ -349,10 +354,19 @@ async function writeTail(c: Case, reach: Reach) {
     model.set(id, new Map());
     return id;
   };
-  // The index tails' values: distinct, seven of them, or one (#70 round 5).
+  // The index tails' values: distinct, seven of them, or one (#70 round 5); or recurring.
   const values = c.shape === "index" || c.shape === "indexRows" ? c.values : "distinct";
   const valueOf = (id: number, bytes: number) =>
-    value(values === "identical" ? 0 : values === "duplicate" ? id % 7 : id, bytes);
+    value(
+      values === "identical"
+        ? 0
+        : values === "duplicate"
+          ? id % 7
+          : values === "recurring"
+            ? id % (c.recurringKeys ?? 511)
+            : id,
+      bytes,
+    );
   const insert = async (t: number, ids: number[], bytes: number) => {
     written += ids.length;
     await autocommit(path, (s) =>
@@ -493,6 +507,13 @@ async function writeTail(c: Case, reach: Reach) {
       });
       if (values === "duplicate") reach.reach("duplicate index values");
       if (values === "identical") reach.reach("identical index values");
+      // A large tail is 3,072 rows (more than a backfill chunk's 2,048), its first segment more
+      // than the 1,023 keys: the first chunk stores every key, a later one only repeats them.
+      if (values === "recurring" && c.shape === "index" && c.large) {
+        reach.reach("backfill chunk repeating stored keys");
+        if ((c.recurringKeys ?? 511) * (bytes + 3) > MiB)
+          reach.reach("backfill chunk repeating a stored key arena past 1 MiB");
+      }
       if (c.shape === "indexRows") {
         // One commit: a second would find the backfilled memtable holding rows and full,
         // freeze it, and wait for a flush this tail holds.
@@ -2106,10 +2127,11 @@ const caseFields = {
   holderMs: fc.integer({ min: 20, max: 1500 }),
   outcome: fc.constantFrom<Outcome>("complete", "cancel", "crash"),
   valueMiB: fc.constantFrom(12, 14, 15),
-  values: fc.constantFrom<"distinct" | "duplicate" | "identical">(
+  values: fc.constantFrom<"distinct" | "duplicate" | "identical" | "recurring">(
     "distinct",
     "duplicate",
     "identical",
+    "recurring",
   ),
   keyColumns: fc.integer({ min: 1, max: 8 }),
   keyType: fc.constantFrom<"int" | "bigint" | "text" | "nul">("int", "bigint", "text", "nul"),
@@ -2129,6 +2151,7 @@ const caseFields = {
   decimalTier: fc.constantFrom<"int64" | "int128">("int64", "int128"),
   decimalSpecial: fc.boolean(),
   nullFirst: fc.boolean(),
+  recurringKeys: fc.integer({ min: 2, max: 1023 }),
 };
 const caseArb: fc.Arbitrary<Case> = fc.record(caseFields);
 
@@ -2208,6 +2231,9 @@ const CORNERS: ReadonlyArray<Partial<Case> & { readonly shape: Shape }> = [
   },
   { shape: "intColumns", intType: "interval", intRepr: "safe" },
   { shape: "intColumns", intType: "interval", intRepr: "widened" },
+  // A backfill whose later chunks repeat the keys of a 2 MiB key arena (last, so the corners
+  // before it keep their seeds).
+  { shape: "index", large: true, values: "recurring", recurringKeys: 511 },
 ];
 
 /** A corner's case: its fixed dimensions, the rest drawn. */
