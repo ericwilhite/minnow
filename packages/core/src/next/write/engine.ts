@@ -220,7 +220,7 @@ import { PageBudgetError } from "../page/reader.js";
 import type { StatValue } from "../types.js";
 import { layoutOf } from "../types.js";
 import type { Vector } from "../vector/vector.js";
-import { compareBytes } from "../vector/varlen.js";
+import { compareBytes, type ByteCharge } from "../vector/varlen.js";
 import { xxHash32 } from "../hash/xxhash32.js";
 import { missingVector } from "./missing-value.js";
 import { decodeBody, encodeBody } from "./body.js";
@@ -2335,6 +2335,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #replayReadEstimates = new Map<ReplayReadKind, number>();
 
   /**
+   * What replay's exact charge borrows while it prices a step (`StepTable.scratch`): only credit
+   * the row account already holds and has not allocated, as `#replayHold` takes it at once. It
+   * never grows the account or waits, and it is freed before the charge returns.
+   */
+  readonly #replayScratch: ByteCharge = {
+    allocate: (bytes) => {
+      const grant = this.#grant;
+      if (grant.held - grant.allocated - grant.loaned < bytes) return false;
+      REPLAY_ACTIVITY.holding++;
+      try {
+        return grant.allocate(bytes);
+      } finally {
+        REPLAY_ACTIVITY.holding--;
+      }
+    },
+    free: (bytes) => this.#grant.free(bytes),
+  };
+
+  /**
    * Charges `bytes` the replay keeps beyond any one step (a commit's body, its decoded columns):
    * admitted as a replay step and allocated in the row account; the caller frees them.
    */
@@ -2879,6 +2898,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         live: () => state.view.memtables.at(-1),
         memtableRows: this.#memtableRows,
         replay: true,
+        scratch: this.#replayScratch,
         key: (_, columnId) => need(keys.indexed[positions.get(columnId) ?? -1]),
       };
       const fresh: StepTable = { ...step, live: () => undefined };

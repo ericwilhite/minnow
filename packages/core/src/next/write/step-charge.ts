@@ -15,6 +15,8 @@ import { orderedSlabBytes } from "./ordered-entries.js";
 import type { TableDef } from "../access/catalog.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import { layoutOf, type PhysicalType } from "../types.js";
+import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import type { ByteCharge } from "../vector/varlen.js";
 import { BATCH_TARGET_BYTES, type FlatVector, type Vector } from "../vector/vector.js";
 import {
   initialBytes,
@@ -30,6 +32,7 @@ import {
   freshOrderBytes,
   KEY_DELTA_INITIAL_BYTES,
   KEY_DELTA_OBJECT_BYTES,
+  type KeyDelta,
 } from "./key-hash.js";
 
 /** What a new memtable's key delta takes before its first entry: its first arrays, and in replay
@@ -81,6 +84,10 @@ export interface StepTable {
    * keys and escaped bytes per row was about a fifth of a replay's time.
    */
   readonly bound?: boolean;
+  /** Replay's exact charge: what encodes a step's key to find it in the live key delta
+   * (`deltaKeys`). Write/engine.ts lends the row account's credit it already holds and has not
+   * allocated, and never grows it; a refusal counts the key as new. */
+  readonly scratch?: ByteCharge;
   /** The input vector of a key column. */
   key(input: readonly Vector[], columnId: number): Vector;
 }
@@ -632,7 +639,7 @@ function deltaCharge(
       }
       continue;
     }
-    const added = deltaKeys(t, columns, plan, index.columnIds);
+    const added = deltaKeys(t, columns, plan, index.columnIds, delta);
     if (delta !== undefined) {
       bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
       if (sequential) {
@@ -656,14 +663,20 @@ function deltaCharge(
  * them (#70 round 5): a row with a NULL in a key column adds nothing, and rows with equal keys
  * share one key and its bytes (an index over one value for every row was charged 25 MiB of key
  * arena it never made). Equal is compared on the values: fixed-width and varlen columns; a
- * decimal, interval or uuid key counts as distinct (a bound). A key a previous step stored is
- * counted again (at most one step's distinct keys).
+ * decimal, interval or uuid key counts as distinct (a bound).
+ *
+ * A key `stored`, the live delta, already holds adds an entry and no key, as `KeyDelta.add` finds
+ * it (REPLAY_EXISTING_KEY_RECHARGE: one stored key repeated beside two full key arenas was charged
+ * both arenas' doubling, 1.39 MB past the step law). Looked up only when the step's distinct keys,
+ * all counted new, would grow the delta's key arrays or arena: one key at a time, encoded in a key
+ * batch `t.scratch` lends (refused: the key counts as new).
  */
 export function deltaKeys(
   t: StepTable,
   columns: readonly Vector[],
   plan: RowPlan,
   columnIds: readonly number[],
+  stored?: KeyDelta,
 ): { readonly keys: number; readonly entries: number; readonly keyBytes: number } {
   if (t.replay !== true || t.bound === true) {
     const bytes = keyBytes(t, columns, plan, columnIds);
@@ -703,6 +716,55 @@ export function deltaKeys(
     } else buckets.set(hash, [row]);
     keys++;
     bytes += size;
+  }
+  // Repeated stored keys change the charge only where new keys would resize.
+  if (
+    stored === undefined ||
+    stored.keyCount === 0 ||
+    t.scratch === undefined ||
+    stored.appendBytes(keys, entries, bytes) === stored.appendBytes(0, entries, 0)
+  )
+    return { keys, entries, keyBytes: bytes };
+  let lookup: KeyBatch;
+  try {
+    lookup = new KeyBatch(t.scratch, BATCH_TARGET_BYTES, 256);
+  } catch (error) {
+    if (error instanceof RangeError) return { keys, entries, keyBytes: bytes };
+    throw error;
+  }
+  const keyColumns = vectors.map((vector) => ({
+    vector,
+    direction: "asc" as const,
+    nulls: "first" as const,
+  }));
+  try {
+    for (const distinct of buckets.values())
+      for (let k = 0; k < distinct.length; k++) {
+        const row = need(distinct[k]);
+        const encoded = encodeKeyBatch(
+          "equality",
+          keyColumns,
+          { length: row + 1, selection: null },
+          lookup,
+          row,
+        );
+        if (encoded.encoded !== 1) continue;
+        if (stored.find(lookup.writer.bytes, lookup.offsets[0] ?? 0, lookup.offsets[1] ?? 0) < 0)
+          continue;
+        // What the pass above counted for it.
+        keys--;
+        for (const vector of vectors) {
+          sourceSlot(vector, row, slot);
+          bytes -= 1 + keyValueBytes(vector.type);
+          const data = slot.flat.data;
+          if (data.layout !== "varlen") continue;
+          const end = data.offsets[slot.index + 1] ?? 0;
+          for (let at = data.offsets[slot.index] ?? 0; at < end; at++)
+            bytes -= data.bytes[at] === 0 ? 2 : 1;
+        }
+      }
+  } finally {
+    lookup.close();
   }
   return { keys, entries, keyBytes: bytes };
 }

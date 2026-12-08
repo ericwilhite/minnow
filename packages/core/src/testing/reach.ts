@@ -15094,6 +15094,10 @@ export const REPLAY_STEP_KEYS_REACH = [
   "larger key arena last",
   "a key arena resize past 1 MiB",
   "a text arena resize beside a key arena resize",
+  "stored keys repeated in the live memtable",
+  "stored keys repeated in a new memtable",
+  "a repeated key at a full key arena",
+  "a repeated key at a full key arena beside a new key",
 ] as const;
 
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against

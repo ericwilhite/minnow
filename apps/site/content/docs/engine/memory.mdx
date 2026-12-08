@@ -132,7 +132,8 @@ fit at the memory cap, the open is refused with SQLSTATE 53200 (`MINNOW_MEMORY_A
 message saying how much memory the replay needs and how much the cap leaves for it. The amount is
 replay's actual peak plus at most what one step may ask beyond what it uses. A step of up to
 2,048 rows is sized exactly by its rows' bytes, its index keys as they are encoded (a key shared
-by several rows once, inserted or deleted, a row with a NULL key not at all), and each buffer as
+by several rows once, inserted or deleted, a key the index already holds in memory as one more
+entry for it, a row with a NULL key not at all), and each buffer as
 it grows, in the order its values arrive (a NULL among text values grows no text buffer; a step
 that fills the newest block of rows and starts the next grows the first block's buffers before the
 next block's, and the next block's columns one after another; the index keys of the rows it

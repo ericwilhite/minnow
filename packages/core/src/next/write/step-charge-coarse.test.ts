@@ -646,9 +646,15 @@ it("reaches the crossing shapes it checks", () => {
  * step's keys at their own peaks beside the arenas' replaced halves stayed within the factor).
  * Generated over steps that stay in the live chunk, cross into the next, or open a new memtable,
  * with one to three indexes on a text column, an INT column or both, and keys up to 8 KiB.
+ *
+ * Step keys that repeat stored keys (REPLAY_EXISTING_KEY_RECHARGE): `KeyDelta.add` adds an entry
+ * to a key the live delta holds, so such a key grows no key array or arena. Generated as the
+ * step's first rows taking earlier steps' keys, in any of the shapes above, and at a key arena
+ * filled to within one key of its capacity (1 or 2 MiB, every key one width), where one new key
+ * would double it: every row repeating, or one or two new keys after them.
  */
 const keysReach = createReach("replay step keys", REPLAY_STEP_KEYS_REACH);
-const keySteps = fc.record({
+const keyShapes = fc.record({
   // Each index on the text column (often), the INT column, or both.
   indexes: fc.array(fc.constantFrom<readonly number[]>([0], [0], [1], [0, 1]), {
     minLength: 1,
@@ -666,6 +672,7 @@ const keySteps = fc.record({
   spread: fc.integer({ min: 0, max: 512 }),
   nulls: fc.boolean(),
 });
+const keySteps = keyShapes.map((c) => ({ ...c, repeat: 0, fresh: 0 }));
 
 // The scalar key fits a power-of-two arena. Adding the INT to the same text key tips
 // the composite into the next size. Generate both index orders; their peaks differ.
@@ -685,7 +692,48 @@ const unequalKeySteps = fc
     length: Math.floor(capacity / (mode === "into" ? 2047 : 2048)) - 3 - below,
     spread: 0,
     nulls: false,
+    repeat: 0,
+    fresh: 0,
   }));
+
+// The step's first `repeat` rows (all but its last `fresh`) take stored keys.
+const repeatedKeySteps = fc.oneof(
+  fc
+    .tuple(keyShapes, fc.integer({ min: 1, max: 2048 }))
+    .map(([c, repeat]) => ({ ...c, repeat, fresh: 0 })),
+  fc
+    .record({
+      mode: fc.constantFrom("into" as const, "cross" as const),
+      indexes: fc.constantFrom<ReadonlyArray<readonly number[]>>(
+        [[0], [0]],
+        [[0], [0, 1]],
+        [[0, 1], [0]],
+        [[0]],
+      ),
+      capacity: fc.constantFrom(2 ** 20, 2 * 2 ** 20),
+      width: fc.integer({ min: 0, max: 4096 }),
+      rows: fc.integer({ min: 1, max: 64 }),
+      fresh: fc.constantFrom(0, 0, 1, 2),
+    })
+    .map(({ mode, indexes, capacity, width, rows, fresh }) => {
+      // A text key of `key` bytes (3 beside its value); `filled` of them fill all but less than
+      // one key of the arena, and at most 2,047 rows.
+      const least = Math.floor(capacity / 2047) + 1;
+      const key = least + Math.floor(((8191 - least) * width) / 4096);
+      return {
+        mode,
+        indexes,
+        filled: Math.floor(capacity / key),
+        filledLength: key - 3,
+        rows: rows + fresh,
+        length: key - 3,
+        spread: 0,
+        nulls: false,
+        repeat: 4096,
+        fresh,
+      };
+    }),
+);
 
 for (const { seed, label, steps, numRuns } of seedsFor(
   "next-step-charge-keys",
@@ -693,6 +741,7 @@ for (const { seed, label, steps, numRuns } of seedsFor(
 ).flatMap((seed) => [
   { seed, label: "", steps: keySteps, numRuns: 100 },
   { seed, label: " with unequal key arenas", steps: unequalKeySteps, numRuns: 20 },
+  { seed, label: " repeating stored keys", steps: repeatedKeySteps, numRuns: 40 },
 ]))
   it(`a replay step is charged its keys after its rows${label} (seed ${String(seed)})`, () => {
     fc.assert(
@@ -750,8 +799,31 @@ for (const { seed, label, steps, numRuns } of seedsFor(
             : c.mode === "cross"
               ? room + 1 + ((c.rows - 1) % c.filled)
               : c.rows;
+        // Rows before `repeated` take stored row `stored(k)`'s values (no NULLs), the rest new ones.
+        const repeated = Math.max(0, Math.min(c.repeat, count - c.fresh));
+        const lengths = lengthsOf(c.length, count),
+          storedLengths = lengthsOf(c.filledLength, c.filled);
+        const stored = (k: number) => (k * 131) % c.filled;
+        const isNull = (k: number) => c.nulls && k % 5 === 3;
         const input = kinds.map((kind) =>
-          vectorOf(kind, count, { ...fixed, lengths: lengthsOf(c.length, count) }, c.nulls, 0),
+          repeated === 0
+            ? vectorOf(kind, count, { ...fixed, lengths }, c.nulls, 0)
+            : kind === "text"
+              ? texts(
+                  Array.from({ length: count }, (_, k) =>
+                    k < repeated
+                      ? String(stored(k) + 10_000).padEnd(storedLengths[stored(k)] ?? 0, "x")
+                      : isNull(k)
+                        ? null
+                        : String(k).padEnd(lengths[k] ?? 0, "x"),
+                  ),
+                )
+              : ints(
+                  Array.from({ length: count }, (_, k) =>
+                    k < repeated ? (stored(k) + 10_000) * 977 : isNull(k) ? null : k * 977,
+                  ),
+                  INT,
+                ),
         );
         const t: StepTable = {
           def,
@@ -759,6 +831,7 @@ for (const { seed, label, steps, numRuns } of seedsFor(
           live: () => (c.mode === "fresh" ? undefined : memtable),
           memtableRows: MEMTABLE_ROWS,
           replay: true,
+          scratch: counter.charge,
           key: (vectors, columnId) => need(vectors[columnId]),
         };
         const plan = { rows: null, from: 0, count };
@@ -784,6 +857,19 @@ for (const { seed, label, steps, numRuns } of seedsFor(
         counter.mark();
         if (c.mode === "fresh") memtable = create();
         const keysBefore = arenas();
+        // Whether the first repeated key, were it new, would resize each key arena.
+        const first = need(input[0]);
+        const textLength =
+          first.form === "flat" && first.data.layout === "varlen"
+            ? (first.data.offsets[1] ?? 0) - (first.data.offsets[0] ?? 0)
+            : 0;
+        const wouldResize = indexes.map(
+          (index) =>
+            repeated > 0 &&
+            need(memtable.deltas.get(index.id)).appendKeyBytes(
+              index.columnIds.reduce((sum, id) => sum + (id === 0 ? 3 + textLength : 5), 0),
+            ) > 0,
+        );
         const chunks = memtable.chunks[0]?.length ?? 0;
         memtable.append(input, null, 0, count);
         const textGrew =
@@ -832,6 +918,21 @@ for (const { seed, label, steps, numRuns } of seedsFor(
         if (keysAfter.some((after, i) => after > (keysBefore[i] ?? 0) && after >= 2 ** 21))
           keysReach.reach("a key arena resize past 1 MiB");
         if (textGrew && grew > 0) keysReach.reach("a text arena resize beside a key arena resize");
+        if (repeated > 0)
+          keysReach.reach(
+            c.mode === "fresh"
+              ? "stored keys repeated in a new memtable"
+              : "stored keys repeated in the live memtable",
+          );
+        if (c.mode !== "fresh")
+          for (let i = 0; i < indexes.length; i++) {
+            if (wouldResize[i] !== true) continue;
+            keysReach.reach(
+              keysAfter[i] === keysBefore[i]
+                ? "a repeated key at a full key arena"
+                : "a repeated key at a full key arena beside a new key",
+            );
+          }
         expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
         if (precise !== null) expect(used, "within its precise bound").toBeLessThanOrEqual(precise);
         const slack =
@@ -850,6 +951,90 @@ for (const { seed, label, steps, numRuns } of seedsFor(
 
 it("reaches the key shapes it checks", () => {
   keysReach.assertReached();
+});
+
+/**
+ * A repeated stored key at full key arrays (REPLAY_EXISTING_KEY_RECHARGE): four indexes over one
+ * INT column, each delta holding 32,768 keys, the most a live memtable can hold and still take a
+ * step (a fifth index puts it past `MEMTABLE_BYTES`; 65,536 rows is its row limit). One new key
+ * would double every delta's key arrays and slots while its arena (5 bytes a key) has room. The
+ * step repeats a stored key: it adds an entry to each delta and grows no key array.
+ *
+ * Law: the memory page (docs/engine/memory.mdx "Opening after a crash"): a step is sized exactly,
+ * a key the index already holds counted as one more entry for it, but for the key batch, the
+ * leaves and the NULL lists; so its exact charge is at most what it uses plus those and the fixed
+ * arrays' 64 KiB (the property above). Here the key batch is the one this step can make: one
+ * 5-byte key per index never grows it past its first 4,096 bytes and 65 offsets, not the 1.5 MiB
+ * a step's keys may reach. Priced as a new key in each delta (a lookup only when the arena would
+ * resize), the step is charged about 0.94 MB an index of key arrays it never makes.
+ */
+it("a replay step repeating a stored key at full key arrays is charged no key growth", () => {
+  const columns = [{ ...column("c0", INT), id: 0 } as unknown as ColumnDef];
+  const indexes = Array.from({ length: 4 }, (_, i) => ({
+    id: 100 + i,
+    tableId: 1,
+    columnIds: [0],
+    unique: false,
+    role: "secondary",
+  }));
+  const def = { id: 1, schemaVersion: 1, columns, indexes } as unknown as TableDef;
+  const counter = counting();
+  const memtable = new Memtable(
+    1,
+    0,
+    1,
+    columns,
+    indexes.map((index) => index.id),
+    counter.charge,
+    MEMTABLE_ROWS,
+    undefined,
+    false,
+    undefined,
+    KEY_DELTA_OBJECT_BYTES,
+  );
+  const shape = { wide: false, tier: "safe" as const, specials: false, lengths: [0] };
+  const none = new Set<number>();
+  for (let at = 0; at < 32_768; at += 2048) {
+    const rows = [vectorOf("int", 2048, shape, false, 10_000 + at)];
+    memtable.append(rows, null, 0, 2048);
+    putEntries(memtable, indexes, none, rows, 0, 2048, counter.charge);
+  }
+  // Row 12,345's key again.
+  const input = [vectorOf("int", 1, shape, false, 10_000 + 12_345)];
+  const t: StepTable = {
+    def,
+    invalid: () => false,
+    live: () => memtable,
+    memtableRows: MEMTABLE_ROWS,
+    replay: true,
+    scratch: counter.charge,
+    key: (vectors, columnId) => need(vectors[columnId]),
+  };
+  expect(takesRows(t, memtable, 1), "the live memtable takes the step").toBe(true);
+  const delta = need(memtable.deltas.get(100));
+  expect(delta.keyCount).toBe(32_768);
+  expect(delta.appendKeyBytes(5), "a new key leaves the arena as it is").toBe(0);
+  expect(delta.appendBytes(1, 1, 5), "a new key grows the key arrays").toBeGreaterThan(
+    delta.appendBytes(0, 1, 0),
+  );
+  const plan = { rows: null, from: 0, count: 1 };
+  const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+  const start = counter.held();
+  counter.mark();
+  memtable.append(input, null, 0, 1);
+  putEntries(memtable, indexes, none, input, 0, 1, counter.charge);
+  const used = counter.peakFrom(start);
+  expect(delta.keyCount, "the key was stored").toBe(32_768);
+  const slack =
+    4096 +
+    4 * 65 +
+    64 * 1024 +
+    indexes.length * (orderedSlabBytes(2049) + 512 + 16 * (2049 + Math.ceil(32_769 / 32)));
+  expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+  expect(
+    exact,
+    "its exact charge within this step's slack of what it allocates at its peak",
+  ).toBeLessThanOrEqual(used + slack);
 });
 
 /**
