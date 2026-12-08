@@ -30,6 +30,7 @@ import {
   createReach,
   REPLAY_COARSE_BOUND_REACH,
   REPLAY_CROSSING_ARENA_REACH,
+  REPLAY_LIVE_COLUMNS_REACH,
   REPLAY_STEP_KEYS_REACH,
 } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
@@ -615,6 +616,184 @@ for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13
 
 it("reaches the crossing shapes it checks", () => {
   crossingReach.assertReached();
+});
+
+/**
+ * Several text columns in the live chunk (REPLAY_LIVE_COLUMNS_SUMMED, #123 r2 Opus gate P2-1):
+ * `Memtable.append` fills a step's rows one column after another (each column's chunk, then the
+ * next), and a resize frees the replaced arena once it is copied (`ColumnChunk`). So when one
+ * column's arena peaks, the columns before it are at their final sizes and the ones after it have
+ * not grown: the step peaks at the largest of those prefixes, not at every column's peak summed.
+ * The sum charged four text columns of 8,180 B, 2,047 rows with every fifth value NULL,
+ * 100,675,940 B for 75,497,472 B used, 4,665,700 B past even the replay campaign's 1.25 law.
+ *
+ * Law: as the crossing property above (memtable rule 2; the memory page's tight step law: sized
+ * exactly, each buffer as it grows in the order its values arrive, but for the lists of NULLs, in
+ * the fixed arrays' 64 KiB, with no index). Generated over one to four text columns, each its own
+ * width and NULL pattern (none: a dense append, one resize; every second or fifth value from a
+ * phase, the first value only, or scattered: value by value), INT columns beside them, steps into
+ * the live chunk or across into the next.
+ */
+const columnsReach = createReach("replay live text columns", REPLAY_LIVE_COLUMNS_REACH);
+const columnSteps = fc.record({
+  texts: fc.array(
+    fc.record({
+      length: fc.oneof(
+        fc.integer({ min: 0, max: 64 }),
+        fc.integer({ min: 0, max: 8192 }),
+        fc.integer({ min: 2048, max: 8192 }),
+      ),
+      nulls: fc.constantFrom(
+        "none" as const,
+        "none" as const,
+        "every second" as const,
+        "every fifth" as const,
+        "first" as const,
+        "scattered" as const,
+      ),
+      phase: fc.integer({ min: 0, max: 4 }),
+    }),
+    { minLength: 1, maxLength: 4 },
+  ),
+  ints: fc.integer({ min: 0, max: 2 }),
+  filled: fc.oneof(fc.integer({ min: 1, max: 64 }), fc.integer({ min: 1, max: 2047 })),
+  filledLength: fc.oneof(fc.integer({ min: 0, max: 64 }), fc.integer({ min: 0, max: 4096 })),
+  mode: fc.constantFrom("into" as const, "into" as const, "cross" as const),
+  rows: fc.integer({ min: 1, max: 2048 }),
+  from: fc.integer({ min: 0, max: 4 }),
+  spread: fc.integer({ min: 0, max: 512 }),
+  scatter: fc.integer({ min: 0, max: 0x7fffffff }),
+});
+
+for (const seed of seedsFor("next-step-charge-live-columns", [0x7c31, 0x7c32, 0x7c33]))
+  it(`a replay step is charged its live text columns one after another (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(columnSteps, (c) => {
+        columnsReach.beginHistory();
+        const kinds: Kind[] = [
+          ...c.texts.map(() => "text" as const),
+          ...Array.from({ length: c.ints }, () => "int" as const),
+        ];
+        const columns = kinds.map(
+          (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
+        );
+        const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+        const counter = counting();
+        const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
+        const fixed = { wide: false, tier: "safe" as const, specials: false };
+        const filledLengths = Array.from(
+          { length: c.filled },
+          (_, k) => c.filledLength + ((k * 7919) % (c.spread + 1)),
+        );
+        memtable.append(
+          kinds.map((kind) =>
+            vectorOf(kind, c.filled, { ...fixed, lengths: filledLengths }, false, 10_000),
+          ),
+          null,
+          0,
+          c.filled,
+        );
+        const room = 2048 - c.filled;
+        const count =
+          c.mode === "into" ? Math.min(c.rows, room) : room + 1 + ((c.rows - 1) % c.filled);
+        const isNull = (shape: (typeof c.texts)[number], k: number) => {
+          const r = k - c.from;
+          switch (shape.nulls) {
+            case "none":
+              return false;
+            case "every second":
+              return (r + shape.phase) % 2 === 0;
+            case "every fifth":
+              return (r + shape.phase) % 5 === 0;
+            case "first":
+              return r === 0;
+            case "scattered":
+              return ((Math.imul(r + 1, 0x9e3779b1) ^ c.scatter) >>> 0) % 7 === shape.phase;
+          }
+        };
+        const input = kinds.map((kind, col) => {
+          const shape = c.texts[col];
+          if (shape === undefined)
+            return vectorOf(kind, c.from + count, { ...fixed, lengths: [0] }, false, 0);
+          return texts(
+            Array.from({ length: c.from + count }, (_, k) =>
+              k >= c.from && isNull(shape, k)
+                ? null
+                : String(k).padEnd(shape.length + ((k * 7919) % (c.spread + 1)), "x"),
+            ),
+          );
+        });
+        const t: StepTable = {
+          def,
+          invalid: () => false,
+          live: () => memtable,
+          memtableRows: undefined,
+          replay: true,
+          key: (vectors, columnId) => need(vectors[columnId]),
+        };
+        const plan = { rows: null, from: c.from, count };
+        if (!takesRows(t, memtable, count)) return;
+        const precise = liveStepBound({ ...t, bound: true }, input, plan);
+        expect(precise === null, "into the live chunk only when the step stays there").toBe(
+          c.mode !== "into",
+        );
+        const exact = stepCharge(t, input, plan) + replayEntryBytes(t, input, plan);
+        if (precise !== null) {
+          const bound = { ...t, bound: true };
+          expect(precise, "the fused bound is the bound charge").toBe(
+            stepCharge(bound, input, plan) + replayEntryBytes(bound, input, plan),
+          );
+        }
+        const old = c.texts.map((_, col) => need(memtable.chunks[col]?.at(-1)));
+        const before = old.map((chunk) => chunk.arena?.length ?? 0);
+        const start = counter.held();
+        counter.mark();
+        memtable.append(input, null, c.from, count);
+        const used = counter.peakFrom(start);
+        if (c.mode === "cross")
+          expect(memtable.chunks[0]?.at(-1), "the step opened a new chunk").not.toBe(old[0]);
+        columnsReach.reach(c.mode === "into" ? "into the live chunk" : "crosses into a new chunk");
+        const after = old.map((chunk) => chunk.arena?.length ?? 0);
+        const resized = after.flatMap((size, col) =>
+          size > (before[col] ?? 0) ? [{ col, size }] : [],
+        );
+        if (resized.length >= 2) {
+          columnsReach.reach(
+            c.mode === "into"
+              ? "two text arenas resize in the live chunk"
+              : "two text arenas resize in a chunk the step fills",
+          );
+          const first = need(resized[0]).size,
+            last = need(resized.at(-1)).size;
+          if (first > last) columnsReach.reach("the larger arena resizes first");
+          if (last > first) columnsReach.reach("the larger arena resizes last");
+        }
+        if (resized.length >= 3) columnsReach.reach("three or more text arenas resize");
+        // A NULL among the rows that reach the resized chunk makes its append value by value.
+        const reached = c.mode === "into" ? count : room;
+        for (const { col } of resized) {
+          const shape = need(c.texts[col]);
+          columnsReach.reach(
+            Array.from({ length: reached }, (_, r) => c.from + r).some((k) => isNull(shape, k))
+              ? "a resized column with NULLs (value by value)"
+              : "a resized column without NULLs",
+          );
+        }
+        if (resized.some(({ size }) => size >= 2 ** 21))
+          columnsReach.reach("a text arena past 1 MiB");
+        if (c.ints > 0 && resized.length > 0) columnsReach.reach("INT columns beside resized text");
+        expect(used, "the step allocates within its exact charge").toBeLessThanOrEqual(exact);
+        expect(
+          exact,
+          "its exact charge within 64 KiB of what it allocates at its peak",
+        ).toBeLessThanOrEqual(used + 64 * 1024);
+      }),
+      { seed, numRuns: 100 },
+    );
+  }, 300_000);
+
+it("reaches the live text column shapes it checks", () => {
+  columnsReach.assertReached();
 });
 
 /**

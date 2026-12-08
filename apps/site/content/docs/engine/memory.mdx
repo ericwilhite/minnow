@@ -140,9 +140,10 @@ counts in the peak. A step of up to
 by several rows once, inserted or deleted, a key the index already holds in memory as one more
 entry for it, a row with a NULL in any key column not at all, however long its other values),
 and each buffer as
-it grows, in the order its values arrive (a NULL among text values grows no text buffer; a step
-that fills the newest block of rows and starts the next grows the first block's buffers before the
-next block's, and the next block's columns one after another; the index keys of the rows it
+it grows, in the order its values arrive (a NULL among text values grows no text buffer; a block's
+columns grow one after another, each beside the ones before it at their final size; a step that
+fills the newest block of rows and starts the next grows the first block's buffers before the next
+block's; the index keys of the rows it
 inserts go in once those rows are in, one index after another, each index growing beside the
 ones filled before it), but for three
 parts sized at their most: the buffer that encodes its index keys (up to 1.5 MiB, when its parts

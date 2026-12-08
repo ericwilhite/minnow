@@ -2162,3 +2162,85 @@ it("clears the row floor only on the newest hold's release, by identity", async 
   }
   expect(governor.usedBytes).toBe(0);
 });
+
+/**
+ * A live insert's text arenas are charged each at its own peak, summed (REPLAY_LIVE_COLUMNS_SUMMED
+ * keeps the sum for live inserts; only replay charges the live chunk's columns one after another).
+ * The live writer's key batch (`WritePathImpl.keys`, grown from 4 KiB as a step's keys are encoded)
+ * is in no live step's charge, and the sum's margin is what holds it here. Two text columns of the
+ * live chunk resize once each, 512 KiB to 1 MiB, value by value (every fifth value NULL); a third,
+ * indexed, has room in its arena and its key delta and takes 100 keys of 4,003 B. The step
+ * allocates 1,830,944 B: its arenas at their final sizes beside the key batch. Summed, it is
+ * charged 2,120,148 B; one column after another, 1,595,860 B. Once it is admitted a reader takes
+ * every free byte: it completes as it does alone (G1), where the prefix refuses it part way, 53200.
+ */
+it("completes a live insert of resized text columns and an index's keys beside a reader admitted after it", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
+  const proto = WritePathImpl.prototype as unknown as { admit: (...args: unknown[]) => unknown };
+  const admit = proto.admit;
+  let armed = false;
+  let reader: Grant | null = null;
+  proto.admit = function (this: unknown, ...args: unknown[]) {
+    const admitted = admit.apply(this, args);
+    const take = () => {
+      if (!armed) return;
+      armed = false;
+      const governor = h.governor;
+      reader = governor.tryAdmit({
+        label: "reader",
+        minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+        spillable: false,
+      });
+    };
+    if (admitted instanceof Promise) return admitted.then(take);
+    take();
+    return admitted;
+  };
+  try {
+    const path = await h.open();
+    let table = 0;
+    await autocommit(path, async (s) => {
+      table =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("a", TEXT), column("b", TEXT), column("c", TEXT)], {
+              primaryKey: null,
+            }),
+          })
+        ).id ?? 0;
+    });
+    const c = need(need(path.catalog.table(table)).columns[2]).id;
+    await autocommit(path, async (s) => {
+      await s.changeCatalog({
+        kind: "createIndex",
+        index: { name: "c", tableId: table, columnIds: [c], unique: false, role: "secondary" },
+      });
+    });
+    const rows = (count: number, base: number, a: number, cWidth: number, nulls: boolean) =>
+      batch(
+        ...[0, 1].map((k) =>
+          texts(
+            Array.from({ length: count }, (_, r) =>
+              nulls && r % 5 === k ? null : String(base + r).padEnd(a, "a"),
+            ),
+          ),
+        ),
+        texts(Array.from({ length: count }, (_, r) => String(base + r).padEnd(cWidth, "c"))),
+      );
+    // a and b: 480,000 B (512 KiB arenas); c: 1,080,000 B (2 MiB arena and key arena).
+    await autocommit(path, (s) => s.table(table).insert(rows(300, 0, 1600, 3600, false), null));
+    // One short key: its batch shrinks the writer the 300 rows grew (`KeyWriter.reset` runs as a
+    // batch starts), so the next step's batch grows from 4 KiB.
+    await autocommit(path, (s) =>
+      s.table(table).insert(batch(texts([null]), texts([null]), texts(["k"])), null),
+    );
+    armed = true;
+    await autocommit(path, (s) => s.table(table).insert(rows(100, 1000, 1000, 4000, true), null));
+    expect(reader, "a reader took every free byte once the step was admitted").not.toBeNull();
+  } finally {
+    proto.admit = admit;
+    (reader as Grant | null)?.close();
+    await h.close();
+  }
+}, 60_000);

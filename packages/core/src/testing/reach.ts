@@ -15074,6 +15074,22 @@ export const REPLAY_CROSSING_ARENA_REACH = [
   "a new chunk's INT arrays past 64 KiB beside a resize",
 ] as const;
 
+/** REPLAY_LIVE_COLUMNS_SUMMED: a replayed step's text columns filled one after another in the
+ * live chunk (next/write/step-charge-coarse.test.ts). */
+export const REPLAY_LIVE_COLUMNS_REACH = [
+  "into the live chunk",
+  "crosses into a new chunk",
+  "two text arenas resize in the live chunk",
+  "two text arenas resize in a chunk the step fills",
+  "three or more text arenas resize",
+  "the larger arena resizes first",
+  "the larger arena resizes last",
+  "a resized column without NULLs",
+  "a resized column with NULLs (value by value)",
+  "a text arena past 1 MiB",
+  "INT columns beside resized text",
+] as const;
+
 /** REPLAY_DUP_TEXT_INDEX_SLACK: a replayed step's keys put after its rows, one index after another
  * (next/write/step-charge-coarse.test.ts). */
 export const REPLAY_STEP_KEYS_REACH = [

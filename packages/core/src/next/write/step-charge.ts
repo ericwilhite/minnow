@@ -70,8 +70,10 @@ export interface StepTable {
    * Log replay (write/engine.ts `#replayRows`, `#backfill`): charged what the step stores. A
    * replay step runs alone and holds its admitted rows and metadata until it has stored them
    * (`#replayStep`). A live insert keeps the wider bounds (2 × input for a fresh arena or a key,
-   * growth against any live memtable): their slack also covers admitted rows reclaimed before
-   * the step stores them and the rollback pin no step charges, which exact charges expose.
+   * growth against any live memtable, text arenas summed): their slack also holds the live
+   * writer's key batch as the step's keys grow it, which no live step charges (write/step-hold.test.ts
+   * "completes a live insert of resized text columns ..."), and covers admitted rows reclaimed
+   * before the step stores them and the rollback pin no step charges, which exact charges expose.
    */
   readonly replay?: boolean;
   /**
@@ -1253,18 +1255,21 @@ function arenaGrowth(
     if (wanted <= arena.length) continue;
     let size = arena.length * 2;
     while (size < wanted) size *= 2;
-    final += size - arena.length;
     // One row resizes an arena once (`ColumnChunk.#putBytes` jumps to the size it needs), and
     // so does a dense append of several (`denseAppend`).
     const once = plan.count === 1 || denseAppend(vector, plan, chunk.validity !== null);
     // Replay's exact charge follows the values as they arrive (`arenaGrowthPeak`): a replaced
     // half exists only where an earlier value resized the arena first.
-    if (!once && t.replay === true) {
-      const used = chunk.offsets?.[chunk.length] ?? 0;
-      bytes += arenaGrowthPeak(vector, plan, arena.length, used) - arena.length;
-      continue;
-    }
-    bytes += size + (once ? 0 : Math.max(0, size / 2 - arena.length));
+    const peak =
+      !once && t.replay === true
+        ? arenaGrowthPeak(vector, plan, arena.length, chunk.offsets?.[chunk.length] ?? 0) -
+          arena.length
+        : size + (once ? 0 : Math.max(0, size / 2 - arena.length));
+    // Replay fills the live chunk's columns one after another (`Memtable.append`): each arena
+    // peaks beside the earlier ones at their final sizes, not beside their replaced halves. A
+    // live insert keeps the sum.
+    bytes = t.replay === true ? Math.max(bytes, final + peak) : bytes + peak;
+    final += size - arena.length;
   }
   return { peak: bytes, final };
 }
