@@ -15094,6 +15094,26 @@ export const REPLAY_STEP_KEYS_REACH = [
   "larger key arena last",
   "a key arena resize past 1 MiB",
   "a text arena resize beside a key arena resize",
+  "stored keys repeated in the live memtable",
+  "stored keys repeated in a new memtable",
+  "a repeated key at a full key arena",
+  "a repeated key at a full key arena beside a new key",
+  // #124 review P1-1: composite keys NULL in one column only, and a tuple with a NULL beside text
+  // past the batch target, after held keys (replay must not encode it).
+  "a composite key NULL in one column only",
+  "a NULL tuple past the batch target beside a held key",
+] as const;
+
+/** #124 r3 gate P3-1: replay's slot reuse checked against a fresh encode
+ * (next/write/key-lookup-reuse.test.ts). */
+export const REPLAY_SLOT_REUSE_REACH = [
+  "a step finds held keys",
+  "a step priced twice",
+  "a held key's repeat before a later held key",
+  "a step past the record's rows",
+  "a put of fewer rows than were priced",
+  "a put skipped, its record left",
+  "two indexes over the same columns",
 ] as const;
 
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against

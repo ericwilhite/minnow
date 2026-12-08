@@ -685,3 +685,38 @@ describe("key batch construction (review A1-4 follow-up)", () => {
     expect(governor.usedBytes).toBe(0);
   });
 });
+
+/**
+ * A charged key writer builds no buffer before its charge has admitted it (#124 review P3-1: each
+ * writer built a 32-byte digit buffer first, so a refused one still made it). Decimal digits now
+ * use one shared buffer, or a bigint's own text.
+ */
+it("builds no buffer before its charge refuses it", () => {
+  const events: string[] = [];
+  const original = globalThis.Uint8Array;
+  try {
+    globalThis.Uint8Array = new Proxy(original, {
+      construct(target, args, newTarget) {
+        events.push(`new ${String(args[0])}`);
+        return Reflect.construct(target, args, newTarget) as object;
+      },
+    });
+    expect(
+      () =>
+        new KeyBatch(
+          {
+            allocate: (bytes) => {
+              events.push(`denied ${String(bytes)}`);
+              return false;
+            },
+            free: () => undefined,
+          },
+          1 << 20,
+          256,
+        ),
+    ).toThrow(RangeError);
+  } finally {
+    globalThis.Uint8Array = original;
+  }
+  expect(events).toEqual(["denied 256"]);
+});

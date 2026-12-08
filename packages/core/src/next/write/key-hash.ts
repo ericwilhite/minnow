@@ -410,6 +410,14 @@ export class KeyDelta implements OrderHost {
     return this.#addEntry(keySlot, rowId, seq, tombstone, newKey);
   }
 
+  /** Adds an entry for key slot `keySlot`, which `find` returned for its key (replay reuses what
+   * its pricing found, write/step-charge.ts `KeyLookup`); returns the entry index. */
+  addHeld(keySlot: number, rowId: number, seq: number): number {
+    if (keySlot < 0 || keySlot >= this.keyCount)
+      throw new RangeError("Not a key slot of this delta");
+    return this.#addEntry(keySlot, rowId, seq, false, false);
+  }
+
   /**
    * Validates a strictly ascending batch of five-byte keys (INT/DATE's normal equality form).
    * Complete unsigned payloads prove order; exactly one byte boundary check joins prior keys.

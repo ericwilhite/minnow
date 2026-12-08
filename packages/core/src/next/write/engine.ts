@@ -188,7 +188,7 @@ import {
 } from "../format/manifest.js";
 import { Replayer, type Effect } from "../format/replay.js";
 import { walkReachable, type ManifestReader } from "../format/reachable.js";
-import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import { KeyBatch } from "../keys/key-encoding.js";
 import {
   OBJECT_OVERHEAD_BYTES,
   MemoryAdmissionError,
@@ -244,7 +244,7 @@ import {
   writeCatalogStorage,
 } from "./catalog-storage.js";
 import { decodeCatalogParts } from "./catalog-stream.js";
-import { decodeColumn, isNullAt, MEMORY_CHUNK_ROWS } from "./columns.js";
+import { decodeColumn, MEMORY_CHUNK_ROWS } from "./columns.js";
 import { KEY_DELTA_INITIAL_BYTES, KEY_DELTA_OBJECT_BYTES } from "./key-hash.js";
 import { ReplayReadBudget, type ReplayRetry } from "./replay-read-budget.js";
 import {
@@ -254,8 +254,13 @@ import {
   keyBytesBound,
   markTablesPeak,
   memtableTakes,
+  putKeys,
   replayEntryBytes,
   liveStepBound,
+  KeyLookup,
+  LookupBytes,
+  lookupBatchBytes,
+  lookupWidth,
   coarseLiveBound,
   coarseTable,
   type CoarseTable,
@@ -1485,6 +1490,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       } catch (error) {
         throw ReplayMemoryError.fromEscaped(error, engine.#grant) ?? error;
       } finally {
+        engine.#releaseLookup();
         REPLAY_ACTIVITY.replaying--;
         // Replay steps keep their state pin prepaid from one to the next (`#replayStep`): the
         // last one's goes now. An open that replayed no step keeps the headroom it prepared
@@ -2335,6 +2341,40 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #replayReadEstimates = new Map<ReplayReadKind, number>();
 
   /**
+   * The key batch replay's exact charge looks a step's keys up in (`StepTable.lookup`), and the
+   * bytes admitted for it (`#holdLookup`): held for the rest of the replay, so pricing a step never
+   * borrows credit the row account could give back between steps (#124 review P2-1: with that
+   * credit reclaimed the lookup was refused, every key priced new, and a store that reopens
+   * without the reclaim was refused at 19 MiB).
+   */
+  #lookup: KeyLookup | undefined = undefined;
+  readonly #lookupBytes = new LookupBytes();
+
+  /** Holds a lookup batch as wide as the longest key `def`'s indexes accept (`lookupWidth`),
+   * admitted as a replay hold; a wider table later grows it. */
+  #holdLookup(def: TableDef): MaybePromise<void> {
+    const width = lookupWidth(def);
+    if (width === 0 || (this.#lookup?.width ?? 0) >= width) return;
+    const bytes = lookupBatchBytes(width) - this.#lookupBytes.size;
+    const build = () => {
+      this.#lookup?.close();
+      this.#lookupBytes.size += bytes;
+      this.#lookup = new KeyLookup(this.#lookupBytes, width);
+    };
+    const hold = this.#replayHold(bytes);
+    if (hold === undefined) build();
+    else return hold.then(build);
+  }
+
+  /** Gives the lookup batch's bytes back once replay ends. */
+  #releaseLookup(): void {
+    this.#lookup?.close();
+    this.#lookup = undefined;
+    this.#grant.free(this.#lookupBytes.size);
+    this.#lookupBytes.size = 0;
+  }
+
+  /**
    * Charges `bytes` the replay keeps beyond any one step (a commit's body, its decoded columns):
    * admitted as a replay step and allocated in the row account; the caller frees them.
    */
@@ -2540,6 +2580,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
           dropped = Math.min(dropped, held.bytes);
           held.bytes -= dropped;
           this.#grant.free(dropped);
+        }
+        if (def.indexes.length > 0) {
+          const hold = this.#holdLookup(def);
+          if (hold !== undefined) await hold;
         }
         // Indexes use the current catalog's operands, without materializing an added
         // missing value per row. Physical memtable storage remains the old ID subset.
@@ -2879,6 +2923,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         live: () => state.view.memtables.at(-1),
         memtableRows: this.#memtableRows,
         replay: true,
+        lookup: () => this.#lookup,
         key: (_, columnId) => need(keys.indexed[positions.get(columnId) ?? -1]),
       };
       const fresh: StepTable = { ...step, live: () => undefined };
@@ -3213,39 +3258,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
           while (at < def.columns.length && def.columns[at]?.id !== columnId) at++;
           columns.push({ vector: need(vectors[at]), direction: "asc", nulls: "first" });
         }
-        for (let at = from; at < to;) {
-          const result = encodeKeyBatch(
-            "equality",
-            columns,
-            { length: to, selection: null },
-            keys,
-            at,
-          );
-          if (!result.done && result.reason === "denied")
-            throw new MemtableMemoryError(result.requiredBytes);
-          if (result.encoded === 0)
-            throw new LogCorruptionError("A nonempty replay key batch made no progress");
-          for (let k = 0; k < result.encoded; k++) {
-            const row = at + k;
-            // A loop, not `some`: no closure per row (#70 round 13).
-            let nulls = false;
-            for (let c = 0; c < columns.length && !nulls; c++)
-              nulls = isNullAt(need(columns[c]).vector, row);
-            if (nulls) continue;
-            delta.add(
-              keys.writer.bytes,
-              keys.offsets[k] ?? 0,
-              keys.offsets[k + 1] ?? 0,
-              rowIds === null ? firstId + row : (rowIds[row] ?? 0),
-              seq,
-              false,
-            );
-          }
-          at += result.encoded;
-        }
+        putKeys(delta, columns, from, to, keys, rowIds, firstId, seq, this.#lookup);
       }
     } finally {
       keys.close();
+      this.#lookup?.forget();
     }
   }
 

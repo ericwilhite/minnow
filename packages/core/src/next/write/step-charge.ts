@@ -15,9 +15,14 @@ import { orderedSlabBytes } from "./ordered-entries.js";
 import type { TableDef } from "../access/catalog.js";
 import { MAX_LSN } from "../access/snapshot.js";
 import { layoutOf, type PhysicalType } from "../types.js";
+import { LogCorruptionError } from "../format/log-frame.js";
+import { encodeKeyBatch, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
+import type { ByteCharge } from "../vector/varlen.js";
+import { int128At } from "../vector/int128.js";
 import { BATCH_TARGET_BYTES, type FlatVector, type Vector } from "../vector/vector.js";
 import {
   initialBytes,
+  isNullAt,
   MEMORY_CHUNK_ROWS,
   newChunkBytes,
   sourceSlot,
@@ -30,6 +35,7 @@ import {
   freshOrderBytes,
   KEY_DELTA_INITIAL_BYTES,
   KEY_DELTA_OBJECT_BYTES,
+  type KeyDelta,
 } from "./key-hash.js";
 
 /** What a new memtable's key delta takes before its first entry: its first arrays, and in replay
@@ -38,7 +44,7 @@ function freshDeltaBytes(t: Pick<StepTable, "replay">): number {
   return KEY_DELTA_INITIAL_BYTES + (t.replay === true ? KEY_DELTA_OBJECT_BYTES : 0);
 }
 import type { Memtable } from "./memtable.js";
-import { need } from "./bytes.js";
+import { MemtableMemoryError, need } from "./bytes.js";
 
 /** Per-row undo an insert of a table with full-text columns keeps (write/transaction.ts). */
 export const FTS_ROW_UNDO_BYTES = 32;
@@ -81,6 +87,12 @@ export interface StepTable {
    * keys and escaped bytes per row was about a fifth of a replay's time.
    */
   readonly bound?: boolean;
+  /** Replay's exact charge: what a step's keys are found in the live key delta with
+   * (`deltaKeys`, `KeyLookup`). Write/engine.ts holds it admitted for the whole replay, as wide as
+   * the longest key the table's indexes accept (`lookupWidth`), so pricing never depends on credit
+   * the row account may give back (#124 review P2-1). Absent, or a key too long for it: the key
+   * counts as new. */
+  readonly lookup?: () => KeyLookup | undefined;
   /** The input vector of a key column. */
   key(input: readonly Vector[], columnId: number): Vector;
 }
@@ -632,7 +644,7 @@ function deltaCharge(
       }
       continue;
     }
-    const added = deltaKeys(t, columns, plan, index.columnIds);
+    const added = deltaKeys(t, columns, plan, index.columnIds, delta);
     if (delta !== undefined) {
       bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
       if (sequential) {
@@ -656,23 +668,79 @@ function deltaCharge(
  * them (#70 round 5): a row with a NULL in a key column adds nothing, and rows with equal keys
  * share one key and its bytes (an index over one value for every row was charged 25 MiB of key
  * arena it never made). Equal is compared on the values: fixed-width and varlen columns; a
- * decimal, interval or uuid key counts as distinct (a bound). A key a previous step stored is
- * counted again (at most one step's distinct keys).
+ * decimal, interval or uuid key counts as distinct (a bound).
+ *
+ * A key `stored`, the live delta, already holds adds an entry and no key, as `KeyDelta.add` finds
+ * it (REPLAY_EXISTING_KEY_RECHARGE: one stored key repeated beside two full key arenas was charged
+ * both arenas' doubling, 1.39 MB past the step law). Looked up only when the step's distinct keys,
+ * all counted new, would grow the delta's key arrays or arena, and only until no find can change
+ * the charge (`storedKeys`): one key at a time, encoded in the batch `t.lookup` holds (refused: the
+ * key counts as new). The slots it finds are recorded there for the step's put (`KeyLookup`). A key's counted bytes are its
+ * encoded length (a decimal's too, `decimalKeyBytes`: #124 review P2-2, 33 bytes for NUMERIC 0's
+ * two doubled a key arena), so a key found takes back exactly what it counted.
  */
 export function deltaKeys(
   t: StepTable,
   columns: readonly Vector[],
   plan: RowPlan,
   columnIds: readonly number[],
+  stored?: KeyDelta,
 ): { readonly keys: number; readonly entries: number; readonly keyBytes: number } {
   if (t.replay !== true || t.bound === true) {
     const bytes = keyBytes(t, columns, plan, columnIds);
     return { keys: plan.count, entries: plan.count, keyBytes: bytes };
   }
   const vectors = columnIds.map((id) => t.key(columns, id));
+  const pass = distinctKeys(vectors, plan);
+  const { keys, entries, buckets, repeats } = pass;
+  let bytes = pass.bytes;
+  // A decimal key's bytes are its value's (#124 review P2-2), not the bound the pass counted.
+  if (vectors.some((vector) => layoutOf(vector.type) === "decimal")) {
+    const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
+    for (const distinct of buckets.values())
+      for (const row of distinct)
+        for (const vector of vectors) {
+          sourceSlot(vector, row, slot);
+          const data = need(slot.flat).data;
+          if (data.layout === "decimal")
+            bytes += decimalKeyBytes(data, slot.index) - keyValueBytes(vector.type);
+        }
+  }
+  // Repeated stored keys change the charge only where new keys would resize.
+  const found = stored === undefined || stored.keyCount === 0 ? undefined : t.lookup?.();
+  if (
+    found === undefined ||
+    stored === undefined ||
+    stored.appendBytes(keys, entries, bytes) === stored.appendBytes(0, entries, 0)
+  )
+    return { keys, entries, keyBytes: bytes };
+  const taken = storedKeys(found, stored, vectors, plan, buckets, repeats, keys, entries, bytes);
+  return { keys: keys - taken.keys, entries, keyBytes: bytes - taken.bytes };
+}
+
+/**
+ * `deltaKeys`'s pass over a step's rows: its entries (rows without a NULL key column), its
+ * distinct keys and their bytes (a decimal's at `keyValueBytes`' bound), its distinct rows by
+ * hash, and the rows that repeat an earlier one's key, each beside that row. Its own function and
+ * no more than this: every replay step runs its byte loop, and in a larger function V8 compiled
+ * that loop a third slower (#124 r3). Merged back into `deltaKeys` with no other change, replay
+ * of the boundary and slack shapes was 3.0% and 9.0% slower over 36 opens each. Before changing
+ * this function's shape, re-time the boundary, slack and narrow replay shapes against main.
+ */
+function distinctKeys(
+  vectors: readonly Vector[],
+  plan: RowPlan,
+): {
+  readonly keys: number;
+  readonly entries: number;
+  readonly bytes: number;
+  readonly buckets: Map<number, number[]>;
+  readonly repeats: readonly number[];
+} {
   const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
   const other: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
   const buckets = new Map<number, number[]>();
+  const repeats: number[] = [];
   let keys = 0,
     entries = 0,
     bytes = 0;
@@ -698,13 +766,363 @@ export function deltaKeys(
     entries++;
     const bucket = buckets.get(hash);
     if (bucket !== undefined) {
-      if (bucket.some((seen) => sameKey(vectors, seen, row, slot, other))) continue;
+      const seen = bucket.findIndex((first) => sameKey(vectors, first, row, slot, other));
+      if (seen >= 0) {
+        if (plan.rows === null) repeats.push(row, need(bucket[seen]));
+        continue;
+      }
       bucket.push(row);
     } else buckets.set(hash, [row]);
     keys++;
     bytes += size;
   }
-  return { keys, entries, keyBytes: bytes };
+  return { keys, entries, bytes, buckets, repeats };
+}
+
+/**
+ * The keys of a step's distinct rows `buckets` that `stored` already holds (`deltaKeys`), found one
+ * at a time in `found`'s batch while a find can still change the step's charge, and recorded in
+ * `found` for the step's put; and the bytes the pass that counted them (`counted` keys,
+ * `countedBytes`) took for them.
+ */
+function storedKeys(
+  found: KeyLookup,
+  stored: KeyDelta,
+  vectors: readonly Vector[],
+  plan: RowPlan,
+  buckets: Map<number, number[]>,
+  repeats: readonly number[],
+  counted: number,
+  entries: number,
+  countedBytes: number,
+): { readonly keys: number; readonly bytes: number } {
+  const lookup = found.batch;
+  let keys = 0,
+    bytes = 0;
+  // The keys not looked up yet, all counted new. `appendBytes` is monotone in keys and key bytes,
+  // so once the charge with every one of them found equals the charge with none found, no lookup
+  // can change it: the rest stay counted new and the charge is still exact (#124 r2 gate P2-1: an
+  // ordinary narrow-key log looked up 53,248 keys on reopen and found none).
+  let pendingKeys = counted,
+    pendingBytes = countedBytes,
+    charge = stored.appendBytes(counted, entries, countedBytes);
+  const keyColumns = vectors.map((vector) => ({
+    vector,
+    direction: "asc" as const,
+    nulls: "first" as const,
+  }));
+  // The keys it finds, for the step's put to add without encoding them again (#124 r2 ruling:
+  // a key was encoded, hashed and compared twice, once to price it and once to store it).
+  const held = plan.rows === null ? new Map<number, number>() : undefined;
+  if (held !== undefined) found.begin(stored, vectors, plan.from, plan.from + plan.count);
+  // One key a call: the batch's writer is as wide as any key its indexes accept, so it is never
+  // regrown or shrunk between keys (#124 review P2-3).
+  lookups: for (const distinct of buckets.values())
+    for (let k = 0; k < distinct.length; k++) {
+      if (
+        stored.appendBytes(
+          counted - keys - pendingKeys,
+          entries,
+          countedBytes - bytes - pendingBytes,
+        ) === charge
+      )
+        break lookups;
+      const encoded = encodeKeyBatch(
+        "equality",
+        keyColumns,
+        { length: need(distinct[k]) + 1, selection: null },
+        lookup,
+        need(distinct[k]),
+      );
+      // Longer than the batch (no valid index holds such a key): counted new. Its counted bytes are
+      // not known here, so the rest stay counted new too (an over-charge, never an under-charge).
+      if (encoded.encoded !== 1) break lookups;
+      const start = lookup.offsets[0] ?? 0,
+        end = lookup.offsets[1] ?? 0;
+      pendingKeys--;
+      pendingBytes -= end - start;
+      const key = stored.find(lookup.writer.bytes, start, end);
+      if (key < 0) continue;
+      held?.set(need(distinct[k]), key);
+      // What the pass above counted for it: its encoded length.
+      keys++;
+      bytes += end - start;
+      charge = stored.appendBytes(counted - keys, entries, countedBytes - bytes);
+    }
+  // Recorded by row, ascending, as the put adds them: a held key's row and each row repeating it
+  // (`repeats` is ascending). Recording in the buckets' order made the put's sort quadratic when a
+  // held key's repeats came before later held keys (#124 r3 gate: 1.9 ms a 2,048-row step).
+  if (held !== undefined && held.size > 0)
+    for (let row = plan.from, r = 0; row < plan.from + plan.count; row++) {
+      let first = row;
+      if (repeats[r] === row) {
+        first = need(repeats[r + 1]);
+        r += 2;
+      }
+      const key = held.get(first);
+      if (key !== undefined) found.hit(row, key);
+    }
+  return { keys, bytes };
+}
+
+/**
+ * Replay's entries for rows `from … to` of one index (write/engine.ts `#putEntries`): each row's
+ * key encoded in `keys` and added to `delta` at `seq`, row `at` as row id `rowIds[at]`, or
+ * `firstId + at` when `rowIds` is null. Returns how many it added.
+ *
+ * A row with a NULL in a key column has no entry, and its key is never encoded (#124 review P1-1:
+ * such a tuple was encoded whole and then skipped, so a 2 MiB text beside a NULL grew the key batch
+ * past the catalog key limit that prices it, `replayEntryBytes`). The writer stores that tuple at
+ * any size, since it has no entry; only tuples without a NULL are held to the limit. Rows are
+ * encoded one run of NULL-free rows at a time, so each keeps its position.
+ */
+export function putKeys(
+  delta: KeyDelta,
+  columns: readonly KeyColumn[],
+  from: number,
+  to: number,
+  keys: KeyBatch,
+  rowIds: readonly number[] | null,
+  firstId: number,
+  seq: number,
+  lookup?: KeyLookup,
+): number {
+  // Rows pricing found held (`KeyLookup.take`): added to their key at once, not encoded again.
+  const held = lookup?.take(delta, columns, from, to) ?? null;
+  let h = held?.start ?? 0;
+  const heldEnd = held?.end ?? 0;
+  let added = 0,
+    end = from;
+  for (let at = from; at < to;) {
+    if (held !== null && h < heldEnd && held.rows[h] === at) {
+      delta.addHeld(held.keys[h] ?? -1, rowIds === null ? firstId + at : (rowIds[at] ?? 0), seq);
+      h++;
+      added++;
+      at++;
+      continue;
+    }
+    if (at >= end) {
+      if (nullKey(columns, at)) {
+        at++;
+        continue;
+      }
+      // A run of rows to encode: up to the next NULL tuple or held row.
+      const stop = held !== null && h < heldEnd ? Math.min(to, held.rows[h] ?? to) : to;
+      end = at + 1;
+      while (end < stop && !nullKey(columns, end)) end++;
+    }
+    const result = encodeKeyBatch("equality", columns, { length: end, selection: null }, keys, at);
+    if (!result.done && result.reason === "denied")
+      throw new MemtableMemoryError(result.requiredBytes);
+    if (result.encoded === 0)
+      throw new LogCorruptionError("A nonempty replay key batch made no progress");
+    for (let k = 0; k < result.encoded; k++) {
+      const row = at + k;
+      delta.add(
+        keys.writer.bytes,
+        keys.offsets[k] ?? 0,
+        keys.offsets[k + 1] ?? 0,
+        rowIds === null ? firstId + row : (rowIds[row] ?? 0),
+        seq,
+        false,
+      );
+    }
+    added += result.encoded;
+    at += result.encoded;
+  }
+  return added;
+}
+
+/** Whether row `row` has a NULL in a key column (a loop, not `some`: no closure per row, #70
+ * round 13). */
+function nullKey(columns: readonly KeyColumn[], row: number): boolean {
+  for (let c = 0; c < columns.length; c++) if (isNullAt(need(columns[c]).vector, row)) return true;
+  return false;
+}
+
+/**
+ * The bytes an equality key spends on a decimal value past its marker (keys/key-encoding.ts
+ * `KeyWriter.decimal`): a special or zero one byte; otherwise its sign, a four-byte exponent, a
+ * byte per pair of significant digits (trailing zeros dropped) and a terminator.
+ */
+export function decimalKeyBytes(
+  data: Extract<FlatVector["data"], { layout: "decimal" }>,
+  index: number,
+): number {
+  if ((data.specials?.[index] ?? 0) !== 0) return 1;
+  const coefficients = data.coefficients;
+  let significant: number;
+  if (coefficients.repr === "safe") {
+    let magnitude = Math.abs(coefficients.values[index] ?? 0);
+    if (magnitude === 0) return 1;
+    while (magnitude % 10 === 0) magnitude /= 10;
+    significant = 0;
+    while (magnitude > 0) {
+      significant++;
+      magnitude = Math.floor(magnitude / 10);
+    }
+  } else {
+    const big =
+      coefficients.repr === "int128"
+        ? int128At(coefficients.limbs, index)
+        : (coefficients.values[index] ?? 0n);
+    if (big === 0n) return 1;
+    const text = (big < 0n ? -big : big).toString();
+    significant = text.length;
+    while (significant > 1 && text.charCodeAt(significant - 1) === 48) significant--;
+  }
+  return 6 + Math.ceil(significant / 2);
+}
+
+/** The key batch `deltaKeys` looks keys up in for `def` (`StepTable.lookup`): as wide as the
+ * longest key its indexes accept, and at least a key batch's usual 4 KiB; 0 without indexes. */
+export function lookupWidth(def: TableDef): number {
+  let width = 0;
+  for (const index of def.indexes) width = Math.max(width, 4096, indexMaximumKeyBytes(index, def));
+  return width;
+}
+
+/** The most held keys a `KeyLookup` records between a step's pricing and its put: a step's rows
+ * (its at most 2,048), over all its indexes; past it the rest are encoded again. */
+export const LOOKUP_HITS = MEMORY_CHUNK_ROWS;
+
+/** What a `KeyLookup` of `width` holds: its key batch (`KeyBatch(charge, width, width)`: its
+ * writer and first 65 offsets; one key a call never grows either) and its hit arrays. */
+export const lookupBatchBytes = (width: number): number => width + 4 * 65 + 8 * LOOKUP_HITS;
+
+/**
+ * Replay's key lookup (`StepTable.lookup`): the key batch a step's keys are found in, and the held
+ * keys its pricing found (`deltaKeys`), by row, which the step's put adds without encoding them
+ * again (`putKeys`). Its arrays are allocated from `charge` before they exist.
+ *
+ * A pricing records one segment a delta for one row range of its key vectors; a later pricing of
+ * the same delta starts a new pass. A put takes a segment only for the same delta, key vectors
+ * and first row, rows within it, and the delta's key count unchanged since: anything else is
+ * encoded and found again, as before.
+ */
+export class KeyLookup {
+  readonly batch: KeyBatch;
+  readonly #charge: ByteCharge;
+  #rows: Int32Array;
+  #keys: Int32Array;
+  #count = 0;
+  readonly #segments: Array<{
+    readonly delta: KeyDelta;
+    readonly vectors: readonly Vector[];
+    readonly from: number;
+    readonly to: number;
+    readonly keyCount: number;
+    readonly start: number;
+    end: number;
+  }> = [];
+
+  constructor(charge: ByteCharge, width: number) {
+    this.#charge = charge;
+    if (!charge.allocate(8 * LOOKUP_HITS))
+      throw new RangeError("A key lookup's arrays must be admitted before they are built");
+    this.#rows = new Int32Array(LOOKUP_HITS);
+    this.#keys = new Int32Array(LOOKUP_HITS);
+    try {
+      this.batch = new KeyBatch(charge, width, width);
+    } catch (error) {
+      charge.free(8 * LOOKUP_HITS);
+      throw error;
+    }
+  }
+
+  get width(): number {
+    return this.batch.targetBytes;
+  }
+
+  /** Starts recording what pricing finds in `delta` for rows `from … to` of `vectors`. */
+  begin(delta: KeyDelta, vectors: readonly Vector[], from: number, to: number): void {
+    if (this.#segments.length === 0 || this.#segments.some((s) => s.delta === delta)) {
+      this.#segments.length = 0;
+      this.#count = 0;
+    }
+    this.#segments.push({
+      delta,
+      vectors,
+      from,
+      to,
+      keyCount: delta.keyCount,
+      start: this.#count,
+      end: this.#count,
+    });
+  }
+
+  /** Row `row`'s key is `delta` key slot `key` (the last `begin`'s delta). */
+  hit(row: number, key: number): void {
+    const segment = this.#segments.at(-1);
+    if (segment === undefined || this.#count >= LOOKUP_HITS) return;
+    this.#rows[this.#count] = row;
+    this.#keys[this.#count] = key;
+    segment.end = ++this.#count;
+  }
+
+  /** The held keys recorded for a put of rows `from … to` of `columns` into `delta`, ascending by
+   * row, or null; a segment is taken once. */
+  take(
+    delta: KeyDelta,
+    columns: readonly KeyColumn[],
+    from: number,
+    to: number,
+  ): { readonly rows: Int32Array; readonly keys: Int32Array; start: number; end: number } | null {
+    const at = this.#segments.findIndex((s) => s.delta === delta);
+    if (at < 0) return null;
+    const segment = need(this.#segments[at]);
+    this.#segments.splice(at, 1);
+    if (
+      segment.from !== from ||
+      to > segment.to ||
+      segment.keyCount !== delta.keyCount ||
+      segment.vectors.length !== columns.length ||
+      segment.vectors.some((vector, c) => vector !== columns[c]?.vector)
+    )
+      return null;
+    const rows = this.#rows,
+      keys = this.#keys;
+    // Ascending by row, as pricing records them (`storedKeys`). Rows past `to` (a put of fewer
+    // rows than were priced) stay unused.
+    let end = segment.start;
+    while (end < segment.end && (rows[end] ?? 0) < to) end++;
+    return { rows, keys, start: segment.start, end };
+  }
+
+  /** Drops what pricing recorded: a record lives one step, so one its put never took (a put into
+   * another memtable's delta past a row-id gap, an index skipped over its key limit) keeps no
+   * commit's key vectors and no count that stops later steps' records (#124 r3 gate P2-1). */
+  forget(): void {
+    this.#segments.length = 0;
+    this.#count = 0;
+  }
+
+  close(): void {
+    this.batch.close();
+    this.#charge.free(8 * LOOKUP_HITS);
+    this.#rows = new Int32Array(0);
+    this.#keys = new Int32Array(0);
+    this.#segments.length = 0;
+    this.#count = 0;
+  }
+}
+
+/**
+ * The bytes write/engine.ts admits for its lookup batch (`StepTable.lookup`), lent to it as its
+ * charge: it allocates only within `size`, so a key too long for the batch is refused (and counts
+ * as new), never charged past what was admitted.
+ */
+export class LookupBytes implements ByteCharge {
+  size = 0;
+  used = 0;
+  allocate(bytes: number): boolean {
+    if (this.used + bytes > this.size) return false;
+    this.used += bytes;
+    return true;
+  }
+  free(bytes: number): void {
+    this.used -= bytes;
+  }
 }
 
 const HASHED = new Float64Array(1);
