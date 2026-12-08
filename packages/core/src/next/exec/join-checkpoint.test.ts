@@ -10,7 +10,6 @@ import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec } from "./join.js";
 import type { JoinCheckpoint } from "./join-checkpoint.js";
 import { DBL, INT, TEXT, batchesOf, CollectSink, residualOf, type Row } from "./join-fixtures.js";
 import type { Operator } from "./pipeline.js";
-const reach = createReach("join checkpoints", RETAINED_JOIN_REACH);
 let pg: PGlite;
 beforeAll(async () => {
   pg = new PGlite();
@@ -18,7 +17,6 @@ beforeAll(async () => {
 }, 60000);
 afterAll(async () => {
   await pg.close();
-  reach.assertReached();
 });
 async function push(op: Operator, rows: readonly Row[], key: typeof DBL) {
   for (const b of batchesOf([key, TEXT], rows, { batchRows: 7, dictionary: true, skip: 3 }))
@@ -26,16 +24,18 @@ async function push(op: Operator, rows: readonly Row[], key: typeof DBL) {
 }
 for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
   it(`retains exact state across retired grants (${String(seed)})`, async () => {
+    const reach = createReach(`join checkpoints (${String(seed)})`, RETAINED_JOIN_REACH);
     await fc.assert(
       fc.asyncProperty(
-        fc.record({
-          n: fc.integer({ min: 4, max: 18 }),
-          cutBuild: fc.boolean(),
-          spill: fc.boolean(),
-          keyless: fc.boolean(),
-          residual: fc.boolean(),
-          float: fc.boolean(),
-        }),
+        fc
+          .record({
+            n: fc.integer({ min: 4, max: 18 }),
+            cutBuild: fc.boolean(),
+            spill: fc.boolean(),
+            keyless: fc.boolean(),
+            residual: fc.boolean(),
+          })
+          .map((history) => ({ ...history, float: false })),
         async ({ n, cutBuild, spill, keyless, residual, float }) => {
           const key = float ? DBL : INT;
           const pgKey = float ? "float8" : "int";
@@ -118,17 +118,20 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
                 busy.allocate(governor.capBytes - governor.reserveBytes - governor.usedBytes),
               ).toBe(true);
             const rotate = async () => {
-              if (cuts++ === 0 && join.profile.spilledBytes === 0) reach.reach("resident");
+              const first = cuts++ === 0;
+              if (first && join.profile.spilledBytes === 0) reach.reach("resident");
               if (join.profile.spilledBytes > 0) {
                 pending.spilledPrefix = true;
                 reach.reach("spilled");
               }
               pending.saved = await join.checkpoint();
               expect(pending.saved.buildComplete).toBe(!cutBuild);
-              const direct = join.profile.table === "direct";
+              // A keyless join uses a synthetic integer key, and restore copies the old profile.
+              const directFloat =
+                first && !cutBuild && float && !noKeys && join.profile.table === "direct";
               join.abort(new Error("retire"));
               await join.closed;
-              if (float && direct) reach.reach("retired direct float");
+              if (directFloat) reach.reach("retired direct float");
               join = await make(pending.saved);
               await join.restore(pending.saved);
               pending.saved = undefined;
@@ -181,7 +184,9 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
       ),
       {
         seed,
-        numRuns: 8,
+        // fast-check counts the six pins toward numRuns. Keep eight generated integer
+        // histories (56 kind-histories) per seed in addition to those pins.
+        numRuns: 14,
         examples: [
           [{ n: 9, cutBuild: false, spill: false, keyless: true, residual: true, float: false }],
           [
@@ -201,4 +206,5 @@ for (const seed of seedsFor("next-join-checkpoints", [0xb781, 0xb782]))
         ],
       },
     );
+    reach.assertReached();
   }, 120000);

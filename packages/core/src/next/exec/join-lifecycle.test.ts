@@ -12,7 +12,7 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
-import { DBL, INT, TEXT, batchesOf, type Row } from "./join-fixtures.js";
+import { DBL, INT, TEXT, batchesOf, CollectSink, type Row } from "./join-fixtures.js";
 import { JoinRuntimeFilter } from "./join-filter.js";
 import {
   KEY_STEP_BYTES,
@@ -105,6 +105,83 @@ async function pushAll(operator: Operator, types: readonly PhysicalType[], rows:
   for (const batch of batchesOf(types, rows))
     if (operator.push(batch) === "blocked") await operator.ready();
 }
+
+describe("dense float allocation at the resident boundary", () => {
+  it.each([
+    ["full", 2],
+    ["right", 2],
+    ["mark", 10],
+  ] as const)(
+    "%s retries words when direct heads leave too little room for match state",
+    async (kind, state) => {
+      const s = spec(kind, [DBL]);
+      // One stored double chunk (including validity), then 1,024 heads. FULL/RIGHT use
+      // one matched byte per row; MARK uses a null byte and a four-byte memo per row.
+      const heads = 16_640 + 4_096;
+      for (const [slack, expectedTable] of [
+        [heads - 1, "words"],
+        [heads + state - 1, "words"],
+        [heads + state, "direct"],
+      ] as const) {
+        const { join, governor, spill } = await setup(s, { slack });
+        try {
+          await pushAll(join.build, s.buildTypes, [[0], [1023]]);
+          await join.build.finish();
+          expect(join.profile.spilledBytes, `slack ${String(slack)}`).toBe(0);
+          expect(join.profile.table).toBe(expectedTable);
+          const out = new CollectSink();
+          const probe = join.probe(out);
+          if (kind === "mark") await pushAll(probe, s.probeTypes, [[null], [-1]]);
+          await probe.finish();
+          expect(out.rows).toEqual(
+            kind === "mark"
+              ? [
+                  [null, null],
+                  [-1, false],
+                ]
+              : [
+                  [null, 0],
+                  [null, 1023],
+                ],
+          );
+        } finally {
+          join.abort(new Error("cleanup"));
+          await join.closed;
+          expect([governor.usedBytes, spill.bytesInUse]).toEqual([0, 0]);
+        }
+      }
+    },
+  );
+
+  it("refuses a partial float certificate when the only fraction is in spill", async () => {
+    const s = spec("inner", [DBL], { buildTypes: [DBL, TEXT] });
+    const { join, governor, spill } = await setup(s, { slack: 42_000 });
+    // The wide payload forces this row out of the resident table, leaving only key 2.
+    const wide = "x".repeat(65_537);
+    try {
+      await pushAll(join.build, s.buildTypes, [
+        [2, "x"],
+        [0.5, wide],
+      ]);
+      await join.build.finish();
+      expect(join.profile.spilledBytes).toBeGreaterThan(0);
+      // Check level zero before replay can overwrite the table kind.
+      expect.soft(join.profile.table).toBe("words");
+      const out = new CollectSink();
+      const probe = join.probe(out);
+      await pushAll(probe, s.probeTypes, [[2], [0.5]]);
+      await probe.finish();
+      expect(out.rows).toEqual([
+        [2, 2, "x"],
+        [0.5, 0.5, wide],
+      ]);
+    } finally {
+      join.abort(new Error("cleanup"));
+      await join.closed;
+      expect([governor.usedBytes, spill.bytesInUse]).toEqual([0, 0]);
+    }
+  });
+});
 
 /** Runs `phase` with a zero-delay timer set just before it; whether the timer ran first. */
 async function servicedDuring(phase: () => unknown): Promise<boolean> {

@@ -305,7 +305,25 @@ describe("dense integral double precision keys against PostgreSQL", () => {
       for (let round = 0; round < 6; round++) {
         const origin = -2 - Math.floor(12 * random());
         const dense = [origin, -0, 0, 1, origin + 1, 0];
-        const probe = [-0, 0, -(2 ** -54), NaN, null, origin, origin - 1, 1.5, 1, 6000];
+        const sign = round % 2 === 0 ? 1 : -1;
+        const bound = sign * Number.MAX_SAFE_INTEGER;
+        const inside = bound + sign * origin;
+        const outside = bound + sign * (1 - 2 * origin);
+        const probe = [
+          -0,
+          0,
+          -(2 ** -54),
+          NaN,
+          null,
+          origin,
+          origin - 1,
+          1.5,
+          1,
+          6000,
+          bound,
+          inside,
+          outside,
+        ];
         await pg.exec(
           "DROP TABLE IF EXISTS p,b; CREATE TABLE p(k float8,id int); CREATE TABLE b(k float8,id int)",
         );
@@ -325,6 +343,9 @@ describe("dense integral double precision keys against PostgreSQL", () => {
           ["special words", [...dense, NaN], false],
           ["nullable words", [...dense, null], false],
           ["null-safe words", [...dense, null], true],
+          ["null-free null-safe words", dense, true],
+          ["safe bound direct", [bound, inside, bound], false],
+          ["unsafe integral words", [outside, outside], false],
         ] as const) {
           reach.beginHistory();
           await pg.exec("TRUNCATE b");
@@ -353,7 +374,7 @@ describe("dense integral double precision keys against PostgreSQL", () => {
             state,
           ).toEqual(canonical(expected));
           expect(result.join.profile.table, state).toBe(
-            state === "dense direct" ? "direct" : "words",
+            state.endsWith("direct") ? "direct" : "words",
           );
           expect(result.governor.usedBytes).toBe(0);
           reach.reach(state);
