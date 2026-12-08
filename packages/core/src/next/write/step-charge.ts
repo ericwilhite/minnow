@@ -25,6 +25,7 @@ import {
 } from "./columns.js";
 import { indexMaximumKeyBytes } from "./index-limits.js";
 import {
+  type DeltaOverlap,
   freshDeltaAppendBytes,
   freshOrderBytes,
   KEY_DELTA_INITIAL_BYTES,
@@ -245,13 +246,22 @@ export function opening(t: StepTable, input: readonly Vector[], plan: RowPlan): 
 /**
  * `opening`, and the part of it that is replay's new chunks at their peaks (`chunks`: their
  * arrays and arenas), which a crossing step's charge prices after the old chunk's arenas finish
- * (`stepCharge`): `Memtable.append` makes a new chunk only once the old one is full.
+ * (`stepCharge`): `Memtable.append` makes a new chunk only once the old one is full. And for
+ * replay, those chunks at their final sizes (`settled`), and the part that is a new memtable's
+ * key deltas' growth (`deltas`: each delta's growth plus the largest replaced half of any of
+ * them, as `deltaCharge`), which its charge prices after the append, beside the settled chunks:
+ * `#putEntries` puts a step's keys once its rows are in.
  */
 function openingParts(
   t: StepTable,
   input: readonly Vector[],
   plan: RowPlan,
-): { readonly bytes: number; readonly chunks: number } {
+): {
+  readonly bytes: number;
+  readonly chunks: number;
+  readonly settled: number;
+  readonly deltas: number;
+} {
   const columns = t.def.columns;
   const live = t.live();
   // Replay: the rows the live memtable's partial last chunk takes reach no new chunk's arena
@@ -326,15 +336,21 @@ function openingParts(
       settled += fixed + kept;
     } else chunkSet += fixed + arena;
   }
-  // A new memtable's key deltas start empty: their growth for the rows it may take.
-  let freshDeltas = 0;
+  // Replay fills each delta while the preceding deltas are at their final sizes.
+  let freshDeltas = 0,
+    freshPeak = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
     if (!t.invalid(index.id)) {
       const added = deltaKeys(t, input, plan, index.columnIds);
-      freshDeltas += freshDeltaAppendBytes(added.keys, added.entries, added.keyBytes);
+      freshDeltas += freshDeltaAppendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
+      if (t.replay === true) {
+        freshPeak = Math.max(freshPeak, freshDeltas);
+        freshDeltas -= OVERLAP.overlap;
+      }
     }
   }
+  if (t.replay === true) freshDeltas = freshPeak;
   const memtable = (limit: number) =>
     t.def.indexes.length * freshDeltaBytes(t) +
     freshDeltas +
@@ -342,6 +358,8 @@ function openingParts(
     2 * 8 * varlen * Math.ceil(limit / MEMORY_CHUNK_ROWS);
   let bytes = 0,
     chunks = 0,
+    filled = 0,
+    deltas = 0,
     rest = plan.count;
   if (takesRows(t, live, plan.count) && rest > 0) {
     const take = Math.min(rest, live.capacity);
@@ -350,7 +368,10 @@ function openingParts(
       existing = live.chunks[0]?.length ?? 0;
     const opened = Math.max(0, last - Math.max(first, existing) + 1);
     bytes += chunkSet * opened;
-    if (t.replay === true) chunks += chunkSet * opened;
+    if (t.replay === true) {
+      chunks += chunkSet * opened;
+      filled += settled * opened;
+    }
     // Rows that fill the live memtable's partial last chunk may allocate its lazy arrays there
     // (a first NULL's bitmap, a widening), as `stepCharge` prices a step that stays in it (#70
     // round 16 review, P2: 32 columns' first bitmaps were left out when the step crossed into a
@@ -374,10 +395,14 @@ function openingParts(
   if (rest > 0) {
     const opened = Math.ceil(rest / MEMORY_CHUNK_ROWS);
     bytes += memtable(t.memtableRows ?? live?.limit ?? MEMORY_CHUNK_ROWS) + chunkSet * opened;
-    if (t.replay === true) chunks += chunkSet * opened;
+    if (t.replay === true) {
+      chunks += chunkSet * opened;
+      filled += settled * opened;
+      deltas = freshDeltas;
+    }
   }
   // A new chunk may widen as its rows arrive: one widened array beside the step's chunks at most.
-  return { bytes: bytes > 0 ? bytes + widen : bytes, chunks };
+  return { bytes: bytes > 0 ? bytes + widen : bytes, chunks, settled: filled, deltas };
 }
 
 /**
@@ -411,7 +436,12 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
       }
     }
     lazy += widen;
-    return growth(t, columns, plan) + lazy + deltaGrowth(t, columns, plan);
+    if (t.replay !== true) return growth(t, columns, plan) + lazy + deltaGrowth(t, columns, plan);
+    // Replay appends a step's rows, then puts their keys (`#putEntries`): the arenas' replaced
+    // halves are gone before a key delta grows (`REPLAY_DUP_TEXT_INDEX_SLACK`: a text index's
+    // 8 MiB key arena resize was summed with the text arena's).
+    const grown = arenaGrowth(t, columns, plan);
+    return lazy + Math.max(grown.peak, grown.final + deltaCharge(t, columns, plan, true));
   }
   const open = openingParts(t, columns, plan);
   const grown = arenaGrowth(t, columns, plan);
@@ -422,12 +452,19 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
     // beside the new chunk at its peak (its arrays and arenas), whichever is larger. Not their
     // sum (#70 round 17 gate, P2 residual; round 18 gate: the new chunk's arrays too): the old
     // arenas' replaced halves are gone before a new chunk exists. A step with no new chunk
-    // (`open.chunks` 0) is charged the old arenas' peak, as before.
+    // (`open.chunks` 0) is charged the old arenas' peak, as before. Its keys are put after its
+    // rows (`REPLAY_DUP_TEXT_INDEX_SLACK`), so the key deltas' growth (the live memtable's, and a
+    // new one's, `open.deltas`) goes beside every chunk at its final size, not beside a replaced
+    // half.
     return (
       open.bytes -
-      open.chunks +
-      Math.max(grown.peak, grown.final + open.chunks) +
-      deltaGrowth(t, columns, plan)
+      open.chunks -
+      open.deltas +
+      Math.max(
+        grown.peak,
+        grown.final + open.chunks,
+        grown.final + open.settled + open.deltas + deltaCharge(t, columns, plan, true),
+      )
     );
   let fresh = 0;
   for (let c = 0; c < columns.length; c++) {
@@ -435,7 +472,11 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
     // Replay: a one-row step's one resize; several rows' arenas are charged in `opening`.
     fresh += t.replay === true ? (plan.count === 1 ? oneRowArenaBytes(data) : 0) : 2 * data;
   }
-  return open.bytes + Math.max(fresh, grown.peak) + deltaGrowth(t, columns, plan);
+  return (
+    open.bytes +
+    Math.max(fresh, grown.peak) +
+    (t.replay === true ? deltaCharge(t, columns, plan, true) : deltaGrowth(t, columns, plan))
+  );
 }
 
 /** Whether `liveMemtable` keeps `live` for the step and every row lands in its last chunk,
@@ -540,9 +581,28 @@ export function keyValueBytes(type: PhysicalType): number {
   }
 }
 
-/** The live memtable's key deltas' growth for the step (`KeyDelta.appendBytes`); a new
- * memtable's deltas are in `#opening`. */
+/** The live memtable's key deltas' growth for the step (`KeyDelta.appendBytes`), each delta at
+ * its own peak; a new memtable's deltas are in `#opening`. */
 export function deltaGrowth(t: StepTable, columns: readonly Vector[], plan: RowPlan): number {
+  return deltaCharge(t, columns, plan, false);
+}
+
+/** `appendBytes`' replaced half, for `deltaCharge` and `openingParts` (one at a time). */
+const OVERLAP: DeltaOverlap = { overlap: 0 };
+
+/**
+ * `deltaGrowth`, or with `sequential`, replay's: `#putEntries` puts a step's keys one index after
+ * another, so each delta reaches its peak beside the preceding deltas' final growth. No later
+ * delta has grown at that point. Maximize over these prefixes, not over the replaced halves alone
+ * (`REPLAY_DUP_TEXT_INDEX_SLACK`: two indexes over one text column of 8 KiB values were charged
+ * two replaced 8 MiB halves).
+ */
+function deltaCharge(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  sequential: boolean,
+): number {
   const live = t.live();
   const usable =
     live !== undefined &&
@@ -550,23 +610,36 @@ export function deltaGrowth(t: StepTable, columns: readonly Vector[], plan: RowP
   // Replay sizes its leaves with its other entry bytes (`replayEntryBytes`); a fresh memtable's
   // delta arrays are its opening's.
   if (!usable && t.replay === true) return 0;
-  let bytes = 0;
+  let bytes = 0,
+    peak = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
     const delta = usable ? live.deltas.get(index.id) : undefined;
     // A bound (and a live insert) counts every row a new key: no distinct-key pass, no object.
     if (t.replay === true && t.bound === true) {
-      if (delta !== undefined)
+      if (delta !== undefined) {
         bytes += delta.appendBytes(
           plan.count,
           plan.count,
           keyBytes(t, columns, plan, index.columnIds),
+          OVERLAP,
         );
+        if (sequential) {
+          peak = Math.max(peak, bytes);
+          bytes -= OVERLAP.overlap;
+        }
+      }
       continue;
     }
     const added = deltaKeys(t, columns, plan, index.columnIds);
-    if (delta !== undefined) bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes);
+    if (delta !== undefined) {
+      bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
+      if (sequential) {
+        peak = Math.max(peak, bytes);
+        bytes -= OVERLAP.overlap;
+      }
+    }
     // A live step's ordered-entry growth, as its order now stands, or from none for a memtable
     // the step opens (#70 round 10 review: a sparse index's slab was allocated outside any
     // admission, refused where main's smaller leaf still fitted).
@@ -574,7 +647,7 @@ export function deltaGrowth(t: StepTable, columns: readonly Vector[], plan: RowP
       bytes +=
         delta === undefined ? freshOrderBytes(added.entries) : delta.orderBytes(added.entries);
   }
-  return bytes;
+  return sequential ? peak : bytes;
 }
 
 /**
@@ -901,16 +974,23 @@ export function liveStepBound(
     }
   }
   // `intoLiveChunks` implies `takesRows` (the live memtable takes the step), so `growth`,
-  // `deltaGrowth` and `replayEntryBytes` all size by `live`.
-  let bytes = lazy + widen + growth(t, columns, plan);
+  // `deltaCharge` and `replayEntryBytes` all size by `live`.
+  let bytes = lazy + widen;
+  // `stepCharge`'s keys: each delta peaks beside the deltas filled before it.
+  let deltas = 0,
+    peak = 0;
   let batch = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
     const keys = keyBytes(t, columns, plan, index.columnIds);
     const delta = live.deltas.get(index.id);
-    // `deltaGrowth`'s bound: every row a new key.
-    if (delta !== undefined) bytes += delta.appendBytes(plan.count, plan.count, keys);
+    // `deltaCharge`'s bound: every row a new key.
+    if (delta !== undefined) {
+      deltas += delta.appendBytes(plan.count, plan.count, keys, OVERLAP);
+      peak = Math.max(peak, deltas);
+      deltas -= OVERLAP.overlap;
+    }
     // `replayEntryBytes`: the key batch and the ordered-entry leaves.
     batch = Math.max(
       batch,
@@ -918,6 +998,8 @@ export function liveStepBound(
     );
     bytes += leafBytes(plan.count, delta?.entryCount ?? 0);
   }
+  const grown = arenaGrowth(t, columns, plan);
+  bytes += Math.max(grown.peak, grown.final + peak);
   return bytes + KEY_BATCH_BYTES + batch + 4 * (plan.count + 1) + 64 + 8 * t.def.columns.length;
 }
 

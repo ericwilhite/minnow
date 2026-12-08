@@ -15055,6 +15055,28 @@ export const REPLAY_CROSSING_ARENA_REACH = [
   "a new chunk's INT arrays past 64 KiB beside a resize",
 ] as const;
 
+/** REPLAY_DUP_TEXT_INDEX_SLACK: a replayed step's keys put after its rows, one index after another
+ * (next/write/step-charge-coarse.test.ts). */
+export const REPLAY_STEP_KEYS_REACH = [
+  "into the live chunks",
+  "crosses into a new chunk",
+  "opens a new memtable",
+  "one index",
+  "two indexes",
+  "three indexes",
+  "two indexes over the text column into the live chunks",
+  "two indexes over the text column crossing into a new chunk",
+  "two indexes over the text column in a new memtable",
+  "an index on the INT column",
+  "NULL keys",
+  "two indexes over the text column",
+  "two key arenas resize",
+  "larger key arena first",
+  "larger key arena last",
+  "a key arena resize past 1 MiB",
+  "a text arena resize beside a key arena resize",
+] as const;
+
 /** #70 round 16: concurrent schedules of a replay against competing admissions, coarse against
  * precise (testing/replay-coarse-schedule.test.ts). */
 export const REPLAY_COARSE_SCHEDULE_REACH = [
