@@ -170,14 +170,17 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
         ...Object.fromEntries(names.map((name) => [name, 1])),
       })),
     );
-    // DROP COLUMN publishes the kept definition. Remove the unused suffix in one catalog
-    // change, then drop the last column through SQL, without rewriting the physical rows.
+    // Keep the last physical column at the third catalog position, so the final SQL DROP
+    // sees a remapped column while the row's original chunk references stay in place.
     const table = core.harness.path.catalog.tableByName("t");
     if (table === undefined) throw new Error("table t");
     expect(table.columns).toHaveLength(physical);
-    const { input, columns } = currentInput(table, table.columns.slice(0, 3));
+    const { input, columns } = currentInput(
+      table,
+      table.columns.filter((_, i) => i < 2 || i === physical - 1),
+    );
     await core.change({ kind: "alterTable", tableId: table.id, table: { ...input, columns } });
-    await core.execute("ALTER TABLE t DROP COLUMN x1");
+    await core.execute("ALTER TABLE t DROP COLUMN x1278");
     reader = core.harness.path.pin();
     const id = table.id;
     const budget = {
@@ -193,6 +196,11 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
       expect(view.segmentCount, "segments").toBeGreaterThan(1);
       const segment = view.segmentAt?.(0);
       expect(segment?.kind).toBe("memory");
+      if (view === views[0])
+        expect(segment, "the point's physical column count").toHaveProperty(
+          "memtable.chunks.length",
+          physical,
+        );
     }
     const view = { table: (index: number) => views[index], pages: pinned.pages } as never;
     const plan = { root: { op: "scan" }, clockSlot: null, parameters: [] } as never;
