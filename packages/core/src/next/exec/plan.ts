@@ -4668,7 +4668,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 const column = source.columns[index],
                   type = source.types[index];
                 if (column === undefined || type === undefined)
-                  throw new Error("Missing join key source column");
+                  throw new ExecutionError(
+                    "Missing join key source column",
+                    "MINNOW_RESULT_SIZING",
+                    "XX000",
+                  );
                 const row = yield* readValue(
                   boundSource(
                     runtime.sourceView(),

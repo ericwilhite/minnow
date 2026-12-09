@@ -348,6 +348,42 @@ export class QueryRuntime {
       ? this.#fallbackResultStep(inputs, largestInput)
       : Math.max(MAX_BLOB_BYTES, row);
   }
+  /**
+   * The atomic result lanes the reservation admits (`#reserveBound`): the window, and the
+   * progress lane beside it. A spooling modification's progress lane also covers one whole
+   * spooled row on its own (`ModifySpool` borrows each row's step from it), beyond whatever
+   * the window already holds. RETURNING, an upsert, rules and first-match UPDATE … FROM /
+   * DELETE … USING spool on the modification operator's own grant and lanes instead.
+   */
+  #resultLanes(
+    inputs: number,
+    largestInput: number,
+    slots: readonly number[],
+  ): { window: number; progress: number } {
+    const step = this.#resultStep(inputs, largestInput, slots);
+    const emittedRow = this.#tighterResultRow(inputs, largestInput, slots);
+    const window = Math.max(
+      this.#resultWindow(),
+      this.#resultOwnedMinimum
+        ? step + resultFrameMetadataBytes(this.plan.columns.length)
+        : emittedRow === null
+          ? 0
+          : Math.max(MAX_BLOB_BYTES, emittedRow),
+    );
+    const root = this.plan.root;
+    let rowStep = 0;
+    if (root.op === "modify" && this.#spools()) {
+      // A table column is bounded by its source read's value bound (every decoded cell); a
+      // source without one, or a column no rule sizes, adds the source/parameter envelope the
+      // lane had before. The bound is never dropped for the whole row.
+      const row = this.#modifyResultRow?.(slots, largestInput, (id) => {
+        const bound = this.#readBounds.get(id);
+        return bound === undefined ? null : sourceValueBytes(bound);
+      }) ?? { known: 0, unknown: true };
+      rowStep = wideRowStepBytes(row.known + (row.unknown ? step : 0), root.input.output.length);
+    }
+    return { window, progress: Math.max(0, step - window, rowStep) };
+  }
   #fallbackResultStep(inputs: number, largestInput: number): number {
     // Multiply the source/owned-value envelope, not the one-MiB blob floor.
     // Hundreds of tiny aliases need their actual frame minimum, not hundreds of blob loans.
@@ -886,18 +922,24 @@ export class QueryRuntime {
         this.#laneBytes(entry.rel, undefined, progress, slots, largestInput, entry.minimum) +
         (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0));
     }
+    let result = 0;
+    if (this.plan.root.op === "modify" && this.#spools()) {
+      // The spooled row's step sits beside the window, not inside it: count both lanes as the
+      // reservation admits them.
+      const lanes = this.#resultLanes(inputs, largestInput, slots);
+      result = lanes.window + lanes.progress;
+    } else if (entries.length > 0 || this.plan.root.op === "modify")
+      result = Math.max(
+        this.#resultWindow(),
+        this.#resultStep(inputs, largestInput, slots) +
+          (this.#resultOwnedMinimum ? resultFrameMetadataBytes(this.plan.columns.length) : 0),
+      );
     return (
       inputs +
       entries.reduce((sum, entry) => sum + entry.minimum, 0) +
       protectedBytes +
       this.#readBytes +
-      (entries.length === 0 && this.plan.root.op !== "modify"
-        ? 0
-        : Math.max(
-            this.#resultWindow(),
-            this.#resultStep(inputs, largestInput, slots) +
-              (this.#resultOwnedMinimum ? resultFrameMetadataBytes(this.plan.columns.length) : 0),
-          ))
+      result
     );
   }
 
@@ -1001,62 +1043,14 @@ export class QueryRuntime {
     this.#operatorProgress = new Map(
       entries.filter(({ rel }) => canBorrow(rel)).map(({ rel }) => [rel.id, progress(rel)]),
     );
-    const emittedRow = this.#tighterResultRow(
-      binding.logicalBytes ?? binding.bytes,
-      binding.largestSlot,
-      binding.slotBytes ?? [],
-    );
-    const window =
+    const { window, progress: resultProgress } =
       atomic && (entries.length > 0 || this.plan.root.op === "modify")
-        ? Math.max(
-            this.#resultWindow(),
-            this.#resultOwnedMinimum
-              ? this.#resultStep(
-                  binding.logicalBytes ?? binding.bytes,
-                  binding.largestSlot,
-                  binding.slotBytes,
-                ) + resultFrameMetadataBytes(this.plan.columns.length)
-              : emittedRow === null
-                ? 0
-                : Math.max(MAX_BLOB_BYTES, emittedRow),
+        ? this.#resultLanes(
+            binding.logicalBytes ?? binding.bytes,
+            binding.largestSlot,
+            binding.slotBytes ?? [],
           )
-        : 0;
-    // A modification's spool borrows each row's step from this lane, beyond whatever the
-    // result window already holds: the lane covers one whole row on its own. RETURNING, an upsert,
-    // rules and first-match UPDATE … FROM / DELETE … USING spool on the modification operator's
-    // own admitted grant and lanes (`modify#N`, exec/plan.ts), not on this lane.
-    const root = this.plan.root;
-    let modifyRowStep = 0;
-    if (root.op === "modify" && this.#spools()) {
-      const resultStep = this.#resultStep(
-        binding.logicalBytes ?? binding.bytes,
-        binding.largestSlot,
-        binding.slotBytes,
-      );
-      // A table column is bounded by its source read's value bound (every decoded cell); a
-      // source without one, or a column no rule sizes, adds the source/parameter envelope the
-      // lane had before. The bound is never dropped for the whole row.
-      const row = this.#modifyResultRow?.(binding.slotBytes ?? [], binding.largestSlot, (id) => {
-        const bound = this.#readBounds.get(id);
-        return bound === undefined ? null : sourceValueBytes(bound);
-      }) ?? { known: 0, unknown: true };
-      modifyRowStep = wideRowStepBytes(
-        row.known + (row.unknown ? resultStep : 0),
-        root.input.output.length,
-      );
-    }
-    const resultProgress =
-      atomic && (entries.length > 0 || this.plan.root.op === "modify")
-        ? Math.max(
-            0,
-            this.#resultStep(
-              binding.logicalBytes ?? binding.bytes,
-              binding.largestSlot,
-              binding.slotBytes,
-            ) - window,
-            modifyRowStep,
-          )
-        : 0;
+        : { window: 0, progress: 0 };
     const prefix = `query#${String(this.request.queryId)}`;
     const parts: Array<{ label: string; minimumBytes: number; spillable: boolean }> = [];
     const add = (label: string, minimumBytes: number, spillable = false) => {

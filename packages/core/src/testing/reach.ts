@@ -13022,9 +13022,13 @@ export const LATE_SORT_RESULT_REACH = [
   "top-n",
   "outer sort",
   "join repeat",
+  "late recipe",
 ] as const;
 
-/** A consumer over late Top-N served at one cap is served at every larger cap. */
+/**
+ * A consumer over late Top-N is served wherever its ordinary recipe is, and at every cap above
+ * one that serves it, with both the late recipe and its generic fallback run.
+ */
 export const LATE_SORT_CAP_REACH = [
   "in range",
   "out of range",
@@ -13032,8 +13036,12 @@ export const LATE_SORT_CAP_REACH = [
   "descending",
   "outer sort",
   "join repeat",
+  "insert outer sort",
+  "insert join repeat",
   "refused below",
   "served at every cap",
+  "late recipe",
+  "generic recipe",
 ] as const;
 
 /**
