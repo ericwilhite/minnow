@@ -513,9 +513,9 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
  * encoded a target at a time, and a key past the target alone is held alone, up to twice its size:
  * a foreign key's child key (no index limit) or a tuple with a NULL (encoded, then skipped; an
  * index limit counts no such tuple). So past the target the batch is sized from the step's largest
- * key at its row's bound (`largestKeyBytes`), not from all its keys as one. Its offsets grow to one
- * more than the step's rows, a new array beside the old, past the 65 they start with
- * (`KeyBatch.reserveOffsets`).
+ * key, at its encoded length for a row past the target (`largestKeyBytes`), not from all its keys
+ * as one. Its offsets grow to one more than the step's rows, a new array beside the old, past the
+ * 65 they start with (`KeyBatch.reserveOffsets`).
  */
 export function liveKeyBatchBytes(
   t: StepTable,
@@ -536,9 +536,16 @@ export function liveKeyBatchBytes(
   return keyWriterBytes(widest, largest) + (plan.count + 1 > 65 ? 4 * (plan.count + 1) : 0);
 }
 
-/** The live key bound (`keyBytes`) of the step's largest key over `columnIds`: 32 bytes a column
- * and twice its row's varlen bytes. A row's bound is at least its encoded key. Reads only the
- * varlen columns' offsets, one row at a time. */
+/**
+ * The step's largest key over `columnIds`, exact enough to size a key past the batch target: 32
+ * bytes a column (its header, a fixed-width value, a varlen value's two-byte terminator) and each
+ * varlen value as `KeyWriter.escaped` writes it, its bytes and one more for each 0x00. A row is
+ * first sized from its offsets at the live bound, twice its varlen bytes; only a row whose bound
+ * passes the target is read for its 0x00 bytes. A row not read is within the target whatever its
+ * bytes, where `keyWriterBytes` sizes the batch at the target anyway. Pricing a past-target key at
+ * the live bound instead doubled a text key's charge: one 8 MiB text value at the end of a tuple
+ * with a NULL was charged 33,550,400 B for 8,388,612 B held and refused at a 96 MiB cap.
+ */
 function largestKeyBytes(
   t: StepTable,
   columns: readonly Vector[],
@@ -551,7 +558,8 @@ function largestKeyBytes(
     if (layoutOf(vector.type) === "varlen") varlen.push(vector);
   }
   const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
-  let largest = 0;
+  const fixed = 32 * columnIds.length;
+  let largest = fixed;
   if (varlen.length > 0)
     for (let i = plan.from; i < plan.from + plan.count; i++) {
       const row = plan.rows === null ? i : (plan.rows[i] ?? 0);
@@ -562,9 +570,18 @@ function largestKeyBytes(
         const offsets = slot.flat.data.offsets;
         bytes += (offsets[slot.index + 1] ?? 0) - (offsets[slot.index] ?? 0);
       }
-      if (bytes > largest) largest = bytes;
+      if (fixed + 2 * bytes > BATCH_TARGET_BYTES)
+        for (const vector of varlen) {
+          sourceSlot(vector, row, slot);
+          if (slot.index < 0 || slot.flat.data.layout !== "varlen") continue;
+          const { bytes: data, offsets } = slot.flat.data;
+          const value = data.subarray(offsets[slot.index] ?? 0, offsets[slot.index + 1] ?? 0);
+          for (let at = value.indexOf(0); at >= 0; at = value.indexOf(0, at + 1)) bytes++;
+        }
+      else bytes *= 2;
+      if (fixed + bytes > largest) largest = fixed + bytes;
     }
-  return 32 * columnIds.length + 2 * largest;
+  return largest;
 }
 
 /** Whether `liveMemtable` keeps `live` for the step and every row lands in its last chunk,

@@ -20,6 +20,7 @@ import { expect, it } from "vitest";
 import { encodeKeyBatch, KeyBatch, KeyWriter } from "../keys/key-encoding.js";
 import { createReach, LIVE_KEY_BATCH_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { Governor } from "../memory/governor.js";
 import type { EnumType, PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
 import {
@@ -882,6 +883,92 @@ for (const route of ["a tuple with a NULL", "a foreign key's child key"] as cons
       await h.close();
     }
   }, 60_000);
+
+/**
+ * One 8 MiB text value past the batch target with no later column, through the engine at a 104 MiB
+ * cap: the last column of a tuple whose first is NULL, as an index's key (no index limit counts the
+ * tuple, so the row stores) or an enforced foreign key's child key (MATCH SIMPLE, so it is not
+ * checked). The writer holds the key once, 8,388,612 B. Priced at the live bound, twice its bytes,
+ * and then twice that for a later column's regrowth, the key was charged 33,550,400 B and the step
+ * 100,679,288 B: refused below 116 MiB. At its encoded length the step is charged 83,902,072 B and
+ * completes from 97 MiB (main, which charged the key nothing, from 79 MiB).
+ */
+for (const route of ["an index's key", "a foreign key's child key"] as const)
+  it(`completes one 8 MiB key past the batch target at a 104 MiB cap (${route})`, async () => {
+    const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
+    Object.defineProperty(h, "governor", { value: new Governor(104 << 20) });
+    let table = 0;
+    const path = await h.open();
+    const watch = watchSteps(() => path.state().tables.get(table)?.memtables.length ?? 0);
+    try {
+      const columns = [column("b", INT), column("a", TEXT)];
+      if (route === "an index's key") {
+        await autocommit(path, async (s) => {
+          table =
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput("t", columns, { primaryKey: null }),
+              })
+            ).id ?? 0;
+        });
+        const ids = need(path.catalog.table(table)).columns.map((c) => c.id);
+        await autocommit(path, async (s) => {
+          await s.changeCatalog({
+            kind: "createIndex",
+            index: { name: "ba", tableId: table, columnIds: ids, unique: false, role: "secondary" },
+          });
+        });
+      } else {
+        let parent = 0;
+        await autocommit(path, async (s) => {
+          parent =
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput("parent", [column("b", INT, false), column("a", TEXT, false)], {
+                  primaryKey: [0, 1],
+                }),
+              })
+            ).id ?? 0;
+        });
+        await autocommit(path, async (s) => {
+          table =
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput("child", columns, {
+                  primaryKey: null,
+                  foreignKeys: [
+                    {
+                      name: "child_parent",
+                      columns: [0, 1],
+                      parentTableId: parent,
+                      parentIndexId: path.catalog.table(parent)?.primaryKey ?? 0,
+                      onDelete: "noAction",
+                      enforced: true,
+                    },
+                  ],
+                } as never),
+              })
+            ).id ?? 0;
+        });
+      }
+      const first = watch.steps.length;
+      await autocommit(path, (s) =>
+        s.table(table).insert(batch(ints([null]), texts(["x".repeat(8 << 20)])), null),
+      );
+      const steps = watch.steps.slice(first).filter((step) => step.start >= 0);
+      expect(steps.length).toBe(1);
+      for (const step of steps) {
+        expect(step.keys, "the key passed the batch target").toBeGreaterThan(BATCH_TARGET_BYTES);
+        expect(step.peak - step.floor, "the step allocates within its hold").toBeLessThanOrEqual(0);
+      }
+    } finally {
+      watch.stop();
+      await h.close();
+    }
+  }, 120_000);
 
 /**
  * A re-key (write/live-rekeys.ts `captureRekey`, while a change feed is open) encodes a deleted or

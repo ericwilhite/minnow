@@ -263,8 +263,11 @@ function bytesColumn(rows: number, length: number, zeros: number): FlatVector {
  * half a power of two (a bytea of 1 MiB − 32 zero bytes, escaped to twice its length, and an INT:
  * 4,190,092 B held, 3,141,632 B charged). Only a foreign key's child key or a tuple with a NULL
  * passes the target (an index limit counts neither): a bytea of 300,000 to 1,100,000 bytes, none to
- * all of them 0x00, then one to three INT or text columns, any of them NULL, as an index's key or
- * an enforced foreign key's child key, over one or two rows.
+ * all of them 0x00, with one to three INT or text columns after it or before it, any of them NULL,
+ * as an index's key or an enforced foreign key's child key, over one or two rows. And no more than
+ * twice its largest key and 32 B a column: the key is sized at its encoded length (each 0x00 two
+ * bytes), not at the live bound's twice its bytes, which charged one 8 MiB text value ending a
+ * tuple four times what it held (33,550,400 B for 8,388,612 B).
  */
 for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
   it(`charges a key past the batch target what it holds (seed ${String(seed)})`, () => {
@@ -279,18 +282,18 @@ for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
             maxLength: 3,
           }),
           foreignKey: fc.boolean(),
+          last: fc.boolean(),
         }),
-        ({ rows, length, zeros, rest, foreignKey }) => {
+        ({ rows, length, zeros, rest, foreignKey, last }) => {
           pastTarget.beginHistory();
-          const columns: Vector[] = [
-            bytesColumn(rows, length, zeros),
-            ...rest.map(({ text, isNull }) => {
-              const values = Array.from({ length: rows }, (_, k) => (isNull ? null : k));
-              return text
-                ? texts(values.map((v) => (v === null ? null : `t${String(v)}`)))
-                : ints(values);
-            }),
-          ];
+          const others = rest.map(({ text, isNull }) => {
+            const values = Array.from({ length: rows }, (_, k) => (isNull ? null : k));
+            return text
+              ? texts(values.map((v) => (v === null ? null : `t${String(v)}`)))
+              : ints(values);
+          });
+          const large = bytesColumn(rows, length, zeros);
+          const columns: Vector[] = last ? [...others, large] : [large, ...others];
           const ids = columns.map((_, c) => c);
           const step = {
             def: {
@@ -345,9 +348,15 @@ for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
           if (largest > BATCH_TARGET_BYTES) {
             pastTarget.reach("a key passes the batch target");
             if (grown > rows) pastTarget.reach("a later column regrows a key past the target");
-            if (rest.some((r) => r.isNull))
+            if (!last && rest.some((r) => r.isNull))
               pastTarget.reach("a NULL follows a key past the target");
             if (foreignKey) pastTarget.reach("a foreign key's child key passes the target");
+            if (zeros === 0) pastTarget.reach("a key past the target holds no 0x00 byte");
+            if (last) pastTarget.reach("a key past the target ends its tuple");
+            expect(
+              charged,
+              "a key past the target is charged at most twice its encoded length and 32 B a column",
+            ).toBeLessThanOrEqual(2 * largest + 32 * columns.length);
           }
           expect(
             peak - (4096 + 4 * 65),

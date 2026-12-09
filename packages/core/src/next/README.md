@@ -216,8 +216,9 @@ charges, which exact charges expose there. A live step is also charged the live 
 as its keys grow it from 4 KiB, at the widest of its indexes' and enforced foreign keys' key bounds,
 with its offsets (`liveKeyBatchBytes`). Past the batch target its keys are encoded a target at a
 time, so it is charged a full batch, or for one key past the target (a foreign key's child key or a
-tuple with a NULL, which no index limit counts), twice that key's bound: each later column regrows
-it beside the buffer it replaces. The writer goes back to 4 KiB once a step's keys are used
+tuple with a NULL, which no index limit counts), twice that key's encoded length (its varlen bytes
+with each 0x00 escaped, and 32 B a column): each later column regrows it beside the buffer it
+replaces. The writer goes back to 4 KiB once a step's keys are used
 (`#encode`), and after a re-key (`captureRekey`). While recovering, the commit account keeps only
 the log appender's header beside what it has allocated (the appender is built when recovery ends).
 `testing/replay-admission.test-support.ts` (run in eight files, `replay-admission-generated-1..8.test.ts`: each seed's drawn histories in two halves, then its corners, each seed's reach asserted over its three in `replay-admission-seed-1|2.reach.test.ts`; then the pinned examples) generates tails (multi-row, one large value, one
