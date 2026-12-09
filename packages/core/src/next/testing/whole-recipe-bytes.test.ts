@@ -23,6 +23,7 @@ import { expect, it } from "vitest";
 import type { Snapshot, TableReadOptions } from "../access/snapshot.js";
 import { PreparationGovernor } from "../exec/preparation.js";
 import { QueryRuntime } from "../exec/run.js";
+import { currentInput } from "../lower/ddl.js";
 import { Governor } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -169,10 +170,20 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
         ...Object.fromEntries(names.map((name) => [name, 1])),
       })),
     );
-    for (const name of names.slice(1)) await core.execute(`ALTER TABLE t DROP COLUMN ${name}`);
+    // Keep the last physical column at the third catalog position, then drop x0 through SQL:
+    // the final DROP sees a remapped column, and the priced catalog keeps x1278 at visible
+    // position 1 over physical 1,279, while the rows' chunk references stay in place.
+    const table = core.harness.path.catalog.tableByName("t");
+    if (table === undefined) throw new Error("table t");
+    expect(table.columns).toHaveLength(physical);
+    const { input, columns } = currentInput(
+      table,
+      table.columns.filter((_, i) => i < 2 || i === physical - 1),
+    );
+    await core.change({ kind: "alterTable", tableId: table.id, table: { ...input, columns } });
+    await core.execute("ALTER TABLE t DROP COLUMN x0");
     reader = core.harness.path.pin();
-    const id = reader.catalog.tableByName("t")?.id;
-    if (id === undefined) throw new Error("table t");
+    const id = table.id;
     const budget = {
       allocate: () => false,
       free: () => undefined,
@@ -184,44 +195,55 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
       if (view instanceof Promise) throw new Error("a resident view");
       expect(view.columns, "the catalog's columns").toHaveLength(2);
       expect(view.segmentCount, "segments").toBeGreaterThan(1);
-      const segment = view.segmentAt?.(0);
-      expect(segment?.kind).toBe("memory");
+      for (const at of [0, 1]) {
+        const segment = view.segmentAt?.(at);
+        expect(segment?.kind).toBe("memory");
+        if (view === views[0])
+          expect(segment, "the point's physical column count").toHaveProperty(
+            "memtable.chunks.length",
+            physical,
+          );
+      }
     }
     const view = { table: (index: number) => views[index], pages: pinned.pages } as never;
     const plan = { root: { op: "scan" }, clockSlot: null, parameters: [] } as never;
-    const kept: number[] = [];
-    let held = 0;
-    for (let round = 0; round < 4; round++) {
-      const governor = new Governor(128 << 20);
-      const preparation = new PreparationGovernor(governor);
-      const runtime = new QueryRuntime(
-        plan,
-        { governor, queryId: 1, parameters: [] } as never,
-        view,
-        new AbortController().signal,
-        null,
-        preparation,
-      );
-      const before = await heap();
-      for (let index = 0; index < points; index++) {
-        const installed = runtime.retainSourceRow(index, 0);
-        expect(installed instanceof Promise ? await installed : installed, "a point recipe").toBe(
-          true,
+    // A frozen memtable's row and the live memtable's row: both are older than the catalog.
+    for (const locator of [0, 65536]) {
+      const kept: number[] = [];
+      let held = 0;
+      for (let round = 0; round < 4; round++) {
+        const governor = new Governor(128 << 20);
+        const preparation = new PreparationGovernor(governor);
+        const runtime = new QueryRuntime(
+          plan,
+          { governor, queryId: 1, parameters: [] } as never,
+          view,
+          new AbortController().signal,
+          null,
+          preparation,
         );
+        const before = await heap();
+        for (let index = 0; index < points; index++) {
+          const installed = runtime.retainSourceRow(index, locator);
+          expect(installed instanceof Promise ? await installed : installed, "a point recipe").toBe(
+            true,
+          );
+        }
+        const during = await heap();
+        held = governor.usedBytes / points;
+        await runtime.close();
+        preparation.close();
+        expect(governor.usedBytes, "every recipe's charge returned").toBe(0);
+        kept.push((during - before) / points);
       }
-      const during = await heap();
-      held = governor.usedBytes / points;
-      await runtime.close();
-      preparation.close();
-      expect(governor.usedBytes, "every recipe's charge returned").toBe(0);
-      kept.push((during - before) / points);
+      kept.sort((a, b) => a - b);
+      const median = medianOf(kept);
+      const rounds = kept.map((k) => k.toFixed(0)).join(", ");
+      expect(
+        held,
+        `locator ${String(locator)} charged at least what one keeps (rounds ${rounds})`,
+      ).toBeGreaterThanOrEqual(median);
     }
-    kept.sort((a, b) => a - b);
-    const median = medianOf(kept);
-    const rounds = kept.map((k) => k.toFixed(0)).join(", ");
-    expect(held, `charged at least what one keeps (rounds ${rounds})`).toBeGreaterThanOrEqual(
-      median,
-    );
   } finally {
     reader?.release();
     await core.close();
