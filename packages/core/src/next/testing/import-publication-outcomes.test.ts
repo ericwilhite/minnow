@@ -431,7 +431,11 @@ for (const store of STORES)
     const g = target.g;
     const admit = g.admit.bind(g);
     g.admit = async (options: AdmitOptions) => {
-      if (options.label === "snapshot publication check") await abortAndSettle(stop, reason);
+      if (options.label === "snapshot publication check") {
+        // The outcome can be decided before startup tries to reopen the old database.
+        seen.capture = true;
+        await abortAndSettle(stop, reason);
+      }
       if (options.label === "native owner startup") {
         const [filler] = await g.admitGroup({
           label: "other",
@@ -442,7 +446,6 @@ for (const store of STORES)
         expect(filler.allocate(filler.held)).toBe(true);
         seen.filler = filler;
         seen.physical = new Uint8Array(filler.held).fill(1);
-        seen.capture = true;
       }
       return admit(options);
     };

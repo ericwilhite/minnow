@@ -8,13 +8,14 @@
  * read and again before attempting publication, so the deciding reads fit in what the import
  * itself holds, whatever else holds the rest of the cap.
  *
- * One root holds 65 tables: the snapshot's or the old database's. The publish's acknowledgement
- * is lost after a durable write and the caller cancels at that moment. The reopen then finds the
- * governor full and is refused, and the slots are read to decide the answer: published (53200).
+ * One root is too large for a prepaid frame: the snapshot's or the old database's. The publish's
+ * acknowledgement is lost after a durable write and the caller cancels at that moment. The reopen
+ * then finds the governor full and is refused, and the slots decide the answer: published (53200).
  */
 import { IDBFactory } from "fake-indexeddb";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { MemoryOpfs } from "../../testing/opfs-shim.js";
+import { ROOT_SLOT_OVERHEAD } from "../durable-format.js";
 import { Governor, type AdmitOptions, type Grant } from "../memory/governor.js";
 import { createLowerer } from "../lower/create.js";
 import { ProtocolClient } from "../owner/client.js";
@@ -23,8 +24,9 @@ import { OwnerServer } from "../owner/server.js";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
-import { decodeRootSlot } from "../storage/root-slot.js";
+import { SMALL_ROOT_BYTES } from "../storage/root-memory.js";
 import { SimLocks } from "../storage/sim-disk.js";
+import { autocommit } from "../write/test-support.js";
 import { backendFor, freshRows, openOwner, outcome, seedOld } from "./import-outcome-support.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
 
@@ -32,7 +34,7 @@ const M = 2 ** 20;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 const archives = new Map<string, Uint8Array>();
-/** A snapshot of `t`, with 64 more tables when `large`. */
+/** A snapshot of `t`, with wide native sequence horizons when `large`. */
 async function snapshot(large: boolean, row = 1): Promise<Uint8Array> {
   const key = `${String(large)}/${String(row)}`;
   const known = archives.get(key);
@@ -41,8 +43,25 @@ async function snapshot(large: boolean, row = 1): Promise<Uint8Array> {
   const client = await db.current.connect();
   await client.query("create table t(v integer)");
   await client.query("insert into t values($1)", [row]);
-  if (large)
-    for (let i = 0; i < 64; i++) await client.query(`create table more_${String(i)}(id int)`);
+  if (large) {
+    // Horizons enlarge the portable manifest without loading hundreds of additional tables.
+    const start = 1n << 24576n;
+    await autocommit(db.current.path.writePath, async (statement) => {
+      for (let i = 0; i < 9; i++)
+        await statement.changeCatalog({
+          kind: "createSequence",
+          sequence: {
+            name: `wide_${String(i)}`,
+            start,
+            increment: 1n,
+            min: 1n,
+            max: start + 10n,
+            cycle: false,
+            ownedBy: null,
+          },
+        });
+    });
+  }
   const archive = await client.exportSnapshot();
   archives.set(key, archive);
   await db.close();
@@ -82,8 +101,6 @@ for (const store of ["OPFS", "IndexedDB"] as const)
             });
       const reads: Read[] = [];
       const publicationChecks: Grant[] = [];
-      let oldSequence = -1;
-      let oldSlot: 0 | 1 = 0;
       // Changed inside callbacks the compiler cannot follow.
       const seen: {
         pressure: boolean;
@@ -131,22 +148,7 @@ for (const store of ["OPFS", "IndexedDB"] as const)
                   (sum, grant) => sum + grant.held,
                   0,
                 );
-                // The lost reply can be decided as soon as the new slot is read. In the old-large
-                // arm present the larger old slot first so the check has to fund that read too.
-                const raw = await read(
-                  seen.pressure && large === "the old database" && oldSlot === 1
-                    ? slot === 0
-                      ? 1
-                      : 0
-                    : slot,
-                );
-                if (seen.armed && !seen.published) {
-                  const sequence = decodeRootSlot(raw, true)?.sequence ?? -1;
-                  if (sequence > oldSequence) {
-                    oldSequence = sequence;
-                    oldSlot = slot;
-                  }
-                }
+                const raw = await read(slot);
                 const g = seen.governor;
                 if (seen.pressure && g !== undefined)
                   reads.push({
@@ -206,9 +208,19 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       const first = await open(64);
       await first.client.query("create table t(v integer)");
       await first.client.query("insert into t values(-1)");
-      // Import publishes the old database's larger root before the tested replacement starts.
-      if (large === "the old database") await first.client.importSnapshot(await snapshot(true, -1));
+      // Put the large old root in physical slot 0. The deciding scan reads that slot before
+      // it sees the new small root in slot 1 and can stop.
+      if (large === "the old database")
+        await first.client.importSnapshot(await snapshot(false, -1));
       await first.close();
+      if (large === "the old database") {
+        const second = await open(64);
+        try {
+          await second.client.importSnapshot(await snapshot(true, -1));
+        } finally {
+          await second.close();
+        }
+      }
 
       const target = await open(64);
       seen.governor = target.g;
@@ -259,8 +271,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       expect(reads.length, "a slot read under pressure").toBeGreaterThan(0);
       expect(
         Math.max(...reads.map((read) => read.bytes)),
-        "the larger slot was read",
-      ).toBeGreaterThan(1024);
+        "the deciding scan read a slot whose frame cannot use the prepaid small-root bank",
+      ).toBeGreaterThan(SMALL_ROOT_BYTES + ROOT_SLOT_OVERHEAD);
       // Free bytes or another holder's credit cannot pay for this read.
       for (const read of reads) {
         expect(read.bytes, JSON.stringify(read)).toBeLessThanOrEqual(read.publicationCredit);
