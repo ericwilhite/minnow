@@ -5,6 +5,7 @@ import {
   rowFieldSource,
 } from "./json-call-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
+import { writtenQualified } from "./identifier-sources.js";
 import { dateIsoString } from "../date-value.js";
 import { crossJoinPlan } from "../plan/model.js";
 import {
@@ -1007,15 +1008,15 @@ function normalizeBooleanPredicates(block: CompiledQuery): void {
 /** The column reference an `=` leaf tests, with the value it is compared against. */
 function orEqualityLeaf(
   expression: Expression,
-): { reference: string; value: Expression } | undefined {
+): { column: Expression & { kind: "column" }; value: Expression } | undefined {
   if (expression.kind !== "condition" || expression.operator !== "=") return undefined;
   // Only literals and placeholders become list members: they are side-effect free and stay
   // valid when the list binds later. Anything else keeps its own evaluation order.
   const isValue = (candidate: Expression): boolean =>
     candidate.kind === "literal" || candidate.kind === "parameter";
   const { left, right } = expression;
-  if (left.kind === "column" && isValue(right)) return { reference: left.reference, value: right };
-  if (right.kind === "column" && isValue(left)) return { reference: right.reference, value: left };
+  if (left.kind === "column" && isValue(right)) return { column: left, value: right };
+  if (right.kind === "column" && isValue(left)) return { column: right, value: left };
   return undefined;
 }
 
@@ -1026,23 +1027,28 @@ function orEqualityLeaf(
  */
 function sameColumnOrEqualities(
   expression: Expression,
-): { reference: string; values: Expression[] } | undefined {
+): { column: Expression & { kind: "column" }; values: Expression[] } | undefined {
   const values: Expression[] = [];
-  let reference: string | undefined;
+  let column: (Expression & { kind: "column" }) | undefined;
   const visit = (node: Expression): boolean => {
     if (node.kind === "logical" && node.operator === "or") {
       return visit(node.left) && visit(node.right);
     }
     const leaf = orEqualityLeaf(node);
     if (leaf === undefined) return false;
-    reference ??= leaf.reference;
-    if (leaf.reference !== reference) return false;
+    const first = (column ??= leaf.column);
+    // `"x.y"` and `x.y` spell one reference string but name different columns.
+    if (
+      leaf.column.reference !== first.reference ||
+      writtenQualified(leaf.column) !== writtenQualified(first)
+    )
+      return false;
     values.push(leaf.value);
     return true;
   };
   if (!visit(expression)) return undefined;
-  if (reference === undefined || values.length < 2) return undefined;
-  return { reference, values };
+  if (column === undefined || values.length < 2) return undefined;
+  return { column, values };
 }
 
 function coalesceOrEqualityLists(block: CompiledQuery): void {
@@ -1053,7 +1059,7 @@ function coalesceOrEqualityLists(block: CompiledQuery): void {
     const coalesced = sameColumnOrEqualities(predicate.left);
     if (coalesced === undefined) return predicate;
     return {
-      left: { kind: "column", reference: coalesced.reference },
+      left: coalesced.column,
       operator: "IN",
       right: { kind: "list", items: coalesced.values },
     } satisfies Predicate;

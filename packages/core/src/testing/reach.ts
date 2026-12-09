@@ -14946,6 +14946,55 @@ export const NEXT_NUL_LITERAL_REACH = [
  * one kind of fault was drawn and PostgreSQL refused with that fault's code; a context only when
  * its literal was accepted, so the stored text was parsed again.
  */
+/** `output-names-pglite.test.ts`: PostgreSQL's FigureColname under next/ (DEFAULT_OUTPUT_NAMES). */
+export const NEXT_OUTPUT_NAME_REACH = [
+  "a column's name",
+  "?column? for an operator or constant",
+  "?column? for a signed operand",
+  "a cast named by its type",
+  "a cast named by its operand",
+  "a CASE named case",
+  "a CASE named by its ELSE",
+  "a COLLATE named by its operand",
+  "a function's name",
+  "a scalar subquery's output name",
+  "a scalar subquery of * named by its column",
+  "a scalar subquery of * under DISTINCT ON",
+  "`?column?` read beside a scalar subquery of *",
+  "a typed literal's type name",
+  "a derived column read by its label",
+  "a CTE column read by its label",
+  "an old internal spelling refused 42703",
+  "in a view",
+  "in UPDATE or DELETE RETURNING",
+  "a signed column in RETURNING",
+  "default names repeated in RETURNING",
+  "a label repeating a default name in RETURNING",
+  "an unquoted mixed-case label in RETURNING",
+  // #132 review (Astra): a nested scalar takes the inner `*`'s name; a qualified `t.b` beside an
+  // output labelled `"t.b"`; an explicit column list over a `*`; a NATURAL join and a record's
+  // keys by the name a `*` gives; a table created without rows, with TRIM's direction words.
+  "a nested scalar subquery named by a *",
+  "a qualified name beside a dotted label",
+  "an explicit column name over a *",
+  "a natural join on a column a * names",
+  "a record key a * names",
+  "in CREATE TABLE AS",
+  "TRIM of a string spelling a direction",
+  // An output's label or position keying DISTINCT ON, including a label holding a dot.
+  "DISTINCT ON an output's label",
+  "DISTINCT ON an output's position",
+  "DISTINCT ON a dotted label",
+  // #132 review of ba3b22a8 (Astra): a dotted label read back as one name, and a `*`'s column
+  // carried through a `SELECT *` to a NATURAL join.
+  "an ordinal naming a dotted label",
+  "a column list over a dotted label beside its column",
+  "a function column aliased by a dotted label",
+  "an OR of equalities on a dotted label",
+  "a dotted label over DISTINCT and an aggregate",
+  "a natural join through SELECT * on a column a * names",
+] as const;
+
 export const NEXT_ESCAPE_STRING_REACH = [
   "octal bytes forming UTF-8, accepted",
   "hex bytes forming UTF-8, accepted",

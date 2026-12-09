@@ -6,7 +6,7 @@ import {
   type RewriteForm,
 } from "../../engine/json-call-sources.js";
 import { isDatePart } from "../../engine/date-part-sources.js";
-import { identifierSource } from "../../engine/identifier-sources.js";
+import { identifierSource, nameCount } from "../../engine/identifier-sources.js";
 /**
  * Front-end expressions (plan/model.ts `Expression`, `Predicate`) to typed IR scalar
  * expressions. Names resolve through a `Scope`; types follow PostgreSQL (lower/coerce.ts).
@@ -72,8 +72,13 @@ export type SubqueryRequest =
 /** How names (and, in a grouped block, whole expressions) resolve. */
 export interface Scope {
   columnParts?(parts: readonly string[]): Typed | undefined;
-  /** A column reference as the front end writes it (`a`, `t.a`), or undefined if unknown. */
-  column(reference: string): Typed | undefined;
+  /**
+   * A column reference as the front end writes it (`a`, `t.a`), or undefined if unknown.
+   * `twoNames`: true when written as two names (`t.b`), so it never reads a column whose own name
+   * is `t.b` (a quoted one-part label); false when marked as one name (`"t.b"`), so it is never
+   * split at its dot.
+   */
+  column(reference: string, twoNames?: boolean): Typed | undefined;
   /** FTS document expansion / snapshot-corpus registration, owned by lower/fts.ts. */
   fts?(expression: Extract<Expression, { kind: "fts" }>, scope: Scope): Typed;
   /** Presence of a whole row, distinct from an actual row whose fields are all NULL. */
@@ -957,7 +962,7 @@ export function lowerJsonValue(
       const value = scope.rowField?.(field.qualifier, field.ordinal);
       if (value !== undefined) return value;
     }
-    const value = scope.column(expression.reference);
+    const value = scope.column(expression.reference, nameCount(expression));
     if (value?.record) return value;
   }
 
@@ -1262,7 +1267,7 @@ export function lowerExpression(
         (field === undefined ? undefined : scope.rowField?.(field.qualifier, field.ordinal)) ??
         (source !== undefined && scope.columnParts !== undefined
           ? scope.columnParts(source.parts)
-          : scope.column(expression.reference));
+          : scope.column(expression.reference, nameCount(expression)));
       if (resolved?.record)
         throw unsupported("function", "composite value outside a JSON consumer");
       if (resolved !== undefined) return resolved;
