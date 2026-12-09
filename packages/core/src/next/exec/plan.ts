@@ -4859,10 +4859,17 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           continue;
         break;
       }
+      // The optional recipe must fit what admission can ever grant this statement
+      // (`servableNow`: the cap less lifetime holdings), not only the nominal cap. Above that
+      // it would be refused where the ordinary recipe is served.
       if (
         fallback !== null &&
         aggregatePlanners.size === 0 &&
-        runtime.minimumBytes(entries) > runtime.sizingBytes
+        runtime.minimumBytes(entries) >
+          Math.min(
+            runtime.sizingBytes,
+            runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ?? Infinity,
+          )
       ) {
         runtime.sourceBounds(new Map());
         runtime.readMinimum(0, 0);

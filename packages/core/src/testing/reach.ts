@@ -13024,6 +13024,18 @@ export const LATE_SORT_RESULT_REACH = [
   "join repeat",
 ] as const;
 
+/** A consumer over late Top-N served at one cap is served at every larger cap. */
+export const LATE_SORT_CAP_REACH = [
+  "in range",
+  "out of range",
+  "ascending",
+  "descending",
+  "outer sort",
+  "join repeat",
+  "refused below",
+  "served at every cap",
+] as const;
+
 /**
  * What still fails a flush fails the write path typed (next/testing/flush-failure-typed.test.ts):
  * an invariant wrapped, a store's own error kept, and the held rows replayed at reopen.

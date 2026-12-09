@@ -2,7 +2,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import { createReach, LATE_SORT_RESULT_REACH } from "../../testing/reach.js";
+import { createReach, LATE_SORT_CAP_REACH, LATE_SORT_RESULT_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ExecuteRequest, Execution, PreparedPlan } from "../exec/executor.js";
@@ -10,6 +10,7 @@ import type { Snapshot } from "../access/snapshot.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { createExecutor } from "../exec/create.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 
 const MiB = 1024 * 1024;
 function request(core: StorageCore, snapshot: Snapshot, governor: Governor): ExecuteRequest {
@@ -323,6 +324,98 @@ it.each(
     reach.assertReached();
   },
   60000,
+);
+
+/** Runs a consumer over a late Top-N on a fresh database at `cap`; checks the rows it serves. */
+async function consumerAtCap(
+  cap: number,
+  shape: { width: number; count: number; limit: number; inRange: boolean; descending: boolean },
+  consumer: "outer sort" | "join repeat",
+): Promise<"served" | "refused"> {
+  let outcome: "served" | "refused" = "refused";
+  await withTopNRows(
+    cap,
+    shape.width,
+    shape.count,
+    shape.inRange,
+    async (core, input) => {
+      const direction = shape.descending ? "DESC" : "ASC";
+      const sub = `(SELECT * FROM t ORDER BY f ${direction},id LIMIT ${String(shape.limit)}) s`;
+      const top = expectedTopN(input, shape.descending, shape.limit);
+      const [sql, expected] =
+        consumer === "outer sort"
+          ? [
+              `SELECT * FROM ${sub} ORDER BY c0,id`,
+              [...top].sort(
+                (a, b) =>
+                  (String(a.c0) < String(b.c0) ? -1 : String(a.c0) > String(b.c0) ? 1 : 0) ||
+                  Number(a.id) - Number(b.id),
+              ),
+            ]
+          : [
+              `SELECT s.id AS x,s.c0 AS p,s.c0 AS q FROM ${sub} JOIN t u ON s.id=u.id ORDER BY 1`,
+              top
+                .map((row) => ({ x: row.id, p: row.c0, q: row.c0 }))
+                .sort((a, b) => Number(a.x) - Number(b.x)),
+            ];
+      try {
+        expect(await query(core, sql)).toEqual(expected);
+        outcome = "served";
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
+      }
+    },
+    true,
+  );
+  return outcome;
+}
+
+it("serves an outer sort over late Top-N at a cap where its ordinary recipe fits", async () => {
+  // Late fetch needs about 82.0 MB here: under the nominal 80 MiB cap, above what admission
+  // can grant once the owner's lifetime holdings are counted. The ordinary recipe needs about
+  // 69.8 MB, so the statement is served, as it is at 72 and 96 MiB.
+  const shape = { width: 180, count: 136, limit: 7, inRange: true, descending: true };
+  for (const mib of [72, 80, 96])
+    expect(await consumerAtCap(mib * MiB, shape, "outer sort"), `${String(mib)} MiB`).toBe(
+      "served",
+    );
+});
+
+it.each(seedsFor("next-executor-late-sort-cap-monotone", [0xd10b, 0xd10c]))(
+  "serves a consumer over late Top-N at every cap above one that serves it (seed %i)",
+  async (seed) => {
+    const reach = createReach("late sort cap monotone", LATE_SORT_CAP_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 175, max: 185 }),
+        fc.integer({ min: 128, max: 144 }),
+        fc.integer({ min: 4, max: 12 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("outer sort" as const, "join repeat" as const),
+        async (width, count, limit, inRange, descending, consumer) => {
+          reach.beginHistory();
+          const shape = { width, count, limit, inRange, descending };
+          // Each cap starts from a fresh database: the same memory state at every cap.
+          const served: number[] = [];
+          for (let mib = 64; mib <= 128; mib += 8)
+            if ((await consumerAtCap(mib * MiB, shape, consumer)) === "served") served.push(mib);
+          expect(served.at(-1), "served at the largest cap").toBe(128);
+          const first = served[0] ?? 128;
+          expect(served, "served at every cap above the first that serves").toEqual(
+            Array.from({ length: (128 - first) / 8 + 1 }, (_, k) => first + 8 * k),
+          );
+          reach.reach(inRange ? "in range" : "out of range");
+          reach.reach(descending ? "descending" : "ascending");
+          reach.reach(consumer);
+          reach.reach(first > 64 ? "refused below" : "served at every cap");
+        },
+      ),
+      { seed, numRuns: 6, includeErrorInReport: true },
+    );
+    reach.assertReached();
+  },
+  180000,
 );
 
 it.each(seedsFor("next-executor-late-sort-small-cap", [0xd105, 0xd106]))(
