@@ -23,6 +23,7 @@ import { expect, it } from "vitest";
 import type { Snapshot, TableReadOptions } from "../access/snapshot.js";
 import { PreparationGovernor } from "../exec/preparation.js";
 import { QueryRuntime } from "../exec/run.js";
+import { currentInput } from "../lower/ddl.js";
 import { Governor } from "../memory/governor.js";
 import { StorageCore } from "./storage-core.js";
 
@@ -169,10 +170,16 @@ it("a point recipe is charged by the memtable's physical columns after catalog-o
         ...Object.fromEntries(names.map((name) => [name, 1])),
       })),
     );
-    for (const name of names.slice(1)) await core.execute(`ALTER TABLE t DROP COLUMN ${name}`);
+    // DROP COLUMN publishes the kept definition. Remove the unused suffix in one catalog
+    // change, then drop the last column through SQL, without rewriting the physical rows.
+    const table = core.harness.path.catalog.tableByName("t");
+    if (table === undefined) throw new Error("table t");
+    expect(table.columns).toHaveLength(physical);
+    const { input, columns } = currentInput(table, table.columns.slice(0, 3));
+    await core.change({ kind: "alterTable", tableId: table.id, table: { ...input, columns } });
+    await core.execute("ALTER TABLE t DROP COLUMN x1");
     reader = core.harness.path.pin();
-    const id = reader.catalog.tableByName("t")?.id;
-    if (id === undefined) throw new Error("table t");
+    const id = table.id;
     const budget = {
       allocate: () => false,
       free: () => undefined,
