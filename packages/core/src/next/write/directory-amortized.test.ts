@@ -187,15 +187,18 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
                   })
                 ).id ?? 0;
             });
-            const append = async () => {
-              const ids = Array.from({ length: width }, (_, k) => nextGroup * width + k);
+            const append = async (groups: number) => {
+              const ids = Array.from({ length: groups * width }, (_, k) => nextGroup * width + k);
               await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
               for (const id of ids) live.add(id);
-              nextGroup++;
+              nextGroup += groups;
               await path.quiesce();
             };
-            const bounded = async () => {
+            const bounded = async (expectedGroups: number) => {
               const table = need(path.state().root.tables.find((x) => x.tableId === t));
+              expect(table.groupCount, "published groups at the edit boundary").toBe(
+                expectedGroups,
+              );
               const lease = await h.space.read([table.groups], { budget: FREE });
               try {
                 const pages = decodeGroupIndex(need(lease.bytes[0]), FREE).value;
@@ -208,22 +211,22 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
                 lease.release();
               }
             };
-            // One full live group remains for the first delete admission; recycling flushes it too.
-            for (let group = 0; group < 2 * base - 1; group++) await append();
             for (let round = 0; round < rounds; round++) {
               const first = round === 0 ? base * width : nextGroup * width;
-              if (round > 0) for (let n = 0; n < base - 1 - round; n++) await append();
-              await bounded();
+              const groups = round === 0 ? 2 * base - 1 : base - 1 - round;
+              // Build the same groups leading up to this edit, then publish a singleton over the
+              // bulk flush. The last group is still live; recycling after the delete flushes it.
+              await append(groups - 2);
+              await append(1);
+              await append(1);
+              await bounded(nextGroup - 1);
               await autocommit(path, async (s) =>
                 s.table(t).delete(batch(locators([await locateKey(s, t, first)], t)), null),
               );
               live.delete(first);
               await path.recycleLog();
               await path.quiesce();
-              expect(need(path.state().root.tables.find((x) => x.tableId === t)).groupCount).toBe(
-                nextGroup,
-              );
-              await bounded();
+              await bounded(nextGroup);
               await h.space.audit();
               reach.reach("mixed mutations");
               reach.reach("bounded tail after mutation");
