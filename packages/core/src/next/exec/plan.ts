@@ -149,7 +149,7 @@ import {
   orderedSetMinimumBytes,
   OrderedSetOperator,
 } from "./agg/ordered-set.js";
-import { UnsupportedPlanError } from "./errors.js";
+import { ExecutionError, UnsupportedPlanError } from "./errors.js";
 import { FilterOperator, ProjectOperator, PageProjectOperator } from "./filter.js";
 import {
   HashJoin,
@@ -928,7 +928,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const jsonWorkspaces = new Map<number, number>();
   const jsonWidths = new WeakMap<QueryRuntime, number>();
 
-  const lateSortIds = new Set<number>();
+  // Late sort gives the logical scan's ID to its narrow key reader; the identity projection's
+  // fetch source keeps the logical column ordinals. Sizing walks the logical plan, so every
+  // source column it names resolves there.
+  const lateResultSources = new Map<number, number>();
+  const sourceOf = (logical: number) => lateResultSources.get(logical) ?? logical;
   const ids = new Set<number>();
   // A terminal names-only projection forwards export ownership while retaining profile counts.
   const exportOwners = new WeakMap<Operator, ResultSink>();
@@ -3258,7 +3262,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     }
   };
   function prepareLate(rel: Extract<Rel, { op: "sort" }>, shape: LateSortShape): Recipe {
-    lateSortIds.add(rel.id);
     const { project, scan, narrow, keys, locator } = shape;
     if (ids.has(project.id))
       throw new UnsupportedPlanError("a repeated relational operator id", { construct: "plan" });
@@ -3279,6 +3282,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       memoryScanBufferBytes(payload) +
       BATCH_ROWS * (80 + 8 * OBJECT_OVERHEAD_BYTES) +
       OBJECT_OVERHEAD_BYTES * (16 + 2 * payload.length);
+    // The identity projection keeps the logical scan's column ordinals. Its wide
+    // payload now belongs to the fetch source; the scan's ID reads only sort keys.
+    lateResultSources.set(scan.id, project.id);
     readSources.set(project.id, {
       id: project.id,
       tableId: scan.tableId,
@@ -3395,7 +3401,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   // Extra helper buffers must not turn a formerly admissible small-cap query into a refusal.
   // Both strategies are capability-checked at prepare; only their execution resources differ.
   const fallback =
-    lateSortIds.size === 0 && domainPlans === 0
+    lateResultSources.size === 0 && domainPlans === 0
       ? null
       : compileRecipe(plan, { ...options, lateSort: false, domainCountSum: false }, inputOnly);
   const resultLayout = outputCopyLayout(plan.root);
@@ -3439,7 +3445,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const counts = new Map<number, Map<number, number>>();
         projectedInputBytes(arm.exprs, arm.input, {
           parameter: () => 0,
-          source(source, index, coefficient) {
+          source(logical, index, coefficient) {
+            const source = sourceOf(logical);
             const columns = counts.get(source) ?? new Map<number, number>();
             columns.set(index, (columns.get(index) ?? 0) + coefficient);
             counts.set(source, columns);
@@ -3459,7 +3466,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           if (expr)
             expressionInputBytes(expr, arm.input, {
               parameter: () => 0,
-              source(source, index) {
+              source(logical, index) {
+                const source = sourceOf(logical);
                 const columns = joinKeySources.get(source) ?? new Set<number>();
                 columns.add(index);
                 joinKeySources.set(source, columns);
@@ -3488,7 +3496,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             const key = expr
               ? expressionInputBytes(expr, arm.input, {
                   ...base,
-                  source: (source, index) => joinKeyColumnBytes.get(source)?.get(index) ?? null,
+                  source: (source, index) =>
+                    joinKeyColumnBytes.get(sourceOf(source))?.get(index) ?? null,
                 })
               : null;
             if (key === null) return null;
@@ -3518,7 +3527,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       for (const expr of sort.exprs)
         expressionInputBytes(expr, sort.input, {
           parameter: () => 0,
-          source(source, column) {
+          source(logical, column) {
+            const source = sourceOf(logical);
             const columns = joinKeySources.get(source) ?? new Set<number>();
             columns.add(column);
             joinKeySources.set(source, columns);
@@ -3535,7 +3545,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       for (let c = 0; c < modification.input.output.length; c++)
         columnInputBytes(modification.input, c, {
           parameter: () => 0,
-          source(source, column) {
+          source(logical, column) {
+            const source = sourceOf(logical);
             const columns = joinKeySources.get(source) ?? new Set<number>();
             columns.add(column);
             joinKeySources.set(source, columns);
@@ -3550,7 +3561,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const sizes = {
           parameter: (slot: number) => slots[slot] ?? largest,
           source: (source: number, column: number) =>
-            joinKeyColumnBytes.get(source)?.get(column) ?? null,
+            joinKeyColumnBytes.get(sourceOf(source))?.get(column) ?? null,
         };
         const input: number[] = [];
         for (let c = 0; c < modification.input.output.length; c++) {
@@ -3573,7 +3584,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       runtime.modifyResultRow((slots, largest, source) => {
         const sizes = {
           parameter: (slot: number) => slots[slot] ?? largest,
-          source: (id: number) => source(id),
+          source: (id: number) => source(sourceOf(id)),
         };
         let known = 0,
           unknown = false;
@@ -3593,7 +3604,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       for (let column = 0; column < plan.columns.length; column++) {
         const width = columnInputBytes(plan.root, column, {
           parameter: (slot) => slots[slot] ?? largest,
-          source(source, column) {
+          source(logical, column) {
+            const source = sourceOf(logical);
             if (collect) {
               const columns = resultSources.get(source) ?? new Set<number>();
               columns.add(column);
@@ -3644,7 +3656,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           continue;
         columnInputBytes(planner.rel.input, key, {
           parameter: () => 0,
-          source(source, column) {
+          source(logical, column) {
+            const source = sourceOf(logical);
             const columns = jsonGroupSources.get(source) ?? new Set<number>();
             columns.add(column);
             jsonGroupSources.set(source, columns);
@@ -3657,7 +3670,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       for (const key of sort.keys)
         expressionInputBytes(key, sort.input, {
           parameter: () => 0,
-          source(source, column) {
+          source(logical, column) {
+            const source = sourceOf(logical);
             const columns = jsonGroupSources.get(source) ?? new Set<number>();
             columns.add(column);
             jsonGroupSources.set(source, columns);
@@ -3709,7 +3723,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         const widths = sort.exprs.map((expr) =>
           expressionInputBytes(expr, sort.input, {
             parameter: (slot) => slots[slot] ?? largest,
-            source: (source, column) => joinKeyColumnBytes.get(source)?.get(column) ?? null,
+            source: (source, column) =>
+              joinKeyColumnBytes.get(sourceOf(source))?.get(column) ?? null,
           }),
         );
         const merge = sortRowProgressBytes(sort.types, sort.keys, widths, sort.held);
@@ -3732,7 +3747,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const sizes = {
         parameter: (slot: number) => slots[slot] ?? largest,
         source: (source: number, column: number) =>
-          jsonGroupColumnBytes.get(source)?.get(column) ?? (bounds.get(source)?.progress ?? 0) / 4,
+          jsonGroupColumnBytes.get(sourceOf(source))?.get(column) ??
+          (bounds.get(sourceOf(source))?.progress ?? 0) / 4,
         saved(id: number, column: number) {
           const cut = phases.get(runtime)?.resume;
           return cut?.kind === "json" && cut.phase.emit && cut.rel === id
@@ -4035,7 +4051,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     const aggregateLayout = (rel: Extract<Rel, { op: "aggregate" }>) =>
       aggregateProgressLayout(
         rel,
-        (source, column) => boundedSourceRows.get(source)?.get(column) ?? null,
+        (source, column) => boundedSourceRows.get(sourceOf(source))?.get(column) ?? null,
       );
     const configureChoice = (id: number, strategy: AggregateStrategy) => {
       const planner = aggregatePlanners.get(id);
@@ -4601,7 +4617,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 boundedColumns = new Map();
                 for (const planner of aggregatePlanners.values())
                   if (active.has(planner.rel.id))
-                    aggregateProgressLayout(planner.rel, (id, column) => {
+                    aggregateProgressLayout(planner.rel, (logical, column) => {
+                      const id = sourceOf(logical);
                       const columns = boundedColumns?.get(id) ?? new Set<number>();
                       columns.add(column);
                       boundedColumns?.set(id, columns);
@@ -4710,7 +4727,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               const name = source.columns[column],
                 type = source.types[column];
               if (name === undefined || type === undefined)
-                throw new Error("Missing result column");
+                throw new ExecutionError("Missing result column", "MINNOW_RESULT_SIZING", "XX000");
               const row = yield* readValue(
                 boundSource(
                   runtime.sourceView(),
