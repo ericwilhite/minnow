@@ -1036,6 +1036,11 @@ export class KeyLookup {
     return this.batch.targetBytes;
   }
 
+  /** Segments recorded and neither taken nor forgotten (tests: none outlives its step). */
+  get pending(): number {
+    return this.#segments.length;
+  }
+
   /** Starts recording what pricing finds in `delta` for rows `from … to` of `vectors`. */
   begin(delta: KeyDelta, vectors: readonly Vector[], from: number, to: number): void {
     if (this.#segments.length === 0 || this.#segments.some((s) => s.delta === delta)) {

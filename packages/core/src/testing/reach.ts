@@ -14964,6 +14964,11 @@ export const REPLAY_ADMISSION_REACH = [
   // with duplicates and NULLs, and the row account allocating nothing outside a step.
   "duplicate index values",
   "identical index values",
+  // INDEX_BACKFILL_EXISTING_KEY_RECHARGE: an index tail whose backfill chunks after the first
+  // only repeat the keys it stored, and that with a key arena past 1 MiB (its doubling, priced
+  // for keys it already holds, was past the step law).
+  "backfill chunk repeating stored keys",
+  "backfill chunk repeating a stored key arena past 1 MiB",
   "wide rows index backfill",
   "staged commit tail",
   "composite narrow keys",

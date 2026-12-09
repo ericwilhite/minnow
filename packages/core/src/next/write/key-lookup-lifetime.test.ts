@@ -28,7 +28,18 @@ import type { Vector } from "../vector/vector.js";
 import { need } from "./bytes.js";
 import { KeyDelta } from "./key-hash.js";
 import { deltaKeys, KeyLookup, putKeys, type StepTable } from "./step-charge.js";
-import { texts } from "./test-support.js";
+import { REPLAY_ACTIVITY } from "./engine.js";
+import {
+  autocommit,
+  batch,
+  column,
+  Harness,
+  powerLossImage,
+  rules,
+  tableInput,
+  TEXT,
+  texts,
+} from "./test-support.js";
 
 const FREE = { allocate: () => true, free: () => undefined };
 
@@ -137,3 +148,155 @@ for (const stale of [true, false])
     expect(finds).toEqual([0, 0, 0]);
     lookup.close();
   });
+
+it("replay forgets each step's record when its puts end, past a rolled-back staging's row-id gap", async () => {
+  // One table, two text indexes over one column, 256-row memtables; 128 keys of 8,188 B, then a
+  // staged transaction rolled back (its row ids skipped), then the same keys in four commits.
+  // The first step past the gap is priced against the live memtable, whose deltas hold its keys,
+  // and put into a new one (`#replayInsertStep`, `#liveAt`): no put takes what pricing recorded.
+  const tune = { merges: { mode: "off" as const }, logRecycleBytes: 1 << 30 };
+  const h = new Harness("strict", "sim", 256, undefined, tune);
+  const path = await h.open();
+  let table = 0;
+  await autocommit(path, async (s) => {
+    const input = tableInput("items", [column("v", TEXT)], { primaryKey: null });
+    table = (await s.changeCatalog({ kind: "createTable", table: input })).id ?? 0;
+  });
+  const v = need(need(path.catalog.table(table)).columns[0]).id;
+  for (const name of ["a", "b"])
+    await autocommit(path, async (s) => {
+      await s.changeCatalog({
+        kind: "createIndex",
+        index: { name, tableId: table, columnIds: [v], unique: false, role: "secondary" },
+      });
+    });
+  const keys = Array.from({ length: 128 }, (_, k) => String(k).padEnd(8188, "x"));
+  await autocommit(path, (s) => s.table(table).insert(batch(texts(keys)), null));
+  const tx = await path.begin();
+  const staged = tx.statement({ rules });
+  for (let c = 0; c < 16; c++) {
+    const values = Array.from({ length: 64 }, (_, k) => `t${String(c * 64 + k)}`);
+    await staged.table(table).insert(batch(texts(values)), null);
+  }
+  await staged.end();
+  expect(path.maintenance.stages).toBeGreaterThan(0);
+  tx.rollback();
+  for (let c = 0; c < 4; c++)
+    await autocommit(path, (s) => s.table(table).insert(batch(texts(keys)), null));
+  const image = powerLossImage(h.disk);
+  await h.close();
+
+  // The held lookup, seen as pricing begins a record; what each step finds left in it as it
+  // begins, before it is priced; and the deltas pricing recorded that no put took.
+  let lookup: KeyLookup | null = null;
+  const begun = new Set<KeyDelta>();
+  const taken = new Set<KeyDelta>();
+  const left: number[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+  const { begin, take } = KeyLookup.prototype;
+  KeyLookup.prototype.begin = function (this: KeyLookup, ...args: Parameters<KeyLookup["begin"]>) {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- the engine's held lookup
+    lookup = this;
+    begun.add(args[0]);
+    begin.apply(this, args);
+  };
+  KeyLookup.prototype.take = function (this: KeyLookup, ...args: Parameters<KeyLookup["take"]>) {
+    const result = take.apply(this, args);
+    if (result !== null) taken.add(args[0]);
+    return result;
+  };
+  REPLAY_ACTIVITY.step = () => {
+    if (lookup !== null) left.push(lookup.pending);
+  };
+  const fork = new Harness("strict", "sim", 256, image, tune);
+  try {
+    await fork.open();
+  } finally {
+    KeyLookup.prototype.begin = begin;
+    KeyLookup.prototype.take = take;
+    REPLAY_ACTIVITY.step = null;
+  }
+  await fork.close();
+  // The gap step was reached: pricing recorded deltas no put took, and later steps began.
+  expect([...begun].filter((delta) => !taken.has(delta)).length).toBeGreaterThan(0);
+  expect(left.length).toBeGreaterThan(0);
+  expect(left).toEqual(left.map(() => 0));
+}, 300_000);
+
+it("replay forgets a backfill chunk's record when its put skips the index over its key limit", async () => {
+  // One table, one text column, no primary key; 1,500 rows of 150 keys of 13,100 characters in
+  // turn (a key arena near 2 MiB), but row 900 at 13,200, past a text tuple key's limit; then
+  // CREATE INDEX in the log. The writer builds it and invalidates it. Replay backfills it a
+  // segment at a time: the chunk holding row 900 is priced against the index's delta, whose keys
+  // it holds, and its put skips the index over the key limit (`#putEntries`), so no put takes
+  // what pricing recorded. Each pricing of this one delta must begin with nothing pending.
+  const tune = { merges: { mode: "off" as const }, logRecycleBytes: 1 << 30 };
+  const h = new Harness("strict", "sim", undefined, undefined, tune);
+  const path = await h.open();
+  let table = 0;
+  await autocommit(path, async (s) => {
+    const input = tableInput("items", [column("v", TEXT)], { primaryKey: null });
+    table = (await s.changeCatalog({ kind: "createTable", table: input })).id ?? 0;
+  });
+  const value = (k: number) => ("v" + String(k)).padEnd(k === 900 ? 13_200 : 13_100, "x");
+  for (let from = 0; from < 1500; from += 64)
+    await autocommit(path, (s) =>
+      s
+        .table(table)
+        .insert(
+          batch(
+            texts(
+              Array.from({ length: Math.min(64, 1500 - from) }, (_, k) => from + k).map((k) =>
+                value(k === 900 ? 900 : k % 150),
+              ),
+            ),
+          ),
+          null,
+        ),
+    );
+  const v = need(need(path.catalog.table(table)).columns[0]).id;
+  await autocommit(path, async (s) => {
+    await s.changeCatalog({
+      kind: "createIndex",
+      index: { name: "a", tableId: table, columnIds: [v], unique: false, role: "secondary" },
+    });
+  });
+  expect(need(path.catalog.table(table)).indexes[0]?.invalid, "the writer invalidated it").toBe(
+    true,
+  );
+  const image = powerLossImage(h.disk);
+  await h.close();
+
+  // What each pricing finds left as it begins, and how many records pricing made and puts took.
+  const left: number[] = [];
+  let recorded = 0,
+    took = 0;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- called with its receiver below
+  const { begin, take } = KeyLookup.prototype;
+  KeyLookup.prototype.begin = function (this: KeyLookup, ...args: Parameters<KeyLookup["begin"]>) {
+    left.push(this.pending);
+    recorded++;
+    begin.apply(this, args);
+  };
+  KeyLookup.prototype.take = function (this: KeyLookup, ...args: Parameters<KeyLookup["take"]>) {
+    const result = take.apply(this, args);
+    if (result !== null) took++;
+    return result;
+  };
+  const fork = new Harness("strict", "sim", undefined, image, tune);
+  let invalid: boolean | undefined;
+  try {
+    const reopened = await fork.open();
+    invalid = need(reopened.catalog.table(table)).indexes[0]?.invalid;
+  } finally {
+    KeyLookup.prototype.begin = begin;
+    KeyLookup.prototype.take = take;
+  }
+  await fork.close();
+  // Reached: the replayed index ends invalid, and a record pricing made was never taken, with a
+  // pricing after it.
+  expect(invalid, "replay invalidated it").toBe(true);
+  expect(took, "a record no put took").toBeLessThan(recorded);
+  expect(left.length).toBeGreaterThan(1);
+  expect(left).toEqual(left.map(() => 0));
+}, 300_000);
