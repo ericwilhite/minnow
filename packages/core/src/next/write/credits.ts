@@ -55,6 +55,9 @@ interface OwnWait {
   readonly wanted: number;
   readonly metadata: number;
   readonly nativeMinimum: boolean;
+  /** The bytes it asks the governor for, and whether it may use the progress reserve. */
+  readonly ask: number;
+  readonly includesProgress: boolean;
   /** Withdraws it from the governor's queue once the owner's own idle credit funds it. */
   readonly withdraw: AbortController;
   left: boolean;
@@ -874,6 +877,8 @@ export class WriteCredits {
         wanted,
         metadata,
         nativeMinimum,
+        ask: parts.reduce((sum, part) => sum + part.minimumBytes, 0),
+        includesProgress,
         withdraw: ownedController(),
         left: false,
       };
@@ -1051,7 +1056,8 @@ export class WriteCredits {
   /**
    * Credit of the owner's own gone idle while its own growth waits: the passes `#growTo` runs
    * before a wait move unused credit, so each queued growth it now funds is withdrawn and runs them
-   * again (OWN_CREDIT_HOLD_AND_WAIT). Checked on each transition that leaves commit or merge
+   * again (OWN_CREDIT_HOLD_AND_WAIT), and one it funds only with free memory gets what it lacks
+   * through the governor (`#surrender`). Checked on each transition that leaves commit or merge
    * credit idle: a free on either account (`#watchFrees`), a phase settling
    * (`notifyReclaimable`: a commit's window closing, its log drained, a commit or metadata step
    * ended), a commit's funding taken up (`prepareCommit`) and a merge step or its preparation
@@ -1068,10 +1074,40 @@ export class WriteCredits {
     queueMicrotask(() => {
       this.#ownRecheck = false;
       if (this.#closed) return;
-      for (const wait of [...this.#ownWaits])
-        if (!wait.left && this.#fundable(wait))
+      for (const wait of [...this.#ownWaits]) {
+        if (wait.left) continue;
+        if (this.#fundable(wait))
           wait.withdraw.abort(new Error("The owner's own idle credit funds this growth"));
+        else this.#surrender(wait);
+      }
     });
+  }
+
+  /**
+   * Short of funding a queued growth alone, the owner's idle commit and merge credit may fund it
+   * with free memory (OWN_CREDIT_WITH_FREE). The passes before a wait surrender dormant credit to
+   * the governor down to the floors (`releaseIdle`) for this, so credit gone idle since is
+   * surrendered too: only what the queued request needs beyond free memory, and only when that
+   * serves it. The request stays queued in the holder tier, which the governor serves before any
+   * statement, and the release's drain serves it. Otherwise nothing moves and the warm windows stay.
+   */
+  #surrender(wait: OwnWait): void {
+    const { capBytes, reserveBytes, usedBytes } = this.governor;
+    let short = wait.ask - (capBytes - (wait.includesProgress ? 0 : reserveBytes) - usedBytes);
+    if (short <= 0) return;
+    const { desired } = this.#desired(wait.grant, wait.wanted, wait.metadata, wait.nativeMinimum);
+    const spare = [
+      Math.max(0, this.commits.held - (desired[2] ?? 0)),
+      Math.max(0, this.merge.held - (desired[3] ?? 0)),
+    ];
+    if ((spare[0] ?? 0) + (spare[1] ?? 0) < short) return;
+    for (const [i, source] of [this.commits, this.merge].entries()) {
+      const bytes = Math.min(short, spare[i] ?? 0);
+      if (bytes === 0) continue;
+      short -= bytes;
+      source.release(bytes);
+    }
+    this.#changed?.();
   }
 
   /**

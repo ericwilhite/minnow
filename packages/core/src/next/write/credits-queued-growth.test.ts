@@ -256,8 +256,13 @@ interface OwnCreditCase {
   readonly leftKiB: number;
   /** What the growth asks beyond that. */
   readonly beyondKiB: number;
-  /** The credit gone idle covers the whole ask, or falls short of it. */
-  readonly enough: boolean;
+  /** The credit gone idle covers the whole ask (`own`), covers it with the free memory the other
+   * holder leaves, to the byte (`withFree`, OWN_CREDIT_WITH_FREE), or with it falls one byte short
+   * (`short`). */
+  readonly funding: "own" | "withFree" | "short";
+  /** `withFree`: the credit gone idle is half the free memory more than the growth lacks, or
+   * exactly what it lacks. Only what it lacks may leave the writer's account. */
+  readonly spare: boolean;
   /** The re-check runs first, or the governor serves the growth in the same turn. */
   readonly order: "recheck" | "served";
   /** A later admission queued behind the growth. */
@@ -281,7 +286,8 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
     idle: fc.constantFrom("commitFree", "mergeFree", "commitWindow", "mergeStep"),
     leftKiB: fc.integer({ min: 0, max: 512 }),
     beyondKiB: fc.integer({ min: 1, max: 2048 }),
-    enough: fc.boolean(),
+    funding: fc.constantFrom("own", "withFree", "short"),
+    spare: fc.boolean(),
     order: fc.constantFrom("recheck", "served"),
     later: fc.boolean(),
   });
@@ -309,9 +315,16 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
       credits.bindWorkingMinimum(() => (window ? { commits: 4 * MiB } : {}));
       const left = c.leftKiB * 1024;
       const ask = left + c.beyondKiB * 1024;
-      // What goes idle: all the growth asks, or short of what it asks beyond free memory.
-      const idle = c.enough ? ask : Math.max(1, ask - left - 1);
-      if (!c.enough) reach.reach("own credit short of the growth");
+      // What goes idle: all the growth asks; what it asks beyond free memory, or half the free
+      // memory more; or one byte short of that.
+      const idle =
+        c.funding === "own"
+          ? ask
+          : c.funding === "withFree"
+            ? ask - left + (c.spare ? Math.floor(left / 2) : 0)
+            : Math.max(1, ask - left - 1);
+      if (c.funding === "short") reach.reach("own credit short of the growth");
+      if (c.funding === "withFree") reach.reach("own credit and free memory fund it together");
       // Every account in use: no idle credit funds the growth before it waits.
       expect(credits.rows.allocate(credits.rows.held)).toBe(true);
       let step: Grant | null = null;
@@ -398,16 +411,30 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
         ).toBe(writerBefore + ask);
       } else {
         await turn();
-        if (c.enough) {
+        if (c.funding === "own") {
           expect(settled, `${label}: its own idle credit funds it`).toBe(true);
           expect(await grew, label).toBe("served");
           reach.reach("served by the re-check");
           expect(source.held, `${label}: moved from its own account`).toBe(sourceBefore - ask);
           expect(governor.usedBytes, `${label}: nothing new from the governor`).toBe(usedBefore);
+        } else if (c.funding === "withFree") {
+          // Its own idle credit and the free memory fund it, though the other holder never releases.
+          expect(settled, `${label}: its own idle credit and free memory fund it`).toBe(true);
+          expect(await grew, label).toBe("served");
+          reach.reach("served by the re-check");
+          expect(source.held, `${label}: only what free memory lacked left its account`).toBe(
+            sourceBefore - (ask - left),
+          );
+          expect(governor.usedBytes, `${label}: the free memory, no more`).toBe(usedBefore + left);
+          // Served first: a later admission never took the credit the growth waited for.
+          if (later !== null)
+            expect(await Promise.race([later, turn()]), `${label}: the later one waits`).toBe(
+              "pending",
+            );
         } else expect(settled, `${label}: short, it keeps waiting`).toBe(false);
         other.close();
         expect(await grew, label).toBe("served");
-        if (!c.enough) {
+        if (c.funding === "short") {
           reach.reach("served by the governor first");
           expect(source.held, `${label}: its own credit stayed`).toBe(sourceBefore);
         }

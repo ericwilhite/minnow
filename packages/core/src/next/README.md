@@ -5623,8 +5623,10 @@ Before any queued admission, growth nets all unused forecasts and surrenders dor
 floors; a warm window never pins credit while waiting. Credit of the writer's own that goes
 idle while its growth is queued (freed on the commit or merge account, a commit's window
 closing once its log drains, a merge step ending) is checked again: when it funds the queued
-growth, that growth leaves the queue and takes it, so it never waits beside the writer's own
-idle credit for memory another holder must release. Exactly one of the re-check and the
+growth, that growth leaves the queue and takes it; when it funds the growth only with free
+memory, the writer returns what the growth lacks to the governor, which serves the queued
+growth before any statement. Either way the growth never waits beside the writer's idle commit
+or merge credit for memory another holder must release. Exactly one of the re-check and the
 governor serves it. This also lets keyed FTS invalidations append without waiting for an
 unrelated held root publication.
 

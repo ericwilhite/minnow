@@ -14641,6 +14641,7 @@ export const OWN_CREDIT_WAIT_REACH = [
   "a commit window closed with no free",
   "a merge step ended with no free",
   "own credit short of the growth",
+  "own credit and free memory fund it together",
   "a later waiter queued behind it",
 ] as const;
 

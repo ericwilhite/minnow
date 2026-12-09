@@ -855,8 +855,10 @@ it("funds a relief flush's growth from the writer's own credit freed while it wa
 // window (`COMMIT_MINIMUM_BYTES`) is the writer's working floor and the growth waits beside it. Once
 // the append lands the window closes, and its credit, idle in the writer's commit account, funds the
 // growth. Without the re-check it waited for memory only the other holder's release gives, here
-// never: the governor's stall detector ended it and failed the write path.
-it("funds a flush's growth from a commit window that closes while it waits, beside a holder kept for good", async () => {
+// never: the governor's stall detector ended it and failed the write path. With more metadata than
+// the window frees, the window and the free memory the other holder leaves fund it together
+// (OWN_CREDIT_WITH_FREE): without the surrender it waited beside both, as before.
+async function flushBesideClosingWindow(metadata: number, freeKiB: number, alone: boolean) {
   Governor.stallAfterMs = 5_000;
   let flushing = false;
   // The first flush waits at its publish (`hold`, after its charge): the next one charges once it
@@ -866,7 +868,7 @@ it("funds a flush's growth from a commit window that closes while it waits, besi
   let resume: (() => void) | null = null;
   const harness = new Harness("strict", "memory", 2, undefined, {
     // Beyond what the writer holds idle beside its commit window, with the other holder in place.
-    flushMetadataBytes: () => (flushing ? 4 * MiB : 0),
+    flushMetadataBytes: () => (flushing ? metadata : 0),
     beforeFlushPublish: () => {
       const held = hold;
       hold = null;
@@ -939,7 +941,7 @@ it("funds a flush's growth from a commit window that closes while it waits, besi
     await statement.end();
     // Committed, not yet durable: its frames are in flight.
     const receipt = await tx.commit(null);
-    const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - 64 * 1024;
+    const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - freeKiB * 1024;
     other = governor.tryAdmit({ label: "another holder", minimumBytes: free, spillable: false });
     if (other === null) throw new Error("the other holder");
     const held = other;
@@ -950,6 +952,8 @@ it("funds a flush's growth from a commit window that closes while it waits, besi
     const commits = need(path.writerHoldings().grants[2]);
     expect(governor.queueLengths.holders, "the flush's growth waits").toBe(1);
     expect(commits.held - commits.allocated, "beside the commit's window").toBeGreaterThan(4 * MiB);
+    const lacks = metadata - need(path.writerHoldings().grants[1]).held;
+    expect(commits.held - commits.allocated >= lacks, "the window alone funds it").toBe(alone);
     landed = null;
     (land as (() => void) | null)?.();
     await receipt.durable;
@@ -980,6 +984,14 @@ it("funds a flush's growth from a commit window that closes while it waits, besi
     await harness.close();
     Governor.stallAfterMs = null;
   }
+}
+
+it("funds a flush's growth from a commit window that closes while it waits, beside a holder kept for good", async () => {
+  await flushBesideClosingWindow(4 * MiB, 64, true);
+}, 60_000);
+
+it("funds a flush's growth from a closing commit window and free memory together, beside a holder kept for good", async () => {
+  await flushBesideClosingWindow(10 * MiB, 3 * 1024, false);
 }, 60_000);
 
 /** The write path's typed memory refusal (53200 over SQL), or the governor's. */
