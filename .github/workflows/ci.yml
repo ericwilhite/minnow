@@ -91,9 +91,9 @@ jobs:
   # by its measured duration (scripts/test-shards.ts, weights in scripts/test-durations.json) so the
   # parts finish together; each part starts its longest files first. The maintenance workload has
   # a deadline, so vitest.config.ts runs it alone after the rest of whichever part holds it, as in
-  # a whole run. A part's wall time is bounded below by its longest file, about nine minutes under
-  # coverage on a hosted runner (spill/chaos-crash.test.ts). A campaign split across files keeps
-  # its files and its reach-union check in one part.
+  # a whole run. A part's wall time is bounded below by its longest file, about eighteen minutes
+  # under coverage on a hosted runner (next/testing/replay-admission-generated-3.test.ts). A
+  # campaign split across files keeps its files and its reach-union check in one part.
   unit:
     name: Unit tests with coverage (${{ matrix.part }})
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
@@ -395,8 +395,10 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     # The whole unit suite without coverage, balanced by measured file duration
-    # (scripts/test-shards.ts). Four shards neared the 80% bar (24:00 of 30:00): 23:56 in
-    # run 47457739667 and 23:52 in run 47452175888. Five took at most 18:37 in run 47466736486.
+    # (scripts/test-shards.ts). Hosted runners differ in speed, and a part's time follows its
+    # machine's: the slowest tenth take about 20% longer than the median. Five shards grew to
+    # 27:03 (run 48194307020), and 5/5 reached the limit at 30:17 on a slow runner in run
+    # 48204462752. Seven project to about 18 minutes each on a median runner.
     # Keep the engines-floor warning's 1260 s threshold and "30-minute" message in sync with this timeout.
     timeout-minutes: 30
     # The first part also runs the full `npm run build` on Node 22; the rest only build what the
@@ -408,12 +410,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: 1/5
+          - shard: 1/7
             build: true
-          - shard: 2/5
-          - shard: 3/5
-          - shard: 4/5
-          - shard: 5/5
+          - shard: 2/7
+          - shard: 3/7
+          - shard: 4/7
+          - shard: 5/7
+          - shard: 6/7
+          - shard: 7/7
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/install
