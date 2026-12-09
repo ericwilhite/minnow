@@ -10,6 +10,7 @@ import { PIN_HEADER_BYTES } from "../storage/root-pins.js";
 import { GroupDirectory } from "./groups.js";
 import { describe, expect, it } from "vitest";
 import { decodeGroupIndex, GROUPS_PER_PAGE, parseCharge } from "../format/manifest-codec.js";
+import { packLocator } from "../vector/locator.js";
 import { need } from "./bytes.js";
 import {
   autocommit,
@@ -112,8 +113,9 @@ describe("paged group directory", () => {
     expect(await firstPage(groups), "the append kept the full page").toEqual(full);
     expect(path.statistics(t)?.rowCount).toBe(rows);
     await harness.space.audit();
-    // A deletion in the first page's first group: that page is rewritten at the next flush.
-    await autocommit(path, (s) => s.table(t).delete(batch(locators([0], t)), null));
+    // A deletion in the first page's last group: that page is rewritten at the next flush.
+    const last = packLocator(GROUPS_PER_PAGE - 1, ROWS_PER_GROUP - 1);
+    await autocommit(path, (s) => s.table(t).delete(batch(locators([last], t)), null));
     await autocommit(path, (s) => s.table(t).insert(batch(ints([rows, rows + 1])), null));
     // Flush that group without switching logs: the previous root still protects its page,
     // and reopen must replay this last row.
@@ -130,10 +132,14 @@ describe("paged group directory", () => {
     console.info(
       `reopen with ${String(groups + 1)} groups: ${(performance.now() - started).toFixed(0)} ms, resident metadata ${String(path.residentMetadataBytes)} B`,
     );
+    // Row 8,200 must come back from the log, not from a group a close-time checkpoint wrote.
+    await firstPage(groups + 1);
     const view = path.pin();
     const ids = (await rowsOf(view, t)).map((row) => Number(row[0]));
     view.release();
-    expect(ids.sort((a, b) => a - b)).toEqual(Array.from({ length: rows + 2 }, (_, i) => i + 1));
+    expect(ids.sort((a, b) => a - b)).toEqual(
+      Array.from({ length: rows + 3 }, (_, i) => i).filter((id) => id !== pageRows - 1),
+    );
     await harness.space.audit();
     await harness.close();
   }, 300_000);
