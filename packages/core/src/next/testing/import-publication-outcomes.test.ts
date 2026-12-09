@@ -513,9 +513,10 @@ for (const store of STORES)
     wrapSessions(backend, (io, key) => {
       if (key === "readRootSlot")
         return async (slot: 0 | 1) => {
-          // A torn slot beside an intact current root (storage/contract.ts: permitted).
+          // The older slot is torn, and the publish tears it again (root-slot.ts: a torn write
+          // damages only the slot being written).
           const raw =
-            seen.armed && slot === (seen.published ? 1 - torn : torn)
+            seen.armed && slot === torn
               ? new Uint8Array(ROOT_SLOT_MAX_BYTES).fill(0x5a)
               : ((await io.readRootSlot?.(slot)) ?? null);
           if (seen.armed)
@@ -526,10 +527,9 @@ for (const store of STORES)
           return raw;
         };
       if (key === "publish" && seen.armed)
-        return async (root: Uint8Array) => {
-          await io.publish(root);
+        return () => {
           seen.published = true;
-          throw new Error("the publish reply was lost");
+          return Promise.reject(new Error("the publish tore its slot and its reply was lost"));
         };
       return undefined;
     });
@@ -565,10 +565,10 @@ for (const store of STORES)
     seen.unregister?.();
     seen.filler?.close();
     await target.close();
-    expect(await freshRows(backend, 64)).toEqual([[1]]);
+    expect(await freshRows(backend, 64)).toEqual([[-1]]);
     if (result === "ok") throw new Error("the reopen fit");
-    expect(result.sqlState).toBe("53200");
-    expect(result.message).toMatch(/published/);
+    expect(result.name).toBe("ImportNotPublishedError");
+    expect(result.sqlState).toBe("58030");
     // The baseline read and the deciding read, each slot.
     expect(reads.length).toBeGreaterThanOrEqual(4);
     expect(reads.filter((read) => read.raw === ROOT_SLOT_MAX_BYTES)).toHaveLength(2);
