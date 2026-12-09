@@ -8,8 +8,12 @@
  * is credited once. A job withdrawn leaves the owner's record before the drain its withdrawal
  * starts, as a served one does in the drain that serves it.
  */
+import fc from "fast-check";
 import { expect, it } from "vitest";
 import { Governor, type Grant, type WaitingHoldings } from "../memory/governor.js";
+import { createReach, OWN_CREDIT_WAIT_REACH } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
+import { need } from "./bytes.js";
 import { WriteCredits } from "./credits.js";
 
 const MiB = 1 << 20;
@@ -239,3 +243,197 @@ it("counts the writer's holdings finite while its other work runs, and decides a
     Governor.stallAfterMs = null;
   }
 });
+
+interface OwnCreditCase {
+  /**
+   * How the writer's own credit goes idle while the growth waits: freed on the commit or merge
+   * account, or with no free at all: the commit window closing (its working floor dropping, then
+   * `retireMetadataHeadroom`, as a commit's end and its log's drain run it) or the merge step
+   * ending (`releaseMerge`, its buffers freed on the step's own grant).
+   */
+  readonly idle: "commitFree" | "mergeFree" | "commitWindow" | "mergeStep";
+  /** Free memory the other holder leaves, below the growth's ask. */
+  readonly leftKiB: number;
+  /** What the growth asks beyond that. */
+  readonly beyondKiB: number;
+  /** The credit gone idle covers the whole ask, or falls short of it. */
+  readonly enough: boolean;
+  /** The re-check runs first, or the governor serves the growth in the same turn. */
+  readonly order: "recheck" | "served";
+  /** A later admission queued behind the growth. */
+  readonly later: boolean;
+}
+
+/**
+ * OWN_CREDIT_HOLD_AND_WAIT. Law: `WriteCredits.#growTo`'s contract, "retaining a warm window must
+ * never turn into hold-and-wait": the owner's own unused forecasts fund its growth before memory
+ * another holder must release. Its passes ran only before the wait, so credit of its own that went
+ * idle while the growth waited stayed beside it (a flush's metadata growth waited beside 10.9 MB of
+ * the writer's own idle commit and merge credit until another holder released, for good beside one
+ * that never did). Each transition that leaves commit or merge credit idle now withdraws each queued
+ * growth that credit funds, and the passes move it. Exactly one of the re-check and the governor
+ * serves it, whichever comes first, and every account balances after either: nothing leaked to the
+ * governor or counted twice.
+ */
+it("funds the writer's queued growth from its own credit gone idle while it waits, or the governor first, generated", async () => {
+  const reach = createReach("own credit wait", OWN_CREDIT_WAIT_REACH);
+  const arbitrary = fc.record<OwnCreditCase>({
+    idle: fc.constantFrom("commitFree", "mergeFree", "commitWindow", "mergeStep"),
+    leftKiB: fc.integer({ min: 0, max: 512 }),
+    beyondKiB: fc.integer({ min: 1, max: 2048 }),
+    enough: fc.boolean(),
+    order: fc.constantFrom("recheck", "served"),
+    later: fc.boolean(),
+  });
+  for (const seed of seedsFor("next-own-credit-wait", [0x3c01, 0x3c02]))
+    for (const c of fc.sample(arbitrary, { seed, numRuns: 64 })) {
+      reach.beginHistory();
+      const label = JSON.stringify({ seed, ...c });
+      const governor = new Governor(CAP);
+      // The commit account has no minimum (its credit grown, as a commit's window is), so the
+      // first pass may move it; the merge account keeps its minimum there, and only the second
+      // pass moves it.
+      const credits = await WriteCredits.open(governor, {
+        rows: MiB,
+        metadata: 0,
+        commits: 0,
+        merge: 4 * MiB,
+      });
+      const [window4] = await governor.admitGroup({
+        label: "commit window",
+        grants: [{ label: "commit window", minimumBytes: 4 * MiB, spillable: false }],
+      });
+      expect(governor.transferCredit(need(window4), credits.commits, 4 * MiB)).toBe(true);
+      need(window4).close();
+      let window = false;
+      credits.bindWorkingMinimum(() => (window ? { commits: 4 * MiB } : {}));
+      const left = c.leftKiB * 1024;
+      const ask = left + c.beyondKiB * 1024;
+      // What goes idle: all the growth asks, or short of what it asks beyond free memory.
+      const idle = c.enough ? ask : Math.max(1, ask - left - 1);
+      if (!c.enough) reach.reach("own credit short of the growth");
+      // Every account in use: no idle credit funds the growth before it waits.
+      expect(credits.rows.allocate(credits.rows.held)).toBe(true);
+      let step: Grant | null = null;
+      if (c.idle === "commitWindow") {
+        // The commit's window protects its unused credit while the commit runs.
+        window = true;
+        expect(credits.commits.allocate(4 * MiB - idle)).toBe(true);
+      } else expect(credits.commits.allocate(4 * MiB)).toBe(true);
+      if (c.idle === "mergeStep") {
+        step = await credits.acquireMerge("merge", idle);
+        expect(step.allocate(idle)).toBe(true);
+        expect(credits.merge.allocate(credits.merge.held)).toBe(true);
+      } else expect(credits.merge.allocate(4 * MiB)).toBe(true);
+      const other = await governor.admit({
+        label: "other holder",
+        minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes - left,
+        spillable: false,
+      });
+      const wanted = credits.metadata.held + ask;
+      const stop = new AbortController();
+      let settled = false;
+      const grew = credits.growTo(credits.metadata, wanted, stop.signal).then(
+        () => {
+          settled = true;
+          return "served";
+        },
+        (error: unknown) => {
+          settled = true;
+          return (error as Error).message;
+        },
+      );
+      expect(await Promise.race([grew, turn()]), `${label}: the growth waits`).toBe("pending");
+      // A later admission behind it, asking just past what is free: it must leave the queue once,
+      // served, after the growth whichever way the growth leaves.
+      let laterLeaves = 0;
+      let laterGrant: Grant | null = null;
+      const later = c.later
+        ? governor
+            .admitGroup({
+              label: "later",
+              grants: [{ label: "later", minimumBytes: left + 1, spillable: false }],
+              onLeave: () => {
+                laterLeaves++;
+              },
+            })
+            .then(([grant]) => {
+              laterGrant = grant ?? null;
+              return "served";
+            })
+        : null;
+      if (c.later) reach.reach("a later waiter queued behind it");
+      const source =
+        c.idle === "commitFree" || c.idle === "commitWindow" ? credits.commits : credits.merge;
+      if (c.idle === "commitFree") {
+        reach.reach("freed on the commit account");
+        credits.commits.free(idle);
+      } else if (c.idle === "mergeFree") {
+        reach.reach("freed on the merge account");
+        credits.merge.free(idle);
+      } else if (c.idle === "commitWindow") {
+        reach.reach("a commit window closed with no free");
+        window = false;
+        // As a commit's end and its log's drain do (engine.ts `#streamCommit`, the appender's
+        // settle callback).
+        credits.retireMetadataHeadroom(0);
+      } else {
+        reach.reach("a merge step ended with no free");
+        // Its buffers are the step's own grant's: the merge account sees no free.
+        need(step).free(idle);
+        credits.releaseMerge(need(step));
+      }
+      const sourceBefore = source.held;
+      const writerBefore = credits.grants().reduce((sum, grant) => sum + grant.held, 0);
+      const usedBefore = governor.usedBytes;
+      if (c.order === "served") {
+        // The governor serves it in this turn, before the re-check runs.
+        other.close();
+        expect(await grew, label).toBe("served");
+        reach.reach("served by the governor first");
+        expect(source.held, `${label}: its own credit stayed`).toBe(sourceBefore);
+        expect(
+          credits.grants().reduce((sum, grant) => sum + grant.held, 0),
+          `${label}: the writer holds what the governor gave`,
+        ).toBe(writerBefore + ask);
+      } else {
+        await turn();
+        if (c.enough) {
+          expect(settled, `${label}: its own idle credit funds it`).toBe(true);
+          expect(await grew, label).toBe("served");
+          reach.reach("served by the re-check");
+          expect(source.held, `${label}: moved from its own account`).toBe(sourceBefore - ask);
+          expect(governor.usedBytes, `${label}: nothing new from the governor`).toBe(usedBefore);
+        } else expect(settled, `${label}: short, it keeps waiting`).toBe(false);
+        other.close();
+        expect(await grew, label).toBe("served");
+        if (!c.enough) {
+          reach.reach("served by the governor first");
+          expect(source.held, `${label}: its own credit stayed`).toBe(sourceBefore);
+        }
+      }
+      expect(credits.metadata.held, label).toBeGreaterThanOrEqual(wanted);
+      if (later !== null) {
+        expect(await later, label).toBe("served");
+        expect(laterLeaves, `${label}: the later admission left the queue once`).toBe(1);
+      }
+      expect(governor.queueLengths, label).toEqual({
+        loans: 0,
+        reads: 0,
+        holders: 0,
+        session: 0,
+        admissions: 0,
+      });
+      // Every byte the governor counts is held by one live grant: none leaked, none twice.
+      const held =
+        credits.grants().reduce((sum, grant) => sum + grant.held, 0) +
+        ((laterGrant as Grant | null)?.held ?? 0);
+      expect(governor.usedBytes, `${label}: every account balances`).toBe(held);
+      (laterGrant as Grant | null)?.close();
+      for (const grant of [credits.rows, credits.commits, credits.merge])
+        grant.free(grant.allocated);
+      credits.close();
+      expect(governor.usedBytes, label).toBe(0);
+    }
+  reach.assertReached();
+}, 120_000);

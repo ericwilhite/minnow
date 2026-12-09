@@ -13,7 +13,7 @@ import { RETRY_GUARD_LIMIT, retryGuard } from "../memory/retry-guard.js";
 import { GrantClosedError, MemoryAdmissionError, waitOnly } from "../memory/governor.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { releaseIdle } from "./budget.js";
-import { ownedController, ownedOrNone, sharedSignal } from "../signals.js";
+import { linkSignals, ownedController, ownedOrNone, sharedSignal } from "../signals.js";
 
 /** Fixed bookkeeping for the one prepared native row step. */
 export const WRITE_ROW_STEP_BYTES = 256;
@@ -46,6 +46,18 @@ export interface OwnerMinimumWait {
   readonly kept?: () => readonly Grant[];
   /** Ends the wait when it aborts; an admission that fits at once is served all the same. */
   readonly waitSignal?: AbortSignal;
+}
+
+/** The owner's own growth waiting in the governor (`WriteCredits.#growTo`), until it leaves the
+ * queue: served, or withdrawn (`onLeave`). */
+interface OwnWait {
+  readonly grant: Grant;
+  readonly wanted: number;
+  readonly metadata: number;
+  readonly nativeMinimum: boolean;
+  /** Withdraws it from the governor's queue once the owner's own idle credit funds it. */
+  readonly withdraw: AbortController;
+  left: boolean;
 }
 
 export class WriteCredits {
@@ -328,7 +340,11 @@ export class WriteCredits {
     if (this.commits.held >= this.minimum.commits) {
       // The consumer has resumed. Encoding/append starts synchronously after
       // this return; its live allocations and the owner's working floor take over.
-      if (this.#commitFunding !== 0) this.#commitFunding = this.#commitMetadataFunding = 0;
+      if (this.#commitFunding !== 0) {
+        this.#commitFunding = this.#commitMetadataFunding = 0;
+        // The funded commit's floor is gone; its window protects it while the commit runs.
+        if (this.#ownWaits.size !== 0) this.#ownCreditFreed();
+      }
       return undefined;
     }
     return this.#growTo(
@@ -359,6 +375,23 @@ export class WriteCredits {
     this.commits = commits;
     this.merge = merge;
     this.#rowMinimum = minimum.rows;
+    // A free on the commit or merge account may leave the credit the owner's queued growth waits
+    // for idle in its own accounts (`#ownCreditFreed`). Watched only while such growth waits
+    // (`#watchFrees`): otherwise `free` is the grant's own, called directly. It is set as an own
+    // property here, so watching swaps its value and never changes the grant's shape.
+    for (const account of [commits, merge]) {
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- the method itself, re-installed
+      const free = account.free;
+      account.free = free;
+      this.#frees.push({
+        account,
+        free,
+        watched: (bytes: number) => {
+          free.call(account, bytes);
+          this.#ownCreditFreed();
+        },
+      });
+    }
     this.#abort = () => this.cancel(signal?.reason);
     ownedOrNone(signal)?.addEventListener("abort", this.#abort, { once: true });
     if (signal?.aborted) this.#abort();
@@ -551,6 +584,9 @@ export class WriteCredits {
   /** Phase settlement may expose idle credit without freeing a live buffer. Wake
    * already queued admissions so they can ask our cooperative reclaimer again. */
   notifyReclaimable(): void {
+    // A phase settled: credit the owner's own queued growth waits beside may be idle now, with no
+    // free (a commit window closing, its log drained; `#ownCreditFreed`).
+    if (this.#ownWaits.size !== 0) this.#ownCreditFreed();
     // A live loan can back allocations above an account's ordinary holdings.
     // Even release(0) is forbidden there: notify through a non-loan-backed
     // account without moving ownership. If every account is loan-backed, its
@@ -748,43 +784,12 @@ export class WriteCredits {
         guard.round(accounts.reduce((sum, account) => sum + account.held, 0));
       }
       this.#changed?.(true);
-      const working = this.#workingMinimum();
-      const floors = [
-        Math.max(this.#rowsKept, working.rows ?? 0),
-        Math.max(working.metadata ?? 0, this.#commitMetadataFunding, this.#mergeMetadataFunding),
-        this.#commitFloor(),
-        Math.max(this.#mergeFloor, working.merge ?? 0),
-      ];
-      const desired = accounts.map((account, i) =>
-        Math.max(account.allocated + account.loaned, floors[i] ?? 0),
-      );
-      // A native step's commit window (`#nativeReady`); its row step is already `#rowFloor`.
-      if (nativeMinimum) desired[2] = Math.max(desired[2] ?? 0, this.minimum.commits);
-      desired[target] = Math.max(desired[target] ?? 0, wanted);
-      desired[1] = Math.max(desired[1] ?? 0, metadata);
+      const { floors, desired } = this.#desired(grant, wanted, metadata, nativeMinimum);
       // First preserve warm WAL/merge windows when immediate credit can fund
       // this step. Before ANY wait, retry with every unused forecast available;
       // retaining a warm window must never turn into hold-and-wait.
       for (let pass = 0; pass < 2; pass++) {
-        for (let i = 0; i < accounts.length; i++) {
-          const targetAccount = accounts[i];
-          if (!targetAccount) continue;
-          for (const j of [0, 2, 3, 1]) {
-            const source = accounts[j];
-            if (!source || i === j) continue;
-            const missing = Math.max(0, (desired[i] ?? 0) - targetAccount.held);
-            if (missing === 0) break;
-            let retained = desired[j] ?? 0;
-            if (pass === 0 && j === 2) retained = Math.max(retained, this.minimum.commits);
-            if (pass === 0 && j === 3)
-              retained = Math.max(retained, this.minimum.merge - (this.#mergeActive?.held ?? 0));
-            const spare = Math.max(0, source.held - retained);
-            const moved = Math.min(missing, spare);
-            if (moved > 0 && !this.governor.transferCredit(source, targetAccount, moved))
-              throw new Error("Idle native phase credit was not transferred");
-            if (moved > 0 && source === this.metadata) this.#trimMetadataHeadroom();
-          }
-        }
+        this.#moveIdle(desired, pass, null);
         if (this.#grown(grant, wanted, metadata, nativeMinimum)) {
           this.#rememberFundedMetadata(grant, wanted, metadata, funding);
           return;
@@ -859,13 +864,36 @@ export class WriteCredits {
       const queued =
         holdings === undefined ? parts.reduce((sum, part) => sum + part.minimumBytes, 0) : 0;
       const item = { ask: queued, progress: includesProgress };
-      const leave = () => this.#queuedWork.delete(item);
+      // Withdrawn once the owner's own idle credit funds it (`#ownCreditFreed`): credit freed on
+      // its commit or merge account while it waits stayed idle there, and it waited beside it
+      // for memory only another holder's release gave (OWN_CREDIT_HOLD_AND_WAIT). It leaves the
+      // queue once, served or withdrawn: the first to happen marks it `left`, and the other does
+      // nothing (`onLeave` runs as the governor serves or withdraws it).
+      const own: OwnWait = {
+        grant,
+        wanted,
+        metadata,
+        nativeMinimum,
+        withdraw: ownedController(),
+        left: false,
+      };
+      const leave = () => {
+        this.#queuedWork.delete(item);
+        own.left = true;
+        if (this.#ownWaits.delete(own) && this.#ownWaits.size === 0) this.#watchFrees(false);
+      };
+      if (this.#ownWaits.size === 0) this.#watchFrees(true);
+      this.#ownWaits.add(own);
       if (queued > 0) {
         this.#queuedWork.add(item);
         this.#changed?.();
         for (const listener of [...this.#queuedListeners]) listener();
       }
       let credits: readonly Grant[];
+      const linked = linkSignals([
+        signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
+        own.withdraw.signal,
+      ]);
       try {
         credits = await this.governor.admitGroup({
           label: `complete grow ${grant.label}`,
@@ -881,8 +909,9 @@ export class WriteCredits {
           // signal costs Node a cleanup pass over every earlier one). The owner first: both
           // cancelled since the checks above, the join answers with the first aborted in argument
           // order, and the owner's reason is the one those checks give.
-          signal:
-            signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
+          // The owner's (and the statement's) linked with its withdrawal (`linkSignals`: the
+          // withdrawal's controller is made per wait).
+          signal: linked.signal,
           // The owner's own work holds its accounts while it waits and, once served and finished,
           // returns what they hold above the floors the owner keeps (`servableNow` credits each
           // account once across the owner's queued work). A statement's step keeps what it grows:
@@ -902,8 +931,13 @@ export class WriteCredits {
             : {}),
           onLeave: leave,
         });
+      } catch (error) {
+        // Withdrawn for its own idle credit: the passes above now move it.
+        if (own.withdraw.signal.aborted && error === own.withdraw.signal.reason) continue;
+        throw error;
       } finally {
         leave();
+        linked.release();
       }
       try {
         this.#check();
@@ -921,6 +955,123 @@ export class WriteCredits {
         for (const credit of credits) credit.close();
       }
     }
+  }
+
+  /** The floors each account keeps, and what each must hold for `grant` to reach `wanted` with
+   * `metadata` beside them (`#growTo`). */
+  #desired(
+    grant: Grant,
+    wanted: number,
+    metadata: number,
+    nativeMinimum: boolean,
+  ): { floors: number[]; desired: number[] } {
+    const accounts = [this.rows, this.metadata, this.commits, this.merge];
+    const target = accounts.indexOf(grant);
+    const working = this.#workingMinimum();
+    const floors = [
+      Math.max(this.#rowsKept, working.rows ?? 0),
+      Math.max(working.metadata ?? 0, this.#commitMetadataFunding, this.#mergeMetadataFunding),
+      this.#commitFloor(),
+      Math.max(this.#mergeFloor, working.merge ?? 0),
+    ];
+    const desired = accounts.map((account, i) =>
+      Math.max(account.allocated + account.loaned, floors[i] ?? 0),
+    );
+    // A native step's commit window (`#nativeReady`); its row step is already `#rowFloor`.
+    if (nativeMinimum) desired[2] = Math.max(desired[2] ?? 0, this.minimum.commits);
+    desired[target] = Math.max(desired[target] ?? 0, wanted);
+    desired[1] = Math.max(desired[1] ?? 0, metadata);
+    return { floors, desired };
+  }
+
+  /**
+   * One of `#growTo`'s passes before a wait: moves the owner's unused forecasts toward `desired`,
+   * the first pass keeping the warm commit and merge windows. With `held` (the accounts'
+   * holdings, updated in place) it only computes the moves (`#fundable`), else it transfers.
+   */
+  #moveIdle(desired: readonly number[], pass: number, held: number[] | null): void {
+    const accounts = [this.rows, this.metadata, this.commits, this.merge];
+    for (let i = 0; i < accounts.length; i++) {
+      const targetAccount = accounts[i];
+      if (!targetAccount) continue;
+      for (const j of [0, 2, 3, 1]) {
+        const source = accounts[j];
+        if (!source || i === j) continue;
+        const missing = Math.max(0, (desired[i] ?? 0) - (held?.[i] ?? targetAccount.held));
+        if (missing === 0) break;
+        let retained = desired[j] ?? 0;
+        if (pass === 0 && j === 2) retained = Math.max(retained, this.minimum.commits);
+        if (pass === 0 && j === 3)
+          retained = Math.max(retained, this.minimum.merge - (this.#mergeActive?.held ?? 0));
+        const spare = Math.max(0, (held?.[j] ?? source.held) - retained);
+        const moved = Math.min(missing, spare);
+        if (moved <= 0) continue;
+        if (held !== null) {
+          held[i] = (held[i] ?? 0) + moved;
+          held[j] = (held[j] ?? 0) - moved;
+          continue;
+        }
+        if (!this.governor.transferCredit(source, targetAccount, moved))
+          throw new Error("Idle native phase credit was not transferred");
+        if (source === this.metadata) this.#trimMetadataHeadroom();
+      }
+    }
+  }
+
+  /** Whether the owner's own idle credit funds a queued growth now: `#growTo`'s passes, computed
+   * only, reach its target. */
+  #fundable(wait: OwnWait): boolean {
+    const { grant, wanted, metadata, nativeMinimum } = wait;
+    const accounts = [this.rows, this.metadata, this.commits, this.merge];
+    const { desired } = this.#desired(grant, wanted, metadata, nativeMinimum);
+    const held = accounts.map((account) => account.held);
+    this.#moveIdle(desired, 0, held);
+    this.#moveIdle(desired, 1, held);
+    return (
+      (held[accounts.indexOf(grant)] ?? 0) >= wanted &&
+      (held[1] ?? 0) >= metadata &&
+      (!nativeMinimum ||
+        ((held[0] ?? 0) >= this.nativeRowFloorBytes && (held[2] ?? 0) >= this.minimum.commits))
+    );
+  }
+
+  /** The owner's own growth waiting in the governor (`#growTo`), until it leaves the queue. Credit
+   * of its own going idle then checks it (`#ownCreditFreed`). */
+  readonly #ownWaits = new Set<OwnWait>();
+  #ownRecheck = false;
+  /** The commit and merge accounts' `free`, and its watched form (`#watchFrees`). */
+  readonly #frees: Array<{ account: Grant; free: Grant["free"]; watched: Grant["free"] }> = [];
+
+  /** Installs the watched `free` on the commit and merge accounts while the owner's own growth
+   * waits, and the grant's own once none does. */
+  #watchFrees(on: boolean): void {
+    for (const { account, free, watched } of this.#frees) account.free = on ? watched : free;
+  }
+
+  /**
+   * Credit of the owner's own gone idle while its own growth waits: the passes `#growTo` runs
+   * before a wait move unused credit, so each queued growth it now funds is withdrawn and runs them
+   * again (OWN_CREDIT_HOLD_AND_WAIT). Checked on each transition that leaves commit or merge
+   * credit idle: a free on either account (`#watchFrees`), a phase settling
+   * (`notifyReclaimable`: a commit's window closing, its log drained, a commit or metadata step
+   * ended), a commit's funding taken up (`prepareCommit`) and a merge step or its preparation
+   * ending (`releaseMerge`, `acquireMerge`). Without it, a flush's
+   * metadata growth waited beside 10.9 MB of the writer's own idle commit and merge credit for
+   * memory only another holder's release gave, and beside a holder that kept it, for good
+   * (#growTo's contract: retaining a warm window must never turn into hold-and-wait). Checked
+   * after the caller's turn (a free may run inside the caller's own bookkeeping), once per turn
+   * however many frees; a growth the governor served meanwhile has left and is not checked.
+   */
+  #ownCreditFreed(): void {
+    if (this.#ownRecheck) return;
+    this.#ownRecheck = true;
+    queueMicrotask(() => {
+      this.#ownRecheck = false;
+      if (this.#closed) return;
+      for (const wait of [...this.#ownWaits])
+        if (!wait.left && this.#fundable(wait))
+          wait.withdraw.abort(new Error("The owner's own idle credit funds this growth"));
+    });
   }
 
   /**
@@ -1051,6 +1202,8 @@ export class WriteCredits {
       return await this.#takeMerge(label, bytes);
     } finally {
       this.#mergeFloor = 0;
+      // A preparation that ended without a merge step leaves its credit idle in the merge account.
+      if (this.#ownWaits.size !== 0) this.#ownCreditFreed();
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- #takeMerge installs the active grant across its await.
       if (this.#mergeActive === null) {
         this.#mergeMetadataFunding = 0;
@@ -1111,6 +1264,7 @@ export class WriteCredits {
     // A completed step cannot keep an oversized future forecast while another
     // complete execution waits. The next merge prepares its full step anew.
     releaseIdle(this.merge, this.minimum.merge);
+    if (this.#ownWaits.size !== 0) this.#ownCreditFreed();
     this.#changed?.();
   }
 
