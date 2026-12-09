@@ -214,11 +214,18 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
             for (let round = 0; round < rounds; round++) {
               const first = round === 0 ? base * width : nextGroup * width;
               const groups = round === 0 ? 2 * base - 1 : base - 1 - round;
-              // After the first delete, singleton carries must merge pages by stored groups
-              // even when the deletion reduced a page's live-row count.
-              if (round === 1) {
-                for (let i = 0; i < groups - 2; i++) await append(1);
-              } else await append(groups - 2);
+              if (round === 0) await append(groups - 2);
+              // Singletons either side of each multiple of `base`: the second flushes alone, and
+              // its carry merges pages holding earlier deletions by stored groups, not live rows.
+              // Check it at once, since the next batch would rewrite a wrong carry.
+              else
+                for (const end = nextGroup + groups - 2; nextGroup < end;) {
+                  const k = nextGroup % base;
+                  await append(
+                    k === 0 || k === base - 1 ? 1 : Math.min(end - nextGroup, base - 1 - k),
+                  );
+                  if (k === 0) await bounded(nextGroup - 1);
+                }
               // Leave the last group live until the log recycle after the delete.
               await append(1);
               await append(1);
