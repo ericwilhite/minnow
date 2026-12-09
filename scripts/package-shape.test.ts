@@ -330,7 +330,11 @@ describe("published core tarball", () => {
       // bytes (the head, +324 over main ea9ab8b6's 1,036,789), unpacked +1,001: the continuation
       // scan in escape-strings.js and query.js, and the quote-continuation.js leaf the text
       // classifiers share. Raise packed once by 400; unpacked/isolation limits stay.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_037_200);
+      // DEFAULT_OUTPUT_NAMES (PostgreSQL's names for unlabelled outputs under next/): 1,039,171
+      // packed bytes (+2,058 over main 3e38d59c's 1,037,113), unpacked +7,205: query.js (the
+      // parser's figures) and minted-names.js (the scalar-subquery-of-* alias). Raise packed once
+      // by 2,100; unpacked/isolation limits stay.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_040_200); // #132 review fixes, +1.26 KB raw / +0.49 KB gzip in query.js: 1,040,004 (second raise)
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");

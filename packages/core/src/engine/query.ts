@@ -1,5 +1,7 @@
 import {
   identifierSource,
+  rememberOneName,
+  writtenQualified,
   rememberIdentifierSource,
   copyIdentifierSource,
 } from "./identifier-sources.js";
@@ -103,7 +105,15 @@ import type {
   WindowSpec,
 } from "../plan/model.js";
 import { DUAL_TABLE, crossJoinPlan } from "../plan/model.js";
-import { isMinted, mint, NUL, numbered, qualifiedOutput, setNativeNames } from "./minted-names.js";
+import {
+  isMinted,
+  mint,
+  NUL,
+  numbered,
+  qualifiedOutput,
+  setNativeNames,
+  STAR_SUBQUERY_OUTPUT,
+} from "./minted-names.js";
 export type {
   AggregateName,
   BinaryOperator,
@@ -3167,7 +3177,10 @@ function cloneTreeValue(value: unknown): unknown {
   }
   copyJsonCall(value, copy);
   copyIdentifierSource(value, copy);
-  if (recordDeclaredTypes) copyCatalogDeclarations(value, copy);
+  if (recordDeclaredTypes) {
+    copyCatalogDeclarations(value, copy);
+    copyStarSubqueryName(value, copy);
+  }
   copyDatePart(value, copy);
   copyFrameOffset(value, copy);
   mapWindowInputs(value, copy, (expression) => cloneTreeValue(expression) as Expression);
@@ -6000,6 +6013,8 @@ export function expandRowReferences(
       const columns = sourceColumns(source);
       if (recordDeclaredTypes && columns.some((name) => name === "*" || name.endsWith(".*")))
         return undefined;
+      // Its record keys are its columns' names: a `*` not bound yet names one later.
+      if (recordDeclaredTypes && hasUnboundStarName(source)) return undefined;
       if (columns.length === 0 || columns.some((name) => isMinted(name))) return undefined;
       const call: Expression = {
         kind: "call",
@@ -6150,7 +6165,7 @@ export function extendGroupByWithKeyDependents(
           return;
         }
         groupedColumns.add(reference);
-        additions.push({ kind: "column", reference });
+        additions.push(nameReference(reference));
       }
     }
     if (additions.length > 0) block.groupBy = [...block.groupBy, ...additions];
@@ -6346,7 +6361,7 @@ export function expandFtsColumns(
     if (names === undefined || names.length === 0) {
       throw new TypeError(`Full-text search found no searchable columns: ${block.base.table}`);
     }
-    expression.columns = names.map((name) => ({ kind: "column", reference: name }));
+    expression.columns = names.map(nameReference);
   };
   const expandBlock = (block: CompiledQuery): void => {
     forEachNestedBlock(block, expandBlock);
@@ -8612,6 +8627,8 @@ class Parser {
    * member that swallowed it would resolve the ordering against its own select list instead.
    */
   #compoundMember = false;
+  /** next/: each expression's FigureColname, from #figure; made on the first. */
+  #figures: Map<Expression, OutputFigure> | undefined;
 
   /** Set when the statement names CURRENT_DATE, CURRENT_TIMESTAMP, or LOCALTIME. */
   usesStatementDatetime = false;
@@ -10085,13 +10102,28 @@ class Parser {
         }
         return { returning: "*" };
       }
+      const expressionStart = this.#index;
       const expression = this.#expression();
       const end = this.tokens[this.#index - 1] ?? start;
       let outputAlias = defaultAlias(expression);
+      // next/: PostgreSQL's FigureColname, as in a select list (DEFAULT_OUTPUT_NAMES). A column
+      // under unary plus parses to the column itself, but PostgreSQL names it `?column?`.
+      let figured = false;
+      if (recordDeclaredTypes) {
+        const name = this.#figureOf(expression, expressionStart, this.#index)?.name ?? "?column?";
+        if (expression.kind !== "column" || name === "?column?") {
+          outputAlias = name;
+          figured = true;
+        }
+      }
       let explicit = false;
       if (this.#isKeyword("AS")) {
         this.#keyword("AS");
-        outputAlias = this.#identifier();
+        // next/: an unquoted label folds to lower case, as in a select list
+        // (RETURNING_ALIAS_CASE_NOT_FOLDED).
+        const label = this.#take("identifier");
+        outputAlias =
+          recordDeclaredTypes && label.quoted !== true ? label.text.toLowerCase() : label.text;
         explicit = true;
       }
       let column: string | undefined;
@@ -10109,7 +10141,7 @@ class Parser {
           );
         }
       }
-      if (column === undefined || explicit) plain = false;
+      if (column === undefined || explicit || figured) plain = false;
       items.push({
         sql: this.text.slice(start.start, end.end),
         alias: outputAlias,
@@ -10124,10 +10156,13 @@ class Parser {
         throw new TypeError("RETURNING cannot use aggregate functions");
       }
     }
-    const aliases = new Set<string>();
-    for (const item of items) {
-      if (aliases.has(item.alias)) throw new TypeError(`Duplicate output column: ${item.alias}`);
-      aliases.add(item.alias);
+    // next/: PostgreSQL returns repeated output names as they are (RETURNING_REPEATED_NAMES).
+    if (!recordDeclaredTypes) {
+      const aliases = new Set<string>();
+      for (const item of items) {
+        if (aliases.has(item.alias)) throw new TypeError(`Duplicate output column: ${item.alias}`);
+        aliases.add(item.alias);
+      }
     }
     return { returningItems: items };
   }
@@ -10835,7 +10870,7 @@ class Parser {
       const item = parts.select[expression.value - 1];
       if (item === undefined)
         throw new TypeError(`${clause} position ${String(expression.value)} is not in select list`);
-      return { kind: "column", reference: item.alias };
+      return nameReference(item.alias);
     };
     distinctOn = distinctOn.map((expression) => position(expression, "DISTINCT ON"));
     parts = {
@@ -10846,7 +10881,16 @@ class Parser {
       })),
     };
     const rowNumberAlias = mint("distinct on row");
-    const innerSelect: SelectItem[] = [...parts.select];
+    // The outer block reads each output back from the inner one by name, and a label such as
+    // `t.b` would read there as column b of a vanished source t. Carry it through a private
+    // dot-free name and restore the label outside, as the ordered and window blocks do. Under
+    // next/ only: the 0.x engine keeps its behaviour.
+    const visible = parts.select.map((item, index) =>
+      recordDeclaredTypes && item.expression.kind !== "wildcard" && item.alias.includes(".")
+        ? rowSelectItem(item, { alias: mint("distinct on visible", index + 1) })
+        : item,
+    );
+    const innerSelect: SelectItem[] = [...visible];
     const aliased = new Map(
       parts.select
         .filter((item) => item.expression.kind !== "wildcard")
@@ -10855,8 +10899,13 @@ class Parser {
     // The window sees the block's own columns and expressions, not the output aliases. An alias
     // that labels a column is replaced too: `a AS b … ORDER BY b` orders by `a`, even when the
     // block has a column called `b`.
+    // Under next/ a reference names an output by how it was written: `"t.b"` or a position is
+    // one name and can be a label, `t.b` is two and never is. The 0.x engine reads any dot as two.
+    const namesLabel = (expression: Expression): expression is Expression & { kind: "column" } =>
+      expression.kind === "column" &&
+      (recordDeclaredTypes ? !writtenQualified(expression) : !expression.reference.includes("."));
     const windowExpression = (expression: Expression): Expression => {
-      if (expression.kind === "column" && !expression.reference.includes(".")) {
+      if (namesLabel(expression)) {
         const labelled = aliased.get(expression.reference);
         if (labelled !== undefined) return labelled;
       }
@@ -10866,20 +10915,19 @@ class Parser {
     const outerOrderBy: CompiledQuery["orderBy"] = [];
     parts.orderBy.forEach((order, index) => {
       const expression = order.expression;
-      const output =
-        expression.kind === "column" && !expression.reference.includes(".")
-          ? parts.select.find((item) => item.alias === expression.reference)
-          : parts.select.find(
-              (item) =>
-                item.expression.kind !== "wildcard" &&
-                encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
-            );
-      let alias = output?.alias;
+      const output = namesLabel(expression)
+        ? parts.select.find((item) => item.alias === expression.reference)
+        : parts.select.find(
+            (item) =>
+              item.expression.kind !== "wildcard" &&
+              encodeQueryIdentity(item.expression) === encodeQueryIdentity(expression),
+          );
+      let alias = output === undefined ? undefined : visible[parts.select.indexOf(output)]?.alias;
       if (alias === undefined) {
         alias = mint("distinct on order", index);
         innerSelect.push({ expression, alias });
       }
-      outerOrderBy.push({ ...order, expression: { kind: "column", reference: alias } });
+      outerOrderBy.push({ ...order, expression: nameReference(alias) });
     });
     innerSelect.push({
       expression: {
@@ -10909,10 +10957,12 @@ class Parser {
       this.nextDerivedSequence,
     );
     const outerAlias = mint("distinct on");
-    const outerSelect: SelectItem[] = parts.select.map((item) =>
+    const outerSelect: SelectItem[] = parts.select.map((item, index) =>
       item.expression.kind === "wildcard"
         ? item
-        : rowSelectItem(item, { expression: { kind: "column", reference: item.alias } }),
+        : rowSelectItem(item, {
+            expression: nameReference(visible[index]?.alias ?? item.alias),
+          }),
     );
     return assembleSelectBlock(
       {
@@ -11220,6 +11270,17 @@ class Parser {
       const start = this.#index;
       const expression = this.#expression();
       let alias = this.#spelledCallName(start, expression) ?? defaultAlias(expression);
+      // next/: PostgreSQL's FigureColname, `?column?` when it finds none (DEFAULT_OUTPUT_NAMES).
+      // A column keeps its internal spelling as its alias; every other item is bound by its label.
+      let figured: string | undefined;
+      let deferred: SelectItem | undefined;
+      if (recordDeclaredTypes && expression.kind !== "wildcard") {
+        const figure = this.#figureOf(expression, start, this.#index);
+        figured = figure?.name ?? "?column?";
+        deferred = figure?.deferred;
+        if (expression.kind !== "column" || figured === "?column?") alias = figured;
+        if (deferred !== undefined) alias = STAR_SUBQUERY_OUTPUT;
+      }
       let quotedLabel =
         recordDeclaredTypes &&
         expression.kind === "column" &&
@@ -11228,14 +11289,23 @@ class Parser {
         this.#keyword("AS");
         quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
         alias = this.#identifier();
+        figured = undefined;
       } else if (this.#bareLabelAhead()) {
         // `SELECT amount total`: a label needs no AS, as in PostgreSQL and SQLite.
         quotedLabel = recordDeclaredTypes && this.#peek().quoted === true;
         alias = this.#identifier();
+        figured = undefined;
       }
       const item = { expression, alias };
       if (recordDeclaredTypes) {
-        const label = quotedLabel ? alias : alias.toLowerCase();
+        if (figured !== undefined && deferred !== undefined) {
+          // One cell for the `*` and every item it names, nested scalars included.
+          const cell = starSubqueryNames.get(deferred) ?? {};
+          starSubqueryNames.set(item, cell);
+          starSubqueryNames.set(deferred, cell);
+          starSubqueryNamed = true;
+        }
+        const label = figured ?? (quotedLabel ? alias : alias.toLowerCase());
         rememberRowOutputName(expression, label);
         rememberRowOutputName(item, label);
       }
@@ -11254,6 +11324,125 @@ class Parser {
       ),
     );
     return items;
+  }
+
+  /** Records `expression`'s FigureColname, spanning `start` to here (next/ only). */
+  #figure(
+    expression: Expression,
+    start: number,
+    name: string,
+    strength: 1 | 2,
+    deferred?: SelectItem,
+  ): void {
+    // One shape for every figure: #figureOf reads them on every select item.
+    (this.#figures ??= new Map()).set(expression, {
+      name,
+      strength,
+      deferred,
+      start,
+      end: this.#index,
+    });
+  }
+
+  /**
+   * PostgreSQL's name for `expression`, parsed from tokens `start` to `end`, and its strength;
+   * undefined when it has none (`?column?`). Parentheses name nothing; a production that returned
+   * its operand while reading more tokens (unary plus) loses the operand's name, as in PostgreSQL.
+   */
+  #figureOf(expression: Expression, start: number, end: number): OutputName | undefined {
+    const figure = this.#figures?.get(expression);
+    for (;;) {
+      // A scalar subquery's or row's own parentheses belong to its span: checked before each
+      // pair is taken off.
+      if (figure?.start === start && figure.end === end) return figure;
+      if (expression.kind === "column") {
+        const last = this.tokens[end - 1];
+        const chain =
+          this.tokens[start]?.kind === "identifier" &&
+          (end - start === 1 || (end - start === 3 && this.tokens[start + 1]?.text === "."));
+        if (chain && last?.kind === "identifier")
+          return { name: last.quoted === true ? last.text : last.text.toLowerCase(), strength: 2 };
+      }
+      if (end - start < 2 || this.tokens[start]?.text !== "(" || this.tokens[end - 1]?.text !== ")")
+        return undefined;
+      let depth = 0,
+        at = start;
+      for (; at < end; at++) {
+        if (this.tokens[at]?.kind !== "punctuation") continue;
+        const text = this.tokens[at]?.text;
+        if (text === "(") depth++;
+        else if (text === ")" && --depth === 0) break;
+      }
+      if (at !== end - 1) return undefined;
+      start++;
+      end--;
+    }
+  }
+
+  /**
+   * A cast's name (TypeCast): its operand's good name, else the target type's, as a fallback an
+   * enclosing cast or CASE replaces.
+   */
+  #figureCast(
+    cast: Expression,
+    start: number,
+    operand: Expression,
+    operandStart: number,
+    operandEnd: number,
+    typeStart: number,
+    typeEnd: number,
+  ): void {
+    const named = this.#figureOf(operand, operandStart, operandEnd);
+    if (named?.strength === 2) this.#figure(cast, start, named.name, 2, named.deferred);
+    else this.#figure(cast, start, castTypeName(this.tokens.slice(typeStart, typeEnd)), 1);
+  }
+
+  /** A production that keeps its operand's name (COLLATE, a subscript): the operand's, if any. */
+  #figureThrough(result: Expression, start: number, operand: Expression, operandEnd: number): void {
+    const named = this.#figureOf(operand, start, operandEnd);
+    if (named !== undefined)
+      this.#figure(result, start, named.name, named.strength, named.deferred);
+  }
+
+  /**
+   * FigureColname for a primary its production did not name: a function call or a construct
+   * PostgreSQL names as one (by the word written, never the call it compiles to), a scalar
+   * subquery (its first output's name), a typed literal (its type), or none.
+   */
+  #primaryName(start: number, expression: Expression): OutputName | undefined {
+    const head = this.tokens[start];
+    const next = this.tokens[start + 1];
+    if (head?.text === "(" && head.kind === "punctuation") {
+      if (expression.kind === "list") return { name: "row", strength: 2 };
+      if (expression.kind !== "subquery") return undefined;
+      const first = expression.block.select[0];
+      if (first === undefined) return undefined;
+      // PostgreSQL names it from the analyzed subquery, where `*` is already its first column.
+      if (first.expression.kind === "wildcard" || starSubqueryNames.has(first))
+        return { name: "?column?", strength: 2, deferred: first };
+      return { name: rowOutputName(first) ?? first.alias, strength: 2 };
+    }
+    if (head?.kind !== "identifier" || head.quoted === true || expression.kind === "column")
+      return undefined;
+    const upper = head.text.toUpperCase();
+    if (next?.text === "(" && next.kind === "punctuation") {
+      if (upper !== "TRIM") return { name: head.text.toLowerCase(), strength: 2 };
+      // The direction is the keyword TRIM's production reads, never a string or quoted name
+      // (`trim('LEADING')` is btrim).
+      const word = this.tokens[start + 2];
+      const side =
+        word?.kind === "identifier" && word.quoted !== true ? word.text.toUpperCase() : "";
+      return {
+        name: side === "LEADING" ? "ltrim" : side === "TRAILING" ? "rtrim" : "btrim",
+        strength: 2,
+      };
+    }
+    if (upper === "ARRAY") return { name: "array", strength: 2 };
+    if (sqlValueFunctions.has(upper)) return { name: head.text.toLowerCase(), strength: 2 };
+    // `date '2020-01-01'` is a cast of the string: named by its type, which a cast may replace.
+    if (next?.kind === "string" && expression.kind === "literal")
+      return { name: upper === "DATETIME" ? "timestamp" : head.text.toLowerCase(), strength: 1 };
+    return undefined;
   }
 
   /**
@@ -12199,17 +12388,21 @@ class Parser {
   }
 
   #additive(minimumPrecedence = 0): Expression {
+    const start = this.#index;
     let left = this.#primary();
     for (;;) {
+      const leftEnd = this.#index;
       // COLLATE binds below prefix minus (PostgreSQL's Table 4.2): the operand of `-` (read at
       // 30, next/ only) leaves it to the caller, so `-x COLLATE c` is (-x) COLLATE c.
       if (minimumPrecedence < 30 && this.#isKeyword("COLLATE")) {
         this.#keyword("COLLATE");
-        left = {
+        const collated: Expression = {
           kind: "call",
           name: "MINNOW_COLLATE",
           arguments: [left, { kind: "literal", value: this.#identifier() }],
         };
+        if (recordDeclaredTypes) this.#figureThrough(collated, start, left, leftEnd);
+        left = collated;
         continue;
       }
       const operator = this.#peek().text;
@@ -12219,7 +12412,13 @@ class Parser {
         this.#index += 1;
         const index = this.#expression();
         this.#expectPunctuation("]");
-        left = { kind: "call", name: "MINNOW_ARRAY_AT", arguments: [left, index] };
+        const element: Expression = {
+          kind: "call",
+          name: "MINNOW_ARRAY_AT",
+          arguments: [left, index],
+        };
+        if (recordDeclaredTypes) this.#figureThrough(element, start, left, leftEnd);
+        left = element;
         continue;
       }
       // || and the JSON arrows share PostgreSQL's loosest "any other operator" level, applying
@@ -12260,11 +12459,14 @@ class Parser {
       if (operator === "::") {
         // PostgreSQL's postfix cast binds tighter than every binary operator, so it applies to
         // the term just parsed and rides the same CAST call as the standard spelling.
-        left = {
+        const cast: Expression = {
           kind: "call",
           name: "CAST",
           arguments: [left, this.#castTargetLiteral()],
         };
+        if (recordDeclaredTypes)
+          this.#figureCast(cast, start, left, start, leftEnd, leftEnd + 1, this.#index);
+        left = cast;
         continue;
       }
       if (operator === "->" || operator === "->>") {
@@ -12343,6 +12545,18 @@ class Parser {
   }
 
   #primary(): Expression {
+    const start = this.#index;
+    const expression = this.#primaryTerm(start);
+    if (recordDeclaredTypes) {
+      // Most primaries (columns, literals, parameters) have no name: rule them out before the map.
+      const figure = this.#primaryName(start, expression);
+      if (figure !== undefined && this.#figures?.has(expression) !== true)
+        this.#figure(expression, start, figure.name, figure.strength, figure.deferred);
+    }
+    return expression;
+  }
+
+  #primaryTerm(start: number): Expression {
     const token = this.#peek();
     if (token.kind === "parameter") return this.#parameterExpression();
     if (token.kind === "number") {
@@ -12394,9 +12608,10 @@ class Parser {
       };
     }
     if (token.kind === "operator" && token.text === "+") {
-      // Unary plus is the identity the standard allows in front of any numeric operand.
+      // Unary plus is the identity the standard allows in front of any numeric operand. Under
+      // next/ a postfix `::` binds tighter, as for unary minus: `+a::int` is +(a::int).
       this.#index += 1;
-      return this.#primary();
+      return recordDeclaredTypes ? this.#additive(30) : this.#primary();
     }
     if (token.kind === "operator" && token.text === "*") {
       this.#index += 1;
@@ -12461,12 +12676,30 @@ class Parser {
       }
       if (branches.length === 0) throw new TypeError("CASE requires at least one WHEN branch");
       let otherwise: Expression | undefined;
+      let otherwiseStart = this.#index,
+        otherwiseEnd = otherwiseStart;
       if (this.#isKeyword("ELSE")) {
         this.#keyword("ELSE");
+        otherwiseStart = this.#index;
         otherwise = this.#expression();
+        otherwiseEnd = this.#index;
       }
       this.#keyword("END");
-      return { kind: "case", branches, ...(otherwise === undefined ? {} : { otherwise }) };
+      const result: Expression = {
+        kind: "case",
+        branches,
+        ...(otherwise === undefined ? {} : { otherwise }),
+      };
+      if (recordDeclaredTypes) {
+        // PostgreSQL names a CASE by its ELSE result when that has a good name, else `case`.
+        const named =
+          otherwise === undefined
+            ? undefined
+            : this.#figureOf(otherwise, otherwiseStart, otherwiseEnd);
+        if (named?.strength === 2) this.#figure(result, start, named.name, 2, named.deferred);
+        else this.#figure(result, start, "case", 1);
+      }
+      return result;
     }
     if (upper === "EXISTS" && this.#peek().text === "(") {
       this.#expectPunctuation("(");
@@ -12638,12 +12871,26 @@ class Parser {
     }
     if (upper === "CAST" && this.#peek().text === "(") {
       this.#expectPunctuation("(");
+      const operandStart = this.#index;
       const operand = this.#expression();
+      const operandEnd = this.#index;
       this.#keyword("AS");
       const target = this.#castTargetLiteral();
+      const targetEnd = this.#index;
       this.#expectPunctuation(")");
       // CAST rides the call machinery: the target travels as a literal second argument.
-      return { kind: "call", name: "CAST", arguments: [operand, target] };
+      const result: Expression = { kind: "call", name: "CAST", arguments: [operand, target] };
+      if (recordDeclaredTypes)
+        this.#figureCast(
+          result,
+          start,
+          operand,
+          operandStart,
+          operandEnd,
+          operandEnd + 1,
+          targetEnd,
+        );
+      return result;
     }
     if (upper === "DATE" && this.#peek().kind === "string") {
       return {
@@ -13174,7 +13421,7 @@ class Parser {
     for (;;) {
       let reference = this.#identifier();
       if (this.#punctuation(".")) reference += `.${this.#identifier()}`;
-      columns.push({ kind: "column", reference });
+      columns.push(nameReference(reference));
       if (!this.#punctuation(",")) break;
     }
     this.#expectPunctuation(")");
@@ -13803,7 +14050,7 @@ function resolveOrderByOrdinals(
     if (item === undefined) {
       throw new TypeError(`ORDER BY ordinal is out of range: ${String(ordinal)}`);
     }
-    return { ...order, expression: { kind: "column" as const, reference: item.alias } };
+    return { ...order, expression: nameReference(item.alias) };
   });
 }
 
@@ -13853,7 +14100,7 @@ function resolveOrderQualifiers(
     if (exact !== undefined) {
       return exact.alias === expression.reference
         ? order
-        : { ...order, expression: { kind: "column", reference: exact.alias } };
+        : { ...order, expression: nameReference(exact.alias) };
     }
     const qualifier = expression.reference.slice(0, separator);
     const column = expression.reference.slice(separator + 1);
@@ -13867,7 +14114,7 @@ function resolveOrderQualifiers(
     );
     const match = matches.length === 1 ? matches[0] : undefined;
     if (match === undefined) return order;
-    return { ...order, expression: { kind: "column", reference: match.alias } };
+    return { ...order, expression: nameReference(match.alias) };
   });
 }
 
@@ -14000,7 +14247,7 @@ function unifyGroupedReferences<
       const spelling = column === undefined ? undefined : spellings.get(column);
       if (spelling === undefined || spelling === expression.reference) return expression;
       respelled += 1;
-      return { ...expression, reference: spelling };
+      return nameReference(spelling);
     }
     if (expression.kind === "subquery" || expression.kind === "exists") return expression;
     if (expression.kind === "window") {
@@ -14208,7 +14455,7 @@ function desugarComposedFullJoin(
     if (order.expression.kind !== "column" || !outputs.has(order.expression.reference))
       gather(order.expression);
   const select: SelectItem[] = [...columns].map(([reference, alias]) => ({
-    expression: { kind: "column", reference },
+    expression: nameReference(reference),
     alias,
   }));
   if (select.length === 0)
@@ -14337,7 +14584,7 @@ function desugarFullJoin(parts: SelectBlockParts, nextSequence: () => number): C
       }
       const alias = outputAlias(order.expression.reference);
       if (alias === undefined) return order;
-      return { ...order, expression: { kind: "column" as const, reference: alias } };
+      return { ...order, expression: nameReference(alias) };
     }),
   };
   if (parts.orderBy.some((order) => orderNeedsHiddenColumn(order.expression, parts))) {
@@ -14527,7 +14774,7 @@ function lowerSelectBlock(
         joins: [],
         select: inner.select.map((item) =>
           rowSelectItem(item, {
-            expression: { kind: "column", reference: item.alias },
+            expression: nameReference(item.alias),
           }),
         ),
         distinct: true,
@@ -14882,6 +15129,16 @@ function sourceWildcardColumns(
 }
 
 /** A rewritten projection keeps declaration labels independently of its expression ids. */
+/**
+ * A reference to one name, such as an output's label or a column's own name. Under next/ an
+ * unmarked dotted reference is two names (`t.b`), so a dotted one such as `"t.b"` is marked.
+ */
+function nameReference(name: string): Expression & { kind: "column" } {
+  const expression = { kind: "column" as const, reference: name };
+  if (recordDeclaredTypes && name.includes(".")) rememberOneName(expression);
+  return expression;
+}
+
 function rowSelectItem(
   item: SelectItem,
   changes: Partial<SelectItem>,
@@ -14889,6 +15146,8 @@ function rowSelectItem(
 ): SelectItem {
   const mapped = { ...item, ...changes };
   if (!recordDeclaredTypes) return mapped;
+  // An explicit column list (`s(k)`, `WITH s(k)`) owns the name: no `*` renames it later.
+  if (renamed === undefined) copyStarSubqueryName(item, mapped);
   const name = renamed ?? rowOutputName(item) ?? rowOutputName(item.expression);
   if (name !== undefined) {
     rememberRowOutputName(mapped, name);
@@ -15078,8 +15337,20 @@ export function bindPendingSelectShapes(
   };
 
   function bindBlock(block: CompiledQuery): CompiledQuery {
+    // A subquery's own `*`, whose first column will name the item it figures.
+    const head = block.select[0];
+    const star = head?.expression.kind === "wildcard" ? starSubqueryNames.get(head) : undefined;
     for (const source of [block.base, ...block.joins]) bindSource(source);
     mapBlockExpressions(block, bindExpressionBlocks);
+    // Nested blocks are bound first, so a scalar subquery of `*` has its name here, as has each
+    // copy a wrapper (ORDER BY, DISTINCT ON, windows) re-projects it by.
+    for (const item of block.select) {
+      if (item.expression.kind === "wildcard") continue;
+      const name = starSubqueryNames.get(item)?.name;
+      if (name === undefined) continue;
+      rememberRowOutputName(item, name);
+      rememberRowOutputName(item.expression, name);
+    }
 
     let lowered = block;
     const pending = block.pendingSelectShape;
@@ -15124,6 +15395,10 @@ export function bindPendingSelectShapes(
       renameBlockOutputs(lowered, aliases.columns, aliases.sourceName);
       delete lowered.pendingOutputAliases;
     }
+    if (star !== undefined) {
+      const first = lowered.select[0];
+      star.name = first === undefined ? undefined : (rowOutputName(first) ?? first.alias);
+    }
     return lowered;
   }
 
@@ -15162,13 +15437,24 @@ export function expandNaturalJoins(
           throw new TypeError(`A NATURAL join needs known columns for: ${source.table}`);
         return own;
       };
+      // Columns are shared by their SQL names; each side is read by its own key.
+      const labelsFor = (source: TableSource): readonly string[] =>
+        naturalJoinNames(source, columnsFor(source));
       // One prefix per NATURAL join: quadratic in the join count, so metered first.
       if (copyMeterActive()) chargeSlotArrays([index + 1]);
       const preceding = sources.slice(0, index + 1);
-      const shared: Array<{ left: string; name: string }> = [];
-      for (const name of columnsFor(join)) {
-        const owner = preceding.find((source) => columnsFor(source).includes(name));
-        if (owner !== undefined) shared.push({ left: owner.alias, name });
+      const shared: Array<{ left: string; leftKey: string; key: string }> = [];
+      const keys = columnsFor(join);
+      for (const [position, name] of labelsFor(join).entries()) {
+        let leftKey: string | undefined;
+        const owner = preceding.find((source) => {
+          const at = labelsFor(source).indexOf(name);
+          if (at >= 0) leftKey = columnsFor(source)[at];
+          return at >= 0;
+        });
+        const key = keys[position];
+        if (owner !== undefined && leftKey !== undefined && key !== undefined)
+          shared.push({ left: owner.alias, leftKey, key });
       }
       delete join.natural;
       if (shared.length === 0) {
@@ -15177,11 +15463,11 @@ export function expandNaturalJoins(
         join.right = { kind: "literal", value: 1 };
         return;
       }
-      const conditions = shared.map<Expression>(({ left, name }) => ({
+      const conditions = shared.map<Expression>(({ left, leftKey, key }) => ({
         kind: "condition",
         operator: "=",
-        left: { kind: "column", reference: `${left}.${name}` },
-        right: { kind: "column", reference: `${join.alias}.${name}` },
+        left: { kind: "column", reference: `${left}.${leftKey}` },
+        right: { kind: "column", reference: `${join.alias}.${key}` },
       }));
       const [first] = conditions;
       if (conditions.length === 1 && first?.kind === "condition") {
@@ -15235,7 +15521,7 @@ export function expandSourceColumnAliases(
       base: inner,
       joins: [],
       select: names.map((name, index) => ({
-        expression: { kind: "column" as const, reference: columns[index] ?? name },
+        expression: nameReference(columns[index] ?? name),
         alias: name,
       })),
       predicates: [],
@@ -15351,7 +15637,8 @@ function mergedWildcardSelect(
     if ("item" in entry) return entry.item;
     const { name, reference, qualifier } = entry.column;
     const item: SelectItem = {
-      expression: { kind: "column", reference },
+      expression:
+        qualifier === undefined ? nameReference(reference) : { kind: "column", reference },
       alias:
         (contributed.get(name) ?? 0) > 1
           ? qualifier === undefined
@@ -15442,9 +15729,17 @@ function orderNeedsHiddenColumn(expression: Expression, parts: SelectBlockParts)
   // `SELECT o.id, c.name` sorts by c's column, not by the output named `id` (PostgreSQL).
   return !parts.select.some(
     (item) =>
-      item.alias === reference ||
+      (item.alias === reference && onePartName(expression)) ||
       (item.expression.kind === "column" && item.expression.reference === reference),
   );
+}
+
+/**
+ * Whether a column reference was written as one name, so an output label may answer it: next/
+ * records its parts (`"t.b"` is one, `t.b` two); 0.x records none and matches as before.
+ */
+function onePartName(expression: Expression): boolean {
+  return !recordDeclaredTypes || expression.kind !== "column" || !writtenQualified(expression);
 }
 
 function assembleOrderByExpressionBlock(
@@ -15477,7 +15772,7 @@ function assembleOrderByExpressionBlock(
     if (existingAlias !== undefined) {
       return {
         ...order,
-        expression: { kind: "column", reference: existingAlias } satisfies Expression,
+        expression: nameReference(existingAlias),
       };
     }
     const alias = mint("order", hiddenItems.length + 1);
@@ -15510,9 +15805,7 @@ function assembleOrderByExpressionBlock(
       return order;
     }
     const alias = visibleAlias.get(order.expression.reference);
-    return alias === undefined
-      ? order
-      : { ...order, expression: { kind: "column" as const, reference: alias } };
+    return alias === undefined ? order : { ...order, expression: nameReference(alias) };
   });
   const inner = assembleSelectBlock(
     { ...parts, select: [...visibleInner, ...hiddenItems], orderBy: innerOrder },
@@ -15525,10 +15818,7 @@ function assembleOrderByExpressionBlock(
     joins: [],
     select: parts.select.map((item, index) =>
       rowSelectItem(item, {
-        expression: {
-          kind: "column",
-          reference: visibleInner[index]?.alias ?? item.alias,
-        } satisfies Expression,
+        expression: nameReference(visibleInner[index]?.alias ?? item.alias),
       }),
     ),
     predicates: [],
@@ -15914,7 +16204,7 @@ function desugarWindows(
     const internalAlias = internalAliases[index] ?? item.alias;
     if (!containsWindow(item.expression)) {
       return rowSelectItem(item, {
-        expression: { kind: "column" as const, reference: internalAlias },
+        expression: nameReference(internalAlias),
       });
     }
     // A window that is the whole select item carries a private source-safe name through the
@@ -15922,7 +16212,7 @@ function desugarWindows(
     if (item.expression.kind === "window") {
       registerWindow(item.expression, internalAlias);
       return rowSelectItem(item, {
-        expression: { kind: "column" as const, reference: internalAlias },
+        expression: nameReference(internalAlias),
       });
     }
     return rowSelectItem(item, { expression: split(item.expression) });
@@ -15956,7 +16246,7 @@ function desugarWindows(
         ? order
         : {
             ...order,
-            expression: { kind: "column" as const, reference: internalReference },
+            expression: nameReference(internalReference),
           };
     }),
   };
@@ -16105,9 +16395,18 @@ function joinMergedNames(
   if (join.natural !== true) return [];
   if (copyMeterActive()) chargeSlotArrays([index]);
   const preceding = sources.slice(0, index);
-  return (columnsFor(join) ?? []).filter((name) =>
-    preceding.some((source) => columnsFor(source)?.includes(name) === true),
-  );
+  const names = (source: TableSource) => naturalJoinNames(source, columnsFor(source) ?? []);
+  return names(join).filter((name) => preceding.some((source) => names(source).includes(name)));
+}
+
+/**
+ * The names a NATURAL join matches `source`'s columns by, in `keys`' order: under next/ a scalar
+ * subquery of `*` keeps a private key, named by the column it expanded to; otherwise the keys.
+ */
+function naturalJoinNames(source: TableSource, keys: readonly string[]): readonly string[] {
+  if (!recordDeclaredTypes) return keys;
+  const names = starSubqueryLabels(source);
+  return names === undefined ? keys : keys.map((key) => names.get(key) ?? key);
 }
 
 /**
@@ -16123,14 +16422,19 @@ function mergedWildcardColumns(
     return undefined;
   }
   const sources = [block.base, ...block.joins];
+  // `label` is the name a NATURAL join matches the column by; USING matches the key.
   const own = (
     source: TableSource,
-  ): Array<{ name: string; reference: string; qualifier?: string }> =>
-    (columnsFor(source) ?? []).map((name) => ({
+  ): Array<{ name: string; label: string; reference: string; qualifier?: string }> => {
+    const keys = columnsFor(source) ?? [];
+    const labels = naturalJoinNames(source, keys);
+    return keys.map((name, at) => ({
       name,
+      label: labels[at] ?? name,
       reference: `${source.alias}.${name}`,
       qualifier: source.alias,
     }));
+  };
   let columns = own(block.base);
   block.joins.forEach((join, index) => {
     const right = own(join);
@@ -16139,20 +16443,24 @@ function mergedWildcardColumns(
       columns = [...columns, ...right];
       return;
     }
+    const matched = (column: { name: string; label: string }) =>
+      names.includes(join.natural === true ? column.label : column.name);
     const merged = names.flatMap((name) => {
-      const column = columns.find((candidate) => candidate.name === name);
+      const column = columns.find((candidate) =>
+        join.natural === true ? candidate.label === name : candidate.name === name,
+      );
       return column === undefined
         ? []
         : [
             recordDeclaredTypes && block.joins.some((item) => item.full === true)
-              ? { name, reference: name }
+              ? { name, label: name, reference: name }
               : column,
           ];
     });
     columns = [
       ...merged,
-      ...columns.filter((column) => !names.includes(column.name)),
-      ...right.filter((column) => !names.includes(column.name)),
+      ...columns.filter((column) => !matched(column)),
+      ...right.filter((column) => !matched(column)),
     ];
   });
   return columns;
@@ -16191,23 +16499,32 @@ export function mergeJoinColumns(
       const conditions: Expression[] | null = nativeFull ? [] : null;
       // One prefix per merged name per join: metered before each is built.
       if (copyMeterActive()) chargeSlotArrays(names.map(() => index + 1));
+      // A NATURAL join matches by SQL name and reads each side by its key; USING by the key.
+      const keyOf = (source: TableSource, name: string): string | undefined => {
+        const keys = columnsFor(source) ?? [];
+        const names = join.natural === true ? naturalJoinNames(source, keys) : keys;
+        const at = names.indexOf(name);
+        return at < 0 ? undefined : keys[at];
+      };
       const owners = names.map((name) => {
         const owner = sources
           .slice(0, index + 1)
-          .find((source) => columnsFor(source)?.includes(name) === true);
-        if (owner === undefined) {
+          .find((source) => keyOf(source, name) !== undefined);
+        const ownerKey = owner === undefined ? undefined : keyOf(owner, name);
+        if (owner === undefined || ownerKey === undefined) {
           throw new TypeError(`Join column ${name} is not a column of the join's left side`);
         }
-        if (columnsFor(join)?.includes(name) !== true) {
+        const key = keyOf(join, name);
+        if (key === undefined) {
           throw new TypeError(`Join column ${name} is not a column of ${join.alias}`);
         }
         let left = replacements.get(name);
         if (left === undefined) {
-          left = { kind: "column", reference: `${owner.alias}.${name}` };
+          left = { kind: "column", reference: `${owner.alias}.${ownerKey}` };
           replacements.set(name, left);
         }
         if (conditions !== null) {
-          const right: Expression = { kind: "column", reference: `${join.alias}.${name}` };
+          const right: Expression = { kind: "column", reference: `${join.alias}.${key}` };
           if (join.full === true)
             replacements.set(name, { kind: "call", name: "COALESCE", arguments: [left, right] });
           conditions.push({ kind: "condition", operator: "=", left, right });
@@ -16298,6 +16615,119 @@ function numberRepeatedOutputs(items: readonly SelectItem[]): void {
     }
     aliases.add(item.alias);
   }
+}
+
+/**
+ * next/ (DEFAULT_OUTPUT_NAMES): the name PostgreSQL's FigureColname (parse_target.c) gives an
+ * expression a parser production built, kept with the tokens it spans. Strength 2 is a good
+ * name; 1 a fallback (a cast's type name, `case`) that an enclosing cast or CASE replaces. A name
+ * comes only from the statement's own words or one of PostgreSQL's fixed names, never from an
+ * internal call name. A bare column reference records nothing: its tokens name it.
+ */
+/**
+ * A FigureColname: the name and its strength (2 a good name, 1 a fallback an enclosing cast or
+ * CASE replaces). `deferred` is the `*` of a scalar subquery whose first column names it, known
+ * once bindPendingSelectShapes expands it.
+ */
+interface OutputName {
+  readonly name: string;
+  readonly strength: 1 | 2;
+  readonly deferred?: SelectItem | undefined;
+}
+interface OutputFigure extends OutputName {
+  readonly start: number;
+  readonly end: number;
+}
+/**
+ * next/: the name of a select item figured by a scalar subquery of `*`, shared with that `*` item
+ * and every copy of either; bindPendingSelectShapes sets it when it expands the `*`.
+ */
+const starSubqueryNames = new WeakMap<SelectItem, { name?: string | undefined }>();
+/** Whether any item was ever named so: until then clones and binds skip every lookup. */
+let starSubqueryNamed = false;
+/** next/: the bound name of a select item a scalar subquery of `*` figured, once it is known. */
+export function starSubqueryName(item: SelectItem): string | undefined {
+  return starSubqueryNames.get(item)?.name;
+}
+/** next/: a derived source's columns a scalar subquery of `*` names, by key, once bound. */
+function starSubqueryLabels(source: TableSource): Map<string, string> | undefined {
+  if (!starSubqueryNamed) return undefined;
+  const block = source.derived ?? source.union?.blocks[0] ?? source.recursive?.base;
+  let names: Map<string, string> | undefined;
+  for (const item of block?.select ?? []) {
+    const name = starSubqueryNames.get(item)?.name;
+    if (name !== undefined) (names ??= new Map()).set(item.alias, name);
+  }
+  return names;
+}
+/** next/: whether a source still has a column a scalar subquery of `*` names, unbound yet. */
+function hasUnboundStarName(source: TableSource): boolean {
+  if (!starSubqueryNamed) return false;
+  const block = source.derived ?? source.union?.blocks[0] ?? source.recursive?.base;
+  return (
+    block?.select.some((item) => {
+      const cell = starSubqueryNames.get(item);
+      return cell !== undefined && cell.name === undefined;
+    }) ?? false
+  );
+}
+function copyStarSubqueryName(source: object, target: object): void {
+  if (!starSubqueryNamed) return;
+  const cell = starSubqueryNames.get(source as SelectItem);
+  if (cell !== undefined) starSubqueryNames.set(target as SelectItem, cell);
+}
+
+/** The SQL-standard keywords PostgreSQL names as functions (SQLValueFunction). */
+const sqlValueFunctions = new Set([
+  "CURRENT_DATE",
+  "CURRENT_TIME",
+  "CURRENT_TIMESTAMP",
+  "LOCALTIME",
+  "LOCALTIMESTAMP",
+]);
+/** PostgreSQL's names for the built-in types its grammar spells with keywords (gram.y). */
+const grammarTypeNames: ReadonlyMap<string, string> = new Map([
+  ["INT", "int4"],
+  ["INTEGER", "int4"],
+  ["SMALLINT", "int2"],
+  ["BIGINT", "int8"],
+  ["REAL", "float4"],
+  ["DOUBLE", "float8"],
+  ["FLOAT", "float8"],
+  ["BOOLEAN", "bool"],
+  ["DECIMAL", "numeric"],
+  ["DEC", "numeric"],
+  ["NUMERIC", "numeric"],
+  ["CHAR", "bpchar"],
+  ["CHARACTER", "bpchar"],
+  ["NCHAR", "bpchar"],
+  ["VARCHAR", "varchar"],
+  ["BIT", "bit"],
+]);
+
+/**
+ * The name PostgreSQL gives a cast to the type spelled by `tokens`: the last part of the type's
+ * name as its grammar resolves it (`int` is int4, `double precision` float8, `float(10)` float4,
+ * `char` bpchar, `timestamp with time zone` timestamptz), a quoted name as written.
+ */
+function castTypeName(tokens: readonly Token[]): string {
+  let at = 0;
+  while (tokens[at + 1]?.text === "." && tokens[at + 2]?.kind === "identifier") at += 2;
+  const token = tokens[at];
+  if (token === undefined) return "?column?";
+  if (token.quoted === true) return token.text;
+  const word = token.text.toUpperCase();
+  const words = tokens
+    .slice(at + 1)
+    .map((each) => (each.quoted === true ? "" : each.text.toUpperCase()));
+  if (word === "TIMESTAMP" || word === "TIME") {
+    const zoned = words.includes("WITH");
+    return word === "TIME" ? (zoned ? "timetz" : "time") : zoned ? "timestamptz" : "timestamp";
+  }
+  if (word === "FLOAT" && words[0] === "(")
+    return Number(tokens[at + 2]?.text) <= 24 ? "float4" : "float8";
+  if (words[0] === "VARYING") return word === "BIT" ? "varbit" : "varchar";
+  return grammarTypeNames.get(word) ?? token.text.toLowerCase();
 }
 
 function defaultAlias(expression: Expression): string {

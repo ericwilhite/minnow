@@ -102,6 +102,8 @@ type NativeKind =
   | "aggregate"
   | "sort"
   | "returning parameter"
+  /** A DISTINCT ON output whose label holds a dot, inside the block that numbers the rows. */
+  | "distinct on visible"
   /** An index next/ builds to check a foreign key (write/catalog.ts); PostgreSQL makes none. */
   | "foreign key index";
 
@@ -128,6 +130,14 @@ export function mint(kind: MintKind, ...parts: Array<string | number>): string {
 export function numbered(name: string, n: number): string {
   return `${name}${declaredTypesActive() ? NUL : "_"}${String(n)}`;
 }
+
+/**
+ * The column of a scalar subquery of `*` with no label (next/ only), named by the column `*`
+ * expands to once bound. Visible, so not NUL-prefixed; the NUL inside keeps `?column?` and every
+ * name SQL text can write from reading it, until that column binds by its name
+ * (SCALAR_SUBQUERY_STAR_COLUMN_BINDING).
+ */
+export const STAR_SUBQUERY_OUTPUT = `?column?${NUL}*`;
 
 /**
  * The name of a wildcard column that two sources both contribute (`SELECT * FROM t x, t y`): the
