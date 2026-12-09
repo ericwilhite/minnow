@@ -262,7 +262,10 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       const rows = (await fresh.client.query("select v from t")).rows();
       await fresh.close();
 
-      expect(seen.cancelled && seen.published, "cancelled as it published").toBe(true);
+      expect(
+        seen.cancelled && seen.published,
+        `cancelled as it published (outcome: ${String(outcome)})`,
+      ).toBe(true);
       expect(fitsAtEntry, "the reopen found the governor full").toBe(false);
       expect(rows, "the snapshot is the database").toEqual([[1]]);
       expect((outcome as { sqlState?: string }).sqlState).toBe("53200");
