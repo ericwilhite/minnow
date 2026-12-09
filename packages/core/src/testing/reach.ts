@@ -14643,6 +14643,12 @@ export const OWN_CREDIT_WAIT_REACH = [
   "own credit short of the growth",
   "own credit and free memory fund it together",
   "a later waiter queued behind it",
+  "a funded commit taken up with no free",
+  "a funded commit taken up, then re-checked",
+  "a merge preparation ended without its step",
+  "a merge preparation ended, then re-checked",
+  "metadata short beside its funded target",
+  "metadata short beside it, re-checked",
 ] as const;
 
 /**

@@ -887,19 +887,23 @@ export class WriteCredits {
         own.left = true;
         if (this.#ownWaits.delete(own) && this.#ownWaits.size === 0) this.#watchFrees(false);
       };
-      if (this.#ownWaits.size === 0) this.#watchFrees(true);
-      this.#ownWaits.add(own);
-      if (queued > 0) {
-        this.#queuedWork.add(item);
-        this.#changed?.();
-        for (const listener of [...this.#queuedListeners]) listener();
-      }
       let credits: readonly Grant[];
-      const linked = linkSignals([
-        signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
-        own.withdraw.signal,
-      ]);
+      let linked: ReturnType<typeof linkSignals> | null = null;
+      // Listed inside the `try` whose `finally` unlists it: a throw before the wait (a listener,
+      // the signals' join) leaves nothing listed and the grants' own `free` installed (#131 gate
+      // P3-3).
       try {
+        if (this.#ownWaits.size === 0) this.#watchFrees(true);
+        this.#ownWaits.add(own);
+        if (queued > 0) {
+          this.#queuedWork.add(item);
+          this.#changed?.();
+          for (const listener of [...this.#queuedListeners]) listener();
+        }
+        linked = linkSignals([
+          signal === undefined ? this.#stop.signal : sharedSignal([this.#stop.signal, signal]),
+          own.withdraw.signal,
+        ]);
         credits = await this.governor.admitGroup({
           label: `complete grow ${grant.label}`,
           ...(includesProgress ? { includesProgress: true } : {}),
@@ -942,7 +946,7 @@ export class WriteCredits {
         throw error;
       } finally {
         leave();
-        linked.release();
+        linked?.release();
       }
       try {
         this.#check();
