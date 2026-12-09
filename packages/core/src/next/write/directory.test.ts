@@ -9,7 +9,8 @@ import { onGroupWait, watchGrants } from "./test-support.js";
 import { PIN_HEADER_BYTES } from "../storage/root-pins.js";
 import { GroupDirectory } from "./groups.js";
 import { describe, expect, it } from "vitest";
-import { GROUPS_PER_PAGE, parseCharge } from "../format/manifest-codec.js";
+import { decodeGroupIndex, GROUPS_PER_PAGE, parseCharge } from "../format/manifest-codec.js";
+import { need } from "./bytes.js";
 import {
   autocommit,
   batch,
@@ -81,22 +82,44 @@ describe("paged group directory", () => {
     });
     const groups = GROUPS_PER_PAGE + 3;
     const rows = groups * ROWS_PER_GROUP;
-    // One group per flush: each commit fills a memtable.
-    for (let id = 0; id < rows; id += ROWS_PER_GROUP) {
-      const tx = await path.begin();
-      const s = tx.statement({ rules: () => ({ check: () => null, generate: () => undefined }) });
-      await s.table(t).insert(batch(ints([id, id + 1])), null);
-      await s.end();
-      await tx.commit(null);
-    }
+    // The memtables still hold two rows each. Fill the first page in batches rather than
+    // publishing thousands of intermediate roots before reaching the first full page.
+    const insert = (first: number, count: number) =>
+      autocommit(path, (s) =>
+        s.table(t).insert(batch(ints(Array.from({ length: count }, (_, i) => first + i))), null),
+      );
+    const firstPage = async (expectedGroups: number) => {
+      const budget = { allocate: () => true, free: () => undefined };
+      const table = need(path.state().root.tables.find((entry) => entry.tableId === t));
+      expect(table.groupCount, "every group was published").toBe(expectedGroups);
+      const lease = await harness.space.read([table.groups], { budget });
+      try {
+        return need(decodeGroupIndex(need(lease.bytes[0]), budget).value[0]);
+      } finally {
+        lease.release();
+      }
+    };
+    const pageRows = GROUPS_PER_PAGE * ROWS_PER_GROUP;
+    for (let first = 0; first < pageRows; first += 512)
+      await insert(first, Math.min(512, pageRows - first));
+    await path.recycleLog();
     await path.quiesce();
-    const root = () => path.statistics(t);
-    expect(root()?.rowCount).toBe(rows);
+    const full = await firstPage(GROUPS_PER_PAGE);
+    expect(full.groupCount).toBe(GROUPS_PER_PAGE);
+    await insert(pageRows, rows - pageRows);
+    await path.recycleLog();
+    await path.quiesce();
+    expect(await firstPage(groups), "the append kept the full page").toEqual(full);
+    expect(path.statistics(t)?.rowCount).toBe(rows);
     await harness.space.audit();
     // A deletion in the first page's first group: that page is rewritten at the next flush.
     await autocommit(path, (s) => s.table(t).delete(batch(locators([0], t)), null));
     await autocommit(path, (s) => s.table(t).insert(batch(ints([rows, rows + 1])), null));
+    await path.recycleLog();
     await path.quiesce();
+    expect((await firstPage(groups + 1)).ref, "the deletion rewrote the full page").not.toEqual(
+      full.ref,
+    );
     await harness.space.audit();
     await harness.close();
     const started = performance.now();
@@ -108,9 +131,7 @@ describe("paged group directory", () => {
     const view = path.pin();
     const ids = (await rowsOf(view, t)).map((row) => Number(row[0]));
     view.release();
-    expect(ids.length).toBe(rows + 1);
-    expect(ids.includes(0)).toBe(false);
-    expect(ids.includes(rows + 1)).toBe(true);
+    expect(ids.sort((a, b) => a - b)).toEqual(Array.from({ length: rows + 1 }, (_, i) => i + 1));
     await harness.space.audit();
     await harness.close();
   }, 300_000);
