@@ -14649,6 +14649,8 @@ export const OWN_CREDIT_WAIT_REACH = [
   "a merge preparation ended, then re-checked",
   "metadata short beside its funded target",
   "metadata short beside it, re-checked",
+  "another growth of its own left while it waited",
+  "freed after another growth of its own left, then re-checked",
 ] as const;
 
 /**

@@ -300,6 +300,9 @@ interface OwnCreditCase {
   /** The growth is a merge preparation's (`prepareMerge`): its merge credit already held, short of
    * the metadata it needs beside it, which is all it asks. Else the metadata account's own. */
   readonly beside: boolean;
+  /** Another growth of the writer's own (its row account's), queued behind this one, leaves before
+   * the credit goes idle (its caller cancels): this one still waits, so the frees stay watched. */
+  readonly second: boolean;
 }
 
 /**
@@ -331,6 +334,7 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
     order: fc.constantFrom("recheck", "served"),
     later: fc.boolean(),
     beside: fc.boolean(),
+    second: fc.boolean(),
   });
   for (const seed of seedsFor("next-own-credit-wait", [0x3c01, 0x3c02]))
     for (const c of fc.sample(arbitrary, { seed, numRuns: 64 })) {
@@ -361,7 +365,12 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
       let refuseStep: ((error: Error) => void) | null = null;
       const admitGroup = governor.admitGroup.bind(governor);
       governor.admitGroup = (options) => {
-        if (options.label.startsWith("complete grow")) asks++;
+        // The growth under test's asks: the second growth's (`second`) is the row account's.
+        if (
+          options.label.startsWith("complete grow") &&
+          options.label !== "complete grow write path"
+        )
+          asks++;
         if (c.idle === "mergePrepared" && options.label === "merge")
           return new Promise((_resolve, reject) => {
             refuseStep = reject;
@@ -469,6 +478,24 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
             })
         : null;
       if (c.later) reach.reach("a later waiter queued behind it");
+      if (c.second) {
+        // Asking past free memory, so the holder tier's scan never serves it beside this one.
+        const secondStop = new AbortController();
+        const second = credits
+          .growTo(credits.rows, credits.rows.held + left + 64 * 1024, secondStop.signal)
+          .then(
+            () => "served",
+            (error: unknown) => (error as Error).message,
+          );
+        expect(await Promise.race([second, turn()]), `${label}: the second growth waits`).toBe(
+          "pending",
+        );
+        expect(governor.queueLengths.holders, `${label}: both growths queued`).toBe(2);
+        secondStop.abort(new Error("second cancelled"));
+        expect(await second, label).toBe("second cancelled");
+        expect(governor.queueLengths.holders, `${label}: this one still queued`).toBe(1);
+        reach.reach("another growth of its own left while it waited");
+      }
       const source =
         c.idle === "commitFree" || c.idle === "commitWindow" || c.idle === "commitTaken"
           ? credits.commits
@@ -517,6 +544,8 @@ it("funds the writer's queued growth from its own credit gone idle while it wait
         if (c.idle === "commitTaken") reach.reach("a funded commit taken up, then re-checked");
         if (c.idle === "mergePrepared") reach.reach("a merge preparation ended, then re-checked");
         if (c.beside && c.funding === "short") reach.reach("metadata short beside it, re-checked");
+        if (c.second && (c.idle === "commitFree" || c.idle === "mergeFree"))
+          reach.reach("freed after another growth of its own left, then re-checked");
         if (c.funding === "own") {
           expect(settled, `${label}: its own idle credit funds it`).toBe(true);
           expect(await grew, label).toBe("served");
