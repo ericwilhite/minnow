@@ -2702,19 +2702,24 @@ export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach):
                 (Math.imul(seed, 0x9e3779b1) + 1 + from + i) | 0,
               ])
             : [[caseArb, DRAWS, seed]];
+        let replayed = 0;
         for (const [arbitrary, numRuns, runSeed] of draws) {
           let run = 0;
           const property = fc.assert(
             fc.asyncProperty(arbitrary, async (c) => {
               const mine = which === "corners" || (run >= from && run < to);
               run += 1;
-              if (mine) await replayCase(c, reach, signal);
+              if (!mine) return;
+              replayed += 1;
+              await replayCase(c, reach, signal);
             }),
             { seed: runSeed, numRuns, endOnFailure: true },
           );
           running = property.catch(() => undefined);
           await property;
         }
+        // The union sees only each file's total, so each test counts its own share.
+        expect(replayed, "histories this test replayed").toBe(to - from);
       }, 900_000);
     }
 }
