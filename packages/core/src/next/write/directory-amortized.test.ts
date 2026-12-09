@@ -214,9 +214,12 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
             for (let round = 0; round < rounds; round++) {
               const first = round === 0 ? base * width : nextGroup * width;
               const groups = round === 0 ? 2 * base - 1 : base - 1 - round;
-              // Build the same groups leading up to this edit, then publish a singleton over the
-              // bulk flush. The last group is still live; recycling after the delete flushes it.
-              await append(groups - 2);
+              // After the first delete, singleton carries must merge pages by stored groups
+              // even when the deletion reduced a page's live-row count.
+              if (round === 1) {
+                for (let i = 0; i < groups - 2; i++) await append(1);
+              } else await append(groups - 2);
+              // Leave the last group live until the log recycle after the delete.
               await append(1);
               await append(1);
               await bounded(nextGroup - 1);
