@@ -15167,4 +15167,5 @@ export const LIVE_KEY_PAST_TARGET_REACH = [
   "a foreign key's child key passes the target",
   "a key past the target holds no 0x00 byte",
   "a key past the target ends its tuple",
+  "a NUMERIC or uuid column shares a key past the target",
 ] as const;

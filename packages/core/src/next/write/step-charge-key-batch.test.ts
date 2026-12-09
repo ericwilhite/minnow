@@ -24,6 +24,7 @@ import type { TableDef } from "../access/catalog.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import { createReach, LIVE_KEY_PAST_TARGET_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { setInt128 } from "../vector/int128.js";
 import { BATCH_TARGET_BYTES, type FlatVector, type Vector } from "../vector/vector.js";
 import { need } from "./bytes.js";
 import {
@@ -256,6 +257,40 @@ function bytesColumn(rows: number, length: number, zeros: number): FlatVector {
   };
 }
 
+/** A NUMERIC column of 39-digit coefficients at scale 1,000 (a 27 B key with its header), or a uuid
+ * column (17 B), with a NULL where `values` has one. */
+function wideFixed(kind: "numeric" | "uuid", values: ReadonlyArray<number | null>): FlatVector {
+  const n = values.length;
+  const bits = new Uint32Array(Math.ceil(n / 32));
+  values.forEach((v, k) => {
+    if (v !== null) bits[k >>> 5] = (bits[k >>> 5] ?? 0) | (1 << (k & 31));
+  });
+  const validity = values.includes(null) ? bits : null;
+  if (kind === "uuid")
+    return {
+      form: "flat",
+      type: { kind: "uuid" },
+      length: n,
+      validity,
+      data: { layout: "fixed16", bytes: new Uint8Array(16 * n).fill(0x5a) },
+    };
+  const limbs = new Uint32Array(4 * n);
+  values.forEach((_, k) => setInt128(limbs, k, -(2n ** 127n - 1n) + BigInt(k)));
+  return {
+    form: "flat",
+    type: { kind: "decimal", precision: null, scale: null },
+    length: n,
+    validity,
+    data: {
+      layout: "decimal",
+      scale: null,
+      scales: Uint16Array.from(values, () => 1000),
+      coefficients: { repr: "int128", limbs },
+      specials: null,
+    },
+  };
+}
+
 /**
  * A key past the batch target (LIVE_KEY_PAST_TARGET, `keyWriterBytes`): once a key passes it,
  * `KeyWriter.#ensure` grows the writer to exactly what each later column needs, each new buffer
@@ -263,11 +298,13 @@ function bytesColumn(rows: number, length: number, zeros: number): FlatVector {
  * half a power of two (a bytea of 1 MiB − 32 zero bytes, escaped to twice its length, and an INT:
  * 4,190,092 B held, 3,141,632 B charged). Only a foreign key's child key or a tuple with a NULL
  * passes the target (an index limit counts neither): a bytea of 300,000 to 1,100,000 bytes, none to
- * all of them 0x00, with one to three INT or text columns after it or before it, any of them NULL,
- * as an index's key or an enforced foreign key's child key, over one or two rows. And no more than
- * twice its largest key and 32 B a column: the key is sized at its encoded length (each 0x00 two
- * bytes), not at the live bound's twice its bytes, which charged one 8 MiB text value ending a
- * tuple four times what it held (33,550,400 B for 8,388,612 B).
+ * all of them 0x00, with one to three INT, text, NUMERIC or uuid columns after it or before it, any
+ * of them NULL, as an index's key or an enforced foreign key's child key, over one or two rows. A
+ * NUMERIC at 128 bits (27 B with its header) and a uuid (17 B) are the widest fixed-width values
+ * the 32 B a column covers (`largestKeyBytes`); with INT and text alone, 3 B a column passed. And
+ * no more than twice its largest key and 32 B a column: the key is sized at its encoded length
+ * (each 0x00 two bytes), not at the live bound's twice its bytes, which charged one 8 MiB text
+ * value ending a tuple four times what it held (33,550,400 B for 8,388,612 B).
  */
 for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
   it(`charges a key past the batch target what it holds (seed ${String(seed)})`, () => {
@@ -277,20 +314,30 @@ for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
           rows: fc.integer({ min: 1, max: 2 }),
           length: fc.integer({ min: 300_000, max: 1_100_000 }),
           zeros: fc.integer({ min: 0, max: 3 }),
-          rest: fc.array(fc.record({ text: fc.boolean(), isNull: fc.boolean() }), {
-            minLength: 1,
-            maxLength: 3,
-          }),
+          rest: fc.array(
+            fc.record({
+              kind: fc.constantFrom(
+                "int" as const,
+                "text" as const,
+                "numeric" as const,
+                "uuid" as const,
+              ),
+              isNull: fc.boolean(),
+            }),
+            { minLength: 1, maxLength: 3 },
+          ),
           foreignKey: fc.boolean(),
           last: fc.boolean(),
         }),
         ({ rows, length, zeros, rest, foreignKey, last }) => {
           pastTarget.beginHistory();
-          const others = rest.map(({ text, isNull }) => {
+          const others = rest.map(({ kind, isNull }) => {
             const values = Array.from({ length: rows }, (_, k) => (isNull ? null : k));
-            return text
+            return kind === "text"
               ? texts(values.map((v) => (v === null ? null : `t${String(v)}`)))
-              : ints(values);
+              : kind === "int"
+                ? ints(values)
+                : wideFixed(kind, values);
           });
           const large = bytesColumn(rows, length, zeros);
           const columns: Vector[] = last ? [...others, large] : [large, ...others];
@@ -353,6 +400,8 @@ for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
             if (foreignKey) pastTarget.reach("a foreign key's child key passes the target");
             if (zeros === 0) pastTarget.reach("a key past the target holds no 0x00 byte");
             if (last) pastTarget.reach("a key past the target ends its tuple");
+            if (rest.some((r) => r.kind === "numeric" || r.kind === "uuid"))
+              pastTarget.reach("a NUMERIC or uuid column shares a key past the target");
             expect(
               charged,
               "a key past the target is charged at most twice its encoded length and 32 B a column",
