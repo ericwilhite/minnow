@@ -22,9 +22,17 @@ import fc from "fast-check";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type { TableDef } from "../access/catalog.js";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
+import { createReach, LIVE_KEY_PAST_TARGET_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
+import { BATCH_TARGET_BYTES, type FlatVector, type Vector } from "../vector/vector.js";
 import { need } from "./bytes.js";
-import { leafBytes, replayEntryBytes, type StepTable } from "./step-charge.js";
+import {
+  keyBytes,
+  leafBytes,
+  liveKeyBatchBytes,
+  replayEntryBytes,
+  type StepTable,
+} from "./step-charge.js";
 import { autocommit, column, Harness, INT, ints, tableInput, TEXT, texts } from "./test-support.js";
 
 /** A charge that records the most it held at once. */
@@ -146,3 +154,211 @@ for (const seed of seedsFor("next-step-charge-key-batch", [0x7a01, 0x7a02]))
       { seed, numRuns: 64 },
     );
   }, 120_000);
+
+/**
+ * A live insert step's key batch (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`): the live
+ * writer's batch, at its first 4 KiB and 65 offsets as each step begins (write/transaction.ts
+ * `#encode` resets it), encodes the step's keys one index after another, each `encodeKeyBatch`
+ * resetting the writer first. Its growth beyond those first buffers must be within the charge,
+ * which sizes it from the widest index's live key bound (`keyBytes`). The engine's own step
+ * property (write/live-key-batch.test.ts) cannot see the batch's terms apart from the step's other
+ * slack; this checks them alone: 66 to 128 short keys grow only the offsets, past the 65 they
+ * start with, and keys of 512 to 768 KiB grow the writer to 1 MiB beside its replaced 512 KiB.
+ */
+for (const seed of seedsFor("next-live-key-batch-alone", [0x7a11, 0x7a12]))
+  it(`charges a live step's key batch what it holds (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.record({
+            count: fc.integer({ min: 1, max: 2048 }),
+            length: fc.integer({ min: 0, max: 8192 }),
+          }),
+          fc.record({
+            count: fc.integer({ min: 66, max: 110 }),
+            length: fc.integer({ min: 0, max: 1 }),
+          }),
+          fc
+            .record({
+              count: fc.integer({ min: 64, max: 256 }),
+              total: fc.integer({ min: 530_000, max: 780_000 }),
+            })
+            .map(({ count, total }) => ({ count, length: Math.floor(total / count) })),
+        ),
+        fc.integer({ min: 0, max: 64 }),
+        ({ count, length }, spread) => {
+          const values = Array.from({ length: count }, (_, k) =>
+            String(k).padEnd(length + ((k * 7919) % (spread + 1)), "x"),
+          );
+          const columns = [ints(Array.from({ length: count }, (_, k) => k)), texts(values)];
+          const step: StepTable = {
+            def,
+            invalid: () => false,
+            live: () => undefined,
+            memtableRows: undefined,
+            key: (input, columnId) =>
+              need(input[def.columns.findIndex((candidate) => candidate.id === columnId)]),
+          };
+          const plan = { rows: null, from: 0, count };
+          let widest = 0;
+          for (const index of def.indexes)
+            widest = Math.max(widest, keyBytes(step, columns, plan, index.columnIds));
+          const charged = liveKeyBatchBytes(step, columns, plan, widest);
+          const { charge, peak } = counting();
+          const keys = new KeyBatch(charge);
+          for (const index of def.indexes) {
+            const keyColumns = index.columnIds.map((id) => ({
+              vector: step.key(columns, id),
+              direction: "asc" as const,
+              nulls: "first" as const,
+            }));
+            for (let from = 0; from < count;)
+              from += encodeKeyBatch(
+                "equality",
+                keyColumns,
+                { length: count, selection: null },
+                keys,
+                from,
+              ).encoded;
+          }
+          keys.close();
+          expect(
+            peak() - (4096 + 4 * 65),
+            "the charge covers what the batch holds past its first buffers",
+          ).toBeLessThanOrEqual(charged);
+          // Every key here is within the batch target, so the keys are encoded a target at a time:
+          // the writer never holds more than the target beside its replaced half. Its charge was
+          // the step's keys taken as one key once they passed the target (2,048 keys of 8 KiB:
+          // 67,178,500 B for 1,576,704 B).
+          expect(
+            charged - (count + 1 > 65 ? 4 * (count + 1) : 0),
+            "a step of keys within the target is charged at most a full batch",
+          ).toBeLessThanOrEqual(BATCH_TARGET_BYTES + BATCH_TARGET_BYTES / 2 - 4096);
+        },
+      ),
+      { seed, numRuns: 200 },
+    );
+  }, 300_000);
+
+const pastTarget = createReach("live key past the target", LIVE_KEY_PAST_TARGET_REACH);
+
+/** One bytea value per row of `length` bytes, `zeros` of every three of them 0x00. */
+function bytesColumn(rows: number, length: number, zeros: number): FlatVector {
+  const offsets = Int32Array.from({ length: rows + 1 }, (_, k) => k * length);
+  const bytes = new Uint8Array(rows * length);
+  for (let b = 0; b < bytes.length; b++) bytes[b] = b % 3 < zeros ? 0 : 97 + (b % 26);
+  return {
+    form: "flat",
+    type: { kind: "bytes" },
+    length: rows,
+    validity: null,
+    data: { layout: "varlen", bytes, offsets },
+  };
+}
+
+/**
+ * A key past the batch target (LIVE_KEY_PAST_TARGET, `keyWriterBytes`): once a key passes it,
+ * `KeyWriter.#ensure` grows the writer to exactly what each later column needs, each new buffer
+ * beside the one it replaces, so the batch holds up to twice the key; it was charged its bound plus
+ * half a power of two (a bytea of 1 MiB − 32 zero bytes, escaped to twice its length, and an INT:
+ * 4,190,092 B held, 3,141,632 B charged). Only a foreign key's child key or a tuple with a NULL
+ * passes the target (an index limit counts neither): a bytea of 300,000 to 1,100,000 bytes, none to
+ * all of them 0x00, then one to three INT or text columns, any of them NULL, as an index's key or
+ * an enforced foreign key's child key, over one or two rows.
+ */
+for (const seed of seedsFor("next-live-key-past-target", [0x7a21, 0x7a22]))
+  it(`charges a key past the batch target what it holds (seed ${String(seed)})`, () => {
+    fc.assert(
+      fc.property(
+        fc.record({
+          rows: fc.integer({ min: 1, max: 2 }),
+          length: fc.integer({ min: 300_000, max: 1_100_000 }),
+          zeros: fc.integer({ min: 0, max: 3 }),
+          rest: fc.array(fc.record({ text: fc.boolean(), isNull: fc.boolean() }), {
+            minLength: 1,
+            maxLength: 3,
+          }),
+          foreignKey: fc.boolean(),
+        }),
+        ({ rows, length, zeros, rest, foreignKey }) => {
+          pastTarget.beginHistory();
+          const columns: Vector[] = [
+            bytesColumn(rows, length, zeros),
+            ...rest.map(({ text, isNull }) => {
+              const values = Array.from({ length: rows }, (_, k) => (isNull ? null : k));
+              return text
+                ? texts(values.map((v) => (v === null ? null : `t${String(v)}`)))
+                : ints(values);
+            }),
+          ];
+          const ids = columns.map((_, c) => c);
+          const step = {
+            def: {
+              indexes: foreignKey ? [] : [{ id: 1, columnIds: ids }],
+              foreignKeys: foreignKey ? [{ enforced: true, columnIds: ids }] : [],
+            },
+            invalid: () => false,
+            live: () => undefined,
+            memtableRows: undefined,
+            key: (input: readonly Vector[], id: number) => need(input[id]),
+          } as unknown as StepTable;
+          const plan = { rows: null, from: 0, count: rows };
+          const charged = liveKeyBatchBytes(
+            step,
+            columns,
+            plan,
+            foreignKey ? 0 : keyBytes(step, columns, plan, ids),
+          );
+          let held = 0,
+            peak = 0,
+            grown = 0;
+          const keys = new KeyBatch({
+            allocate(bytes: number): boolean {
+              if (bytes > BATCH_TARGET_BYTES) grown++;
+              held += bytes;
+              peak = Math.max(peak, held);
+              return true;
+            },
+            free(bytes: number): void {
+              held -= bytes;
+            },
+          });
+          const keyColumns = columns.map((vector) => ({
+            vector,
+            direction: "asc" as const,
+            nulls: "first" as const,
+          }));
+          let largest = 0;
+          for (let from = 0; from < rows;) {
+            const result = encodeKeyBatch(
+              "equality",
+              keyColumns,
+              { length: rows, selection: null },
+              keys,
+              from,
+            );
+            for (let k = 0; k < result.encoded; k++)
+              largest = Math.max(largest, (keys.offsets[k + 1] ?? 0) - (keys.offsets[k] ?? 0));
+            from += result.encoded;
+          }
+          keys.close();
+          if (largest > BATCH_TARGET_BYTES) {
+            pastTarget.reach("a key passes the batch target");
+            if (grown > rows) pastTarget.reach("a later column regrows a key past the target");
+            if (rest.some((r) => r.isNull))
+              pastTarget.reach("a NULL follows a key past the target");
+            if (foreignKey) pastTarget.reach("a foreign key's child key passes the target");
+          }
+          expect(
+            peak - (4096 + 4 * 65),
+            "the charge covers what the batch holds past its first buffers",
+          ).toBeLessThanOrEqual(charged);
+        },
+      ),
+      { seed, numRuns: 48 },
+    );
+  }, 300_000);
+
+it("reaches the past-target key states it checks", () => {
+  pastTarget.assertReached();
+});

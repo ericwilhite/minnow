@@ -10,6 +10,8 @@ compatibility policy and release process.
 
 ## Unreleased
 
+The unexported 1.0 rebuild no longer refuses an `INSERT` part way with SQLSTATE 53200 when its index keys are long and another connection's read starts while it runs. The buffer that encodes a step's index keys and its foreign keys' keys grew outside the memory the step had asked for. Each step now asks for that buffer before it stores anything, and the buffer goes back to 4 KiB between statements. An `INSERT` whose keys need more memory than the cap leaves is now refused with 53200 before it stores anything, where it used to use that memory without counting it. Released 0.x behavior is unchanged, and there is no stored-format change.
+
 The unexported 1.0 rebuild can skip hashing for strict equality on one `DOUBLE PRECISION` build key when the whole build is still in memory and every key is a non-null safe integer in a compact range. The join uses its usual hash table if certification fails or the lookup table and required join state cannot both fit in memory. Results and released 0.x behavior are unchanged. No stored-format change or migration is required.
 
 The unexported 1.0 rebuild now answers a duplicate `SHOW` inside a transaction with its row. When the same `SHOW` statement reached the owner twice in an open transaction, the duplicate was replayed from the request ledger as a result with no rows. `SHOW` is now treated as a read there, like a query: it runs again and returns the setting. Released 0.x behavior is unchanged, and there is no stored-format change.

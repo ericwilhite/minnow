@@ -2430,19 +2430,26 @@ export class TableWriterImpl implements TableWriter {
   ): Generator<{ keys: KeyBatch; offset: number; count: number }> {
     const keys = this.#keys,
       selection = rows === null ? null : { rows, count: from + take };
-    for (let cursor = from; cursor < from + take;) {
-      const result = encodeKeyBatch(
-        "equality",
-        this.#keyColumns(index, columns),
-        { length: rows === null ? from + take : count, selection },
-        keys,
-        cursor,
-      );
-      if (!result.done && result.reason === "denied")
-        throw new MemtableMemoryError(result.requiredBytes);
-      if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
-      yield { keys, offset: cursor - from, count: result.encoded };
-      cursor += result.encoded;
+    try {
+      for (let cursor = from; cursor < from + take;) {
+        const result = encodeKeyBatch(
+          "equality",
+          this.#keyColumns(index, columns),
+          { length: rows === null ? from + take : count, selection },
+          keys,
+          cursor,
+        );
+        if (!result.done && result.reason === "denied")
+          throw new MemtableMemoryError(result.requiredBytes);
+        if (result.encoded === 0) throw new Error("A nonempty key batch made no progress");
+        yield { keys, offset: cursor - from, count: result.encoded };
+        cursor += result.encoded;
+      }
+    } finally {
+      // Back to its first 4 KiB once its keys are used: a grown writer held nothing's credit
+      // between statements, and a live step's charge sizes its growth from there
+      // (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`).
+      keys.writer.reset();
     }
   }
 

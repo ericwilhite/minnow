@@ -4,7 +4,7 @@
  * reader that returns rows as plain values through the access contracts.
  */
 import type { SqlTypeDescriptor } from "../types.js";
-import type { ColumnDef, TableInput } from "../access/catalog.js";
+import type { ColumnDef, IndexDef, TableDef, TableInput } from "../access/catalog.js";
 import type { TableRules } from "../access/modify.js";
 import type { Snapshot, TableSnapshot } from "../access/snapshot.js";
 import type {
@@ -145,6 +145,35 @@ export function column(
     identitySequence: null,
     missing: null,
   } satisfies Omit<ColumnDef, "id">;
+}
+
+/**
+ * Table 1's definition for a fixture that builds no catalog, its indexes ordered secondaries unless
+ * given otherwise. It is typed in full with no cast, so a field `TableDef` or `IndexDef` makes
+ * required fails to compile here rather than reach the engine as `undefined`.
+ */
+export function tableDef(
+  columns: readonly ColumnDef[],
+  indexes: ReadonlyArray<Pick<IndexDef, "id"> & Partial<IndexDef>> = [],
+): TableDef {
+  return {
+    id: 1,
+    name: "t",
+    schemaVersion: 1,
+    columns,
+    primaryKey: null,
+    indexes: indexes.map((index) => ({
+      name: `i${String(index.id)}`,
+      tableId: 1,
+      columnIds: [],
+      unique: false,
+      kind: "ordered",
+      role: "secondary",
+      ...index,
+    })),
+    foreignKeys: [],
+    checks: [],
+  };
 }
 
 export function tableInput(

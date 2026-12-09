@@ -15146,3 +15146,23 @@ export const REPLAY_COARSE_SCHEDULE_REACH = [
   "admission served during replay",
   "replay waited",
 ] as const;
+
+/** LIVE_KEY_BATCH_UNADMITTED_GROWTH: a live insert step's key batch, charged by its step
+ * (next/write/live-key-batch.test.ts). */
+export const LIVE_KEY_BATCH_REACH = [
+  "the batch grows past 4 KiB",
+  "the batch reaches the batch target",
+  "the widest index is not the first",
+  "the offsets grow",
+  "a foreign key's child keys are the widest",
+  "a step opens a new memtable",
+] as const;
+
+/** A live key batch's key past the batch target, held alone up to twice its size: a later column
+ * grows it again beside the buffer it replaces (next/write/step-charge-key-batch.test.ts). */
+export const LIVE_KEY_PAST_TARGET_REACH = [
+  "a key passes the batch target",
+  "a later column regrows a key past the target",
+  "a NULL follows a key past the target",
+  "a foreign key's child key passes the target",
+] as const;

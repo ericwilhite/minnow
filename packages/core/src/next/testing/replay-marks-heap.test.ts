@@ -15,7 +15,7 @@
  * hold, from the first mark replayed to the last: the gap stays within 8 MiB, the review's bound.
  */
 import { expect, it } from "vitest";
-import type { TableDef } from "../access/catalog.js";
+import type { ColumnDef } from "../access/catalog.js";
 import type { Vector } from "../vector/vector.js";
 import { openNativeOwner } from "../owner/native-boot.js";
 import { WriteCredits } from "../write/credits.js";
@@ -33,6 +33,7 @@ import {
   INT,
   ints,
   locators,
+  tableDef,
   tableInput,
   TEXT,
 } from "../write/test-support.js";
@@ -231,21 +232,20 @@ it.each([
 ] as const)(
   "charges a version's step descriptors what they retain (%i columns, %i indexes)",
   (width, indexCount, keyColumns) => {
-    const def = {
-      id: 1,
-      schemaVersion: 1,
-      columns: Array.from({ length: width }, (_, c) => ({
-        ...column(`c${String(c)}`, c % 2 === 0 ? TEXT : INT),
-        id: c + 1,
-      })),
-      indexes: Array.from({ length: indexCount }, (_, i) => ({
+    const def = tableDef(
+      Array.from(
+        { length: width },
+        (_, c) =>
+          ({
+            ...column(`c${String(c)}`, c % 2 === 0 ? TEXT : INT),
+            id: c + 1,
+          }) as unknown as ColumnDef,
+      ),
+      Array.from({ length: indexCount }, (_, i) => ({
         id: 1000 + i,
-        tableId: 1,
         columnIds: Array.from({ length: keyColumns }, (_, k) => ((i + k) % width) + 1),
-        unique: false,
-        role: "secondary",
       })),
-    } as unknown as TableDef;
+    );
     // As `#replayStepTables` builds them: the positions map, the invalid set, the key holder, four
     // step tables sharing one table copy, and the coarse table.
     const build = () => {

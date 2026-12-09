@@ -95,6 +95,10 @@ export function captureRekey(
   } catch {
     if (charged) budget.free(bytes);
     return "reset";
+  } finally {
+    // The live key batch back to its first 4 KiB, as `#encode` leaves it (write/transaction.ts): a
+    // wide primary key grew it, and nothing holds it between statements.
+    keys.writer.reset();
   }
 }
 
