@@ -404,11 +404,10 @@ for (const store of STORES)
       capture: boolean;
       armed: boolean;
       publishes: number;
-      reads: Array<{ raw: number; beside: number }>;
+      reads: number;
       physical?: Uint8Array;
       filler?: Grant;
-    } = { capture: false, armed: false, publishes: 0, reads: [] };
-    let capBytes = 0;
+    } = { capture: false, armed: false, publishes: 0, reads: 0 };
     wrapSessions(backend, (session, key) => {
       if (key === "publish" && seen.armed)
         return async (root: Uint8Array) => {
@@ -416,24 +415,20 @@ for (const store of STORES)
           await session.publish(root);
         };
       if (key === "readRootSlot" && seen.capture)
-        return async (slot: 0 | 1) => {
-          const raw = (await session.readRootSlot?.(slot)) ?? null;
-          seen.reads.push({
-            raw: raw?.length ?? 0,
-            beside: capBytes - (seen.physical?.length ?? 0),
-          });
-          return raw;
+        return (slot: 0 | 1) => {
+          seen.reads++;
+          return session.readRootSlot?.(slot) ?? Promise.resolve(null);
         };
       return undefined;
     });
-    // A large old root (1,153 tables): the slot the deciding read would load.
+    // Put the old row in a published snapshot. The size does not matter: a pre-publish
+    // cancellation must not read either slot at all to decide the outcome.
     const first = await openOwner(backend, 64);
-    await first.client.importSnapshot(await archive(-1, 1152));
+    await first.client.importSnapshot(await archive(-1));
     await first.close();
     const target = await openOwner(backend, 64);
     const bytes = await archive(1);
     const g = target.g;
-    capBytes = g.capBytes;
     const admit = g.admit.bind(g);
     g.admit = async (options: AdmitOptions) => {
       if (options.label === "snapshot publication check") await abortAndSettle(stop, reason);
@@ -465,7 +460,7 @@ for (const store of STORES)
     expect(await freshRows(backend, 64)).toEqual([[-1]]);
     expect(seen.publishes).toBe(0);
     expect(result).toBe(reason);
-    for (const read of seen.reads) expect(read.raw).toBeLessThanOrEqual(read.beside);
+    expect(seen.reads, "slot reads after a pre-publish cancellation").toBe(0);
   }, 180_000);
 
 // P2 (lead ruling 2026-11-30, torn slot): the slot an interrupted publish tore has no decoded root

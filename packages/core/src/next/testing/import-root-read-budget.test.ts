@@ -4,14 +4,13 @@
  * root-read-budget scenario).
  *
  * Law (memory/README.md "Holder inventory", GOVERNOR-WAIT-POLICY): every byte the owner reads is
- * funded by a grant. The publication check is admitted for the larger stored slot once the old
- * path closes, and grown to the new root's size before that root is published; so each slot read
- * fits in what the import itself holds, whatever else holds the rest of the cap.
+ * funded by a grant. The publication check reserves the maximum slot size before the baseline
+ * read and again before attempting publication, so the deciding reads fit in what the import
+ * itself holds, whatever else holds the rest of the cap.
  *
- * One root holds 1,153 tables, so it is large: the snapshot's, or the old database's. The
- * publish's acknowledgement is lost after a durable write and the caller cancels at that moment;
- * the reopen then finds the governor full and is refused, and the slots are read to decide the
- * answer: published (53200).
+ * One root holds 65 tables: the snapshot's or the old database's. The publish's acknowledgement
+ * is lost after a durable write and the caller cancels at that moment. The reopen then finds the
+ * governor full and is refused, and the slots are read to decide the answer: published (53200).
  */
 import { IDBFactory } from "fake-indexeddb";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -24,6 +23,7 @@ import { OwnerServer } from "../owner/server.js";
 import { openIndexedDb } from "../storage/idb-like.js";
 import { createIndexedDbBackend } from "../storage/indexeddb.js";
 import { createOpfsBackend } from "../storage/opfs.js";
+import { decodeRootSlot } from "../storage/root-slot.js";
 import { SimLocks } from "../storage/sim-disk.js";
 import { backendFor, freshRows, openOwner, outcome, seedOld } from "./import-outcome-support.js";
 import { snapshotOwner } from "./snapshot-owner-support.js";
@@ -31,19 +31,20 @@ import { snapshotOwner } from "./snapshot-owner-support.js";
 const M = 2 ** 20;
 const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-const archives = new Map<boolean, Uint8Array>();
-/** A snapshot of `t` (1), with 1,152 more tables when `large` (a large root). */
-async function snapshot(large: boolean): Promise<Uint8Array> {
-  const known = archives.get(large);
+const archives = new Map<string, Uint8Array>();
+/** A snapshot of `t`, with 64 more tables when `large`. */
+async function snapshot(large: boolean, row = 1): Promise<Uint8Array> {
+  const key = `${String(large)}/${String(row)}`;
+  const known = archives.get(key);
   if (known !== undefined) return known;
   const db = await snapshotOwner("OPFS", "source");
   const client = await db.current.connect();
   await client.query("create table t(v integer)");
-  await client.query("insert into t values(1)");
+  await client.query("insert into t values($1)", [row]);
   if (large)
-    for (let i = 0; i < 1152; i++) await client.query(`create table more_${String(i)}(id int)`);
+    for (let i = 0; i < 64; i++) await client.query(`create table more_${String(i)}(id int)`);
   const archive = await client.exportSnapshot();
-  archives.set(large, archive);
+  archives.set(key, archive);
   await db.close();
   return archive;
 }
@@ -52,6 +53,7 @@ afterEach(() => vi.restoreAllMocks());
 
 interface Read {
   readonly bytes: number;
+  readonly publicationCredit: number;
   /** What the cap leaves free, and what is held beside the competing finite grant. */
   readonly free: number;
   readonly besideFiller: number;
@@ -79,6 +81,9 @@ for (const store of ["OPFS", "IndexedDB"] as const)
               locks: new SimLocks(),
             });
       const reads: Read[] = [];
+      const publicationChecks: Grant[] = [];
+      let oldSequence = -1;
+      let oldSlot: 0 | 1 = 0;
       // Changed inside callbacks the compiler cannot follow.
       const seen: {
         pressure: boolean;
@@ -122,11 +127,31 @@ for (const store of ["OPFS", "IndexedDB"] as const)
             if (key === "readRootSlot" && target.readRootSlot !== undefined) {
               const read = target.readRootSlot.bind(target);
               return async (slot: 0 | 1) => {
-                const raw = await read(slot);
+                const publicationCredit = publicationChecks.reduce(
+                  (sum, grant) => sum + grant.held,
+                  0,
+                );
+                // The lost reply can be decided as soon as the new slot is read. In the old-large
+                // arm present the larger old slot first so the check has to fund that read too.
+                const raw = await read(
+                  seen.pressure && large === "the old database" && oldSlot === 1
+                    ? slot === 0
+                      ? 1
+                      : 0
+                    : slot,
+                );
+                if (seen.armed && !seen.published) {
+                  const sequence = decodeRootSlot(raw, true)?.sequence ?? -1;
+                  if (sequence > oldSequence) {
+                    oldSequence = sequence;
+                    oldSlot = slot;
+                  }
+                }
                 const g = seen.governor;
                 if (seen.pressure && g !== undefined)
                   reads.push({
                     bytes: raw?.byteLength ?? 0,
+                    publicationCredit,
                     free: g.capBytes - g.usedBytes,
                     besideFiller: g.usedBytes - (seen.filler?.held ?? 0),
                   });
@@ -181,9 +206,8 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       const first = await open(64);
       await first.client.query("create table t(v integer)");
       await first.client.query("insert into t values(-1)");
-      // A large old root: the old database is itself an imported large snapshot (its catalog is
-      // in its root; tables created over the protocol stay in the log until a checkpoint).
-      if (large === "the old database") await first.client.importSnapshot(await snapshot(true));
+      // Import publishes the old database's larger root before the tested replacement starts.
+      if (large === "the old database") await first.client.importSnapshot(await snapshot(true, -1));
       await first.close();
 
       const target = await open(64);
@@ -193,6 +217,11 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       let fitsAtEntry = true;
       // After the publish, finite work holds every byte left, so the reopen cannot fit.
       g.admit = async (options: AdmitOptions) => {
+        if (options.label === "snapshot publication check") {
+          const grant = await admit(options);
+          publicationChecks.push(grant);
+          return grant;
+        }
         if (!seen.published || options.label !== "native owner startup") return admit(options);
         // And what the load released since: the reopen cannot fit.
         const left = g.capBytes - g.usedBytes;
@@ -228,9 +257,15 @@ for (const store of ["OPFS", "IndexedDB"] as const)
       expect((outcome as Error).message).toMatch(/published/);
       // Until a slot shows the new root (#71 r10 review P2: one is enough).
       expect(reads.length, "a slot read under pressure").toBeGreaterThan(0);
-      // Each read fits in what is held beside the finite grant: the import funded it.
-      for (const read of reads)
+      expect(
+        Math.max(...reads.map((read) => read.bytes)),
+        "the larger slot was read",
+      ).toBeGreaterThan(1024);
+      // Free bytes or another holder's credit cannot pay for this read.
+      for (const read of reads) {
+        expect(read.bytes, JSON.stringify(read)).toBeLessThanOrEqual(read.publicationCredit);
         expect(read.bytes, JSON.stringify(read)).toBeLessThanOrEqual(read.free + read.besideFiller);
+      }
     }, 180_000);
 
 // SNAPSHOT_BUSY_FINISH_SWEPT_AS_ABANDONED: at the fixture's 150 s cutoff the sweep currently
