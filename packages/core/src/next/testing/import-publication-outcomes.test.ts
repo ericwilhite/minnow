@@ -19,6 +19,7 @@
  * load reports the check among what it keeps (a load one byte above its bound is refused at once).
  */
 import { expect, it } from "vitest";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import type { AdmitOptions, Grant, NativeGrantGroupOptions } from "../memory/governor.js";
 import { decodeRootSlot } from "../storage/root-slot.js";
 import {
@@ -414,10 +415,20 @@ for (const store of STORES)
           seen.publishes++;
           await session.publish(root);
         };
-      if (key === "readRootSlot" && seen.capture)
-        return (slot: 0 | 1) => {
-          seen.reads++;
-          return session.readRootSlot?.(slot) ?? Promise.resolve(null);
+      // Observe calls even if the owner obtained the reader before cancellation.
+      if (key === "readRootSlot") {
+        const read = session.readRootSlot?.bind(session);
+        if (read !== undefined)
+          return (slot: 0 | 1) => {
+            if (seen.capture) seen.reads++;
+            return read(slot);
+          };
+      }
+      // These access the backing slots without calling readRootSlot on the proxy.
+      if (key === "readRoot" || key === "readPreviousRoot")
+        return () => {
+          if (seen.capture) seen.reads++;
+          return session[key]();
         };
       return undefined;
     });
@@ -505,7 +516,7 @@ for (const store of STORES)
           // A torn slot beside an intact current root (storage/contract.ts: permitted).
           const raw =
             seen.armed && slot === (seen.published ? 1 - torn : torn)
-              ? new Uint8Array(512 * 1024).fill(0x5a)
+              ? new Uint8Array(ROOT_SLOT_MAX_BYTES).fill(0x5a)
               : ((await io.readRootSlot?.(slot)) ?? null);
           if (seen.armed)
             reads.push({
@@ -560,7 +571,7 @@ for (const store of STORES)
     expect(result.message).toMatch(/published/);
     // The baseline read and the deciding read, each slot.
     expect(reads.length).toBeGreaterThanOrEqual(4);
-    expect(reads.some((read) => read.raw === 512 * 1024)).toBe(true);
+    expect(reads.filter((read) => read.raw === ROOT_SLOT_MAX_BYTES)).toHaveLength(2);
     for (const read of reads) expect(read.raw).toBeLessThanOrEqual(read.held);
     // Held only for the reads: released after the baseline, and before the reopen.
     expect(lifetime).toEqual({ atLoad: 0, atReopen: 0 });
