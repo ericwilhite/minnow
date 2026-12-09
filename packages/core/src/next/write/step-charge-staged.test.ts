@@ -9,11 +9,11 @@
  * the memtable's first rows (none for integer columns beyond 4 B each).
  */
 import { expect, it } from "vitest";
-import type { ColumnDef, TableDef } from "../access/catalog.js";
+import type { ColumnDef } from "../access/catalog.js";
 import { KEY_DELTA_OBJECT_BYTES } from "./key-hash.js";
 import { Memtable } from "./memtable.js";
 import { stagedGroupBytes } from "./step-charge.js";
-import { column, INT } from "./test-support.js";
+import { column, INT, tableDef } from "./test-support.js";
 
 it("admits a staged group's memtable for what it makes, its key deltas' objects once", () => {
   const columns = [column("id", INT), column("k", INT)].map(
@@ -22,7 +22,10 @@ it("admits a staged group's memtable for what it makes, its key deltas' objects 
   for (const indexes of [0, 1, 4, 12])
     for (const deleted of [0, 1, 6, 7, 768, 65_536]) {
       const ids = Array.from({ length: indexes }, (_, k) => k + 1);
-      const def = { id: 1, columns, indexes: ids.map((id) => ({ id })) } as unknown as TableDef;
+      const def = tableDef(
+        columns,
+        ids.map((id) => ({ id })),
+      );
       let held = 0,
         peak = 0;
       const charge = {

@@ -60,7 +60,7 @@ import {
   takesRows,
   type StepTable,
 } from "./step-charge.js";
-import { column, INT, ints, TEXT, texts } from "./test-support.js";
+import { column, INT, ints, tableDef, TEXT, texts } from "./test-support.js";
 
 const BIGINT: PhysicalType = { kind: "int64" };
 type Kind = "int" | "bigint" | "text" | "numeric" | "interval";
@@ -325,15 +325,12 @@ for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03])
         );
         const indexes = s.indexes.map((index, i) => ({
           id: s.idBase + i,
-          tableId: 1,
           columnIds: index.columns,
-          unique: false,
-          role: "secondary",
         }));
         const invalid = new Set(
           s.indexes.flatMap((index, i) => (index.invalid ? [s.idBase + i] : [])),
         );
-        const def = { id: 1, schemaVersion: 1, columns, indexes } as unknown as TableDef;
+        const def = tableDef(columns, indexes);
         const counter = counting();
         const memtable = new Memtable(
           1,
@@ -546,7 +543,7 @@ for (const seed of seedsFor("next-step-charge-crossing", [0x7c11, 0x7c12, 0x7c13
         const columns = kinds.map(
           (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
         );
-        const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+        const def = tableDef(columns);
         const counter = counting();
         const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
         const lengthsOf = (length: number, rows: number) =>
@@ -677,7 +674,7 @@ for (const seed of seedsFor("next-step-charge-live-columns", [0x7c31, 0x7c32, 0x
         const columns = kinds.map(
           (kind, id) => ({ ...column(`c${String(id)}`, TYPES[kind]), id }) as unknown as ColumnDef,
         );
-        const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+        const def = tableDef(columns);
         const counter = counting();
         const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
         const fixed = { wide: false, tier: "safe" as const, specials: false };
@@ -975,12 +972,9 @@ for (const { seed, label, steps, numRuns } of seedsFor(
         );
         const indexes = c.indexes.map((columnIds, i) => ({
           id: 100 + i,
-          tableId: 1,
           columnIds,
-          unique: false,
-          role: "secondary",
         }));
-        const def = { id: 1, schemaVersion: 1, columns, indexes } as unknown as TableDef;
+        const def = tableDef(columns, indexes);
         const counter = counting();
         // Replay's memtables charge their key deltas' objects (`KEY_DELTA_OBJECT_BYTES`).
         const create = () =>
@@ -1225,12 +1219,9 @@ it("a replay step repeating a stored key at full key arrays is charged no key gr
   const columns = [{ ...column("c0", INT), id: 0 } as unknown as ColumnDef];
   const indexes = Array.from({ length: 4 }, (_, i) => ({
     id: 100 + i,
-    tableId: 1,
     columnIds: [0],
-    unique: false,
-    role: "secondary",
   }));
-  const def = { id: 1, schemaVersion: 1, columns, indexes } as unknown as TableDef;
+  const def = tableDef(columns, indexes);
   const counter = counting();
   const memtable = new Memtable(
     1,
@@ -1311,7 +1302,7 @@ it.each([
   "charges a long row at the chunk boundary (a step of %i rows, row %i long, NULLs %s)",
   (count, long, nulls) => {
     const columns = [{ ...column("v", TEXT), id: 0 } as unknown as ColumnDef];
-    const def = { id: 1, schemaVersion: 1, columns, indexes: [] } as unknown as TableDef;
+    const def = tableDef(columns);
     const counter = counting();
     const memtable = new Memtable(1, 0, 1, columns, [], counter.charge);
     memtable.append(

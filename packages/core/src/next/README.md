@@ -211,10 +211,16 @@ not take the step's rows (`memtableTakes`, the rule `liveMemtable` decides by) g
 keys are their encoded bytes (a marker and each column's encoded width, a varlen value with its
 escaped 0x00 bytes), a key delta grows by the step's distinct non-NULL keys it does not already hold (`deltaKeys`, in a logged insert's steps and an index build's chunks, `#backfillEntries`: looked up in the live delta only when they would resize it, and only until no find can change the charge, each key encoded in one lookup replay holds admitted from its first insert into a table with indexes or its first index build until it ends, across tables, as wide as the longest key the widest table's indexes accept plus 16 KiB recording the slots it finds, about 55 KiB for a text secondary index and 64 KiB for a text primary key, `#holdLookup`, `KeyLookup`, so pricing never depends on credit the account could give back; a key it holds adds an entry, and the step's put adds the rows it found at their slots without encoding them again, `putKeys`; a key's bytes are its encoded length, a NUMERIC value's included, `decimalKeyBytes`); a tuple with a NULL is never encoded, so a wide value beside a NULL never reaches the key batch (`putKeys`); an inserted step's keys go in once its rows are in, one index after another (`#putEntries`: each delta peaks beside the deltas filled before it at their final growth, and beside every chunk at its final size); and a
 key batch and a fresh arena by their exact growth. A step whose quick upper bound fits the account at once is admitted that bound (`StepTable.bound`: every entry a new key, a varlen key at twice its bytes, `#replayStepBounded`); the exact charge is sized only when the step must wait or be refused, so a refusal names the same amount. A hold that fits the credit the account already holds takes no step (`#replayHold`). Live inserts keep the wider bounds (their text arenas each at its own peak, summed): their
-slack also holds the live writer's key batch as a step's keys grow it from 4 KiB, which no live step
-charges, and covers admitted rows reclaimed before a step stores them and the rollback pin no step
-charges, which exact charges expose there. While recovering, the commit account keeps only the log appender's header
-beside what it has allocated (the appender is built when recovery ends).
+slack covers admitted rows reclaimed before a step stores them and the rollback pin no step
+charges, which exact charges expose there. A live step is also charged the live writer's key batch
+as its keys grow it from 4 KiB, at the widest of its indexes' and enforced foreign keys' key bounds,
+with its offsets (`liveKeyBatchBytes`). Past the batch target its keys are encoded a target at a
+time, so it is charged a full batch, or for one key past the target (a foreign key's child key or a
+tuple with a NULL, which no index limit counts), twice that key's encoded length (its varlen bytes
+with each 0x00 escaped, and 32 B a column): each later column regrows it beside the buffer it
+replaces. The writer goes back to 4 KiB once a step's keys are used (`#encode`), and after a re-key
+(`captureRekey`). While recovering, the commit account keeps only the log appender's header beside
+what it has allocated (the appender is built when recovery ends).
 `testing/replay-admission.test-support.ts` (run in eight files, `replay-admission-generated-1..8.test.ts`: each seed's drawn histories in two halves, then its corners, each seed's reach asserted over its three in `replay-admission-seed-1|2.reach.test.ts`; then the pinned examples) generates tails (multi-row, one large value, one
 value of 12-15 MiB, a small row after a full memtable, one commit past 2,048 rows, deletes only,
 index rebuilds over narrow, wide, duplicate and composite keys (text keys with 0x00 bytes among them) and over small groups of

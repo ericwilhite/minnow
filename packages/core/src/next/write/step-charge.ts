@@ -70,10 +70,9 @@ export interface StepTable {
    * Log replay (write/engine.ts `#replayRows`, `#backfill`): charged what the step stores. A
    * replay step runs alone and holds its admitted rows and metadata until it has stored them
    * (`#replayStep`). A live insert keeps the wider bounds (2 × input for a fresh arena or a key,
-   * growth against any live memtable, text arenas summed): their slack also holds the live
-   * writer's key batch as the step's keys grow it, which no live step charges (write/step-hold.test.ts
-   * "completes a live insert of resized text columns ..."), and covers admitted rows reclaimed
-   * before the step stores them and the rollback pin no step charges, which exact charges expose.
+   * growth against any live memtable, text arenas summed): their slack covers admitted rows
+   * reclaimed before the step stores them and the rollback pin no step charges, which exact charges
+   * expose. A live step's key batch is charged apart (`liveKeyBatchBytes`).
    */
   readonly replay?: boolean;
   /**
@@ -450,7 +449,13 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
       }
     }
     lazy += widen;
-    if (t.replay !== true) return growth(t, columns, plan) + lazy + deltaGrowth(t, columns, plan);
+    if (t.replay !== true)
+      return (
+        growth(t, columns, plan) +
+        lazy +
+        deltaGrowth(t, columns, plan) +
+        liveKeyBatchBytes(t, columns, plan, WIDEST.bytes)
+      );
     // Replay appends a step's rows, then puts their keys (`#putEntries`): the arenas' replaced
     // halves are gone before a key delta grows (`REPLAY_DUP_TEXT_INDEX_SLACK`: a text index's
     // 8 MiB key arena resize was summed with the text arena's).
@@ -486,11 +491,97 @@ export function stepCharge(t: StepTable, columns: readonly Vector[], plan: RowPl
     // Replay: a one-row step's one resize; several rows' arenas are charged in `opening`.
     fresh += t.replay === true ? (plan.count === 1 ? oneRowArenaBytes(data) : 0) : 2 * data;
   }
+  if (t.replay === true)
+    return open.bytes + Math.max(fresh, grown.peak) + deltaCharge(t, columns, plan, true);
   return (
     open.bytes +
     Math.max(fresh, grown.peak) +
-    (t.replay === true ? deltaCharge(t, columns, plan, true) : deltaGrowth(t, columns, plan))
+    deltaGrowth(t, columns, plan) +
+    liveKeyBatchBytes(t, columns, plan, WIDEST.bytes)
   );
+}
+
+/**
+ * What a live insert step's keys grow the live writer's key batch by (LIVE_KEY_BATCH_UNADMITTED_GROWTH:
+ * write/engine.ts `WritePathImpl.keys`, one batch every statement encodes into, was in no step's
+ * charge; a 23 KB step grew it from 4 KiB to 512 KiB, each replaced buffer beside the next, and was
+ * refused part way beside a reader admitted after it). Write/transaction.ts `#insertRows` encodes
+ * one index's keys at a time (`#putValidKeys`, each `encodeKeyBatch` resetting the writer first),
+ * then an enforced foreign key's child keys (`#childChecks`), so the batch peaks at the widest of
+ * them, `widest` the indexes' (`deltaCharge`'s, at the live bound `keyBytes`). Its writer grows from
+ * the 4 KiB `#encode` leaves it at (`keyWriterBytes`). Keys past the batch target in all are
+ * encoded a target at a time, and a key past the target alone is held alone, up to twice its size:
+ * a foreign key's child key (no index limit) or a tuple with a NULL (encoded, then skipped; an
+ * index limit counts no such tuple). So past the target the batch is sized from the step's largest
+ * key, at its encoded length for a row past the target (`largestKeyBytes`), not from all its keys
+ * as one. Its offsets grow to one more than the step's rows, a new array beside the old, past the
+ * 65 they start with (`KeyBatch.reserveOffsets`).
+ */
+export function liveKeyBatchBytes(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  widest: number,
+): number {
+  for (const fk of t.def.foreignKeys)
+    if (fk.enforced) widest = Math.max(widest, keyBytes(t, columns, plan, fk.columnIds));
+  let largest = 0;
+  if (widest > BATCH_TARGET_BYTES) {
+    for (const index of t.def.indexes)
+      if (!t.invalid(index.id))
+        largest = Math.max(largest, largestKeyBytes(t, columns, plan, index.columnIds));
+    for (const fk of t.def.foreignKeys)
+      if (fk.enforced) largest = Math.max(largest, largestKeyBytes(t, columns, plan, fk.columnIds));
+  }
+  return keyWriterBytes(widest, largest) + (plan.count + 1 > 65 ? 4 * (plan.count + 1) : 0);
+}
+
+/**
+ * The step's largest key over `columnIds`, exact enough to size a key past the batch target: 32
+ * bytes a column (its header, a fixed-width value, a varlen value's two-byte terminator) and each
+ * varlen value as `KeyWriter.escaped` writes it, its bytes and one more for each 0x00. A row is
+ * first sized from its offsets at the live bound, twice its varlen bytes; only a row whose bound
+ * passes the target is read for its 0x00 bytes. A row not read is within the target whatever its
+ * bytes, where `keyWriterBytes` sizes the batch at the target anyway. Pricing a past-target key at
+ * the live bound instead doubled a text key's charge: one 8 MiB text value at the end of a tuple
+ * with a NULL was charged 33,550,400 B for 8,388,612 B held and refused at a 96 MiB cap.
+ */
+function largestKeyBytes(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  columnIds: readonly number[],
+): number {
+  const varlen: Vector[] = [];
+  for (const id of columnIds) {
+    const vector = t.key(columns, id);
+    if (layoutOf(vector.type) === "varlen") varlen.push(vector);
+  }
+  const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
+  const fixed = 32 * columnIds.length;
+  let largest = fixed;
+  if (varlen.length > 0)
+    for (let i = plan.from; i < plan.from + plan.count; i++) {
+      const row = plan.rows === null ? i : (plan.rows[i] ?? 0);
+      let bytes = 0;
+      for (const vector of varlen) {
+        sourceSlot(vector, row, slot);
+        if (slot.index < 0 || slot.flat.data.layout !== "varlen") continue;
+        const offsets = slot.flat.data.offsets;
+        bytes += (offsets[slot.index + 1] ?? 0) - (offsets[slot.index] ?? 0);
+      }
+      if (fixed + 2 * bytes > BATCH_TARGET_BYTES)
+        for (const vector of varlen) {
+          sourceSlot(vector, row, slot);
+          if (slot.index < 0 || slot.flat.data.layout !== "varlen") continue;
+          const { bytes: data, offsets } = slot.flat.data;
+          const value = data.subarray(offsets[slot.index] ?? 0, offsets[slot.index + 1] ?? 0);
+          for (let at = value.indexOf(0); at >= 0; at = value.indexOf(0, at + 1)) bytes++;
+        }
+      else bytes *= 2;
+      if (fixed + bytes > largest) largest = fixed + bytes;
+    }
+  return largest;
 }
 
 /** Whether `liveMemtable` keeps `live` for the step and every row lands in its last chunk,
@@ -547,6 +638,13 @@ export function keyInputBytes(vector: Vector, plan: RowPlan): number {
  * (#70 round 5: 32 bytes for a 5-byte int key made a composite all-int key's arenas look 6x their
  * size): per key and column its marker byte, then its value's width (`keyValueBytes`), and for a
  * varlen value its bytes as escaped (`keyInputBytes`). A NULL is the marker alone.
+ *
+ * Both bounds count a decimal key at a fixed width (32 bytes a live column, 33 replay's), which
+ * holds because a stored decimal's coefficient is at most 128 bits, 39 digits: its key is at most
+ * 1 + 26 bytes (`decimalKeyBytes`), and a wider value is refused before its row is stored, so
+ * before its keys are encoded (write/columns.ts `pastInt128`, "numeric-past-128-bits";
+ * write/step-hold.test.ts "refuses a NUMERIC key past 128 bits before encoding it"). A change that
+ * lifts that refusal must widen both bounds in the same change: a 1,000-digit key is 507 bytes.
  */
 export function keyBytes(
   t: StepTable,
@@ -603,6 +701,8 @@ export function deltaGrowth(t: StepTable, columns: readonly Vector[], plan: RowP
 
 /** `appendBytes`' replaced half, for `deltaCharge` and `openingParts` (one at a time). */
 const OVERLAP: DeltaOverlap = { overlap: 0 };
+/** The largest of one index's key bytes `deltaCharge` last counted (`liveKeyBatchBytes`). */
+const WIDEST = { bytes: 0 };
 
 /**
  * `deltaGrowth`, or with `sequential`, replay's: `#putEntries` puts a step's keys one index after
@@ -626,6 +726,7 @@ function deltaCharge(
   if (!usable && t.replay === true) return 0;
   let bytes = 0,
     peak = 0;
+  WIDEST.bytes = 0;
   for (let i = 0; i < t.def.indexes.length; i++) {
     const index = need(t.def.indexes[i]);
     if (t.invalid(index.id)) continue;
@@ -647,6 +748,7 @@ function deltaCharge(
       continue;
     }
     const added = deltaKeys(t, columns, plan, index.columnIds, delta);
+    if (added.keyBytes > WIDEST.bytes) WIDEST.bytes = added.keyBytes;
     if (delta !== undefined) {
       bytes += delta.appendBytes(added.keys, added.entries, added.keyBytes, OVERLAP);
       if (sequential) {
@@ -1584,11 +1686,15 @@ export function coarseLiveBound(
  * `KeyWriter.#ensure`). The buffer doubles from 4 KiB, a resize holding the replaced buffer beside
  * the new one (at most half of it), and stops at the batch target (`BATCH_TARGET_BYTES`): the batch
  * is emitted and the writer reset, so more key bytes than the target are encoded a target at a
- * time, except that one key larger than the target is held alone, at its own size.
+ * time, except that one key larger than the target is held alone. Past the target the writer grows
+ * to exactly what each of that key's columns needs, each new buffer beside the one it replaces,
+ * which is nearly as large: up to twice the key (a bytea of zero bytes, escaped to twice its
+ * length, then an INT: 2 MiB of key held 4 MiB).
  */
 export function keyWriterBytes(keyBytes: number, largestKey: number): number {
   const held = keyBytes <= BATCH_TARGET_BYTES ? keyBytes : Math.max(BATCH_TARGET_BYTES, largestKey);
   if (held <= 4096) return 0;
+  if (held > BATCH_TARGET_BYTES) return 2 * held - 4096;
   let size = 4096;
   while (size < held) size *= 2;
   return Math.min(size, Math.max(held, BATCH_TARGET_BYTES)) + size / 2 - 4096;

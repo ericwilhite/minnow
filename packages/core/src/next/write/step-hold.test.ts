@@ -34,6 +34,8 @@ import { WritePathImpl } from "./engine.js";
 import { TableWriterImpl } from "./transaction.js";
 import { ViewIndex } from "./view.js";
 import { ReadDeniedError } from "../storage/extents.js";
+import { UnsupportedPlanError } from "../errors.js";
+import type { FlatVector } from "../vector/vector.js";
 import {
   autocommit,
   batch,
@@ -2166,13 +2168,14 @@ it("clears the row floor only on the newest hold's release, by identity", async 
 /**
  * A live insert's text arenas are charged each at its own peak, summed (REPLAY_LIVE_COLUMNS_SUMMED
  * keeps the sum for live inserts; only replay charges the live chunk's columns one after another).
- * The live writer's key batch (`WritePathImpl.keys`, grown from 4 KiB as a step's keys are encoded)
- * is in no live step's charge, and the sum's margin is what holds it here. Two text columns of the
- * live chunk resize once each, 512 KiB to 1 MiB, value by value (every fifth value NULL); a third,
- * indexed, has room in its arena and its key delta and takes 100 keys of 4,003 B. The step
- * allocates 1,830,944 B: its arenas at their final sizes beside the key batch. Summed, it is
- * charged 2,120,148 B; one column after another, 1,595,860 B. Once it is admitted a reader takes
- * every free byte: it completes as it does alone (G1), where the prefix refuses it part way, 53200.
+ * Two text columns of the live chunk resize once each, 512 KiB to 1 MiB, value by value (every
+ * fifth value NULL); a third, indexed, has room in its arena and its key delta and takes 100 keys of
+ * 4,003 B. The step allocates 1,830,944 B: its arenas at their final sizes beside the live writer's
+ * key batch (`WritePathImpl.keys`, grown from 4 KiB as the keys are encoded). Its arenas are
+ * charged 2,120,148 B summed, 1,595,860 B one column after another. Before the key batch was
+ * charged (LIVE_KEY_BATCH_UNADMITTED_GROWTH, `liveKeyBatchBytes`) only the sum's margin held it,
+ * and the prefix was refused part way here, 53200; the step is now charged its batch beside the
+ * sum. Once it is admitted a reader takes every free byte: it completes as it does alone (G1).
  */
 it("completes a live insert of resized text columns and an index's keys beside a reader admitted after it", async () => {
   const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
@@ -2241,6 +2244,152 @@ it("completes a live insert of resized text columns and an index's keys beside a
   } finally {
     proto.admit = admit;
     (reader as Grant | null)?.close();
+    await h.close();
+  }
+}, 60_000);
+
+/**
+ * A live insert step's key batch (LIVE_KEY_BATCH_UNADMITTED_GROWTH): the live writer's key batch
+ * (`WritePathImpl.keys`) grows from 4 KiB as the step's keys are encoded, each replaced buffer beside
+ * the next, and was in no live step's charge. The store of the case above; the step's text columns
+ * are NULL, so no arena grows, and its 100 keys of 4,003 B grow the batch to 512 KiB. It needed
+ * 22,996 B and allocated 782,368 B; once it is admitted a reader takes every free byte, and it was
+ * refused part way, 53200 "(32768 bytes, 0 available)". Charged its batch (`liveKeyBatchBytes`), it
+ * completes as it does alone (G1).
+ */
+it("completes a live insert whose keys grow the key batch beside a reader admitted after it", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
+  const proto = WritePathImpl.prototype as unknown as { admit: (...args: unknown[]) => unknown };
+  const admit = proto.admit;
+  let armed = false;
+  let reader: Grant | null = null;
+  proto.admit = function (this: unknown, ...args: unknown[]) {
+    const admitted = admit.apply(this, args);
+    const take = () => {
+      if (!armed) return;
+      armed = false;
+      const governor = h.governor;
+      reader = governor.tryAdmit({
+        label: "reader",
+        minimumBytes: governor.capBytes - governor.reserveBytes - governor.usedBytes,
+        spillable: false,
+      });
+    };
+    if (admitted instanceof Promise) return admitted.then(take);
+    take();
+    return admitted;
+  };
+  try {
+    const path = await h.open();
+    let table = 0;
+    await autocommit(path, async (s) => {
+      table =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("a", TEXT), column("b", TEXT), column("c", TEXT)], {
+              primaryKey: null,
+            }),
+          })
+        ).id ?? 0;
+    });
+    const c = need(need(path.catalog.table(table)).columns[2]).id;
+    await autocommit(path, async (s) => {
+      await s.changeCatalog({
+        kind: "createIndex",
+        index: { name: "c", tableId: table, columnIds: [c], unique: false, role: "secondary" },
+      });
+    });
+    const rows = (count: number, base: number, a: number | null, cWidth: number) =>
+      batch(
+        ...[0, 1].map(() =>
+          texts(
+            Array.from({ length: count }, (_, r) =>
+              a === null ? null : String(base + r).padEnd(a, "a"),
+            ),
+          ),
+        ),
+        texts(Array.from({ length: count }, (_, r) => String(base + r).padEnd(cWidth, "c"))),
+      );
+    await autocommit(path, (s) => s.table(table).insert(rows(300, 0, 1600, 3600), null));
+    await autocommit(path, (s) =>
+      s.table(table).insert(batch(texts([null]), texts([null]), texts(["k"])), null),
+    );
+    armed = true;
+    await autocommit(path, (s) => s.table(table).insert(rows(100, 1000, null, 4000), null));
+    expect(reader, "a reader took every free byte once the step was admitted").not.toBeNull();
+  } finally {
+    proto.admit = admit;
+    (reader as Grant | null)?.close();
+    await h.close();
+  }
+}, 60_000);
+
+/**
+ * The live and replay key bounds (write/step-charge.ts `keyBytes`) count a decimal key column at a
+ * fixed width (32 bytes live, 33 replay), which holds only because a stored NUMERIC's coefficient is
+ * at most 128 bits (39 digits, a key of at most 27 bytes). A wider one is refused before its row is
+ * stored, so before any key of it is encoded: nothing reaches the key batch or the index. A change
+ * that lifts this refusal ("numeric-past-128-bits") must widen both key bounds in the same change:
+ * a 1,000-digit key is 507 bytes.
+ */
+it("refuses a NUMERIC key past 128 bits before encoding it", async () => {
+  const h = new Harness("strict", "sim", undefined, undefined, { merges: { mode: "off" } });
+  try {
+    const path = await h.open();
+    const NUMERIC = { kind: "decimal", precision: null, scale: null } as const;
+    let table = 0;
+    await autocommit(path, async (s) => {
+      table =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("k", NUMERIC)], { primaryKey: null }),
+          })
+        ).id ?? 0;
+    });
+    const k = need(need(path.catalog.table(table)).columns[0]).id;
+    await autocommit(path, async (s) => {
+      await s.changeCatalog({
+        kind: "createIndex",
+        index: { name: "k", tableId: table, columnIds: [k], unique: false, role: "secondary" },
+      });
+    });
+    const values = Array.from({ length: 64 }, (_, r) =>
+      BigInt("8".repeat(990) + String(2 * r + 1).padStart(10, "1")),
+    );
+    const wide: FlatVector = {
+      form: "flat",
+      type: NUMERIC,
+      length: values.length,
+      validity: null,
+      data: {
+        layout: "decimal",
+        scale: 0,
+        scales: null,
+        coefficients: { repr: "wide", values },
+        specials: null,
+      },
+    };
+    let encoded = 0;
+    const keys = path.keys;
+    const reserve = keys.reserveOffsets.bind(keys);
+    keys.reserveOffsets = (entries: number) => {
+      encoded++;
+      return reserve(entries);
+    };
+    try {
+      const refused = await autocommit(path, (s) => s.table(table).insert(batch(wide), null)).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      expect(refused).toBeInstanceOf(UnsupportedPlanError);
+      expect((refused as UnsupportedPlanError).construct).toBe("numeric-past-128-bits");
+      expect(encoded, "no key of the refused rows was encoded").toBe(0);
+    } finally {
+      keys.reserveOffsets = reserve;
+    }
+  } finally {
     await h.close();
   }
 }, 60_000);

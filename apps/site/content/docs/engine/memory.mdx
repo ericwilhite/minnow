@@ -95,7 +95,11 @@ it waits (another transaction's snapshot came to keep more), and the other goes 
 snapshots keep memory inside an account another piece of work owns, the check counts it on both
 sides, so the statement may be refused with SQLSTATE 53200 earlier than it had to be. It is never
 left waiting for memory that cannot return: when the memory it could get falls below what it asks,
-it is refused at once.
+it is refused at once. An insert asks for its memory a step at a time, before the step stores
+anything: its rows, its index keys, and the buffer that encodes those keys and its foreign keys'
+keys, counted at its largest. That buffer takes at most about 1.5 MiB, except that a single key
+larger than 1 MiB is held alone and may take twice its size. The buffer goes back to 4 KiB once a
+statement's keys are used, so nothing of it stays held between statements.
 
 Opening a database after a crash works the same way. The rows written since the last flush are
 replayed from the log and stay in memory until the open finishes, with the deletes and index
