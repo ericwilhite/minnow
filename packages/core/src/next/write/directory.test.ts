@@ -115,7 +115,9 @@ describe("paged group directory", () => {
     // A deletion in the first page's first group: that page is rewritten at the next flush.
     await autocommit(path, (s) => s.table(t).delete(batch(locators([0], t)), null));
     await autocommit(path, (s) => s.table(t).insert(batch(ints([rows, rows + 1])), null));
-    await path.recycleLog();
+    // Flush that group without switching logs: the previous root still protects its page,
+    // and reopen must replay this last row.
+    await insert(rows + 2, 1);
     await path.quiesce();
     expect((await firstPage(groups + 1)).ref, "the deletion rewrote the full page").not.toEqual(
       full.ref,
@@ -131,7 +133,7 @@ describe("paged group directory", () => {
     const view = path.pin();
     const ids = (await rowsOf(view, t)).map((row) => Number(row[0]));
     view.release();
-    expect(ids.sort((a, b) => a - b)).toEqual(Array.from({ length: rows + 1 }, (_, i) => i + 1));
+    expect(ids.sort((a, b) => a - b)).toEqual(Array.from({ length: rows + 2 }, (_, i) => i + 1));
     await harness.space.audit();
     await harness.close();
   }, 300_000);
