@@ -22,7 +22,8 @@ import {
  * ## Reconnect
  * `reconnect(port)` opens the next generation and resends, unchanged, every request without a
  * terminal reply, except streams whose frames it already handed out (those fail with
- * `SessionLostError`). The ledger answers duplicates; a non-resendable request the new owner has
+ * `SessionLostError`: effect `none` for a read proven outside any transaction, `changesNothing`;
+ * `unknown` otherwise). The ledger answers duplicates; a non-resendable request the new owner has
  * not seen fails with `SessionLostError` and never runs. `connect(port)`, the first connection,
  * sends the same way every request made before it (while `connecting`), in issue order, with
  * the same request ids. Neither sends again a request already posted on the new connection
@@ -32,8 +33,9 @@ import {
  * `giveUp(detail)`: no owner was reachable for `DEFAULT_UNRESPONSIVE_AFTER_MS`. Every waiting
  * sent classified mutation fails with `OutcomeUnknownError` and keeps its wire seq for late
  * terminal collection. Other requests use `OwnerUnreachableError`: effect `none` if never sent
- * or a read outside any transaction (`changesNothing`), `unknown` if sent and unanswered. Unknown mutation results are discarded, not buffered. A sent BEGIN or unknown statement
- * leaves its session lost, as on a reconnect. New requests fail at once (`none`) until the next
+ * or a read proven outside any transaction (`changesNothing`), `unknown` if sent and unanswered
+ * otherwise. Unknown mutation results are discarded, not buffered. A sent BEGIN or unknown
+ * statement leaves its session lost, as on a reconnect. New requests fail at once (`none`) until the next
  * connection.
  *
  * ## Sessions bound to their generation
@@ -43,7 +45,7 @@ import {
  * open, end or change a transaction is never resendable. On a reconnect every sent, unanswered
  * request goes back unchanged, in send order, and the new owner's ledger resolves it (protocol.ts
  * "Exactly-once"): the client decides nothing but "never sent" (`none`) and "frames handed out"
- * (`unknown`). A session open at the loss, or with a BEGIN or unknown request unanswered, is
+ * (`none` for a read proven outside any transaction, `unknown` otherwise). A session open at the loss, or with a BEGIN or unknown request unanswered, is
  * lost: every new request on it fails with `SessionLostError("transaction")` without being
  * sent, until the owner confirms an explicit ROLLBACK ended it. Every failure, early or late,
  * reaches a cursor's consumer as well as its promise (`#refuse`, `#fail`).
@@ -648,9 +650,9 @@ export class ProtocolClient {
   /**
    * No owner was reachable for the unresponsive deadline (connector.ts): every waiting request
    * sent classified mutation fails with `OutcomeUnknownError` without settling its sequence.
-   * Other requests retain `OwnerUnreachableError`, effect `none` if never sent or a read outside any
-   * transaction (`changesNothing`), `unknown` if sent. A sent BEGIN or unknown statement leaves its session lost (a cause at its place, as
-   * on a reconnect). New requests fail at once until the next connection.
+   * Other requests retain `OwnerUnreachableError`, effect `none` if never sent or a read proven
+   * outside any transaction (`changesNothing`), `unknown` if sent otherwise. A sent BEGIN or
+   * unknown statement leaves its session lost (a cause at its place, as on a reconnect). New requests fail at once until the next connection.
    */
   giveUp(
     detail: string,

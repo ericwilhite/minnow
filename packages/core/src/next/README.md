@@ -3595,7 +3595,9 @@ not require a home cache directory.
   issued before it were queued, also those issued while another is being posted and across a
   reconnect. Only a request that was sent on the old connection can lose its session. After the first `unreachable` status, `unresponsiveAfterMs` (10 s by default) bounds
   waiting requests: `OwnerUnreachableError` reports effect `none` for a never-sent request and
-  `unknown` for an unanswered sent request. A sent BEGIN or unknown statement keeps its session
+  for a sent read proven to run outside any transaction (a `query()` or `cursor()` issued while
+  session 0 was known idle; rows it already returned are incomplete), and `unknown` for any other
+  unanswered sent request, including a read whose effect depends on a transaction. A sent BEGIN or unknown statement keeps its session
   lost until an explicit end. After the deadline, new requests fail immediately with `none` and
   trigger another connection attempt. A successful connection clears the deadline; closing cancels it.
   A continuously disconnected request therefore waits at most 15 s plus 10 s at defaults,
