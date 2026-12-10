@@ -65,6 +65,9 @@
     "next-owner/owner-worker.ts",
     "next-owner/broker-worker.ts",
     "next-owner/scheduling-worker.ts",
+    "next-owner/multitab-run.ts",
+    "next-owner/multitab-worker.ts",
+    "next-owner/multitab-broker-worker.ts",
     "next-write-bench-worker.ts"
   ]
 }

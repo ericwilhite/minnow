@@ -110,6 +110,13 @@ export interface RunContext {
   readonly windowBytes: number;
   /** Upper bound on rows per frame, or null. */
   readonly frameRows: number | null;
+  /**
+   * The client asked for a read (`queryOnly`: `query()` and `cursor()`). Sequence mutations
+   * (`nextval()`, `setval()`) refuse with 25006, so the statement writes nothing, and a client
+   * that loses its reply may report its effect as none when the read was proven to run outside
+   * any transaction (client.ts `changesNothing`).
+   */
+  readonly queryOnly?: boolean;
 }
 
 /** What a run reports; the server adds `replayed`, `closedEarly` and the session state. */

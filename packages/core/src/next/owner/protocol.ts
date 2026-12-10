@@ -134,18 +134,21 @@ import type { SnapshotOp } from "./snapshot-api.js";
  *   owner unchanged, in send order, and the ledger resolves it: a recorded outcome is delivered;
  *   a non-resendable retry it has no outcome for is refused, never run. The client decides no
  *   outcome itself, except for a request it provably never sent (refused with `none`) and a
- *   cursor whose frames it already handed out (`unknown`: its rows cannot be replayed).
+ *   cursor whose frames it already handed out, which is not resent because its rows cannot be
+ *   replayed: `none` when it is a read proven to run outside any transaction (`queryOnly` and
+ *   `resendable`: session 0 known idle), `unknown` when its effect depends on a transaction.
  * - A session open at the loss, or with a BEGIN or unknown request unanswered, is lost: every
  *   new request on it fails with `SessionLostError("transaction")` in the client, unsent, so
  *   nothing meant for the lost transaction runs as autocommit. Only ROLLBACK / ABORT is sent, and
  *   the session is usable again only once the owner's reply confirms it ended (a ROLLBACK that
  *   left it idle, or a COMMIT answered from the ledger), never on send.
  * - `SessionLostError.effect` says whether "nothing took effect" is proven. `none`: never sent;
- *   or a BEGIN, COMMIT or ROLLBACK the owner's ledger has no outcome for (a commit records its
+ *   or a read proven to run outside any transaction, even one whose frames were handed out (its
+ *   rows are incomplete; discard them); or a BEGIN, COMMIT or ROLLBACK the owner's ledger has no outcome for (a commit records its
  *   outcome atomically with its effect, format/ledger.ts "Durability"); or a run the owner stopped
  *   before its commit point. `unknown` otherwise: a statement of a transaction that may have
- *   committed after it (in memory only in the ledger), a multi-statement text, a cursor whose
- *   frames were handed out, a result whose statement passed its commit point. *
+ *   committed after it (in memory only in the ledger), a multi-statement text, a cursor in a
+ *   transaction whose frames were handed out, a result whose statement passed its commit point. *
  * ## Idle transactions (ruling R16.7)
  * - The owner rolls back a transaction left idle for `transactionIdleTimeoutMs` (default 30 s, as
  *   in 0.19): no request of its session running and none arriving. The timer starts when the
@@ -226,8 +229,18 @@ export type TransactionState = "idle" | "open" | "failed" | "timedOut";
 /** Default `transactionIdleTimeoutMs` (0.19's default). */
 export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
 
-/** Bumped by every change to a message in this file or in frame.ts. */
-export const PROTOCOL_VERSION = 11;
+/**
+ * Bumped by every change to a message in this file or in frame.ts, and by every change to what a
+ * client may conclude from one: 12 has owners refuse a `queryOnly` statement's sequence mutations,
+ * so a client reports a lost `queryOnly` reply's effect as `none` when the read was proven to run
+ * outside any transaction (client.ts `changesNothing`); inside one it stays `unknown`, because its
+ * error fails the transaction. An owner of 11 does not, and a client of 12 must not reach it.
+ *
+ * Until 1.0 ships, 1.0 takes one bump, 11 → 12, shared by PR #141 (above) and #84b (owner-enforced
+ * request sequence), whichever lands second adding its meaning here without a further bump. A main
+ * build between the two merges is unsupported against either neighbour; no build of it is deployed.
+ */
+export const PROTOCOL_VERSION = 12;
 
 /** The owner sends `alive` at least this often while a client has requests in flight. */
 export const ALIVE_INTERVAL_MS = 1_000;
@@ -255,8 +268,9 @@ export const SILENT_PROBES_LIMIT = 3;
 /**
  * How long a client may stay `unreachable` (connector.ts `ConnectorStatus`: no broker answer
  * within `BROKER_REQUEST_BOUND_MS`, or no way to host) with no connection since, before every
- * waiting request fails with `OwnerUnreachableError` (effect `none` if never sent, `unknown` if
- * sent) and new ones fail at once, until the next connection.
+ * waiting request fails with `OwnerUnreachableError` (effect `none` if never sent or a read proven
+ * to run outside any transaction, `unknown` if sent otherwise) and new ones fail at once, until
+ * the next connection.
  */
 export const DEFAULT_UNRESPONSIVE_AFTER_MS = 10_000;
 /** Default result window: two frames of ~1 MiB, equal to the executor's `RESULT_WINDOW_BYTES`. */
@@ -354,7 +368,12 @@ export interface StatementRequest extends RequestHeader {
    * reconnect. Null requires a live connection-owned cache entry. */
   readonly text: string | null;
   readonly prepared: number | null;
-  /** Familiar public query/cursor API: owner refuses non-query plans before any execution. */
+  /**
+   * Familiar public query/cursor API: the owner refuses non-query plans before any execution and
+   * sequence mutations (`nextval()`, 25006) when they run, so the statement writes nothing. Its
+   * effect is `none` only outside any transaction: inside one, its error still fails the
+   * transaction and its first success fixes the snapshot.
+   */
   readonly queryOnly?: boolean;
   /** A callback transaction owns BEGIN/COMMIT/ROLLBACK; SQL savepoints remain allowed. */
   readonly scopedTransaction?: boolean;

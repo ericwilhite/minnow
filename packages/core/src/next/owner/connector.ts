@@ -11,7 +11,8 @@ import { validateStoreName } from "../store-name.js";
  *    an owner (a page spawns the owner worker; a dedicated worker hosts in place) and connect to it
  *    over a MessageChannel. A `registered` announcement from the broker while queued means another
  *    context won: the queued request is aborted and step 1 runs again. A context that may not host
- *    waits for `registered`.
+ *    waits for `registered`. With no broker, the queue for a lock another context holds is bounded
+ *    by `NO_BROKER_HOST_WAIT_MS`, then `OwnerUnreachableError` (it could never reach that owner).
  * 3. `unreachable` (a live host registered with another broker, or still starting): ask on the
  *    skew channel who owns, supersede it if it is older, then retry.
  * 4. Refused for `version`: a newer client asks the older owner to step aside (`supersede`) and
@@ -66,6 +67,7 @@ import {
   BROKER_REQUEST_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
   LIVENESS_IDLE_RELEASE_MS,
+  NO_BROKER_HOST_WAIT_MS,
   STEP_DOWN_BOUND_MS,
   canHost,
   clientLockName,
@@ -141,6 +143,11 @@ export interface ConnectorOptions {
   readonly brokerTimeoutMs?: number;
   /** Whole discovery/startup attempt bound, also bounding each ask (default 15 s). */
   readonly brokerBoundMs?: number;
+  /**
+   * With no broker, how long to wait for a host lock another context holds before failing
+   * (default election.ts `NO_BROKER_HOST_WAIT_MS`).
+   */
+  readonly noBrokerHostWaitMs?: number;
   /** Called when connecting gives up (`status` becomes `unreachable`); see `ConnectorStatus`. */
   readonly onUnreachable?: (error: OwnerUnreachableError) => void;
   /** How long `unreachable` may last before waiting requests fail (protocol.ts default). */
@@ -316,6 +323,7 @@ export class OwnerConnector {
                   error instanceof Error ? error.message : "discovery or startup failed",
                 );
           this.#status = "unreachable";
+          this.#lastFailure = failure;
           this.#armUnresponsive();
           this.#options.onUnreachable?.(failure);
           throw failure;
@@ -332,6 +340,9 @@ export class OwnerConnector {
     return this.#connecting;
   }
 
+  /** Why the last connection attempt since the last connection failed, for the give-up. */
+  #lastFailure: OwnerUnreachableError | null = null;
+
   /**
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
    * retries in between do not restart it. A connection clears it (`#attach`), and so does close.
@@ -342,14 +353,19 @@ export class OwnerConnector {
     this.#unresponsiveTimer = setTimeout(() => {
       this.#unresponsiveTimer = null;
       if (this.#status === "closed" || this.#status === "connected") return;
+      // Keep why the last attempt failed (no broker, a stalled start): the caller needs it more
+      // than the deadline.
+      const last = this.#lastFailure;
       this.#client.giveUp(
-        `no database owner was reachable for ${String(ms)} ms`,
+        `no database owner was reachable for ${String(ms)} ms` +
+          (last === null ? "" : `; the last attempt failed: ${last.detail}`),
         new OwnerUnresponsiveError(ms),
       );
     }, ms);
   }
 
   #disarmUnresponsive(): void {
+    this.#lastFailure = null;
     if (this.#unresponsiveTimer !== null) clearTimeout(this.#unresponsiveTimer);
     this.#unresponsiveTimer = null;
   }
@@ -588,6 +604,20 @@ export class OwnerConnector {
     const signal = this.#attempt?.signal;
     ownedOrNone(signal)?.addEventListener("abort", onRegistered, { once: true });
     if (signal?.aborted) onRegistered();
+    // Without a broker, a host lock someone else keeps belongs to an owner this context cannot
+    // reach: wait only as long as a stepping-down owner takes to let go. This bounds the lock wait
+    // alone; startup after the grant keeps the whole-attempt budget.
+    const unreachable = new OwnerUnreachableError(
+      "no broker is configured and the host lock is held by an owner this context cannot " +
+        "reach: another tab's, or one this context started that has not let go yet; retry once " +
+        "it closes, or configure a broker",
+    );
+    const hostWait =
+      this.#options.openBroker === null
+        ? setTimeout(() => {
+            waiting.abort(unreachable);
+          }, this.#options.noBrokerHostWaitMs ?? NO_BROKER_HOST_WAIT_MS)
+        : undefined;
     let lock: HeldLock;
     try {
       lock = await webLocks(this.#options.locks).request(hostLockName(database), {
@@ -595,8 +625,13 @@ export class OwnerConnector {
       });
     } catch {
       if (this.#starting === starting) this.#starting = null;
+      if (waiting.signal.reason === unreachable) {
+        this.#throwIfClosed();
+        throw unreachable;
+      }
       return false; // another context registered while we queued, or closed
     } finally {
+      clearTimeout(hostWait);
       this.#registered = this.#registered.filter((wake) => wake !== onRegistered);
       ownedOrNone(signal)?.removeEventListener("abort", onRegistered);
     }

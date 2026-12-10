@@ -748,6 +748,8 @@ class ComposedSession implements EngineSession {
   #snapshotTaken = false;
   #hasWrites = false;
   readonly #sequenceAccess: SequenceAccess;
+  /** Sequence access for `queryOnly` statements: they never change the database (RunContext). */
+  readonly #readSequences: SequenceAccess;
   #tx: WriteTransaction | null = null;
   #readPin: Snapshot | null = null;
   #startedAtMs: number | null = null;
@@ -778,6 +780,7 @@ class ComposedSession implements EngineSession {
   constructor(engine: ComposedEngine, generation: number, sessionId: string) {
     this.#engine = engine;
     this.#sequenceAccess = guardedSequences(engine.writePath.sequences, () => this.#modes.readOnly);
+    this.#readSequences = guardedSequences(engine.writePath.sequences, () => true);
     this.ledgerSession = { sessionId, generation };
   }
 
@@ -934,7 +937,7 @@ class ComposedSession implements EngineSession {
       governor: options.governor,
       spill: options.spill,
       queryId: this.#engine.nextQueryId(),
-      sequences: this.#sequenceAccess,
+      sequences: context.queryOnly === true ? this.#readSequences : this.#sequenceAccess,
       sequenceSession: this.sequences,
       signal: context.signal,
       resultWindowBytes: context.windowBytes,

@@ -22,7 +22,8 @@ import {
  * ## Reconnect
  * `reconnect(port)` opens the next generation and resends, unchanged, every request without a
  * terminal reply, except streams whose frames it already handed out (those fail with
- * `SessionLostError`). The ledger answers duplicates; a non-resendable request the new owner has
+ * `SessionLostError`: effect `none` for a read proven outside any transaction, `changesNothing`;
+ * `unknown` otherwise). The ledger answers duplicates; a non-resendable request the new owner has
  * not seen fails with `SessionLostError` and never runs. `connect(port)`, the first connection,
  * sends the same way every request made before it (while `connecting`), in issue order, with
  * the same request ids. Neither sends again a request already posted on the new connection
@@ -31,9 +32,10 @@ import {
  * ## Giving up (connector.ts "unresponsive")
  * `giveUp(detail)`: no owner was reachable for `DEFAULT_UNRESPONSIVE_AFTER_MS`. Every waiting
  * sent classified mutation fails with `OutcomeUnknownError` and keeps its wire seq for late
- * terminal collection. Other requests use `OwnerUnreachableError`: effect `none` if never sent,
- * `unknown` if sent and unanswered. Unknown mutation results are discarded, not buffered. A sent BEGIN or unknown statement
- * leaves its session lost, as on a reconnect. New requests fail at once (`none`) until the next
+ * terminal collection. Other requests use `OwnerUnreachableError`: effect `none` if never sent
+ * or a read proven outside any transaction (`changesNothing`), `unknown` if sent and unanswered
+ * otherwise. Unknown mutation results are discarded, not buffered. A sent BEGIN or unknown
+ * statement leaves its session lost, as on a reconnect. New requests fail at once (`none`) until the next
  * connection.
  *
  * ## Sessions bound to their generation
@@ -43,7 +45,7 @@ import {
  * open, end or change a transaction is never resendable. On a reconnect every sent, unanswered
  * request goes back unchanged, in send order, and the new owner's ledger resolves it (protocol.ts
  * "Exactly-once"): the client decides nothing but "never sent" (`none`) and "frames handed out"
- * (`unknown`). A session open at the loss, or with a BEGIN or unknown request unanswered, is
+ * (`none` for a read proven outside any transaction, `unknown` otherwise). A session open at the loss, or with a BEGIN or unknown request unanswered, is
  * lost: every new request on it fails with `SessionLostError("transaction")` without being
  * sent, until the owner confirms an explicit ROLLBACK ended it. Every failure, early or late,
  * reaches a cursor's consumer as well as its promise (`#refuse`, `#fail`).
@@ -144,6 +146,24 @@ export interface ProtocolClientOptions {
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
   readonly errorRegistry?: ErrorRegistry;
 }
+
+/**
+ * A `queryOnly` statement (`query()`, `cursor()`): the owner refuses every plan but a query before
+ * execution and its sequence mutations when they run (engine.ts `RunContext.queryOnly`), so it is
+ * never transaction control and never a write. It changes nothing only outside any transaction
+ * (`changesNothing`): inside one, its error fails the transaction.
+ */
+const readOnly = (body: { readonly t: string; readonly queryOnly?: boolean }): boolean =>
+  body.t === "statement" && body.queryOnly === true;
+
+/**
+ * A request proven to change nothing even if it ran: a `queryOnly` statement issued outside any
+ * transaction (`resendable`: session 0 idle, no transaction control unresolved). Inside a
+ * transaction a read still changes it: its error fails the transaction (25P02, then COMMIT rolls
+ * back) and its first success fixes the snapshot, so its effect stays unknown there.
+ */
+const changesNothing = (pending: { readonly body: Body; readonly resendable: boolean }): boolean =>
+  pending.resendable && readOnly(pending.body);
 
 /** Facade-owned effect classification; a statement in an explicit transaction is still
  * provisional. Cancellation is acknowledged by the owner's terminal reply, never locally. */
@@ -608,8 +628,12 @@ export class ProtocolClient {
       }
       if (pending.handedOut) {
         // Frames already reached the caller, so it cannot start again. An autocommit write's
-        // RETURNING frames come only after its commit: the effect is not known to be none.
-        this.#fail(pending, new SessionLostError("cursor", pending.seq, "unknown"));
+        // RETURNING frames come only after its commit: the effect is not known to be none. A
+        // read outside any transaction changed nothing (`changesNothing`).
+        this.#fail(
+          pending,
+          new SessionLostError("cursor", pending.seq, changesNothing(pending) ? "none" : "unknown"),
+        );
         continue;
       }
       pending.frames.length = 0;
@@ -627,8 +651,9 @@ export class ProtocolClient {
   /**
    * No owner was reachable for the unresponsive deadline (connector.ts): every waiting request
    * sent classified mutation fails with `OutcomeUnknownError` without settling its sequence.
-   * Other requests retain `OwnerUnreachableError`, effect `none` if never sent, `unknown` if sent. A sent BEGIN or unknown statement leaves its session lost (a cause at its place, as
-   * on a reconnect). New requests fail at once until the next connection.
+   * Other requests retain `OwnerUnreachableError`, effect `none` if never sent or a read proven
+   * outside any transaction (`changesNothing`), `unknown` if sent otherwise. A sent BEGIN or
+   * unknown statement leaves its session lost (a cause at its place, as on a reconnect). New requests fail at once until the next connection.
    */
   giveUp(
     detail: string,
@@ -637,7 +662,7 @@ export class ProtocolClient {
     if (this.#closed) return;
     this.#unreachable = detail;
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
-      const effect = pending.sent ? "unknown" : "none";
+      const effect = pending.sent && !changesNothing(pending) ? "unknown" : "none";
       if (
         pending.sent &&
         pending.session !== null &&
@@ -679,7 +704,14 @@ export class ProtocolClient {
           queueMicrotask(() => this.onActivity?.());
         }
       } else
-        this.#fail(pending, new OwnerUnreachableError(detail, { sequence: pending.seq, effect }));
+        this.#fail(
+          pending,
+          new OwnerUnreachableError(detail, {
+            sequence: pending.seq,
+            effect,
+            read: pending.sent && changesNothing(pending),
+          }),
+        );
     }
   }
 
@@ -1438,7 +1470,9 @@ export class ProtocolClient {
       return refused;
     }
     const session = "session" in body ? (body.session ?? null) : null;
-    const kind = this.#kindOf(body);
+    // A queryOnly statement is never control or a write, whatever its text says: the owner refuses
+    // it before execution unless it plans as a query.
+    const kind = readOnly(body) ? "other" : this.#kindOf(body);
     const control = kind !== null && kind !== "other";
     // Never sent, so nothing took effect: on the new owner it would run outside the lost
     // transaction (autocommit). Only an explicit end (ROLLBACK, ABORT) goes through, and the
@@ -1504,7 +1538,7 @@ export class ProtocolClient {
     // the client (which settles it). Read before, the release overtook the execution and failed
     // it, and a request registered on the closed client stayed pending (#84 round 8 review, P3).
     if (body.t === "statement" && (kind === "other" || kind === "unknown"))
-      pending.mutation = options.mutation === true;
+      pending.mutation = options.mutation === true && !readOnly(body);
     if (this.#pending.get(seq) !== pending)
       return { seq, promise, retired, sent: () => pending.sent };
     if (signal) this.#bindSignal(pending, signal);

@@ -3471,6 +3471,20 @@ not require a home cache directory.
 - One owner per database holds the store's fence: a dedicated owner worker started by a page, or
   a dedicated worker hosting in place. Every other context is a thin client over a MessagePort
   brokered by a SharedWorker; the owner tab's own client uses a direct channel.
+- The broker ships as `owner/entries/broker.ts` (`installNativeBroker`, for the app's SharedWorker
+  module). A context with no broker (`openBroker: null`) reaches only an owner it starts itself:
+  it waits for a host lock someone else holds at most `NO_BROKER_HOST_WAIT_MS` (6 s, twice the
+  step-down bound, so a stepping-down owner still hands over), then fails with
+  `OwnerUnreachableError` naming the missing broker. The bound covers only that wait, never its
+  own owner's startup after the grant.
+- A `queryOnly` statement (`query()`, `cursor()`) changes no data: the owner refuses every plan
+  but a query before execution and its `nextval()` with 25006 when it runs, as PostgreSQL does in
+  a read-only transaction. (The native executor has no sequence kernels yet: `nextval()` and
+  `currval()` in any SELECT refuse with 0A000 at prepare, so the guard is reached only by the
+  stand-ins today.) Outside any transaction it is therefore also never control or a write, and a
+  client that gives up on its lost reply reports effect `none` and tells the caller to discard
+  rows it already returned. Inside a transaction a read stays `unknown`: its error fails the
+  transaction and its first success fixes the snapshot (protocol 12, shared with #84b).
 - Startup: fence → store session → extent space → write path (one log scan and replay) → spill
   sweep → ready.
 - Election is the host lock `minnow:<db>:host`, requested only by an eligible context that
@@ -3535,7 +3549,9 @@ not require a home cache directory.
   transaction's statement outcomes are dropped when its connection generation ends, which a
   restore's drain does: a statement delivered again without `retry` after that is not recognized
   as a duplicate. The client itself decides only "never
-  sent" (`none`). A session open at the loss, or with a BEGIN or
+  sent" (`none`) and a cursor whose frames it already handed out, which it does not resend because
+  its rows cannot be replayed: `none` for a read proven to run outside any transaction (discard
+  its rows), `unknown` when its effect depends on a transaction. A session open at the loss, or with a BEGIN or
   unknown request unanswered, refuses new requests until the owner confirms a ROLLBACK.
 - `close()` settles everything it interrupts: requests and cursors fail with
   `ClientClosedError`, and so does a `start()` still electing, discovering or waiting for its
@@ -3581,7 +3597,9 @@ not require a home cache directory.
   issued before it were queued, also those issued while another is being posted and across a
   reconnect. Only a request that was sent on the old connection can lose its session. After the first `unreachable` status, `unresponsiveAfterMs` (10 s by default) bounds
   waiting requests: `OwnerUnreachableError` reports effect `none` for a never-sent request and
-  `unknown` for an unanswered sent request. A sent BEGIN or unknown statement keeps its session
+  for a sent read proven to run outside any transaction (a `query()` or `cursor()` issued while
+  session 0 was known idle; rows it already returned are incomplete), and `unknown` for any other
+  unanswered sent request, including a read whose effect depends on a transaction. A sent BEGIN or unknown statement keeps its session
   lost until an explicit end. After the deadline, new requests fail immediately with `none` and
   trigger another connection attempt. A successful connection clears the deadline; closing cancels it.
   A continuously disconnected request therefore waits at most 15 s plus 10 s at defaults,
