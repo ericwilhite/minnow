@@ -24,6 +24,10 @@ const modes = [
   "all-null",
   "zero",
   "parameter",
+  // Stored keys at most four slots a row apart: direct. Five a row apart: the general aggregate,
+  // since zero-filling and ranking the empty slots costs more than hashing the rows.
+  "dense-edge",
+  "sparse",
 ] as const;
 it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
   "uses certified stored domains and exact general fallbacks (seed %i)",
@@ -71,7 +75,14 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
                 ? []
                 : Array.from({ length: count }, (_, id) => ({
                     id,
-                    g: mode === "all-null" || id % 11 === 0 ? null : base + ((id * 17) % 13),
+                    g:
+                      mode === "all-null" || id % 11 === 0
+                        ? null
+                        : mode === "dense-edge"
+                          ? base + id * 4
+                          : mode === "sparse"
+                            ? base + id * 5
+                            : base + ((id * 17) % 13),
                     v: id % 19 === 0 ? null : ((id % 17) - 8) * 0.125,
                   }));
             if (mode === "wide" && rows[1] && rows[2]) {
@@ -151,7 +162,9 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
               const direct = push.mock.contexts.some(
                 (value) => value instanceof DomainCountSumOperator && value.directRows > 0,
               );
-              const wanted = enabled !== false && (mode === "stored" || mode === "deleted");
+              const wanted =
+                enabled !== false &&
+                (mode === "stored" || mode === "deleted" || mode === "dense-edge");
               expect(
                 direct,
                 "known stored compact domains must use direct state; all other shapes keep exact fallback",
@@ -169,6 +182,9 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
                 reach.reach("direct");
                 reach.reach("certificate");
               } else reach.reach("general");
+              if (mode === "sparse")
+                // The planner itself declines: no direct state is sized, admitted or sealed.
+                expect(bounds.mock.calls, "a sparse domain is never planned direct").toEqual([]);
               if (enabled === undefined) reach.reach("default");
             }
             reach.reach(nullsFirst ? "nulls-first" : "nulls-last");

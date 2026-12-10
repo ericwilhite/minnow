@@ -107,7 +107,11 @@ import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { acquirePhasePool } from "./phase-pool.js";
 import { AggregateOperator, type AggregateOptions } from "./agg/aggregate.js";
-import { DomainCountSumOperator, supportsDomainCountSum } from "./agg/domain-count-sum.js";
+import {
+  directDomainPays,
+  DomainCountSumOperator,
+  supportsDomainCountSum,
+} from "./agg/domain-count-sum.js";
 import { groupTopNShape, type GroupTopNSpec } from "./agg/group-top-n.js";
 import {
   ExternalAggregateOperator,
@@ -4110,7 +4114,12 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           const certificate = runtime.sourceDomain(planner.domain.scan.id);
           if (certificate !== undefined) {
             const span = certificate.high - certificate.low + 1;
-            if (Number.isInteger(span) && span >= 1 && span <= 1 << 22)
+            if (
+              Number.isInteger(span) &&
+              span >= 1 &&
+              span <= 1 << 22 &&
+              directDomainPays(span, certificate.rows)
+            )
               strategy = {
                 kind: "domain",
                 minimum: planner.compiler + 256 * 1024 + 16 * span,
