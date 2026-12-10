@@ -127,7 +127,8 @@ const SLOTS_PER_CHECK = 64;
 /**
  * Whether binding `value` alone costs a small constant: NULL, a boolean, an integer slot given
  * a safe integer or a bigint, a double given a number, or a text of at most 64 code units. Every
- * other conversion may be costly (NUMERIC text or BigInts, float text, temporal parsing).
+ * other conversion may be costly (NUMERIC text or BigInts, float text, temporal parsing, an enum
+ * label searched among its type's labels).
  */
 function cheapSlot(type: PhysicalType, value: ParameterValue): boolean {
   if (value === null || typeof value === "boolean") return true;
@@ -138,7 +139,6 @@ function cheapSlot(type: PhysicalType, value: ParameterValue): boolean {
     case "float64":
       return typeof value === "number";
     case "text":
-    case "enum":
       return typeof value === "string" && value.length <= 64;
     default:
       return false;

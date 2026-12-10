@@ -283,17 +283,18 @@ export function classifyStatementText(text: string): StatementKind {
  * A copy of `text` that holds no reference to another string. An engine may represent a
  * substring as a view of its source (V8's sliced strings), and a cached view would keep the whole
  * source alive: eight 38-unit slices of 4 MiB strings held 32 MiB on Node 24 (#151 review, P1).
- * Joining a character to `text` makes a new string; reading it flattens that into one fresh
- * buffer (a bulk copy, not a per-character loop: #151 re-review, P2), and the slice is a view of
- * that buffer alone. A copy of code units, so it is exact for any UTF-16.
+ * Built a character at a time, then flattened: a joined-and-sliced copy still kept its source on
+ * a warmed JavaScriptCore (#151 third review, P1: 30 MiB in Bun 1.4.4). Lone surrogates iterate
+ * as themselves, so the copy is exact for any UTF-16. Only texts dense in tokens are copied
+ * (`KIND_CACHE_UNITS_PER_TOKEN`), where lexing costs more than this loop.
  */
 function detached(text: string): string {
-  const joined = ` ${text}`;
-  joined.charCodeAt(joined.length - 1);
-  return joined.slice(1);
+  let copy = "";
+  for (const character of text) copy += character;
+  copy.charCodeAt(0);
+  return copy;
 }
 
-/** The kind, and how many tokens lexing it took (0 when it could not lex). */
 function classify(text: string): readonly [StatementKind, number] {
   const tokens = lex(text.trim().replace(/;$/u, "").trim());
   return [kindOf(tokens), tokens?.length ?? 0];

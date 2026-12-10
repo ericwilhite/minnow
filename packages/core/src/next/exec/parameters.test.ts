@@ -730,3 +730,29 @@ it("checks the deadline right after a costly NUMERIC conversion", async () => {
   expect(result).toBeInstanceOf(Promise);
   await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
 });
+
+// #151 third review, P2: an enum label is searched among its type's labels, so it is not a
+// cheap slot: the deadline is checked after it rather than amortized.
+it("checks the deadline right after an enum label search", async () => {
+  const labels = Array.from(
+    { length: 8000 },
+    (_, i) => `${"x".repeat(59)}${String(i).padStart(4, "0")}`,
+  );
+  const mood: PhysicalType = { kind: "enum", name: "mood", labels };
+  const types: PhysicalType[] = [mood, mood, { kind: "int32", bits: 32 }];
+  const grant = new Governor(8 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  const last = labels.at(-1) ?? "";
+  const binding = await prepareParameters(decimalPlan(types), [last, last, "bad"]);
+  taskClock.begin();
+  const now = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_000);
+  let result;
+  try {
+    result = binding.bind(grant);
+  } finally {
+    now.mockRestore();
+  }
+  expect(result).toBeInstanceOf(Promise);
+  await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
+});
