@@ -14960,6 +14960,22 @@ export const KNOT_REACH = [
 ] as const;
 
 /**
+ * Spill answers after credit reaches the spill's grant (next/memory/knot-generated.test.ts,
+ * "asks a spill again only for credit its answer did not see"): when the credit arrives, what the
+ * callback does with idle credit, and the outcomes.
+ */
+export const KNOT_RESPILL_REACH = [
+  "a unit freed while an answer was pending",
+  "a unit donated while an answer was pending",
+  "a unit freed after an answer",
+  "a unit donated after an answer",
+  "served after another ask",
+  "refused beside credit no ask returns",
+  "recycled scratch refused within the bound",
+  "idle credit handed to a finite holder",
+] as const;
+
+/**
  * Bounded fairness in the R* order (next/memory/rstar-fairness-generated.test.ts, #77 r3 review
  * findings 3 and 4): sessions issuing steps beside a new admission and a large session request.
  */

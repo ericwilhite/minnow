@@ -219,10 +219,11 @@ for (const seed of seedsFor("next-row-wait-reclaim", [0x6201, 0x6202]))
     reach.assertReached();
   }, 600_000);
 
-// KNOT_OWN_GRANT_STALL (formerly KNOT_CACHE_HOLDINGS): the knot check discounts the statement's
-// own spillable result grant after its reclaim has already answered. Once the knot fix lands,
-// expect this history to write or refuse typed instead of checking the stall watchdog.
-it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
+// A statement's own spillable result grant whose reclaim answers at once (it returns only
+// unused credit, and has none) is kept from then on. The knot check counted it as returnable
+// forever: the metadata growth of a 3 MB UPDATE at 28 MiB waited for memory its own statement
+// held, until the stall watchdog failed it.
+it("refuses metadata growth beside a result grant that cannot return its memory", async () => {
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore();
   Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
@@ -232,11 +233,7 @@ it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
     await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
     await expect(
       core.execute("UPDATE t SET v = $1", ["x".repeat(3_000_000)]),
-    ).rejects.toMatchObject({
-      name: "GovernorStallError",
-      code: "MINNOW_GOVERNOR_STALL",
-      waiter: { label: "complete grow write path metadata" },
-    });
+    ).rejects.toMatchObject(TYPED);
     const rows = await core.execute("SELECT id, v FROM t ORDER BY id");
     if (!("batches" in rows)) throw new Error("Expected SELECT rows");
     expect(oracleRows(rows)).toEqual([
@@ -245,6 +242,47 @@ it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
       { id: 3, v: "c" },
       { id: 4, v: "d" },
     ]);
+  } finally {
+    await core.close();
+  }
+}, 60_000);
+
+// The same, for the memtable's row wait (the radix sort confirmation run's finding): a single-row
+// INSERT of one 8,000 KiB value at 48 MiB waited for about 3 MB while its own result grants held
+// about 24 MB, until the stall watchdog failed it (GovernorStallError, no SQLSTATE). It is
+// written exactly or refused with 53200 before its effect, and the table still takes writes.
+it("writes or refuses a single 8,000 KiB value at 48 MiB, never waiting on its own grants", async () => {
+  Governor.stallAfterMs = 5_000;
+  const core = new StorageCore();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(48 * MiB) });
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE s(id INT PRIMARY KEY, v TEXT)");
+    const wide = "A".repeat(8 * 1000 * 1024);
+    const written = await core.execute("INSERT INTO s VALUES (1, $1)", [wide]).then(
+      () => true,
+      (error: unknown) => {
+        expect(error).toMatchObject(TYPED);
+        return false;
+      },
+    );
+    await core.execute("INSERT INTO s VALUES (2, 'small')");
+    const ids = await core.execute("SELECT id FROM s ORDER BY id");
+    if (!("batches" in ids)) throw new Error("Expected SELECT rows");
+    expect(oracleRows(ids)).toEqual([...(written ? [{ id: 1 }] : []), { id: 2 }]);
+    // The wide value itself, through the write path's own view (a SELECT of it needs more than
+    // this cap).
+    const path = core.harness.path;
+    const table = path.catalog.tableByName("s")?.id;
+    if (table === undefined) throw new Error("table s");
+    const view = path.pin();
+    try {
+      const stored = (await rowsOf(view, table)).map((row) => [Number(row[0]), row[1] === wide]);
+      expect(stored.sort()).toEqual([...(written ? [[1, true]] : []), [2, false]]);
+    } finally {
+      view.release();
+    }
+    expect(path.failure).toBeNull();
   } finally {
     await core.close();
   }

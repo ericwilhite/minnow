@@ -533,7 +533,9 @@ describe("loan races (review A1-3 finding 3)", () => {
       "repayRefused",
       "chargeRefused",
     ] as const;
-    // Each state must be entered in at least 6 of the 60 histories (observed: 7–60).
+    // Each state must be entered in at least 6 of the 90 histories. 60 histories reached a waiting
+    // loan's abort only 5 times once a waiting request asks a spill again at most once per task
+    // (memory/README.md "Spill answers"): which loans wait at an abort follows the reclaims.
     const reach = createReach("governor interleavings", states, { minimum: 6 });
     const cancelled = new Error("cancelled");
     const done = new Error("done");
@@ -542,7 +544,7 @@ describe("loan races (review A1-3 finding 3)", () => {
       new Promise<void>((resolve) => {
         setTimeout(resolve, 0);
       });
-    for (let seed = 1; seed <= 60; seed++) {
+    for (let seed = 1; seed <= 90; seed++) {
       reach.beginHistory();
       let state = seed;
       const random = () => {

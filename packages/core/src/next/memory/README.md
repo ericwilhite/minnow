@@ -435,13 +435,67 @@ the statement's turn (a recycle waiting for the writer slot) frees nothing for i
 count as the writer's own work. Anything at or below it waits and is served once the
 finite holders release (`testing/servable-beside-writer.test.ts` checks both sides: the value is
 served, one byte more is refused). A queued admission asks a holder whose reclaim is asynchronous
-once, so asks that free nothing do not loop; an owner's wake (`release(0)`, the writer's
+again only once its answer is stale, in a later task and within a bound, so asks that free
+nothing do not loop ("Spill answers" below); an owner's wake (`release(0)`, the writer's
 `notifyReclaimable` after a publication) makes every queued admission ask its reclaimers once
 more, since what they keep may now be covered and droppable. An idle writer then holds exactly
 its registered lifetime holding, so `usableCapacity` needs no other subtraction: its other
 allocations (covered FTS mutation entries, row arenas) are finite and reclaim returns them.
 A preparation restart doubles its credit only when the doubled
 credit is admissible at once; otherwise it waits for its measured need alone.
+
+### Spill answers
+
+A waiting request counts what a spillable grant it keeps still holds once it has asked that grant
+to reclaim, the answer has ended (at once or when its promise settled), no ask of the grant is
+pending, whoever made it, and that answer is current. Before that, the grant counts as
+returnable. A synchronous answer counts too. It used not to, so a statement's own result grant,
+whose reclaim returns only unused credit, counted as returnable forever: a single-row `INSERT` of
+an 8,000 KiB value at 48 MiB waited for 3 MB of memtable rows beside 24 MB its own result held,
+and the knot check never refused it (`testing/row-wait-reclaim.test.ts`). It is now refused with
+53200; at 56 MiB it is written. Each grant counts on its own: an answer from one grant says
+nothing about another the statement keeps.
+
+An answer is stale for a request when the request neither started nor joined it (another caller
+asked, perhaps for fewer bytes), when credit reached the grant since the ask began (its operator
+freed an allocation, another grant transferred credit to it, a carved child returned its bytes),
+or when the callback threw. An owner whose reclaim returns more as its own state changes (an idle
+writer returns its rows) wakes the queue instead (below). Credit that moves inside the callback's own synchronous call (scratch it
+allocates and frees, or moves out and back) is the answer's own: it does not make it stale. A
+request asks a grant whose answer is stale again (`Governor.#reaskStale`), in a later task than
+its last ask, never in the same one. Its pending ask keeps it out of the knot check, and a failed
+ask fails it with the spill's error, not 53200. A read, and a statement whose holdings name the
+grant, are asked for again on a task the governor schedules; any other request (an admission
+keeping nothing, or a statement whose holdings name only other grants or no grant at all) at the
+next drain something else starts in a later task, as before, since a drain at an arbitrary task
+would ask an owner to reclaim between the steps of its own work. The governor's task count
+advances after every ask whether or not it drains then, so that later drain does ask again (`memory/reclaim.test.ts`,
+`memory/knot-generated.test.ts` "asks a spill again only for credit its answer did not see").
+
+The bound: each waiting request asks a grant at most 1 + `RESPILL_LIMIT` (8) times. Past it, the
+grant's answer is final for that request, which is then served or refused by what the grant
+holds. A callback that keeps recycling its own scratch through other grants (moving it out, and
+back after its own call, or from a microtask) is asked at most 9 times, each in a later task, and
+the statement is refused with 53200. The price is exactness past the bound: a statement that would
+need a ninth donation to the same grant, during one wait, returned by the same grant's reclaim, is
+refused instead. An owner's wake (`release(0)`, an idle writer turn) starts every queued
+admission's asks afresh, with a new bound, when it comes in a later governor task than the
+request's last ask of the grant. A wake that comes earlier, inside a reclaim callback or before
+the governor's next tick after the ask, counts as caused by that answer (one spill's answer drops
+the pins that kept another holder's memory). That wake makes the answer stale, but the asks and their bound carry on. A read, or a
+statement whose holdings name the grant, asks again at the governor's next tick. Any other waiter
+asks again in the drain the wake itself starts, as before: a governor drain at an arbitrary task
+would ask the writer to reclaim between the steps of its own work. An owner that wakes the queue
+on every answer, returning nothing, is therefore asked at most 1 + `RESPILL_LIMIT` times, and the
+statement is refused with 53200. It is not asked forever in microtasks or on every tick. The knot
+check never counts a spillable grant as kept in the task of its ask, so a statement whose waiting
+is served by such a wake is served, whichever grant was asked first. Wakes that keep arriving
+after each tick restart the bound every time, so the statement waits until they stop.
+
+A read at the head of the queue (`makeRoom`) asks one holder at a time, as before. A read that
+already holds allocated input is refused with `ReadStepBoundaryError` only once no holder it asked
+may still return room (an ask pending, or an answer stale within the bound). A read still waits
+behind a holder that never returns credit; the knot check does not judge reads.
 
 An insert step charges the memtable what it allocates, before it allocates it
 (write/transaction.ts `#stepCharge`, checked by `testing/memtable-charge-census.test.ts`):
