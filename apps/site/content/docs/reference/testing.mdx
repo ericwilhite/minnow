@@ -1726,11 +1726,13 @@ takes; a variant whose backend choice disagrees fails at open. Each variant is c
 own baseline profile (`linux-x64-chromium151-ci-next-opfs`, …), and its version is its owner-worker
 bundle's hash. The star tables use DuckDB's column types (INTEGER where every value is integral,
 else DOUBLE PRECISION) rather than 0.x's all-DOUBLE model. A load goes through the client's batch
-`insert`, one call per 50,000 rows, as 0.x's goes through `insertBatch`. Opening the page with
-`?nextLoad=sql` loads through parameterized multi-row `INSERT` statements (at most 4,096
-parameters each) instead, one transaction per 50,000 rows, the route an application writing SQL
-takes; the load record's config names the route (`loadRoute`). Two limits apply to the rebuild
-for now:
+`insert`, one call per 50,000 rows, as 0.x's goes through `insertBatch`. Each fresh load is then
+repeated into a separate store through parameterized multi-row `INSERT` statements (at most 4,096
+parameters each, one transaction per 50,000 rows), the route an application writing SQL takes, and
+that store is deleted. Both appear in the Loads table, told apart by their durability column
+(`batch insert load`, `SQL INSERT load`); only the batch load decides whether the dataset loaded.
+A cached dataset is not reloaded, so neither row is measured again until it is. Two limits apply to
+the rebuild for now:
 
 - Its owner needs an explicit governor limit and has no reviewed default yet. Cells without a cap
   use **256 MiB (provisional)**. This is not a limit on whole-owner memory or renderer RSS; for
