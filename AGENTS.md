@@ -54,12 +54,14 @@
 
 Facts about this repository that are easy to get wrong:
 
-- **Pushing runs the full local gate.** `.githooks/pre-push` (installed by `npm run prepare`,
-  via `core.hooksPath`) runs `npm run check` — including a full build — so a push takes minutes.
-  It checks the **working tree**, not the pushed commits: with several sessions sharing this
-  tree, a red gate may come from another session's in-flight edits, not yours. Escape hatch:
-  `git push --no-verify`, only when you know why the gate is red. To prove one change in minutes
-  first, run `npm run check:fast`: static checks plus only the unit tests the diff can affect.
+- **Pushing runs `npm run check:fast`.** `.githooks/pre-push` (installed by `npm run prepare`,
+  via `core.hooksPath`) runs the static checks and only the unit tests your diff can affect, in a
+  few minutes; a `next/` engine change reaches most of the suite and takes longer. It checks the
+  **working tree**, not the pushed commits: with several sessions sharing this tree, a red gate
+  may come from another session's in-flight edits, not yours. `MINNOW_PRE_PUSH=full git push`
+  runs the whole `npm run check` instead. Escape hatch: `git push --no-verify`, only when you know
+  why the gate is red. CI runs only the affected tests on pull requests and the whole gate on
+  `main`; `gh workflow run CI --ref <branch>` runs the whole gate on a branch.
 - **`scripts/` is type-checked by its own project, not `tsc -b`.** `scripts/tsconfig.json`
   (noEmit) covers `scripts/**` and the root vitest/playwright configs, and `npm run typecheck`
   runs it — plus `packages/core/browser` and `packages/core/browser-tests` — after the package
