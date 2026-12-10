@@ -3477,9 +3477,14 @@ not require a home cache directory.
   step-down bound, so a stepping-down owner still hands over), then fails with
   `OwnerUnreachableError` naming the missing broker. The bound covers only that wait, never its
   own owner's startup after the grant.
-- A `queryOnly` statement (`query()`, `cursor()`) changes nothing: the owner refuses its
-  `nextval()` with 25006 when it runs, as PostgreSQL does in a read-only transaction. So a client
-  that gives up on its lost reply reports effect `none`, not "may have taken effect" (protocol 12).
+- A `queryOnly` statement (`query()`, `cursor()`) changes no data: the owner refuses every plan
+  but a query before execution and its `nextval()` with 25006 when it runs, as PostgreSQL does in
+  a read-only transaction. (The native executor has no sequence kernels yet: `nextval()` and
+  `currval()` in any SELECT refuse with 0A000 at prepare, so the guard is reached only by the
+  stand-ins today.) Outside any transaction it is therefore also never control or a write, and a
+  client that gives up on its lost reply reports effect `none` and tells the caller to discard
+  rows it already returned. Inside a transaction a read stays `unknown`: its error fails the
+  transaction and its first success fixes the snapshot (protocol 12, shared with #84b).
 - Startup: fence → store session → extent space → write path (one log scan and replay) → spill
   sweep → ready.
 - Election is the host lock `minnow:<db>:host`, requested only by an eligible context that

@@ -231,6 +231,10 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
  * client may conclude from one: 12 has owners refuse a `queryOnly` statement's sequence mutations,
  * so a client reports a lost `queryOnly` reply's effect as `none` (client.ts "Giving up"). An
  * owner of 11 does not, and a client of 12 must not reach it.
+ *
+ * Until 1.0 ships, 1.0 takes one bump, 11 → 12, shared by PR #141 (above) and #84b (owner-enforced
+ * request sequence), whichever lands second adding its meaning here without a further bump. A main
+ * build between the two merges is unsupported against either neighbour; no build of it is deployed.
  */
 export const PROTOCOL_VERSION = 12;
 

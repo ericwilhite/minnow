@@ -19,10 +19,15 @@ afterEach(() => {
 });
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-function connector(registry: FakeLockRegistry, database: string, started: { count: number }) {
+function connector(
+  registry: FakeLockRegistry,
+  database: string,
+  started: { count: number },
+  client = new ProtocolClient(),
+) {
   const value = new OwnerConnector({
     database,
-    client: new ProtocolClient(),
+    client,
     locks: registry.context(),
     openBroker: null,
     context: () => ({
@@ -43,6 +48,7 @@ function connector(registry: FakeLockRegistry, database: string, started: { coun
     },
     noBrokerHostWaitMs: 300,
     brokerBoundMs: 5_000,
+    unresponsiveAfterMs: 200,
   });
   cleanups.push(() => {
     value.close();
@@ -73,6 +79,9 @@ it("refuses promptly, naming the missing broker, while another context hosts", a
   const elapsed = Date.now() - begun;
   expect(error).toBeInstanceOf(OwnerUnreachableError);
   expect((error as Error).message).toMatch(/no broker/u);
+  // The holder may be this context's own owner that has not let go: the error must not claim
+  // another tab.
+  expect((error as OwnerUnreachableError).detail).not.toMatch(/another context holds/u);
   expect(elapsed).toBeGreaterThanOrEqual(290);
   expect(elapsed).toBeLessThan(2_000);
   expect(started.count).toBe(0);
@@ -113,4 +122,24 @@ it("never bounds this context's own owner startup after the grant", async () => 
   await sleep(1_200);
   expect(started.count).toBe(1);
   expect(settled).toBe(false);
+});
+
+it("a request waiting for the owner keeps why connecting failed", async () => {
+  const registry = new FakeLockRegistry();
+  void registry
+    .context()
+    .request(hostLockName("queued"), {}, () => new Promise<void>(() => undefined));
+  const client = new ProtocolClient();
+  const value = connector(registry, "queued", { count: 0 }, client);
+  // Issued before any connection: it fails at the unresponsive deadline, after the no-broker
+  // refusal, and must still say there is no broker, not only that the deadline passed.
+  const waiting = client.query("SELECT 1").then(
+    () => null,
+    (reason: unknown) => reason,
+  );
+  await value.start().catch(() => undefined);
+  const error = await waiting;
+  expect(error).toBeInstanceOf(OwnerUnreachableError);
+  expect((error as Error).message).toMatch(/no database owner was reachable for 200 ms/u);
+  expect((error as Error).message).toMatch(/last attempt failed: no broker is configured/u);
 });

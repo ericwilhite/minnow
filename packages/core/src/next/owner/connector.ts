@@ -323,6 +323,7 @@ export class OwnerConnector {
                   error instanceof Error ? error.message : "discovery or startup failed",
                 );
           this.#status = "unreachable";
+          this.#lastFailure = failure;
           this.#armUnresponsive();
           this.#options.onUnreachable?.(failure);
           throw failure;
@@ -339,6 +340,9 @@ export class OwnerConnector {
     return this.#connecting;
   }
 
+  /** Why the last connection attempt since the last connection failed, for the give-up. */
+  #lastFailure: OwnerUnreachableError | null = null;
+
   /**
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
    * retries in between do not restart it. A connection clears it (`#attach`), and so does close.
@@ -349,14 +353,19 @@ export class OwnerConnector {
     this.#unresponsiveTimer = setTimeout(() => {
       this.#unresponsiveTimer = null;
       if (this.#status === "closed" || this.#status === "connected") return;
+      // Keep why the last attempt failed (no broker, a stalled start): the caller needs it more
+      // than the deadline.
+      const last = this.#lastFailure;
       this.#client.giveUp(
-        `no database owner was reachable for ${String(ms)} ms`,
+        `no database owner was reachable for ${String(ms)} ms` +
+          (last === null ? "" : `; the last attempt failed: ${last.detail}`),
         new OwnerUnresponsiveError(ms),
       );
     }, ms);
   }
 
   #disarmUnresponsive(): void {
+    this.#lastFailure = null;
     if (this.#unresponsiveTimer !== null) clearTimeout(this.#unresponsiveTimer);
     this.#unresponsiveTimer = null;
   }
@@ -599,8 +608,9 @@ export class OwnerConnector {
     // reach: wait only as long as a stepping-down owner takes to let go. This bounds the lock wait
     // alone; startup after the grant keeps the whole-attempt budget.
     const unreachable = new OwnerUnreachableError(
-      "another context holds the host lock and no broker is configured, so this context can " +
-        "reach only an owner it starts itself; retry once that owner closes, or configure a broker",
+      "no broker is configured and the host lock is held by an owner this context cannot " +
+        "reach: another tab's, or one this context started that has not let go yet; retry once " +
+        "it closes, or configure a broker",
     );
     const hostWait =
       this.#options.openBroker === null
