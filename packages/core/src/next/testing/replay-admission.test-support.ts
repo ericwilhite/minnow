@@ -2654,35 +2654,39 @@ export function slotSeeds(slot: 1 | 2): number[] {
   const slotOf = (seed: number) => (Math.max(0, committed.indexOf(seed)) % 2 === 0 ? 1 : 2);
   return seedsFor("next-replay-admission", [0x70, 0x71]).filter((seed) => slotOf(seed) === slot);
 }
-/** How many test files the campaign is split across (replay-admission-generated-1..8.test.ts): three
- * per seed slot (the first and second halves of its 64 drawn histories, then its corners), then two
- * of pinned examples. */
-export const PARTS = 8;
-/** The drawn histories of one seed, split across `draws-1` and `draws-2`. */
+/** How many test files the campaign is split across (replay-admission-generated-1..16.test.ts): six
+ * per seed slot (the four quarters of its 64 drawn histories, then its corners in two halves), then
+ * four of pinned examples. Each file runs its tests one after another, so the slowest file bounds
+ * any part it lands in: at eight files one took 12 minutes on a hosted runner. */
+export const PARTS = 16;
+/** The drawn histories of one seed, split across `draws-1` to `draws-4`. */
 const DRAWS = 64;
+/** The first corner of `corners-2`: a multiple of the tests' four histories, so each test replays
+ * the same corners as when one file held them all. */
+const SECOND_CORNERS = 24;
 
-/** One part of a seed slot's histories: half of its `DRAWS` of every shape, or one of each of `CORNERS`. */
-export type SeedPart = "draws-1" | "draws-2" | "corners";
+/** One part of a seed slot's histories: a quarter of its `DRAWS` of every shape, or one of two runs of `CORNERS`. */
+export type SeedPart = "draws-1" | "draws-2" | "draws-3" | "draws-4" | "corners-1" | "corners-2";
 
 /**
- * Defines the pinned part `part` (7 or 8) of the campaign in the calling test file: its slot of the
- * pinned examples, each a test of its own that asserts no reach; and, in part 8, the named tails.
- * Parts 1 to 6 are `replayAdmissionSeed`.
+ * Defines the pinned part `part` (13 to 16) of the campaign in the calling test file: its slot of the
+ * pinned examples, each a test of its own that asserts no reach; and, in part 16, the named tails.
+ * Parts 1 to 12 are `replayAdmissionSeed`.
  */
-export function replayAdmissionPart(part: 7 | 8): void {
+export function replayAdmissionPart(part: 13 | 14 | 15 | 16): void {
   beforeEach(() => running, 1_800_000);
   afterEach(settlePrevious);
-  pinnedTails(part - 6);
+  pinnedTails(part - 12);
   if (part === PARTS) namedTails();
 }
 
 /**
  * Defines part `which` of seed slot `slot`'s histories in the calling test file, counted in `reach`:
  * the test file's record of its split campaign (testing/reach-union.ts), whose `*.reach.test.ts`
- * file asserts the slot's reach over its three parts' drawn histories alone. A seed's histories were
+ * file asserts the slot's reach over its six parts' drawn histories alone. A seed's histories were
  * one test (#70 round 14) until it took 1,877 s on a loaded host against its 1,800 s timeout, and its
  * 64 draws alone 1,304 s beside two other campaign files; split, the parts are the same histories.
- * Both halves of the draws run the same property (same seed and run count, so a failure's path
+ * Every quarter of the draws runs the same property (same seed and run count, so a failure's path
  * replays as before) and each replays only its own runs: fast-check draws every run's case from the
  * seed's one stream, so skipping a run's work changes no other run's case.
  */
@@ -2691,8 +2695,10 @@ export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach):
   afterEach(settlePrevious);
   // Keep each test's deadline local to a few independent histories. All tests in this file
   // record into the same reach, and draws always come from the original 64-run stream.
-  const first = which === "draws-2" ? DRAWS / 2 : 0;
-  const end = which === "corners" ? CORNERS.length : first + DRAWS / 2;
+  const corners = which.startsWith("corners");
+  const index = Number(which.slice(-1));
+  const first = corners ? (index - 1) * SECOND_CORNERS : ((index - 1) * DRAWS) / 4;
+  const end = corners ? (index === 1 ? SECOND_CORNERS : CORNERS.length) : first + DRAWS / 4;
   const groupSize = 4;
   const seeds = slotSeeds(slot);
   // Under `MINNOW_SEED` the other slot's files run nothing; say so rather than fail to collect.
@@ -2707,20 +2713,19 @@ export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach):
         // Each corner its own seed, derived from the seed's: the same seed would draw every
         // corner's other dimensions alike (all, say, a crash at 27 MiB with no competition). A hash,
         // not `seed + 1 + i`, so no corner shares a stream with another seed's corners or draws.
-        const draws: Array<[fc.Arbitrary<Case>, number, number]> =
-          which === "corners"
-            ? CORNERS.slice(from, to).map((corner, i): [fc.Arbitrary<Case>, number, number] => [
-                cornerArb(corner),
-                1,
-                (Math.imul(seed, 0x9e3779b1) + 1 + from + i) | 0,
-              ])
-            : [[caseArb, DRAWS, seed]];
+        const draws: Array<[fc.Arbitrary<Case>, number, number]> = corners
+          ? CORNERS.slice(from, to).map((corner, i): [fc.Arbitrary<Case>, number, number] => [
+              cornerArb(corner),
+              1,
+              (Math.imul(seed, 0x9e3779b1) + 1 + from + i) | 0,
+            ])
+          : [[caseArb, DRAWS, seed]];
         let replayed = 0;
         for (const [arbitrary, numRuns, runSeed] of draws) {
           let run = 0;
           const property = fc.assert(
             fc.asyncProperty(arbitrary, async (c) => {
-              const mine = which === "corners" || (run >= from && run < to);
+              const mine = corners || (run >= from && run < to);
               run += 1;
               if (!mine) return;
               replayed += 1;
@@ -2737,10 +2742,10 @@ export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach):
     }
 }
 
-/** Slot `slot` (1 or 2) of the pinned examples: the reviews' reproducers, each a test of its own. */
+/** Slot `slot` (1 to 4) of the pinned examples: the reviews' reproducers, each a test of its own. */
 function pinnedTails(slot: number): void {
   EXAMPLES.forEach(([c], i) => {
-    if (i % 2 !== slot - 1) return;
+    if (i % 4 !== slot - 1) return;
     it(`replays pinned crash tail ${String(i)} (${c.shape})`, async ({ signal }) => {
       const reach = createReach("replay admission (pinned)", REPLAY_ADMISSION_REACH);
       await replayCase(c, reach, signal);

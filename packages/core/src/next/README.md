@@ -221,7 +221,7 @@ with each 0x00 escaped, and 32 B a column): each later column regrows it beside 
 replaces. The writer goes back to 4 KiB once a step's keys are used (`#encode`), and after a re-key
 (`captureRekey`). While recovering, the commit account keeps only the log appender's header beside
 what it has allocated (the appender is built when recovery ends).
-`testing/replay-admission.test-support.ts` (run in eight files, `replay-admission-generated-1..8.test.ts`: each seed's drawn histories in two halves, then its corners, each seed's reach asserted over its three in `replay-admission-seed-1|2.reach.test.ts`; then the pinned examples; under `MINNOW_SEED` a committed seed replays in the files that ran it, any other seed in seed slot 1's, and the other slot's files skip) generates tails (multi-row, one large value, one
+`testing/replay-admission.test-support.ts` (run in sixteen files, `replay-admission-generated-1..16.test.ts`: each seed's drawn histories in four quarters, then its corners in two halves, each seed's reach asserted over its six in `replay-admission-seed-1|2.reach.test.ts`; then the pinned examples; under `MINNOW_SEED` a committed seed replays in the files that ran it, any other seed in seed slot 1's, and the other slot's files skip) generates tails (multi-row, one large value, one
 value of 12-15 MiB, a small row after a full memtable, one commit past 2,048 rows, deletes only,
 index rebuilds over narrow, wide, duplicate and composite keys (text keys with 0x00 bytes among them) and over small groups of
 incompressible rows, a staged commit and a staged rollback's gap, ALTER, deletes of rows that
