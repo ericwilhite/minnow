@@ -36,6 +36,7 @@ import type { Batch, FlatVector, Int64Values, Selection, Vector } from "../../ve
 import {
   CannotConvertError,
   DatetimeOverflowError,
+  ExecutionError,
   NumericOutOfRangeError,
   UnsupportedPlanError,
 } from "../errors.js";
@@ -389,6 +390,9 @@ class ToDecimal extends CastNode {
   #scales: Uint16Array | null = null;
   #safe: Float64Array | null = null;
   #wide: bigint[] | null = null;
+  /** An evaluation wrote wide coefficients: the next one clears them, so a later safe batch
+   * does not keep the earlier batch's BigInts alive. */
+  #wideDirty = false;
   #specials: Uint8Array | null = null;
   readonly #precision: number | null;
   readonly #scale: number | null;
@@ -484,6 +488,10 @@ class ToDecimal extends CastNode {
     const safe = (this.#safe ??= new Float64Array(capacity));
     let specials = this.#specials;
     if (specials !== null) for (let k = 0; k < count; k++) specials[rows[k] ?? 0] = 0;
+    if (this.#wideDirty) {
+      this.#wide?.fill(0n);
+      this.#wideDirty = false;
+    }
     // Written only once a row of this batch is past the safe tier.
     let wide: bigint[] | null = null;
     let anySpecial = false;
@@ -550,6 +558,7 @@ class ToDecimal extends CastNode {
       if (wide === null) {
         // The first row past the safe tier: the batch's earlier rows move to the wide tier too.
         wide = this.#wide ??= new Array<bigint>(capacity).fill(0n);
+        this.#wideDirty = true;
         for (let j = 0; j < k; j++) {
           const at = rows[j] ?? 0;
           wide[at] = BigInt(safe[at] ?? 0);
@@ -658,6 +667,26 @@ class Retype implements Compiled {
 const NUMERIC = new Set(["int32", "int64", "float64", "float32", "decimal"]);
 
 /**
+ * PostgreSQL's numeric typmodin (numeric.c): 22023 for a precision outside 1 … 1000 or a scale
+ * outside −1000 … 1000, before any value is read.
+ */
+function checkTypmod(type: Extract<PhysicalType, { kind: "decimal" }>): void {
+  const { precision, scale } = type;
+  if (precision !== null && !(Number.isInteger(precision) && precision >= 1 && precision <= 1000))
+    throw new ExecutionError(
+      `NUMERIC precision ${String(precision)} must be between 1 and 1000`,
+      "MINNOW_INVALID_TYPMOD",
+      "22023",
+    );
+  if (scale !== null && !(Number.isInteger(scale) && scale >= -1000 && scale <= 1000))
+    throw new ExecutionError(
+      `NUMERIC scale ${String(scale)} must be between -1000 and 1000`,
+      "MINNOW_INVALID_TYPMOD",
+      "22023",
+    );
+}
+
+/**
  * The kernel for `CAST(input AS type)`: the pairs ir/functions.ts allows minus bindings.ts
  * `CAST_REFUSALS` (bindings.test.ts checks every pair). Assignment casts (`cast.assignment`) use
  * the same kernels: numeric range and precision errors are the same, and the one difference,
@@ -667,6 +696,7 @@ export function compileCast(type: PhysicalType, input: Compiled, arena: OutputAr
   const from = input.type;
   // First: no refusal applies between numeric kinds, and a bound NUMERIC parameter compiles
   // one of these per value.
+  if (type.kind === "decimal") checkTypmod(type);
   if (type.kind === "decimal" && NUMERIC.has(from.kind)) return new ToDecimal(type, input, arena);
   const source = sqlTypeOf(from);
   const target = sqlTypeOf(type);

@@ -15234,3 +15234,36 @@ export const LIVE_KEY_PAST_TARGET_REACH = [
   "a key past the target ends its tuple",
   "a NUMERIC or uuid column shares a key past the target",
 ] as const;
+
+/** NUMERIC parameters from a client's numbers and text, against numeric_in and its typmod. */
+export const NUMERIC_CLIENT_BIND_REACH = [
+  "number",
+  "text",
+  "special",
+  "typmod",
+  "unconstrained",
+  "negativeScale",
+  "rounded",
+  "beyondSafe",
+  "fieldOverflow",
+  "formatOverflow",
+  "infiniteTypmod",
+  "syntax",
+] as const;
+
+/** One compiled numeric → NUMERIC cast evaluated over a history of batches. */
+export const DECIMAL_CAST_HISTORY_REACH = [
+  "selection",
+  "constant",
+  "NULL",
+  "typmod",
+  "unconstrained",
+  "negativeScale",
+  "tie",
+  "refused",
+  "batch after refusal",
+  "finite where a special was",
+  "widened after a selected safe row",
+  "safe after wide",
+  "special with wide",
+] as const;

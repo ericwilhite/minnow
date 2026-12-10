@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { createReach } from "../../testing/reach.js";
+import { createReach, NUMERIC_CLIENT_BIND_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { PhysicalType } from "../types.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -135,6 +135,12 @@ for (const seed of seedsFor("next-exec-bind-numeric", [0xb101, 0xb102]))
     reach.assertReached();
   });
 
+/** PostgreSQL's plain NUMERIC text without its trailing fraction zeros: equal values, equal text. */
+const numericValueText = (text: string): string => {
+  const trimmed = text.includes(".") ? text.replace(/0+$/u, "").replace(/\.$/u, "") : text;
+  return trimmed === "-0" ? "0" : trimmed;
+};
+
 /** A JS number a client sends for a NUMERIC: halves just past the cents, where scaling by 100 in
  * binary floating point lands on the wrong side (1.005 × 100 is 100.49999999999999), doubles of
  * every size, integers either side of 2^53, and the IEEE specials. */
@@ -259,20 +265,7 @@ for (const seed of seedsFor("next-exec-bind-numeric-client", [0xb201, 0xb202]))
     // with numeric_in and applies the column's typmod (numeric.c apply_typmod and
     // apply_typmod_special): half away from zero to the scale, 22003 past the precision or for
     // ±Infinity under a typmod, NaN kept, 22P02 for text it cannot read.
-    const reach = createReach(`bind numeric client ${String(seed)}`, [
-      "number",
-      "text",
-      "special",
-      "typmod",
-      "unconstrained",
-      "negativeScale",
-      "rounded",
-      "beyondSafe",
-      "fieldOverflow",
-      "formatOverflow",
-      "infiniteTypmod",
-      "syntax",
-    ] as const);
+    const reach = createReach(`bind numeric client ${String(seed)}`, NUMERIC_CLIENT_BIND_REACH);
     await fc.assert(
       fc.asyncProperty(fc.oneof(clientNumber, clientText), clientTypmod, async (source, mod) => {
         reach.beginHistory();
@@ -295,12 +288,12 @@ for (const seed of seedsFor("next-exec-bind-numeric-client", [0xb201, 0xb202]))
           ]);
           expected = typed.rows[0]?.v ?? "missing";
           const read = input.rows[0]?.v ?? "missing";
-          if (/^-?[0-9.]+$/u.test(read) && read !== expected) reach.reach("rounded");
-          if (
-            /^-?[0-9.]+$/u.test(read) &&
-            read.replace(/[-.]/gu, "").replace(/^0+/u, "").length > 15
-          )
-            reach.reach("beyondSafe");
+          if (/^-?[0-9.]+$/u.test(read)) {
+            // The typmod changed the value, not only its display scale (1 → 1.00 is no change).
+            if (numericValueText(read) !== numericValueText(expected)) reach.reach("rounded");
+            if (BigInt(read.replace(/[-.]/gu, "")) > BigInt(Number.MAX_SAFE_INTEGER))
+              reach.reach("beyondSafe");
+          }
         } catch (error) {
           const { code, message } = error as { code?: string; message?: string };
           if (code === "22003")
