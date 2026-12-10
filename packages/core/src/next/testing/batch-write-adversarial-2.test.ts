@@ -1,10 +1,9 @@
-/**
- * Adversarial review of abc2ad07 (branch f1-batch-insert) against the parameterized SQL INSERT
- * route (Neon): every test asserts the SQL INSERT outcome and failed on abc2ad07, where a batch
- * diverged or broke a type invariant. A raw client's malformed columns are a protocol error, not
- * a SQL outcome (batch-write-adversarial.test.ts).
- */
+/** Client batch writes and parameterized INSERT through the public owner, including native
+ * row triggers, bounded text assignments and single-row memory admission. */
+import fc from "fast-check";
 import { expect, it } from "vitest";
+import { BATCH_TRIGGER_WIDTH_REACH, createReach } from "../../testing/reach.js";
+import { seedsFor } from "../../testing/seeds.js";
 import type { Param } from "../owner/api.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { column, tableInput } from "../write/test-support.js";
@@ -88,7 +87,7 @@ it("BIGINT -0 leaks into safe Float64Array and stores -0 via generated columns, 
   }
 });
 
-it("native trigger route runs sizeInput before checkParameterType: unsupported types report 22021/22023/53200 instead of 0A000", async () => {
+it("triggered SQL and batch size values before refusing an unsupported binding", async () => {
   const owner = await publicOwner({ capBytes: 24 << 20 });
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   try {
@@ -103,39 +102,98 @@ it("native trigger route runs sizeInput before checkParameterType: unsupported t
       "JSONB",
       "UUID",
       "INT[]",
-    ] as const;
-    for (const [i, type] of types.entries()) {
-      await db.execute(`CREATE TABLE plain_${String(i)} (id INT, v ${type})`);
-      await db.execute(`CREATE TABLE trig_${String(i)} (id INT, v ${type})`);
-      await db.execute(
-        `CREATE TRIGGER trig_${String(i)}_bi BEFORE INSERT ON trig_${String(i)} FOR EACH ROW BEGIN INSERT INTO tr_aud VALUES (NEW.id); END`,
-      );
-    }
-    const oversized = "a".repeat(26_000_000);
+    ];
     const cases: ReadonlyArray<readonly [string, Param, Param]> = [
-      ["NUL byte", "x\0", null],
-      ["undefined cell", undefined as unknown as Param, null],
-      ["over memory cap", 1, oversized],
+      ["22021", "x\0", null],
+      ["22023", undefined as unknown as Param, null],
+      ["53200", 1, "a".repeat(26_000_000)],
     ];
     for (const [i, type] of types.entries()) {
-      for (const [label, id, v] of cases) {
-        const expected = await outcome(
-          db.execute(`INSERT INTO plain_${String(i)} (id, v) VALUES ($1, $2)`, [id, v]),
-        );
-        expect(expected, `${type} ${label}`).toMatchObject({
-          error: "MINNOW_UNSUPPORTED_PLAN",
-          state: "0A000",
+      const table = `trig_${String(i)}`;
+      await db.execute(`CREATE TABLE ${table} (id INT, v ${type})`);
+      await db.execute(
+        `CREATE TRIGGER ${table}_bi BEFORE INSERT ON ${table} FOR EACH ROW BEGIN INSERT INTO tr_aud VALUES (NEW.id); END`,
+      );
+      for (const [state, id, v] of cases) {
+        const expected = await outcome(db.execute(`INSERT INTO ${table} VALUES ($1, $2)`, [id, v]));
+        expect(expected, type).toMatchObject({ state });
+        if (!("error" in expected)) throw new Error("expected SQL refusal");
+        expect.soft(await outcome(db.insert(table, [{ id, v }])), type).toEqual({
+          ...expected,
+          message:
+            state === "53200"
+              ? expected.message
+              : `column "id", row 1: ${expected.message.replace(/^\$1: /u, "")}`,
         });
-        expect(
-          await outcome(db.insert(`trig_${String(i)}`, [{ id, v }])),
-          `${type} ${label}`,
-        ).toEqual(expected);
       }
+      expect((await db.query(`SELECT count(*) FROM ${table}`)).tuples()).toEqual([[0]]);
     }
+    expect((await db.query("SELECT count(*) FROM tr_aud")).tuples()).toEqual([[0]]);
   } finally {
     await owner.close();
   }
 });
+
+for (const seed of seedsFor("next-batch-trigger-width", [15502, 15503]))
+  it(`triggered inserts enforce text width in characters (seed ${String(seed)})`, async () => {
+    const reach = createReach("triggered batch text width", BATCH_TRIGGER_WIDTH_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 2, max: 16 }),
+        fc.constantFrom("a", "é", "🦦"),
+        fc.integer({ min: 0, max: 3 }),
+        async (width, character, validPrefix) => {
+          reach.beginHistory();
+          const owner = await publicOwner();
+          const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+          try {
+            await db.execute(`CREATE TABLE t (id INT, v VARCHAR(${String(width)}))`);
+            await db.execute("CREATE TABLE audit (id INT)");
+            await db.execute(
+              "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW BEGIN INSERT INTO audit VALUES (NEW.id); END",
+            );
+            const full = character.repeat(width);
+            for (const route of ["sql", "batch"]) {
+              const insert = (values: string[]) => {
+                const rows = values.map((v, i) => ({ id: i + 1, v }));
+                return route === "sql"
+                  ? db.execute(
+                      `INSERT INTO t VALUES ${rows.map((_, i) => `($${String(2 * i + 1)},$${String(2 * i + 2)})`).join(",")}`,
+                      rows.flatMap(({ id, v }) => [id, v]),
+                    )
+                  : db.insert("t", rows);
+              };
+              expect(await outcome(insert(["hi"]))).toEqual({ ok: 1 });
+              expect((await db.query("SELECT * FROM t")).tuples()).toEqual([[1, "hi"]]);
+              expect((await db.query("SELECT * FROM audit")).tuples()).toEqual([[1]]);
+              expect(await outcome(insert([full]))).toEqual({ ok: 1 });
+              const refused = [...Array<string>(validPrefix).fill(full), full + character];
+              expect(await outcome(insert(refused))).toMatchObject({ state: "22001" });
+              expect((await db.query("SELECT v FROM t ORDER BY v")).tuples()).toEqual(
+                [full, "hi"].sort().map((v) => [v]),
+              );
+              expect((await db.query("SELECT count(*) FROM audit")).tuples()).toEqual([[2]]);
+              await db.execute("DELETE FROM t");
+              await db.execute("DELETE FROM audit");
+            }
+            reach.reach(character.length === 2 ? "supplementary character" : "BMP character");
+            reach.reach(validPrefix === 0 ? "first row refused" : "later row refused");
+          } finally {
+            await owner.close();
+          }
+        },
+      ),
+      {
+        seed,
+        numRuns: 10,
+        examples: [
+          [5, "🦦", 0],
+          [2, "a", 2],
+        ],
+      },
+    );
+    reach.assertReached();
+  });
 
 it("single-row 2 MiB BYTEA batch refuses with 53200 at 24 MiB cap while SQL INSERT succeeds", async () => {
   const owner = await publicOwner({ capBytes: 24 << 20 });

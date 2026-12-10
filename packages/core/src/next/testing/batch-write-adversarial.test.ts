@@ -3,7 +3,7 @@
  * parameterized SQL `INSERT … VALUES ($1, …)` (and `ON CONFLICT (pk) DO UPDATE SET …`),
  * run side by side through `publicOwner`.
  *
- * Law: a batch has the outcome of the parameterized INSERT of the same values. Each case here
+ * Law: a batch has the outcome of the parameterized INSERT of the same values, with input memory admitted per row. Each case here
  * was a divergence an adversarial review found (PR #155): SQL converts every value before any
  * row runs, sizes and reserves values as parameters, checks presence and encoding before the
  * cap, and aborts or keeps the transaction's snapshot the same way.
@@ -467,23 +467,19 @@ it("failed lowerWrite inside BEGIN READ ONLY; SAVEPOINT sp does not pin the snap
   }
 });
 
-it("native trigger route: a VARCHAR column refuses the batch before any value, as the plain route does", async () => {
+it("triggered VARCHAR preserves the first parameter conversion refusal", async () => {
   const owner = await publicOwner();
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   try {
-    await db.execute("CREATE TABLE plain_trv (id INT PRIMARY KEY, v VARCHAR(5))");
     await db.execute("CREATE TABLE batch_aud (id INT)");
     await db.execute("CREATE TABLE batch_trv (id INT PRIMARY KEY, v VARCHAR(5))");
     await db.execute(
       "CREATE TRIGGER batch_trv_bi BEFORE INSERT ON batch_trv FOR EACH ROW BEGIN INSERT INTO batch_aud VALUES (NEW.id); END",
     );
-    // The plain route refuses a VARCHAR(n) parameter when it prepares, before any value. (The
-    // SQL trigger route binds strings into it unchecked, storing 'toolong' in a VARCHAR(5): a
-    // separate defect of that route, which a batch does not copy.)
     const expected = await outcome(
-      db.execute("INSERT INTO plain_trv (id, v) VALUES ($1, $2)", ["not-an-int", "hi"]),
+      db.execute("INSERT INTO batch_trv (id, v) VALUES ($1, $2)", ["not-an-int", "hi"]),
     );
-    expect(expected).toEqual({ code: "MINNOW_UNSUPPORTED_PLAN", state: "0A000" });
+    expect(expected).toEqual({ code: "MINNOW_PARAMETER_BIND", state: "22P02" });
     for (const v of ["hi", "toolong", null, 123])
       expect(await outcome(db.insert("batch_trv", [{ id: "not-an-int", v }]))).toEqual(expected);
     expect((await db.query("SELECT count(*) FROM batch_trv")).tuples()).toEqual([[0]]);

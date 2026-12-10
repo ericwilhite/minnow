@@ -5,7 +5,9 @@
  *   fallback consumed workspace room,
  * - `checkShape` uses `column.kind in ARRAYS`, letting `kind: "constructor"` bypass validation.
  */
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
+import { MemtableMemoryError } from "../write/bytes.js";
+import { ColumnChunk } from "../write/columns.js";
 import type { Result } from "../owner/api.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import type { WireInputColumn } from "../owner/frame.js";
@@ -117,6 +119,104 @@ it("checkShape prototype-key lookup lets raw kind 'constructor' bypass TypeError
       error: "TypeError",
     });
     expect((await db.query("SELECT count(*) FROM proto_t")).tuples()).toEqual([[0]]);
+  } finally {
+    await owner.close();
+  }
+});
+
+it.each([true, false])(
+  "builds a single row at 24 MiB (float conversion first: %s)",
+  async (floatFirst) => {
+    const s = 10n ** 1_000_000n;
+    const f = " ".repeat(floatFirst ? 200_000 : 150_000) + "1";
+    const row = floatFirst ? { f, s } : { s, f };
+    for (const route of ["sql", "batch"]) {
+      const owner = await publicOwner({ capBytes: 24 << 20 });
+      const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+      try {
+        await db.execute(
+          `CREATE TABLE t (${floatFirst ? "f DOUBLE PRECISION, s TEXT" : "s TEXT, f DOUBLE PRECISION"})`,
+        );
+        const write =
+          route === "sql"
+            ? db.execute("INSERT INTO t VALUES ($1, $2)", Object.values(row))
+            : db.insert("t", [row]);
+        expect(await outcome(write)).toEqual({ ok: 1 });
+        expect((await db.query("SELECT f FROM t")).tuples()).toEqual([[1]]);
+      } finally {
+        await owner.close();
+      }
+    }
+  },
+);
+
+it("reuses the first float's conversion room and funds the next alongside expanded text", async () => {
+  const row = { a: " ".repeat(50_000) + "1", s: 10n ** 1_000_000n, b: " ".repeat(130_000) + "2" };
+  for (const route of ["sql", "batch"]) {
+    const owner = await publicOwner({ capBytes: 24 << 20 });
+    const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+    try {
+      await db.execute("CREATE TABLE t (a DOUBLE PRECISION, s TEXT, b DOUBLE PRECISION)");
+      const write =
+        route === "sql"
+          ? db.execute("INSERT INTO t VALUES ($1,$2,$3)", Object.values(row))
+          : db.insert("t", [row]);
+      expect(await outcome(write)).toEqual({ ok: 1 });
+      expect((await db.query("SELECT a,b FROM t")).tuples()).toEqual([[1, 2]]);
+    } finally {
+      await owner.close();
+    }
+  }
+});
+
+it("admits two large rows individually at 24 MiB", async () => {
+  const owner = await publicOwner({ capBytes: 24 << 20 });
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    await db.execute("CREATE TABLE t(s TEXT)");
+    const s = "x".repeat(1_700_000);
+    expect(await outcome(db.execute("INSERT INTO t VALUES ($1),($2)", [s, s]))).toMatchObject({
+      state: "53200",
+    });
+    expect(await outcome(db.insert("t", [{ s }, { s }]))).toEqual({ ok: 2 });
+    expect((await db.query("SELECT count(*) FROM t")).tuples()).toEqual([[2]]);
+  } finally {
+    await owner.close();
+  }
+});
+
+it("rolls back earlier rows when a later batch append refuses memory", async () => {
+  const owner = await publicOwner();
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    await db.execute("CREATE TABLE t(id INT)");
+    let appended = 0;
+    const append = Reflect.get(ColumnChunk.prototype, "append");
+    const fault = vi.spyOn(ColumnChunk.prototype, "append").mockImplementation(function (
+      this: ColumnChunk,
+      vector,
+      rows,
+      from,
+      to,
+    ) {
+      if (appended >= 2048) throw new MemtableMemoryError(64);
+      append.call(this, vector, rows, from, to);
+      appended += to - from;
+    });
+    try {
+      expect(
+        await outcome(
+          db.insert(
+            "t",
+            Array.from({ length: 2049 }, (_, id) => ({ id })),
+          ),
+        ),
+      ).toMatchObject({ state: "53200" });
+      expect(appended).toBe(2048);
+    } finally {
+      fault.mockRestore();
+    }
+    expect((await db.query("SELECT count(*) FROM t")).tuples()).toEqual([[0]]);
   } finally {
     await owner.close();
   }

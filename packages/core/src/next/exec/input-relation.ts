@@ -2,7 +2,7 @@
  * The `input` relation (ir.ts): the rows of a client batch write (`insert`, `upsert`), read from
  * `ExecuteRequest.input` instead of storage. Each column converts to its table column's type by
  * the parameter binder's rules (exec/parameters.ts), the same conversion a parameterized INSERT
- * applies to `$n` in that column, so a batch accepts and refuses exactly what INSERT does: the
+ * applies to `$n` in that column. Input memory is admitted per row. The routes agree on the
  * types it binds, the values it reads, and the SQLSTATE of each refusal. Everything after the
  * conversion (defaults, generated columns, CHECK, NOT NULL, keys, triggers, foreign keys) is the
  * INSERT plan itself (lower/modify.ts `lowerBatchWrite`).
@@ -171,7 +171,7 @@ function conversionOf(type: PhysicalType): Conversion {
     case "float64":
       return "float64";
     case "text":
-      return "text";
+      return type.maxLength === undefined ? "text" : "bound";
     default:
       // Every other bindable type converts value by value through the binder itself.
       return "bound";
@@ -206,17 +206,7 @@ function payloadBytes(value: ParameterValue | undefined): number {
   return 0;
 }
 
-/**
- * Bytes a text column built from `value` needs beyond the slot `valueSize` gives it: a bigint's
- * text can be far longer than its 512-byte slot, so the workspace room alone does not hold it.
- */
-function textExcess(type: PhysicalType, value: ParameterValue | undefined): number {
-  return type.kind === "text" && typeof value === "bigint"
-    ? Math.max(0, payloadBytes(value) + 16 - SLOT_BYTES)
-    : 0;
-}
-
-/** Bytes one row adds to a batch beyond its payload (`#batchFrom`). */
+/** Bytes one row adds to a batch beyond its payload (`#batchRows`). */
 const fixedRowBytes = (types: readonly PhysicalType[]): number =>
   types.reduce((sum, type) => sum + slotBytes(type) + ROW_VALIDITY, 0);
 
@@ -240,7 +230,7 @@ function refusal(error: unknown, name: string, column: number, row: number): unk
   return new ParameterBindError(
     `column "${name}", row ${String(row + 1)}: ${detail}`,
     column,
-    error.sqlState as "22023" | "22003" | "22P02" | "22021",
+    error.sqlState as "22023" | "22003" | "22P02" | "22021" | "22001",
   );
 }
 
@@ -272,7 +262,7 @@ function plainValue(type: PhysicalType, value: ParameterValue): boolean {
     case "float64":
       return typeof value === "number";
     case "text":
-      return typeof value === "string";
+      return type.maxLength === undefined && typeof value === "string";
     case "int32": {
       const [min, max] = type.bits === 16 ? [-32768, 32767] : [-2147483648, 2147483647];
       return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
@@ -307,7 +297,11 @@ export function inputRefusal(
           type = types[c];
         if (column === undefined || type === undefined) continue;
         const value = valueAt(column, r) ?? null;
-        if (value === null || plainValue(type, value)) continue;
+        if (value === null) {
+          checkParameterType(type);
+          continue;
+        }
+        if (plainValue(type, value)) continue;
         const scratchCharge = scratch(charge);
         try {
           bindParameter(type, value, c, scratchCharge);
@@ -427,8 +421,7 @@ export interface InputSize {
   readonly logicalBytes: number;
   /** Its largest slot (`largestSlot`). */
   readonly largestSlot: number;
-  /** The largest row's estimated bytes in a batch of its own (`#batchFrom`), and at least its
-   * parameter bytes plus the text its slots do not hold (`textExcess`). */
+  /** Peak bytes held together while building a lone row, including the current conversion. */
   readonly buildBytes: number;
 }
 
@@ -471,25 +464,25 @@ export function sizeInput(
     return { valid: valueSize(type, sample, null), absent: valueSize(type, null, null) };
   });
   const zeros = input.columns.map((column) => column.kind === "utf8" && column.bytes.includes(0));
-  const fixedRow = fixedRowBytes(types);
-  const payload = types.map(carriesPayload);
+  const conversions = types.map(conversionOf);
+  const laneBytes = types.map((type) => 4 + slotBytes(type));
   function* rows(): SlicedJob<InputSize> {
     let largestRow = 0,
       largestLogical = 0,
       largestSlot = 0,
       largestBuild = 0,
-      largestExcess = 0,
       steps = 0;
     for (let r = 0; r < input.rows; r++) {
       let bytes = 0,
         shared = 0,
         peak = 0,
-        excess = 0,
-        build = fixedRow;
+        built = 0;
       for (let c = 0; c < width; c++) {
         const column = input.columns[c],
           type = types[c];
         if (column === undefined || type === undefined) continue;
+        const conversion = conversions[c];
+        let textBytes = 0;
         let size: ValueSize;
         const fixed = typed[c];
         if (fixed !== null && fixed !== undefined) {
@@ -499,7 +492,7 @@ export function sizeInput(
             column.validity !== null &&
             ((column.validity[r >>> 5] ?? 0) & (1 << (r & 31))) === 0;
           size = absent ? fixed.absent : fixed.valid;
-          if (payload[c] === true && !absent) build += payloadBytes(valueAt(column, r));
+          if (conversion === "text" && !absent) textBytes = payloadBytes(valueAt(column, r));
         } else if (
           column.kind === "utf8" &&
           (type.kind === "text" || type.kind === "enum") &&
@@ -513,7 +506,7 @@ export function sizeInput(
           if (bytes + units > capacity)
             throw new MemoryAdmissionError("parameters", bytes + units, capacity);
           size = textSize(to - from, units);
-          build += to - from;
+          textBytes = to - from;
         } else {
           const value = valueAt(column, r);
           if (value === undefined) throw missingRefusal(names[c] ?? "", c, r);
@@ -528,14 +521,18 @@ export function sizeInput(
           if (bytes + length > capacity)
             throw new MemoryAdmissionError("parameters", bytes + length, capacity);
           size = valueSize(type, value, probe);
-          excess += textExcess(type, value);
-          // A null slot carries nothing, whatever bytes a raw client put between its offsets.
-          if (payload[c] === true)
-            build +=
-              column.kind === "utf8" && value !== null
-                ? (column.offsets[r + 1] ?? 0) - (column.offsets[r] ?? 0)
-                : payloadBytes(value);
+          if (conversion === "text") textBytes = payloadBytes(value);
         }
+        // Earlier columns keep their output, but their conversion scratch is reusable. A
+        // binder-built column keeps its slot; a float keeps just its lane after binding.
+        if (conversion !== "bound")
+          built += (laneBytes[c] ?? 0) + (conversion === "text" ? 4 + textBytes : 0);
+        if (conversion === "bound" || conversion === "float64")
+          largestBuild = Math.max(
+            largestBuild,
+            built + Math.max(size.bytes + size.scratch, size.probes ? PARAMETER_SIZING_BYTES : 0),
+          );
+        if (conversion === "bound") built += size.bytes;
         // Binding this row alone probes a NUMERIC bigint after the slots before it.
         if (size.probes) peak = Math.max(peak, bytes + PARAMETER_SIZING_BYTES);
         largestSlot = Math.max(largestSlot, size.bytes);
@@ -549,15 +546,13 @@ export function sizeInput(
       }
       largestRow = Math.max(largestRow, bytes + shared, peak);
       largestLogical = Math.max(largestLogical, bytes);
-      largestBuild = Math.max(largestBuild, Math.ceil(build));
-      largestExcess = Math.max(largestExcess, Math.ceil(excess));
+      largestBuild = Math.max(largestBuild, built);
     }
     return {
       bytes: largestRow,
       logicalBytes: largestLogical,
       largestSlot,
-      // A lone row's loan also funds text its slots do not hold (`textExcess`).
-      buildBytes: Math.max(largestBuild, largestRow + largestExcess),
+      buildBytes: largestBuild,
     };
   }
   signal?.throwIfAborted();
@@ -615,9 +610,6 @@ export function inputRecipe(
   stops: ReadonlyArray<() => boolean>,
 ) => MaybePromise<void> {
   const types = rel.output.map((column) => column.type);
-  // A column whose type no parameter can take (VARCHAR(n), CHAR(n), TIME, JSON, …) refuses the
-  // batch as preparing the parameterized INSERT refuses (exec/create.ts), before any value.
-  for (const type of types) checkParameterType(type);
   // One small batch's fixed lanes, offsets and validity words, so a wide table needs no more than
   // a parameterized INSERT of one row does. A larger batch grows the grant, a refused one is
   // halved, and a row that still does not fit takes a progress loan, which the execution funds
@@ -646,6 +638,7 @@ export function inputRecipe(
           rel.output.map((column) => column.name),
           grant,
           workspace,
+          runtime.inputLoanBytes,
           runtime.signal,
           () => stops.some((stop) => stop()),
         );
@@ -685,6 +678,7 @@ class InputSource implements BatchSource {
     readonly grant: Grant,
     /** The execution's room for one input row's parameters: each value converts in it. */
     readonly workspace: Grant,
+    readonly loanBytes: number,
     readonly signal: AbortSignal,
     readonly stopped: () => boolean,
   ) {}
@@ -699,7 +693,7 @@ class InputSource implements BatchSource {
   #produce(): MaybePromise<{ batch: Batch } | null> {
     const start = this.#at;
     for (;;) {
-      const { rows, bytes } = this.#batchFrom(start, this.#limit);
+      const rows = this.#batchRows(start, this.#limit);
       this.#single = rows === 1;
       const batch = this.#build(start, rows);
       if (!(batch instanceof Refused)) {
@@ -715,14 +709,7 @@ class InputSource implements BatchSource {
       // One row neither the grant nor the workspace can hold: one progress loan for the rest
       // (governor rule 5). The execution funds the lane for the largest row (exec/run.ts); a
       // larger loan is refused with the governor's own error.
-      let excess = 0;
-      for (let c = 0; c < this.types.length; c++) {
-        const type = this.types[c],
-          column = this.input.columns[c];
-        if (type !== undefined && column !== undefined)
-          excess += textExcess(type, valueAt(column, start));
-      }
-      const want = Math.max(0, bytes - this.#workspaceRoom(), Math.ceil(excess)) + INPUT_LOAN_SLACK;
+      const want = this.loanBytes;
       return this.grant.borrow(want, this.signal).then((loan) => {
         if (this.#closed) {
           // Cancelled or closed while the loan was granted: it returns at once.
@@ -764,23 +751,22 @@ class InputSource implements BatchSource {
     return encodingRefusal(this.names[c] ?? "", c, r);
   }
 
-  /** Rows of the batch starting at `start` (up to `limit` and the byte target), and its bytes. */
-  #batchFrom(start: number, limit: number): { rows: number; bytes: number } {
+  /** Number of rows that fit the next batch, up to the row limit and byte target. */
+  #batchRows(start: number, limit: number): number {
     const end = Math.min(this.input.rows, start + limit);
     const fixed = fixedRowBytes(this.types);
     const payload = this.input.columns.map((column, c) =>
       carriesPayload(this.types[c] ?? { kind: "text" }) ? column : null,
     );
-    if (payload.every((column) => column === null))
-      return { rows: end - start, bytes: Math.ceil((end - start) * fixed) };
+    if (payload.every((column) => column === null)) return end - start;
     let bytes = 0;
     for (let r = start; r < end; r++) {
       let row = fixed;
       for (const column of payload) if (column !== null) row += payloadBytes(valueAt(column, r));
-      if (r > start && bytes + row > BATCH_TARGET_BYTES) return { rows: r - start, bytes };
+      if (r > start && bytes + row > BATCH_TARGET_BYTES) return r - start;
       bytes += row;
     }
-    return { rows: end - start, bytes: Math.ceil(bytes) };
+    return end - start;
   }
 
   #charge(bytes: number): boolean {
@@ -789,14 +775,15 @@ class InputSource implements BatchSource {
       return true;
     }
     // A row on its own: what SQL holds as that row's bound parameters, held in their room.
-    if (!this.#single || !this.workspace.allocate(bytes)) return false;
-    this.#inWorkspace += bytes;
+    if (!this.#single) return false;
+    // A loan may fund only part of a large vector. Use that credit before taking room a
+    // later binder needs in the workspace, even if neither account alone can hold the vector.
+    const fromGrant = Math.min(bytes, Math.max(0, (this.#loan?.bytes ?? 0) - this.#charged));
+    if (!this.workspace.allocate(bytes - fromGrant)) return false;
+    this.#inWorkspace += bytes - fromGrant;
+    if (!this.grant.allocate(fromGrant)) return false;
+    this.#charged += fromGrant;
     return true;
-  }
-
-  /** Room the workspace has for a one-row batch now. */
-  #workspaceRoom(): number {
-    return Math.max(0, this.workspace.held - this.workspace.allocated);
   }
 
   #release(): void {
@@ -918,8 +905,10 @@ class InputSource implements BatchSource {
         for (let k = 0; k < rows; k++) {
           const value = valueAt(column, start + k);
           if (!valid(k, value)) continue;
-          values[k] =
+          const number =
             typeof value === "number" ? value : this.#boundNumber(c, type, value, start + k);
+          if (number instanceof Refused) return REFUSED;
+          values[k] = number;
         }
         return vector({ layout: "f64", values });
       }
@@ -1009,7 +998,7 @@ class InputSource implements BatchSource {
   }
 
   /** A float64 slot's value from anything but a number: the binder's own conversion. */
-  #boundNumber(c: number, type: PhysicalType, value: ParameterValue, r: number): number {
+  #boundNumber(c: number, type: PhysicalType, value: ParameterValue, r: number): number | Refused {
     const charge = scratch(this.workspace);
     try {
       const bound = bindParameter(type, value, c, charge);
@@ -1017,6 +1006,7 @@ class InputSource implements BatchSource {
       if (data.layout !== "f64") throw new TypeError("A float64 slot bound to another layout");
       return data.values[0] ?? 0;
     } catch (error) {
+      if (error instanceof MemoryAdmissionError && this.#inWorkspace > 0) return REFUSED;
       throw refusal(error, this.names[c] ?? "", c, r);
     } finally {
       charge.release();

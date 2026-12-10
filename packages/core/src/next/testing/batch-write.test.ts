@@ -1,7 +1,7 @@
 /**
  * Client batch writes (`insert`, `upsert`) are the INSERT plan over the client's rows
  * (exec/input-relation.ts). Law: a batch of rows has the effect and the outcome of the
- * parameterized multi-row INSERT of the same values (upsert: `INSERT … ON CONFLICT (pk) DO UPDATE
+ * parameterized multi-row INSERT of the same values, subject to row-by-row input admission (upsert: `INSERT … ON CONFLICT (pk) DO UPDATE
  * SET` each supplied non-key column `= EXCLUDED`), whose parameters PostgreSQL types as their
  * target columns: the same rows, defaults, generated values, CHECK/NOT NULL/key/foreign-key
  * refusals, trigger effects, SQLSTATE, and transaction state afterwards.

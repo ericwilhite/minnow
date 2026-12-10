@@ -13712,6 +13712,13 @@ export const BATCH_WRITE_REACH = [
   "value named by its own SQL refusal",
 ] as const;
 
+export const BATCH_TRIGGER_WIDTH_REACH = [
+  "supplementary character",
+  "BMP character",
+  "first row refused",
+  "later row refused",
+] as const;
+
 export const WRITE_SINK_CAPTURE_REACH = [
   "internal capture retries",
   "sink error",

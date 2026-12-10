@@ -1081,7 +1081,7 @@ export class QueryRuntime {
         ? rel.op === "input" && input !== undefined
           ? // The input relation builds a row it cannot otherwise hold in that row's parameter
             // room; its loan funds only what the row needs beyond it (exec/input-relation.ts).
-            Math.max(0, input.buildBytes - input.bytes) + INPUT_LOAN_SLACK
+            this.inputLoanBytes
           : this.#operatorStepBytes(
               rel,
               binding.logicalBytes ?? binding.bytes,
@@ -1311,6 +1311,13 @@ export class QueryRuntime {
    * for the largest input row (`#reserveBound`). Null without an input.
    */
   inputWorkspace: Grant | null = null;
+  /** The same funded progress lane is used both to admit the source and to retry a lone row. */
+  get inputLoanBytes(): number {
+    const input = this.#inputSize;
+    return (
+      (input === undefined ? 0 : Math.max(0, input.buildBytes - input.bytes)) + INPUT_LOAN_SLACK
+    );
+  }
   #inputSize: InputSize | undefined = undefined;
 
   /** A batch write's rows and its plan's `input` relation's column types and names, or null. */
