@@ -26,6 +26,17 @@ import { Charged } from "./groups.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 
+/**
+ * Whether a direct state over `span` keys pays for `rows` input rows. The state is zero-filled
+ * and ranked slot by slot, so its cost grows with the span, while the hash aggregate's grows with
+ * the rows and their distinct keys. A sparse domain (W50K `agg_highcard_int`: about a million
+ * slots for 50,000 rows) zero-fills 16 MB and ranks a million empty slots, twice the hash path's
+ * time. Past four slots a row the ordinary aggregate is used.
+ */
+export function directDomainPays(span: number, rows: number): boolean {
+  return span <= 4 * rows;
+}
+
 /** Deliberately narrow: both finalizers are copy-only and ranking has a total tie break. */
 export function supportsDomainCountSum(
   rel: AggregateRel,
@@ -181,7 +192,11 @@ export class DomainCountSumOperator implements Operator {
     this.#probeRows = rows;
   }
 
-  seal(): void {
+  /**
+   * Sizes the direct state, or leaves the exact fallback to answer. `admitted`: the planner chose
+   * this state against the query's complete minimum, so a sparse span still takes it.
+   */
+  seal(admitted = false): void {
     if (this.#sealed) throw new TypeError("Domain already sealed");
     this.#sealed = true;
     const span = this.#high - this.#low + 1;
@@ -193,7 +208,8 @@ export class DomainCountSumOperator implements Operator {
       !Number.isInteger(this.#high) ||
       this.#high > 2147483647 ||
       span < 1 ||
-      span > 1 << 22
+      span > 1 << 22 ||
+      (!admitted && !directDomainPays(span, this.#probeRows))
     )
       return;
     const bytes = 16 * span + 2 * OBJECT_OVERHEAD_BYTES;

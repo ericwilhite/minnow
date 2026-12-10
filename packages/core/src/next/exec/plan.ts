@@ -107,7 +107,11 @@ import { RestoredAggregateOperator, restoredMinimum, restoredLoans } from "./agg
 import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import { acquirePhasePool } from "./phase-pool.js";
 import { AggregateOperator, type AggregateOptions } from "./agg/aggregate.js";
-import { DomainCountSumOperator, supportsDomainCountSum } from "./agg/domain-count-sum.js";
+import {
+  directDomainPays,
+  DomainCountSumOperator,
+  supportsDomainCountSum,
+} from "./agg/domain-count-sum.js";
 import { groupTopNShape, type GroupTopNSpec } from "./agg/group-top-n.js";
 import {
   ExternalAggregateOperator,
@@ -2607,7 +2611,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     config,
                   );
                   operator.bounds(certificate.low, certificate.high, certificate.rows);
-                  operator.seal();
+                  // Admitted direct, possibly for a sparse domain the general plan did not fit.
+                  operator.seal(true);
                   return operator;
                 }
                 return new AggregateOperator(aggregate, context, grant, target, config);
@@ -4110,12 +4115,32 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           const certificate = runtime.sourceDomain(planner.domain.scan.id);
           if (certificate !== undefined) {
             const span = certificate.high - certificate.low + 1;
-            if (Number.isInteger(span) && span >= 1 && span <= 1 << 22)
-              strategy = {
+            if (Number.isInteger(span) && span >= 1 && span <= 1 << 22) {
+              const direct: AggregateStrategy = {
                 kind: "domain",
                 minimum: planner.compiler + 256 * 1024 + 16 * span,
                 loans: 0,
               };
+              if (directDomainPays(span, certificate.rows)) strategy = direct;
+              else {
+                // A sparse domain prefers the ordinary aggregate, but only when admission can
+                // grant the query's complete minimum (`servableNow`: the cap less lifetime
+                // holdings, as for the optional recipe below); otherwise the smaller direct state
+                // still answers.
+                entry.minimum = strategy.minimum;
+                entry.loanSlots = strategy.loans;
+                if (
+                  direct.minimum < strategy.minimum &&
+                  runtime.minimumBytes(entries) >
+                    Math.min(
+                      runtime.sizingBytes,
+                      runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
+                        Infinity,
+                    )
+                )
+                  strategy = direct;
+              }
+            }
           }
         } else if (planner.dictionary !== null) {
           const read = bounds.get(planner.dictionary.scanId);
