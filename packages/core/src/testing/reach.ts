@@ -5464,6 +5464,8 @@ export const LIKE_REACH = [
   "exhausted text before trailing percent",
   "retry at pattern end",
   "garbage before text",
+  "percent after underscores",
+  "U+FFFF escape",
 ] as const;
 
 /** Star-proof eligibility of a LIKE pattern, judged by whether PostgreSQL can raise for it. */
@@ -5476,6 +5478,7 @@ export const LIKE_SAFE_REACH = [
   "column",
   "similar",
   "unsupported collation",
+  "pad changes escape pairing",
 ] as const;
 
 /** Compound set/join progress with a separate grant retaining all shared headroom. */

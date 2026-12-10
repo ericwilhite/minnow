@@ -25,12 +25,14 @@ const CHARS: readonly string[] = Array.from(
 const utf8 = new TextEncoder();
 const widthOf = (c: string) => utf8.encode(c).length;
 /** ESCAPE arguments: valid, empty (no escape), wildcards, and invalid (two characters). */
-const ESCAPES = [null, "", "\\", "!", "汉", "😀", "%", "_", "xx"] as const;
+const ESCAPES = [null, "", "\\", "!", "汉", "😀", "\uffff", "%", "_", "xx"] as const;
 /** ESCAPEs that make a literal escape character (null is the default backslash). */
-const LITERAL_ESCAPES = [null, "\\", "!", "汉", "😀"] as const;
+const LITERAL_ESCAPES = [null, "\\", "!", "汉", "😀", "\uffff"] as const;
 /** Characters that are never a wildcard nor any generated escape: always matched literally. */
 const LITERALS = CHARS.filter((c) => !["%", "_", "\\", "!", "汉", "😀"].includes(c));
 const SUPPLEMENTARY = LITERALS.filter((c) => widthOf(c) === 4);
+const GARBAGE_HEAD = Array.from("bä\u0905𐐀");
+const GARBAGE_TAIL = Array.from("aΣआ😁");
 const E0_LEAD = LITERALS.filter((c) => utf8.encode(c)[0] === 0xe0);
 type Edit = "keep" | "any" | "run" | "escape" | "substitute" | "drop";
 type LikeCase = readonly [
@@ -174,19 +176,25 @@ const witnesses = fc.oneof(
   // The escape ends the pattern after `%` and k `_` (and maybe one more `%`), with exactly k
   // characters left: the `_` scan ends the text on the escape, and PG raises 22025
   // ('a' LIKE '%_汉' ESCAPE '汉', 'a' LIKE '%_%\\').
-  fc
-    .tuple(
-      word(LITERALS, 0, 2),
-      fc.array(fc.constantFrom(...CHARS), { minLength: 1, maxLength: 3 }),
-      fc.constantFrom("", "%"),
-      fc.constantFrom(...LITERAL_ESCAPES),
-    )
-    .map(([prefix, rest, percent, escape]): LikeCase => [
-      prefix + rest.join(""),
-      `${prefix}%${"_".repeat(rest.length)}${percent}${escape ?? "\\"}`,
-      escape,
-      ["escape ends percent run"],
-    ]),
+  // Two fates share this arm, so it weighs two.
+  {
+    weight: 2,
+    arbitrary: fc
+      .tuple(
+        word(LITERALS, 0, 2),
+        fc.array(fc.constantFrom(...CHARS), { minLength: 1, maxLength: 3 }),
+        fc.constantFrom("", "%"),
+        fc.constantFrom(...LITERAL_ESCAPES),
+      )
+      .map(([prefix, rest, percent, escape]): LikeCase => [
+        prefix + rest.join(""),
+        `${prefix}%${"_".repeat(rest.length)}${percent}${escape ?? "\\"}`,
+        escape,
+        percent === ""
+          ? ["escape ends percent run"]
+          : ["escape ends percent run", "percent after underscores"],
+      ]),
+  },
   // `%w` over text that holds w before its end: the first try reaches the pattern's end with text
   // left and must retry, never read past the pattern ('aa' LIKE '%a' ESCAPE '').
   fc
@@ -199,14 +207,15 @@ const witnesses = fc.oneof(
     .map(([w, mid, escape]): LikeCase => [w + mid + w, `%${w}`, escape, ["retry at pattern end"]]),
   // A literal pattern whose text misses its first character, after a NULL row whose bytes are
   // NUL and that character: a retry must never reach back into the NULL row ('b' LIKE 'ab').
+  // The head never equals any tail character, even case-folded, so the first comparison fails
+  // and the no-suffix guard decides.
   fc
-    .tuple(word(LITERALS, 2, 4), fc.constantFrom(...LITERAL_ESCAPES))
-    .map(([w, escape]): LikeCase => [
-      Array.from(w).slice(1).join(""),
-      w,
-      escape,
-      ["garbage before text"],
-    ]),
+    .tuple(
+      fc.constantFrom(...GARBAGE_HEAD),
+      word(GARBAGE_TAIL, 1, 3),
+      fc.constantFrom(...LITERAL_ESCAPES),
+    )
+    .map(([head, tail, escape]): LikeCase => [tail, head + tail, escape, ["garbage before text"]]),
   // `%ߘ%` over text with 😀 or 😁: a mismatch must resume at the next character, never inside one.
   fc
     .tuple(
@@ -354,6 +363,11 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
                 shapes.includes("escape ends percent run")
               )
                 reach.reach("escape ends percent run");
+              if (
+                (e as { code: string }).code === "22025" &&
+                shapes.includes("percent after underscores")
+              )
+                reach.reach("percent after underscores");
             }
             if (shapes.includes("derived pattern")) reach.reach("derived pattern");
             reach.reach(mode);
@@ -362,11 +376,12 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
             if (input.includes("😀")) reach.reach("unicode scalar");
             if (escape === "") reach.reach("no escape");
             if (escape === "汉") reach.reach("unicode escape");
+            if (escape === "\uffff") reach.reach("U+FFFF escape");
           },
         ),
         {
           seed,
-          numRuns: 240,
+          numRuns: 320,
           examples: [
             [["Ä", "ä", null, []], "ilike", false, "flat"],
             [["Ä", "ä", null, []], "ilike", false, "C"],
@@ -398,6 +413,14 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
  * character itself, a literal itself, then one more character. So the matcher reaches an escape
  * that ends the pattern whenever one exists ('aa' LIKE 'a\' raises 22025; 'a' does not).
  */
+/** Whether an escape is left unpaired at the pattern's end (read from its first character). */
+function danglingEscape(pattern: string, escape: string): boolean {
+  const points = Array.from(pattern);
+  for (let i = 0; i < points.length; i++)
+    if (escape !== "" && points[i] === escape && ++i === points.length) return true;
+  return false;
+}
+
 function walkingText(pattern: string, escape: string): string {
   const points = Array.from(pattern);
   let text = "";
@@ -416,7 +439,9 @@ function walkingText(pattern: string, escape: string): string {
  * The pattern side of star-proof eligibility. For a LIKE or ILIKE under a supported collation
  * (lowering always gives it text operands), safeLikePattern holds exactly for a literal pattern,
  * NULL included, that PostgreSQL raises no error for under any text. starPredicate judges the
- * argument separately. Each case credits only the first guard that decides it.
+ * argument separately. Each case credits only the first guard that decides it. Where PG answers
+ * a non-NULL literal, the kernel's answer for the same text is compared too; NULL literals and
+ * PG errors check eligibility only.
  */
 it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
   "a star-proof LIKE pattern is a supported literal that PG never raises for seed%i",
@@ -430,16 +455,35 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
         fc.asyncProperty(
           // Escape runs at the pattern's start: a scan from the wrong offset pairs them wrongly
           // with an escape in the bytes before it ('\\' alone raises; '\\\\' is safe).
+          // Escaped multibyte characters before a dangling escape ('\\ä\\' raises).
+          // And escape-only runs, whose pairing a pad escape flips ('\\' raises; '\\\\' is safe).
           fc.oneof(
             { arbitrary: likeCase, weight: 2 },
-            fc.constantFrom("\\", "\\\\", "\\\\\\", "\\a").map((p): LikeCase => [p, p, null, []]),
+            {
+              arbitrary: fc
+                .integer({ min: 1, max: 3 })
+                .map((n): LikeCase => ["\\".repeat(n), "\\".repeat(n), null, []]),
+              weight: 2,
+            },
+            fc
+              .tuple(
+                fc.array(fc.constantFrom("\\", "\\ä", "\\汉", "\\😀", "a"), {
+                  minLength: 1,
+                  maxLength: 4,
+                }),
+                fc.boolean(),
+              )
+              .map(([parts, dangling]): LikeCase => {
+                const p = parts.join("") + (dangling ? "\\" : "");
+                return [p, p, null, []];
+              }),
           ),
           fc.constantFrom("like", "ilike", "similar"),
           fc.constantFrom(null, "C", "POSIX", "default", "en_US"),
           fc.constantFrom("literal", "null literal", "column"),
           // Bytes before the literal's own: a scan must start at its first offset.
-          fc.constantFrom("", "\\", "\\\\", "汉"),
-          async ([, pattern, escape], mode, collation, source, pad) => {
+          fc.constantFrom("", "\\", "\\", "\\\\", "汉"),
+          async ([, pattern, escape, shapes], mode, collation, source, pad) => {
             reach.beginHistory();
             const own = texts([source === "null literal" ? null : pattern]);
             const padBytes = utf8.encode(pad);
@@ -498,6 +542,13 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
                   owed = false;
                   reach.reach("raises in PG");
                 }
+                const escChar = Array.from(esc).length === 1 ? esc : "";
+                if (
+                  !shapes.includes("pinned") &&
+                  pad !== "" &&
+                  danglingEscape(pad + pattern, escChar) !== danglingEscape(pattern, escChar)
+                )
+                  reach.reach("pad changes escape pairing");
               }
               reach.reach(owed ? "safe" : "unsafe");
             }
@@ -517,7 +568,7 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
           seed,
           numRuns: 200,
           // A lone escape after an escape byte that belongs to another value: raises in PG.
-          examples: [[["\\", "\\", null, []], "like", null, "literal", "\\"]],
+          examples: [[["\\", "\\", null, ["pinned"]], "like", null, "literal", "\\"]],
         },
       );
       reach.assertReached();
