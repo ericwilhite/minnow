@@ -1220,6 +1220,16 @@ export const STORAGE_SHARED_CONNECTION_REACH = [
  * broker request; it emptied a live owner's registration; it emptied a client's wait for one; a
  * request id reached one instance twice.
  */
+/** Item 3: a still-connected owner's silence fails waiting callers at the bound, once. */
+export const OWNER_SILENCE_STATES = [
+  "caller failed at the bound",
+  "refused while silent",
+  "write outcome unknown, applied after the thaw",
+  "write refused while silent, never applied",
+  "transaction lost to the silence",
+  "busy owner past the bound, nothing failed",
+] as const;
+
 export const BROKER_RESTART_STATES = [
   "restart during connect",
   "restart while the owner is registered",

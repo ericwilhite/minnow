@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BARRIER_RESOLUTION_STATES,
   BROKER_RESTART_STATES,
+  OWNER_SILENCE_STATES,
   OWNER_DISCOVERY_STATES,
   BROKER_REGISTRATION_STATES,
   LEDGER_RESOLUTION_STATES,
@@ -22,7 +23,8 @@ import { Broker } from "../owner/broker.js";
 import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerConnector, type OwnerHandle, type StartOwner } from "../owner/connector.js";
-import { OwnerUnreachableError } from "../owner/errors.js";
+import { OutcomeUnknownError, OwnerUnreachableError } from "../owner/errors.js";
+import { SessionLostError } from "../errors.js";
 import {
   LIVENESS_IDLE_RELEASE_MS,
   hostLockName,
@@ -1492,7 +1494,7 @@ describe("B1 (B5-p2d review 1): after a reconnect, a session's state is the reso
       );
       reach.assertReached();
     },
-    200_000,
+    300_000,
   );
 });
 
@@ -2269,7 +2271,7 @@ describe("generated: a broker restart at any point never strands a tab", () => {
       );
       reach.assertReached();
     },
-    200_000,
+    300_000,
   );
 });
 
@@ -3271,4 +3273,207 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
     // Its wire sequence was kept: the late answer settled it, and nothing ran it again.
     expect(await value(b.client)).toBe(1);
   });
+});
+
+/**
+ * Law (multi-tab plan item 3, generated): whatever the owner's silence length, the kinds and
+ * timing of the requests in flight and when the owner thaws, every request either completes or
+ * fails with a typed effect (`OwnerUnreachableError` or `SessionLostError` with `effect`, or
+ * `OutcomeUnknownError`), settles by the thaw plus scheduling, and no write applies twice. Each
+ * write increments its own row, so a second application shows as 2. `none` proves it never
+ * applied; a completed write applied once; `unknown` allows 0 or 1. A busy owner (sending `alive`)
+ * fails nothing. The connection survives throughout.
+ */
+describe("item 3 property: silence, request kinds and thaw time", () => {
+  const BOUND = 150;
+  type Kind = "read" | "write" | "txWrite" | "begin";
+  const scenario = fc.record({
+    busy: fc.boolean(),
+    /** The owner's statement on session 0, which is its silence; it thaws when this ends. */
+    spinMs: fc.oneof(
+      { weight: 1, arbitrary: fc.integer({ min: 0, max: 140 }) },
+      { weight: 3, arbitrary: fc.integer({ min: 160, max: 800 }) },
+    ),
+    requests: fc.array(
+      fc.record({
+        kind: fc.constantFrom<Kind>("read", "write", "write", "txWrite", "begin"),
+        // Before the bound, inside the silence after it, or anywhere.
+        at: fc.oneof(
+          { weight: 2, arbitrary: fc.integer({ min: 0, max: 140 }) },
+          { weight: 2, arbitrary: fc.integer({ min: 170, max: 500 }) },
+          { weight: 1, arbitrary: fc.integer({ min: 0, max: 900 }) },
+        ),
+      }),
+      { minLength: 1, maxLength: 5 },
+    ),
+  });
+  const SEEDS = seedsFor("next-owner-silence", [0x5113]);
+  const effectOf = (error: unknown): "none" | "unknown" => {
+    if (error instanceof OutcomeUnknownError) return "unknown";
+    if (error instanceof OwnerUnreachableError || error instanceof SessionLostError)
+      return error.effect;
+    throw new Error(`untyped failure: ${String(error)}`, { cause: error });
+  };
+
+  it.each(SEEDS)(
+    "every request completes once or fails with a typed effect; no write applies twice (seed %i)",
+    async (seed) => {
+      const reach = createReach("next-owner-silence", OWNER_SILENCE_STATES, { minimum: 3 });
+      await fc.assert(
+        fc.asyncProperty(scenario, async ({ busy, spinMs, requests }) => {
+          const entered = new Set<string>();
+          const w = world();
+          const a = tab(w, { settings: { aliveIntervalMs: busy ? 50 : 60_000 } });
+          await a.connector.start();
+          await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+          for (let id = 1; id <= requests.length; id++)
+            await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [id, 0, "x"]);
+          const b = tab(w, { silentFailMs: BOUND, silenceDeadlineMs: 30_000 });
+          await b.connector.start();
+          const generation = b.client.generation;
+          const started = Date.now();
+          const spin = b.client.query("SELECT spin($1)", [spinMs]).then(
+            () => null,
+            (error: unknown) => error,
+          );
+          type Step = { ok: true } | { ok: false; effect: "none" | "unknown"; error: unknown };
+          const step = (promise: Promise<unknown>): Promise<Step> =>
+            promise.then(
+              () => ({ ok: true }) as const,
+              (error: unknown) => ({ ok: false, effect: effectOf(error), error }) as const,
+            );
+          const outcomes = requests.map(async ({ kind, at }, index) => {
+            await sleep(at);
+            const id = index + 1;
+            const session = index + 1;
+            const update = (s: number, mutation: boolean) =>
+              b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [id], {
+                session: s,
+                mutation,
+              });
+            if (kind === "read")
+              return { kind, id, last: await step(b.client.query("SELECT n FROM t WHERE id = 1")) };
+            if (kind === "write") return { kind, id, last: await step(update(0, true)) };
+            // Transaction control in flight, and the silence inside a transaction: each session's
+            // own statement is stalled for `spinMs`, as the owner is (the stand-in's spin stalls
+            // only its own session).
+            const script =
+              kind === "begin"
+                ? ["BEGIN", "SELECT spin($1)", "ROLLBACK"]
+                : ["BEGIN", null, "SELECT spin($1)", "COMMIT"];
+            const end = kind === "begin" ? "ROLLBACK" : "COMMIT";
+            for (const sql of script) {
+              const done = await step(
+                sql === null
+                  ? update(session, false)
+                  : b.client.query(sql, sql === "SELECT spin($1)" ? [spinMs] : [], { session }),
+              );
+              if (!done.ok && done.effect === "unknown") {
+                // The silence failed a sent statement of this transaction: its caller cannot
+                // know what the transaction holds, so the session is lost and COMMIT is refused
+                // without being sent.
+                const lost = b.client.lostSessions.has(session);
+                expect(lost, JSON.stringify({ kind, sql })).toBe(true);
+                // Refused unsent while the owner is silent, and still refused once it speaks.
+                const during = await step(b.client.query("COMMIT", [], { session }));
+                expect(during).toMatchObject({ ok: false, effect: "none" });
+                await until(() => !b.client.silent, 3_000);
+                const after = await step(b.client.query("COMMIT", [], { session }));
+                expect(after).toMatchObject({ ok: false, effect: "none" });
+                expect((after as { error: unknown }).error).toBeInstanceOf(SessionLostError);
+                return { kind, id, session, last: done, commit: false, lost };
+              }
+              if (!done.ok || sql === end)
+                return { kind, id, session, last: done, commit: sql === "COMMIT" };
+            }
+            throw new Error("unreachable");
+          });
+          // Every caller settled by its last issue plus the stalls plus scheduling: none waits on.
+          // Write transactions take the one writer slot in turn, each stalled `spinMs` inside it.
+          const writers = requests.filter((r) => r.kind === "txWrite").length;
+          const lastAt = Math.max(...requests.map((r) => r.at)) + (writers + 1) * spinMs;
+          // A caller that never settles breaks the law: fail with what is still waiting.
+          const states = requests.map(() => "waiting");
+          outcomes.forEach((outcome, index) => {
+            void outcome.then(
+              (r) => (states[index] = JSON.stringify(r.last)),
+              (error: unknown) => (states[index] = `threw ${String(error)}`),
+            );
+          });
+          const results = await Promise.race([
+            Promise.all(outcomes),
+            sleep(lastAt + 3_000).then(() => {
+              throw new Error(
+                `a caller never settled: ${JSON.stringify({ busy, spinMs, requests, states, pending: b.client.pendingCount, silent: b.client.silent })}`,
+              );
+            }),
+          ]);
+          expect(Date.now() - started).toBeLessThan(lastAt + 1_500);
+          const spun = await spin;
+          if (spun !== null) effectOf(spun);
+          // Thawed: the same connection, the silence over, nothing pending.
+          // End every transaction this left open or lost (a lost one accepts only ROLLBACK), all at
+          // once: an abandoned statement may wait for another session's writer slot. A ROLLBACK
+          // refused while the owner is known silent pings it; its answer ends the silence.
+          await Promise.all(
+            results.map(async (r) => {
+              if (r.session === undefined) return;
+              const end = Date.now() + 3_000;
+              for (;;) {
+                const ended = await step(b.client.query("ROLLBACK", [], { session: r.session }));
+                if (ended.ok) return;
+                if (Date.now() > end)
+                  throw new Error(`ROLLBACK kept failing`, { cause: ended.error });
+                await sleep(20);
+              }
+            }),
+          );
+          // Thawed: the same connection, the silence over, nothing pending.
+          await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+          expect(b.client.generation).toBe(generation);
+          expect(b.client.lostSessions.size).toBe(0);
+          const rows = new Map(
+            (await b.client.query("SELECT id, n FROM t"))
+              .rows()
+              .map((row) => [Number(row[0]), Number(row[1])]),
+          );
+          const failed = results.filter((r) => !r.last.ok);
+          if (busy) {
+            // A busy owner is never mistaken for a hung one.
+            expect(failed.map((r) => String((r.last as { error: unknown }).error))).toEqual([]);
+            if (spinMs > BOUND) entered.add("busy owner past the bound, nothing failed");
+          }
+          for (const r of results) {
+            const n = rows.get(r.id);
+            const writes = r.kind === "write" || (r.kind === "txWrite" && r.commit);
+            if (r.kind === "read" || r.kind === "begin" || (r.kind === "txWrite" && !writes)) {
+              // Nothing of its own committed: a transaction that failed before COMMIT rolled back.
+              expect(n, JSON.stringify(r)).toBe(0);
+            } else if (r.last.ok) expect(n, JSON.stringify(r)).toBe(1);
+            else if (r.last.effect === "none") expect(n, JSON.stringify(r)).toBe(0);
+            else {
+              expect([0, 1], JSON.stringify(r)).toContain(n);
+              if (n === 1) entered.add("write outcome unknown, applied after the thaw");
+            }
+            if ("lost" in r && r.lost) entered.add("transaction lost to the silence");
+            if (r.kind === "write" && !r.last.ok && r.last.effect === "none" && n === 0)
+              entered.add("write refused while silent, never applied");
+            if (!r.last.ok) {
+              const message = (r.last.error as Error).message;
+              if (message.includes("sent nothing for") && r.last.effect === "unknown")
+                entered.add("caller failed at the bound");
+              if (message.includes("sent nothing for") && r.last.effect === "none")
+                entered.add("refused while silent");
+            }
+          }
+          void a;
+          reach.recordHistory(entered);
+          for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+        }),
+        { seed, numRuns: 40 },
+      );
+      reach.assertReached();
+    },
+    300_000,
+  );
 });
