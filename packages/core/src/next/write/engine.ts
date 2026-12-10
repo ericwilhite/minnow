@@ -6813,11 +6813,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
             const memtable = chosen(state);
             if (memtable === null) continue;
             if (fold) {
-              // One table per fold, and only within the frozen headroom a writer's own full
-              // memtable still fits beside: a fold never puts writers over the frozen bound
-              // (`FROZEN_MEMTABLE_CAP_BYTES`, backpressure). The next table waits for the next
-              // idle check, which looks for foreground work again.
-              if (frozen || this.#frozenBytes() + memtable.bytes > FOLD_FROZEN_BYTES) continue;
+              // Only within the frozen headroom a writer's own full memtable still fits beside
+              // (`#frozenBytes` counts the tables frozen above): a fold never puts writers over
+              // the frozen bound (`FROZEN_MEMTABLE_CAP_BYTES`, backpressure). A table past it
+              // waits for the next idle check, which looks for foreground work again.
+              if (this.#frozenBytes() + memtable.bytes > FOLD_FROZEN_BYTES) continue;
               this.maintenance.idleFolds += 1;
             }
             memtable.state = "frozen";

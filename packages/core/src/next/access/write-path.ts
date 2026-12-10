@@ -137,15 +137,15 @@ import type { ChangeFeed } from "./changes.js";
  * Committed rows below the memtable bounds would otherwise stay resident until those bounds or
  * memory pressure flush them, and every read copies and sizes them. Once the database is idle in
  * the same sense (and no R10 publication runs), after a commit or after recovery replays the log,
- * one table's live memtable with at least 1,024 rows is frozen and flushed into a stored group by
- * the ordinary flush; the next table waits for the next idle check. Its groups and runs are
- * written, then one root publishes them, so a crash before that root recovers the rows from the
- * log and one after it from the groups. Smaller memtables stay resident: groups are never
- * compacted, and the floor bounds a table written in idle-separated bursts to 64× the groups.
+ * each table's live memtable with at least 1,024 rows is frozen and flushed into a stored group by
+ * the ordinary flush. Its groups and runs are written, then one root publishes them, so a crash
+ * before that root recovers the rows from the log and one after it from the groups. Smaller
+ * memtables stay resident: groups are never compacted, and the floor bounds a table written in
+ * idle-separated bursts to 64× the groups.
  * A fold freezes only within the frozen headroom a writer's own full memtable still fits beside,
- * so it never puts writers into backpressure, and it never takes the writer slot. It yields on
- * the task clock while it writes, and a live reader postpones it up to 250 ms; no reader depends
- * on it, since a pinned state keeps its memtables. Its publication is a flush's: it holds the
+ * so it never puts writers into backpressure (tables past it fold at the next idle check), and it
+ * never takes the writer slot. It yields on the task clock while it writes, and a live reader
+ * postpones it up to 250 ms; no reader depends on it, since a pinned state keeps its memtables. Its publication is a flush's: it holds the
  * publication lock for the root switch, so work that publishes (FTS and large-transaction
  * staging) and, on IndexedDB, storage I/O wait for that switch, as for any flush. Close stops a
  * fold that has not taken the lock; one that has completes its switch. A timer is armed only

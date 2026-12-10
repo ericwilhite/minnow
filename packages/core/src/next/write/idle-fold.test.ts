@@ -135,7 +135,7 @@ describe("idle fold (F8)", () => {
     await harness.close();
   });
 
-  it("folds one table at a time and never puts writers into backpressure", async () => {
+  it("folds only within the frozen headroom and never puts writers into backpressure", async () => {
     // Five qualifying tables, each memtable about 4 MiB of buffers (512 INT columns): freezing
     // them all at once is 20 MiB frozen, past the bound at which writers wait.
     const harness = new Harness("strict", "memory", undefined, undefined, { foldRows: 1 });
@@ -166,7 +166,8 @@ describe("idle fold (F8)", () => {
       pressured ||= stats.backpressure;
       return tables.every((id) => residentRows(path, id) === 0);
     });
-    expect(worstFrozen).toBe(1);
+    // About 4 MiB each against 8 MiB of headroom: two at a time, never five.
+    expect(worstFrozen).toBeLessThanOrEqual(2);
     expect(pressured).toBe(false);
     expect(path.maintenance.idleFolds).toBe(5);
     await harness.close();
