@@ -93,6 +93,7 @@ describe("leadingDigitOf", () => {
       17n * 10n ** 37n - 1n,
       17n * 10n ** 37n,
       17n * 10n ** 37n + 1n,
+      231n * 10n ** 35n,
     ];
     for (let k = 0; k <= 38; k++)
       for (const c of [10n ** BigInt(k), 10n ** BigInt(k) - 1n, 10n ** BigInt(k) + 2n])
