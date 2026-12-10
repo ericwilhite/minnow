@@ -54,7 +54,7 @@ machines: https://minnowdb.com/llms.txt
   `MinnowDatabase` from `@minnowdb/core`, `IndexedDbBlockStore` from
   `@minnowdb/core/storage/indexeddb`.
   `OpfsBlockStore.open({ name })` is the same call for OPFS, inside a worker only; OPFS does not
-  exist in Safari private browsing. Through the worker client, `{ kind: "auto", name }` picks
+  exist in Firefox or Safari private browsing. Through the worker client, `{ kind: "auto", name }` picks
   OPFS where the worker can hold it and IndexedDB elsewhere, remembering the choice per name.
   A failed probe for an existing database rejects; it must never select an empty replacement store.
 - Durable adapters default to `durability: "strict"`. Use `strict` whenever losing an acknowledged
@@ -412,7 +412,7 @@ it needs to be.
   will reject.
 - **The store choice.** Both durable stores use the same interface and file format, so this
   is a deployment decision, not an architecture one. The OPFS store's synchronous handles exist
-  only in workers, and OPFS itself is absent in Safari private browsing — which is why the rule
+  only in workers, and OPFS itself is absent in Firefox and Safari private browsing — which is why the rule
   says worker-only and names the fallback.
 
 ## Verifying what an agent wrote

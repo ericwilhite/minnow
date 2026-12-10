@@ -369,8 +369,8 @@ This worker bundles only the IndexedDB store and cannot open the OPFS store; imp
 
 An app that wants OPFS wherever it exists and IndexedDB everywhere else does not have to probe
 for it. The `auto` descriptor makes the choice inside the worker, which is the only place it can
-be made — synchronous access handles exist in dedicated workers alone, and not at all in Safari's
-private browsing:
+be made — synchronous access handles exist in dedicated workers alone, and OPFS is unavailable
+in Firefox and Safari private browsing:
 
 ```ts
 const client = new MinnowDatabaseClient(worker, {
@@ -387,8 +387,12 @@ rejects with `DatabaseStoreUnavailableError` rather than starting over. A name w
 that already holds a database on one store — created through an explicit `{ kind: "indexeddb" }`
 or `{ kind: "opfs" }` descriptor before the application switched to `auto`, or whose record was
 cleared — opens that database and records the store then, so the switch never starts an empty
-one beside it. If a storage existence probe fails with a permission, I/O, or other unexpected
-error, resolution rejects with that error; uncertainty is never treated as an absent database.
+one beside it. When `navigator.storage.getDirectory()` refuses OPFS outright in private browsing
+(`SecurityError`, `UnknownError`, or `NotSupportedError`), no OPFS database can exist in that
+context and `auto` falls back to IndexedDB. If an existence probe fails with a permission, I/O,
+or other unexpected error after obtaining a storage root — or with an unexpected error from
+`getDirectory()` — resolution rejects with that error; uncertainty is never treated as an absent
+database.
 The choice must commit before its adapter opens. A successful IndexedDB request followed by a
 transaction abort rejects the open; deleting a remembered choice also waits for commit.
 When you delete the database, call `forgetStoreChoice(name)` from

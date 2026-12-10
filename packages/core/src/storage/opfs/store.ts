@@ -2545,30 +2545,58 @@ async function resolveDatabaseRoot(
  * under `root`). Nothing is created: an `auto` descriptor asks this before choosing a store for
  * a name it has no record of, so a database an explicit `opfs` descriptor created is found
  * rather than shadowed by an empty one.
+ *
+ * When `root` is omitted and the context refuses OPFS altogether (Firefox private browsing
+ * `SecurityError`, Safari private browsing / ephemeral WebKit `UnknownError`, or
+ * `NotSupportedError`), returns `false` because no OPFS database can exist in that context.
  */
 export async function opfsDatabaseExists(options: {
   name: string;
   root?: FileSystemDirectoryHandle;
 }): Promise<boolean> {
   const encodedName = encodeSegment(validateStorageDatabaseName(options.name));
+  let root = options.root;
+  if (root === undefined) {
+    const storage = (
+      globalThis as {
+        navigator?: { storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> } };
+      }
+    ).navigator?.storage;
+    if (typeof storage?.getDirectory !== "function") return false;
+    try {
+      root = await storage.getDirectory();
+    } catch (error) {
+      // Browsing contexts where OPFS is disabled outright (Firefox private browsing throws
+      // `SecurityError`, Safari private browsing / ephemeral WebKit throws `UnknownError`,
+      // unsupported contexts throw `NotSupportedError`) cannot hold an OPFS database.
+      // Anything else (quota, I/O, or an unexpected failure) still propagates so `auto`
+      // never opens an empty IndexedDB store over a database it could not inspect.
+      if (isOpfsRootRefusal(error)) return false;
+      throw error;
+    }
+  }
   try {
-    const root =
-      options.root ??
-      (await (
-        globalThis as {
-          navigator?: { storage?: { getDirectory?: () => Promise<FileSystemDirectoryHandle> } };
-        }
-      ).navigator?.storage?.getDirectory?.());
-    if (root === undefined) return false;
     await (await root.getDirectoryHandle("minnowdb")).getDirectoryHandle(encodedName);
     return true;
   } catch (error) {
-    // Absence is the only safe negative answer. `auto` uses this probe to decide whether it may
-    // create a same-named database in IndexedDB, so treating a permission, I/O, or transient
-    // backend failure as "missing" could silently open an empty database on the other adapter.
+    // Absence is the only safe negative answer once the OPFS root is open. `auto` uses this
+    // probe to decide whether it may create a same-named database in IndexedDB, so treating a
+    // permission, I/O, or transient backend failure here as "missing" could silently open an
+    // empty database on the other adapter.
     if (isDomError(error, "NotFoundError")) return false;
     throw error;
   }
+}
+
+const OPFS_ROOT_REFUSALS: ReadonlySet<string> = new Set([
+  "SecurityError",
+  "UnknownError",
+  "NotSupportedError",
+]);
+
+function isOpfsRootRefusal(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("name" in error)) return false;
+  return OPFS_ROOT_REFUSALS.has(String(error.name));
 }
 
 function isLockContention(error: unknown): boolean {

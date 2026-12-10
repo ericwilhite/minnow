@@ -29,7 +29,7 @@ keep working unchanged.
 ## Where it runs
 
 Anything with OPFS synchronous access handles: current Chrome, Firefox, Safari 16.4+, and Edge.
-Two gaps to know about: Safari's private browsing has no OPFS at all, and the store must live in
+Two gaps to know about: Firefox and Safari private browsing have no OPFS at all, and the store must live in
 a dedicated worker (`{ kind: "opfs", name }` through the worker client just works; the main thread cannot
 hold synchronous handles). Where OPFS is unavailable, [IndexedDB](/docs/storage/indexeddb) is the
 durable fallback, and the worker client can make that choice itself:
@@ -467,4 +467,4 @@ Both are durable, both are safe across tabs, and both hold the same block format
 [benchmarks page](/benchmarks) measures both live in your browser. Synchronous file access can
 reduce storage overhead, but relative latency depends on the workload, browser, durability, and
 competing tabs. Measure the queries and writes your application uses. Choose IndexedDB where
-OPFS is unavailable (older browsers, Safari private windows).
+OPFS is unavailable (older browsers, Firefox and Safari private windows).
