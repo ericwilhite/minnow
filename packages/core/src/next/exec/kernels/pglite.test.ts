@@ -806,8 +806,10 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
           fc.boolean(),
         )
         .map(([op, kd, r1, r2, want, n1, n2]) => {
-          const q = 1n + (r2 % 2n ** BigInt(Math.min(40, 125 - kd)));
-          const [n, d] = offByOne(ofBits(kd, r1), q, want);
+          // A double estimate falls below the quotient mostly for divisors near 2^53.
+          const width = want === "below" ? 54 + (kd % 7) : kd;
+          const q = 1n + (r2 % 2n ** BigInt(Math.min(40, 125 - width)));
+          const [n, d] = offByOne(ofBits(width, r1), q, want);
           return [op, [neg(n, n1), op === "div" ? 1000 : 0], [neg(d, n2), 0]] as const;
         });
       // x / y with x at scale ≥ 1000: PostgreSQL caps the quotient's scale at 1000, so the
@@ -826,7 +828,8 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
           fc.boolean(),
         )
         .map(([kd, r1, r2, at, wanted, even, long, n1, n2]) => {
-          let y = kd === 127 ? MAX : ofBits(kd, r1);
+          // 127-bit divisors other than MAX too: MAX rounds to 2^127 as a double, others do not.
+          let y = kd === 127 && r1 % 4n === 0n ? MAX : ofBits(kd, r1);
           if (even && y > 1n) y -= y % 2n;
           const extra = bits(y * 10n ** BigInt(wanted)) <= 126 ? wanted : 0;
           const d = y * 10n ** BigInt(extra);
@@ -851,6 +854,15 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
           let x = q * d + (r < 0n ? 0n : r);
           if (x > MAX) x = r < 0n ? 0n : r;
           return ["div", [neg(x, n1), 1000 + extra], [neg(y, n2), 0]] as const;
+        });
+      // Capped x / y with a 127-bit y and x in [2^126, y): doubling the remainder for rounding
+      // would pass 2^127, which is why divideTo hands divisors from 2^125 up to BigInt.
+      const wideRemainder: fc.Arbitrary<Row> = fc
+        .tuple(raw, raw, fc.boolean(), fc.boolean())
+        .map(([r1, r2, n1, n2]) => {
+          const y = ofBits(127, r1);
+          const x = y - 1n - (r2 % (y - 2n ** 126n + 1n));
+          return ["div", [neg(x, n1), 1000], [neg(y, n2), 0]] as const;
         });
       // Division by zero where only BigInt arithmetic sees it: a dividend past 128 bits.
       const wideByZero: fc.Arbitrary<Row> = fc
@@ -879,6 +891,7 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
               { weight: 3, arbitrary: nearMultiple },
               { weight: 4, arbitrary: capped },
               { weight: 1, arbitrary: wideByZero },
+              { weight: 1, arbitrary: wideRemainder },
             ),
             { minLength: 1, maxLength: 3 },
           ),
@@ -925,12 +938,19 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
                 else if (exact >= 2n ** 53n) reach.reach("capped division quotient past 2^53");
                 continue;
               }
+              const rem = (xc < 0n ? -xc : xc) % (d < 0n ? -d : d);
+              // divideTo hands |d| ≥ 2^125 (as a double) to BigInt before it corrects or rounds,
+              // so only smaller divisors earn the correction and rounding states.
+              if (limbDouble(d) >= 2 ** 125) {
+                if (op === "div") reach.reach("capped division by 2^125 or more");
+                if (op === "div" && 2n * rem >= 2n ** 127n)
+                  reach.reach("capped division with twice the remainder past 2^127");
+                continue;
+              }
               if (estimate > exact) reach.reach(`${prefix} estimate above the quotient`);
               if (estimate < exact) reach.reach(`${prefix} estimate below the quotient`);
               if (op === "div") {
-                const rem = (xc < 0n ? -xc : xc) % (d < 0n ? -d : d);
                 if (2n * rem === (d < 0n ? -d : d)) reach.reach("capped division exactly half way");
-                if (bits(d) >= 126) reach.reach("capped division by 2^125 or more");
                 if (xs > 1000) reach.reach("capped dividend scale past 1000");
               }
             }

@@ -2767,6 +2767,7 @@ export const NUMERIC_MUL_DIV_LIMB_REACH = [
   "capped division estimate below the quotient",
   "capped division exactly half way",
   "capped division by 2^125 or more",
+  "capped division with twice the remainder past 2^127",
   "capped dividend scale past 1000",
   "capped division quotient past 2^53",
   "wide dividend by zero",
