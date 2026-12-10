@@ -66,9 +66,11 @@ describe("selectTests", () => {
   });
 
   it("runs everything for a global input or a manifest change beyond its scripts", () => {
-    const nodes = [node("a.test.ts"), node("b.test.ts")];
+    const unions = Object.values(REACH_UNIONS).map(({ union }) => node(union));
+    const nodes = [node("a.test.ts"), ...unions];
+    const all = nodes.map((n) => n.file).sort();
     expect(selectTests(nodes, ["package-lock.json"])).toMatchObject({
-      files: ["a.test.ts", "b.test.ts"],
+      files: all,
       global: "package-lock.json",
     });
     expect(selectTests(nodes, ["packages/react/package.json"]).global).toBe(
@@ -78,6 +80,8 @@ describe("selectTests", () => {
       files: [],
       global: null,
     });
+    // Running everything still needs every declared union.
+    expect(() => selectTests([node("a.test.ts")], ["package-lock.json"])).toThrow(/declares/u);
   });
 });
 
@@ -120,6 +124,10 @@ it("finds a module opaque when the graph cannot see its inputs", () => {
   expect(opacityOf("const m = await import('./' + name);")).toBe("imports a computed specifier");
   expect(opacityOf("const m = await import(`./${name}.js`);")).toBe("imports a computed specifier");
   expect(opacityOf("const m = await import(`./fixed.js`);")).toBeNull();
+  expect(opacityOf('const data = require("./input.json");')).toBe("loads modules with require");
+  expect(opacityOf('import { createRequire } from "node:module";')).toBe(
+    "loads modules with require",
+  );
   expect(opacityOf('import { spawn } from "node:child_process";')).not.toBeNull();
   expect(opacityOf('import { build } from "esbuild";')).not.toBeNull();
   expect(opacityOf("const m = await import(path);")).not.toBeNull();

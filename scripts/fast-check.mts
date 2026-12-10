@@ -245,7 +245,8 @@ if (listOnly) {
 }
 
 const existing = changed.filter((file) => existsSync(resolve(root, file)));
-const lintAll = existing.some(
+// Any changed path, deleted ones included: a deleted lint configuration must lint everything.
+const lintAll = changed.some(
   (file) => /^eslint\.config\./u.test(file) || isGlobalInput(file, inert),
 );
 const lintable = existing.filter((file) => /\.(c|m)?(t|j)sx?$/u.test(file));

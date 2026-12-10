@@ -58,7 +58,8 @@ export const DECLARED: ReadonlyMap<string, string> = new Map([
   ],
   [
     "scripts/pglite-snapshot.client.ts",
-    "a global input; reads only the run's PGlite snapshot, at the path global setup wrote",
+    "a global input; reads the run's PGlite snapshot, a temporary file unless " +
+      "MINNOW_PGLITE_SNAPSHOT names a checkout file, which testNodes then adds as a read",
   ],
   [
     "packages/core/src/next/testing/replay-admission.test-support.ts",
@@ -129,8 +130,18 @@ export function selectTests(
 ): Selection {
   const reasons = new Map<string, string>();
   const global = changed.find((file) => isGlobalInput(file, inert)) ?? null;
+  const present = new Set(nodes.map((node) => node.file));
+  // Without its union, a campaign's files would pass with nothing checking what they reached.
+  const requireUnion = (campaign: string, union: string) => {
+    if (!present.has(union))
+      throw new Error(
+        `reach campaign ${campaign} declares ${union}, which is not a test file here; ` +
+          "update packages/core/src/testing/reach-unions.ts with the campaign",
+      );
+  };
   if (global !== null) {
     for (const node of nodes) reasons.set(node.file, `global input ${global}`);
+    for (const [campaign, { union }] of Object.entries(REACH_UNIONS)) requireUnion(campaign, union);
     return { files: [...reasons.keys()].sort(), reasons, global };
   }
   const changedSet = new Set(changed);
@@ -148,17 +159,11 @@ export function selectTests(
     })();
     if (reason !== undefined) reasons.set(node.file, reason);
   }
-  const present = new Set(nodes.map((node) => node.file));
   for (const [campaign, { files, union }] of Object.entries(REACH_UNIONS)) {
     const members = [...files, union];
     // A changed member counts too: a deleted one is in no node, but its union must still run.
     if (!members.some((file) => reasons.has(file) || changedSet.has(file))) continue;
-    // Without its union, a campaign's files would pass with nothing checking what they reached.
-    if (!present.has(union))
-      throw new Error(
-        `reach campaign ${campaign} declares ${union}, which is not a test file here; ` +
-          "update packages/core/src/testing/reach-unions.ts with the campaign",
-      );
+    requireUnion(campaign, union);
     for (const file of members)
       if (present.has(file) && !reasons.has(file)) reasons.set(file, `reach campaign ${campaign}`);
   }
@@ -189,6 +194,8 @@ const PROCESSES = new Set([
   "worker_threads",
 ]);
 const BUNDLERS = new Set(["esbuild", "rollup", "vite", "typescript"]);
+/** CommonJS loaders: Vite's graph has no edge for what `require` loads. */
+const LOADERS = new Set(["node:module", "module"]);
 
 /**
  * Why a module's inputs are invisible to the graph, or null, read from its syntax: it imports
@@ -203,6 +210,7 @@ export function opacityOf(text: string, fileName = "module.ts"): string | null {
     if (FILES.has(name)) found.add("reads files");
     else if (PROCESSES.has(name)) found.add("starts processes or workers");
     else if (BUNDLERS.has(name)) found.add("runs a bundler or compiler");
+    else if (LOADERS.has(name)) found.add("loads modules with require");
   };
   const literal = (node: ts.Node | undefined) =>
     node !== undefined && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node));
@@ -216,7 +224,8 @@ export function opacityOf(text: string, fileName = "module.ts"): string | null {
     else if (ts.isCallExpression(node)) {
       const dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword;
       const required = ts.isIdentifier(node.expression) && node.expression.text === "require";
-      if (dynamic || required) {
+      if (required) found.add("loads modules with require");
+      else if (dynamic) {
         const [first] = node.arguments;
         if (!literal(first)) found.add("imports a computed specifier");
         else if (first !== undefined) specifier((first as ts.StringLiteral).text);
@@ -230,6 +239,7 @@ export function opacityOf(text: string, fileName = "module.ts"): string | null {
     "starts processes or workers",
     "runs a bundler or compiler",
     "imports a computed specifier",
+    "loads modules with require",
   ])
     if (found.has(why)) return why;
   return null;
@@ -311,6 +321,13 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
     return found;
   };
   const exists = (path: string) => existsSync(join(root, path));
+  // A snapshot path set by hand may point into the checkout; its consumers then read that file.
+  const snapshotOverride = ((): string | null => {
+    const path = (process.env.MINNOW_PGLITE_SNAPSHOT ?? "").trim();
+    if (path === "" || path === "off") return null;
+    const inside = repo(resolve(root, path));
+    return inside.startsWith("..") || inside === "" ? null : inside;
+  })();
   const opacity = new Map<string, string | null>();
   const opacityOfSource = (source: string) => {
     let why = opacity.get(source);
@@ -342,10 +359,13 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
           if (why !== null) opaque ??= `${source} ${why}`;
         }
       }
+      const reads = new Set([...own.reads, ...shared.reads]);
+      if (snapshotOverride !== null && imports.has("scripts/pglite-snapshot.client.ts"))
+        reads.add(snapshotOverride);
       return {
         file,
         imports: [...imports],
-        reads: [...new Set([...own.reads, ...shared.reads])],
+        reads: [...reads],
         opaque,
       };
     }),
