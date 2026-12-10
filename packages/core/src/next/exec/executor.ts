@@ -124,6 +124,7 @@
  *   model multiplies with cardinalities; the owner hands them to the lowerer.
  */
 import type { StatementRules } from "./statement-rules.js";
+import type { InputRows } from "./input-relation.js";
 import type { Snapshot } from "../access/snapshot.js";
 import type { Statement } from "../access/modify.js";
 import type { SequenceAccess } from "../access/write-path.js";
@@ -220,6 +221,11 @@ interface ExecuteBase {
   /** Caller-owned values, borrowed until executed/cancellation; do not mutate during execution.
    * The execution admits its input storage before creating any owned vectors or copies. */
   readonly parameters: readonly ParameterValue[];
+  /**
+   * The rows of the plan's `input` relation (a client batch write, exec/input-relation.ts):
+   * caller-owned and borrowed like `parameters`. Required exactly when the plan has one.
+   */
+  readonly input?: InputRows;
   /** int64 µs since 2000-01-01 (temporal.ts): fills `plan.clockSlot`. */
   readonly statementTime: bigint;
   readonly reads: ChunkReads;
