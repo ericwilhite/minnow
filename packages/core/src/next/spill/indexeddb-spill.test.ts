@@ -30,6 +30,14 @@ describe("spill on the IndexedDB spill store", () => {
     for (let index = 0; index < 20; index++) refs.push(await file.append(bytes(9000, index)));
     for (const [index, ref] of refs.entries())
       expectBytes(await file.read(ref), bytes(9000, index), `page ${String(index)}`);
+    const ref = refs[3];
+    if (ref === undefined) throw new Error("no ref");
+    const target = new Uint8Array(ref.length);
+    await file.readInto(ref, target);
+    expectBytes(target, bytes(9000, 3));
+    structuredClone(null, { transfer: [target.buffer] });
+    expect(target.byteLength).toBe(0);
+    expectBytes(await file.read(ref), bytes(9000, 3));
     await file.close();
     await service.sweep();
     await backend.acquire({ steal: true, timeoutMs: 2_000 });

@@ -308,14 +308,14 @@ export class SpillIo {
     if (this.files.isClosed) throw new SpillClosedError();
   }
 
-  /** Reads and verifies a page (a bounded step), charged to the pool while the caller holds it. */
+  /** Reads a verified, borrowed page, charged to the pool while held. Never mutate or detach it. */
   async readPage(run: SpilledRun, index: number): Promise<{ bytes: Uint8Array; charged: number }> {
     this.#checkOpen();
     const ref = run.pages[index];
     if (ref === undefined) throw new RangeError("No such spill page");
     return this.readRef(run, ref);
   }
-  /** Read a ref held by an on-disk tape directory, through the same charge/drain boundary. */
+  /** Read a borrowed page referenced by an on-disk tape directory, with the same charge/drain. */
   async readRef(
     run: SpilledRun,
     ref: SpillPageRef,
@@ -351,6 +351,23 @@ export class SpillIo {
 
   releasePage(page: { charged: number }): void {
     this.pool.free(page.charged);
+  }
+
+  /** Reads into a caller-owned and caller-charged buffer. Keep the file open until it settles. */
+  async readInto(run: SpilledRun, ref: SpillPageRef, target: Uint8Array): Promise<void> {
+    this.#checkOpen();
+    const file = run.file;
+    if (file === null) throw new RangeError("No such spill page");
+    const end = this.files.beginRead(file);
+    try {
+      await file.readInto(ref, target);
+      this.#checkOpen();
+    } catch (error) {
+      this.checkAborted();
+      throw error;
+    } finally {
+      end();
+    }
   }
 
   /** Decodes a held page into views of its bytes (copies charged to the pool). */
