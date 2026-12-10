@@ -21,7 +21,6 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { glob } from "node:fs/promises";
 import { tmpdir, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -268,7 +267,20 @@ const lintable = existing.filter((file) => /\.(c|m)?(t|j)sx?$/u.test(file));
 const skip = (name: string): Promise<Result> => Promise.resolve({ name, code: 0, output: "" });
 /** One after another: type-aware lint and the compilers each take gigabytes. */
 async function staticChecks(): Promise<Result[]> {
-  const results = [await run("version check", "npm", ["run", "--silent", "version:check"])];
+  const results: Result[] = [];
+  // The docs site's content module, which the site typecheck and lint import. Its `postinstall`
+  // generates it, so a worktree that shares another checkout's `node_modules` lacks it.
+  if (!existsSync(resolve(root, "apps/site/.source")))
+    results.push(
+      await run("site content module", "npm", [
+        "exec",
+        "--workspace",
+        "@minnowdb/site",
+        "--",
+        "fumadocs-mdx",
+      ]),
+    );
+  results.push(await run("version check", "npm", ["run", "--silent", "version:check"]));
   results.push(
     await (existing.length > 0
       ? run("format", "npx", ["prettier", "--check", "--ignore-unknown", ...existing])
@@ -296,29 +308,32 @@ async function staticChecks(): Promise<Result[]> {
 }
 
 /**
- * The files `eslint .` lints, in parts of a few hundred, one after another: a single type-aware run
- * over the whole repository outgrows the heap on an 8 GB machine. Sorted paths keep each
- * TypeScript project's files together, so few parts load the same program twice.
+ * `eslint .` in parts of a few hundred files, one after another: a single type-aware run over the
+ * whole repository outgrows the heap on an 8 GB machine. ESLint's own discovery picks the files,
+ * through a pass whose processor hands the linter no code, so the parts lint exactly what
+ * `eslint .` would. Sorted paths keep each TypeScript project's files together.
  */
 async function lintRepository(): Promise<Result[]> {
-  const eslint = new ESLint({ cwd: root });
-  const candidates: string[] = [];
-  for await (const file of glob("**/*.{js,jsx,cjs,mjs,ts,tsx,cts,mts}", {
-    cwd: root,
-    exclude: (path) => path === ".git" || path.endsWith("node_modules"),
-  }))
-    candidates.push(file);
-  const files: string[] = [];
-  for (const file of candidates.sort()) if (!(await eslint.isPathIgnored(file))) files.push(file);
+  const name = "lint (whole repository)";
+  let files: string[];
+  try {
+    const planner = new ESLint({
+      cwd: root,
+      overrideConfig: { processor: { preprocess: () => [], postprocess: () => [] } },
+    });
+    files = (await planner.lintFiles(["."])).map((result) => result.filePath).sort();
+  } catch (error) {
+    // Such as every file being ignored, which `eslint .` fails on too.
+    return [{ name, code: 1, output: `${String(error)}\n` }];
+  }
   const size = 400;
   const count = Math.ceil(files.length / size);
   const results: Result[] = [];
   for (let part = 0; part < count; part += 1)
     results.push(
-      await run(`lint (whole repository, ${String(part + 1)}/${String(count)})`, "npx", [
+      // Absolute paths: a file named like an option stays a file.
+      await run(`${name}, ${String(part + 1)}/${String(count)}`, "npx", [
         "eslint",
-        // A file no configuration covers (`eslint .` passes over it) is skipped quietly.
-        "--no-warn-ignored",
         ...files.slice(part * size, (part + 1) * size),
       ]),
     );
