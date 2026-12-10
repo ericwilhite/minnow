@@ -1,7 +1,14 @@
 import { ownedController, ownedOrNone } from "../signals.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
-import { largestInputRow } from "./input-relation.js";
+import type { PhysicalType } from "../types.js";
+import {
+  INPUT_LOAN_SLACK,
+  inputNeedsSizing,
+  inputRelation,
+  sizeInput,
+  type InputSize,
+} from "./input-relation.js";
 import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
 import { sourceValueBytes } from "./input-size-plan.js";
 import type { Operator } from "./pipeline.js";
@@ -962,7 +969,12 @@ export class QueryRuntime {
         loanSlot,
       })),
     ]);
-    if (this.nativeParameters || !needsParameterSizing(this.plan, this.request.parameters))
+    const input = this.#input();
+    const inputProbes = input !== null && inputNeedsSizing(input.rows, input.types);
+    if (
+      !inputProbes &&
+      (this.nativeParameters || !needsParameterSizing(this.plan, this.request.parameters))
+    )
       return this.#sizeAndReserve(entries);
     const label = `query#${String(this.request.queryId)}/parameter-sizing`;
     const admitted = admitWorkingSet(this.governor, {
@@ -998,9 +1010,38 @@ export class QueryRuntime {
       scratch?.close();
       throw error;
     }
-    const next = (value: ParameterBinding) => {
-      scratch?.close();
-      return this.#reserveBound(entries, value);
+    // A batch write's rows are sized as a parameterized INSERT of each row would be, after the
+    // statement's own parameters and before anything runs (exec/input-relation.ts `sizeInput`).
+    const input = this.#input();
+    const next = (value: ParameterBinding): MaybePromise<void> => {
+      if (input === null) {
+        scratch?.close();
+        return this.#reserveBound(entries, value);
+      }
+      let sized: MaybePromise<InputSize>;
+      try {
+        sized = sizeInput(
+          input.rows,
+          input.types,
+          input.names,
+          this.governor.capBytes,
+          scratch ?? null,
+          this.signal,
+        );
+      } catch (error) {
+        scratch?.close();
+        throw error;
+      }
+      const reserve = (size: InputSize) => {
+        scratch?.close();
+        return this.#reserveBound(entries, value, undefined, size);
+      };
+      return sized instanceof Promise
+        ? sized.then(reserve, (error: unknown) => {
+            scratch?.close();
+            throw error;
+          })
+        : reserve(sized);
     };
     return binding instanceof Promise
       ? binding.then(next, (error: unknown) => {
@@ -1012,25 +1053,41 @@ export class QueryRuntime {
 
   #reserveBound(
     entries: readonly Reservation[],
-    binding: ParameterBinding,
+    parameters: ParameterBinding,
     idleCredit?: Grant,
+    input?: InputSize,
   ): MaybePromise<void> {
+    // A batch write's rows stream through its input relation. Its largest row is reserved as
+    // that row's parameters would be, beside the statement's own: the input relation converts
+    // each value in that room (`inputWorkspace`), and the row needs a step as such a parameter
+    // does.
+    const binding: ParameterBinding =
+      input === undefined
+        ? parameters
+        : {
+            bytes: parameters.bytes + input.bytes,
+            logicalBytes: (parameters.logicalBytes ?? parameters.bytes) + input.logicalBytes,
+            largestSlot: Math.max(parameters.largestSlot, input.largestSlot),
+            ...(parameters.slotBytes === undefined ? {} : { slotBytes: parameters.slotBytes }),
+            // A native binding keeps `bind` on its prototype: call it, never copy it.
+            bind: (charge, statementTime) => parameters.bind(charge, statementTime),
+          };
+    this.#inputSize = input;
     this.#parameterSlotBytes = binding.slotBytes;
-    // A batch write's rows stream through its input relation; its largest row needs a step as
-    // a parameter of that size does (exec/input-relation.ts).
-    const largestSlot =
-      this.request.input === undefined
-        ? binding.largestSlot
-        : Math.max(binding.largestSlot, largestInputRow(this.request.input));
+    const largestSlot = binding.largestSlot;
     const atomic = this.#atomicResult !== null;
     const progress = (rel: OperatorIdentity) =>
       atomic
-        ? this.#operatorStepBytes(
-            rel,
-            binding.logicalBytes ?? binding.bytes,
-            largestSlot,
-            binding.slotBytes,
-          )
+        ? rel.op === "input" && input !== undefined
+          ? // The input relation builds a row it cannot otherwise hold in that row's parameter
+            // room; its loan funds only what the row needs beyond it (exec/input-relation.ts).
+            Math.max(0, input.buildBytes - input.bytes) + INPUT_LOAN_SLACK
+          : this.#operatorStepBytes(
+              rel,
+              binding.logicalBytes ?? binding.bytes,
+              largestSlot,
+              binding.slotBytes,
+            )
         : 0;
     // A helper slot explicitly declares bounded variable output, including project/filter
     // wrappers. Fund each native borrower together, also after a phase restore. A parent
@@ -1210,6 +1267,7 @@ export class QueryRuntime {
         });
       }
       const parameterGrant = at(parameterPart);
+      if (input !== undefined) this.inputWorkspace = parameterGrant;
       const bound = binding.bind(parameterGrant, this.request.statementTime);
       this.dispose(() => parameterGrant.close());
       const attach = (slots: ParameterSlots) => {
@@ -1246,6 +1304,31 @@ export class QueryRuntime {
     if (after === null) return reserved;
     const queryId = this.request.queryId;
     return reserved instanceof Promise ? reserved.then(() => after(queryId)) : after(queryId);
+  }
+
+  /**
+   * Where a batch write's input relation converts each value: the parameter reservation's room
+   * for the largest input row (`#reserveBound`). Null without an input.
+   */
+  inputWorkspace: Grant | null = null;
+  #inputSize: InputSize | undefined = undefined;
+
+  /** A batch write's rows and its plan's `input` relation's column types and names, or null. */
+  #input(): {
+    rows: NonNullable<ExecuteRequest["input"]>;
+    types: PhysicalType[];
+    names: string[];
+  } | null {
+    const rows = this.request.input;
+    if (rows === undefined) return null;
+    // A trigger body's statement runs with its batch write's request but reads no input.
+    const rel = inputRelation(this.plan.root);
+    if (rel === null) return null;
+    return {
+      rows,
+      types: rel.output.map((column) => column.type),
+      names: rel.output.map((column) => column.name),
+    };
   }
 
   /**
@@ -1549,7 +1632,8 @@ export class QueryRuntime {
         loanSlot,
       })),
     ]);
-    const admitted = this.#reserveBound(entries, binding, idleCredit);
+    // A restored phase reserves the batch write's largest row again, as the first one did.
+    const admitted = this.#reserveBound(entries, binding, idleCredit, this.#inputSize);
     return admitted instanceof Promise
       ? admitted.then(() => this.resumePhase())
       : this.resumePhase();
