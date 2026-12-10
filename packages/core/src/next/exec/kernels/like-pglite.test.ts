@@ -4,8 +4,9 @@ import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { it, expect } from "vitest";
 import { seedsFor } from "../../../testing/seeds.js";
-import { createReach, LIKE_REACH } from "../../../testing/reach.js";
-import { evaluate, texts, dictionary, TEXT, BOOL } from "./test-support.js";
+import { createReach, LIKE_REACH, LIKE_SAFE_REACH } from "../../../testing/reach.js";
+import { evaluate, texts, dictionary, valueAt, TEXT, BOOL, I32 } from "./test-support.js";
+import { UnsupportedPlanError } from "../errors.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import type { Batch, Vector } from "../../vector/vector.js";
 
@@ -13,11 +14,13 @@ import type { Batch, Vector } from "../../vector/vector.js";
  * The alphabet, with case pairs in every UTF-8 width. ILIKE folds by C.UTF-8 simple case mapping
  * by default (C and POSIX fold ASCII only, so Ａ ILIKE ａ is false there): İ lowers
  * to i, the Kelvin sign to k, the Ohm sign to ω, Ａ to ａ and 𐐀 to 𐐨; ſ stays itself. Widths are
- * measured, never hand-grouped, so a same-width substitution keeps the byte width.
+ * measured, never hand-grouped, so a same-width substitution keeps the byte width. अ, आ and ࠀ
+ * start with lead byte 0xE0, the lowest 3-byte lead. ߘ (U+07D8) is what a decoder reading 😀 or
+ * 😁 from their second byte sees, so a search that resumes inside a character can match it.
  */
 // Code points, one per character: every character here is a single scalar.
 const CHARS: readonly string[] = Array.from(
-  "aAbSik\n%_\\!" + "ÄäΣσςſİ" + "汉\u212a\u2126ẞＡａ" + "😀😁𐐀𐐨𝔸",
+  "aAbSik\n%_\\!" + "ÄäΣσςſİߘ" + "汉\u212a\u2126ẞＡａअआࠀ" + "😀😁𐐀𐐨𝔸",
 );
 const utf8 = new TextEncoder();
 const widthOf = (c: string) => utf8.encode(c).length;
@@ -28,6 +31,7 @@ const LITERAL_ESCAPES = [null, "\\", "!", "汉", "😀"] as const;
 /** Characters that are never a wildcard nor any generated escape: always matched literally. */
 const LITERALS = CHARS.filter((c) => !["%", "_", "\\", "!", "汉", "😀"].includes(c));
 const SUPPLEMENTARY = LITERALS.filter((c) => widthOf(c) === 4);
+const E0_LEAD = LITERALS.filter((c) => utf8.encode(c)[0] === 0xe0);
 type Edit = "keep" | "any" | "run" | "escape" | "substitute" | "drop";
 type LikeCase = readonly [
   input: string,
@@ -135,20 +139,65 @@ const witnesses = fc.oneof(
       escape,
       ["underscores past text end"],
     ]),
-  // Two distinct 4-byte characters at the same place after the prefix.
+  // Two distinct characters of one UTF-8 width at the same place after the prefix. Three
+  // widths share this arm, so it weighs three.
+  {
+    weight: 3,
+    arbitrary: fc
+      .tuple(
+        word(LITERALS, 0, 3),
+        fc.constantFrom(SUPPLEMENTARY, E0_LEAD, LITERALS),
+        fc.nat(),
+        fc.nat(),
+        fc.constantFrom(...LITERAL_ESCAPES),
+      )
+      .map(([prefix, group, m, n, escape]): LikeCase => {
+        const x = group[m % group.length] ?? "a";
+        const others = group.filter((c) => c !== x && widthOf(c) === widthOf(x));
+        const y = others[n % others.length] ?? x;
+        const shape = SUPPLEMENTARY.includes(x)
+          ? "supplementary substitution"
+          : E0_LEAD.includes(x) && E0_LEAD.includes(y)
+            ? "E0 lead substitution"
+            : "same-width substitution";
+        return [prefix + x, prefix + y, escape, x === y ? [] : [shape]];
+      }),
+  },
+  // The escape ends the pattern after `%` and k `_`, with exactly k characters left: the `_`
+  // scan ends the text on the escape, and PG raises 22025 ('a' LIKE '%_汉' ESCAPE '汉').
   fc
     .tuple(
-      word(LITERALS, 0, 3),
-      fc.constantFrom(...SUPPLEMENTARY),
-      fc.constantFrom(...SUPPLEMENTARY),
+      word(LITERALS, 0, 2),
+      fc.array(fc.constantFrom(...CHARS), { minLength: 1, maxLength: 3 }),
       fc.constantFrom(...LITERAL_ESCAPES),
     )
-    .filter(([, x, y]) => x !== y)
-    .map(([prefix, x, y, escape]): LikeCase => [
-      prefix + x,
-      prefix + y,
+    .map(([prefix, rest, escape]): LikeCase => [
+      prefix + rest.join(""),
+      `${prefix}%${"_".repeat(rest.length)}${escape ?? "\\"}`,
       escape,
-      ["supplementary substitution"],
+      ["escape ends percent run"],
+    ]),
+  // `%ߘ%` over text with 😀 or 😁: a mismatch must resume at the next character, never inside one.
+  fc
+    .tuple(
+      word(
+        LITERALS.filter((c) => c !== "ߘ"),
+        0,
+        2,
+      ),
+      fc.constantFrom("😀", "😁"),
+      word(
+        LITERALS.filter((c) => c !== "ߘ"),
+        0,
+        2,
+      ),
+      fc.constantFrom(...LITERAL_ESCAPES),
+    )
+    .map(([before, emoji, after, escape]): LikeCase => [
+      before + emoji + after,
+      "%ߘ%",
+      escape,
+      ["percent retry over 4-byte text"],
     ]),
 );
 
@@ -156,7 +205,7 @@ const likeCase = fc.oneof(
   { arbitrary: independent, weight: 3 },
   { arbitrary: derived, weight: 2 },
   { arbitrary: prefixPercent, weight: 1 },
-  { arbitrary: witnesses, weight: 2 },
+  { arbitrary: witnesses, weight: 3 },
 );
 
 it.each(seedsFor("next-like", [0xb781, 0xb782]))(
@@ -231,6 +280,9 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
               for (const shape of [
                 "underscores past text end",
                 "supplementary substitution",
+                "E0 lead substitution",
+                "same-width substitution",
+                "percent retry over 4-byte text",
                 "empty text before percent",
               ] as const)
                 if (answer === negated && shapes.includes(shape)) reach.reach(shape);
@@ -243,6 +295,11 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
                 shapes.includes("trailing escape after prefix")
               )
                 reach.reach("trailing escape after prefix");
+              if (
+                (e as { code: string }).code === "22025" &&
+                shapes.includes("escape ends percent run")
+              )
+                reach.reach("escape ends percent run");
             }
             if (shapes.includes("derived pattern")) reach.reach("derived pattern");
             reach.reach(mode);
@@ -255,7 +312,7 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
         ),
         {
           seed,
-          numRuns: 160,
+          numRuns: 240,
           examples: [
             [["Ä", "ä", null, []], "ilike", false, "flat"],
             [["Ä", "ä", null, []], "ilike", false, "C"],
@@ -272,6 +329,104 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
             [["", "a%", null, []], "like", false, "flat"],
           ],
         },
+      );
+      reach.assertReached();
+    } finally {
+      await pg.close();
+    }
+  },
+  60000,
+);
+
+/**
+ * Text that walks `pattern` to its end: `%` takes nothing, `_` one character, an escaped
+ * character itself, a literal itself, then one more character. So the matcher reaches an escape
+ * that ends the pattern whenever one exists ('aa' LIKE 'a\' raises 22025; 'a' does not).
+ */
+function walkingText(pattern: string, escape: string): string {
+  const points = Array.from(pattern);
+  let text = "";
+  for (let i = 0; i < points.length; i++) {
+    const c = points[i] ?? "";
+    if (escape !== "" && c === escape) {
+      i += 1;
+      text += points[i] ?? "";
+    } else if (c === "_") text += "a";
+    else if (c !== "%") text += c;
+  }
+  return `${text}x`;
+}
+
+it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
+  "a star-proof LIKE pattern is exactly one that compiles and never raises in PG seed%i",
+  async (seed) => {
+    const { safeLikePattern } = await import("./like.js");
+    const pg = new PGlite();
+    const reach = createReach("LIKE safe pattern", LIKE_SAFE_REACH);
+    try {
+      await pg.waitReady;
+      await fc.assert(
+        fc.asyncProperty(
+          likeCase,
+          fc.constantFrom("like", "ilike", "similar"),
+          fc.constantFrom(null, "C", "POSIX", "default", "en_US"),
+          fc.constantFrom("literal", "null literal", "column"),
+          async ([, pattern, escape], mode, collation, source) => {
+            reach.beginHistory();
+            const expr = {
+              op: "like",
+              mode,
+              negated: false,
+              arg: { op: "column", index: 0, type: TEXT },
+              pattern:
+                source === "column"
+                  ? { op: "column", index: 1, type: TEXT }
+                  : {
+                      op: "literal",
+                      value: texts([source === "null literal" ? null : pattern]),
+                      type: TEXT,
+                    },
+              escape,
+              collation,
+              type: BOOL,
+            } as Extract<ScalarExpr, { op: "like" }>;
+            // The law: safe means the kernel compiles it and no text makes it raise. PG raises
+            // for the walking text exactly when the pattern can raise for some text.
+            let owed = mode !== "similar" && collation !== "en_US";
+            owed &&= source !== "column";
+            if (owed && source === "literal") {
+              const esc = escape ?? "\\";
+              const text = walkingText(pattern, Array.from(esc).length === 1 ? esc : "");
+              try {
+                await pg.query("SELECT $1::text LIKE $2::text ESCAPE $3::text", [
+                  text,
+                  pattern,
+                  esc,
+                ]);
+              } catch (e) {
+                if (!(e && typeof e === "object" && "code" in e)) throw e;
+                expect((e as { code: string }).code).toBe("22025");
+                owed = false;
+                reach.reach("raises in PG");
+              }
+            }
+            expect(safeLikePattern(expr), `${pattern} ESCAPE ${String(escape)}`).toBe(owed);
+            // A plan the kernel cannot answer as PostgreSQL does is refused, never answered.
+            if (mode === "similar" || collation === "en_US")
+              expect(() =>
+                evaluate(expr, {
+                  length: 1,
+                  columns: [texts(["a"]), texts([pattern])],
+                  selection: null,
+                }),
+              ).toThrow(UnsupportedPlanError);
+            reach.reach(owed ? "safe" : "unsafe");
+            reach.reach(source);
+            if (mode === "similar") reach.reach("similar");
+            if (collation === "en_US") reach.reach("unsupported collation");
+          },
+        ),
+        { seed, numRuns: 200 },
       );
       reach.assertReached();
     } finally {
@@ -331,6 +486,21 @@ it("reuses charged bool output and never evaluates unselected or NULL pattern er
     2,
   );
   const compiled = compileExpr(expr, { arena, input: [TEXT, TEXT], params: { slots: [] } });
+  expect(compiled.type).toEqual(BOOL);
+  for (const input of [
+    [I32, TEXT],
+    [TEXT, I32],
+  ])
+    expect(() =>
+      compileExpr(
+        {
+          ...expr,
+          arg: { op: "column", index: 0, type: input[0] ?? TEXT },
+          pattern: { op: "column", index: 1, type: input[1] ?? TEXT },
+        },
+        { arena, input, params: { slots: [] } },
+      ),
+    ).toThrow(UnsupportedPlanError);
   const before = charged;
   expect(before).toBeGreaterThan(0);
   const first = compiled.evaluate(selected, selected.selection);
@@ -340,6 +510,12 @@ it("reuses charged bool output and never evaluates unselected or NULL pattern er
     selection: null,
   };
   expect(compiled.evaluate(long, null)).toBe(first);
+  // The output is reused, so a NULL row after a valid batch must clear its stale validity.
+  const nulls = compiled.evaluate(
+    { columns: [texts([null, "x"]), texts(["%", null])], length: 2, selection: null },
+    null,
+  );
+  expect([valueAt(nulls, 0), valueAt(nulls, 1)]).toEqual([null, null]);
   expect(charged).toBe(before);
   arena.close();
   expect(charged).toBe(0);
