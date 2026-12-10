@@ -1,0 +1,289 @@
+/**
+ * Proves one change quickly: the static checks plus only the unit tests the change can affect.
+ *
+ *   npm run check:fast                     # against the merge base with origin/main
+ *   npm run check:fast -- --base <ref>     # against another base
+ *   npm run check:fast -- --list           # print the selected tests and why, run nothing
+ *   npm run check:fast -- --shard=1/2      # any other argument goes to vitest
+ *   --skip-tests, --skip-static            # only one half (CI runs them as separate jobs)
+ *   --emit <file>, --selection <file>      # select once, run the tests elsewhere (CI)
+ *
+ * Changed files are the commits since the base plus the working tree, including untracked files.
+ * It builds the packages incrementally (tests import their `dist/`), then runs, side by side:
+ * version check, Prettier and ESLint on the changed files, the whole typecheck, and the affected
+ * unit tests (scripts/lib/affected-tests.mts says how a test counts as affected).
+ *
+ * This is the pre-merge fast path, not the whole gate. Lint's type-aware rules see only the
+ * changed files, coverage floors are not judged, and the browser, oldest-Node and latency suites
+ * do not run: CI runs all of them on main after merge (`.github/workflows/ci.yml`), and
+ * `npm run check` runs them locally.
+ */
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, totalmem } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createVitest } from "vitest/node";
+import {
+  GLOBAL_INPUTS,
+  onlyScriptsChanged,
+  selectTests,
+  type Selection,
+  testNodes,
+} from "./lib/affected-tests.mts";
+import { durations } from "./test-shards.ts";
+import { defaultWeight } from "./test-parts.mjs";
+
+const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
+
+// Its own flags; any other argument goes to Vitest.
+const argv = process.argv.slice(2).filter((arg) => arg !== "--");
+const valued = new Set(["--base", "--emit", "--selection"]);
+const flags = new Set(["--list", "--skip-tests", "--skip-static"]);
+const own: string[] = [];
+const vitestArgs: string[] = [];
+for (let i = 0; i < argv.length; i += 1) {
+  const arg = argv[i] ?? "";
+  if (valued.has(arg)) own.push(arg, argv[(i += 1)] ?? "");
+  else if (flags.has(arg)) own.push(arg);
+  else vitestArgs.push(arg);
+}
+const listOnly = own.includes("--list");
+/** Writes the selection to this file and runs nothing (CI's planning job; the selecting child). */
+const emitAt = own.indexOf("--emit");
+/** Runs the selection a `--emit` wrote instead of selecting again (CI's test parts). */
+const selectionAt = own.indexOf("--selection");
+const skipTests = own.includes("--skip-tests");
+const skipStatic = own.includes("--skip-static");
+const baseAt = own.indexOf("--base");
+const baseArg = baseAt >= 0 ? own[baseAt + 1] : process.env.MINNOW_FAST_BASE;
+
+function git(...args: string[]): string {
+  return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 }).trim();
+}
+
+const base = git("merge-base", baseArg ?? "origin/main", "HEAD");
+const changed = [
+  ...new Set(
+    [git("diff", "--name-only", base), git("ls-files", "--others", "--exclude-standard")]
+      .join("\n")
+      .split("\n")
+      .filter((line) => line !== ""),
+  ),
+].sort();
+if (emitAt < 0)
+  console.log(`check:fast: ${String(changed.length)} changed files since ${base.slice(0, 10)}`);
+
+const started = Date.now();
+const seconds = () => `${((Date.now() - started) / 1000).toFixed(0)}s`;
+
+interface Result {
+  readonly name: string;
+  readonly code: number;
+  readonly output: string;
+}
+
+/** Runs a command, buffering its output unless `live`, so parallel steps do not interleave. */
+function run(name: string, command: string, args: readonly string[], live = false) {
+  return new Promise<Result>((done) => {
+    const child = spawn(command, args, {
+      cwd: root,
+      stdio: live ? "inherit" : ["ignore", "pipe", "pipe"],
+      env: process.env,
+    });
+    let output = "";
+    child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.stderr?.on("data", (chunk: Buffer) => (output += chunk.toString()));
+    child.on("close", (code) => {
+      console.log(`check:fast: ${name} ${code === 0 ? "passed" : "FAILED"} at ${seconds()}`);
+      done({ name, code: code ?? 1, output });
+    });
+  });
+}
+
+// Tests import the packages through their built entry points, and the console snippet tests read
+// the declaration bundle generated from them.
+if (!listOnly && emitAt < 0) {
+  const prepared = await run("build", "npm", ["run", "test:prepare"]);
+  if (prepared.code !== 0) {
+    process.stdout.write(prepared.output);
+    process.exit(1);
+  }
+}
+
+const atBase = (file: string): string | null => {
+  try {
+    return git("show", `${base}:${file}`);
+  } catch {
+    return null;
+  }
+};
+const inert = new Set(
+  changed.filter(
+    (file) =>
+      /(^|\/)package\.json$/u.test(file) &&
+      onlyScriptsChanged(
+        atBase(file),
+        existsSync(resolve(root, file)) ? readFileSync(resolve(root, file), "utf8") : null,
+      ),
+  ),
+);
+
+const plain = durations.plain;
+const fallback = defaultWeight(plain);
+
+/** Selects in this process: Vite's graph of every test file, held until the process exits. */
+async function select(): Promise<Selection> {
+  const vitest = await createVitest("test", { watch: false, run: true }, {});
+  const selected = selectTests(
+    await testNodes(vitest),
+    changed,
+    (file) => plain[file] ?? fallback,
+    inert,
+  );
+  await vitest.close();
+  return selected;
+}
+
+interface Emitted {
+  files: string[];
+  reasons: Array<[string, string]>;
+  global: string | null;
+}
+
+if (emitAt >= 0) {
+  const selected = await select();
+  const emitted: Emitted = {
+    files: [...selected.files],
+    reasons: [...selected.reasons],
+    global: selected.global,
+  };
+  writeFileSync(own[emitAt + 1] ?? "", JSON.stringify(emitted));
+  process.exit(0);
+}
+
+// The graph takes gigabytes that lint and the compilers then need, so a full run selects in a
+// child process and keeps only its answer.
+async function selectApart(): Promise<Selection> {
+  const dir = mkdtempSync(join(tmpdir(), "minnow-fast-"));
+  const out = join(dir, "selection.json");
+  try {
+    const child = await run("test selection", "npx", [
+      "vite-node",
+      fileURLToPath(import.meta.url),
+      "--base",
+      base,
+      "--emit",
+      out,
+    ]);
+    if (child.code !== 0) {
+      process.stdout.write(child.output);
+      process.exit(1);
+    }
+    return readSelection(out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function readSelection(path: string): Selection {
+  const emitted = JSON.parse(readFileSync(path, "utf8")) as Emitted;
+  return { files: emitted.files, reasons: new Map(emitted.reasons), global: emitted.global };
+}
+
+const selection: Selection =
+  selectionAt >= 0
+    ? readSelection(own[selectionAt + 1] ?? "")
+    : listOnly
+      ? await select()
+      : skipTests
+        ? { files: [], reasons: new Map(), global: null }
+        : await selectApart();
+
+const total = selection.files.reduce((sum, file) => sum + (plain[file] ?? fallback), 0);
+if (!skipTests)
+  console.log(
+    `check:fast: ${String(selection.files.length)} test files selected` +
+      ` (~${(total / 60_000).toFixed(1)} CPU-min measured)` +
+      (selection.global === null ? "" : `; ${selection.global} is a global input, so all of them`),
+  );
+if (listOnly) {
+  for (const file of selection.files)
+    console.log(`  ${file}  (${selection.reasons.get(file) ?? ""})`);
+  process.exit(0);
+}
+
+const existing = changed.filter((file) => existsSync(resolve(root, file)));
+const lintAll = existing.some(
+  (file) =>
+    /^eslint\.config\./u.test(file) ||
+    (!inert.has(file) && GLOBAL_INPUTS.some((input) => input.test(file))),
+);
+const lintable = existing.filter((file) => /\.(c|m)?(t|j)sx?$/u.test(file));
+
+const skip = (name: string): Promise<Result> => Promise.resolve({ name, code: 0, output: "" });
+/** One after another: type-aware lint and the compilers each take gigabytes. */
+async function staticChecks(): Promise<Result[]> {
+  const results = [await run("version check", "npm", ["run", "--silent", "version:check"])];
+  results.push(
+    await (existing.length > 0
+      ? run("format", "npx", ["prettier", "--check", "--ignore-unknown", ...existing])
+      : skip("format")),
+  );
+  // The package build above already type-checked the packages; these are the rest of
+  // `npm run typecheck`, against that build.
+  results.push(
+    await run("typecheck", "sh", [
+      "-c",
+      "npm exec --workspace @minnowdb/site -- tsc --noEmit" +
+        " && npx tsc --noEmit --pretty false -p scripts" +
+        " && npx tsc --noEmit --pretty false -p packages/core/browser" +
+        " && npx tsc --noEmit --pretty false -p packages/core/browser-tests",
+    ]),
+  );
+  results.push(
+    await (lintAll
+      ? run("lint (whole repository)", "npx", ["eslint", "."])
+      : lintable.length > 0
+        ? run("lint", "npx", ["eslint", "--no-warn-ignored", ...lintable])
+        : skip("lint")),
+  );
+  return results;
+}
+
+// Beside the tests where there is memory for both (a hosted runner's 16 GB); before them otherwise.
+const roomy = totalmem() >= 15 * 2 ** 30;
+const statics = skipStatic
+  ? Promise.resolve([])
+  : roomy
+    ? staticChecks()
+    : Promise.resolve(await staticChecks());
+
+const tests =
+  skipTests || selection.files.length === 0
+    ? { name: "unit tests", code: 0, output: "" }
+    : await run(
+        "unit tests",
+        "npx",
+        [
+          "vitest",
+          "run",
+          // A part of a split selection may be left with no files.
+          "--passWithNoTests",
+          // Every file when every file is affected: no filter list to match.
+          ...(selection.global === null ? selection.files : []),
+          ...vitestArgs,
+        ],
+        true,
+      );
+const results = [tests, ...(await statics)];
+for (const result of results)
+  if (result.code !== 0 && result.output !== "") {
+    console.log(`\n── ${result.name} ──`);
+    process.stdout.write(result.output);
+  }
+const failed = results.filter((result) => result.code !== 0).map((result) => result.name);
+console.log(
+  `\ncheck:fast: ${failed.length === 0 ? "passed" : `FAILED (${failed.join(", ")})`} in ${seconds()}`,
+);
+process.exit(failed.length === 0 ? 0 : 1);

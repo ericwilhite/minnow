@@ -25,6 +25,7 @@ after generated declarations or asynchronous signatures change.
 | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------- |
 | `npm test`                         | Vitest plus the committed fast SQLLogicTest profile                                                                                                             | Normal implementation work                      |
 | `npm run test:unit`                | Vitest unit, generated, simulator, comparison, and harness tests                                                                                                | A focused inner loop                            |
+| `npm run check:fast`               | Version, format, types, lint of the changed files, and only the unit tests your diff can affect (see below)                                                     | Proving one change before you push              |
 | `npm run test:sql:standard`        | 6,345 result-checked upstream queries; committed, offline, about fifteen seconds                                                                                | Every SQL or optimizer change                   |
 | `npm run test:sql:full`            | The full supported profile, including exhaustive multi-way join permutations                                                                                    | Before a release                                |
 | `npm run test:coverage`            | Vitest with the coverage floors enforced                                                                                                                        | Before pushing                                  |
@@ -47,6 +48,26 @@ after generated declarations or asynchronous signatures change.
 | `npm run api:check`                | The public API surface against the committed contract snapshot                                                                                                  | Public-entry or declaration changes             |
 | `npm run check`                    | Format, types, lint, build, API contract, coverage, fast SQLLogicTest, and `test:packed`                                                                        | The local merge gate                            |
 | `npm run check:release`            | The local gate, full SQL/simulator (also forced-packed), performance, and browser runners                                                                       | Release candidates                              |
+
+### Proving one change: `check:fast`
+
+`npm run check:fast` compares your branch and working tree with their merge base on `origin/main`
+(`--base <ref>` for another), builds the packages incrementally, and runs the version check,
+Prettier and ESLint on the changed files, the whole typecheck, and the unit test files the change
+can affect. `npm run check:fast -- --list` prints the selected files and why each one runs, without
+running anything. Any other argument goes to Vitest, such as `--shard=1/2`.
+
+A test file is affected when it changed; when its import graph reaches a changed file (through the
+packages' built `dist/` too); when a module it loads names a changed path with
+`new URL(…, import.meta.url)`; when it reads files from the checkout and is cheap (under ten
+seconds), or names a changed file; or when it belongs to a reach campaign with an affected file, so
+the union check always has every part. A change to dependencies, compiler or test configuration,
+or test setup runs every file; a `package.json` change to `scripts` alone does not.
+
+It is not the merge gate. Lint checks only the changed files, the coverage floors are not judged,
+and the browser, oldest-Node, and event-loop latency suites do not run: `npm run check` and CI run
+them all. A change to the `next/` write path, executor, or keys reaches most of the suite and takes
+correspondingly longer; a test or tooling change runs in a few minutes.
 
 ### Failing fast on a memory wait
 
