@@ -2486,6 +2486,11 @@ describe("review P1: responsive discovery still has a deadline", () => {
               "handshake refusal",
               "handshake newer",
               "never ready",
+              "slow startup",
+              "lock released late",
+              "startup fails",
+              "ready then dies",
+              "silent then dies",
               "lock wait",
               "startup throws",
               "broker throws",
@@ -2512,6 +2517,16 @@ describe("review P1: responsive discovery still has a deadline", () => {
                   });
                 });
               }
+              // Another context holds the host lock until just before the wall bound: the own
+              // startup that follows begins with almost no wall budget left.
+              const grantAt = mode === "lock released late" ? bound - 5 : 0;
+              if (mode === "lock released late")
+                await new Promise<void>((resolve) => {
+                  void held.request(hostLockName("bounded-discovery"), {}, () => {
+                    resolve();
+                    return new Promise<void>((release) => setTimeout(release, grantAt));
+                  });
+                });
               const client = new ProtocolClient();
               let warm: ReturnType<typeof ownerHarness> | null = null;
               if (sent) {
@@ -2545,7 +2560,14 @@ describe("review P1: responsive discovery still has a deadline", () => {
                   platform: { mobile: false },
                 }),
                 openBroker:
-                  mode === "never ready" || mode === "lock wait" || mode === "startup throws"
+                  mode === "never ready" ||
+                  mode === "slow startup" ||
+                  mode === "lock released late" ||
+                  mode === "startup fails" ||
+                  mode === "ready then dies" ||
+                  mode === "silent then dies" ||
+                  mode === "lock wait" ||
+                  mode === "startup throws"
                     ? null
                     : () => {
                         if (mode === "broker throws") throw new Error("broker construction failed");
@@ -2594,14 +2616,80 @@ describe("review P1: responsive discovery still has a deadline", () => {
                         return channel.port2;
                       },
                 startOwner:
-                  mode === "never ready" || mode === "lock wait" || mode === "startup throws"
+                  mode === "never ready" ||
+                  mode === "slow startup" ||
+                  mode === "lock released late" ||
+                  mode === "startup fails" ||
+                  mode === "ready then dies" ||
+                  mode === "silent then dies" ||
+                  mode === "lock wait" ||
+                  mode === "startup throws"
                     ? () => {
                         spawned++;
                         if (mode === "startup throws")
                           throw new Error("worker construction failed");
+                        // A slow owner of this page's own reports progress twice, each just
+                        // inside the bound, and then never again (it never becomes ready).
+                        const listeners: Array<(phase: string) => void> = [];
+                        if (mode === "slow startup" || mode === "lock released late")
+                          for (const step of [1, 2])
+                            setTimeout(
+                              () => {
+                                for (const listener of listeners) listener(`phase ${String(step)}`);
+                              },
+                              step * (bound - 1),
+                            );
+                        // Fails the same way every time (0.x data, a corrupt store): reports
+                        // progress, then refuses after half the bound.
+                        if (mode === "startup fails")
+                          setTimeout(() => {
+                            for (const listener of listeners) listener("opening the database");
+                          }, 5);
+                        // Ready at 5 ms, gone 1 ms later without answering the hello (a worker
+                        // that dies on the first hello, the same way each time).
+                        // "silent then dies": ready at 5 ms, the hello ignored, gone 2 ms after the
+                        // page's 5 ms handshake timeout (#140 review 4, R10), each time.
+                        if (mode === "ready then dies" || mode === "silent then dies")
+                          return {
+                            ready: new Promise<string>((ready) => {
+                              setTimeout(() => {
+                                ready("dies");
+                              }, 5);
+                            }),
+                            stopped: new Promise<StepDown["reason"]>((stop) => {
+                              setTimeout(
+                                () => {
+                                  stop("closing");
+                                },
+                                mode === "silent then dies" ? 12 : 6,
+                              );
+                            }),
+                            progress(listener: (phase: string) => void) {
+                              listeners.push(listener);
+                            },
+                            lifecycle() {
+                              return undefined;
+                            },
+                            terminate() {
+                              terminated++;
+                            },
+                          };
                         return {
-                          ready: new Promise(() => undefined),
+                          ready:
+                            mode === "startup fails"
+                              ? new Promise<string>((_, refuse) => {
+                                  setTimeout(
+                                    () => {
+                                      refuse(new Error("refused: legacy data"));
+                                    },
+                                    Math.floor(bound / 2),
+                                  );
+                                })
+                              : new Promise(() => undefined),
                           stopped: new Promise(() => undefined),
+                          progress(listener: (phase: string) => void) {
+                            listeners.push(listener);
+                          },
                           lifecycle() {
                             return undefined;
                           },
@@ -2631,9 +2719,12 @@ describe("review P1: responsive discovery still has a deadline", () => {
                 stalled: timing.stalled,
                 hostHeld: registry.held(hostLockName("bounded-discovery")),
               };
+              let failure = "";
               const connecting = connector
                 .start()
-                .catch(() => undefined)
+                .catch((error: unknown) => {
+                  failure = (error as Error).message;
+                })
                 .finally(() => {
                   startEnded = true;
                   atEnd = {
@@ -2646,9 +2737,27 @@ describe("review P1: responsive discovery still has a deadline", () => {
                   };
                 });
               try {
+                if (mode === "slow startup" || mode === "lock released late") {
+                  // The wall bound covers finding an owner, not this page's own owner while it
+                  // reports progress: past it, and from the grant on even with almost no wall
+                  // budget left, the attempt still runs.
+                  await vi.advanceTimersByTimeAsync(grantAt + bound + 1);
+                  expect(startEnded, "ended at the wall bound while starting").toBe(false);
+                  // The last progress comes at 2 * (bound - 1) after the grant: the bound counts
+                  // from there, so the common steps below end exactly at its deadline.
+                  await vi.advanceTimersByTimeAsync(2 * (bound - 1) - (bound + 1));
+                  expect(startEnded, "ended before the no-progress bound").toBe(false);
+                }
                 // Let responsive discovery repeat with deterministic FIFO delivery. A late turn
                 // fires due timers synchronously, withholding promise continuations until afterward.
                 await vi.advanceTimersByTimeAsync(bound - 1);
+                // A startup already running at the bound finishes first: within one more (~6 ms).
+                if (mode === "ready then dies") await vi.advanceTimersByTimeAsync(10);
+                // A silent owner's startup (5 ms of each 12 ms restart) reported progress and is
+                // not charged; its handshake (5 ms) and the gap to its death (2 ms) are, so the
+                // wall time is at most 12/7 of the bound, plus the restart running at the end.
+                if (mode === "silent then dies")
+                  await vi.advanceTimersByTimeAsync(Math.ceil((bound * 5) / 7) + 12);
                 vi.advanceTimersByTime(timing.stalled ? 200 : 1);
                 await vi.advanceTimersByTimeAsync(0);
                 expect(startEnded).toBe(true);
@@ -2663,7 +2772,33 @@ describe("review P1: responsive discovery still has a deadline", () => {
                   (mode.startsWith("handshake") && mode !== "handshake newer")
                 )
                   expect(atEnd.requests).toBeGreaterThan(1);
-                if (mode === "never ready") {
+                if (mode === "ready then dies") {
+                  // Each restart's whole time counts: the attempt ends at the bound (checked
+                  // above), after at most one startup per ~6 ms of it.
+                  expect(atEnd.spawned).toBeGreaterThan(0);
+                  expect(atEnd.spawned).toBeLessThanOrEqual(Math.ceil(bound / 5) + 1);
+                  expect(failure).toMatch(/stopped before this page connected to it/);
+                }
+                if (mode === "silent then dies") {
+                  // Every way out of the paused window charges its own time: at least 7 ms of
+                  // each restart counts, so at most one restart per 7 ms of the bound.
+                  expect(atEnd.spawned).toBeGreaterThan(0);
+                  expect(atEnd.spawned).toBeLessThanOrEqual(Math.ceil(bound / 7) + 1);
+                }
+                if (mode === "startup fails") {
+                  // A failed startup's own time counts against the wall bound: the attempt ends at
+                  // the bound (checked above), not one startup later or retried for minutes.
+                  expect(atEnd.spawned).toBeGreaterThan(0);
+                  expect(atEnd.spawned).toBeLessThanOrEqual(2);
+                  expect(failure).toMatch(
+                    /this page's database owner could not start: refused: legacy data/,
+                  );
+                }
+                if (
+                  mode === "never ready" ||
+                  mode === "slow startup" ||
+                  mode === "lock released late"
+                ) {
                   expect(atEnd.spawned).toBeGreaterThan(0);
                   expect(atEnd.terminated).toBe(atEnd.spawned);
                 }
@@ -2686,12 +2821,225 @@ describe("review P1: responsive discovery still has a deadline", () => {
             }
           },
         ),
-        { seed, numRuns: 80 },
+        { seed, numRuns: 120 },
       );
       reach.assertReached();
     },
     60_000,
   );
+});
+
+/**
+ * OPFS_OWNER_OPEN_UNREACHABLE: under CPU load a page's own owner worker took 11-12 s to start
+ * running and the 15 s discovery bound fired during its engine open, reported as "Another tab owns
+ * the database". The bound covers finding an owner; this page's own owner is bounded by progress.
+ */
+describe("this page's own owner startup is bounded by its progress, not the discovery bound", () => {
+  /** An in-process owner whose readiness is reported only after `steps` progress reports. */
+  function slowOwner(w: World, steps: number, everyMs: number, ready = true): StartOwner {
+    const start = inProcessOwner(w);
+    return (init) => {
+      const handle = start(init);
+      const listeners: Array<(phase: string) => void> = [];
+      const reported = (async () => {
+        for (let step = 1; step <= steps; step++) {
+          await sleep(everyMs);
+          for (const listener of listeners) listener(`phase ${String(step)}`);
+        }
+        if (!ready) await new Promise(() => undefined);
+        return handle.ready;
+      })();
+      return {
+        ...handle,
+        ready: reported,
+        progress(listener: (phase: string) => void) {
+          listeners.push(listener);
+        },
+      };
+    };
+  }
+  const connect = (w: World, startOwner: StartOwner) => {
+    const connector = new OwnerConnector({
+      database: "db",
+      client: new ProtocolClient(),
+      locks: w.registry.context(),
+      openBroker: null,
+      startOwner,
+      announcements: false,
+      brokerBoundMs: 150,
+      context: () => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+    });
+    cleanups.push(() => {
+      connector.close();
+    });
+    return connector;
+  };
+
+  it("an owner that keeps reporting progress past the bound connects", async () => {
+    const w = world();
+    // Four reports 100 ms apart: 400 ms of startup, each step inside the 150 ms bound.
+    const connector = connect(w, slowOwner(w, 4, 100));
+    await connector.start();
+    expect(connector.status).toBe("connected");
+    expect(connector.hosting).toBe(true);
+  });
+
+  it("an owner that stops reporting progress is stepped down, and the error says it was ours", async () => {
+    const w = world();
+    const connector = connect(w, slowOwner(w, 2, 100, false));
+    const began = Date.now();
+    const error = await connector.start().then(
+      () => null,
+      (failure: unknown) => failure as Error,
+    );
+    const elapsed = Date.now() - began;
+    expect(error?.name).toBe("OwnerUnreachableError");
+    expect(error?.message).not.toMatch(/another tab/i);
+    expect(error?.message).toMatch(/this page's database owner made no startup progress/);
+    // Past the wall bound, and within the no-progress bound after the last report (at ~200 ms).
+    expect(elapsed).toBeGreaterThanOrEqual(340);
+    expect(connector.status).toBe("unreachable");
+    await until(() => !w.registry.held(hostLockName("db")), 3_000);
+  });
+
+  it("an owner that becomes ready after the lock wait used the wall budget connects", async () => {
+    const w = world();
+    // Another context holds the host lock for 100 ms of the 150 ms wall bound.
+    const other = w.registry.context();
+    await new Promise<void>((resolve) => {
+      void other.request(hostLockName("db"), {}, () => {
+        resolve();
+        return sleep(100);
+      });
+    });
+    // The owner's replies (its welcome included) take 80 ms: more than the wall budget left.
+    const slow = slowOwner(w, 4, 100);
+    const startOwner: StartOwner = (init) => {
+      const relay = new MessageChannel();
+      relay.port1.onmessage = (event: MessageEvent) => {
+        setTimeout(() => {
+          init.clientPort.postMessage(event.data);
+        }, 80);
+      };
+      init.clientPort.onmessage = (event: MessageEvent) => {
+        relay.port1.postMessage(event.data);
+      };
+      cleanups.push(() => {
+        relay.port1.close();
+        relay.port2.close();
+      });
+      return slow({ ...init, clientPort: relay.port2 });
+    };
+    const connector = connect(w, startOwner);
+    await connector.start();
+    // The clock stays paused until the page has connected to its own owner.
+    expect(connector.status).toBe("connected");
+    expect(connector.hosting).toBe(true);
+    other.kill();
+  });
+
+  it("a live own owner that misses one handshake is reached again, not failed as stopped", async () => {
+    const w = world();
+    // R9 (#140 review 3): a 400 ms startup, then the page's first hello to it is dropped. The
+    // owner is alive and registered, so the broker hands the page the same owner again.
+    const slow = slowOwner(w, 4, 100);
+    let started = 0;
+    const startOwner: StartOwner = (init) => {
+      started++;
+      const relay = new MessageChannel();
+      let dropped = false;
+      relay.port1.onmessage = (event: MessageEvent) => {
+        init.clientPort.postMessage(event.data);
+      };
+      init.clientPort.onmessage = (event: MessageEvent) => {
+        if (!dropped && (event.data as { t?: string }).t === "hello") {
+          dropped = true;
+          return;
+        }
+        relay.port1.postMessage(event.data);
+      };
+      cleanups.push(() => {
+        relay.port1.close();
+        relay.port2.close();
+      });
+      return slow({ ...init, clientPort: relay.port2 });
+    };
+    const client = new ProtocolClient();
+    const connector = new OwnerConnector({
+      database: "db",
+      client,
+      locks: w.registry.context(),
+      openBroker: () => {
+        const { port1, port2 } = new MessageChannel();
+        w.broker.accept(port1, port2);
+        cleanups.push(() => {
+          port1.close();
+          port2.close();
+        });
+        return port2;
+      },
+      startOwner,
+      announcements: false,
+      brokerBoundMs: 150,
+      handshakeTimeoutMs: 50,
+      context: () => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+    });
+    cleanups.push(() => {
+      connector.close();
+    });
+    const error = await connector.start().then(
+      () => null,
+      (failure: unknown) => failure as Error,
+    );
+    expect(error).toBeNull();
+    expect(connector.status).toBe("connected");
+    expect(started).toBe(1);
+    expect((await client.query("SELECT 1")).rows()).toEqual([[1]]);
+  });
+
+  it("a failed owner's late progress does not renew the next startup's bound", async () => {
+    const w = world();
+    const start = inProcessOwner(w);
+    let started = 0;
+    const startOwner: StartOwner = (init) => {
+      const handle = start(init);
+      started++;
+      const listeners: Array<(phase: string) => void> = [];
+      const first = started === 1;
+      if (first)
+        // Reports after it failed, for longer than the next startup's bound.
+        for (const at of [120, 220, 320])
+          setTimeout(() => {
+            for (const listener of listeners) listener("stale");
+          }, at);
+      return {
+        ...handle,
+        ready: first
+          ? sleep(20).then(() => Promise.reject(new Error("refused")))
+          : new Promise<string>(() => undefined),
+        progress(listener: (phase: string) => void) {
+          listeners.push(listener);
+        },
+      };
+    };
+    const connector = connect(w, startOwner);
+    const error = await connector.start().then(
+      () => null,
+      (failure: unknown) => failure as Error,
+    );
+    expect(started).toBe(2);
+    expect(error?.message).toMatch(/no startup progress within 150 ms \(last: starting the owner/);
+  });
 });
 
 it("P1: recovery to the same owner after give-up creates a usable connection", async () => {

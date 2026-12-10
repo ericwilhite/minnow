@@ -37,6 +37,15 @@ function initialization(data: unknown): OwnerHostInit {
     throw new TypeError("Invalid native worker initialization");
   return input as OwnerHostInit;
 }
+/**
+ * The longest the worker keeps startup progress within one phase before posting it: a tenth of
+ * the page's no-progress bound (`progressBoundMs` in the settings), at most a second.
+ */
+function progressPostMs(settings: Readonly<Record<string, unknown>>): number {
+  const bound = settings.progressBoundMs;
+  return typeof bound === "number" && bound > 0 ? Math.min(1_000, bound / 10) : 1_000;
+}
+
 export function installNativeOwnerWorker(
   scope: NativeWorkerScope,
   backendFor: (database: string) => StorageBackend | Promise<StorageBackend>,
@@ -74,6 +83,10 @@ export function installNativeOwnerWorker(
           init.brokerPort?.close();
           throw new TypeError("Native worker already initialized");
         }
+        const posted = { phase: "", at: 0 };
+        const postEvery = progressPostMs(init.settings);
+        // The worker's script is running: the first startup progress the page can see.
+        scope.postMessage({ t: "minnow:progress", phase: "worker started" });
         starting = startNativeOwnerHost(
           init,
           async (database) => {
@@ -82,7 +95,19 @@ export function installNativeOwnerWorker(
             return backend;
           },
           options,
-          { ...deps, post },
+          {
+            ...deps,
+            post,
+            // A new phase is posted at once; progress within one at most every `postEvery`, far
+            // inside the page's no-progress bound (connector.ts `ConnectorStatus`).
+            progress: (phase) => {
+              const now = Date.now();
+              if (phase === posted.phase && now - posted.at < postEvery) return;
+              posted.phase = phase;
+              posted.at = now;
+              scope.postMessage({ t: "minnow:progress", phase });
+            },
+          },
         );
         starting.then(resolveReady, failure);
       } catch (error) {

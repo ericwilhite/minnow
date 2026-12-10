@@ -3581,8 +3581,22 @@ not require a home cache directory.
   `BROKER_REQUEST_TIMEOUT_MS` (1 s), doubling, first on the same port and then on fresh ones, and
   past `BROKER_REQUEST_BOUND_MS` (15 s) it fails with `OwnerUnreachableError` and the connector
   becomes `unreachable` instead of staying `connecting`. The same 15 s budget bounds the whole
-  discovery/startup attempt, including repeated `noOwner` or `unreachable` answers, refused or
-  unanswered handshakes, queued election and a worker that never reports ready. Broker or worker
+  discovery attempt, including repeated `noOwner` or `unreachable` answers, refused or
+  unanswered handshakes and queued election (waiting for a host lock another context holds).
+  While this context starts its own owner, from the host-lock grant until connected or failed, that
+  clock pauses and the owner must report progress (`minnow:progress`) at least every 15 s: each
+  startup phase as it begins (worker started, acquiring storage, opening the database, taking
+  the host lock), and within a phase each report of forward progress (task.ts `onProgress`:
+  every yield that resumes long work, and each log frame recovery replays). Waiting (for memory, or storage that never answers) reports nothing, so an owner
+  that reports none for 15 s, or never reports ready, is stepped down. The clock stays paused
+  until the page has connected to its own owner. A failed startup counts its whole time against
+  the 15 s, so a startup that fails the same way each time (0.x data, a corrupt store) ends the
+  attempt at the bound with `OwnerUnreachableError` naming its cause, instead of being retried.
+  Within a phase the worker posts progress at most every tenth of the page's bound (the connector
+  sends `progressBoundMs` with the settings), at most once a second. Startup is CPU-bound and
+  recovery grows with the log, so a wall-clock bound failed single-tab opens on a loaded machine
+  (OPFS_OWNER_OPEN_UNREACHABLE) and would fail a large recovery. One step that cannot report
+  and takes longer than 15 s (the worker script starting to run) still fails. Broker or worker
   construction failures also arm the SQL grace and release the pending election. Replies never
   restart this budget. The next request, a broker that announces
   itself, or an owner announcement starts it again. Each broker instance has a random id it
