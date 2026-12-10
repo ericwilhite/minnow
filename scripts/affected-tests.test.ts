@@ -18,6 +18,13 @@ const node = (file: string, extra: Partial<TestNode> = {}): TestNode => ({
 });
 
 describe("selectTests", () => {
+  it("refuses a touched reach campaign whose union is gone", () => {
+    const [campaign] = Object.values(REACH_UNIONS);
+    if (campaign === undefined) throw new Error("no reach campaign declared");
+    const nodes = campaign.files.map((f) => node(f));
+    expect(() => selectTests(nodes, [campaign.union])).toThrow(/declares/u);
+  });
+
   it("selects a test whose graph reaches a changed source, and not its neighbour", () => {
     const nodes = [
       node("packages/core/src/a.test.ts", { imports: ["packages/core/src/a.ts"] }),
@@ -107,8 +114,12 @@ it("treats a manifest as unchanged only when nothing but its scripts moved", () 
 
 it("finds a module opaque when the graph cannot see its inputs", () => {
   const fs = 'import { readFileSync } from "node:fs";\nimport { x } from "./x.js";\n';
-  expect(opacityOf(`${fs}readFileSync(join(tmpdir(), "a"));`)).toBeNull();
-  expect(opacityOf(`${fs}readFileSync(new URL("./data.json", import.meta.url));`)).not.toBeNull();
+  // Any file system use: a bare relative path is a checkout file too.
+  expect(opacityOf(`${fs}readFileSync("fixture.txt");`)).toBe("reads files");
+  expect(opacityOf('import { x } from "./x.js";\nx();')).toBeNull();
+  expect(opacityOf("const m = await import('./' + name);")).toBe("imports a computed specifier");
+  expect(opacityOf("const m = await import(`./${name}.js`);")).toBe("imports a computed specifier");
+  expect(opacityOf("const m = await import(`./fixed.js`);")).toBeNull();
   expect(opacityOf('import { spawn } from "node:child_process";')).not.toBeNull();
   expect(opacityOf('import { build } from "esbuild";')).not.toBeNull();
   expect(opacityOf("const m = await import(path);")).not.toBeNull();

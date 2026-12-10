@@ -11,9 +11,10 @@
  *   the `src/` file each was compiled or copied from, through the run's setup files, and through
  *   modules named by `new URL("./x.ts", import.meta.url)` (workers, bundle entries);
  * - one of its modules names a changed path with `new URL(path, import.meta.url)`;
- * - it is opaque: a module in its graph reads checkout files with `node:fs`, starts processes or
- *   workers, runs a bundler or compiler, imports a computed specifier, or is built output with no
- *   source beside it, and is not declared in `DECLARED`. Its inputs are unknown, so it runs;
+ * - it is opaque: a module in its graph (for built output, its source) imports the file system,
+ *   starts processes or workers, runs a bundler or compiler, imports or requires a specifier that
+ *   is not a string literal, or is built output with no source beside it, and is not declared in
+ *   `DECLARED`. Its inputs are unknown, so it runs;
  * - it shares a reach campaign with an affected or changed file
  *   (packages/core/src/testing/reach-unions.ts): a union check needs every file of its campaign.
  *
@@ -22,6 +23,7 @@
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
 import type { TestProject, Vitest } from "vitest/node";
 import { REACH_UNIONS } from "../../packages/core/src/testing/reach-unions.ts";
 
@@ -45,6 +47,22 @@ export const DECLARED: ReadonlyMap<string, string> = new Map([
   [
     "packages/core/src/testing/reach-union.ts",
     "reads and writes only the run's own reach directory, never checkout files",
+  ],
+  [
+    "scripts/reach-directory.ts",
+    "global setup (a global input): creates and removes the run's temporary reach directory",
+  ],
+  [
+    "scripts/pglite-snapshot.ts",
+    "global setup (a global input): dumps a fresh PGlite data directory to a temporary file",
+  ],
+  [
+    "scripts/pglite-snapshot.client.ts",
+    "a global input; reads only the run's PGlite snapshot, at the path global setup wrote",
+  ],
+  [
+    "packages/core/src/next/testing/replay-admission.test-support.ts",
+    "uses node:fs only to append to MINNOW_HEAP_SUMMARY, an opt-in output file it never reads",
   ],
   [
     "packages/core/src/next/write/directory-frozen.ts",
@@ -96,6 +114,13 @@ export function onlyScriptsChanged(before: string | null, after: string | null):
   }
 }
 
+/** Whether a changed file affects every test (`inert`: manifests whose only change is `scripts`). */
+export function isGlobalInput(file: string, inert: ReadonlySet<string> = new Set()): boolean {
+  return (
+    GLOBAL_INPUTS.some((input) => input.test(file)) || (MANIFEST.test(file) && !inert.has(file))
+  );
+}
+
 export function selectTests(
   nodes: readonly TestNode[],
   changed: readonly string[],
@@ -103,12 +128,7 @@ export function selectTests(
   inert: ReadonlySet<string> = new Set(),
 ): Selection {
   const reasons = new Map<string, string>();
-  const global =
-    changed.find(
-      (file) =>
-        GLOBAL_INPUTS.some((input) => input.test(file)) ||
-        (MANIFEST.test(file) && !inert.has(file)),
-    ) ?? null;
+  const global = changed.find((file) => isGlobalInput(file, inert)) ?? null;
   if (global !== null) {
     for (const node of nodes) reasons.set(node.file, `global input ${global}`);
     return { files: [...reasons.keys()].sort(), reasons, global };
@@ -133,6 +153,12 @@ export function selectTests(
     const members = [...files, union];
     // A changed member counts too: a deleted one is in no node, but its union must still run.
     if (!members.some((file) => reasons.has(file) || changedSet.has(file))) continue;
+    // Without its union, a campaign's files would pass with nothing checking what they reached.
+    if (!present.has(union))
+      throw new Error(
+        `reach campaign ${campaign} declares ${union}, which is not a test file here; ` +
+          "update packages/core/src/testing/reach-unions.ts with the campaign",
+      );
     for (const file of members)
       if (present.has(file) && !reasons.has(file)) reasons.set(file, `reach campaign ${campaign}`);
   }
@@ -155,28 +181,57 @@ export function sourceOf(file: string, exists: (path: string) => boolean): strin
 }
 
 const URL_REFERENCE = /new URL\(\s*(["'`])([^"'`$]+)\1\s*,\s*import\.meta\.url\s*\)/gu;
-const IMPORTS =
-  /^\s*(import|export)\b[^;]*?from\s*["'][^"']+["'];?|import\(\s*["'][^"']+["']\s*\)/gmsu;
-const FS = /from\s+["']node:fs(\/promises)?["']/u;
-/** How a module finds checkout files once its imports are removed. */
-const LOCATES_REPOSITORY_FILES =
-  /import\.meta\.(url|dirname|filename)|process\.cwd\(\)|__dirname|["'`](\.\.?\/|packages\/|apps\/|scripts\/)/u;
-const PROCESSES = /from\s+["']node:(child_process|worker_threads)["']/u;
-const BUNDLERS = /from\s+["'](esbuild|rollup|vite|typescript)["']/u;
-/** `import(` in expression position with a specifier that is not a string literal. */
-const COMPUTED_IMPORT = /(?<=(?:\bawait|\breturn|=>|[=(,])\s*)import\(\s*(?!["'`])/u;
+const FILES = new Set(["node:fs", "node:fs/promises", "fs", "fs/promises"]);
+const PROCESSES = new Set([
+  "node:child_process",
+  "node:worker_threads",
+  "child_process",
+  "worker_threads",
+]);
+const BUNDLERS = new Set(["esbuild", "rollup", "vite", "typescript"]);
 
-/** Whether a module's text reads files from the checkout. */
-export function readsRepositoryFiles(text: string): boolean {
-  return FS.test(text) && LOCATES_REPOSITORY_FILES.test(text.replace(IMPORTS, ""));
-}
-
-/** Why a module's inputs are invisible to the graph, or null. */
-export function opacityOf(text: string): string | null {
-  if (readsRepositoryFiles(text)) return "reads checkout files";
-  if (PROCESSES.test(text)) return "starts processes or workers";
-  if (BUNDLERS.test(text)) return "runs a bundler or compiler";
-  if (COMPUTED_IMPORT.test(text)) return "imports a computed specifier";
+/**
+ * Why a module's inputs are invisible to the graph, or null, read from its syntax: it imports
+ * the file system (any path it reads, relative to anything, may be a checkout file), starts
+ * processes or workers, runs a bundler or compiler, or imports or requires a specifier that is not
+ * a plain string literal.
+ */
+export function opacityOf(text: string, fileName = "module.ts"): string | null {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
+  const found = new Set<string>();
+  const specifier = (name: string) => {
+    if (FILES.has(name)) found.add("reads files");
+    else if (PROCESSES.has(name)) found.add("starts processes or workers");
+    else if (BUNDLERS.has(name)) found.add("runs a bundler or compiler");
+  };
+  const literal = (node: ts.Node | undefined) =>
+    node !== undefined && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node));
+  const visit = (node: ts.Node): void => {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    )
+      specifier(node.moduleSpecifier.text);
+    else if (ts.isCallExpression(node)) {
+      const dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const required = ts.isIdentifier(node.expression) && node.expression.text === "require";
+      if (dynamic || required) {
+        const [first] = node.arguments;
+        if (!literal(first)) found.add("imports a computed specifier");
+        else if (first !== undefined) specifier((first as ts.StringLiteral).text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  for (const why of [
+    "reads files",
+    "starts processes or workers",
+    "runs a bundler or compiler",
+    "imports a computed specifier",
+  ])
+    if (found.has(why)) return why;
   return null;
 }
 
@@ -256,6 +311,15 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
     return found;
   };
   const exists = (path: string) => existsSync(join(root, path));
+  const opacity = new Map<string, string | null>();
+  const opacityOfSource = (source: string) => {
+    let why = opacity.get(source);
+    if (why === undefined) {
+      why = opacityOf(read(join(root, source)), source);
+      opacity.set(source, why);
+    }
+    return why;
+  };
   return Promise.all(
     specs.map(async (spec) => {
       const own = await walk(spec.project, [spec.moduleId]);
@@ -267,15 +331,15 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
       for (const path of seen) {
         const relativePath = repo(path);
         const source = sourceOf(relativePath, exists);
-        if (source === null) opaque ??= `${relativePath}: built output with no source`;
-        else if (source !== file) imports.add(source);
-        if (
-          !relativePath.includes("/dist/") &&
-          !DECLARED.has(relativePath) &&
-          !relativePath.endsWith(".json")
-        ) {
-          const why = opacityOf(read(path));
-          if (why !== null) opaque ??= `${relativePath} ${why}`;
+        if (source === null) {
+          opaque ??= `${relativePath}: built output with no source`;
+          continue;
+        }
+        if (source !== file) imports.add(source);
+        // Built output runs its source's code: judge the source.
+        if (!DECLARED.has(source) && !source.endsWith(".json")) {
+          const why = opacityOfSource(source);
+          if (why !== null) opaque ??= `${source} ${why}`;
         }
       }
       return {

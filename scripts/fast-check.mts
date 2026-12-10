@@ -3,7 +3,7 @@
  *
  *   npm run check:fast                     # against the merge base with origin/main
  *   npm run check:fast -- --base <ref>     # against another base
- *   npm run check:fast -- --list           # print the selected tests and why, run nothing
+ *   npm run check:fast -- --list           # build, print the selected tests and why, run none
  *   npm run check:fast -- --shard=1/2      # any other argument goes to vitest
  *   --skip-tests, --skip-static            # only one half (CI runs them as separate jobs)
  *   --emit <file>, --selection <file>      # select once, run the tests elsewhere (CI)
@@ -26,7 +26,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createVitest } from "vitest/node";
 import {
-  GLOBAL_INPUTS,
+  isGlobalInput,
   onlyScriptsChanged,
   selectTests,
   type Selection,
@@ -66,8 +66,13 @@ function git(...args: string[]): string {
 /** NUL-separated, so paths come back verbatim (no quoting of `café`, no trimmed spaces). */
 const paths = (output: string) => output.split("\0").filter((path) => path !== "");
 
-// A given selection needs no diff: a CI test part may not have the base at all.
+// A given selection needs no diff: a CI test part may not have the base at all. The static
+// checks do need it, so a replay runs only the tests.
 const replay = selectionAt >= 0;
+if (replay && !skipStatic) {
+  console.error("check:fast: --selection runs only tests; pass --skip-static with it.");
+  process.exit(2);
+}
 const base = ((): string => {
   if (replay) return "";
   const ref = baseArg ?? "origin/main";
@@ -104,7 +109,7 @@ interface Result {
  * The package build and the type-aware tools outgrow Node's default heap, which is about 2 GiB on
  * an 8 GiB machine (the build ran out of memory there). Keep a heap size the caller chose.
  */
-const childEnv = /--max-old-space-size/u.test(process.env.NODE_OPTIONS ?? "")
+const childEnv = /--max[-_]old[-_]space[-_]size/u.test(process.env.NODE_OPTIONS ?? "")
   ? process.env
   : {
       ...process.env,
@@ -241,9 +246,7 @@ if (listOnly) {
 
 const existing = changed.filter((file) => existsSync(resolve(root, file)));
 const lintAll = existing.some(
-  (file) =>
-    /^eslint\.config\./u.test(file) ||
-    (!inert.has(file) && GLOBAL_INPUTS.some((input) => input.test(file))),
+  (file) => /^eslint\.config\./u.test(file) || isGlobalInput(file, inert),
 );
 const lintable = existing.filter((file) => /\.(c|m)?(t|j)sx?$/u.test(file));
 
