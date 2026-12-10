@@ -1,6 +1,7 @@
 /** Abort requests, not promises: only a terminal no-effect cancellation becomes signal.reason. */
 import { ownedOrNone } from "../signals.js";
 import type { ProtocolClient } from "./client.js";
+import { packColumns } from "./client-input.js";
 import { decodeResult } from "./result.js";
 import type { Result, Row } from "./api.js";
 export type RequestBody = Parameters<ProtocolClient["send"]>[0];
@@ -36,7 +37,9 @@ export function callResult<TRow = Row>(
   // Clone BEFORE awaiting readiness or a terminal reply. Retries keep precisely this input;
   // a user's later mutation cannot change the meaning of an unanswered write (R9).
   signal?.throwIfAborted();
-  const input = structuredClone(body);
+  const clone = structuredClone(body);
+  // A batch write's columns cross as buffers, packed from the clone (client-input.ts).
+  const input = clone.t === "write" ? { ...clone, columns: packColumns(clone.columns) } : clone;
   // Cloning can run the caller's code (a getter on its parameters), which may abort: the request
   // takes the signal, so it is refused unsent if that happened, and is cancelled through it after
   // (#84 round 4 review: an INSERT aborted during the clone was sent, and committed).

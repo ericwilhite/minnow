@@ -11,6 +11,7 @@ import { expect, it } from "vitest";
 import { BATCH_WRITE_REACH, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { ColumnarInput, Param, SqlExecutor } from "../owner/api.js";
+import { packColumns, writeColumns } from "../owner/client-input.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { Governor } from "../memory/governor.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -77,11 +78,14 @@ const VALUES: Record<Column, readonly Param[]> = {
   id: [1, 2, 3, 4, 5, 6, -1, "4", "x", 2.5, null],
   small: [7, null, 40_000, "8"],
   big: [9, 2n ** 60n, 2 ** 53 + 2, "9007199254740993", null],
-  n: [1.5, "12.345", "99999", "abc", 3n, null],
+  // A NUMERIC refusal quotes the string, so a lone surrogate must reach it unreplaced.
+  n: [1.5, "12.345", "99999", "abc", "\uD800", 3n, null],
   f: [1.25, null, -0.5, "2.5", "nan", true],
-  s: ["a", "b", "x\0y", 5, null],
+  // Non-ASCII and a real U+FFFD are clean; a lone surrogate is not UTF-8, so the client keeps it
+  // as a value (client-input.ts `packValues`).
+  s: ["a", "b", "é😀", "a\uFFFD", "x\0y", "\uD800", 5, null],
   b: [true, false, "t", null],
-  d: ["2024-02-29", "bad", null],
+  d: ["2024-02-29", "bad", "\uD800x", null],
   p: [1, 9, 2, null],
 };
 const CLEAN: Record<Column, number> = {
@@ -90,7 +94,7 @@ const CLEAN: Record<Column, number> = {
   big: 2,
   n: 2,
   f: 3,
-  s: 2,
+  s: 4,
   b: 2,
   d: 1,
   p: 2,
@@ -210,6 +214,18 @@ for (const seed of seeds)
               : rows.map((row) =>
                   Object.fromEntries(names.map((name, c) => [name, row[c] ?? null])),
                 );
+            // How the client carries each column (packed buffers or values), for the reach.
+            for (const column of packColumns(structuredClone(writeColumns(input).columns)))
+              reach.reach(`${column.kind} column` as (typeof BATCH_WRITE_REACH)[number]);
+            // A column of strings that UTF-8 cannot carry, so it stays values.
+            names.forEach((_, c) => {
+              const values = rows.map((row) => row[c] ?? null);
+              if (
+                values.every((value) => value === null || typeof value === "string") &&
+                values.some((value) => typeof value === "string" && value.includes("\uD800"))
+              )
+                reach.reach("lone surrogate");
+            });
             const write = (tx: SqlExecutor, sql: boolean) =>
               sql
                 ? tx.execute(text, rows.flat())

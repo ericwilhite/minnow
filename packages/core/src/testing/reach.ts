@@ -13586,6 +13586,12 @@ export const BATCH_WRITE_REACH = [
   "refused 25006",
   "refused 0A000",
   "value named by its own SQL refusal",
+  "values column",
+  "f64 column",
+  "i32 column",
+  "bool column",
+  "utf8 column",
+  "lone surrogate",
 ] as const;
 
 export const WRITE_SINK_CAPTURE_REACH = [

@@ -85,7 +85,22 @@ export function checkInputRows(input: InputRows, width: number): void {
       column.validity.length < Math.ceil(input.rows / 32)
     )
       throw new TypeError("Input validity is too short");
+    if (column.kind === "utf8") checkText(column, input.rows);
   }
+}
+
+/**
+ * Throws `TypeError` unless `column`'s offsets ascend within its bytes (a protocol error, as a
+ * short column is). Whether a slot's bytes are UTF-8 is a value's question: `sizeInput` refuses
+ * one that is not (22021).
+ */
+function checkText(column: Extract<InputColumn, { kind: "utf8" }>, rows: number): void {
+  const { bytes, offsets } = column;
+  if ((offsets[0] ?? 0) < 0 || (offsets[rows] ?? 0) > bytes.length)
+    throw new TypeError("Input text offsets are out of range");
+  for (let r = 0; r < rows; r++)
+    if ((offsets[r + 1] ?? 0) < (offsets[r] ?? 0))
+      throw new TypeError("Input text offsets do not ascend");
 }
 
 // A leading U+FEFF is a character of the value, as in a string parameter: never a byte order mark.
@@ -109,6 +124,24 @@ function valueAt(column: InputColumn, r: number): ParameterValue | undefined {
         column.bytes.subarray(column.offsets[r] ?? 0, column.offsets[r + 1] ?? 0),
       );
   }
+}
+
+/**
+ * The UTF-8 bytes the non-null rows [start, start + rows) of `column` hold: each is the string a
+ * text column takes as it is, since `sizeInput` refused any slot that is not UTF-8 or holds a
+ * zero byte before anything ran.
+ */
+function textBytesOf(
+  column: Extract<InputColumn, { kind: "utf8" }>,
+  start: number,
+  rows: number,
+): number {
+  const { offsets, validity } = column;
+  let total = 0;
+  for (let r = start; r < start + rows; r++)
+    if (validity === null || ((validity[r >>> 5] ?? 0) & (1 << (r & 31))) !== 0)
+      total += (offsets[r + 1] ?? 0) - (offsets[r] ?? 0);
+  return total;
 }
 
 type Conversion = "bool" | "integer" | "float64" | "text" | "bound";
@@ -741,7 +774,11 @@ class InputSource implements BatchSource {
     let bytes = 0;
     for (let r = start; r < end; r++) {
       let row = fixed;
-      for (const column of payload) if (column !== null) row += payloadBytes(valueAt(column, r));
+      for (const column of payload)
+        if (column === null) continue;
+        // A UTF-8 slot's bytes are its string's UTF-8 length (`sizeInput` refused any other).
+        else if (column.kind === "utf8") row += textBytesOf(column, r, 1);
+        else row += payloadBytes(valueAt(column, r));
       if (r > start && bytes + row > BATCH_TARGET_BYTES) return { rows: r - start, bytes };
       bytes += row;
     }
@@ -782,7 +819,11 @@ class InputSource implements BatchSource {
     if (conversion === "bound") return this.#bound(c, type, column, start, rows);
     let bytes = 4 * ((rows + 31) >>> 5);
     let textBytes = 0;
-    if (conversion === "text") {
+    // UTF-8 slots are copied as they are: what decoding and re-encoding each value would give.
+    if (conversion === "text" && column.kind === "utf8") {
+      textBytes = textBytesOf(column, start, rows);
+      bytes += textBytes + 4 * (rows + 1);
+    } else if (conversion === "text") {
       for (let r = start; r < start + rows; r++) {
         const value = valueAt(column, r);
         if (value === undefined) throw this.#undefined(c, r);
@@ -946,6 +987,26 @@ class InputSource implements BatchSource {
         const bytes = new Uint8Array(textBytes);
         const offsets = new Int32Array(rows + 1);
         let used = 0;
+        if (column.kind === "utf8") {
+          for (let k = 0; k < rows; k++) {
+            if (
+              valid(
+                k,
+                column.validity === null ||
+                  ((column.validity[(start + k) >>> 5] ?? 0) & (1 << ((start + k) & 31))) !== 0
+                  ? ""
+                  : null,
+              )
+            ) {
+              const from = column.offsets[start + k] ?? 0,
+                to = column.offsets[start + k + 1] ?? 0;
+              bytes.set(column.bytes.subarray(from, to), used);
+              used += to - from;
+            }
+            offsets[k + 1] = used;
+          }
+          return vector({ layout: "varlen", bytes, offsets });
+        }
         for (let k = 0; k < rows; k++) {
           const value = valueAt(column, start + k);
           if (valid(k, value)) {

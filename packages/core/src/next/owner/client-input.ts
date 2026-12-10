@@ -1,6 +1,80 @@
 /** Input shape conversion only. SQL types are bound and validated by the owner. */
 import type { WriteInput, ColumnarInput, Param } from "./api.js";
 import type { WireInputColumn } from "./frame.js";
+import { encodeUtf8Into, utf8Length } from "../utf8.js";
+
+/**
+ * A batch write's columns as they cross to the owner: a cloned `values` column whose values are
+ * all numbers, all booleans or all strings (or null) becomes an `f64`, `bool` or `utf8` column,
+ * with validity for nulls, which the owner reads back slot by slot as the value it was
+ * (exec/input-relation.ts `valueAt`). It runs on the request's structured clone (client-call.ts),
+ * so the caller's arrays are read exactly as before, once, by the clone. Anything else stays
+ * `values`: an undefined cell or a hole (which the owner refuses as INSERT does), mixed types,
+ * other values, and a string with a lone surrogate, which UTF-8 would replace.
+ */
+export function packColumns(columns: readonly WireInputColumn[]): WireInputColumn[] {
+  return columns.map((column) => (column.kind === "values" ? packValues(column.values) : column));
+}
+
+const LONE_SURROGATE = /\p{Cs}/u;
+
+function packValues(values: readonly Param[]): WireInputColumn {
+  const rows = values.length;
+  let type: "number" | "boolean" | "string" | null = null;
+  let nulls = false;
+  let textBytes = 0;
+  for (let i = 0; i < rows; i++) {
+    if (!(i in values)) return { kind: "values", values };
+    const value = values[i];
+    if (value === null) {
+      nulls = true;
+      continue;
+    }
+    const kind = typeof value;
+    if (kind !== "number" && kind !== "boolean" && kind !== "string")
+      return { kind: "values", values };
+    if (type === null) type = kind;
+    else if (type !== kind) return { kind: "values", values };
+    if (kind === "string") {
+      const length = utf8Length(value as string);
+      // Only a string with a character beyond ASCII can hold a lone surrogate.
+      if (length !== (value as string).length && LONE_SURROGATE.test(value as string))
+        return { kind: "values", values };
+      textBytes += length;
+    }
+  }
+  if (type === null || textBytes > 0x7fffffff) return { kind: "values", values };
+  let validity: Uint32Array | null = null;
+  if (nulls) {
+    validity = new Uint32Array(Math.ceil(rows / 32));
+    for (let i = 0; i < rows; i++)
+      if (values[i] !== null) validity[i >>> 5] = (validity[i >>> 5] ?? 0) | (1 << (i & 31));
+  }
+  if (type === "number") {
+    const out = new Float64Array(rows);
+    for (let i = 0; i < rows; i++) {
+      const value = (values[i] as number | null) ?? 0;
+      // NaN as the canonical NaN a number parameter binds to, whatever bits it arrived with.
+      out[i] = value === value ? value : NaN;
+    }
+    return { kind: "f64", values: out, validity };
+  }
+  if (type === "boolean") {
+    const out = new Uint8Array(rows);
+    for (let i = 0; i < rows; i++) out[i] = values[i] === true ? 1 : 0;
+    return { kind: "bool", values: out, validity };
+  }
+  const bytes = new Uint8Array(textBytes);
+  const offsets = new Int32Array(rows + 1);
+  let used = 0;
+  for (let i = 0; i < rows; i++) {
+    const value = values[i];
+    if (typeof value === "string") used += encodeUtf8Into(value, bytes.subarray(used));
+    offsets[i + 1] = used;
+  }
+  return { kind: "utf8", bytes, offsets, validity };
+}
+
 export function writeColumns(input: WriteInput): {
   readonly names: string[];
   readonly columns: WireInputColumn[];
@@ -19,10 +93,10 @@ export function writeColumns(input: WriteInput): {
     return {
       names,
       rowCount: rows.length,
+      // An undefined cell reaches the owner, which refuses it as INSERT refuses an undefined
+      // parameter (22023), aborting an open transaction.
       columns: names.map((name) => ({
         kind: "values",
-        // An undefined cell reaches the owner, which refuses it as INSERT refuses an undefined
-        // parameter (22023), aborting an open transaction.
         values: rows.map((row) => row[name] as Param),
       })),
     };
