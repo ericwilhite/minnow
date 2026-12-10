@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import ts from "typescript";
 import { afterEach, expect, it } from "vitest";
 import { pruneStaleOutputs, sourceFor } from "./lib/stale-output.mts";
@@ -23,7 +23,7 @@ function checkout(files: Record<string, string>): string {
 /** What `pruneStaleOutputs` deleted, relative to `root` and sorted. */
 function prune(root: string): string[] {
   return pruneStaleOutputs(root)
-    .map((file) => relative(root, file))
+    .map((file) => relative(root, file).split(sep).join("/"))
     .sort();
 }
 
