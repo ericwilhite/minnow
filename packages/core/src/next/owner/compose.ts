@@ -129,6 +129,7 @@ import {
   sizeInput,
   type InputRows,
 } from "../exec/input-relation.js";
+import { checkParameterType } from "../exec/parameters.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { PlanningError } from "../lower/errors.js";
@@ -1391,6 +1392,9 @@ class ComposedSession implements EngineSession {
       const source = sized ? inputRelation(root) : null;
       if (source !== null && input !== undefined) {
         const types = source.output.map((column) => column.type);
+        // An unsupported type refuses (0A000) before any value is sized, as a parameter's does
+        // (exec/create.ts) and as the input relation's prepare does on the plain route.
+        for (const type of types) checkParameterType(type);
         // A NUMERIC bigint beyond int64 is probed with scratch only the execution admits; its
         // cap is checked there (exec/run.ts), still before anything runs.
         await sizeInput(

@@ -660,6 +660,8 @@ class InputSource implements BatchSource {
   #grows = true;
   #loan: Loan | null = null;
   #stores: ColumnStore[] = [];
+  /** Bound values a one-row batch holds in the workspace (`#bound`). */
+  #held: Array<{ release(): void }> = [];
   #closed = false;
 
   constructor(
@@ -778,6 +780,7 @@ class InputSource implements BatchSource {
 
   #release(): void {
     for (const store of this.#stores.splice(0)) store.close();
+    for (const charge of this.#held.splice(0)) charge.release();
     if (this.#charged > 0) this.grant.free(this.#charged);
     this.#charged = 0;
     if (this.#inWorkspace > 0) this.workspace.free(this.#inWorkspace);
@@ -940,7 +943,7 @@ class InputSource implements BatchSource {
           if (!valid(k, value)) continue;
           const exact =
             typeof value === "number" && Number.isSafeInteger(value)
-              ? value
+              ? value + 0 // An integer never holds −0, which the safe lane's Float64Array keeps.
               : this.#integer(c, integer, value, start + k);
           if (lane.repr === "safe" && typeof exact === "bigint" && (exact < min || exact > max)) {
             // Both lanes exist while the safe one is copied: the exact one is charged too.
@@ -1010,6 +1013,21 @@ class InputSource implements BatchSource {
   ): FlatVector | Refused {
     let chunkRows = 32;
     while (chunkRows < rows) chunkRows *= 2;
+    if (this.#single && rows === 1) {
+      // A row on its own: the bound value is the batch's column, held in the workspace as SQL
+      // holds a bound parameter in its room, with no second copy (`#release` frees it).
+      const value = valueAt(column, start);
+      if (value === undefined) throw this.#undefined(c, start);
+      const charge = scratch(this.workspace);
+      try {
+        const bound = bindParameter(type, value, c, charge);
+        this.#held.push(charge);
+        return bound;
+      } catch (error) {
+        charge.release();
+        throw refusal(error, this.names[c] ?? "", c, start);
+      }
+    }
     const store = new ColumnStore([type], this.grant, { chunkRows });
     this.#stores.push(store);
     for (let k = 0; k < rows; k++) {
