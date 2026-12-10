@@ -4,6 +4,7 @@
  */
 import { describe, expect, it } from "vitest";
 import { DivisionByZeroError } from "../errors.js";
+import { leadingDigitOf, setBigInt } from "./limbs.js";
 import {
   batchOf,
   call,
@@ -58,5 +59,55 @@ describe("NUMERIC / and %", () => {
     expect(() => run("div", "Infinity", [0n, 0])).toThrow(DivisionByZeroError);
     expect(() => run("mod", "Infinity", [0n, 0])).toThrow(DivisionByZeroError);
     expect(() => run("mod", [1n, 0], [0n, 3])).toThrow(DivisionByZeroError);
+  });
+});
+
+/**
+ * PostgreSQL's (weight, first digit) of c·10^−s: the decimal digits are grouped by four from
+ * the decimal point into base-10000 digits (numeric.c's NumericVar), and the first nonzero group
+ * is the first digit. Read here from the decimal string, not from the engine's arithmetic.
+ */
+function pgLeadingDigit(c: bigint, s: number): [number, number] {
+  if (c === 0n) return [0, 0];
+  const digits = (c < 0n ? -c : c).toString();
+  const intLen = digits.length - s;
+  const whole = intLen > 0 ? digits.slice(0, intLen) : "";
+  const fraction = intLen > 0 ? digits.slice(intLen) : "0".repeat(-intLen) + digits;
+  const head = whole.padStart(Math.ceil(whole.length / 4) * 4, "0");
+  const tail = fraction.padEnd(Math.ceil(fraction.length / 4) * 4, "0");
+  const groups = (head + tail).match(/.{4}/g) ?? [];
+  const g = groups.findIndex((group) => group !== "0000");
+  return [head.length / 4 - 1 - g, Number(groups[g])];
+}
+
+describe("leadingDigitOf", () => {
+  it("gives PostgreSQL's base-10000 weight and first digit up to 2^127 − 1", () => {
+    const MAX = 2n ** 127n - 1n;
+    // Coefficients near powers of ten and near the 128-bit limit, where the exact correction
+    // step multiplies (first + 1)·10^shift past 2^127 (10^38 at scale 2 mod 4, for example).
+    const coefficients = [
+      0n,
+      1n,
+      MAX,
+      MAX - 1n,
+      17n * 10n ** 37n - 1n,
+      17n * 10n ** 37n,
+      17n * 10n ** 37n + 1n,
+      231n * 10n ** 35n,
+    ];
+    for (let k = 0; k <= 38; k++)
+      for (const c of [10n ** BigInt(k), 10n ** BigInt(k) - 1n, 10n ** BigInt(k) + 2n])
+        if (c <= MAX) coefficients.push(c);
+    const t = new Uint32Array(4);
+    const out = new Int32Array(2);
+    for (const c of coefficients)
+      for (const sign of [1n, -1n])
+        for (let scale = 0; scale <= 44; scale++) {
+          setBigInt(t, 0, sign * c);
+          leadingDigitOf(t, 0, scale, out);
+          expect([out[0], out[1]], `${String(sign * c)} at scale ${String(scale)}`).toEqual(
+            pgLeadingDigit(c, scale),
+          );
+        }
   });
 });
