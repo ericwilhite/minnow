@@ -236,7 +236,7 @@ function lex(sql: string): Token[] | null {
  * repeat is a lookup instead. The kind is a function of the text alone. Bounded by entries and
  * by the code units of the texts it holds; a text longer than `KIND_CACHE_TEXT` is not kept.
  */
-const kinds = new Map<string, StatementKind>();
+const kinds = new Map<string, { readonly key: string; readonly kind: StatementKind }>();
 let kindChars = 0;
 const KIND_CACHE_ENTRIES = 64;
 const KIND_CACHE_CHARS = 1 << 20;
@@ -254,15 +254,17 @@ const KIND_CACHE_TEXT = 1 << 18;
 export function classifyStatementText(text: string): StatementKind {
   const cached = kinds.get(text);
   if (cached !== undefined) {
-    // Most recently used last, so eviction drops the stalest text.
+    // Most recently used last, so eviction drops the stalest text. Re-inserted under the cache's
+    // own key: `set` with the caller's equal string would store the caller's string instead.
     kinds.delete(text);
-    kinds.set(text, cached);
-    return cached;
+    kinds.set(cached.key, cached);
+    return cached.kind;
   }
   const kind = classify(text);
   if (text.length <= KIND_CACHE_TEXT) {
-    kinds.set(text, kind);
-    kindChars += text.length;
+    const key = detached(text);
+    kinds.set(key, { key, kind });
+    kindChars += key.length;
     for (const [old] of kinds) {
       if (kinds.size <= KIND_CACHE_ENTRIES && kindChars <= KIND_CACHE_CHARS) break;
       kinds.delete(old);
@@ -270,6 +272,21 @@ export function classifyStatementText(text: string): StatementKind {
     }
   }
   return kind;
+}
+
+/**
+ * A copy of `text` that holds no reference to another string. An engine may represent a
+ * substring as a view of its source (V8's sliced strings), and a cached view would keep the whole
+ * source alive: eight 38-unit slices of 4 MiB strings held 32 MiB on Node 24 (#151 review, P1).
+ * Built from code units, so it is exact for any UTF-16, lone surrogates included.
+ */
+function detached(text: string): string {
+  // A character at a time (short strings, which never refer to `text`), then flattened. Lone
+  // surrogates iterate as themselves, so the copy is exact for any UTF-16.
+  let copy = "";
+  for (const character of text) copy += character;
+  copy.charCodeAt(0);
+  return copy;
 }
 
 function classify(text: string): StatementKind {

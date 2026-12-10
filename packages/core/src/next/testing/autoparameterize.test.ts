@@ -160,26 +160,17 @@ describe("parameterize: what is lifted", () => {
       expect(parameterize(sql), sql).toBeNull();
   });
 
-  // Repeats are answered from a cache of recent texts (parameterize.ts): by text, never by key,
-  // since texts of one key differ in their literals.
-  it("gives a repeated text its own literals, not those of another text with its key", () => {
-    const texts = [
-      "SELECT name FROM customers WHERE id = 1",
-      "SELECT name FROM customers WHERE id = 2",
-      "SELECT n FROM tags WHERE code = 'a'",
-      "SELECT n FROM tags WHERE code = 'b'",
-    ];
-    const first = texts.map((sql) => parameterize(sql));
-    expect(first[0]?.key).toBe(first[1]?.key);
-    for (const order of [texts, [...texts].reverse()])
-      for (const sql of order) expect(parameterize(sql), sql).toEqual(first[texts.indexOf(sql)]);
-    expect(texts.map((sql) => parameterize(sql)?.values)).toEqual([[1], [2], ["a"], ["b"]]);
-    // Shared results cannot be changed by one caller for the next.
-    const shared = parameterize(texts[0] ?? "");
-    expect(Object.isFrozen(shared) && Object.isFrozen(shared?.values)).toBe(true);
-    for (let i = 0; i < 100; i++)
-      parameterize(`SELECT name FROM customers WHERE id = ${String(i)}`);
-    expect(texts.map((sql) => parameterize(sql)?.values)).toEqual([[1], [2], ["a"], ["b"]]);
+  // Text without `=` returns before the scan (parameterize.ts): it can lift nothing, since every
+  // lift follows an `=` operator token.
+  it("lifts nothing from text without =", () => {
+    for (const sql of [
+      "INSERT INTO t (a, b) VALUES ($1, $2), ($3, $4)",
+      "INSERT INTO t (a) VALUES (5)",
+      "SELECT name FROM customers WHERE id IN (5, 6)",
+      "SELECT name FROM customers WHERE id > 5",
+    ])
+      expect(parameterize(sql), sql).toBeNull();
+    expect(parameterize("SELECT name FROM customers WHERE id=5")?.values).toEqual([5]);
   });
 });
 

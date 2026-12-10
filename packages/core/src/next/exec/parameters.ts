@@ -21,13 +21,7 @@ import {
   parseTimestamp,
   timestampFromDate,
 } from "../temporal.js";
-import {
-  allocateFlat,
-  BATCH_ROWS,
-  dataBytes,
-  type FlatVector,
-  type VectorData,
-} from "../vector/vector.js";
+import { allocateFlat, dataBytes, type FlatVector, type VectorData } from "../vector/vector.js";
 import type { BoundParameters, ParameterValue } from "./executor.js";
 import { ExecutionError, ParameterBindError, UnsupportedPlanError } from "./errors.js";
 import { compileCast } from "./kernels/cast.js";
@@ -308,25 +302,29 @@ export function prepareParameters(
         const pool = prepaid(charge, bytes);
         function* convert(): SlicedJob<BoundParameters> {
           const slots: FlatVector[] = [];
-          const decimals = yield* bindDecimalColumns(plan, values, pool, slice, signal);
-          // Deadline checks per run of cheap slots, never per value (slices.ts); a long text or
-          // byte string checks inside its own copy loop.
+          // Deadline checks per run of cheap slots, never per value (slices.ts), and once after
+          // the last slot; a long text or byte string checks inside its own copy loop.
           let since = 0;
+          // The NUMERIC run (`decimalRunEnd`) holding the current slot, bound when conversion
+          // reaches its first slot, or null when its slots bind one at a time.
+          let run: FlatVector[] | null = null,
+            runStart = 0,
+            runEnd = 0;
           for (let slot = 0; slot < plan.parameters.length; slot++) {
             const type = plan.parameters[slot];
             if (type === undefined) throw new TypeError("missing parameter type");
-            if (slot === plan.clockSlot) {
-              slots.push(clockParameter(type, statementTime));
-              continue;
-            }
-            const value = inputValue(plan, values, slot);
+            const value = slot === plan.clockSlot ? null : inputValue(plan, values, slot);
             if (value === undefined) throw new ParameterBindError("missing parameter", slot);
-            const decimal = decimals?.[slot];
-            if (decimal !== undefined) {
-              slots.push(decimal);
-              continue;
+            if (type.kind === "decimal" && slot >= runEnd && slot !== plan.clockSlot) {
+              runStart = slot;
+              runEnd = decimalRunEnd(plan, values, slot);
+              run =
+                runEnd - slot > 1 ? castDecimalRun(plan, type, slot, runEnd, values, pool) : null;
             }
-            if ((type.kind === "text" || type.kind === "enum") && typeof value === "string") {
+            const batched = slot < runEnd ? run?.[slot - runStart] : undefined;
+            if (slot === plan.clockSlot) slots.push(clockParameter(type, statementTime));
+            else if (batched !== undefined) slots.push(batched);
+            else if ((type.kind === "text" || type.kind === "enum") && typeof value === "string") {
               if (type.kind === "enum" && !type.labels.includes(value))
                 throw new ParameterBindError(
                   `invalid input value for enum ${type.name}: "${value}"`,
@@ -384,6 +382,8 @@ export function prepareParameters(
               if (slice.due()) yield;
             }
           }
+          // A short bind still observes a deadline that is already due (#151 review, P2).
+          if (since > 0 && slice.due()) yield;
           return { slots };
         }
         return runSliced(convert(), slice, () => signal?.throwIfAborted());
@@ -829,86 +829,84 @@ function materialize(
   }
 }
 
-/** A plan's NUMERIC client slots, grouped by declared type: one group per target column. */
-interface DecimalColumn {
-  readonly type: Extract<PhysicalType, { kind: "decimal" }>;
-  readonly slots: readonly number[];
-}
-const decimalColumns = new WeakMap<PhysicalPlan, readonly DecimalColumn[]>();
+/**
+ * Batched NUMERIC binding casts a run of adjacent client slots of one declared type together:
+ * one cast compiled per run, not per value (a multi-row INSERT names its NUMERIC columns side by
+ * side). A run starts when conversion reaches it, never earlier, so a refusal of an earlier slot
+ * comes first, as one slot at a time. Its work is bounded: at most `DECIMAL_RUN` slots, each a
+ * short value (`batchable`) that a declared scale of at most `DECIMAL_RUN_SCALE` digits cannot
+ * expand far, so a run stays far inside one slice. Other values bind one at a time.
+ */
+const DECIMAL_RUN = 64;
+const DECIMAL_RUN_TEXT = 32;
+const DECIMAL_RUN_SCALE = 38;
 
-function decimalColumnsOf(plan: PhysicalPlan): readonly DecimalColumn[] {
-  let columns = decimalColumns.get(plan);
-  if (columns === undefined) {
-    const byType = new Map<string, { type: DecimalColumn["type"]; slots: number[] }>();
-    const count = Math.min(plan.placeholderCount, plan.parameters.length);
-    for (let slot = 0; slot < count; slot++) {
-      const type = plan.parameters[slot];
-      if (slot === plan.clockSlot || type?.kind !== "decimal") continue;
-      const key = `${String(type.precision)}:${String(type.scale)}`;
-      const column = byType.get(key);
-      if (column === undefined) byType.set(key, { type, slots: [slot] });
-      else column.slots.push(slot);
-    }
-    // One slot gains nothing over its own cast.
-    columns = [...byType.values()].filter((column) => column.slots.length > 1);
-    decimalColumns.set(plan, columns);
+function batchable(value: ParameterValue | undefined): boolean {
+  if (typeof value === "bigint") return value >= INT64_MIN && value <= INT64_MAX;
+  // An exponent can expand a short text to many digits; such text binds one at a time.
+  const text = typeof value === "number" ? String(value) : value;
+  return (
+    typeof text === "string" &&
+    text.length <= DECIMAL_RUN_TEXT &&
+    !text.includes("e") &&
+    !text.includes("E")
+  );
+}
+
+/** The end of the NUMERIC run that starts at `start`: adjacent client slots of its exact type. */
+function decimalRunEnd(
+  plan: PhysicalPlan,
+  values: readonly ParameterValue[],
+  start: number,
+): number {
+  const first = plan.parameters[start];
+  if (
+    first?.kind !== "decimal" ||
+    (first.scale !== null && Math.abs(first.scale) > DECIMAL_RUN_SCALE)
+  )
+    return start;
+  const limit = Math.min(plan.placeholderCount, start + DECIMAL_RUN);
+  let end = start;
+  while (end < limit && end !== plan.clockSlot && batchable(values[end])) {
+    const type = plan.parameters[end];
+    if (
+      type?.kind !== "decimal" ||
+      type.precision !== first.precision ||
+      type.scale !== first.scale
+    )
+      break;
+    end++;
   }
-  return columns;
+  return end;
 }
 
 /**
- * The NUMERIC slots' vectors, each column of slots cast as one batch (one cast compiled per
- * column, not per value), or null when any value would be refused. The caller then binds every
- * slot alone, in slot order, so a refusal and its slot are exactly the per-slot path's. Each
- * slot's vector is its own copy, with the representation its own one-row cast gives (safe
- * coefficients unless the value needs wide ones, specials only for a special value).
+ * Slots `[start, end)` cast as one batch, each slot its own copy with the representation its own
+ * one-row cast gives (safe coefficients unless it needs wide ones, specials only for a special
+ * value), or null when any value would be refused: the caller then binds each slot alone, so
+ * the refusal and its slot are exactly the per-slot path's.
  */
-function* bindDecimalColumns(
+function castDecimalRun(
   plan: PhysicalPlan,
+  type: Extract<PhysicalType, { kind: "decimal" }>,
+  start: number,
+  end: number,
   values: readonly ParameterValue[],
   charge: ByteCharge,
-  slice: Slice,
-  signal: AbortSignal | undefined,
-): SlicedJob<Array<FlatVector | undefined> | null> {
-  const columns = decimalColumnsOf(plan);
-  if (columns.length === 0) return null;
-  const bound: Array<FlatVector | undefined> = [];
-  for (const { type, slots } of columns) {
-    for (let at = 0; at < slots.length; at += BATCH_ROWS) {
-      const chunk = slots.slice(at, at + BATCH_ROWS).filter((slot) => values[slot] !== null);
-      if (chunk.length > 0 && !castDecimalChunk(plan, type, chunk, values, charge, bound))
-        return null;
-      signal?.throwIfAborted();
-      if (slice.due()) yield;
-    }
-  }
-  return bound;
-}
-
-/** Casts one chunk of a NUMERIC column into `bound`; false when a value would be refused. */
-function castDecimalChunk(
-  plan: PhysicalPlan,
-  type: DecimalColumn["type"],
-  chunk: readonly number[],
-  values: readonly ParameterValue[],
-  charge: ByteCharge,
-  bound: Array<FlatVector | undefined>,
-): boolean {
-  const rows = chunk.length;
+): FlatVector[] | null {
+  const rows = end - start;
   const scales = new Uint16Array(rows);
   const coefficients = new Array<bigint>(rows);
   let specials: Uint8Array | null = null;
   for (let row = 0; row < rows; row++) {
-    const value = values[chunk[row] ?? 0];
+    const value = values[start + row];
     if (typeof value === "bigint") {
-      if (!numericFits(value, 0)) return false;
       coefficients[row] = value;
       continue;
     }
-    if (typeof value !== "string" && typeof value !== "number") return false;
     // materialize's `numeric(String(value))`, refusals left to it.
     const parsed = numericInput(String(value));
-    if (parsed === "22P02" || parsed === "22003") return false;
+    if (parsed === "22P02" || parsed === "22003") return null;
     if (typeof parsed === "string") {
       specials ??= new Uint8Array(rows);
       specials[row] = parsed === "NaN" ? 1 : parsed === "Infinity" ? 2 : 3;
@@ -936,25 +934,27 @@ function castDecimalChunk(
     const compiled = compileCast(type, { type: NUMERIC, evaluate: () => source }, arena);
     const out = flatOf(compiled.evaluate({ length: rows, columns: [], selection: null }, null));
     const data = out.data;
-    if (data.layout !== "decimal" || out.validity !== null) return false;
+    if (data.layout !== "decimal" || out.validity !== null) return null;
+    const bound: FlatVector[] = [];
     for (let row = 0; row < rows; row++) {
-      const slot = chunk[row] ?? 0;
       const special = specialAt(data, row);
       const coefficient = special === 0 ? coefficientAt(data, row) : 0n;
       const safe = coefficient >= -MAX_SAFE_BIG && coefficient <= MAX_SAFE_BIG;
-      bound[slot] = vector(plan.parameters[slot] ?? type, {
-        layout: "decimal",
-        scale: data.scale,
-        scales: data.scale === null ? Uint16Array.of(scaleAt(data, row)) : null,
-        coefficients: safe
-          ? { repr: "safe", values: Float64Array.of(Number(coefficient)) }
-          : { repr: "wide", values: [coefficient] },
-        specials: special === 0 ? null : Uint8Array.of(special),
-      });
+      bound.push(
+        vector(plan.parameters[start + row] ?? type, {
+          layout: "decimal",
+          scale: data.scale,
+          scales: data.scale === null ? Uint16Array.of(scaleAt(data, row)) : null,
+          coefficients: safe
+            ? { repr: "safe", values: Float64Array.of(Number(coefficient)) }
+            : { repr: "wide", values: [coefficient] },
+          specials: special === 0 ? null : Uint8Array.of(special),
+        }),
+      );
     }
-    return true;
+    return bound;
   } catch {
-    return false;
+    return null;
   } finally {
     arena.close();
   }
