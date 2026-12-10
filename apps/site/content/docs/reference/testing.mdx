@@ -1657,16 +1657,17 @@ the owner worker is its `auto` worker entry, the shipped backend choice and work
 takes; a variant whose backend choice disagrees fails at open. Each variant is calibrated in its
 own baseline profile (`linux-x64-chromium151-ci-next-opfs`, …), and its version is its owner-worker
 bundle's hash. The star tables use DuckDB's column types (INTEGER where every value is integral,
-else DOUBLE PRECISION) rather than 0.x's all-DOUBLE model. Three limits apply to the rebuild for
-now:
+else DOUBLE PRECISION) rather than 0.x's all-DOUBLE model. A load goes through the client's batch
+`insert`, one call per 50,000 rows, as 0.x's goes through `insertBatch`. Opening the page with
+`?nextLoad=sql` loads through parameterized multi-row `INSERT` statements (at most 4,096
+parameters each) instead, one transaction per 50,000 rows, the route an application writing SQL
+takes; the load record's config names the route (`loadRoute`). Two limits apply to the rebuild
+for now:
 
 - Its owner needs an explicit governor limit and has no reviewed default yet. Cells without a cap
   use **256 MiB (provisional)**. This is not a limit on whole-owner memory or renderer RSS; for
   example, IndexedDB log copies of up to 4 MiB can bypass the governor. Spill cells set their own
   cap. The effective cap is part of the workload identity, so changing it requires recalibration.
-- Its client's batch insert is not wired yet, so a load is parameterized multi-row `INSERT`
-  statements (at most 4,096 parameters each), one transaction per 50,000 rows. Its load times
-  measure that path, not the columnar batch load 0.x uses.
 - The point suite does not run on it yet: a rebuild variant runs the analytics suite by default,
   and `--suite=point` or `--suite=all` with it is an error.
 

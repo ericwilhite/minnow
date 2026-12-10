@@ -1,3 +1,4 @@
+import { inputRecipe } from "./input-relation.js";
 import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
@@ -1608,6 +1609,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             },
           );
       }
+      case "input":
+        return inputRecipe(rel, fixed, instantiate, counted);
       case "values": {
         const setup = (context: CompileContext) =>
           rel.rows.map((row) => row.map((expr) => compileExpr(expr, context)));
