@@ -160,6 +160,8 @@ export async function startOwnerHost<F>(
   factory: OwnerEngineFactory<F>,
   deps: OwnerHostDeps,
 ): Promise<OwnerHost> {
+  // Refuse an invalid name before touching anything the caller passed (store-name.test.ts).
+  validateStoreName(init.database);
   const report = deps.progress;
   if (report === undefined) return startHost(init, factory, deps);
   // Startup is bounded by its progress (connector.ts `ConnectorStatus`): each phase as it
@@ -187,7 +189,6 @@ async function startHost<F>(
   factory: OwnerEngineFactory<F>,
   deps: OwnerHostDeps,
 ): Promise<OwnerHost> {
-  validateStoreName(init.database);
   const database = init.database;
   const protocol =
     typeof init.settings.protocol === "number" ? init.settings.protocol : PROTOCOL_VERSION;
