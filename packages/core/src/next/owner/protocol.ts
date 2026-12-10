@@ -226,8 +226,13 @@ export type TransactionState = "idle" | "open" | "failed" | "timedOut";
 /** Default `transactionIdleTimeoutMs` (0.19's default). */
 export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
 
-/** Bumped by every change to a message in this file or in frame.ts. */
-export const PROTOCOL_VERSION = 11;
+/**
+ * Bumped by every change to a message in this file or in frame.ts, and by every change to what a
+ * client may conclude from one: 12 has owners refuse a `queryOnly` statement's sequence mutations,
+ * so a client reports a lost `queryOnly` reply's effect as `none` (client.ts "Giving up"). An
+ * owner of 11 does not, and a client of 12 must not reach it.
+ */
+export const PROTOCOL_VERSION = 12;
 
 /** The owner sends `alive` at least this often while a client has requests in flight. */
 export const ALIVE_INTERVAL_MS = 1_000;
@@ -354,7 +359,10 @@ export interface StatementRequest extends RequestHeader {
    * reconnect. Null requires a live connection-owned cache entry. */
   readonly text: string | null;
   readonly prepared: number | null;
-  /** Familiar public query/cursor API: owner refuses non-query plans before any execution. */
+  /**
+   * Familiar public query/cursor API: the owner refuses non-query plans before any execution and
+   * sequence mutations (`nextval()`, 25006) when they run, so the statement changes nothing.
+   */
   readonly queryOnly?: boolean;
   /** A callback transaction owns BEGIN/COMMIT/ROLLBACK; SQL savepoints remain allowed. */
   readonly scopedTransaction?: boolean;

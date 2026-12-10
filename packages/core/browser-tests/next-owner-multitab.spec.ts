@@ -185,7 +185,7 @@ test("F7 a frozen owner tab stalls the other tab", async ({ page, context, brows
   expect(read.ok).toBe(true);
 });
 
-test("F9 a hung owner worker (locks held, nothing answered) stalls every other tab", async ({
+test("F9 a hung owner worker stalls the other tab; its read then fails with no effect", async ({
   page,
   context,
 }) => {
@@ -200,9 +200,12 @@ test("F9 a hung owner worker (locks held, nothing answered) stalls every other t
   const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
   record("F9-owner-hung", { read, write, status: await call(b, "status") });
   void a;
-  // Today: the read waits for the owner to answer again; no tab can take over while it holds the
-  // host and fence locks.
+  // No tab can take over while the hung owner holds the host and fence locks, so the read waits
+  // (about 45 s today; bounding it is separate work). It then fails knowing it changed nothing:
+  // query() cannot change the database.
   expect(read.ms).toBeGreaterThan(20_000);
+  expect(read).toMatchObject({ ok: false, error: "OwnerUnreachableError", effect: "none" });
+  expect(read.message).toMatch(/was a read and changed nothing/u);
 });
 
 test("F8 a closed owner's next open in the same page (OPFS_OWNER_OPEN_UNREACHABLE shape)", async ({

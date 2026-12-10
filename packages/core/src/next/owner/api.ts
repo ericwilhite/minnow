@@ -201,8 +201,10 @@ export interface Cursor<TRow = Row> extends AsyncIterableIterator<Result<TRow>> 
 /** SQL execution. A transaction and the client both implement it. */
 export interface SqlExecutor {
   /**
-   * Runs a SELECT. The owner checks the planned statement kind before execution.
-   * Use execute for DML, DDL and transaction-control SQL.
+   * Runs a SELECT that changes nothing. The owner checks the planned statement kind before
+   * execution and refuses `nextval()` when it runs (25006, as in a read-only transaction), so a
+   * query whose reply is lost fails with effect `none`. Use execute for DML, DDL,
+   * transaction-control SQL and a SELECT that advances a sequence.
    */
   query<TRow = Row>(
     sql: string,
@@ -215,6 +217,7 @@ export interface SqlExecutor {
     params?: readonly Param[],
     options?: CallOptions,
   ): Promise<Result<TRow>>;
+  /** Streams a SELECT in frames; like query(), it changes nothing. */
   cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;
   /** Opaque preparation. The bounded owner cache may re-plan after eviction or reconnection. */
   prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;

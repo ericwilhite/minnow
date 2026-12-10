@@ -3477,6 +3477,9 @@ not require a home cache directory.
   step-down bound, so a stepping-down owner still hands over), then fails with
   `OwnerUnreachableError` naming the missing broker. The bound covers only that wait, never its
   own owner's startup after the grant.
+- A `queryOnly` statement (`query()`, `cursor()`) changes nothing: the owner refuses its
+  `nextval()` with 25006 when it runs, as PostgreSQL does in a read-only transaction. So a client
+  that gives up on its lost reply reports effect `none`, not "may have taken effect" (protocol 12).
 - Startup: fence → store session → extent space → write path (one log scan and replay) → spill
   sweep → ready.
 - Election is the host lock `minnow:<db>:host`, requested only by an eligible context that

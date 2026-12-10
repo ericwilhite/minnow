@@ -23,6 +23,7 @@ export interface Outcome {
   readonly error?: string;
   readonly message?: string;
   readonly sqlState?: string;
+  readonly effect?: string;
 }
 
 const current = (): State => {
@@ -49,6 +50,9 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
       message: (error instanceof Error ? error.message : String(error)).slice(0, 300),
       ...(typeof error === "object" && error !== null && "sqlState" in error
         ? { sqlState: String(error.sqlState) }
+        : {}),
+      ...(typeof error === "object" && error !== null && "effect" in error
+        ? { effect: String(error.effect) }
         : {}),
     };
   }

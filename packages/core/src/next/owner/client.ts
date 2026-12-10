@@ -31,8 +31,8 @@ import {
  * ## Giving up (connector.ts "unresponsive")
  * `giveUp(detail)`: no owner was reachable for `DEFAULT_UNRESPONSIVE_AFTER_MS`. Every waiting
  * sent classified mutation fails with `OutcomeUnknownError` and keeps its wire seq for late
- * terminal collection. Other requests use `OwnerUnreachableError`: effect `none` if never sent,
- * `unknown` if sent and unanswered. Unknown mutation results are discarded, not buffered. A sent BEGIN or unknown statement
+ * terminal collection. Other requests use `OwnerUnreachableError`: effect `none` if never sent
+ * or `queryOnly` (the owner refuses its sequence mutations), `unknown` if sent and unanswered. Unknown mutation results are discarded, not buffered. A sent BEGIN or unknown statement
  * leaves its session lost, as on a reconnect. New requests fail at once (`none`) until the next
  * connection.
  *
@@ -144,6 +144,13 @@ export interface ProtocolClientOptions {
   /** Client-only domain prototypes; copied once. Owner error identities cannot be overridden. */
   readonly errorRegistry?: ErrorRegistry;
 }
+
+/**
+ * A `queryOnly` statement (`query()`, `cursor()`) cannot change the database: the owner refuses
+ * its sequence mutations (engine.ts `RunContext.queryOnly`). Its lost reply has effect `none`.
+ */
+const readOnly = (body: { readonly t: string; readonly queryOnly?: boolean }): boolean =>
+  body.t === "statement" && body.queryOnly === true;
 
 /** Facade-owned effect classification; a statement in an explicit transaction is still
  * provisional. Cancellation is acknowledged by the owner's terminal reply, never locally. */
@@ -608,8 +615,12 @@ export class ProtocolClient {
       }
       if (pending.handedOut) {
         // Frames already reached the caller, so it cannot start again. An autocommit write's
-        // RETURNING frames come only after its commit: the effect is not known to be none.
-        this.#fail(pending, new SessionLostError("cursor", pending.seq, "unknown"));
+        // RETURNING frames come only after its commit: the effect is not known to be none. A
+        // queryOnly cursor changed nothing (the owner refuses its sequence mutations).
+        this.#fail(
+          pending,
+          new SessionLostError("cursor", pending.seq, readOnly(pending.body) ? "none" : "unknown"),
+        );
         continue;
       }
       pending.frames.length = 0;
@@ -627,7 +638,8 @@ export class ProtocolClient {
   /**
    * No owner was reachable for the unresponsive deadline (connector.ts): every waiting request
    * sent classified mutation fails with `OutcomeUnknownError` without settling its sequence.
-   * Other requests retain `OwnerUnreachableError`, effect `none` if never sent, `unknown` if sent. A sent BEGIN or unknown statement leaves its session lost (a cause at its place, as
+   * Other requests retain `OwnerUnreachableError`, effect `none` if never sent or `queryOnly` (the
+   * owner refuses its sequence mutations, so it cannot have changed anything), `unknown` if sent. A sent BEGIN or unknown statement leaves its session lost (a cause at its place, as
    * on a reconnect). New requests fail at once until the next connection.
    */
   giveUp(
@@ -637,7 +649,7 @@ export class ProtocolClient {
     if (this.#closed) return;
     this.#unreachable = detail;
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
-      const effect = pending.sent ? "unknown" : "none";
+      const effect = pending.sent && !readOnly(pending.body) ? "unknown" : "none";
       if (
         pending.sent &&
         pending.session !== null &&
@@ -679,7 +691,14 @@ export class ProtocolClient {
           queueMicrotask(() => this.onActivity?.());
         }
       } else
-        this.#fail(pending, new OwnerUnreachableError(detail, { sequence: pending.seq, effect }));
+        this.#fail(
+          pending,
+          new OwnerUnreachableError(detail, {
+            sequence: pending.seq,
+            effect,
+            read: pending.sent && readOnly(pending.body),
+          }),
+        );
     }
   }
 

@@ -190,14 +190,19 @@ export class OwnerUnreachableError extends Error {
   readonly sequence: number | null;
   /**
    * What is known about that request's effect, as `SessionLostError.effect`. `none`: it was never
-   * sent on any connection, so nothing took effect (safe to retry). `unknown`: it was sent and
-   * never answered; it may have taken effect: check before retrying. `none` when no request
-   * failed (a connection attempt).
+   * sent on any connection, or it was a read that cannot change anything (`query()`, `cursor()`),
+   * so nothing took effect (safe to retry). `unknown`: it was sent and never answered; it may have
+   * taken effect: check before retrying. `none` when no request failed (a connection attempt).
    */
   readonly effect: "none" | "unknown";
   constructor(
     detail: string,
-    options: { readonly sequence?: number; readonly effect?: "none" | "unknown" } = {},
+    options: {
+      readonly sequence?: number;
+      readonly effect?: "none" | "unknown";
+      /** The request was sent, but it was a read: `effect` is `none` because it changes nothing. */
+      readonly read?: boolean;
+    } = {},
   ) {
     const effect = options.effect ?? "none";
     super(
@@ -205,7 +210,9 @@ export class OwnerUnreachableError extends Error {
         (options.sequence === undefined
           ? ""
           : effect === "none"
-            ? `; request ${String(options.sequence)} was never sent, so nothing took effect`
+            ? options.read === true
+              ? `; request ${String(options.sequence)} was a read and changed nothing, so it is safe to retry`
+              : `; request ${String(options.sequence)} was never sent, so nothing took effect`
             : `; request ${String(options.sequence)} was sent and never answered: it may have taken effect, check before retrying`),
     );
     this.sequence = options.sequence ?? null;
