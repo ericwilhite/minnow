@@ -215,15 +215,30 @@ time.
 The parts are balanced by measured duration, not by file count. Every test file runs in exactly one
 part, and each part starts its longest files first. `scripts/test-shards.ts` does this for Vitest's
 `--shard`, using the per-file times in `scripts/test-durations.json`; the maintenance workload still
-runs alone, after the rest of whichever part holds it. The weights only steer the split: a stale or
+runs alone, after the rest of whichever part holds it. The replay-admission campaigns, each a
+quarter of an hour of CPU-bound replay, share as few parts as a greedy even split allows, and those
+parts take only files whose longest measured run is under half their shortest per-test limit, so no
+test near its time limit runs beside them. A file without both figures counts as unsafe. The
+weights only steer the split: a stale or
 missing weight makes a part slower, but it cannot skip a file or run one twice. That holds only if
 every part computes the same split, so after the parts finish, each gate reads what every part
 reported running and fails unless together they ran exactly what one unsplit run lists, each test
 once (`scripts/check-parts.mts`). Each CI part uploads
-its timings as a `durations-*` artifact; refresh the weights from a run with
-`gh run download <run id> --pattern 'durations-*' --dir .cache/durations` and
-`npm run test:durations -- .cache/durations`. A file's time varies by about half from run to run
-with what shares its runner, so a refresh averages each measurement with the committed weight.
+its timings as a `durations-*` artifact. To refresh the weights, download each run you use into its
+own directory and record the commit it tested:
+
+```sh
+gh run download <run id> --pattern 'durations-*' --dir .cache/durations/<run id>
+gh run view <run id> --json headSha -q .headSha > .cache/durations/<run id>/commit
+npm run test:durations -- .cache/durations/<older run id> .cache/durations/<newer run id>
+```
+
+A file's time varies by about half from run to run with what shares its runner, so a refresh
+averages each measurement with the committed weight, one run at a time, oldest first. The refresh
+also rebuilds what decides who may run beside a campaign. A file's peak is its slowest time in
+those runs, counting only runs that tested the file as it is now: a run's time for a file changed
+since its commit counts for nothing, so include a run of your base commit. The refresh then
+collects every file's per-test limits from Vitest, which takes a few minutes.
 
 More than two hundred test files start PGlite, and a fresh instance runs initdb first: about three
 seconds each. Under Vitest, a `new PGlite()` or `PGlite.create()` with no arguments instead loads a
