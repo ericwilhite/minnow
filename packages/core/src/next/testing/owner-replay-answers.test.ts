@@ -538,3 +538,119 @@ it("a transaction's UPDATE duplicate keeps its tag and count", async () => {
     await h.close();
   }
 });
+
+/**
+ * NOOP_WRITE_RESEND_REEXECUTES. A write that ran must never run again for a resend
+ * (owner/protocol.ts "Exactly-once"; coordinator ruling 2026-12-10: no resend executes a write
+ * twice on any path). Two writes run and leave no log frame: an UPDATE that matches no row, and an
+ * INSERT refused for a duplicate key. Each answer is lost; another client then changes the table
+ * so a second run would succeed (inserts the row the UPDATE matches; deletes the conflicting row),
+ * and the same request is resent. A second run would also land after that client's change, out of
+ * order. Resent to the same owner, and after a clean handoff, each is answered with its first
+ * answer; after a crash, which leaves no record of a write without a log frame, effect unknown.
+ * Either way the table keeps what the other client left.
+ */
+it.each([
+  ["no-op", "same owner"],
+  ["no-op", "clean handoff"],
+  ["no-op", "crash"],
+  ["failed", "same owner"],
+  ["failed", "clean handoff"],
+  ["failed", "crash"],
+] as const)(
+  "a resent write that ran without a log frame never runs again: %s, %s",
+  async (write, path) => {
+    const h = new Harness();
+    await h.open();
+    let s = serve(h);
+    try {
+      const peer = raw(s.server, clientId),
+        other = raw(s.server, otherId);
+      await done(peer, 1, "CREATE TABLE t (v int PRIMARY KEY)");
+      if (write === "failed") await done(other, 1, "INSERT INTO t VALUES (7)");
+      const request = peer.statement(
+        2,
+        write === "no-op" ? "UPDATE t SET v = 8 WHERE v = 7" : "INSERT INTO t VALUES (7)",
+      );
+      peer.deliver(request);
+      const first = await peer.reply(2);
+      if (write === "no-op")
+        expect([summaryOf(first).rowCount, summaryOf(first).lsn]).toEqual([0, null]);
+      else expect(first.t === "error" ? first.error.name : first.t).toBe("UniqueViolationError");
+      await done(
+        other,
+        2,
+        write === "no-op" ? "INSERT INTO t VALUES (7)" : "UPDATE t SET v = 9 WHERE v = 7",
+      );
+      let again = peer;
+      if (path !== "same owner") {
+        await s.close();
+        if (path === "crash") await h.crash();
+        else await h.reopen();
+        s = serve(h);
+        again = raw(s.server, clientId, 2);
+      }
+      again.replies.length = 0;
+      again.deliver({ ...request, retry: true });
+      const answer = await again.reply(2);
+      if (path === "crash") {
+        if (answer.t !== "error") throw new Error(`answered ${JSON.stringify(answer)}`);
+        const error = fromWireError(answer.error, ownerErrorRegistry) as Error & {
+          effect?: string;
+        };
+        expect([error.name, error.effect]).toEqual(["SessionLostError", "unknown"]);
+      } else if (write === "no-op") {
+        const replay = summaryOf(answer);
+        expect([replay.command, replay.rowCount, replay.lsn, replay.replayed]).toEqual([
+          "UPDATE",
+          0,
+          null,
+          true,
+        ]);
+      } else
+        expect(answer.t === "error" ? answer.error.name : answer.t).toBe("RecordedFailureError");
+      // The table holds one row, and it is the other client's.
+      const read = raw(s.server, setupId);
+      expect(summaryOf(await done(read, 1, "SELECT v FROM t")).rowCount).toBe(1);
+      const kept = write === "no-op" ? 7 : 9;
+      expect(
+        summaryOf(await done(read, 2, `SELECT v FROM t WHERE v = ${String(kept)}`)).rowCount,
+      ).toBe(1);
+    } finally {
+      await s.close();
+      await h.close();
+    }
+  },
+);
+
+/**
+ * NOOP_WRITE_RESEND_REEXECUTES (found by the design's review, reproduced on main). A COMMIT
+ * sent with no transaction open ran and committed nothing, and recorded no outcome. A
+ * byte-identical duplicate of it (`retry: false`, the same seq) delivered after the client opened
+ * a later transaction must be answered with that first COMMIT's outcome: it must not commit the
+ * later transaction, which its client then rolls back.
+ */
+it("a duplicate of an idle COMMIT never commits a later transaction", async () => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId);
+    await done(peer, 1, "CREATE TABLE t (v int)");
+    const commit = peer.statement(2, "COMMIT");
+    peer.deliver(commit);
+    expect(summaryOf(await peer.reply(2)).lsn).toBeNull();
+    await done(peer, 3, "BEGIN");
+    await done(peer, 4, "INSERT INTO t VALUES (1)");
+    peer.replies.length = 0;
+    peer.deliver({ ...commit });
+    const again = summaryOf(await peer.reply(2));
+    expect([again.lsn, again.replayed, again.transaction]).toEqual([null, true, "open"]);
+    expect(summaryOf(await done(peer, 5, "ROLLBACK")).command).toBe("ROLLBACK");
+    const read = raw(s.server, setupId);
+    expect(summaryOf(await done(read, 1, "SELECT v FROM t")).rowCount).toBe(0);
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});
