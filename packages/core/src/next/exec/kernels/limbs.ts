@@ -265,15 +265,17 @@ export function toBigInt(t: Uint32Array, at: number): bigint {
 
 /** t[at] as the nearest double (exact while |value| ≤ 2^53). */
 export function toDouble(t: Uint32Array, at: number): number {
-  const o = at * 4;
-  const negative = isNegative(t, at);
-  if (!negative)
-    return (
-      (t[o + 3] ?? 0) * 2 ** 96 + (t[o + 2] ?? 0) * 2 ** 64 + (t[o + 1] ?? 0) * TWO32 + (t[o] ?? 0)
-    );
+  if (!isNegative(t, at)) return unsignedDouble(t, at * 4);
+  // The negation read unsigned, so −2^127 (whose negation is itself) gives 2^127, not a loop.
   copy(SCRATCH, 13, t, at);
   negate(SCRATCH, 13);
-  return -toDouble(SCRATCH, 13);
+  return -unsignedDouble(SCRATCH, 52);
+}
+
+function unsignedDouble(t: Uint32Array, o: number): number {
+  return (
+    (t[o + 3] ?? 0) * 2 ** 96 + (t[o + 2] ?? 0) * 2 ** 64 + (t[o + 1] ?? 0) * TWO32 + (t[o] ?? 0)
+  );
 }
 
 /** 10^0 … 10^38 as limbs (every power of ten that fits 127 bits). */

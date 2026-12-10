@@ -2745,6 +2745,13 @@ export const NUMERIC_128_BIT_BOUNDARY_REACH = [
   "x - (-2^127) with x >= 0",
 ] as const;
 
+/** NUMERIC arithmetic over every tier, with the int128 tier's ends (−2^127 among them). */
+export const NUMERIC_TIERS_REACH = [
+  "-2^127 in / or %",
+  "-2^127 in / or %, not flat",
+  "-2^127 in / or % beside NaN or Infinity",
+] as const;
+
 /** PostgreSQL numeric_round across storage tiers, vector forms, scales and precision limits. */
 export const NUMERIC_ROUND_REACH = [
   "safe precision boundary",
