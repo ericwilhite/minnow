@@ -266,7 +266,7 @@ describe("varlen data", () => {
 
   it("refuses invalid UTF-8 at the output boundary", () => {
     const builder = new VarlenBuilder(1, budget(1 << 20));
-    builder.appendBytes(new Uint8Array([0xc3, 0x28]));
+    expect(builder.appendBytes(new Uint8Array([0xc3, 0x28]))).toBe("ok");
     expect(() => decodeUtf8(builder.data(), 0)).toThrow(TypeError);
   });
 });

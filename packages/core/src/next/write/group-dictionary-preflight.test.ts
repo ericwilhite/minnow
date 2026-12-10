@@ -138,7 +138,7 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
             }
             const prepaid = grant.held;
             emitting = true;
-            await group.append([vectorOf(TEXT, values)], rows);
+            expect(await group.append([vectorOf(TEXT, values)], rows)).toBe(rows);
             const output = await group.finish();
             emitting = false;
             expect(grant.held).toBe(prepaid);

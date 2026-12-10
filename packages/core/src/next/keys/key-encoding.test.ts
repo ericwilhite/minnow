@@ -450,7 +450,8 @@ function vectorOf(kind: Kind, items: ReadonlyArray<KeyValue | null>, wide: boole
     case "bytes":
     case "enum": {
       const builder = new VarlenBuilder(length, unlimited);
-      for (const v of items) builder.appendBytes((v as Uint8Array | null) ?? new Uint8Array(0));
+      for (const v of items)
+        expect(builder.appendBytes((v as Uint8Array | null) ?? new Uint8Array(0))).toBe("ok");
       return flat(builder.data());
     }
     case "uuid": {
@@ -564,7 +565,7 @@ describe("batched key memory (review A1-3 finding 4)", () => {
   const MiB = 1 << 20;
   const textVector = (values: Uint8Array[]): FlatVector => {
     const builder = new VarlenBuilder(values.length, unlimited);
-    for (const value of values) builder.appendBytes(value);
+    for (const value of values) expect(builder.appendBytes(value)).toBe("ok");
     return {
       form: "flat",
       type: { kind: "text" },

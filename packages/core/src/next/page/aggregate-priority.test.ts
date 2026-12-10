@@ -62,21 +62,23 @@ async function write(rows: number, salt: number, constrain: boolean) {
   };
   const encoder = new TextEncoder();
   try {
-    await writer.append(
-      [
-        vectorOf(
-          defined(columns[0]).type,
-          Array.from({ length: rows }, (_, row) => row * salt),
-        ),
-        vectorOf(
-          defined(columns[1]).type,
-          Array.from({ length: rows }, (_, row) =>
-            encoder.encode(`${String(row % 3)}:${String(salt)}:`.padEnd(80, "x")),
+    expect(
+      await writer.append(
+        [
+          vectorOf(
+            defined(columns[0]).type,
+            Array.from({ length: rows }, (_, row) => row * salt),
           ),
-        ),
-      ],
-      rows,
-    );
+          vectorOf(
+            defined(columns[1]).type,
+            Array.from({ length: rows }, (_, row) =>
+              encoder.encode(`${String(row % 3)}:${String(salt)}:`.padEnd(80, "x")),
+            ),
+          ),
+        ],
+        rows,
+      ),
+    ).toBe(rows);
     const group = await writer.finish();
     expect(held).toBe(0);
     return { space, group, denials, reclaimed };

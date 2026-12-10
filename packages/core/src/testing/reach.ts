@@ -1813,6 +1813,8 @@ export const COLUMN_STORE_REACH = [
   "varlen null constant",
   "null constant spans a whole word",
   "selected null constant",
+  "one row fits its need",
+  "one row's need covers a tier widening",
 ] as const;
 
 /** Join output demand over every expression shape and placement (join-demand-expressions). */
@@ -11315,6 +11317,20 @@ export const PUBLICATION_PRESSURE_REACH = [
 ] as const;
 
 /** Modification rows larger than their parameters (next/testing/modify-row-progress.test.ts). */
+/** Window value functions over wide text under swept caps (window-wide-values.test.ts). */
+export const WINDOW_WIDE_VALUE_REACH = [
+  "lag",
+  "lead",
+  "first_value",
+  "nth_value",
+  "rank by a wide key",
+  "select",
+  "insert",
+  "stored exactly",
+  "returned exactly",
+  "refused typed",
+] as const;
+
 export const MODIFY_ROW_PROGRESS_REACH = [
   "insert",
   "update",

@@ -30,7 +30,7 @@ async function onDisk() {
     writer: space.beginWrite("once"),
     inlineBytes: 0,
   });
-  await writer.append([vectorOf(type, values)], values.length);
+  expect(await writer.append([vectorOf(type, values)], values.length)).toBe(values.length);
   const chunk: ColumnChunk = defined((await writer.finish()).columns[0]);
   const probe = await ChunkReader.open(space, chunk, { budget, once: true });
   const pages = probe.directory.pages;

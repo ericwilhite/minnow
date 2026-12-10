@@ -516,6 +516,7 @@ export class ChainWriter {
   }
   /** Fast path for one canonical pair in an already allocated page. False asks the caller to
    * use append(), which allocates/flushes pages with shared-clock and resume checks.
+   * @mustUse
    */
   tryAppendPair(offset: number, length: number): boolean {
     if (this.#closed) throw new TypeError("Chain writer is closed");

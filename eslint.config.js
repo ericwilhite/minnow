@@ -1,6 +1,7 @@
 import eslint from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
+import minnow from "./scripts/eslint/must-use.mjs";
 
 export default tseslint.config(
   {
@@ -26,6 +27,7 @@ export default tseslint.config(
   ...tseslint.configs.strictTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,
   {
+    plugins: { minnow },
     languageOptions: {
       globals: { ...globals.browser, ...globals.worker },
       parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
@@ -52,6 +54,7 @@ export default tseslint.config(
         "error",
         { allowInterfaces: "with-single-extends" },
       ],
+      "minnow/must-use": "error",
       "@typescript-eslint/no-confusing-void-expression": "off",
       "@typescript-eslint/require-await": "off",
     },
@@ -60,6 +63,8 @@ export default tseslint.config(
     files: ["*.js", "*.ts", "**/*.mjs", "scripts/**/*.{ts,mts}"],
     extends: [tseslint.configs.disableTypeChecked],
     languageOptions: { globals: { ...globals.node } },
+    // A typed rule: these files are linted without type information.
+    rules: { "minnow/must-use": "off" },
   },
   {
     // Bench engines compare against SQLite/PGlite on purpose, the conformance harness uses

@@ -725,7 +725,9 @@ describe("page writer contract", () => {
       coefficient: BigInt(row) * 7n,
       special: 0,
     }));
-    await writer.append([vectorOf(type, values, { scale: 4 })], values.length);
+    expect(await writer.append([vectorOf(type, values, { scale: 4 })], values.length)).toBe(
+      values.length,
+    );
     const group = await writer.finish();
     const read = await readChunk(space, defined(group.columns[0]));
     expect(read).toEqual(values.map((value) => ({ ...value, scale: 4 })));
@@ -769,7 +771,9 @@ describe("page writer contract", () => {
         encoder.encode("x".repeat(5 + Math.floor(random() * batch * 70))),
       );
       values.push(...part);
-      await writer.append([vectorOf(type, part), vectorOf(type, part)], part.length);
+      expect(await writer.append([vectorOf(type, part), vectorOf(type, part)], part.length)).toBe(
+        part.length,
+      );
     }
     const group = await writer.finish();
     const used = group.extents.reduce(
@@ -793,14 +797,28 @@ describe("page writer contract", () => {
       columns: [{ columnId: 1, type }],
       writer: space.beginWrite("test"),
     });
-    await writer.append(
-      [{ form: "dictionary", type, length: 4, codes, validity: null, dictionary, dictionaryId: 1 }],
-      4,
-    );
-    await writer.append(
-      [{ form: "constant", type, length: 3, value: vectorOf(type, [encoder.encode("ccc")]) }],
-      3,
-    );
+    expect(
+      await writer.append(
+        [
+          {
+            form: "dictionary",
+            type,
+            length: 4,
+            codes,
+            validity: null,
+            dictionary,
+            dictionaryId: 1,
+          },
+        ],
+        4,
+      ),
+    ).toBe(4);
+    expect(
+      await writer.append(
+        [{ form: "constant", type, length: 3, value: vectorOf(type, [encoder.encode("ccc")]) }],
+        3,
+      ),
+    ).toBe(3);
     const group = await writer.finish();
     const read = await readChunk(space, defined(group.columns[0]));
     expect(read.map((value) => new TextDecoder().decode(value as Uint8Array))).toEqual([

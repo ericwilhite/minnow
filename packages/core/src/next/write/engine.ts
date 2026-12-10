@@ -9004,7 +9004,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (stored === undefined) throw new RangeError("A memtable chunk is missing");
         return stored.view(length);
       });
-      await group.append(vectors, length, 0);
+      // The group must take every row: the flush publishes the memtable's row count, so a group
+      // that stopped short (a column chunk at its byte limit) would publish rows it never
+      // stored. Fail before publication instead.
+      const taken = await group.append(vectors, length, 0);
+      if (taken !== length) {
+        await group.abort();
+        throw new WritePathInvariantError(
+          `A flushed group took ${String(taken)} of a chunk's ${String(length)} rows`,
+        );
+      }
     }
     const written = await group.finish();
     return { rowCount: written.rowCount, rowIds: { kind: "dense" }, columns: written.columns };

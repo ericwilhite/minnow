@@ -406,7 +406,8 @@ describe("suballocation inside admitted minimums (rule 4)", () => {
     const governor = new Governor(16 * MiB);
     const grant = await governor.admit({ label: "concat", minimumBytes: 8192, spillable: true });
     const builder = new VarlenBuilder(64, grant, 1 << 16, 1024);
-    for (let index = 0; index < 20; index++) builder.appendBytes(new Uint8Array(900));
+    for (let index = 0; index < 20; index++)
+      expect(builder.appendBytes(new Uint8Array(900))).toBe("ok");
     expect(grant.allocated).toBe(builder.retainedBytes);
     expect(governor.usedBytes).toBe(grant.held);
     expect(grant.held - grant.allocated).toBeLessThan(builder.retainedBytes);

@@ -560,7 +560,9 @@ describe("out-of-line values", () => {
     const space = new MemoryExtentSpace();
     const writer = space.beginWrite("table");
     const group = new GroupWriter({ columns: [{ columnId: 1, type: { kind: "bytes" } }], writer });
-    await group.append([vectorOf({ kind: "bytes" }, [value(3 * MiB, 1), value(7, 2)])], 2);
+    expect(
+      await group.append([vectorOf({ kind: "bytes" }, [value(3 * MiB, 1), value(7, 2)])], 2),
+    ).toBe(2);
     const written = await group.finish();
     const root = defined(
       (
@@ -628,7 +630,7 @@ describe("out-of-line values", () => {
       columns: [{ columnId: 1, type: { kind: "bytes" } }],
       writer: abortWriter,
     });
-    await abortGroup.append([vectorOf({ kind: "bytes" }, [value(3 * MiB, 1)])], 1);
+    expect(await abortGroup.append([vectorOf({ kind: "bytes" }, [value(3 * MiB, 1)])], 1)).toBe(1);
     await abortGroup.abort();
     expect(aborted.allocator.reserved).toBe(0);
     expect(abortWriter.extents).toEqual([]);
@@ -703,7 +705,9 @@ describe("out-of-line values", () => {
         writer: space.beginWrite("memory"),
       });
       const values = Array.from({ length: 4 }, (_, k) => value(size, k));
-      await group.append([vectorOf({ kind: "bytes" }, values)], values.length);
+      expect(await group.append([vectorOf({ kind: "bytes" }, values)], values.length)).toBe(
+        values.length,
+      );
       await group.finish();
       return group.peakWorkingBytes;
     };

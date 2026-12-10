@@ -60,7 +60,7 @@ async function table(memory: CacheMemory & { used: number; cache: unknown }) {
     writer: space.beginWrite("p2e"),
     inlineBytes: 0,
   });
-  await writer.append([vectorOf(type, values)], values.length);
+  expect(await writer.append([vectorOf(type, values)], values.length)).toBe(values.length);
   const chunk: ColumnChunk = defined((await writer.finish()).columns[0]);
   const reader = await ChunkReader.open(space, chunk, { budget });
   const pages = reader.directory.pages;

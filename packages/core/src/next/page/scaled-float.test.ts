@@ -431,7 +431,7 @@ describe.each(RAW_SEEDS)(
               };
             if (shape !== "flat" && [...bits].some(isNaNBits))
               rawReach.reach("a NaN payload through a constant or dictionary input");
-            await writer.append([vector], rows);
+            expect(await writer.append([vector], rows)).toBe(rows);
             const chunk = defined((await writer.finish()).columns[0]);
             const reader = await ChunkReader.open(space, chunk, { budget: UNLIMITED });
             await reader.load(reader.directory.pages.map((_, page) => page));

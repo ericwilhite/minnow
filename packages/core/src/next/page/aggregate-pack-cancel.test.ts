@@ -103,19 +103,21 @@ for (const seed of seedsFor("next-group-aggregate-pack-cancel", [0xb2f8, 0xb2f9]
                   },
                 },
               });
-              await writer.append(
-                Array.from({ length: columns }, () =>
-                  vectorOf(
-                    type,
-                    [
-                      { coefficient: 1n, special: 0, scale: 0 },
-                      { coefficient: 1n, special: 0, scale },
-                    ],
-                    { tier: "int128" },
+              expect(
+                await writer.append(
+                  Array.from({ length: columns }, () =>
+                    vectorOf(
+                      type,
+                      [
+                        { coefficient: 1n, special: 0, scale: 0 },
+                        { coefficient: 1n, special: 0, scale },
+                      ],
+                      { tier: "int128" },
+                    ),
                   ),
+                  2,
                 ),
-                2,
-              );
+              ).toBe(2);
               const finishing = writer.finish().then(
                 (value) => ({ value }),
                 (error: unknown) => ({ error }),

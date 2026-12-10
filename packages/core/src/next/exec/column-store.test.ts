@@ -100,10 +100,25 @@ describe("column store", () => {
           storeReach.reach("null constant spans a whole word");
         if (take && vectors.some((v) => v.form === "constant"))
           storeReach.reach("selected null constant");
+        // appendNeed bounds a row's bytes: with exactly that much room the row is taken,
+        // including a row that widens a column's tier (every chunk copied while live).
+        let first = 0;
+        if (!take) {
+          const tiers = types.map((_, c) => store.tier(c));
+          const chunks = store.chunkCount;
+          const needed = store.appendNeed(vectors, 0);
+          ledger.limit = ledger.held + needed;
+          expect(store.append(vectors, null, 0, 1), `batch ${String(b)}: one row`).toBe(1);
+          ledger.limit = Infinity;
+          storeReach.reach("one row fits its need");
+          if (chunks > 0 && types.some((_, c) => store.tier(c) > (tiers[c] ?? 0)))
+            storeReach.reach("one row's need covers a tier widening");
+          first = 1;
+        }
         const appended = take
           ? store.append(vectors, ids, 0, ids.length)
-          : store.append(vectors, null, 0, n);
-        expect(appended).toBe(take ? ids.length : n);
+          : store.append(vectors, null, first, n - first);
+        expect(appended).toBe(take ? ids.length : n - first);
         types.forEach((_, c) => {
           const source = columns[c] ?? [];
           if (take) for (const row of ids) expected[c]?.push(source[row] ?? null);
@@ -153,21 +168,25 @@ describe("column store", () => {
   it("narrows int64 batches that are safe and upgrades the column when one is not", () => {
     const ledger = new Ledger();
     const store = new ColumnStore([BIG], ledger, { chunkRows: 16 });
-    store.append([vectorOf(BIG, [1n, 2n, 3n], { int64: "int64" })], null, 0, 3);
+    expect(store.append([vectorOf(BIG, [1n, 2n, 3n], { int64: "int64" })], null, 0, 3)).toBe(3);
     expect(store.tier(0)).toBe(TIER_SAFE);
-    store.append(
-      [
-        vectorOf(
-          BIG,
-          Array.from({ length: 20 }, (_, i) => BigInt(i)),
-          { int64: "safe" },
-        ),
-      ],
-      null,
-      0,
-      20,
-    );
-    store.append([vectorOf(BIG, [2n ** 62n, -(2n ** 63n)], { int64: "int64" })], null, 0, 2);
+    expect(
+      store.append(
+        [
+          vectorOf(
+            BIG,
+            Array.from({ length: 20 }, (_, i) => BigInt(i)),
+            { int64: "safe" },
+          ),
+        ],
+        null,
+        0,
+        20,
+      ),
+    ).toBe(20);
+    expect(
+      store.append([vectorOf(BIG, [2n ** 62n, -(2n ** 63n)], { int64: "int64" })], null, 0, 2),
+    ).toBe(2);
     expect(store.tier(0)).toBe(TIER_INT64);
     expect(storeValues(store, 0)).toEqual([
       1n,
@@ -184,13 +203,15 @@ describe("column store", () => {
   it("raises decimal tiers without changing a value", () => {
     const ledger = new Ledger();
     const store = new ColumnStore([ANYNUM], ledger, { chunkRows: 16 });
-    store.append(
-      [vectorOf(NUM, [150, -7, null])].map((v) => ({ ...v, type: ANYNUM })),
-      null,
-      0,
-      3,
-    );
-    store.append([vectorOf(ANYNUM, [10n ** 30n, -(10n ** 20n)])], null, 0, 2);
+    expect(
+      store.append(
+        [vectorOf(NUM, [150, -7, null])].map((v) => ({ ...v, type: ANYNUM })),
+        null,
+        0,
+        3,
+      ),
+    ).toBe(3);
+    expect(store.append([vectorOf(ANYNUM, [10n ** 30n, -(10n ** 20n)])], null, 0, 2)).toBe(2);
     expect(store.tier(0)).toBe(TIER_INT128);
     expect(storeValues(store, 0)).toEqual([150n, -7n, null, 10n ** 30n, -(10n ** 20n)]);
     store.close();

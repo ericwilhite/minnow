@@ -39,6 +39,7 @@ import { semanticStepBytes, type SemanticStep } from "./semantic-step.js";
 import { RecordCheckpoint } from "./record-checkpoint.js";
 import type { Grant } from "../memory/governor.js";
 import { stringBytes } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { SpillService } from "../spill/contract.js";
 import { layoutOf, type PhysicalType } from "../types.js";
 import {
@@ -1551,8 +1552,13 @@ class Sorter {
     key = 0,
   ): Promise<void> {
     const metadata = SORT_ROW_VIEW_BYTES * (columns.length + tail.length);
-    if (!this.pool.allocate(metadata))
-      throw new RangeError("Sort row views exceeded their admitted minimum");
+    if (!this.pool.allocate(metadata)) {
+      // The pool's room went to the step before this row: make room for the views, or refuse.
+      await this.io.needOrRefuse(metadata, "sort row views");
+      this.checkAborted();
+      if (!this.pool.allocate(metadata))
+        throw new MemoryAdmissionError("sort row views", metadata, 0, "were refused memory");
+    }
     const views: FlatVector[] = [];
     try {
       for (const column of columns) views.push(sortRowView(column, row));

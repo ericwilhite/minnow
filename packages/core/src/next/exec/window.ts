@@ -31,6 +31,7 @@ import { ownedController } from "../signals.js";
 import { WindowCheckpoint, WINDOW_ORDINAL_BYTES } from "./window-checkpoint.js";
 import { slotOf, isValidSlot } from "./kernels/vectors.js";
 import { NumericOutOfRangeError } from "./errors.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { WINDOW_FLOAT_STATE_BYTES } from "./window-float.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import type { PhysicalType } from "../types.js";
@@ -290,6 +291,52 @@ function deferClose(grant: Grant): Grant {
   });
 }
 
+/**
+ * The window's grant as the window and its input sort both use it. They share one admitted
+ * progress lane, which holds one loan at a time, and the sort can hold its merge step's loan
+ * while it pushes rows into the window. A borrow while the other holds the loan is refused
+ * with the typed memory refusal (53200): the two steps together were never admitted.
+ */
+function sharedLane(grant: Grant): Grant {
+  let held = 0;
+  const borrow = async (bytes: number, signal?: AbortSignal): Promise<Loan> => {
+    if (held > 0)
+      throw new MemoryAdmissionError(
+        `${grant.label} progress`,
+        bytes,
+        0,
+        "needs the progress loan its window and input sort share, which the other holds",
+      );
+    held++;
+    let loan: Loan;
+    try {
+      loan = await grant.borrow(bytes, signal);
+    } catch (error) {
+      held--;
+      throw error;
+    }
+    let repaid = false;
+    return {
+      bytes: loan.bytes,
+      repay: () => {
+        if (repaid) return;
+        repaid = true;
+        held--;
+        loan.repay();
+      },
+    };
+  };
+  return new Proxy(grant, {
+    get(target, property) {
+      if (property === "borrow") return borrow;
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
 /** Output demand applies to evaluation, never to the blocking input sort. */
 export interface WindowContext extends SortContext {
   readonly stopped?: () => boolean;
@@ -321,7 +368,8 @@ export class WindowOperator implements Operator {
   constructor(spec: WindowSpec, context: WindowContext, downstream: Operator) {
     validateWindowSpec(spec);
     this.spec = spec;
-    const grant = deferClose(context.grant);
+    const lane = sharedLane(context.grant);
+    const grant = deferClose(lane);
     this.#grant = context.grant;
     const shared: WindowContext = {
       ...context,
@@ -335,7 +383,7 @@ export class WindowOperator implements Operator {
         : {}),
     };
     this.#context = shared;
-    this.#evaluator = new Evaluator(spec, shared, context.grant, downstream);
+    this.#evaluator = new Evaluator(spec, shared, lane, downstream);
     const call = spec.functions.length === 1 ? spec.functions[0] : undefined;
     this.#boundedRanking =
       spec.topK !== undefined &&
@@ -1156,7 +1204,13 @@ class Evaluator implements Operator {
       done += target.appendFrom(source, columns, ids, at + done, count - done);
       if (done >= count) return true;
       if (this.#canStream) return false;
-      if (this.#loan !== null) throw new RangeError("A window partition's arguments do not fit");
+      if (this.#loan !== null)
+        throw new MemoryAdmissionError(
+          "window partition arguments",
+          target.appendFromNeed(source, columns, ids[at + done] ?? 0),
+          0,
+          "need a second loan while one is held",
+        );
       const need = target.appendFromNeed(source, columns, ids[at + done] ?? 0) + 64 * 1024;
       yield this.grant.borrow(need, this.context.signal).then((loan) => {
         this.#loan = loan;
@@ -1219,7 +1273,12 @@ class Evaluator implements Operator {
     // last row taken).
     if (count > this.#partChanged.length) {
       if (!this.charge.allocate(2 * count))
-        throw new RangeError("Window boundary flags could not be allocated");
+        throw new MemoryAdmissionError(
+          "window boundary flags",
+          2 * count,
+          0,
+          "were refused memory",
+        );
       this.charge.free(2 * this.#partChanged.length);
       this.#partChanged = new Uint8Array(count);
       this.#peerChanged = new Uint8Array(count);
@@ -1265,7 +1324,7 @@ class Evaluator implements Operator {
       // Charged in full while the old flags are copied (governor rule 4), then the old freed.
       const pooled = size === 4096 && !this.pool.owes && this.pool.room >= size;
       if (!(pooled ? this.pool : this.charge).allocate(size))
-        throw new RangeError("Window peer flags could not be allocated");
+        throw new MemoryAdmissionError("window peer flags", size, 0, "were refused memory");
       const grown = new Uint8Array(size);
       grown.set(this.#newGroup);
       this.#newGroup = grown;
@@ -1282,15 +1341,14 @@ class Evaluator implements Operator {
     if (this.#keyColumns.length === 0) return;
     const last = this.#last;
     last.reset();
-    if (
-      last.append(
-        this.#keyColumns.map((c) => columnOf(columns, c)),
-        null,
-        row,
-        1,
-      ) !== 1
-    )
-      throw new RangeError("A window key row could not be held");
+    const keys = this.#keyColumns.map((c) => columnOf(columns, c));
+    if (last.append(keys, null, row, 1) !== 1)
+      throw new MemoryAdmissionError(
+        "window key row",
+        last.appendNeed(keys, row),
+        0,
+        "was refused memory to keep a row",
+      );
     // Indexed like the input (keysEqual reads key columns only).
     const held = last.vectors();
     const vectors: Vector[] = [];
@@ -1364,7 +1422,13 @@ class Evaluator implements Operator {
       done += store.append(vectors, null, from + done, count - done);
       if (done >= count) return true;
       if (streamable && this.#canStream) return false;
-      if (this.#loan !== null) throw new RangeError("A window partition's arguments do not fit");
+      if (this.#loan !== null)
+        throw new MemoryAdmissionError(
+          "window partition arguments",
+          store.appendNeed(vectors, from + done),
+          0,
+          "need a second loan while one is held",
+        );
       // One bounded step (rule 5): the next row (its chunk, if it opens one) and headroom.
       const need = store.appendNeed(vectors, from + done) + 64 * 1024;
       yield this.grant.borrow(need, this.context.signal).then((loan) => {
@@ -1487,13 +1551,23 @@ class Evaluator implements Operator {
           return;
         }
         if (this.#loan !== null)
-          throw new RangeError("A window partition's exact values do not fit");
+          throw new MemoryAdmissionError(
+            "window partition exact values",
+            bytes,
+            0,
+            "need a second loan while one is held",
+          );
         yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
           this.#loan = loan;
           this.profile.loans++;
         });
         if (!this.charge.allocate(bytes))
-          throw new RangeError("A window partition's exact values could not be held");
+          throw new MemoryAdmissionError(
+            "window partition exact values",
+            bytes,
+            0,
+            "were refused memory",
+          );
       }
       this.#bigBytes = bytes;
     }
@@ -1564,13 +1638,19 @@ class Evaluator implements Operator {
     // the old one's charge goes (review B7-p2d-1 #5).
     if (!this.charge.allocate(bytes)) {
       if (this.#canStream) return null;
-      if (this.#loan !== null) throw new RangeError("A window partition's scratch does not fit");
+      if (this.#loan !== null)
+        throw new MemoryAdmissionError(
+          "window partition scratch",
+          bytes,
+          0,
+          "needs a second loan while one is held",
+        );
       yield this.grant.borrow(bytes, this.context.signal).then((loan) => {
         this.#loan = loan;
         this.profile.loans++;
       });
       if (!this.charge.allocate(bytes))
-        throw new RangeError("A window partition's scratch could not be held");
+        throw new MemoryAdmissionError("window partition scratch", bytes, 0, "was refused memory");
     }
     this.#scratch = new Scratch(capacity, this.spec.functions.length, this.#argColumns.length);
     this.charge.free(this.#scratchBytes);
@@ -1955,12 +2035,26 @@ class Evaluator implements Operator {
             useDefault && fallback !== null
               ? output.gather.append([fallback], null, taken, end - taken)
               : output.gather.appendFrom(source, [0], output.ids, taken, end - taken);
-          if (amount === 0)
-            yield this.io.need(
+          if (amount === 0) {
+            const need =
               useDefault && fallback !== null
                 ? output.gather.appendNeed([fallback], taken)
-                : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0),
-            );
+                : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0);
+            yield this.io.needOrRefuse(need, "window value gather");
+            const retried =
+              useDefault && fallback !== null
+                ? output.gather.append([fallback], null, taken, end - taken)
+                : output.gather.appendFrom(source, [0], output.ids, taken, end - taken);
+            if (retried === 0)
+              throw new MemoryAdmissionError(
+                "window value gather",
+                need,
+                0,
+                "did not fit the room made for it",
+              );
+            taken += retried;
+            continue;
+          }
           taken += amount;
         }
         columns.push(columnOf(output.gather.vectors(), 0));

@@ -79,19 +79,21 @@ async function writeTable(space: MemoryExtentSpace, groups: number, rows: number
       writer,
     });
     const first = g * rows;
-    await group.append(
-      [
-        vectorOf(
-          { kind: "int64" },
-          Array.from({ length: rows }, (_, i) => BigInt(first + i)),
-        ),
-        vectorOf(
-          { kind: "text" },
-          Array.from({ length: rows }, (_, i) => encoder.encode(`v${String((first + i) % 13)}`)),
-        ),
-      ],
-      rows,
-    );
+    expect(
+      await group.append(
+        [
+          vectorOf(
+            { kind: "int64" },
+            Array.from({ length: rows }, (_, i) => BigInt(first + i)),
+          ),
+          vectorOf(
+            { kind: "text" },
+            Array.from({ length: rows }, (_, i) => encoder.encode(`v${String((first + i) % 13)}`)),
+          ),
+        ],
+        rows,
+      ),
+    ).toBe(rows);
     const written = await group.finish();
     roots.push({ rowCount: rows, rowIds: { kind: "dense" }, columns: written.columns });
   }

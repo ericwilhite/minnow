@@ -30,7 +30,7 @@ const FREE = { allocate: () => true, free: () => undefined };
 
 function storeOf(type: PhysicalType, values: readonly Value[]): ColumnStore {
   const store = new ColumnStore([type], FREE);
-  store.append([vectorOf(type, values)], null, 0, values.length);
+  expect(store.append([vectorOf(type, values)], null, 0, values.length)).toBe(values.length);
   return store;
 }
 

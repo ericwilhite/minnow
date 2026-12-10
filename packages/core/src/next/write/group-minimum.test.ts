@@ -163,10 +163,12 @@ for (const seed of seedsFor("next-write-group-fitting", [47205, 47206]))
             expect(group.retainedBytes).toBeLessThan(width * 2048 + length * rows * width);
             reach.reach("actual short-value buffers");
             emitting = true;
-            await group.append(
-              Array.from({ length: width }, () => vector),
-              rows,
-            );
+            expect(
+              await group.append(
+                Array.from({ length: width }, () => vector),
+                rows,
+              ),
+            ).toBe(rows);
             const written = await group.finish();
             emitting = false;
             expect(group.peakWorkingBytes).toBeLessThanOrEqual(minimum);
@@ -308,10 +310,12 @@ for (const seed of seedsFor("next-write-group-types", [47213, 47214]))
         const group = new GroupWriter(options),
           held = grant.held;
         try {
-          await group.append(
-            kinds.map(([type], i) => vectorOf(type, values[i] ?? [], { tier: "int128" })),
-            rows,
-          );
+          expect(
+            await group.append(
+              kinds.map(([type], i) => vectorOf(type, values[i] ?? [], { tier: "int128" })),
+              rows,
+            ),
+          ).toBe(rows);
           const output = await group.finish();
           expect(group.peakWorkingBytes).toBeLessThanOrEqual(groupWriterMinimum(options));
           expect(grant.held).toBe(held);

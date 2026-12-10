@@ -30,6 +30,7 @@ import type { PhysicalType } from "../types.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import { BATCH_ROWS, type Batch } from "../vector/vector.js";
 import { ColumnStore, nullConstant } from "./column-store.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import type { Slice, SlicedJob } from "./slices.js";
 import type { SpilledRun } from "./spill-pages.js";
@@ -407,92 +408,97 @@ export class PartitionStream {
       { chunkRows: 1, varlenBytes: 64 },
     );
     let prevVectors: Vector[] = [];
-    for (let p = 0; p < run.pages.length; p++) {
-      const page = yield* this.#readPage(run, p);
-      try {
-        for (const state of this.#calls) {
-          const arg = state.call.arg;
-          if (arg !== null && !VALUE.has(state.call.fn)) {
-            const vector = page.columns[arg];
-            if (vector === undefined) continue;
-            for (let r = 0; r < page.rows; r++) {
-              const x = numberAt(vector, r);
-              if (!x.ok) continue;
-              state.totalCount++;
-              if (state.sums) {
-                if (state.totalFloat !== null) {
-                  state.totalFloat.add(x.value);
-                  state.totalSum = state.totalFloat.sum;
-                  if (state.totalError < 0 && state.totalFloat.bad) state.totalError = n + r;
-                } else if (
-                  state.exact &&
-                  (state.totalBig !== null ||
-                    x.big !== null ||
-                    Math.abs(state.totalSum + x.value) > SAFE)
-                ) {
-                  state.totalBig =
-                    (state.totalBig ?? BigInt(state.totalSum)) + (x.big ?? BigInt(x.value));
-                } else state.totalSum += x.value;
-              }
-              if (state.extremes) {
-                const max = state.call.fn === "max";
-                if (state.totalExtremeBig !== null || wide(x)) {
-                  const v = x.big ?? BigInt(x.value);
-                  const best =
-                    state.totalExtremeBig ?? (state.totalSeen ? BigInt(state.totalExtreme) : null);
-                  state.totalExtremeBig = best === null || (max ? v > best : v < best) ? v : best;
-                  state.totalExtreme = Number(state.totalExtremeBig);
-                } else if (!state.totalSeen || better(x.value, state.totalExtreme, max))
-                  state.totalExtreme = x.value;
-                state.totalSeen = true;
+    // The kept key is charged: it goes back however the pass ends (a refusal, an abort).
+    try {
+      for (let p = 0; p < run.pages.length; p++) {
+        const page = yield* this.#readPage(run, p);
+        try {
+          for (const state of this.#calls) {
+            const arg = state.call.arg;
+            if (arg !== null && !VALUE.has(state.call.fn)) {
+              const vector = page.columns[arg];
+              if (vector === undefined) continue;
+              for (let r = 0; r < page.rows; r++) {
+                const x = numberAt(vector, r);
+                if (!x.ok) continue;
+                state.totalCount++;
+                if (state.sums) {
+                  if (state.totalFloat !== null) {
+                    state.totalFloat.add(x.value);
+                    state.totalSum = state.totalFloat.sum;
+                    if (state.totalError < 0 && state.totalFloat.bad) state.totalError = n + r;
+                  } else if (
+                    state.exact &&
+                    (state.totalBig !== null ||
+                      x.big !== null ||
+                      Math.abs(state.totalSum + x.value) > SAFE)
+                  ) {
+                    state.totalBig =
+                      (state.totalBig ?? BigInt(state.totalSum)) + (x.big ?? BigInt(x.value));
+                  } else state.totalSum += x.value;
+                }
+                if (state.extremes) {
+                  const max = state.call.fn === "max";
+                  if (state.totalExtremeBig !== null || wide(x)) {
+                    const v = x.big ?? BigInt(x.value);
+                    const best =
+                      state.totalExtremeBig ??
+                      (state.totalSeen ? BigInt(state.totalExtreme) : null);
+                    state.totalExtremeBig = best === null || (max ? v > best : v < best) ? v : best;
+                    state.totalExtreme = Number(state.totalExtremeBig);
+                  } else if (!state.totalSeen || better(x.value, state.totalExtreme, max))
+                    state.totalExtreme = x.value;
+                  state.totalSeen = true;
+                }
               }
             }
+            if (state.last !== null && arg !== null && page.rows > 0) {
+              state.last.reset();
+              keepRow(
+                state.last,
+                [page.columns[arg] ?? nullConstant(state.call.type, 1)],
+                page.rows - 1,
+                "last value",
+              );
+            }
           }
-          if (state.last !== null && arg !== null && page.rows > 0) {
-            state.last.reset();
-            state.last.append(
-              [page.columns[arg] ?? nullConstant(state.call.type, 1)],
-              null,
+          // Peer groups (the last group's end is then known without reading ahead).
+          const types = this.spec.types;
+          const order = this.spec.orderBy;
+          for (let r = 0; r < page.rows; r++) {
+            const same =
+              n + r > 0 &&
+              (r === 0
+                ? keysEqual(types, order, prevVectors, 0, page.columns, r)
+                : keysEqual(types, order, page.columns, r - 1, page.columns, r));
+            if (!same) groups++;
+          }
+          if (page.rows > 0 && this.#orderColumns.length > 0) {
+            prev.reset();
+            keepRow(
+              prev,
+              this.#orderColumns.map(
+                (c) => page.columns[c] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
+              ),
               page.rows - 1,
-              1,
+              "order key",
             );
+            const held = prev.vectors();
+            prevVectors = [];
+            this.#orderColumns.forEach((c, k) => {
+              const v = held[k];
+              if (v !== undefined) prevVectors[c] = v;
+            });
           }
+          n += page.rows;
+        } finally {
+          this.host.io.releasePage(page.held);
         }
-        // Peer groups (the last group's end is then known without reading ahead).
-        const types = this.spec.types;
-        const order = this.spec.orderBy;
-        for (let r = 0; r < page.rows; r++) {
-          const same =
-            n + r > 0 &&
-            (r === 0
-              ? keysEqual(types, order, prevVectors, 0, page.columns, r)
-              : keysEqual(types, order, page.columns, r - 1, page.columns, r));
-          if (!same) groups++;
-        }
-        if (page.rows > 0 && this.#orderColumns.length > 0) {
-          prev.reset();
-          prev.append(
-            this.#orderColumns.map(
-              (c) => page.columns[c] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
-            ),
-            null,
-            page.rows - 1,
-            1,
-          );
-          const held = prev.vectors();
-          prevVectors = [];
-          this.#orderColumns.forEach((c, k) => {
-            const v = held[k];
-            if (v !== undefined) prevVectors[c] = v;
-          });
-        }
-        n += page.rows;
-      } finally {
-        this.host.io.releasePage(page.held);
+        if (this.host.slice.due()) yield;
       }
-      if (this.host.slice.due()) yield;
+    } finally {
+      prev.close();
     }
-    prev.close();
     this.#n = n;
     this.#totalGroups = groups;
   }
@@ -514,8 +520,11 @@ export class PartitionStream {
     // The new arrays are charged in full while the old ones are still live (governor rule 4:
     // the overlap), and the old charge goes once they are copied (review B7-p2d-1 #5).
     if (!this.host.charge.allocate(bytes))
-      throw new RangeError(
-        `A window frame's rows do not fit the grant (rows ${String(this.#base)}…${String(this.#read)} kept from ${String(keep)}; next ${String(this.#next)} ready ${String(this.#next < this.#read && this.#ready(this.#next))} bounds ${this.#next < this.#read ? this.#calls.map((c) => JSON.stringify(this.#bounds(c, this.#next))).join(" ") : "-"}; ${this.#calls.map((c) => c.call.fn + (c.call.frame === null ? "" : " " + c.frame.unit + " " + c.frame.start.kind + ".." + c.frame.end.kind)).join(", ")})`,
+      throw new MemoryAdmissionError(
+        "window frame rows",
+        bytes,
+        0,
+        `were refused memory (rows ${String(this.#base)}…${String(this.#read)} kept from ${String(keep)}; next ${String(this.#next)} ready ${String(this.#next < this.#read && this.#ready(this.#next))} bounds ${this.#next < this.#read ? this.#calls.map((c) => JSON.stringify(this.#bounds(c, this.#next))).join(" ") : "-"}; ${this.#calls.map((c) => c.call.fn + (c.call.frame === null ? "" : " " + c.frame.unit + " " + c.frame.start.kind + ".." + c.frame.end.kind)).join(", ")})`,
       );
     const old = this.#ringBytes;
     this.#ringBytes = bytes;
@@ -574,7 +583,7 @@ export class PartitionStream {
   #chargeBig(): void {
     const bytes = (Math.max(this.#capacity, 1024) + 1) * BIGINT_BYTES;
     if (!this.host.charge.allocate(bytes))
-      throw new RangeError("A window frame's exact (bigint) values do not fit the grant");
+      throw new MemoryAdmissionError("window frame exact values", bytes, 0, "were refused memory");
     this.#ringBytes += bytes;
     this.#bigArrays++;
   }
@@ -626,7 +635,7 @@ export class PartitionStream {
     if (page.rows > this.#changed.length) {
       const size = Math.max(page.rows, 2 * this.#changed.length, 512);
       if (!this.host.charge.allocate(size))
-        throw new RangeError("A window stream's peer flags could not be allocated");
+        throw new MemoryAdmissionError("window stream peer flags", size, 0, "were refused memory");
       this.host.charge.free(this.#changed.length);
       this.#changed = new Uint8Array(size);
     }
@@ -655,11 +664,11 @@ export class PartitionStream {
     this.#group[at] = this.#groups - 1;
     if (this.#orderColumns.length > 0 && r === page.rows - 1) {
       this.#prev.reset();
-      this.#prev.append(
+      keepRow(
+        this.#prev,
         this.#orderColumns.map((c) => columns[c] ?? nullConstant({ kind: "int32", bits: 32 }, 1)),
-        null,
         r,
-        1,
+        "order key",
       );
       const held = this.#prev.vectors();
       const vectors: Vector[] = [];
@@ -693,7 +702,7 @@ export class PartitionStream {
       }
       if (VALUE.has(s.call.fn)) {
         if (s.head !== null && j < NTH_LIMIT)
-          s.head.append([columns[arg] ?? nullConstant(s.call.type, 1)], null, r, 1);
+          keepRow(s.head, [columns[arg] ?? nullConstant(s.call.type, 1)], r, "head value");
         continue;
       }
       const x = numberAt(columns[arg] ?? nullConstant(s.call.type, 1), r);
@@ -1026,7 +1035,7 @@ export class PartitionStream {
     // Result doubles/validity and possible exact result arrays are separate from ring state.
     const bytes = this.#calls.length * BATCH_ROWS * (9 + BIGINT_BYTES);
     if (!this.host.charge.allocate(bytes))
-      throw new RangeError("A window's result batch does not fit");
+      throw new MemoryAdmissionError("window result batch", bytes, 0, "was refused memory");
     this.#resultBytes = bytes;
     const values = this.#calls.map(() => new Float64Array(BATCH_ROWS));
     const valid = this.#calls.map(() => new Uint8Array(BATCH_ROWS));
@@ -1241,8 +1250,7 @@ export class PartitionStream {
       }
     }
     if (VALUE.has(fn)) {
-      this.#value(s, f, i, ranges);
-      return;
+      return this.#value(s, f, i, ranges);
     }
     const bounds = this.#bounds(s, i);
     if (bounds === null) throw new RangeError("A window row was computed before it was ready");
@@ -1466,73 +1474,99 @@ export class PartitionStream {
     return -1;
   }
 
+  /**
+   * Appends one row to a gather store, making room in the pool for it first when it does not
+   * fit (one bounded step). A value is stored whole or refused (53200); never skipped, and never
+   * retried without progress when the room made for it still does not take it.
+   */
+  *#fill(append: () => number, need: () => number): SlicedJob<void> {
+    if (append() !== 0) return;
+    yield this.host.io.needOrRefuse(need(), "window stream value");
+    if (append() === 0)
+      throw new MemoryAdmissionError(
+        "window stream value",
+        need(),
+        0,
+        "did not fit the room made for it",
+      );
+  }
+
   /** A value function's result row for row i, appended to its gather store. */
-  #value(s: CallState, f: number, i: number, ranges: number[]): void {
+  *#value(s: CallState, f: number, i: number, ranges: number[]): SlicedJob<void> {
     const gather = this.#gathers[f];
     if (gather === null || gather === undefined) return;
     const fn = s.call.fn;
     const arg = s.call.arg ?? 0;
     const type = s.call.type;
-    const fromRow = (row: number) => {
+    const vector = (vectors: readonly Vector[], row: number) =>
+      this.#fill(
+        () => gather.append(vectors, null, row, 1),
+        () => gather.appendNeed(vectors, row),
+      );
+    const fromRow = (row: number): SlicedJob<void> => {
       // The partition's first rows are in `head`, later rows in the pages, the last in `last`.
       const page = this.#pageOf(row);
       if (page !== null)
-        gather.append(
+        return vector(
           [page.columns[arg] ?? (s.nullValue ??= nullConstant(type, 1))],
-          null,
           row - page.start,
-          1,
         );
-      else if (s.head !== null && row < s.head.rows) gather.appendFrom(s.head, [0], [row], 0, 1);
-      else if (s.last !== null && row === this.#n - 1 && s.last.rows === 1)
-        gather.appendFrom(s.last, [0], [0], 0, 1);
-      else throw new RangeError("A window value row is gone");
+      const store =
+        s.head !== null && row < s.head.rows
+          ? { from: s.head, id: row }
+          : s.last !== null && row === this.#n - 1 && s.last.rows === 1
+            ? { from: s.last, id: 0 }
+            : null;
+      if (store === null) throw new RangeError("A window value row is gone");
+      return this.#fill(
+        () => gather.appendFrom(store.from, [0], [store.id], 0, 1),
+        () => gather.appendFromNeed(store.from, [0], store.id),
+      );
     };
-    const nul = () => gather.append([(s.nullValue ??= nullConstant(type, 1))], null, 0, 1);
+    const nul = () => vector([(s.nullValue ??= nullConstant(type, 1))], 0);
     if (fn === "lag" || fn === "lead") {
       const k = typeof s.call.amount === "number" ? s.call.amount : 1;
       const target = fn === "lag" ? i - k : i + k;
-      if (target >= 0 && target < this.#total()) fromRow(target);
+      if (target >= 0 && target < this.#total()) yield* fromRow(target);
       else if (s.call.defaultValue !== undefined) {
         const page = this.#pageOf(i);
         if (page === null) throw new RangeError("A default's current row is gone");
         const row = i - page.start;
         if (this.#defaultRow.length === 0) {
           if (!this.host.charge.allocate(2))
-            throw new RangeError("A window default selection did not fit");
+            throw new MemoryAdmissionError("window default selection", 2, 0, "was refused memory");
           this.#defaultRow = new Uint16Array(1);
         }
         this.#defaultRow[0] = row;
-        const vector = s.call.defaultValue({
+        const value = s.call.defaultValue({
           length: page.rows,
           columns: page.columns,
           selection: { rows: this.#defaultRow, count: 1 },
         });
-        if (gather.append([vector], null, row, 1) !== 1)
-          throw new RangeError("A window default did not fit");
+        yield* vector([value], row);
       } else if (s.call.fallback !== undefined && s.call.fallback !== null)
-        gather.append([s.call.fallback], null, 0, 1);
-      else nul();
+        yield* vector([s.call.fallback], 0);
+      else yield* nul();
       return;
     }
     const bounds = this.#bounds(s, i);
     if (bounds === null) throw new RangeError("A window row was computed before it was ready");
     const k = this.#members(s, i, bounds[0], bounds[1], ranges);
     if (k === 0) {
-      nul();
+      yield* nul();
       return;
     }
     if (fn === "first_value") {
-      fromRow(ranges[0] ?? 0);
+      yield* fromRow(ranges[0] ?? 0);
       return;
     }
     if (fn === "last_value") {
-      fromRow(ranges[2 * k - 1] ?? 0);
+      yield* fromRow(ranges[2 * k - 1] ?? 0);
       return;
     }
     const nth = typeof s.call.amount === "number" ? s.call.amount : null;
     if (nth === null) {
-      nul();
+      yield* nul();
       return;
     }
     if (nth <= 0) throw new WindowError("argument of nth_value must be greater than zero", "22016");
@@ -1541,12 +1575,12 @@ export class PartitionStream {
       const a = ranges[2 * r] ?? 0;
       const b = ranges[2 * r + 1] ?? -1;
       if (left <= b - a) {
-        fromRow(a + left);
+        yield* fromRow(a + left);
         return;
       }
       left -= b - a + 1;
     }
-    nul();
+    yield* nul();
   }
 }
 
@@ -1583,4 +1617,19 @@ function scanRows(ranges: readonly number[], from: number, count: number): numbe
   for (let r = from; r < count; r++)
     rows += Math.max(0, (ranges[2 * r + 1] ?? -1) - (ranges[2 * r] ?? 0) + 1);
   return rows;
+}
+
+/**
+ * Keeps row `row` of `vectors` in a charged one-purpose store (a kept key, the partition's head
+ * or last value). Those stores grow from the operator's own charge, not the spill pool, so a
+ * refused growth is the typed memory refusal (53200), never a row that is silently missing.
+ */
+function keepRow(store: ColumnStore, vectors: readonly Vector[], row: number, what: string): void {
+  if (store.append(vectors, null, row, 1) === 1) return;
+  throw new MemoryAdmissionError(
+    `window stream ${what}`,
+    store.appendNeed(vectors, row),
+    0,
+    "was refused memory to keep a row",
+  );
 }
