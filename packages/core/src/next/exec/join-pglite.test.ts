@@ -431,3 +431,198 @@ describe("dense integral double precision keys against PostgreSQL", () => {
     }, 30_000);
   it("reaches every declared float join case", () => reach.assertReached());
 });
+
+describe("mark join null-free fast path and three-valued logic against PostgreSQL", () => {
+  it("matches PostgreSQL on empty build, probe nulls, build nulls, and multi-key row-value IN", async () => {
+    const scenarios: Array<{
+      readonly name: string;
+      readonly keys: ReadonlyArray<typeof INT>;
+      readonly build: readonly Row[];
+      readonly probe: readonly Row[];
+    }> = [
+      {
+        name: "null-free single int key (direct bitset + phase-4 skip)",
+        keys: [INT],
+        build: [[10], [20], [500], [10]],
+        probe: [[10], [15], [20], [500], [999]],
+      },
+      {
+        name: "empty build with NULL probe (NULL IN () is FALSE)",
+        keys: [INT],
+        build: [],
+        probe: [[1], [null], [2]],
+      },
+      {
+        name: "null-free build with NULL probe (NULL IN (10,20) is NULL)",
+        keys: [INT],
+        build: [[10], [20]],
+        probe: [[10], [null], [15], [20]],
+      },
+      {
+        name: "build containing NULL (10 IN (10,NULL) is TRUE, 15 IN (10,NULL) is NULL)",
+        keys: [INT],
+        build: [[10], [null]],
+        probe: [[10], [15], [null]],
+      },
+      {
+        name: "multi-key row-value IN with null-free build and partial NULL probe",
+        keys: [INT, INT],
+        build: [
+          [1, 2],
+          [3, 4],
+        ],
+        probe: [
+          [1, 2],
+          [1, null],
+          [99, null],
+          [null, 2],
+          [null, 99],
+          [null, null],
+          [3, 5],
+        ],
+      },
+    ];
+    for (const sc of scenarios) {
+      const kCount = sc.keys.length;
+      const types = [...sc.keys, INT];
+      const buildRows: Row[] = sc.build.map((r, i) => [...r, i]);
+      const probeRows: Row[] = sc.probe.map((r, i) => [...r, i]);
+      const keyCols = Array.from({ length: kCount }, (_, i) => i);
+      const spec: HashJoinSpec = {
+        kind: "mark",
+        probeTypes: types,
+        buildTypes: types,
+        probeKeys: keyCols,
+        buildKeys: keyCols,
+        nullSafe: keyCols.map(() => false),
+        residual: null,
+        publishes: [],
+      };
+      const colsSql = kCount === 1 ? "k INT, id INT" : "k0 INT, k1 INT, id INT";
+      await pg.exec(
+        `DROP TABLE IF EXISTS mb, mp; CREATE TABLE mb (${colsSql}); CREATE TABLE mp (${colsSql});`,
+      );
+      const lit = (v: Value) => (v === null ? "NULL" : String(v));
+      if (buildRows.length > 0)
+        await pg.exec(
+          `INSERT INTO mb VALUES ${buildRows.map((r) => `(${r.map(lit).join(",")})`).join(",")}`,
+        );
+      await pg.exec(
+        `INSERT INTO mp VALUES ${probeRows.map((r) => `(${r.map(lit).join(",")})`).join(",")}`,
+      );
+      const inSql =
+        kCount === 1
+          ? "SELECT id, k IN (SELECT k FROM mb) FROM mp"
+          : "SELECT id, (k0, k1) IN (SELECT k0, k1 FROM mb) FROM mp";
+      const expected = (await pg.query(inSql, [], { rowMode: "array" } as never))
+        .rows as unknown as Row[];
+      for (const tight of [false, true]) {
+        const res = await runJoin(
+          spec,
+          buildRows,
+          probeRows,
+          tight ? { cap: "tight", slack: 0, batchRows: 2 } : { batchRows: 3 },
+        );
+        const got = res.rows.map((r): Row => [r[kCount] ?? null, r[kCount + 1] ?? null]);
+        expect(canonical(got), `${sc.name} tight=${String(tight)}`).toEqual(canonical(expected));
+        expect(res.governor.usedBytes).toBe(0);
+      }
+    }
+  }, 60_000);
+
+  it("countOnly direct multiplicity inner join and correlated mark join with NULLs match PGlite", async () => {
+    // 1. Key-only duplicate-key inner join (countOnly direct multiplicity path) with NULLs & >2048 pairs.
+    const bRows: Row[] = [];
+    for (let i = 0; i < 600; i++) bRows.push([i % 100, i]);
+    bRows.push([null, 999], [null, 1000]);
+    const pRows: Row[] = [];
+    for (let i = 0; i < 500; i++) pRows.push([i % 120, i * 3]);
+    pRows.push([null, 777]);
+
+    await pg.exec(
+      "DROP TABLE IF EXISTS mc_b, mc_p; CREATE TABLE mc_b (k INT, payload INT); CREATE TABLE mc_p (k INT, v INT);",
+    );
+    const lit = (v: Value) => (v === null ? "NULL" : String(v));
+    await pg.exec(
+      `INSERT INTO mc_b VALUES ${bRows.map((r) => `(${r.map(lit).join(",")})`).join(",")}`,
+    );
+    await pg.exec(
+      `INSERT INTO mc_p VALUES ${pRows.map((r) => `(${r.map(lit).join(",")})`).join(",")}`,
+    );
+    const expectedMul = (
+      await pg.query("SELECT p.v, b.k FROM mc_p p JOIN mc_b b ON p.k = b.k", [], {
+        rowMode: "array",
+      } as never)
+    ).rows as unknown as Row[];
+
+    const mulSpec: HashJoinSpec = {
+      kind: "inner",
+      probeTypes: [INT, INT],
+      buildTypes: [INT, INT],
+      probeKeys: [0],
+      buildKeys: [0],
+      nullSafe: [false],
+      residual: null,
+      publishes: [],
+      unusedBuild: [1],
+      unusedProbe: [0],
+    };
+    for (const tight of [false, true]) {
+      const res = await runJoin(
+        mulSpec,
+        bRows,
+        pRows,
+        tight ? { cap: "tight", slack: 0, batchRows: 128 } : { batchRows: 256 },
+      );
+      const got = res.rows.map((r): Row => [r[1] ?? null, r[2] ?? null]);
+      expect(canonical(got), `multiplicity tight=${String(tight)}`).toEqual(canonical(expectedMul));
+      expect(res.governor.usedBytes).toBe(0);
+    }
+
+    // 2. Correlated mark join (correlated=1, 1 tested key) with NULLs in correlated & tested keys.
+    const cbRows: Row[] = [
+      [1, 10],
+      [1, 20],
+      [2, 30],
+      [null, 40],
+    ];
+    const cpRows: Row[] = [
+      [1, 10, 1],
+      [1, 99, 2],
+      [1, null, 3],
+      [2, null, 4],
+      [3, null, 5],
+      [null, 40, 6],
+      [null, null, 7],
+    ];
+    await pg.exec(
+      "DROP TABLE IF EXISTS cm_b, cm_p; CREATE TABLE cm_b (g INT, t INT); CREATE TABLE cm_p (g INT, t INT, id INT);",
+    );
+    await pg.exec(
+      `INSERT INTO cm_b VALUES ${cbRows.map((r) => `(${r.map(lit).join(",")})`).join(",")}`,
+    );
+    await pg.exec(
+      `INSERT INTO cm_p VALUES ${cpRows.map((r) => `(${r.map(lit).join(",")})`).join(",")}`,
+    );
+    const expectedCorr = (
+      await pg.query("SELECT id, t IN (SELECT b.t FROM cm_b b WHERE b.g = p.g) FROM cm_p p", [], {
+        rowMode: "array",
+      } as never)
+    ).rows as unknown as Row[];
+    const corrSpec: HashJoinSpec = {
+      kind: "mark",
+      probeTypes: [INT, INT, INT],
+      buildTypes: [INT, INT],
+      probeKeys: [0, 1],
+      buildKeys: [0, 1],
+      nullSafe: [false, false],
+      correlated: 1,
+      residual: null,
+      publishes: [],
+    };
+    const corrRes = await runJoin(corrSpec, cbRows, cpRows, { batchRows: 4 });
+    const gotCorr = corrRes.rows.map((r): Row => [r[2] ?? null, r[3] ?? null]);
+    expect(canonical(gotCorr)).toEqual(canonical(expectedCorr));
+    expect(corrRes.governor.usedBytes).toBe(0);
+  }, 60_000);
+});

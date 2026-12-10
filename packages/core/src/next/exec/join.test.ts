@@ -28,7 +28,9 @@ import { Governor, ValueTooLargeError } from "../memory/governor.js";
 import { SpillCorruptionError, type SpillService } from "../spill/contract.js";
 import { MemorySpillFile, MemorySpillService } from "../spill/memory-spill.js";
 import type { Batch } from "../vector/vector.js";
-import { HASH_SEED, fmix32, levelHash } from "./join-keys.js";
+import { HASH_SEED, KeyLayout, KeyScratch, fmix32, levelHash } from "./join-keys.js";
+import { ColumnStore } from "./column-store.js";
+import { JoinTable } from "./join-table.js";
 import { HashJoin, hashJoinMinimumBytes } from "./join.js";
 import { Charge, Pool } from "./spill-pool.js";
 import { beginTask, drive, taskClock, type Operator } from "./pipeline.js";
@@ -248,6 +250,248 @@ describe("hash join: examples", () => {
     const probe = Array.from({ length: 4000 }, (_, i): Row => [(i % 3500) * 1009, i]);
     const result = await check(spec("left", [INT, INT], [INT, INT], 1), build, probe);
     expect(result.join.profile.table).toBe("words");
+  });
+
+  it("10x sparse integer keys use direct addressing and existence joins use 1-bit direct bitsets", async () => {
+    // 10x sparse regular inner/left join: 1,000 rows over range 10,000 -> direct Int32Array.
+    const build10 = Array.from({ length: 1000 }, (_, i): Row => [i * 10, i]);
+    const probe10 = Array.from({ length: 5000 }, (_, i): Row => [i * 2, i]);
+    const innerRes = await check(spec("inner", [INT, INT], [INT, INT], 1), build10, probe10);
+    expect(innerRes.join.profile.table).toBe("direct");
+
+    // 50x sparse existence join: 1,000 rows over range 50,000 -> 1-bit direct bitset (6,252 B vs 200 KB).
+    const build50 = Array.from({ length: 1000 }, (_, i): Row => [i * 50, i]);
+    const probe50 = Array.from({ length: 3000 }, (_, i): Row => [i * 25, i]);
+    for (const kind of ["semi", "anti", "mark"] as const) {
+      const res = await check(spec(kind, [INT, INT], [INT, INT], 1), build50, probe50);
+      expect(res.join.profile.table, kind).toBe("direct");
+    }
+
+    // Direct JoinTable unit check for existenceOnly bitset footprint and null-rows identity lookup.
+    let held = 0;
+    const charge = {
+      allocate(n: number) {
+        held += n;
+        return true;
+      },
+      free(n: number) {
+        held -= n;
+      },
+    };
+    const store = new ColumnStore([INT], charge);
+    for (const b of batchesOf(
+      [INT],
+      build50.map((r): Row => [r[0] ?? 0]),
+    ))
+      expect(store.append(b.columns, null, 0, b.length)).toBe(b.length);
+    const layout = new KeyLayout([INT], [false]);
+    const scratch = new KeyScratch(layout, 2048, charge);
+    const table = JoinTable.build(store, [0], layout, 0, charge, scratch, {
+      direct: true,
+      existenceOnly: true,
+    });
+    if (table === null) throw new Error("bitset table not built");
+    expect(table.kind).toBe("direct");
+    expect(table.unique).toBe(true);
+    expect(table.next).toBeNull();
+    const expectedBitsBytes = Math.ceil((49_950 + 1) / 32) * 4;
+    expect(table.retainedBytes).toBe(expectedBitsBytes);
+    const [pBatch] = batchesOf([INT], [[-1], [0], [50], [51], [null], [49_950], [50_000]]);
+    if (pBatch === undefined) throw new Error("no batch");
+    const heads = new Int32Array(7);
+    const col0 = pBatch.columns[0];
+    if (col0 === undefined) throw new Error("no col");
+    expect(table.lookupVector(col0, null, 7, heads)).toBe(3);
+    expect([...heads]).toEqual([0, 1, 1, 0, 0, 1, 0]);
+    table.close();
+    store.close();
+    charge.free(KeyScratch.bytes(layout, 2048));
+    expect(held).toBe(0);
+  });
+
+  it("countOnly direct table stores key multiplicities without next chains and expands across batch boundaries", async () => {
+    let held = 0;
+    const charge = {
+      allocate: (n: number) => {
+        held += n;
+        return true;
+      },
+      free: (n: number) => {
+        held -= n;
+      },
+    };
+    const buildRows: Row[] = [[10], [10], [10], [12], [null], [15], [15]];
+    const store = new ColumnStore([INT], charge);
+    for (const b of batchesOf([INT], buildRows))
+      expect(store.append(b.columns, null, 0, b.length)).toBe(b.length);
+    const layout = new KeyLayout([INT], [false]);
+    const scratch = new KeyScratch(layout, 2048, charge);
+    const table = JoinTable.build(store, [0], layout, 0, charge, scratch, {
+      direct: true,
+      countOnly: true,
+    });
+    if (table === null) throw new Error("multiplicity table not built");
+    expect(table.kind).toBe("direct");
+    expect(table.multiplicity).toBe(true);
+    expect(table.unique).toBe(false);
+    expect(table.next).toBeNull();
+    // 6 slots (10..15) * 4 B = 24 B, zero duplicate-chain bytes.
+    expect(table.retainedBytes).toBe(6 * 4);
+    const [pBatch] = batchesOf([INT], [[9], [10], [11], [12], [null], [15], [16]]);
+    if (pBatch === undefined) throw new Error("no batch");
+    const col0 = pBatch.columns[0];
+    if (col0 === undefined) throw new Error("no col");
+    const heads = new Int32Array(7);
+    table.lookupVector(col0, null, 7, heads, false);
+    expect([...heads]).toEqual([0, 3, 0, 1, 0, 2, 0]);
+    table.close();
+    store.close();
+    charge.free(KeyScratch.bytes(layout, 2048));
+    expect(held).toBe(0);
+
+    // End-to-end HashJoin with >2048 output rows split across multiple BATCH_ROWS chunks:
+    // 1500 copies of key 1, 1000 copies of key 2, unusedBuild=[1] -> gatherColumns=[] -> countOnly.
+    const bigBuild: Row[] = [
+      ...Array.from({ length: 1500 }, (_, i): Row => [1, i]),
+      ...Array.from({ length: 1000 }, (_, i): Row => [2, i]),
+    ];
+    const bigProbe: Row[] = [
+      [1, 10],
+      [2, 20],
+      [3, 30],
+      [1, 40],
+      [null, 50],
+    ];
+    const res = await runJoin(
+      spec("inner", [INT, INT], [INT, INT], 1, { unusedBuild: [1], unusedProbe: [0] }),
+      bigBuild,
+      bigProbe,
+    );
+    // 1500 (probe 10) + 1000 (probe 20) + 1500 (probe 40) = 4000 rows across 2 output batches.
+    expect(res.rows.length).toBe(4000);
+    let sumProbe = 0;
+    let sumKey = 0;
+    for (const r of res.rows) {
+      expect(r[3]).toBeNull();
+      sumProbe += Number(r[1]);
+      sumKey += Number(r[2]);
+    }
+    expect(sumProbe).toBe(1500 * 10 + 1000 * 20 + 1500 * 40);
+    expect(sumKey).toBe(1500 * 1 + 1000 * 2 + 1500 * 1);
+    expect(res.governor.usedBytes).toBe(0);
+
+    // When both build cols and probe col 0 are unused, probe col 0 is also pruned to NULL.
+    const resBothPruned = await runJoin(
+      spec("inner", [INT, INT], [INT, INT], 1, { unusedBuild: [0, 1], unusedProbe: [0] }),
+      bigBuild,
+      bigProbe,
+    );
+    expect(resBothPruned.rows.length).toBe(4000);
+    let sumProbe2 = 0;
+    for (const r of resBothPruned.rows) {
+      expect(r[0]).toBeNull();
+      expect(r[2]).toBeNull();
+      expect(r[3]).toBeNull();
+      sumProbe2 += Number(r[1]);
+    }
+    expect(sumProbe2).toBe(1500 * 10 + 1000 * 20 + 1500 * 40);
+    expect(resBothPruned.governor.usedBytes).toBe(0);
+  });
+
+  it("sparse direct tables fall back to words without spilling when memory is tight", async () => {
+    const innerRes = await check(
+      spec("inner", [INT], [INT], 1),
+      [[0], [16_383]],
+      [[0], [16_383], [7]],
+      { cap: "tight", slack: 32_768 },
+    );
+    expect(innerRes.join.profile.spilledBytes).toBe(0);
+    expect(innerRes.join.profile.table).toBe("words");
+
+    const semiRes = await check(
+      spec("semi", [INT], [INT], 1),
+      [[0], [65_535]],
+      [[0], [65_535], [7]],
+      { cap: "tight", slack: 9_000 },
+    );
+    expect(semiRes.join.profile.spilledBytes).toBe(0);
+    expect(semiRes.join.profile.table).toBe("words");
+  });
+
+  it("conditioned mark join filter reading tested build key returns NULL on Phase-4 probe NULL", async () => {
+    // Filter reads b.y (col 2) > p.v (col 1): p(NULL, 0) against b(5) (singleton & multi-row).
+    const markSpec: HashJoinSpec = {
+      kind: "mark",
+      probeTypes: [INT, INT],
+      buildTypes: [INT],
+      probeKeys: [0],
+      buildKeys: [0],
+      nullSafe: [false],
+      residual: null,
+      filter: residualOf(2, (p, b) => {
+        const bv = b[0] ?? null;
+        const pv = p[1] ?? null;
+        return bv === null || pv === null ? null : bv > pv;
+      }),
+      publishes: [],
+    };
+    for (const buildRows of [[[5]], [[5], [6]]] as Row[][]) {
+      const res = await runJoin(markSpec, buildRows, [
+        [null, 0],
+        [null, 10],
+        [5, 0],
+        [5, 10],
+      ]);
+      expect(canonical(res.rows)).toEqual(
+        canonical([
+          [null, 0, null],
+          [null, 10, false],
+          [5, 0, true],
+          [5, 10, false],
+        ]),
+      );
+      expect(res.governor.usedBytes).toBe(0);
+    }
+  });
+
+  it("unusedProbe prunes unread probe columns while preserving columns reused by build keys", async () => {
+    // Non-unique build forces #emitPairs / #pairBatch.
+    const build: Row[] = [
+      [1, 100],
+      [1, 101],
+      [2, 200],
+    ];
+    const probe: Row[] = [
+      [1, 10],
+      [2, 20],
+      [3, 30],
+    ];
+    // Case 1: probe col 0 AND build col 0 both unused -> col 0 emitted as NULL, col 1 & build col 1 exact.
+    const bothUnused = await runJoin(
+      spec("inner", [INT, INT], [INT, INT], 1, { unusedProbe: [0], unusedBuild: [0] }),
+      build,
+      probe,
+    );
+    expect(canonical(bothUnused.rows)).toEqual(
+      canonical([
+        [null, 10, null, 100],
+        [null, 10, null, 101],
+        [null, 20, null, 200],
+      ]),
+    );
+    // Case 2: probe col 0 marked unused, but build col 0 IS used (reuses probe col 0) -> build col 0 stays exact!
+    const reusedByBuild = await runJoin(
+      spec("inner", [INT, INT], [INT, INT], 1, { unusedProbe: [0] }),
+      build,
+      probe,
+    );
+    expect(canonical(reusedByBuild.rows)).toEqual(
+      canonical([
+        [1, 10, 1, 100],
+        [1, 10, 1, 101],
+        [2, 20, 2, 200],
+      ]),
+    );
   });
 });
 

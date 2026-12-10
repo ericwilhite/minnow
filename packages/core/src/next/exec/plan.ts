@@ -824,6 +824,18 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       if (c >= buildWidth || (read !== undefined && !read.has(probeWidth + c))) unused.push(c);
     return unused.length === 0 ? {} : { unusedBuild: unused };
   };
+  const unusedProbeOf = (
+    join: Rel,
+    probeWidth: number,
+    storeWidth: number,
+  ): { unusedProbe?: number[] } => {
+    if (join.op !== "join" || !prunable(join)) return {};
+    const read = joinOutputDemand.get(join.id);
+    const unused: number[] = [];
+    for (let c = 0; c < storeWidth; c++)
+      if (c >= probeWidth || (read !== undefined && !read.has(c))) unused.push(c);
+    return unused.length === 0 ? {} : { unusedProbe: unused };
+  };
   const compoundCopies = new Map<number, number>();
   const indexFetchOwners = new Set<number>();
   /** Point and range lookups whose fetch is sized over only the segments their keys name. */
@@ -3055,6 +3067,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             // Runtime filters are optional acceleration; scans still evaluate every predicate.
             publishes: [],
             ...unusedBuildOf(actual, lt.length, rt.length, rk.types.length),
+            ...unusedProbeOf(actual, lt.length, lk.types.length),
           };
           if (runtime === undefined || grant === null) validateHashJoinSpec(spec);
           const join =

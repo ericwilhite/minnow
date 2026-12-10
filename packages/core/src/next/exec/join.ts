@@ -198,6 +198,11 @@ export interface HashJoinSpec {
    * for matched pairs and are emitted as typed NULL constants instead (output column demand).
    */
   readonly unusedBuild?: readonly number[];
+  /**
+   * Inner joins without a residual: probe columns no consumer reads. Any column not reused by a
+   * used build key is omitted from `#pairBatch`'s probe gather and emitted as a typed NULL constant.
+   */
+  readonly unusedProbe?: readonly number[];
 }
 
 export interface HashJoinContext {
@@ -384,6 +389,16 @@ function checkJoinSpec(spec: HashJoinSpec): { layout: KeyLayout; correlated: num
     )
       throw new RangeError("Unused build columns must be distinct build column indexes");
   }
+  const unusedProbe = spec.unusedProbe ?? [];
+  if (unusedProbe.length > 0) {
+    if (spec.kind !== "inner" || spec.residual !== null || (spec.filter ?? null) !== null)
+      throw new TypeError("Only an inner join without a residual may omit probe columns");
+    if (
+      new Set(unusedProbe).size !== unusedProbe.length ||
+      unusedProbe.some((c) => !Number.isSafeInteger(c) || c < 0 || c >= spec.probeTypes.length)
+    )
+      throw new RangeError("Unused probe columns must be distinct probe column indexes");
+  }
   const layout = new KeyLayout(keyTypes, spec.nullSafe);
   return { layout, correlated };
 }
@@ -424,8 +439,12 @@ class Shared {
   readonly admitted: Selection = { rows: new Uint16Array(BATCH_ROWS), count: 0 };
   /** Mark joins: a filter or residual must see each pair (no count shortcuts). */
   readonly conditioned: boolean;
+  /** Whether any phase reads `rowState` (inner and right joins never do). */
+  readonly trackRowState: boolean;
   readonly markValidity = new Uint32Array(BATCH_ROWS >>> 5);
   readonly probeOut: ColumnStore;
+  readonly probeGatherColumns: readonly number[];
+  readonly unusedProbe: ReadonlySet<number>;
   readonly buildOut: ColumnStore;
   readonly markOut: FlatVector;
   readonly probeNulls: readonly Vector[];
@@ -477,6 +496,7 @@ class Shared {
     this.correlated = checked.correlated;
     this.layout = checked.layout;
     this.conditioned = spec.residual !== null || (spec.filter ?? null) !== null;
+    this.trackRowState = spec.kind !== "inner" && spec.kind !== "right";
     this.charge = new Charge(context.grant);
     if (!this.charge.allocate(SCRATCH_BYTES))
       throw new RangeError("A join's minimum must be admitted before it is built");
@@ -507,9 +527,6 @@ class Shared {
           ids: new Int32Array(1),
         };
       }
-    this.probeOut = new ColumnStore(spec.probeTypes, this.pool, {
-      targetBytes: BATCH_TARGET_BYTES,
-    });
     this.buildOut = new ColumnStore(spec.buildTypes, this.pool, {
       targetBytes: BATCH_TARGET_BYTES,
     });
@@ -525,6 +542,9 @@ class Shared {
     this.buildColumns = spec.buildTypes.map((_, c) => c);
     const reuse = spec.buildTypes.map(() => -1);
     spec.buildKeys.forEach((column, i) => {
+      // Conditioned mark joins evaluate filter/residual on Phase-4 NULL-compatible pairs where
+      // tested keys are not equal; only correlated keys may reuse probe vectors there.
+      if (spec.kind === "mark" && this.conditioned && i >= this.correlated) return;
       const part = this.layout.parts[i];
       if (part === "w1" || part === "w2i" || part === "w4" || part === "raw")
         if ((reuse[column] ?? -1) < 0) reuse[column] = spec.probeKeys[i] ?? -1;
@@ -541,21 +561,53 @@ class Shared {
       this.pool,
       { targetBytes: BATCH_TARGET_BYTES },
     );
+    // Prune unread probe columns that no used build column reuses as its key vector.
+    const neededByBuild = new Set<number>();
+    for (let c = 0; c < this.buildColumns.length; c++) {
+      const p = reuse[c] ?? -1;
+      if (p >= 0 && !this.unused.has(c)) neededByBuild.add(p);
+    }
+    const unusedProbe = new Set<number>();
+    for (const c of spec.unusedProbe ?? []) {
+      if (!neededByBuild.has(c)) unusedProbe.add(c);
+    }
+    this.unusedProbe = unusedProbe;
+    this.probeGatherColumns = spec.probeTypes.map((_, c) => c).filter((c) => !unusedProbe.has(c));
+    this.probeOut = new ColumnStore(
+      this.probeGatherColumns.map((c) => columnOf(spec.probeTypes, c)),
+      this.pool,
+      { targetBytes: BATCH_TARGET_BYTES },
+    );
+  }
+
+  /** Output probe columns for gathered pairs: gathered columns + NULL constants for pruned ones. */
+  matchedProbeColumns(length: number): Vector[] {
+    if (this.unusedProbe.size === 0) return this.probeOut.vectors();
+    const gathered = this.probeOut.vectors();
+    let next = 0;
+    return this.spec.probeTypes.map((_, c) => {
+      if (this.unusedProbe.has(c)) {
+        const nulls = this.probeNulls[c];
+        if (nulls === undefined) throw new RangeError("Unused probe column out of range");
+        return withLength(nulls, length);
+      }
+      return gathered[next++] as Vector;
+    });
   }
 
   /** Output build columns for matched rows: gathered ones, probe key vectors for reused keys,
    * and NULL constants for columns no consumer reads. */
   matchedBuildColumns(probeColumns: readonly Vector[], length: number): Vector[] {
-    const gathered = this.buildPart.vectors();
+    const gathered = this.gatherColumns.length === 0 ? [] : this.buildPart.vectors();
     let next = 0;
     return this.buildColumns.map((c) => {
-      const probe = this.reuse[c] ?? -1;
-      if (probe >= 0) return columnOf(probeColumns, probe);
       if (this.unused.has(c)) {
         const nulls = this.buildNulls[c];
         if (nulls === undefined) throw new RangeError("Unused build column out of range");
         return withLength(nulls, length);
       }
+      const probe = this.reuse[c] ?? -1;
+      if (probe >= 0) return columnOf(probeColumns, probe);
       return gathered[next++] as Vector;
     });
   }
@@ -716,6 +768,7 @@ class Level {
   groupScratch: KeyScratch | null = null;
   tNull: Uint8Array | null = null;
   groupNulls: Int32Array | null = null;
+  hasBuildTestNull = false;
   #extraBytes = 0;
   /** What the table, match flags and mark groups are charged to (see `buildTable`). */
   #tableCharge: ByteCharge;
@@ -1023,6 +1076,14 @@ class Level {
     const floating = shared.layout.types[0]?.kind === "float64";
     // A resident subset of a partitioned build cannot certify the whole float key domain.
     let direct = shared.context.direct !== false && (!floating || this.parts === null);
+    const existenceOnly =
+      ((shared.kind === "semi" || shared.kind === "anti") && shared.spec.residual === null) ||
+      (shared.kind === "mark" && !shared.conditioned);
+    const countOnly =
+      shared.kind === "inner" &&
+      shared.spec.residual === null &&
+      !shared.spec.oldestFirst &&
+      shared.gatherColumns.length === 0;
     for (;;) {
       this.#dropTable();
       this.#tableCharge = charge;
@@ -1034,7 +1095,7 @@ class Level {
         charge,
         shared.scratch,
         slice,
-        { direct },
+        { direct, existenceOnly, countOnly },
       );
       if (table === null) return false;
       this.table = table;
@@ -1042,9 +1103,12 @@ class Level {
       if (shared.kind === "mark") shared.resetKeys();
       shared.profile.table = table.kind;
       if (yield* this.#buildMatchState(slice)) return true;
-      if (table.releaseOptionalCaches() && (yield* this.#buildMatchState(slice))) return true;
-      if (!floating || table.kind !== "direct") return this.#dropTable();
-      // Optional float heads fit on their own. Free them and any match state before trying words.
+      if (table.releaseOptionalCaches()) {
+        this.#dropMatchState();
+        if (yield* this.#buildMatchState(slice)) return true;
+      }
+      if (table.kind !== "direct") return this.#dropTable();
+      // Optional direct table fit on its own but crowded out match state; retry with words.
       direct = false;
     }
   }
@@ -1066,9 +1130,7 @@ class Level {
     return shared.kind !== "mark" || (yield* this.#buildGroups(slice));
   }
 
-  #dropTable(): false {
-    this.table?.close();
-    this.table = null;
+  #dropMatchState(): void {
     this.matched = null;
     this.groups?.close();
     this.groups = null;
@@ -1077,8 +1139,15 @@ class Level {
     this.groupScratch = null;
     this.tNull = null;
     this.groupNulls = null;
+    this.hasBuildTestNull = false;
     if (this.#extraBytes > 0) this.#tableCharge.free(this.#extraBytes);
     this.#extraBytes = 0;
+  }
+
+  #dropTable(): false {
+    this.table?.close();
+    this.table = null;
+    this.#dropMatchState();
     return false;
   }
 
@@ -1086,22 +1155,46 @@ class Level {
   *#buildGroups(slice: Slice): SlicedJob<boolean> {
     const shared = this.shared;
     const rows = this.store.rows;
+    let anyMaybeNull = false;
+    for (let i = shared.correlated; i < shared.spec.buildKeys.length; i++) {
+      if (this.store.hasNulls(shared.spec.buildKeys[i] ?? 0)) {
+        anyMaybeNull = true;
+        break;
+      }
+    }
+    if (
+      !anyMaybeNull &&
+      shared.correlated === 0 &&
+      !shared.conditioned &&
+      shared.layout.types[0]?.kind !== "float64"
+    ) {
+      this.hasBuildTestNull = false;
+      return true;
+    }
     const bytes = rows * 5;
     if (!this.#tableCharge.allocate(bytes)) return false;
     this.#extraBytes += bytes;
     this.tNull = new Uint8Array(rows);
     this.groupNulls = new Int32Array(rows).fill(-1);
-    const tMask = ~((1 << shared.correlated) - 1);
-    for (let k = 0; k < this.store.chunkCount; k++) {
-      const keys = chunkKeys(this.store, shared.spec.buildKeys, k);
-      const count = this.store.chunk(0, k).length;
-      // Only the null masks are needed here: no hashing or encoding of the keys.
-      keyNulls(keys, null, 0, count, shared.scratch.nulls);
-      const base = k * this.store.chunkRows;
-      for (let i = 0; i < count; i++)
-        if (((shared.scratch.nulls[i] ?? 0) & tMask) !== 0) this.tNull[base + i] = 1;
-      if (slice.due()) yield;
+    let anyTNull = false;
+    if (anyMaybeNull) {
+      const tMask = ~((1 << shared.correlated) - 1);
+      for (let k = 0; k < this.store.chunkCount; k++) {
+        const keys = chunkKeys(this.store, shared.spec.buildKeys, k);
+        const count = this.store.chunk(0, k).length;
+        // Only the null masks are needed here: no hashing or encoding of the keys.
+        keyNulls(keys, null, 0, count, shared.scratch.nulls);
+        const base = k * this.store.chunkRows;
+        for (let i = 0; i < count; i++) {
+          if (((shared.scratch.nulls[i] ?? 0) & tMask) !== 0) {
+            this.tNull[base + i] = 1;
+            anyTNull = true;
+          }
+        }
+        if (slice.due()) yield;
+      }
     }
+    this.hasBuildTestNull = anyTNull;
     if (shared.correlated === 0) return true;
     const cLayout = new KeyLayout(
       shared.layout.types.slice(0, shared.correlated),
@@ -1265,6 +1358,7 @@ class Prober {
   /** A resumable key job of the current phase (hashing, then lookups). */
   #job: SlicedJob<number> | null = null;
   #routeHashed = false;
+  #identity = false;
   /**
    * The current batch's dictionary entries, hashed and looked up once each (charged for the
    * dictionary's size, released when the next batch starts or the join ends).
@@ -1306,6 +1400,7 @@ class Prober {
   start(batch: Batch, level: Level, chunk: ChunkState | null): void {
     this.release();
     this.#routeHashed = false;
+    this.#identity = false;
     this.batch = batch;
     this.level = level;
     this.chunk = chunk;
@@ -1317,7 +1412,7 @@ class Prober {
     this.#candidate = 0;
     this.#candidateCursor = 0;
     this.shared.resident.count = 0;
-    this.shared.rowState.fill(0, 0, batch.length);
+    if (this.shared.trackRowState) this.shared.rowState.fill(0, 0, batch.length);
   }
 
   /** Runs the batch until it is done, blocked downstream, or waiting (a Promise). */
@@ -1382,11 +1477,16 @@ class Prober {
     const active = selection === null ? batch.length : selection.count;
     this.#phase = 1;
     if (parts === null || parts.resident.every((resident) => resident)) {
-      if (selection === null) for (let i = 0; i < active; i++) resident.rows[i] = i;
-      else resident.rows.set(selection.rows.subarray(0, active));
+      if (selection === null) {
+        this.#identity = true;
+      } else {
+        this.#identity = false;
+        resident.rows.set(selection.rows.subarray(0, active));
+      }
       resident.count = active;
       return DONE;
     }
+    this.#identity = false;
     const keys = shared.spec.probeKeys.map((c) => columnOf(batch.columns, c));
     const ids = selection?.rows ?? null;
     if (!this.#routeHashed) {
@@ -1464,21 +1564,34 @@ class Prober {
     const resident = shared.resident;
     const table = level.table;
     const count = resident.count;
+    const identity = this.#identity;
+    const rows = identity ? null : resident.rows;
+    let direct = -1;
+    let key0: Vector | null = null;
     if (count > 0) {
       const keys = shared.spec.probeKeys.map((c) => columnOf(batch.columns, c));
-      const direct =
-        table !== null && shared.kind !== "mark" && keys.length === 1
-          ? table.lookupVector(columnOf(keys, 0), resident.rows, count, shared.heads)
+      key0 = keys.length === 1 ? columnOf(keys, 0) : null;
+      const markDirect =
+        shared.kind === "mark" &&
+        shared.correlated === 0 &&
+        !shared.conditioned &&
+        key0 !== null &&
+        !level.hasBuildTestNull &&
+        shared.layout.nullSafeMask === 0;
+      direct =
+        table !== null && (shared.kind !== "mark" || markDirect) && key0 !== null
+          ? table.lookupVector(key0, rows, count, shared.heads, false)
           : -1;
       if (direct < 0 && shared.layout.family !== "words") {
+        const probeIds = identity ? IDENTITY_ROWS : resident.rows;
         // Fast path: flat raw keys extract and probe synchronously without generator allocation,
         // handing off to `#lookupJob` only on a long key (> LONG_KEY_BYTES) or a due slice yield.
         if (this.#job === null && shared.layout.family === "raw") {
-          const key0 = columnOf(keys, 0);
-          if (key0.form === "flat") {
+          const rawKey = key0 ?? columnOf(keys, 0);
+          if (rawKey.form === "flat") {
             const ext = extractRawKeysSync(
-              key0,
-              resident.rows,
+              rawKey,
+              rows,
               0,
               count,
               shared.scratch,
@@ -1513,8 +1626,8 @@ class Prober {
               }
             } else {
               this.#job = this.#lookupRawFlatJob(
-                key0,
-                resident.rows,
+                rawKey,
+                rows,
                 count,
                 table,
                 ext < 0 ? -ext - 1 : ext,
@@ -1525,7 +1638,7 @@ class Prober {
               this.#job = null;
             }
           } else {
-            this.#job = this.#lookupJob(keys, resident.rows, count, table);
+            this.#job = this.#lookupJob(keys, probeIds, count, table);
             const step = this.#job.next();
             if (step.done !== true) return step.value ?? this.#yieldStep();
             this.#job = null;
@@ -1534,7 +1647,7 @@ class Prober {
         } else {
           // Bytes keys: hashing, then lookups with resumable comparisons (review B7-p2c-2);
           // this phase resumes here after each yield.
-          this.#job ??= this.#lookupJob(keys, resident.rows, count, table);
+          this.#job ??= this.#lookupJob(keys, probeIds, count, table);
           const step = this.#job.next();
           if (step.done !== true) return step.value ?? this.#yieldStep();
           this.#job = null;
@@ -1542,21 +1655,64 @@ class Prober {
         }
       } else if (direct < 0) {
         const hashed = table?.hashed ?? false;
-        if (extractKeys(keys, resident.rows, 0, count, shared.scratch, hashed) < count)
+        if (extractKeys(keys, rows, 0, count, shared.scratch, hashed) < count)
           return shared.need(2 * shared.scratch.requiredBytes);
         if (table === null) shared.heads.fill(0, 0, count);
         else table.lookup(shared.scratch, count, shared.heads);
       }
     }
+    const unmatchable = shared.scratch.unmatchable;
     shared.resetKeys();
     shared.profile.probeRows += count;
     const kind = shared.kind;
     const residual = shared.spec.residual;
     if (kind === "mark") {
       if (!shared.conditioned) {
-        for (let k = 0; k < count; k++)
-          if ((shared.heads[k] ?? 0) !== 0) shared.rowState[resident.rows[k] ?? 0] = TRUE_CLASS;
-        this.#phase = 4;
+        const heads = shared.heads;
+        const state = shared.rowState;
+        if (identity) {
+          for (let k = 0; k < count; k++) if ((heads[k] ?? 0) !== 0) state[k] = TRUE_CLASS;
+        } else {
+          for (let k = 0; k < count; k++)
+            if ((heads[k] ?? 0) !== 0) state[resident.rows[k] ?? 0] = TRUE_CLASS;
+        }
+        if (direct >= 0 && key0 !== null) {
+          // Single tested key, no build test nulls, nullSafeMask === 0: only NULL probe keys can
+          // become NULL_CLASS (and only when the build side is non-empty).
+          const validity = key0.form === "flat" ? key0.validity : null;
+          if (validity !== null && level.store.rows > 0) {
+            if (identity) {
+              for (let k = 0; k < count; k++)
+                if (((validity[k >>> 5] ?? 0) & (1 << (k & 31))) === 0) state[k] = NULL_CLASS;
+            } else {
+              for (let k = 0; k < count; k++) {
+                const row = resident.rows[k] ?? 0;
+                if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) state[row] = NULL_CLASS;
+              }
+            }
+          }
+          this.#phase = 5;
+        } else if (count === 0 || (!level.hasBuildTestNull && unmatchable === 0)) {
+          this.#phase = 5;
+        } else if (
+          !level.hasBuildTestNull &&
+          shared.correlated === 0 &&
+          shared.spec.probeKeys.length === 1 &&
+          shared.layout.nullSafeMask === 0
+        ) {
+          if (level.store.rows > 0) {
+            const nulls = shared.scratch.nulls;
+            if (identity) {
+              for (let k = 0; k < count; k++) if ((nulls[k] ?? 0) !== 0) state[k] = NULL_CLASS;
+            } else {
+              for (let k = 0; k < count; k++)
+                if ((nulls[k] ?? 0) !== 0) state[resident.rows[k] ?? 0] = NULL_CLASS;
+            }
+          }
+          this.#phase = 5;
+        } else {
+          this.#phase = 4;
+        }
       } else this.#phase = 3;
       return DONE;
     }
@@ -1568,7 +1724,7 @@ class Prober {
   /** Resumable flat raw-key extraction + lookup after synchronous progress stopped early. */
   *#lookupRawFlatJob(
     key: Vector,
-    rows: Uint16Array,
+    rows: Uint16Array | null,
     count: number,
     table: JoinTable | null,
     startAt: number,
@@ -1640,46 +1796,98 @@ class Prober {
     const out = shared.out;
     const heads = shared.heads;
     const chunk = this.chunk;
+    const identity = this.#identity;
+    const count = resident.count;
     this.#phase = 9;
     out.count = 0;
     if (kind === "semi" || kind === "anti") {
-      for (let k = 0; k < resident.count; k++) {
-        const row = resident.rows[k] ?? 0;
-        const hit = (heads[k] ?? 0) !== 0;
-        if (chunk !== null) {
+      const wantSemi = kind === "semi";
+      if (chunk === null) {
+        if (identity) {
+          for (let k = 0; k < count; k++)
+            if (((heads[k] ?? 0) !== 0) === wantSemi) out.rows[out.count++] = k;
+        } else {
+          for (let k = 0; k < count; k++) {
+            const row = resident.rows[k] ?? 0;
+            if (((heads[k] ?? 0) !== 0) === wantSemi) out.rows[out.count++] = row;
+          }
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const row = identity ? k : (resident.rows[k] ?? 0);
+          const hit = (heads[k] ?? 0) !== 0;
           const ordinal = chunk.base + row;
-          if (hit && kind === "semi" && !getBit(chunk.matched, ordinal))
-            out.rows[out.count++] = row;
+          if (hit && wantSemi && !getBit(chunk.matched, ordinal)) out.rows[out.count++] = row;
           if (hit) setBit(chunk.matched, ordinal);
-        } else if (hit === (kind === "semi")) out.rows[out.count++] = row;
+        }
+        if (!wantSemi) return DONE;
       }
-      if (chunk !== null && kind === "anti") return DONE;
       return shared.emit({ length: batch.length, columns: batch.columns, selection: out });
     }
     // inner, left, right, full with unique build keys.
-    const aligned = shared.aligned;
-    aligned.fill(-1, 0, batch.length);
     const outer = (kind === "left" || kind === "full") && chunk === null;
+    const columns = outer ? shared.buildColumns : shared.gatherColumns;
     const matched = level.matched;
-    for (let k = 0; k < resident.count; k++) {
-      const row = resident.rows[k] ?? 0;
-      const head = heads[k] ?? 0;
-      if (head !== 0) {
-        aligned[row] = head - 1;
-        if (matched !== null) matched[head - 1] = 1;
-        if (chunk !== null) setBit(chunk.matched, chunk.base + row);
-        out.rows[out.count++] = row;
-      } else if (outer) out.rows[out.count++] = row;
+    const aligned = shared.aligned;
+    if (columns.length === 0 && matched === null && chunk === null) {
+      if (identity) {
+        if (outer) {
+          for (let k = 0; k < count; k++) out.rows[out.count++] = k;
+        } else {
+          for (let k = 0; k < count; k++) if ((heads[k] ?? 0) !== 0) out.rows[out.count++] = k;
+        }
+      } else if (outer) {
+        for (let k = 0; k < count; k++) out.rows[out.count++] = resident.rows[k] ?? 0;
+      } else {
+        for (let k = 0; k < count; k++)
+          if ((heads[k] ?? 0) !== 0) out.rows[out.count++] = resident.rows[k] ?? 0;
+      }
+      return shared.emit({
+        length: batch.length,
+        columns: [...batch.columns, ...shared.matchedBuildColumns(batch.columns, batch.length)],
+        selection: out,
+      });
+    }
+    aligned.fill(-1, 0, batch.length);
+    if (identity && matched === null && chunk === null) {
+      if (outer) {
+        for (let k = 0; k < count; k++) {
+          const head = heads[k] ?? 0;
+          if (head !== 0) aligned[k] = head - 1;
+          out.rows[out.count++] = k;
+        }
+      } else {
+        for (let k = 0; k < count; k++) {
+          const head = heads[k] ?? 0;
+          if (head !== 0) {
+            aligned[k] = head - 1;
+            out.rows[out.count++] = k;
+          }
+        }
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const row = identity ? k : (resident.rows[k] ?? 0);
+        const head = heads[k] ?? 0;
+        if (head !== 0) {
+          aligned[row] = head - 1;
+          if (matched !== null) matched[head - 1] = 1;
+          if (chunk !== null) setBit(chunk.matched, chunk.base + row);
+          out.rows[out.count++] = row;
+        } else if (outer) out.rows[out.count++] = row;
+      }
     }
     // Matched-only outputs reuse probe key vectors; outer ones need nulls, so gather everything.
     const store = outer ? shared.buildOut : shared.buildPart;
     shared.reset(store);
-    const columns = outer ? shared.buildColumns : shared.gatherColumns;
     const gathered = store.appendFrom(level.store, columns, aligned, 0, batch.length);
     if (gathered < batch.length) {
       // Too many build bytes for one aligned batch: emit as pairs instead.
       shared.reset(store);
-      for (let k = 0; k < resident.count; k++) shared.rowState[resident.rows[k] ?? 0] = 0;
+      if (shared.trackRowState) {
+        if (identity) shared.rowState.fill(0, 0, count);
+        else for (let k = 0; k < count; k++) shared.rowState[resident.rows[k] ?? 0] = 0;
+      }
       this.#phase = 3;
       return DONE;
     }
@@ -1699,26 +1907,116 @@ class Prober {
   #emitPairs(batch: Batch, level: Level): Step {
     const shared = this.shared;
     const resident = shared.resident;
+    const count = resident.count;
     const heads = shared.heads;
     const next = level.table?.next ?? null;
     const pairProbe = shared.pairProbe;
     const pairBuild = shared.pairBuild;
+    const identity = this.#identity;
+    const resRows = resident.rows;
     let n = this.#carry;
-    while (n < BATCH_ROWS && this.#pk < resident.count) {
-      if (this.#chain === 0) {
-        const head = heads[this.#pk] ?? 0;
-        if (head === 0) {
-          this.#pk++;
-          continue;
+    let pk = this.#pk;
+    let chain = this.#chain;
+    if (level.table?.multiplicity === true) {
+      if (identity) {
+        while (n < BATCH_ROWS && pk < count) {
+          if (chain === 0) {
+            const reps = heads[pk] ?? 0;
+            if (reps === 0) {
+              pk++;
+              continue;
+            }
+            chain = reps;
+          }
+          const take = Math.min(chain, BATCH_ROWS - n);
+          const end = n + take;
+          while (n < end) pairProbe[n++] = pk;
+          chain -= take;
+          if (chain === 0) pk++;
         }
-        this.#chain = head;
+      } else {
+        while (n < BATCH_ROWS && pk < count) {
+          if (chain === 0) {
+            const reps = heads[pk] ?? 0;
+            if (reps === 0) {
+              pk++;
+              continue;
+            }
+            chain = reps;
+          }
+          const probeRow = resRows[pk] ?? 0;
+          const take = Math.min(chain, BATCH_ROWS - n);
+          const end = n + take;
+          while (n < end) pairProbe[n++] = probeRow;
+          chain -= take;
+          if (chain === 0) pk++;
+        }
       }
-      pairProbe[n] = resident.rows[this.#pk] ?? 0;
-      pairBuild[n] = this.#chain - 1;
-      n++;
-      this.#chain = next === null ? 0 : (next[this.#chain - 1] ?? 0);
-      if (this.#chain === 0) this.#pk++;
+    } else if (next === null) {
+      if (identity) {
+        while (n < BATCH_ROWS && pk < count) {
+          const head = heads[pk] ?? 0;
+          if (head !== 0) {
+            pairProbe[n] = pk;
+            pairBuild[n] = head - 1;
+            n++;
+          }
+          pk++;
+        }
+      } else {
+        while (n < BATCH_ROWS && pk < count) {
+          const head = heads[pk] ?? 0;
+          if (head !== 0) {
+            pairProbe[n] = resRows[pk] ?? 0;
+            pairBuild[n] = head - 1;
+            n++;
+          }
+          pk++;
+        }
+      }
+      chain = 0;
+    } else if (identity) {
+      while (n < BATCH_ROWS && pk < count) {
+        if (chain === 0) {
+          const head = heads[pk] ?? 0;
+          if (head === 0) {
+            pk++;
+            continue;
+          }
+          chain = head;
+        }
+        while (chain !== 0 && n < BATCH_ROWS) {
+          const bRow = chain - 1;
+          pairProbe[n] = pk;
+          pairBuild[n] = bRow;
+          n++;
+          chain = next[bRow] ?? 0;
+        }
+        if (chain === 0) pk++;
+      }
+    } else {
+      while (n < BATCH_ROWS && pk < count) {
+        if (chain === 0) {
+          const head = heads[pk] ?? 0;
+          if (head === 0) {
+            pk++;
+            continue;
+          }
+          chain = head;
+        }
+        const probeRow = resRows[pk] ?? 0;
+        while (chain !== 0 && n < BATCH_ROWS) {
+          const bRow = chain - 1;
+          pairProbe[n] = probeRow;
+          pairBuild[n] = bRow;
+          n++;
+          chain = next[bRow] ?? 0;
+        }
+        if (chain === 0) pk++;
+      }
     }
+    this.#pk = pk;
+    this.#chain = chain;
     if (n === 0) {
       this.#phase = shared.kind === "mark" ? 4 : 5;
       return DONE;
@@ -1740,24 +2038,42 @@ class Prober {
     // One physical probe row already has the required dense layout; keep its page borrowed
     // through emission instead of holding a second copy of an oversized value.
     const borrowProbe = n === 1 && batch.length === 1 && shared.pairProbe[0] === 0;
-    let taken = borrowProbe ? 1 : probeOut.append(batch.columns, shared.pairProbe, 0, n);
-    const borrowBuild = taken === 1 && level.store.rows === 1 && shared.pairBuild[0] === 0;
+    const probeSource =
+      shared.unusedProbe.size === 0
+        ? batch.columns
+        : shared.probeGatherColumns.map((c) => columnOf(batch.columns, c));
+    let taken = borrowProbe
+      ? 1
+      : probeSource.length === 0
+        ? n
+        : probeOut.append(probeSource, shared.pairProbe, 0, n);
+    const borrowBuild =
+      shared.gatherColumns.length > 0 &&
+      taken === 1 &&
+      level.store.rows === 1 &&
+      shared.pairBuild[0] === 0;
     const built = borrowBuild
       ? 1
-      : buildOut.appendFrom(level.store, shared.gatherColumns, shared.pairBuild, 0, taken);
+      : shared.gatherColumns.length === 0
+        ? taken
+        : buildOut.appendFrom(level.store, shared.gatherColumns, shared.pairBuild, 0, taken);
     if (built < taken) {
-      probeOut.truncate(built);
+      if (probeSource.length > 0) probeOut.truncate(built);
       taken = built;
     }
     if (taken === 0) {
       // One output pair is one bounded step: room for exactly that row on both sides.
       this.#carry = n;
       return shared.need(
-        (borrowProbe ? 0 : probeOut.appendNeed(batch.columns, shared.pairProbe[0] ?? 0)) +
-          buildOut.appendFromNeed(level.store, shared.gatherColumns, shared.pairBuild[0] ?? 0),
+        (borrowProbe || probeSource.length === 0
+          ? 0
+          : probeOut.appendNeed(probeSource, shared.pairProbe[0] ?? 0)) +
+          (shared.gatherColumns.length === 0
+            ? 0
+            : buildOut.appendFromNeed(level.store, shared.gatherColumns, shared.pairBuild[0] ?? 0)),
       );
     }
-    const probeColumns = borrowProbe ? batch.columns : probeOut.vectors();
+    const probeColumns = borrowProbe ? batch.columns : shared.matchedProbeColumns(taken);
     const pairs: Batch = {
       length: taken,
       columns: [
@@ -1777,11 +2093,15 @@ class Prober {
     const count = passing === null ? taken : passing.count;
     const matched = level.matched;
     const state = shared.rowState;
-    for (let i = 0; i < count; i++) {
-      const pair = passing === null ? i : (passing.rows[i] ?? 0);
-      if (matched !== null) matched[shared.pairBuild[pair] ?? 0] = 1;
-      const row = shared.pairProbe[pair] ?? 0;
-      if ((state[row] ?? 0) < cls) state[row] = cls;
+    if (matched !== null || shared.trackRowState) {
+      for (let i = 0; i < count; i++) {
+        const pair = passing === null ? i : (passing.rows[i] ?? 0);
+        if (matched !== null) matched[shared.pairBuild[pair] ?? 0] = 1;
+        if (shared.trackRowState) {
+          const row = shared.pairProbe[pair] ?? 0;
+          if ((state[row] ?? 0) < cls) state[row] = cls;
+        }
+      }
     }
     if (kind === "mark" && residual !== null) {
       // A NULL residual makes the pair's condition NULL, whether its keys were equal (`cls`
@@ -1843,7 +2163,7 @@ class Prober {
           .map((c) => columnOf(batch.columns, c));
         const done = yield* extractKeysJob(
           keys,
-          resident.rows,
+          this.#identity ? IDENTITY_ROWS : resident.rows,
           0,
           resident.count,
           level.groupScratch,
@@ -1873,7 +2193,7 @@ class Prober {
     let n = this.#carry;
     while (this.#candidate < resident.count && n < BATCH_ROWS) {
       const k = this.#candidate;
-      const row = resident.rows[k] ?? 0;
+      const row = this.#identity ? k : (resident.rows[k] ?? 0);
       const probeNulls = shared.scratch.nulls[k] ?? 0;
       const groupHead = groupHeads[k] ?? 0;
       if (work.spend(CANDIDATE_WORK, slice)) yield;
@@ -1933,13 +2253,15 @@ class Prober {
     const state = shared.rowState;
     const out = shared.out;
     const chunk = this.chunk;
+    const identity = this.#identity;
+    const count = resident.count;
     this.#phase = 9;
     out.count = 0;
     if (kind === "inner" || kind === "right") return DONE;
     if (chunk !== null) {
       // Chunk mode folds state; semi emits first matches, the final replay emits the rest.
-      for (let k = 0; k < resident.count; k++) {
-        const row = resident.rows[k] ?? 0;
+      for (let k = 0; k < count; k++) {
+        const row = identity ? k : (resident.rows[k] ?? 0);
         const ordinal = chunk.base + row;
         if (state[row] === TRUE_CLASS) {
           if (kind === "semi" && !getBit(chunk.matched, ordinal)) out.rows[out.count++] = row;
@@ -1953,7 +2275,27 @@ class Prober {
       const mark = shared.markOut;
       const values = (mark.data as { values: Uint8Array }).values;
       let validity: Uint32Array | null = null;
-      for (let k = 0; k < resident.count; k++) {
+      if (identity) {
+        for (let k = 0; k < count; k++) {
+          const s = state[k] ?? 0;
+          values[k] = s === TRUE_CLASS ? 1 : 0;
+          if (s === NULL_CLASS) {
+            if (validity === null) {
+              validity = shared.markValidity;
+              validity.fill(0xffff_ffff);
+            }
+            validity[k >>> 5] = (validity[k >>> 5] ?? 0) & ~(1 << (k & 31));
+          }
+        }
+        mark.length = batch.length;
+        mark.validity = validity;
+        return shared.emit({
+          length: batch.length,
+          columns: [...batch.columns, mark],
+          selection: null,
+        });
+      }
+      for (let k = 0; k < count; k++) {
         const row = resident.rows[k] ?? 0;
         const s = state[row] ?? 0;
         values[row] = s === TRUE_CLASS ? 1 : 0;
@@ -1975,8 +2317,8 @@ class Prober {
       });
     }
     const wantMatched = kind === "semi";
-    for (let k = 0; k < resident.count; k++) {
-      const row = resident.rows[k] ?? 0;
+    for (let k = 0; k < count; k++) {
+      const row = identity ? k : (resident.rows[k] ?? 0);
       if ((state[row] === TRUE_CLASS) === wantMatched) out.rows[out.count++] = row;
     }
     if (kind === "semi" || kind === "anti")
@@ -1991,6 +2333,9 @@ class Prober {
     });
   }
 }
+
+/** Shared read-only identity row index vector (`0 .. BATCH_ROWS - 1`) for unpartitioned dense probes. */
+const IDENTITY_ROWS = Uint16Array.from({ length: BATCH_ROWS }, (_, i) => i);
 
 /** Item `c` of a column list; a missing one is a planning bug. */
 function columnOf<T>(columns: readonly T[], c: number): T {
