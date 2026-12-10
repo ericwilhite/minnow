@@ -22,7 +22,6 @@ it("warns only for a WebKit job cancelled before any runner took it", () => {
     unassigned: ["Real browser (webkit 1/3)", "Real browser (webkit owner and site)"],
     failed: [],
     unassignedParts: ["1/3"],
-    webkitPassed: true,
   });
 });
 

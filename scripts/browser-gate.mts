@@ -54,22 +54,27 @@ if (verdict.failed.length > 0) {
   process.exit(1);
 }
 
-// On main, Safari coverage may skip a run for capacity but not lapse for a day.
-if (process.env.GITHUB_REF === "refs/heads/main" && !verdict.webkitPassed) {
-  const now = Date.now();
-  const since = new Date(now - 24 * 3600_000);
-  // A job that completed in the window can belong to a run created well before it (queueing,
-  // reruns), so look at runs created in the last three days and judge each job's completion time.
-  const created = new Date(now - 72 * 3600_000).toISOString().slice(0, 19) + "Z";
-  const runs = api<{ workflow_runs: Array<{ id: number; event: string }> }>(
-    `repos/${repo}/actions/workflows/ci.yml/runs?branch=main&created=>=${created}&per_page=100`,
-  )
+// On main, Safari coverage may skip a run for capacity but not lapse for a day. Every pass,
+// this run's included, counts by when its job completed: a rerun carries old successes forward.
+const since = new Date(Date.now() - 24 * 3600_000);
+if (process.env.GITHUB_REF === "refs/heads/main" && !webkitPassedSince(jobs, since)) {
+  // GitHub reruns a run up to 30 days after it was created, so a job that passed in the window can
+  // belong to a run that old; a run's updated_at moves when any attempt ends, so only runs updated
+  // in the window are read job by job.
+  const created = new Date(Date.now() - 31 * 24 * 3600_000).toISOString().slice(0, 19) + "Z";
+  const runs = api<{
+    workflow_runs: Array<{ id: number; event: string; updated_at: string }>;
+  }>(`repos/${repo}/actions/workflows/ci.yml/runs?branch=main&created=>=${created}&per_page=100`)
     .flatMap((page) => page.workflow_runs)
-    .filter((run) => run.event === "push" || run.event === "workflow_dispatch");
+    .filter(
+      (run) =>
+        (run.event === "push" || run.event === "workflow_dispatch") &&
+        Date.parse(run.updated_at) >= since.getTime(),
+    );
   const found = runs.find((run) => webkitPassedSince(jobsOf(String(run.id), "all"), since));
   if (found === undefined) {
     console.error(
-      `::error::No WebKit job has passed on main in the last 24 hours (${String(runs.length)} main runs checked).`,
+      `::error::No WebKit job has passed on main in the last 24 hours (${String(runs.length)} main runs updated in that window checked).`,
     );
     process.exit(1);
   }

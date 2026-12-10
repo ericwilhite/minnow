@@ -37,8 +37,6 @@ export interface Verdict {
   readonly failed: readonly string[];
   /** The library parts (`1/3`) among the unassigned, whose completeness cannot be checked. */
   readonly unassignedParts: readonly string[];
-  /** Whether a WebKit job passed in this run. */
-  readonly webkitPassed: boolean;
 }
 
 export function judge(jobs: readonly Job[]): Verdict {
@@ -52,7 +50,6 @@ export function judge(jobs: readonly Job[]): Verdict {
     unassigned: unassigned.map((job) => job.name),
     failed,
     unassignedParts: unassigned.flatMap((job) => /(\d+\/\d+)\)$/u.exec(job.name)?.[1] ?? []),
-    webkitPassed: browsers.some((job) => WEBKIT.test(job.name) && job.conclusion === "success"),
   };
 }
 
