@@ -9,6 +9,7 @@ import { createReach, WRITE_RANGE_SKIP_REACH } from "../../testing/reach.js";
 import type { Snapshot } from "../access/snapshot.js";
 import { KeyBatch, encodeKeyBatch } from "../keys/key-encoding.js";
 import { SnapshotReleasedError } from "../access/snapshot.js";
+import { IndexCorruptionError } from "../access/key-index.js";
 import {
   Harness,
   autocommit,
@@ -410,6 +411,17 @@ it("skips fixed-width primary keys by directory lengths without reading skipped 
       await p.quiesce();
       const pin = p.pin();
       const index = pin.index(t, need(need(p.catalog.table(t)).primaryKey));
+      const runs =
+        pin.internalTable(t).tableView.runs.get(need(need(p.catalog.table(t)).primaryKey)) ?? [];
+      expect(runs.length).toBe(1);
+      const entries = need(runs[0]).entries;
+      // Distinct run data blocks among the space requests (directories lie past their offset).
+      const dataBlocks = (refs: ReadonlyArray<{ extent: unknown; offset: number }>) =>
+        new Set(
+          refs
+            .filter((r) => r.extent === entries.extent && r.offset < entries.offset)
+            .map((r) => r.offset),
+        ).size;
       try {
         for (const direction of ["asc", "desc"] as const) {
           // The oracle is the ordinary visibility merge, which never skips.
@@ -433,18 +445,23 @@ it("skips fixed-width primary keys by directory lengths without reading skipped 
             [0, 3998, 1],
           ]) {
             const pages = vi.spyOn(RunRangeInput.prototype, "skipPages");
-            const advance = vi.spyOn(RunRangeInput.prototype, "advance");
+            const peek = vi.spyOn(h.space, "peek"),
+              read = vi.spyOn(h.space, "read");
             const cursor = index.range(ALL, direction);
             try {
               let at = 0;
               for (const n of offsets) {
-                const before = advance.mock.calls.length;
+                peek.mockClear();
+                read.mockClear();
                 expect(await cursor.skip(n)).toBe(Math.min(n, rows - at));
                 at = Math.min(rows, at + n);
-                // A directory skip reads at most the block it lands in.
+                // A directory skip loads at most the data block it lands in.
                 if (shape.fixed)
                   expect(
-                    advance.mock.calls.length - before,
+                    dataBlocks([
+                      ...peek.mock.calls.map((c) => c[0]),
+                      ...read.mock.calls.flatMap((c) => c[0]),
+                    ]),
                     `${shape.name} ${direction} ${String(offsets)}`,
                   ).toBeLessThanOrEqual(1);
               }
@@ -457,7 +474,8 @@ it("skips fixed-width primary keys by directory lengths without reading skipped 
             } finally {
               cursor.close();
               pages.mockRestore();
-              advance.mockRestore();
+              peek.mockRestore();
+              read.mockRestore();
             }
           }
         }
@@ -470,6 +488,98 @@ it("skips fixed-width primary keys by directory lengths without reading skipped 
     expect(h.governor.usedBytes).toBe(0);
   }
 });
+
+for (const seed of seedsFor("next-write-range-skip-read-own", [0xb704]))
+  it(`reports an unchecked duplicate key on a current-write-prefix view (seed ${String(seed)})`, async () => {
+    // Statement.end checks uniqueness, so readOwn() can see a staged run with two live rows
+    // for one key. The unique-index contract is to raise on the second, never to skip it.
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 0, max: 998 }),
+        fc.integer({ min: 0, max: 1100 }),
+        fc.constantFrom("asc" as const, "desc" as const),
+        fc.boolean(),
+        async (dup, offset, direction, secondary) => {
+          reach.beginHistory();
+          const h = new Harness("strict", "memory", 1000),
+            p = await h.open();
+          let t = 0;
+          try {
+            await autocommit(p, async (s) => {
+              t =
+                (
+                  await s.changeCatalog({
+                    kind: "createTable",
+                    table: tableInput("t", [column("id", BIG, false), column("u", BIG, false)], {
+                      unique: [{ name: "t_u", columns: [1] }],
+                    }),
+                  })
+                ).id ?? 0;
+            });
+            // Key dup + 1 is replaced by dup, in the primary key or in the unique column.
+            const keys = Array.from({ length: 1000 }, (_, i) => (i === dup + 1 ? dup : i));
+            const ids = secondary ? keys.map((_, i) => i) : keys;
+            const tx = await p.begin();
+            try {
+              const s = tx.statement({ rules });
+              await s.table(t).insert(batch(ints(ids, BIG), ints(keys, BIG)), null);
+              // Two more admissions stage the frozen first memtable.
+              for (const k of [2000, 2001])
+                await s.table(t).insert(batch(ints([k], BIG), ints([k], BIG)), null);
+              const view = s.readOwn();
+              expect(view.internalTable(t).tableView.memtables.some((m) => m.staged !== null)).toBe(
+                true,
+              );
+              const def = need(p.catalog.table(t));
+              const indexId = secondary
+                ? need(def.indexes.find((i) => i.unique && i.id !== def.primaryKey)).id
+                : need(def.primaryKey);
+              // The ordinary merge raises on reaching the second copy: its position in order.
+              const second = direction === "asc" ? dup + 1 : 1001 - dup;
+              const cursor = view.index(t, indexId).range(ALL, direction);
+              let delivered = 0,
+                error: unknown = null;
+              try {
+                const first = Math.floor(offset / 2);
+                await cursor.skip(first);
+                await cursor.skip(offset - first);
+                const out = new Float64Array(1);
+                while ((await cursor.next(out)) > 0) delivered++;
+              } catch (e) {
+                error = e;
+              } finally {
+                cursor.close();
+              }
+              expect(error).toBeInstanceOf(IndexCorruptionError);
+              expect(delivered).toBe(Math.max(0, second - offset));
+              reach.reach(
+                secondary ? "read own duplicate secondary" : "read own duplicate primary",
+              );
+              reach.reach(
+                offset > second
+                  ? "read own duplicate skipped over"
+                  : "read own duplicate reached by next",
+              );
+            } finally {
+              tx.rollback();
+            }
+          } finally {
+            await h.close();
+          }
+          expect(h.governor.usedBytes).toBe(0);
+        },
+      ),
+      {
+        seed,
+        numRuns: 16,
+        examples: [
+          [300, 301, "asc", false],
+          [300, 701, "desc", false],
+          [300, 301, "asc", true],
+        ],
+      },
+    );
+  }, 120_000);
 
 it("counts a partly visible staged run entry by entry", async () => {
   // Rolling back to a savepoint truncates a staged memtable's marks but not its stored run, so

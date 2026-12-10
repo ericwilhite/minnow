@@ -10,7 +10,7 @@ import { taskClock, yieldTask } from "../exec/pipeline.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { RunRef } from "../format/manifest.js";
 import { HolderChainInvariantError, type Grant } from "../memory/governor.js";
-import { MAX_LSN } from "../access/snapshot.js";
+import { MAX_LSN, MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
 import { MinimumBudget } from "../memory/working-set.js";
 import type { PlannedRange } from "./range-plan.js";
 import type { ByteBudget } from "../access/space.js";
@@ -383,6 +383,11 @@ export class StreamingRangeCursor implements IndexCursor {
   }
   /** Skip-only work is outside next's hot visibility loop. -1 means ordinary resolution. */
   *#skipAhead(limit: number): Generator<Promise<unknown>, number, unknown> {
+    // A current-write-prefix view (Statement.readOwn, checks) sees the statement's own puts
+    // before Statement.end checks uniqueness, so a staged run may hold a duplicate key. Only
+    // the ordinary merge reports it; counts would step over it.
+    if (this.index.def.unique && this.index.table.snapshot.bound >= PENDING_BASE + MAX_STATEMENTS)
+      return -1;
     const head = need(this.#heap[0]);
     if (!(head instanceof RunRangeInput) || !head.pure || !this.#disjoint(head)) return -1;
     if (head.pending) {
