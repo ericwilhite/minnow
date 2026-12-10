@@ -8373,6 +8373,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }
     }
     this.#foldWaitingSince = null;
+    // A fold is optional work: it starts only when the governor can fund its flush now (the
+    // largest memtable it would write, plus what a flush charges beyond its own), so a refusal
+    // cannot fail the write path for work nobody asked for. Otherwise it tries again later.
+    let largest = 0;
+    for (const state of this.#tables.values())
+      largest = Math.max(largest, this.#foldable(state)?.bytes ?? 0);
+    const need = largest + (this.#flushMetadataBytes?.() ?? 0);
+    if (!(this.#credits.governor.canAdmitNow?.(need, false) ?? true)) {
+      this.#armIdleFold();
+      return;
+    }
     this.#spillIdleMemtables(true);
   }
 
