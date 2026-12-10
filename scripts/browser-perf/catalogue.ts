@@ -10,8 +10,8 @@
  */
 export const GENERATOR_VERSION = 1;
 
-export type EngineId = "minnow" | "duckdb" | "sqlite";
-export const ENGINE_IDS: readonly EngineId[] = ["minnow", "duckdb", "sqlite"];
+export type EngineId = "minnow" | "duckdb" | "sqlite" | "pglite";
+export const ENGINE_IDS: readonly EngineId[] = ["minnow", "duckdb", "sqlite", "pglite"];
 
 /**
  * Which Minnow the `minnow` engine is: the published 0.x client and OPFS worker (`legacy`, the

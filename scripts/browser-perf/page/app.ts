@@ -495,6 +495,15 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
       worker.postMessage({ id, op, ...args });
     });
   const pragmas: SqlitePragmaSet = request.sqlitePragmas ?? "default";
+  const sqliteQuery = async (sql: string): Promise<ResultView> => {
+    const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
+    return {
+      names: result.columns,
+      rows: result.rows.length,
+      columns: result.columns.length,
+      get: (row, column) => result.rows[row]?.[column],
+    };
+  };
   const config = (await call("open", {
     file: `/${request.db}.sqlite3`,
     pragmas,
@@ -508,17 +517,19 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
     async exec(sql) {
       await call("exec", { sql });
     },
-    async query(sql) {
-      const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
-      return {
-        names: result.columns,
-        rows: result.rows.length,
-        columns: result.columns.length,
-        get: (row, column) => result.rows[row]?.[column],
-      };
-    },
+    query: sqliteQuery,
     async exportAll(sql) {
       return (await call("stream", { sql })) as { rows: number; check: string };
+    },
+    async *exportViews(sql) {
+      yield await sqliteQuery(sql);
+    },
+    /** SQLite has no result types; the checker judges each column by PostgreSQL's type. */
+    async describe(sql) {
+      const result = (await call("query", { sql: `SELECT * FROM (${sql}) LIMIT 0` })) as {
+        columns: string[];
+      };
+      return result.columns.map(() => "sqlite");
     },
     async write(sql, params) {
       await call("run", { sql, params });
@@ -542,6 +553,143 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
       worker.terminate();
     },
   };
+}
+
+// ------------------------------------------------------------------------------------------------
+// PGlite on IndexedDB, in the page. An untimed comparison arm: PostgreSQL itself, so it runs the
+// rebuild's SQL unchanged and its answers are checked against the PostgreSQL reference exactly.
+
+const PGLITE_ENTRY = "/vendor/pglite/index.js";
+
+interface PgliteField {
+  readonly name: string;
+  readonly dataTypeID: number;
+}
+interface PgliteHandle {
+  exec(sql: string): Promise<unknown>;
+  query<T>(
+    sql: string,
+    params?: unknown[],
+    options?: Record<string, unknown>,
+  ): Promise<{ rows: T[]; fields: PgliteField[] }>;
+  close(): Promise<void>;
+}
+interface PgliteModule {
+  PGlite: { create(dataDir: string, options?: Record<string, unknown>): Promise<PgliteHandle> };
+}
+
+// Values stay PostgreSQL's text except where the reference comparators take JS values.
+const PGLITE_PARSERS: Record<number, (value: string) => unknown> = new Proxy(
+  {},
+  {
+    get: (_, oid) =>
+      oid === "16"
+        ? (v: string) => v === "t"
+        : oid === "700" || oid === "701"
+          ? (v: string) => Number(v)
+          : (v: string) => v,
+  },
+);
+
+let pglitePrimary: PgliteHandle | undefined;
+function pgliteHandle(): PgliteHandle {
+  if (pglitePrimary === undefined) throw new Error("PGlite is not open");
+  return pglitePrimary;
+}
+
+async function openPglite(request: OpenRequest): Promise<Engine> {
+  if (request.fresh === true) {
+    await new Promise<void>((resolve, reject) => {
+      const deleting = indexedDB.deleteDatabase(`/pglite/${request.db}`);
+      deleting.onsuccess = () => resolve();
+      deleting.onerror = () => reject(new Error("could not delete the PGlite database"));
+      deleting.onblocked = () => reject(new Error("PGlite database deletion blocked"));
+    });
+  }
+  const module = (await import(/* @vite-ignore */ PGLITE_ENTRY)) as PgliteModule;
+  // Loads keep PGlite's default durability (relaxed writes fail in 0.5.5); reads, which write
+  // nothing, open relaxed as the site benchmark does.
+  const pg = await module.PGlite.create(`idb://${request.db}`, {
+    ...(request.fresh === true ? {} : { relaxedDurability: true }),
+  });
+  pglitePrimary = pg;
+  await pg.exec("SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET extra_float_digits = 3");
+  const version = await pg.query<{ v: string }>("SELECT version() AS v");
+  const view = (result: { rows: unknown[][]; fields: PgliteField[] }): ResultView => ({
+    names: result.fields.map((field) => field.name),
+    rows: result.rows.length,
+    columns: result.fields.length,
+    get: (row, column) => result.rows[row]?.[column],
+  });
+  const query = async (sql: string) =>
+    view(await pg.query<unknown[]>(sql, [], { rowMode: "array", parsers: PGLITE_PARSERS }));
+  return {
+    kind: "pglite",
+    connections: 1,
+    config: {
+      version: version.rows[0]?.v,
+      store: "idb://",
+      relaxedDurability: request.fresh !== true,
+    },
+    async exec(sql) {
+      await pg.exec(sql);
+    },
+    query,
+    async *exportViews(sql) {
+      yield await query(sql);
+    },
+    /** PostgreSQL's own result types, spelled as `format_type` spells them. */
+    async describe(sql) {
+      await pg.exec(`BEGIN; CREATE TEMP VIEW perf_answer AS ${sql}`);
+      try {
+        const fields = await pg.query<{ type: string }>(
+          `SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute
+           WHERE attrelid = 'pg_temp.perf_answer'::regclass AND attnum > 0 ORDER BY attnum`,
+        );
+        return fields.rows.map((row) => row.type);
+      } finally {
+        await pg.exec("ROLLBACK");
+      }
+    },
+    async write(sql, params) {
+      await pg.query(sql, [...params]);
+    },
+    async read(sql, params) {
+      return (await pg.query(sql, [...params])).rows.length;
+    },
+    async close() {
+      pglitePrimary = undefined;
+      await Promise.race([
+        pg.close().catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 20_000)),
+      ]);
+    },
+    kill() {
+      pglitePrimary = undefined;
+      void pg.close().catch(() => undefined);
+    },
+  };
+}
+
+type CopyValue = WideValue | Date | undefined;
+function csvValue(value: CopyValue): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return `"${value.replaceAll('"', '""')}"`;
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+/** Loads columns of values with COPY, as the PostgreSQL reference does. */
+async function pgliteCopy(name: string, columns: ReadonlyArray<readonly CopyValue[]>) {
+  const rows = columns[0]?.length ?? 0;
+  for (let start = 0; start < rows; start += 4096) {
+    const end = Math.min(rows, start + 4096);
+    const lines: string[] = [];
+    for (let r = start; r < end; r++) lines.push(columns.map((c) => csvValue(c[r])).join(","));
+    await pgliteHandle().query(`COPY ${name} FROM '/dev/blob' WITH (FORMAT csv)`, [], {
+      blob: new Blob([lines.join("\n"), "\n"]),
+    });
+  }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -601,7 +749,8 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
   const spec = wideSpec(input.columns);
   const timings = { genMs: 0, convertMs: 0, engineMs: 0 };
   const started = performance.now();
-  const typeOf = (column: WideColumn): string => column[target.kind];
+  const typeOf = (column: WideColumn): string =>
+    column[target.kind === "pglite" ? "minnow" : target.kind];
   await target.exec(
     `CREATE TABLE events_wide (${spec.map((c) => `${c.name} ${typeOf(c)}`).join(", ")})`,
   );
@@ -633,6 +782,16 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
       );
       await target.exec("DROP TABLE stg");
       timings.engineMs += performance.now() - t0;
+    } else if (target.kind === "pglite") {
+      t0 = performance.now();
+      const arrays: CopyValue[][] = spec.map(({ name }) => {
+        const values = columns[name] ?? [];
+        return name === "ts" ? values.map((ms) => new Date(Number(ms))) : values;
+      });
+      timings.convertMs += performance.now() - t0;
+      t0 = performance.now();
+      await pgliteCopy("events_wide", arrays);
+      timings.engineMs += performance.now() - t0;
     } else {
       t0 = performance.now();
       const arrays = spec.map((column) => {
@@ -659,6 +818,8 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
         "k VARCHAR PRIMARY KEY, label VARCHAR NOT NULL, tier VARCHAR NOT NULL, weight DOUBLE NOT NULL, active BOOLEAN NOT NULL",
       sqlite:
         "k TEXT PRIMARY KEY, label TEXT NOT NULL, tier TEXT NOT NULL, weight REAL NOT NULL, active INTEGER NOT NULL",
+      pglite:
+        "k TEXT PRIMARY KEY, label TEXT NOT NULL, tier TEXT NOT NULL, weight DOUBLE PRECISION NOT NULL, active BOOLEAN NOT NULL",
     }[target.kind];
     await target.exec(`CREATE TABLE ${dimension.name} (${ddl})`);
     const values = dimension.rows
@@ -670,6 +831,7 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
     await target.exec(`INSERT INTO ${dimension.name} VALUES ${values}`);
   }
   if (target.kind === "duckdb") await target.exec("CHECKPOINT");
+  if (target.kind === "pglite") await target.exec("ANALYZE");
   timings.engineMs += performance.now() - t0;
   return { ...timings, totalMs: performance.now() - started, rows: { events_wide: input.rows } };
 }
@@ -699,7 +861,10 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
       );
     } else {
       const columns = entity.columns.map((column, j) => {
-        const type = types[j]?.[target.kind === "duckdb" ? "duckdb" : "sqlite"] ?? "TEXT";
+        const type =
+          (target.kind === "pglite"
+            ? types[j]?.next
+            : types[j]?.[target.kind === "duckdb" ? "duckdb" : "sqlite"]) ?? "TEXT";
         return `${column.name} ${type}${column.name === entity.primaryKey ? " PRIMARY KEY" : ""}`;
       });
       await target.exec(`CREATE TABLE ${entity.name} (${columns.join(", ")})`);
@@ -743,6 +908,13 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
         await target.exec(`INSERT INTO ${entity.name} SELECT ${select} FROM stg`);
         await target.exec("DROP TABLE stg");
         timings.engineMs += performance.now() - t0;
+      } else if (target.kind === "pglite") {
+        t0 = performance.now();
+        await pgliteCopy(
+          entity.name,
+          entity.columns.map((column) => (columns[column.name] ?? []) as CopyValue[]),
+        );
+        timings.engineMs += performance.now() - t0;
       } else {
         t0 = performance.now();
         const arrays = entity.columns.map((column) => {
@@ -762,6 +934,7 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
     console.log(`load ${target.kind} ${entity.name} ${String(rows)} rows`);
   }
   if (target.kind === "duckdb") await target.exec("CHECKPOINT");
+  if (target.kind === "pglite") await target.exec("ANALYZE");
   return { ...timings, totalMs: performance.now() - started, rows: rowsByTable };
 }
 
@@ -1063,6 +1236,8 @@ async function open(request: OpenRequest): Promise<PageResult<OpenResult>> {
       current = await openMinnow(request);
     } else if (request.engine === "duckdb") {
       current = await openDuckdb(request);
+    } else if (request.engine === "pglite") {
+      current = await openPglite(request);
     } else {
       current = await openSqlite(request);
     }
@@ -1133,7 +1308,7 @@ async function startMeasuredSample(input: {
   stream?: true;
 }): Promise<Omit<MeasuredSample, "fields">> {
   const target = engine();
-  if (MINNOW_VARIANT === "legacy" || target.kind === "sqlite")
+  if (MINNOW_VARIANT === "legacy")
     throw new WrongResult("PostgreSQL reference samples require a rebuild analytics engine");
   if (pendingSample !== undefined) throw new WrongResult("previous measured sample not drained");
   const stream = input.stream ? target.exportViews?.(input.sql) : undefined;

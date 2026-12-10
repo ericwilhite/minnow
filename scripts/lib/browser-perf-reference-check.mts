@@ -4,7 +4,11 @@ import type { AnalyticsCell } from "../browser-perf/catalogue.ts";
 import { WrongResult } from "../browser-perf/page/canonical.ts";
 import { wideSpec, wideValue } from "../browser-perf/page/wide-data.ts";
 import type { MeasuredSample, MeasuredValue } from "../browser-perf/protocol.ts";
-import { knownMismatchValueCheck, referenceValueCheck } from "./browser-perf-comparison.mts";
+import {
+  knownMismatchValueCheck,
+  referenceValueCheck,
+  sqliteMeasuredValue,
+} from "./browser-perf-comparison.mts";
 import {
   compareFloatEndpoints,
   compareOrder,
@@ -38,9 +42,9 @@ export class UnexpectedReferencePass extends WrongResult {
 export async function checkReferenceSample(
   db: DatabaseSync,
   cell: AnalyticsCell,
-  engine: "minnow" | "duckdb",
+  engine: "minnow" | "duckdb" | "pglite" | "sqlite",
   sample: MeasuredSample,
-  chunks: AsyncIterable<ReadonlyArray<readonly MeasuredValue[]>>,
+  measured: AsyncIterable<ReadonlyArray<readonly MeasuredValue[]>>,
 ): Promise<string> {
   const query = cell.query.id;
   const entry = db.prepare("SELECT metadata FROM queries WHERE id = ?").get(query);
@@ -85,6 +89,18 @@ export async function checkReferenceSample(
       known.issue,
     );
   }
+  const chunks =
+    engine === "sqlite"
+      ? (async function* () {
+          for await (const batch of measured)
+            yield batch.map((row) =>
+              row.map(
+                (value, c) =>
+                  sqliteMeasuredValue(value, meta.fields[c]?.type ?? "") as MeasuredValue,
+              ),
+            );
+        })()
+      : measured;
   const digest = createHash("sha256").update(JSON.stringify(sample.fields));
   let count = 0;
   if (meta.subset !== undefined) {

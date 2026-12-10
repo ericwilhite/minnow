@@ -24,7 +24,11 @@ import {
   type CellObservation,
 } from "./lib/browser-perf-baseline.mts";
 import { filesystemTypeFor, isMemoryFilesystem, parseMounts } from "./lib/browser-perf-host.mts";
-import { compareLegacyResults, referenceValueCheck } from "./lib/browser-perf-comparison.mts";
+import {
+  compareLegacyResults,
+  referenceValueCheck,
+  sqliteMeasuredValue,
+} from "./lib/browser-perf-comparison.mts";
 import { floatBound, floatCompanion } from "./lib/browser-perf-float.mts";
 import { laneOptions } from "./lib/browser-perf-options.mts";
 import { checkReferenceSample } from "./lib/browser-perf-reference-check.mts";
@@ -88,6 +92,28 @@ describe("PostgreSQL reference value contracts", () => {
     const halfway = "1.00000000000000011102230246251565404236316680908203125";
     expect(check?.(1 + Number.EPSILON, halfway)).toBe(true);
     expect(check?.(1 + 2 * Number.EPSILON, halfway)).toBe(false);
+  });
+
+  it("holds PGlite to PostgreSQL's exact result type", () => {
+    expect(
+      referenceValueCheck("pglite", "numeric(12,2)", "numeric(12,2)")?.("12.50", "12.50"),
+    ).toBe(true);
+    expect(referenceValueCheck("pglite", "double precision", "numeric(12,2)")).toBeUndefined();
+    expect(referenceValueCheck("pglite", "numeric(12,2)", "numeric(12,3)")).toBeUndefined();
+  });
+
+  it("judges untyped SQLite values by the PostgreSQL column's value law", () => {
+    const numeric = referenceValueCheck("sqlite", "sqlite", "numeric(14,2)");
+    expect(numeric?.(1234.5, "1234.50")).toBe(true);
+    expect(numeric?.(1234.51, "1234.50")).toBe(false);
+    const wall = referenceValueCheck("sqlite", "sqlite", "timestamp without time zone");
+    const loaded = (text: string) => sqliteMeasuredValue(text, "timestamp without time zone");
+    expect(wall?.(loaded("2025-01-01T00:00:00.000Z"), "2025-01-01 00:00:00")).toBe(true);
+    expect(wall?.(loaded("2025-01-02T00:00:00.000Z"), "2025-01-01 00:00:00")).toBe(false);
+    const flag = referenceValueCheck("sqlite", "sqlite", "boolean");
+    expect(flag?.(sqliteMeasuredValue(1, "boolean"), "t")).toBe(true);
+    expect(flag?.(sqliteMeasuredValue(0, "boolean"), "t")).toBe(false);
+    expect(referenceValueCheck("sqlite", "sqlite", "bigint")?.(3.5, "3")).toBe(false);
   });
 
   it("refuses unlisted pairs even for equal values encoded the same way", () => {
@@ -632,5 +658,11 @@ describe("lane options", () => {
       "only with --minnow=legacy",
     );
     expect(laneOptions(["--minnow=legacy", "--with-sqlite"]).flag("with-sqlite")).toBe(true);
+    expect(() => laneOptions(["--minnow=legacy", "--with-competitors"])).toThrow(
+      "only with --minnow=next-opfs or next-idb",
+    );
+    expect(laneOptions(["--minnow=next-opfs", "--with-competitors"]).flag("with-competitors")).toBe(
+      true,
+    );
   });
 });

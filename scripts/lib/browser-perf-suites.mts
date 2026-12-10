@@ -294,6 +294,7 @@ function cacheKey(ctx: LaneContext, engine: EngineId, dataset: AnalyticsDataset)
 const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefined): string => {
   if (engine === "minnow") return `minnow ${String(config?.durability ?? "strict")}`;
   if (engine === "duckdb") return "duckdb: CHECKPOINT at end of load (opfs://)";
+  if (engine === "pglite") return "pglite idb:// default durability during load";
   return `sqlite journal_mode=${String(config?.journal_mode)} synchronous=${String(config?.synchronous)} locking_mode=${String(config?.locking_mode)}`;
 };
 
@@ -625,7 +626,7 @@ async function legacyAnalyticsCell(
 
 async function referenceAnalyticsCell(
   ctx: LaneContext,
-  engine: "minnow" | "duckdb",
+  engine: "minnow" | "duckdb" | "pglite" | "sqlite",
   cell: AnalyticsCell,
   db: ReturnType<typeof openReferenceStore>,
 ): Promise<CellRecord> {
@@ -763,8 +764,6 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
       : openReferenceStore(process.env.MINNOW_BROWSER_PERF_REFERENCE ?? "", dataset.id);
     try {
       for (const engine of plan.engines(dataset)) {
-        if (db !== undefined && engine === "sqlite")
-          throw new Error("SQLite is not qualified as a rebuild analytics competitor");
         let loaded = await ensureLoaded(ctx, engine, dataset);
         for (const cell of cells) {
           if (!loaded) {
@@ -792,8 +791,34 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
             records.push(record);
             continue;
           }
+          // A comparison arm has no memory cap to hold it to: the capped cell is not its workload.
+          if ((engine === "sqlite" || engine === "pglite") && cell.budget !== undefined) {
+            const record: CellRecord = {
+              type: "cell",
+              run: ctx.run,
+              attempt: ctx.attempt,
+              suite: "analytics",
+              cell: cell.id,
+              engine,
+              unit: "ms",
+              ok: false,
+              failure: {
+                class: "unsupported",
+                name: "Unsupported",
+                message: `${engine} has no execution memory cap`,
+                stage: "open",
+              },
+              rssAfterOpenMB: null,
+              peakRssMB: null,
+              cpuMs: null,
+              at: now(),
+            };
+            ctx.emit(record);
+            records.push(record);
+            continue;
+          }
           let record =
-            db === undefined || engine === "sqlite"
+            db === undefined
               ? await legacyAnalyticsCell(ctx, engine, cell)
               : await referenceAnalyticsCell(ctx, engine, cell, db);
           if (!record.ok && engine === "minnow") {

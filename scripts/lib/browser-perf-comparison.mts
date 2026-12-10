@@ -169,23 +169,58 @@ const duckdbTypePairs: ReadonlyArray<readonly [string | RegExp, string, Referenc
   ["boolean", "boolean", booleanMatches],
 ];
 
+// SQLite has no result types, so a column is judged by the value law of PostgreSQL's type.
+// Values reach these after `sqliteMeasuredValue` (dates as epoch ms, booleans as booleans).
+const sqliteValueChecks = new Map<string, ReferenceValueCheck>([
+  ["integer", integerMatches],
+  [
+    "numeric",
+    // SQLite computes NUMERIC in binary64, as REAL; it may differ from PG's exact decimal in
+    // summation order only.
+    (actual, reference) =>
+      typeof actual === "number" &&
+      decimalPattern.test(reference) &&
+      Math.abs(actual - Number(reference)) <= 1e-9 * Math.max(1, Math.abs(Number(reference))),
+  ],
+  ["double precision", floatMatches],
+  ["date", dateMatches],
+  ["timestamp without time zone", timestampMatches],
+  ["timestamp with time zone", timestamptzMatches],
+  ["text", textMatches],
+  ["boolean", booleanMatches],
+]);
+
+const isoInstant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
+/** SQLite stores what the lane loaded: ISO-8601 text for instants and 0/1 for booleans. */
+export function sqliteMeasuredValue(value: unknown, pgType: string): unknown {
+  const type = referenceType(pgType);
+  if (/^(date|timestamp)/.test(type) && typeof value === "string" && isoInstant.test(value))
+    return Date.parse(value);
+  if (type === "boolean" && (value === 0 || value === 1)) return value === 1;
+  return value;
+}
+
 /** Bind a measured column to PG's type once, then check each raw value without lossy coercion.
  * A float8 limit can only come from the PG reference's metadata, never the measured value. */
 export function referenceValueCheck(
-  engine: "minnow" | "duckdb",
+  engine: "minnow" | "duckdb" | "pglite" | "sqlite",
   actualType: string,
   pgType: string,
 ): ((actual: unknown, reference: string | null, floatLimit?: number) => boolean) | undefined {
   const type = referenceType(pgType);
   const check =
-    engine === "minnow"
-      ? actualType === pgType
-        ? minnowValueChecks.get(type)
-        : undefined
-      : duckdbTypePairs.find(
-          ([duck, pg]) =>
-            pg === type && (typeof duck === "string" ? duck === actualType : duck.test(actualType)),
-        )?.[2];
+    engine === "sqlite"
+      ? sqliteValueChecks.get(type)
+      : // PGlite is PostgreSQL: like Minnow, it must return the reference's exact type.
+        engine === "minnow" || engine === "pglite"
+        ? actualType === pgType
+          ? minnowValueChecks.get(type)
+          : undefined
+        : duckdbTypePairs.find(
+            ([duck, pg]) =>
+              pg === type &&
+              (typeof duck === "string" ? duck === actualType : duck.test(actualType)),
+          )?.[2];
   if (check === undefined) return undefined;
   return (actual, reference, limit) => {
     if (reference === null || actual === null) return reference === actual;
