@@ -102,6 +102,28 @@ describe("PostgreSQL reference value contracts", () => {
     expect(referenceValueCheck("pglite", "numeric(12,2)", "numeric(12,3)")).toBeUndefined();
   });
 
+  it("refuses SQLite NUMERIC values a relative bound floored at one would accept", () => {
+    const numeric = referenceValueCheck("sqlite", "sqlite", "numeric");
+    expect(numeric?.(9e-10, "0")).toBe(false);
+    expect(numeric?.(0, "0")).toBe(true);
+    expect(numeric?.(1.5e-9, "0.000000001")).toBe(false);
+    expect(numeric?.(0, "1" + "0".repeat(309))).toBe(false);
+    expect(numeric?.("9007199254740993", "9007199254740993")).toBe(true);
+    expect(numeric?.("9007199254740992", "9007199254740993")).toBe(false);
+  });
+
+  it("keeps SQLite instants' fractions and refuses invalid or non-midnight dates", () => {
+    const wall = referenceValueCheck("sqlite", "sqlite", "timestamp without time zone");
+    const ts = (text: string) => sqliteMeasuredValue(text, "timestamp without time zone");
+    expect(wall?.(ts("2025-01-01T00:00:00.000001Z"), "2025-01-01 00:00:00")).toBe(false);
+    expect(wall?.(ts("2025-01-01T00:00:00.000001Z"), "2025-01-01 00:00:00.000001")).toBe(true);
+    const date = referenceValueCheck("sqlite", "sqlite", "date");
+    const day = (text: string) => sqliteMeasuredValue(text, "date");
+    expect(date?.(day("2025-03-02T00:00:00.000Z"), "2025-03-02")).toBe(true);
+    expect(date?.(day("2025-02-30T00:00:00.000Z"), "2025-03-02")).toBe(false);
+    expect(date?.(day("2025-03-02T00:00:00.001Z"), "2025-03-02")).toBe(false);
+  });
+
   it("judges untyped SQLite values by the PostgreSQL column's value law", () => {
     const numeric = referenceValueCheck("sqlite", "sqlite", "numeric(14,2)");
     expect(numeric?.(1234.5, "1234.50")).toBe(true);

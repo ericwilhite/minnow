@@ -695,7 +695,10 @@ async function referenceAnalyticsCell(
       const chunks = async function* () {
         for (let n = 0; n < answer.rows;) {
           const reply = await page.call("takeMeasuredRows", undefined, ctx.timeoutMs);
-          if (!reply.ok) throw new Error(reply.failure.message);
+          if (!reply.ok)
+            throw reply.failure.name === "WrongResult"
+              ? new WrongResult(reply.failure.message)
+              : new Error(reply.failure.message);
           if (reply.rows.length === 0 || reply.rows.length > Math.min(512, answer.rows - n))
             throw new Error("invalid measured result chunk");
           n += reply.rows.length;
@@ -731,7 +734,13 @@ async function referenceAnalyticsCell(
     const [coldMs, ...samples] = times;
     const warmCpu = cpu.slice(1);
     const peakRssMB = p.peak();
-    await page.call("close", undefined, 60_000);
+    try {
+      await page.call("close", undefined, 60_000);
+    } catch (error) {
+      // A comparison arm that cannot close cleanly fails its own cell, not the run.
+      if (engine !== "pglite" && engine !== "sqlite") throw error;
+      return fail(thrownFailure("close", error));
+    }
     return {
       ...base,
       ok: true,
@@ -764,8 +773,37 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
       : openReferenceStore(process.env.MINNOW_BROWSER_PERF_REFERENCE ?? "", dataset.id);
     try {
       for (const engine of plan.engines(dataset)) {
+        // A rebuild comparison arm has no memory cap to hold it to: a capped cell is not its
+        // workload. Record those cells as unsupported, and load the arm only if others remain.
+        const arm = db !== undefined && (engine === "sqlite" || engine === "pglite");
+        for (const cell of cells.filter((c) => arm && c.budget !== undefined)) {
+          const record: CellRecord = {
+            type: "cell",
+            run: ctx.run,
+            attempt: ctx.attempt,
+            suite: "analytics",
+            cell: cell.id,
+            engine,
+            unit: "ms",
+            ok: false,
+            failure: {
+              class: "unsupported",
+              name: "Unsupported",
+              message: `${engine} has no execution memory cap`,
+              stage: "open",
+            },
+            rssAfterOpenMB: null,
+            peakRssMB: null,
+            cpuMs: null,
+            at: now(),
+          };
+          ctx.emit(record);
+          records.push(record);
+        }
+        const runnable = cells.filter((c) => !arm || c.budget === undefined);
+        if (runnable.length === 0) continue;
         let loaded = await ensureLoaded(ctx, engine, dataset);
-        for (const cell of cells) {
+        for (const cell of runnable) {
           if (!loaded) {
             const record: CellRecord = {
               type: "cell",
@@ -781,32 +819,6 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
                 name: "LoadFailed",
                 message: `${dataset.id} could not be loaded for ${engine}`,
                 stage: "load",
-              },
-              rssAfterOpenMB: null,
-              peakRssMB: null,
-              cpuMs: null,
-              at: now(),
-            };
-            ctx.emit(record);
-            records.push(record);
-            continue;
-          }
-          // A comparison arm has no memory cap to hold it to: the capped cell is not its workload.
-          if ((engine === "sqlite" || engine === "pglite") && cell.budget !== undefined) {
-            const record: CellRecord = {
-              type: "cell",
-              run: ctx.run,
-              attempt: ctx.attempt,
-              suite: "analytics",
-              cell: cell.id,
-              engine,
-              unit: "ms",
-              ok: false,
-              failure: {
-                class: "unsupported",
-                name: "Unsupported",
-                message: `${engine} has no execution memory cap`,
-                stage: "open",
               },
               rssAfterOpenMB: null,
               peakRssMB: null,

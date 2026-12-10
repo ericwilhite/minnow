@@ -17,7 +17,7 @@
  *   --only=<cells>                  comma-separated cell ids, query ids, or point cell names
  *   --with-sqlite                   add SQLite-Wasm to legacy analytics (W1M, S1, W50K, S01)
  *   --with-competitors              add SQLite-Wasm and PGlite to rebuild analytics (W50K, S01);
- *                                   untimed comparison arms, never judged
+ *                                   timed and answer-checked, excluded from baseline verdicts
  *   --warm=<n>                      warm runs per cell (default and minimum 5)
  *   --timeout-ms=<ms>               per-run deadline in the page (default 120000)
  *   --reload                        ignore cached databases and load again
@@ -313,7 +313,10 @@ function judge(
     const others = records.filter(
       (r) => r.cell === cell && r.engine !== "minnow" && r !== reference,
     );
-    if (others.some((record) => record.failure?.stage === "transport"))
+    // The rebuild comparison arms fail only their own cells; the 0.x SQLite arm stays fatal.
+    const comparisonArm = (record: CellRecord) =>
+      minnowVariant !== "legacy" && (record.engine === "sqlite" || record.engine === "pglite");
+    if (others.some((record) => !comparisonArm(record) && record.failure?.stage === "transport"))
       throw new Error(`${cell}: an optional engine lost its page or worker`);
     const analytics = analyticsCellFor(cell);
     let check: ResultCheck | undefined;

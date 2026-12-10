@@ -102,5 +102,7 @@ export interface ResultView {
   readonly rows: number;
   readonly columns: number;
   sqlType?(column: number): string | undefined;
+  /** The PostgreSQL type OID the engine reported for this column (PGlite only). */
+  oid?(column: number): number | undefined;
   get(row: number, column: number): unknown;
 }

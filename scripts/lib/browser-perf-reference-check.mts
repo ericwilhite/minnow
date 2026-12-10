@@ -58,10 +58,13 @@ export async function checkReferenceSample(
   const reproduced = new Map<string, string>();
   const checks = meta.fields.map((field, c) => {
     const actual = sample.fields[c];
+    // PGlite reports each measured column's OID; it must be the reference's own type.
     const check =
-      actual?.name === field.name && referenceValueCheck(engine, actual.type, field.type);
+      actual?.name === field.name &&
+      (engine !== "pglite" || actual.oid === field.oid) &&
+      referenceValueCheck(engine, actual.type, field.type);
     if (!check) {
-      const message = `${cell.id}/${field.name}: PG type ${field.type}, measured ${actual?.name ?? "?"}:${actual?.type ?? "?"}`;
+      const message = `${cell.id}/${field.name}: PG type ${field.type} (oid ${String(field.oid)}), measured ${actual?.name ?? "?"}:${actual?.type ?? "?"} (oid ${String(actual?.oid ?? "?")})`;
       if (
         known !== undefined &&
         field.type === "numeric" &&

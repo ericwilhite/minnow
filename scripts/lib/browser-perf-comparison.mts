@@ -170,18 +170,23 @@ const duckdbTypePairs: ReadonlyArray<readonly [string | RegExp, string, Referenc
 ];
 
 // SQLite has no result types, so a column is judged by the value law of PostgreSQL's type.
-// Values reach these after `sqliteMeasuredValue` (dates as epoch ms, booleans as booleans).
+// Values reach these after `sqliteMeasuredValue`.
+const sqliteNumericMatches: ReferenceValueCheck = (actual, reference) => {
+  if (!decimalPattern.test(reference)) return false;
+  // An integral NUMERIC comes back as SQLite's int64, possibly as text past 2^53: exact.
+  if (typeof actual === "bigint" || (typeof actual === "string" && /^[+-]?\d+$/.test(actual)))
+    return decimalMatches(String(actual), reference);
+  if (typeof actual !== "number" || !Number.isFinite(actual)) return false;
+  const expected = Number(reference);
+  if (!Number.isFinite(expected)) return false;
+  if (expected === 0) return actual === 0;
+  // SQLite computes NUMERIC in binary64; allow summation-order error relative to the value.
+  return Math.abs(actual - expected) <= 1e-9 * Math.abs(expected);
+};
+
 const sqliteValueChecks = new Map<string, ReferenceValueCheck>([
   ["integer", integerMatches],
-  [
-    "numeric",
-    // SQLite computes NUMERIC in binary64, as REAL; it may differ from PG's exact decimal in
-    // summation order only.
-    (actual, reference) =>
-      typeof actual === "number" &&
-      decimalPattern.test(reference) &&
-      Math.abs(actual - Number(reference)) <= 1e-9 * Math.max(1, Math.abs(Number(reference))),
-  ],
+  ["numeric", sqliteNumericMatches],
   ["double precision", floatMatches],
   ["date", dateMatches],
   ["timestamp without time zone", timestampMatches],
@@ -190,13 +195,28 @@ const sqliteValueChecks = new Map<string, ReferenceValueCheck>([
   ["boolean", booleanMatches],
 ]);
 
-const isoInstant = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
-/** SQLite stores what the lane loaded: ISO-8601 text for instants and 0/1 for booleans. */
+const isoUtc = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z$/;
+const validDay = (y: string, m: string, d: string): boolean => {
+  const day = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+  return (
+    day.getUTCFullYear() === Number(y) &&
+    day.getUTCMonth() === Number(m) - 1 &&
+    day.getUTCDate() === Number(d)
+  );
+};
+/** SQLite stores what the lane loaded: ISO-8601 UTC text for instants and 0/1 for booleans.
+ * Instants keep their calendar fields and fraction; anything malformed passes through
+ * unchanged, so the column's value law refuses it. */
 export function sqliteMeasuredValue(value: unknown, pgType: string): unknown {
   const type = referenceType(pgType);
-  if (/^(date|timestamp)/.test(type) && typeof value === "string" && isoInstant.test(value))
-    return Date.parse(value);
   if (type === "boolean" && (value === 0 || value === 1)) return value === 1;
+  if (typeof value !== "string") return value;
+  const iso = isoUtc.exec(value);
+  if (iso === null) return value;
+  const [, y = "", m = "", d = "", time = ""] = iso;
+  if (!validDay(y, m, d)) return value;
+  if (type === "date") return /^00:00:00(?:\.0+)?$/.test(time) ? `${y}-${m}-${d}` : value;
+  if (type === "timestamp without time zone") return `${y}-${m}-${d}T${time}`;
   return value;
 }
 

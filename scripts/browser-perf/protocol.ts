@@ -74,7 +74,12 @@ export interface QueryResult extends QueryAnswer {
 export interface MeasuredSample {
   readonly timeMs: number;
   readonly rows: number;
-  readonly fields: ReadonlyArray<{ readonly name: string; readonly type: string }>;
+  readonly fields: ReadonlyArray<{
+    readonly name: string;
+    readonly type: string;
+    /** The type OID of the measured reply itself, where the engine reports one. */
+    readonly oid?: number;
+  }>;
 }
 
 /** Int64/HUGEINT and exact decimals travel as text, never through Number. */

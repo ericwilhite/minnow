@@ -460,8 +460,9 @@ interface SqliteCall {
   call(op: string, args?: Record<string, unknown>): Promise<unknown>;
 }
 
-async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
-  const worker = new Worker("/sqlite-worker.js", { type: "module" });
+/** A dedicated engine worker answering `{ id, op, ...args }` requests one reply each. */
+function rpcWorker(url: string): { worker: Worker; call: SqliteCall["call"] } {
+  const worker = new Worker(url, { type: "module" });
   watchWorker(worker);
   let sequence = 0;
   const pending = new Map<
@@ -494,6 +495,11 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
       pending.set(id, { resolve, reject });
       worker.postMessage({ id, op, ...args });
     });
+  return { worker, call };
+}
+
+async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
+  const { worker, call } = rpcWorker("/sqlite-worker.js");
   const pragmas: SqlitePragmaSet = request.sqlitePragmas ?? "default";
   const sqliteQuery = async (sql: string): Promise<ResultView> => {
     const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
@@ -521,8 +527,23 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
     async exportAll(sql) {
       return (await call("stream", { sql })) as { rows: number; check: string };
     },
+    /** Steps a statement in bounded batches, as a cursor drain. */
     async *exportViews(sql) {
-      yield await sqliteQuery(sql);
+      await call("cursor", { sql });
+      for (;;) {
+        const batch = (await call("next")) as {
+          columns: string[];
+          rows: unknown[][];
+          done: boolean;
+        };
+        yield {
+          names: batch.columns,
+          rows: batch.rows.length,
+          columns: batch.columns.length,
+          get: (row, column) => batch.rows[row]?.[column],
+        };
+        if (batch.done) return;
+      }
     },
     /** SQLite has no result types; the checker judges each column by PostgreSQL's type. */
     async describe(sql) {
@@ -556,117 +577,68 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
 }
 
 // ------------------------------------------------------------------------------------------------
-// PGlite on IndexedDB, in the page. An untimed comparison arm: PostgreSQL itself, so it runs the
-// rebuild's SQL unchanged and its answers are checked against the PostgreSQL reference exactly.
+// PGlite on IndexedDB, in its own worker so a deadline can terminate it.
 
-const PGLITE_ENTRY = "/vendor/pglite/index.js";
-
-interface PgliteField {
-  readonly name: string;
-  readonly dataTypeID: number;
-}
-interface PgliteHandle {
-  exec(sql: string): Promise<unknown>;
-  query<T>(
-    sql: string,
-    params?: unknown[],
-    options?: Record<string, unknown>,
-  ): Promise<{ rows: T[]; fields: PgliteField[] }>;
-  close(): Promise<void>;
-}
-interface PgliteModule {
-  PGlite: { create(dataDir: string, options?: Record<string, unknown>): Promise<PgliteHandle> };
+interface PgliteBatch {
+  readonly fields: ReadonlyArray<{ readonly name: string; readonly dataTypeID: number }>;
+  readonly rows: unknown[][];
+  readonly done?: boolean;
 }
 
-// Values stay PostgreSQL's text except where the reference comparators take JS values.
-const PGLITE_PARSERS: Record<number, (value: string) => unknown> = new Proxy(
-  {},
-  {
-    get: (_, oid) =>
-      oid === "16"
-        ? (v: string) => v === "t"
-        : oid === "700" || oid === "701"
-          ? (v: string) => Number(v)
-          : (v: string) => v,
-  },
-);
-
-let pglitePrimary: PgliteHandle | undefined;
-function pgliteHandle(): PgliteHandle {
-  if (pglitePrimary === undefined) throw new Error("PGlite is not open");
-  return pglitePrimary;
-}
-
-async function openPglite(request: OpenRequest): Promise<Engine> {
-  if (request.fresh === true) {
-    await new Promise<void>((resolve, reject) => {
-      const deleting = indexedDB.deleteDatabase(`/pglite/${request.db}`);
-      deleting.onsuccess = () => resolve();
-      deleting.onerror = () => reject(new Error("could not delete the PGlite database"));
-      deleting.onblocked = () => reject(new Error("PGlite database deletion blocked"));
-    });
-  }
-  const module = (await import(/* @vite-ignore */ PGLITE_ENTRY)) as PgliteModule;
-  // Loads keep PGlite's default durability (relaxed writes fail in 0.5.5); reads, which write
-  // nothing, open relaxed as the site benchmark does.
-  const pg = await module.PGlite.create(`idb://${request.db}`, {
-    ...(request.fresh === true ? {} : { relaxedDurability: true }),
-  });
-  pglitePrimary = pg;
-  await pg.exec("SET TimeZone = 'UTC'; SET DateStyle = 'ISO, YMD'; SET extra_float_digits = 3");
-  const version = await pg.query<{ v: string }>("SELECT version() AS v");
-  const view = (result: { rows: unknown[][]; fields: PgliteField[] }): ResultView => ({
+function pgliteView(result: PgliteBatch): ResultView {
+  return {
     names: result.fields.map((field) => field.name),
     rows: result.rows.length,
     columns: result.fields.length,
+    oid: (column) => result.fields[column]?.dataTypeID,
     get: (row, column) => result.rows[row]?.[column],
-  });
-  const query = async (sql: string) =>
-    view(await pg.query<unknown[]>(sql, [], { rowMode: "array", parsers: PGLITE_PARSERS }));
+  };
+}
+
+async function openPglite(request: OpenRequest): Promise<Engine & SqliteCall> {
+  const { worker, call } = rpcWorker("/pglite-worker.js");
+  const config = (await call("open", {
+    db: request.db,
+    fresh: request.fresh === true,
+  })) as Record<string, unknown>;
+  const query = async (sql: string) => pgliteView((await call("query", { sql })) as PgliteBatch);
   return {
     kind: "pglite",
     connections: 1,
-    config: {
-      version: version.rows[0]?.v,
-      store: "idb://",
-      relaxedDurability: request.fresh !== true,
-    },
+    config,
+    call,
     async exec(sql) {
-      await pg.exec(sql);
+      await call("exec", { sql });
     },
     query,
+    /** A server-side cursor fetched in bounded batches. */
     async *exportViews(sql) {
-      yield await query(sql);
-    },
-    /** PostgreSQL's own result types, spelled as `format_type` spells them. */
-    async describe(sql) {
-      await pg.exec(`BEGIN; CREATE TEMP VIEW perf_answer AS ${sql}`);
-      try {
-        const fields = await pg.query<{ type: string }>(
-          `SELECT format_type(atttypid, atttypmod) AS type FROM pg_attribute
-           WHERE attrelid = 'pg_temp.perf_answer'::regclass AND attnum > 0 ORDER BY attnum`,
-        );
-        return fields.rows.map((row) => row.type);
-      } finally {
-        await pg.exec("ROLLBACK");
+      await call("cursor", { sql });
+      for (;;) {
+        const batch = (await call("next")) as PgliteBatch;
+        yield pgliteView(batch);
+        if (batch.done === true) return;
       }
     },
-    async write(sql, params) {
-      await pg.query(sql, [...params]);
+    /** PostgreSQL's own result types, with typmods, from a temp view of the query. */
+    async describe(sql) {
+      return (await call("describe", { sql })) as string[];
     },
-    async read(sql, params) {
-      return (await pg.query(sql, [...params])).rows.length;
+    async write(sql) {
+      await call("exec", { sql });
+    },
+    async read(sql) {
+      return (await query(sql)).rows;
     },
     async close() {
-      pglitePrimary = undefined;
-      await Promise.race([
-        pg.close().catch(() => undefined),
-        new Promise((resolve) => setTimeout(resolve, 20_000)),
-      ]);
+      try {
+        await call("close");
+      } finally {
+        worker.terminate();
+      }
     },
     kill() {
-      pglitePrimary = undefined;
-      void pg.close().catch(() => undefined);
+      worker.terminate();
     },
   };
 }
@@ -686,9 +658,7 @@ async function pgliteCopy(name: string, columns: ReadonlyArray<readonly CopyValu
     const end = Math.min(rows, start + 4096);
     const lines: string[] = [];
     for (let r = start; r < end; r++) lines.push(columns.map((c) => csvValue(c[r])).join(","));
-    await pgliteHandle().query(`COPY ${name} FROM '/dev/blob' WITH (FORMAT csv)`, [], {
-      blob: new Blob([lines.join("\n"), "\n"]),
-    });
+    await workerCall("PGlite").call("copy", { table: name, csv: `${lines.join("\n")}\n` });
   }
 }
 
@@ -956,8 +926,11 @@ function minnowLoader(target: Engine): Required<Pick<Engine, "insertColumns" | "
   return { insertColumns, createTable };
 }
 function sqliteCall(): SqliteCall {
+  return workerCall("SQLite");
+}
+function workerCall(name: string): SqliteCall {
   const target = engine() as Partial<SqliteCall>;
-  if (target.call === undefined) throw new Error("SQLite is not open");
+  if (target.call === undefined) throw new Error(`${name} is not open`);
   return target as SqliteCall;
 }
 
@@ -1351,7 +1324,8 @@ async function describeMeasuredSample(): Promise<Pick<MeasuredSample, "fields">>
   const fields = names.map((name, i) => {
     const type = logical?.[i] ?? view.sqlType?.(i);
     if (type === undefined) throw new WrongResult(`missing SQL result type for ${name}`);
-    return { name, type };
+    const oid = view.oid?.(i);
+    return oid === undefined ? { name, type } : { name, type, oid };
   });
   if (
     views.some(
@@ -1359,7 +1333,10 @@ async function describeMeasuredSample(): Promise<Pick<MeasuredSample, "fields">>
         batch.columns !== view.columns ||
         batch.names.length !== names.length ||
         batch.names.some(
-          (name, i) => name !== names[i] || batch.sqlType?.(i) !== view.sqlType?.(i),
+          (name, i) =>
+            name !== names[i] ||
+            batch.sqlType?.(i) !== view.sqlType?.(i) ||
+            batch.oid?.(i) !== view.oid?.(i),
         ),
     )
   )
