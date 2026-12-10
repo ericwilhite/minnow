@@ -1,0 +1,1984 @@
+{
+ "run": {
+  "id": "a4650a1f2843",
+  "inputs": "1 source files, 1 oracle files, 14 ordinary test files, 0 authored mutants, seed 1, pool threads; a partial run (--only, --sample, or --diff-base)"
+ },
+ "options": {
+  "pkg": "/home/user/workspace/sweep-wt/packages/core",
+  "envPrefix": "ORACLE",
+  "daemon": false,
+  "noStore": true,
+  "ordinary": true,
+  "contexts": 1,
+  "sources": [
+   "src/next/exec/kernels/limbs.ts"
+  ],
+  "seed": "1",
+  "out": "/tmp/ga-1",
+  "only": [
+   "next/exec/kernels/limbs.ts:M1",
+   "next/exec/kernels/limbs.ts:M2",
+   "next/exec/kernels/limbs.ts:M3",
+   "next/exec/kernels/limbs.ts:M4",
+   "next/exec/kernels/limbs.ts:M5",
+   "next/exec/kernels/limbs.ts:M6",
+   "next/exec/kernels/limbs.ts:M7",
+   "next/exec/kernels/limbs.ts:M8",
+   "next/exec/kernels/limbs.ts:M9",
+   "next/exec/kernels/limbs.ts:M10",
+   "next/exec/kernels/limbs.ts:M11",
+   "next/exec/kernels/limbs.ts:M12",
+   "next/exec/kernels/limbs.ts:M13",
+   "next/exec/kernels/limbs.ts:M14",
+   "next/exec/kernels/limbs.ts:M15",
+   "next/exec/kernels/limbs.ts:M16",
+   "next/exec/kernels/limbs.ts:M17",
+   "next/exec/kernels/limbs.ts:M18",
+   "next/exec/kernels/limbs.ts:M19",
+   "next/exec/kernels/limbs.ts:M20",
+   "next/exec/kernels/limbs.ts:M21",
+   "next/exec/kernels/limbs.ts:M22",
+   "next/exec/kernels/limbs.ts:M23",
+   "next/exec/kernels/limbs.ts:M24",
+   "next/exec/kernels/limbs.ts:M25",
+   "next/exec/kernels/limbs.ts:M26",
+   "next/exec/kernels/limbs.ts:M27",
+   "next/exec/kernels/limbs.ts:M28",
+   "next/exec/kernels/limbs.ts:M29",
+   "next/exec/kernels/limbs.ts:M30",
+   "next/exec/kernels/limbs.ts:M31",
+   "next/exec/kernels/limbs.ts:M32",
+   "next/exec/kernels/limbs.ts:M33",
+   "next/exec/kernels/limbs.ts:M34",
+   "next/exec/kernels/limbs.ts:M35",
+   "next/exec/kernels/limbs.ts:M36",
+   "next/exec/kernels/limbs.ts:M37",
+   "next/exec/kernels/limbs.ts:M38",
+   "next/exec/kernels/limbs.ts:M39",
+   "next/exec/kernels/limbs.ts:M40",
+   "next/exec/kernels/limbs.ts:M41",
+   "next/exec/kernels/limbs.ts:M42",
+   "next/exec/kernels/limbs.ts:M43",
+   "next/exec/kernels/limbs.ts:M44",
+   "next/exec/kernels/limbs.ts:M45",
+   "next/exec/kernels/limbs.ts:M46",
+   "next/exec/kernels/limbs.ts:M47",
+   "next/exec/kernels/limbs.ts:M48",
+   "next/exec/kernels/limbs.ts:M49",
+   "next/exec/kernels/limbs.ts:M50"
+  ],
+  "testTimeout": 120000,
+  "hangLimit": 60000,
+  "retiredFirstLimit": false,
+  "retiredMutantLimit": false,
+  "pool": "threads",
+  "config": "vitest.oracles-scratch.config.ts"
+ },
+ "provisional": false,
+ "baseline": [
+  {
+   "file": "src/next/exec/agg/aggregate-pglite.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 12,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/agg/fused.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 4,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/agg/numeric-fixed.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 6,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/agg/review-1.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 8,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/agg/typed-layout.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 8,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/kernels/arith.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 17,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/kernels/decimal-cast-history.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 3,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/kernels/decimal-div.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 4,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/kernels/numeric.oracle.test.ts",
+   "ordinary": false,
+   "replays": true,
+   "passed": 6,
+   "failed": 0,
+   "skipped": 19
+  },
+  {
+   "file": "src/next/exec/kernels/pglite.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 19,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/kernels/round-pglite.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 3,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/window-bigint-accounting.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 4,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/exec/window.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 39,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/testing/executor-numeric-fixed.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 2,
+   "failed": 0,
+   "skipped": 0
+  },
+  {
+   "file": "src/next/testing/numeric-range-postgres.test.ts",
+   "ordinary": true,
+   "replays": true,
+   "passed": 47,
+   "failed": 0,
+   "skipped": 0
+  }
+ ],
+ "excluded": [],
+ "nondeterministic": [],
+ "typecheck": {
+  "config": "tsconfig.json",
+  "checked": [
+   "src/next/exec/kernels/numeric.oracle.test.ts"
+  ],
+  "uncovered": [],
+  "skipped": [],
+  "diagnostics": []
+ },
+ "mutantSeconds": 314.121,
+ "evidence": {
+  "reused": 0,
+  "computed": 185,
+  "cut": 0,
+  "idle": 0,
+  "spin": 1,
+  "rerun": 0,
+  "unchanged": 1,
+  "budget": 0
+ },
+ "results": [
+  {
+   "id": "next/exec/kernels/limbs.ts:M1",
+   "number": 1,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 18,
+   "endLine": 18,
+   "position": 945,
+   "operator": "if-true",
+   "original": "new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1",
+   "replacement": "true",
+   "anchor": "if ( new Uint8Array ( new Uint32Array ( [ 1 ] ) . buffer ) [ 0 ] !== 1 ) throw new Error ( \"The executor's limb arithmetic assumes a little-endian platform\" ) ;",
+   "function": "<module>",
+   "key": "src/next/exec/kernels/limbs.ts#<module>:if-true:if ( new Uint8Array ( new Uint32Array ( [ 1 ] ) . buffer ) [ 0 ] !== 1 ) throw new Error ( \"The executor's limb arithmetic assumes a little-endian platform\" ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "setup-error",
+   "detail": "The executor's limb arithmetic assumes a little-endian platform",
+   "seconds": 0
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M2",
+   "number": 2,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 18,
+   "endLine": 18,
+   "position": 945,
+   "operator": "if-false",
+   "original": "new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1",
+   "replacement": "false",
+   "anchor": "if ( new Uint8Array ( new Uint32Array ( [ 1 ] ) . buffer ) [ 0 ] !== 1 ) throw new Error ( \"The executor's limb arithmetic assumes a little-endian platform\" ) ;",
+   "function": "<module>",
+   "key": "src/next/exec/kernels/limbs.ts#<module>:if-false:if ( new Uint8Array ( new Uint32Array ( [ 1 ] ) . buffer ) [ 0 ] !== 1 ) throw new Error ( \"The executor's limb arithmetic assumes a little-endian platform\" ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 0,
+   "changedTests": [],
+   "class": "branch-never-taken",
+   "wanted": "true",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M3",
+   "number": 3,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 18,
+   "endLine": 18,
+   "position": 992,
+   "operator": "binary-swap",
+   "original": "!==",
+   "replacement": "===",
+   "anchor": "if ( new Uint8Array ( new Uint32Array ( [ 1 ] ) . buffer ) [ 0 ] !== 1 ) throw new Error ( \"The executor's limb arithmetic assumes a little-endian platform\" ) ;",
+   "function": "<module>",
+   "key": "src/next/exec/kernels/limbs.ts#<module>:binary-swap:if ( new Uint8Array ( new Uint32Array ( [ 1 ] ) . buffer ) [ 0 ] !== 1 ) throw new Error ( \"The executor's limb arithmetic assumes a little-endian platform\" ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "setup-error",
+   "detail": "The executor's limb arithmetic assumes a little-endian platform",
+   "seconds": 0
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M4",
+   "number": 4,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 30,
+   "endLine": 30,
+   "position": 1629,
+   "operator": "return-undefined",
+   "original": "new Uint32Array(values.buffer, values.byteOffset, values.length * 2)",
+   "replacement": "undefined",
+   "anchor": "return new Uint32Array ( values . buffer , values . byteOffset , values . length * 2 ) ;",
+   "function": "int64Words",
+   "key": "src/next/exec/kernels/limbs.ts#int64Words:return-undefined:return new Uint32Array ( values . buffer , values . byteOffset , values . length * 2 ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.8840826240000315
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M5",
+   "number": 5,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 36,
+   "endLine": 36,
+   "position": 1855,
+   "operator": "binary-swap",
+   "original": "<",
+   "replacement": "<=",
+   "anchor": "const negative = v < 0 ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:binary-swap:const negative = v < 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 2.4335556760000183,
+   "changedTests": [],
+   "class": "not-observed",
+   "infectedBy": "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts > numeric-matches-postgresql > fixed seed 38423: generated",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M6",
+   "number": 6,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 39,
+   "endLine": 39,
+   "position": 1915,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 1 ] = Math . floor ( a / TWO32 ) >>> 0 ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:arithmetic-swap:t [ o + 1 ] = Math . floor ( a / TWO32 ) >>> 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.7758733200000134
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M7",
+   "number": 7,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 39,
+   "endLine": 39,
+   "position": 1922,
+   "operator": "value-undefined",
+   "original": "Math.floor(a / TWO32)",
+   "replacement": "undefined",
+   "anchor": "t [ o + 1 ] = Math . floor ( a / TWO32 ) >>> 0 ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:value-undefined:t [ o + 1 ] = Math . floor ( a / TWO32 ) >>> 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.721355894999986
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M8",
+   "number": 8,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 40,
+   "endLine": 40,
+   "position": 1957,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 2 ] = 0 ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:arithmetic-swap:t [ o + 2 ] = 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.8448461160000298
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M9",
+   "number": 9,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 41,
+   "endLine": 41,
+   "position": 1973,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 3 ] = 0 ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:arithmetic-swap:t [ o + 3 ] = 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 2.311276439999987
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M10",
+   "number": 10,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 42,
+   "endLine": 42,
+   "position": 1989,
+   "operator": "if-true",
+   "original": "negative",
+   "replacement": "true",
+   "anchor": "if ( negative ) negate ( t , to ) ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:if-true:if ( negative ) negate ( t , to ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.772468430000008
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M11",
+   "number": 11,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 42,
+   "endLine": 42,
+   "position": 1989,
+   "operator": "if-false",
+   "original": "negative",
+   "replacement": "false",
+   "anchor": "if ( negative ) negate ( t , to ) ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:if-false:if ( negative ) negate ( t , to ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.870094637000002
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M12",
+   "number": 12,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 42,
+   "endLine": 42,
+   "position": 1999,
+   "operator": "delete-call",
+   "original": "negate(t, to);",
+   "replacement": ";",
+   "anchor": "negate ( t , to ) ;",
+   "function": "setNumber",
+   "key": "src/next/exec/kernels/limbs.ts#setNumber:delete-call:negate ( t , to ) ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.8744639839999726
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M13",
+   "number": 13,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 48,
+   "endLine": 48,
+   "position": 2243,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "const hi = words [ index * 2 + 1 ] ?? 0 ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:binary-swap:const hi = words [ index * 2 + 1 ] ?? 0 ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M14",
+   "number": 14,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 48,
+   "endLine": 48,
+   "position": 2238,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "const hi = words [ index * 2 + 1 ] ?? 0 ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:arithmetic-swap:const hi = words [ index * 2 + 1 ] ?? 0 ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M15",
+   "number": 15,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 49,
+   "endLine": 49,
+   "position": 2275,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "t [ o ] = words [ index * 2 ] ?? 0 ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:binary-swap:t [ o ] = words [ index * 2 ] ?? 0 ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M16",
+   "number": 16,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 50,
+   "endLine": 50,
+   "position": 2287,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 1 ] = hi ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:arithmetic-swap:t [ o + 1 ] = hi ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M17",
+   "number": 17,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 51,
+   "endLine": 51,
+   "position": 2328,
+   "operator": "binary-swap",
+   "original": "===",
+   "replacement": "!==",
+   "anchor": "const extension = hi >>> 31 === 1 ? 0xffff_ffff : 0 ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:binary-swap:const extension = hi >>> 31 === 1 ? 0xffff_ffff : 0 ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M18",
+   "number": 18,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 52,
+   "endLine": 52,
+   "position": 2359,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 2 ] = extension ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:arithmetic-swap:t [ o + 2 ] = extension ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M19",
+   "number": 19,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 53,
+   "endLine": 53,
+   "position": 2383,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 3 ] = extension ;",
+   "function": "setInt64",
+   "key": "src/next/exec/kernels/limbs.ts#setInt64:arithmetic-swap:t [ o + 3 ] = extension ;",
+   "oracleFiles": [],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "unreached",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M20",
+   "number": 20,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 59,
+   "endLine": 59,
+   "position": 2547,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "t [ o ] = s [ f ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:binary-swap:t [ o ] = s [ f ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.9823083060000208
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M21",
+   "number": 21,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 60,
+   "endLine": 60,
+   "position": 2559,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 1 ] = s [ f + 1 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:arithmetic-swap:t [ o + 1 ] = s [ f + 1 ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.9946034100000398
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M22",
+   "number": 22,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 60,
+   "endLine": 60,
+   "position": 2575,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "t [ o + 1 ] = s [ f + 1 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:binary-swap:t [ o + 1 ] = s [ f + 1 ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.6614816979999887
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M23",
+   "number": 23,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 60,
+   "endLine": 60,
+   "position": 2570,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 1 ] = s [ f + 1 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:arithmetic-swap:t [ o + 1 ] = s [ f + 1 ] ?? 0 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.6136476179999881
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M24",
+   "number": 24,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 61,
+   "endLine": 61,
+   "position": 2587,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 2 ] = s [ f + 2 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:arithmetic-swap:t [ o + 2 ] = s [ f + 2 ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.5726387380000086
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M25",
+   "number": 25,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 61,
+   "endLine": 61,
+   "position": 2603,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "t [ o + 2 ] = s [ f + 2 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:binary-swap:t [ o + 2 ] = s [ f + 2 ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.9969313329999567
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M26",
+   "number": 26,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 61,
+   "endLine": 61,
+   "position": 2598,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 2 ] = s [ f + 2 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:arithmetic-swap:t [ o + 2 ] = s [ f + 2 ] ?? 0 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.6057535660000286
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M27",
+   "number": 27,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 62,
+   "endLine": 62,
+   "position": 2615,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 3 ] = s [ f + 3 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:arithmetic-swap:t [ o + 3 ] = s [ f + 3 ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.56566730500001
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M28",
+   "number": 28,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 62,
+   "endLine": 62,
+   "position": 2631,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "t [ o + 3 ] = s [ f + 3 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:binary-swap:t [ o + 3 ] = s [ f + 3 ] ?? 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.5300548150000395
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M29",
+   "number": 29,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 62,
+   "endLine": 62,
+   "position": 2626,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "t [ o + 3 ] = s [ f + 3 ] ?? 0 ;",
+   "function": "copy",
+   "key": "src/next/exec/kernels/limbs.ts#copy:arithmetic-swap:t [ o + 3 ] = s [ f + 3 ] ?? 0 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.9885485409999966
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M30",
+   "number": 30,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 66,
+   "endLine": 66,
+   "position": 2715,
+   "operator": "return-undefined",
+   "original": "(t[at * 4 + 3] ?? 0) >>> 31 === 1",
+   "replacement": "undefined",
+   "anchor": "return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "function": "isNegative",
+   "key": "src/next/exec/kernels/limbs.ts#isNegative:return-undefined:return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.5229348030000691
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M31",
+   "number": 31,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 66,
+   "endLine": 66,
+   "position": 2743,
+   "operator": "binary-swap",
+   "original": "===",
+   "replacement": "!==",
+   "anchor": "return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "function": "isNegative",
+   "key": "src/next/exec/kernels/limbs.ts#isNegative:binary-swap:return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.4924531669999705
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M32",
+   "number": 32,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 66,
+   "endLine": 66,
+   "position": 2730,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "function": "isNegative",
+   "key": "src/next/exec/kernels/limbs.ts#isNegative:binary-swap:return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.4753052760000573
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M33",
+   "number": 33,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 66,
+   "endLine": 66,
+   "position": 2725,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "function": "isNegative",
+   "key": "src/next/exec/kernels/limbs.ts#isNegative:arithmetic-swap:return ( t [ at * 4 + 3 ] ?? 0 ) >>> 31 === 1 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/fused.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-cast-history.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/round-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated",
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 8.352
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M34",
+   "number": 34,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2844,
+   "operator": "return-undefined",
+   "original": "((t[o] ?? 0) | (t[o + 1] ?? 0) | (t[o + 2] ?? 0) | (t[o + 3] ?? 0)) === 0",
+   "replacement": "undefined",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:return-undefined:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 1.8465314879999497,
+   "changedTests": [],
+   "class": "not-distinguished",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M35",
+   "number": 35,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2912,
+   "operator": "binary-swap",
+   "original": "===",
+   "replacement": "!==",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:binary-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.6714748220000184
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M36",
+   "number": 36,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2851,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:binary-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.8202461500000209
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M37",
+   "number": 37,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2869,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:binary-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;~3",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 2.3162097079999513,
+   "changedTests": [],
+   "class": "not-distinguished",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M38",
+   "number": 38,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2864,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:arithmetic-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 1.8171800000000513,
+   "changedTests": [],
+   "class": "not-observed",
+   "infectedBy": "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts > numeric-matches-postgresql > fixed seed 38423: generated",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M39",
+   "number": 39,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2887,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:binary-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;~4",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 1.905599670000025,
+   "changedTests": [],
+   "class": "not-distinguished",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M40",
+   "number": 40,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2882,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:arithmetic-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 1.8128637259999523,
+   "changedTests": [],
+   "class": "not-observed",
+   "infectedBy": "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts > numeric-matches-postgresql > fixed seed 38423: generated",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M41",
+   "number": 41,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2905,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:binary-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;~5",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 2.3771807859999825,
+   "changedTests": [],
+   "class": "not-distinguished",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M42",
+   "number": 42,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 71,
+   "endLine": 71,
+   "position": 2900,
+   "operator": "arithmetic-swap",
+   "original": "+",
+   "replacement": "-",
+   "anchor": "return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;",
+   "function": "isZero",
+   "key": "src/next/exec/kernels/limbs.ts#isZero:arithmetic-swap:return ( ( t [ o ] ?? 0 ) | ( t [ o + 1 ] ?? 0 ) | ( t [ o + 2 ] ?? 0 ) | ( t [ o + 3 ] ?? 0 ) ) === 0 ;~3",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/numeric-range-postgres.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 1.8854844969999975,
+   "changedTests": [],
+   "class": "not-observed",
+   "infectedBy": "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts > numeric-matches-postgresql > fixed seed 38423: generated",
+   "testOutcome": "survived"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M43",
+   "number": 43,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 76,
+   "endLine": 76,
+   "position": 3009,
+   "operator": "return-undefined",
+   "original": "isNegative(t, at) ? -1 : isZero(t, at) ? 0 : 1",
+   "replacement": "undefined",
+   "anchor": "return isNegative ( t , at ) ? - 1 : isZero ( t , at ) ? 0 : 1 ;",
+   "function": "sign",
+   "key": "src/next/exec/kernels/limbs.ts#sign:return-undefined:return isNegative ( t , at ) ? - 1 : isZero ( t , at ) ? 0 : 1 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.6598347569999752
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M44",
+   "number": 44,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 76,
+   "endLine": 76,
+   "position": 3009,
+   "operator": "value-undefined",
+   "original": "isNegative(t, at)",
+   "replacement": "undefined",
+   "anchor": "return isNegative ( t , at ) ? - 1 : isZero ( t , at ) ? 0 : 1 ;",
+   "function": "sign",
+   "key": "src/next/exec/kernels/limbs.ts#sign:value-undefined:return isNegative ( t , at ) ? - 1 : isZero ( t , at ) ? 0 : 1 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.5244138990000355
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M45",
+   "number": 45,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 76,
+   "endLine": 76,
+   "position": 3034,
+   "operator": "value-undefined",
+   "original": "isZero(t, at)",
+   "replacement": "undefined",
+   "anchor": "return isNegative ( t , at ) ? - 1 : isZero ( t , at ) ? 0 : 1 ;",
+   "function": "sign",
+   "key": "src/next/exec/kernels/limbs.ts#sign:value-undefined:return isNegative ( t , at ) ? - 1 : isZero ( t , at ) ? 0 : 1 ;~2",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 2.1886378010000334,
+   "changedTests": [],
+   "class": "not-distinguished",
+   "testOutcome": "unregistered-kill"
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M46",
+   "number": 46,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 83,
+   "endLine": 83,
+   "position": 3268,
+   "operator": "loop-false",
+   "original": "k < 4",
+   "replacement": "false",
+   "anchor": "for ( let k = 0 ; k < 4 ; k ++ ) { const v = ( ~ ( t [ o + k ] ?? 0 ) >>> 0 ) + carry ; t [ o + k ] = v >>> 0 ; carry = v > 0xffff_ffff ? 1 : 0 ; }",
+   "function": "negate",
+   "key": "src/next/exec/kernels/limbs.ts#negate:loop-false:for ( let k = 0 ; k < 4 ; k ++ ) { const v = ( ~ ( t [ o + k ] ?? 0 ) >>> 0 ) + carry ; t [ o + k ] = v >>> 0 ; carry = v > 0xffff_ffff ? 1 : 0 ; }",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.5713023619999875
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M47",
+   "number": 47,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 83,
+   "endLine": 83,
+   "position": 3270,
+   "operator": "binary-swap",
+   "original": "<",
+   "replacement": "<=",
+   "anchor": "for ( let k = 0 ; k < 4 ; k ++ ) { const v = ( ~ ( t [ o + k ] ?? 0 ) >>> 0 ) + carry ; t [ o + k ] = v >>> 0 ; carry = v > 0xffff_ffff ? 1 : 0 ; }",
+   "function": "negate",
+   "key": "src/next/exec/kernels/limbs.ts#negate:binary-swap:for ( let k = 0 ; k < 4 ; k ++ ) { const v = ( ~ ( t [ o + k ] ?? 0 ) >>> 0 ) + carry ; t [ o + k ] = v >>> 0 ; carry = v > 0xffff_ffff ? 1 : 0 ; }",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.4672041919999756
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M48",
+   "number": 48,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 84,
+   "endLine": 84,
+   "position": 3308,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "const v = ( ~ ( t [ o + k ] ?? 0 ) >>> 0 ) + carry ;",
+   "function": "negate",
+   "key": "src/next/exec/kernels/limbs.ts#negate:binary-swap:const v = ( ~ ( t [ o + k ] ?? 0 ) >>> 0 ) + carry ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.4807137890000595
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M49",
+   "number": 49,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 86,
+   "endLine": 86,
+   "position": 3368,
+   "operator": "binary-swap",
+   "original": ">",
+   "replacement": ">=",
+   "anchor": "carry = v > 0xffff_ffff ? 1 : 0 ;",
+   "function": "negate",
+   "key": "src/next/exec/kernels/limbs.ts#negate:binary-swap:carry = v > 0xffff_ffff ? 1 : 0 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts"
+   ],
+   "outcome": "killed",
+   "by": [
+    "numeric-matches-postgresql > fixed seed 38423: generated"
+   ],
+   "laws": [
+    "(unnamed)",
+    "pg"
+   ],
+   "randomAlso": false,
+   "seconds": 1.965411960000056
+  },
+  {
+   "id": "next/exec/kernels/limbs.ts:M50",
+   "number": 50,
+   "source": "src/next/exec/kernels/limbs.ts",
+   "line": 103,
+   "endLine": 103,
+   "position": 3729,
+   "operator": "binary-swap",
+   "original": "??",
+   "replacement": "&&",
+   "anchor": "const signA = ( a [ ao + 3 ] ?? 0 ) >>> 31 ;",
+   "function": "addTo",
+   "key": "src/next/exec/kernels/limbs.ts#addTo:binary-swap:const signA = ( a [ ao + 3 ] ?? 0 ) >>> 31 ;",
+   "oracleFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/numeric.oracle.test.ts"
+   ],
+   "ordinaryFiles": [
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/aggregate-pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/numeric-fixed.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/review-1.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/agg/typed-layout.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/arith.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/decimal-div.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/exec/kernels/pglite.test.ts",
+    "/home/user/workspace/sweep-wt/packages/core/src/next/testing/executor-numeric-fixed.test.ts"
+   ],
+   "outcome": "survived",
+   "seconds": 1.8311774599999189,
+   "changedTests": [],
+   "class": "not-distinguished",
+   "testOutcome": "unregistered-kill"
+  }
+ ]
+}

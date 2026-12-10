@@ -1,0 +1,248 @@
+{"n":1,"f":"<module>","line":18,"pos":945,"o":"new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1","r":"true","out":"setup-error","cls":null}
+{"n":2,"f":"<module>","line":18,"pos":945,"o":"new Uint8Array(new Uint32Array([1]).buffer)[0] !== 1","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":3,"f":"<module>","line":18,"pos":992,"o":"!==","r":"===","out":"setup-error","cls":null}
+{"n":5,"f":"setNumber","line":36,"pos":1855,"o":"<","r":"<=","out":"survived","cls":"not-observed"}
+{"n":17,"f":"setInt64","line":51,"pos":2328,"o":"===","r":"!==","out":"unreached","cls":null}
+{"n":18,"f":"setInt64","line":52,"pos":2359,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":19,"f":"setInt64","line":53,"pos":2383,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":13,"f":"setInt64","line":48,"pos":2243,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":14,"f":"setInt64","line":48,"pos":2238,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":15,"f":"setInt64","line":49,"pos":2275,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":16,"f":"setInt64","line":50,"pos":2287,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":34,"f":"isZero","line":71,"pos":2844,"o":"((t[o] ?? 0) | (t[o + 1] ?? 0) | (t[o + 2] ?? 0) | (t[o + 3] ?? 0)) === 0","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":37,"f":"isZero","line":71,"pos":2869,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":38,"f":"isZero","line":71,"pos":2864,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":39,"f":"isZero","line":71,"pos":2887,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":40,"f":"isZero","line":71,"pos":2882,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":41,"f":"isZero","line":71,"pos":2905,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":42,"f":"isZero","line":71,"pos":2900,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":45,"f":"sign","line":76,"pos":3034,"o":"isZero(t, at)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":50,"f":"addTo","line":103,"pos":3729,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":51,"f":"addTo","line":103,"pos":3724,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":52,"f":"addTo","line":104,"pos":3771,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":53,"f":"addTo","line":104,"pos":3766,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":60,"f":"addTo","line":112,"pos":4075,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":61,"f":"addTo","line":112,"pos":4070,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":62,"f":"addTo","line":115,"pos":4194,"o":"subtract &&\n    (b[bo + 3] ?? 0) === 0x8000_0000 &&\n    ((b[bo] ?? 0) | (b[bo + 1] ?? 0) | (b[bo + 2] ?? 0)) === 0","r":"true","out":"survived","cls":"not-observed"}
+{"n":63,"f":"addTo","line":115,"pos":4194,"o":"subtract &&\n    (b[bo + 3] ?? 0) === 0x8000_0000 &&\n    ((b[bo] ?? 0) | (b[bo + 1] ?? 0) | (b[bo + 2] ?? 0)) === 0","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":64,"f":"addTo","line":116,"pos":4243,"o":"&&","r":"||","out":"survived","cls":"not-distinguished"}
+{"n":69,"f":"addTo","line":117,"pos":4303,"o":"===","r":"!==","out":"unreached","cls":null}
+{"n":70,"f":"addTo","line":117,"pos":4258,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":71,"f":"addTo","line":117,"pos":4277,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":72,"f":"addTo","line":117,"pos":4272,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":73,"f":"addTo","line":117,"pos":4296,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":74,"f":"addTo","line":117,"pos":4291,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":75,"f":"addTo","line":119,"pos":4324,"o":"signA === 1","r":"undefined","out":"unreached","cls":null}
+{"n":76,"f":"addTo","line":119,"pos":4330,"o":"===","r":"!==","out":"unreached","cls":null}
+{"n":65,"f":"addTo","line":115,"pos":4203,"o":"&&","r":"||","out":"survived","cls":"not-distinguished"}
+{"n":66,"f":"addTo","line":116,"pos":4227,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":67,"f":"addTo","line":116,"pos":4221,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":68,"f":"addTo","line":116,"pos":4216,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":81,"f":"addTo","line":120,"pos":4373,"o":"!==","r":"===","out":"survived","cls":"not-observed"}
+{"n":77,"f":"addTo","line":120,"pos":4346,"o":"!(signA === signB && signR !== signA)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":78,"f":"addTo","line":120,"pos":4346,"o":"!","r":"","out":"survived","cls":"not-observed"}
+{"n":79,"f":"addTo","line":120,"pos":4364,"o":"&&","r":"||","out":"survived","cls":"not-distinguished"}
+{"n":80,"f":"addTo","line":120,"pos":4354,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":85,"f":"multiplyMagnitude","line":129,"pos":4719,"o":"Math.floor(v / TWO32)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":86,"f":"multiplyMagnitude","line":131,"pos":4755,"o":"carry === 0 && (t[o + 3] ?? 0) >>> 31 === 0","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":89,"f":"multiplyMagnitude","line":131,"pos":4793,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":90,"f":"multiplyMagnitude","line":131,"pos":4780,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":91,"f":"multiplyMagnitude","line":131,"pos":4775,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":93,"f":"scaleUp","line":136,"pos":4955,"o":"e === 0","r":"false","out":"survived","cls":"not-observed"}
+{"n":95,"f":"scaleUp","line":136,"pos":4971,"o":"true","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":96,"f":"scaleUp","line":136,"pos":4971,"o":"true","r":"false","out":"survived","cls":"not-observed"}
+{"n":97,"f":"scaleUp","line":137,"pos":4996,"o":"isNegative(t, at)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":99,"f":"scaleUp","line":138,"pos":5021,"o":"negative","r":"false","out":"survived","cls":"not-observed"}
+{"n":100,"f":"scaleUp","line":138,"pos":5031,"o":"negate(t, at);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":101,"f":"scaleUp","line":139,"pos":5052,"o":"isNegative(t, at)","r":"true","out":"survived","cls":"not-observed"}
+{"n":102,"f":"scaleUp","line":139,"pos":5052,"o":"isNegative(t, at)","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":103,"f":"scaleUp","line":139,"pos":5052,"o":"isNegative(t, at)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":104,"f":"scaleUp","line":139,"pos":5078,"o":"false","r":"undefined","out":"unreached","cls":null}
+{"n":109,"f":"scaleUp","line":144,"pos":5193,"o":"!multiplyMagnitude(t, o, 10 ** step)","r":"true","out":"survived","cls":"not-observed"}
+{"n":112,"f":"scaleUp","line":144,"pos":5194,"o":"multiplyMagnitude(t, o, 10 ** step)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":113,"f":"scaleUp","line":144,"pos":5238,"o":"false","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":118,"f":"scaleUp","line":148,"pos":5307,"o":"true","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":119,"f":"scaleUp","line":148,"pos":5307,"o":"true","r":"false","out":"survived","cls":"not-observed"}
+{"n":120,"f":"multiplyTo","line":166,"pos":5840,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":121,"f":"multiplyTo","line":166,"pos":5827,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":122,"f":"multiplyTo","line":166,"pos":5822,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":123,"f":"multiplyTo","line":167,"pos":5890,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":124,"f":"multiplyTo","line":167,"pos":5877,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":125,"f":"multiplyTo","line":167,"pos":5872,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":128,"f":"multiplyTo","line":171,"pos":5971,"o":"negA","r":"true","out":"survived","cls":"not-observed"}
+{"n":129,"f":"multiplyTo","line":171,"pos":5971,"o":"negA","r":"false","out":"survived","cls":"not-observed"}
+{"n":130,"f":"multiplyTo","line":171,"pos":5977,"o":"negate(sa, 14);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":131,"f":"multiplyTo","line":172,"pos":5999,"o":"negB","r":"true","out":"survived","cls":"not-observed"}
+{"n":132,"f":"multiplyTo","line":172,"pos":5999,"o":"negB","r":"false","out":"survived","cls":"not-observed"}
+{"n":133,"f":"multiplyTo","line":172,"pos":6005,"o":"negate(sa, 15);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":135,"f":"multiplyTo","line":173,"pos":6041,"o":"<","r":"<=","out":"survived","cls":"not-observed"}
+{"n":144,"f":"multiplyTo","line":182,"pos":6298,"o":"<","r":"<=","out":"survived","cls":"not-observed"}
+{"n":147,"f":"multiplyTo","line":184,"pos":6350,"o":"x === 0","r":"false","out":"survived","cls":"not-observed"}
+{"n":150,"f":"multiplyTo","line":185,"pos":6391,"o":"<","r":"<=","out":"survived","cls":"not-observed"}
+{"n":154,"f":"multiplyTo","line":190,"pos":6608,"o":"<","r":"<=","out":"survived","cls":"not-observed"}
+{"n":156,"f":"multiplyTo","line":193,"pos":6703,"o":"Math.floor(v / 65536)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":157,"f":"multiplyTo","line":194,"pos":6734,"o":"c >= 8","r":"true","out":"survived","cls":"not-observed"}
+{"n":160,"f":"multiplyTo","line":195,"pos":6754,"o":"digit !== 0","r":"true","out":"survived","cls":"not-observed"}
+{"n":163,"f":"multiplyTo","line":195,"pos":6774,"o":"false","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":169,"f":"multiplyTo","line":201,"pos":6936,"o":"carry !== 0 || (t[o + 3] ?? 0) >>> 31 === 1","r":"true","out":"survived","cls":"not-observed"}
+{"n":170,"f":"multiplyTo","line":201,"pos":6936,"o":"carry !== 0 || (t[o + 3] ?? 0) >>> 31 === 1","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":171,"f":"multiplyTo","line":201,"pos":6948,"o":"||","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":172,"f":"multiplyTo","line":201,"pos":6942,"o":"!==","r":"===","out":"survived","cls":"not-observed"}
+{"n":173,"f":"multiplyTo","line":201,"pos":6974,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":174,"f":"multiplyTo","line":201,"pos":6961,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":175,"f":"multiplyTo","line":201,"pos":6956,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":176,"f":"multiplyTo","line":201,"pos":6988,"o":"false","r":"undefined","out":"unreached","cls":null}
+{"n":177,"f":"multiplyTo","line":201,"pos":6988,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":182,"f":"multiplyTo","line":203,"pos":7040,"o":"true","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":183,"f":"multiplyTo","line":203,"pos":7040,"o":"true","r":"false","out":"survived","cls":"not-observed"}
+{"n":184,"f":"fitsInt64","line":209,"pos":7260,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":185,"f":"fitsInt64","line":209,"pos":7247,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":186,"f":"fitsInt64","line":209,"pos":7242,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":187,"f":"fitsInt64","line":210,"pos":7294,"o":"(t[o + 2] ?? 0) === extension && (t[o + 3] ?? 0) === extension","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":191,"f":"fitsInt64","line":210,"pos":7299,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":192,"f":"fitsInt64","line":210,"pos":7343,"o":"===","r":"!==","out":"survived","cls":"not-observed"}
+{"n":193,"f":"fitsInt64","line":210,"pos":7337,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":194,"f":"fitsInt64","line":210,"pos":7332,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":199,"f":"compare","line":223,"pos":7804,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":201,"f":"compare","line":224,"pos":7839,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":202,"f":"compare","line":224,"pos":7834,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":203,"f":"compare","line":225,"pos":7856,"o":"ha !== hb","r":"true","out":"survived","cls":"not-observed"}
+{"n":204,"f":"compare","line":225,"pos":7856,"o":"ha !== hb","r":"false","out":"survived","cls":"not-observed"}
+{"n":205,"f":"compare","line":225,"pos":7859,"o":"!==","r":"===","out":"survived","cls":"not-observed"}
+{"n":207,"f":"compare","line":225,"pos":7877,"o":"<","r":"<=","out":"survived","cls":"not-infected"}
+{"n":208,"f":"compare","line":226,"pos":7910,"o":"k >= 0","r":"false","out":"survived","cls":"not-distinguished"}
+{"n":211,"f":"compare","line":228,"pos":7979,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":212,"f":"compare","line":229,"pos":7993,"o":"x !== y","r":"true","out":"survived","cls":"not-observed"}
+{"n":213,"f":"compare","line":229,"pos":7993,"o":"x !== y","r":"false","out":"survived","cls":"not-observed"}
+{"n":214,"f":"compare","line":229,"pos":7995,"o":"!==","r":"===","out":"survived","cls":"not-observed"}
+{"n":216,"f":"compare","line":229,"pos":8011,"o":"<","r":"<=","out":"survived","cls":"not-infected"}
+{"n":217,"f":"compare","line":231,"pos":8038,"o":"0","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":218,"f":"setBigInt","line":239,"pos":8314,"o":"v < -(1n << 127n) || v >= 1n << 127n","r":"true","out":"unreached","cls":null}
+{"n":219,"f":"setBigInt","line":239,"pos":8314,"o":"v < -(1n << 127n) || v >= 1n << 127n","r":"false","out":"unreached","cls":null}
+{"n":220,"f":"setBigInt","line":239,"pos":8332,"o":"||","r":"&&","out":"unreached","cls":null}
+{"n":221,"f":"setBigInt","line":239,"pos":8316,"o":"<","r":"<=","out":"unreached","cls":null}
+{"n":222,"f":"setBigInt","line":239,"pos":8337,"o":">=","r":">","out":"unreached","cls":null}
+{"n":223,"f":"setBigInt","line":239,"pos":8359,"o":"false","r":"undefined","out":"unreached","cls":null}
+{"n":224,"f":"setBigInt","line":239,"pos":8359,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":225,"f":"setBigInt","line":240,"pos":8378,"o":"BigInt.asUintN(128, v)","r":"undefined","out":"unreached","cls":null}
+{"n":226,"f":"setBigInt","line":242,"pos":8431,"o":"Number(u & 0xffff_ffffn)","r":"undefined","out":"unreached","cls":null}
+{"n":227,"f":"setBigInt","line":243,"pos":8463,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":228,"f":"setBigInt","line":243,"pos":8470,"o":"Number((u >> 32n) & 0xffff_ffffn)","r":"undefined","out":"unreached","cls":null}
+{"n":229,"f":"setBigInt","line":244,"pos":8511,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":230,"f":"setBigInt","line":244,"pos":8518,"o":"Number((u >> 64n) & 0xffff_ffffn)","r":"undefined","out":"unreached","cls":null}
+{"n":231,"f":"setBigInt","line":245,"pos":8559,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":232,"f":"setBigInt","line":245,"pos":8566,"o":"Number(u >> 96n)","r":"undefined","out":"unreached","cls":null}
+{"n":233,"f":"setBigInt","line":246,"pos":8593,"o":"true","r":"undefined","out":"unreached","cls":null}
+{"n":234,"f":"setBigInt","line":246,"pos":8593,"o":"true","r":"false","out":"unreached","cls":null}
+{"n":235,"f":"toBigInt","line":253,"pos":8774,"o":"BigInt(t[o] ?? 0)","r":"undefined","out":"unreached","cls":null}
+{"n":236,"f":"toBigInt","line":253,"pos":8786,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":237,"f":"toBigInt","line":254,"pos":8799,"o":"BigInt(t[o + 1] ?? 0)","r":"undefined","out":"unreached","cls":null}
+{"n":238,"f":"toBigInt","line":254,"pos":8815,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":239,"f":"toBigInt","line":254,"pos":8810,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":240,"f":"toBigInt","line":255,"pos":8836,"o":"BigInt(t[o + 2] ?? 0)","r":"undefined","out":"unreached","cls":null}
+{"n":241,"f":"toBigInt","line":255,"pos":8852,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":242,"f":"toBigInt","line":255,"pos":8847,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":243,"f":"toBigInt","line":256,"pos":8873,"o":"BigInt(t[o + 3] ?? 0)","r":"undefined","out":"unreached","cls":null}
+{"n":244,"f":"toBigInt","line":256,"pos":8889,"o":"??","r":"&&","out":"unreached","cls":null}
+{"n":245,"f":"toBigInt","line":256,"pos":8884,"o":"+","r":"-","out":"unreached","cls":null}
+{"n":246,"f":"toBigInt","line":257,"pos":8913,"o":"BigInt.asIntN(128, unsigned)","r":"undefined","out":"unreached","cls":null}
+{"n":247,"f":"toBigInt","line":257,"pos":8913,"o":"BigInt.asIntN(128, unsigned)","r":"undefined","out":"unreached","cls":null}
+{"n":248,"f":"toDouble","line":263,"pos":9113,"o":"isNegative(t, at)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":249,"f":"toDouble","line":264,"pos":9138,"o":"!negative","r":"true","out":"survived","cls":"not-observed"}
+{"n":251,"f":"toDouble","line":264,"pos":9138,"o":"!","r":"","out":"survived","cls":"not-observed"}
+{"n":252,"f":"toDouble","line":265,"pos":9160,"o":"(\n      (t[o + 3] ?? 0) * 2 ** 96 + (t[o + 2] ?? 0) * 2 ** 64 + (t[o + 1] ?? 0) * TWO32 + (t[o] ?? 0)\n    )","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":253,"f":"toDouble","line":266,"pos":9178,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":254,"f":"toDouble","line":266,"pos":9173,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":255,"f":"toDouble","line":266,"pos":9206,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":256,"f":"toDouble","line":266,"pos":9201,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":257,"f":"toDouble","line":266,"pos":9234,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":258,"f":"toDouble","line":266,"pos":9229,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":259,"f":"toDouble","line":266,"pos":9256,"o":"??","r":"&&","out":"survived","cls":"not-distinguished"}
+{"n":260,"f":"toDouble","line":268,"pos":9271,"o":"copy(SCRATCH, 13, t, at);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":262,"f":"toDouble","line":270,"pos":9329,"o":"-toDouble(SCRATCH, 13)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":263,"f":"toDouble","line":270,"pos":9330,"o":"toDouble(SCRATCH, 13)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":267,"f":"POWERS_OF_TEN","line":277,"pos":9566,"o":"<","r":"<=","out":"survived","cls":"not-observed"}
+{"n":278,"f":"digitCount","line":289,"pos":9924,"o":"&&","r":"||","out":"survived","cls":"indeterminate"}
+{"n":279,"f":"digitCount","line":289,"pos":9919,"o":"<","r":"<=","out":"survived","cls":"not-infected"}
+{"n":280,"f":"digitCount","line":289,"pos":9971,"o":">=","r":">","out":"survived","cls":"not-observed"}
+{"n":283,"f":"divideTo","line":311,"pos":10618,"o":"Math.trunc(toDouble(n, ni) / toDouble(d, di))","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":284,"f":"divideTo","line":311,"pos":10629,"o":"toDouble(n, ni)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":105,"f":"scaleUp","line":139,"pos":5078,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":108,"f":"scaleUp","line":143,"pos":5166,"o":"Math.min(rest, 4)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":285,"f":"divideTo","line":311,"pos":10647,"o":"toDouble(d, di)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":286,"f":"divideTo","line":312,"pos":10671,"o":"!(Math.abs(estimate) < 2 ** 50)","r":"true","out":"survived","cls":"not-observed"}
+{"n":287,"f":"divideTo","line":312,"pos":10671,"o":"!(Math.abs(estimate) < 2 ** 50)","r":"false","out":"survived","cls":"not-observed"}
+{"n":288,"f":"divideTo","line":312,"pos":10671,"o":"!","r":"","out":"survived","cls":"not-observed"}
+{"n":289,"f":"divideTo","line":312,"pos":10692,"o":"<","r":"<=","out":"survived","cls":"not-infected"}
+{"n":290,"f":"divideTo","line":312,"pos":10673,"o":"Math.abs(estimate)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":291,"f":"divideTo","line":312,"pos":10711,"o":"false","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":293,"f":"divideTo","line":315,"pos":10803,"o":"Math.abs(toDouble(d, di)) >= 2 ** 125","r":"true","out":"survived","cls":"not-observed"}
+{"n":294,"f":"divideTo","line":315,"pos":10803,"o":"Math.abs(toDouble(d, di)) >= 2 ** 125","r":"false","out":"survived","cls":"not-observed"}
+{"n":295,"f":"divideTo","line":315,"pos":10829,"o":">=","r":">","out":"survived","cls":"not-infected"}
+{"n":296,"f":"divideTo","line":315,"pos":10803,"o":"Math.abs(toDouble(d, di))","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":297,"f":"divideTo","line":315,"pos":10812,"o":"toDouble(d, di)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":298,"f":"divideTo","line":315,"pos":10849,"o":"false","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":299,"f":"divideTo","line":315,"pos":10849,"o":"false","r":"true","out":"survived","cls":"not-observed"}
+{"n":300,"f":"divideTo","line":317,"pos":10923,"o":"copy(s, 8, n, ni);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":301,"f":"divideTo","line":318,"pos":10944,"o":"copy(s, 9, d, di);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":307,"f":"divideTo","line":322,"pos":11061,"o":"negD","r":"true","out":"survived","cls":"not-observed"}
+{"n":308,"f":"divideTo","line":322,"pos":11061,"o":"negD","r":"false","out":"survived","cls":"not-observed"}
+{"n":309,"f":"divideTo","line":322,"pos":11067,"o":"negate(s, 9);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":310,"f":"divideTo","line":323,"pos":11091,"o":"Math.abs(estimate)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":311,"f":"divideTo","line":324,"pos":11135,"o":"attempt < 4","r":"false","out":"survived","cls":"not-distinguished"}
+{"n":312,"f":"divideTo","line":324,"pos":11143,"o":"<","r":"<=","out":"survived","cls":"not-infected"}
+{"n":313,"f":"divideTo","line":325,"pos":11165,"o":"setNumber(s, 10, q);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":314,"f":"divideTo","line":326,"pos":11194,"o":"!multiplyTo(s, 11, s, 10, s, 9)","r":"true","out":"survived","cls":"not-observed"}
+{"n":315,"f":"divideTo","line":326,"pos":11194,"o":"!multiplyTo(s, 11, s, 10, s, 9)","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":316,"f":"divideTo","line":326,"pos":11194,"o":"!","r":"","out":"survived","cls":"not-observed"}
+{"n":317,"f":"divideTo","line":326,"pos":11195,"o":"multiplyTo(s, 11, s, 10, s, 9)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":318,"f":"divideTo","line":326,"pos":11234,"o":"false","r":"undefined","out":"unreached","cls":null}
+{"n":319,"f":"divideTo","line":326,"pos":11234,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":320,"f":"divideTo","line":327,"pos":11249,"o":"!addTo(s, 11, s, 8, s, 11, true)","r":"true","out":"survived","cls":"not-observed"}
+{"n":321,"f":"divideTo","line":327,"pos":11249,"o":"!addTo(s, 11, s, 8, s, 11, true)","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":322,"f":"divideTo","line":327,"pos":11249,"o":"!","r":"","out":"survived","cls":"not-observed"}
+{"n":323,"f":"divideTo","line":327,"pos":11250,"o":"addTo(s, 11, s, 8, s, 11, true)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":324,"f":"divideTo","line":327,"pos":11276,"o":"true","r":"false","out":"survived","cls":"not-observed"}
+{"n":325,"f":"divideTo","line":327,"pos":11290,"o":"false","r":"undefined","out":"unreached","cls":null}
+{"n":326,"f":"divideTo","line":327,"pos":11290,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":327,"f":"divideTo","line":328,"pos":11305,"o":"isNegative(s, 11)","r":"true","out":"survived","cls":"not-observed"}
+{"n":328,"f":"divideTo","line":328,"pos":11305,"o":"isNegative(s, 11)","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":329,"f":"divideTo","line":328,"pos":11305,"o":"isNegative(s, 11)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":330,"f":"divideTo","line":332,"pos":11370,"o":"compare(s, 11, s, 9) >= 0","r":"true","out":"survived","cls":"not-observed"}
+{"n":331,"f":"divideTo","line":332,"pos":11370,"o":"compare(s, 11, s, 9) >= 0","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":332,"f":"divideTo","line":332,"pos":11391,"o":">=","r":">","out":"survived","cls":"not-infected"}
+{"n":333,"f":"divideTo","line":332,"pos":11370,"o":"compare(s, 11, s, 9)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":335,"f":"divideTo","line":337,"pos":11510,"o":"round","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":336,"f":"divideTo","line":338,"pos":11525,"o":"addTo(s, 11, s, 11, s, 11, false);","r":";","out":"unreached","cls":null}
+{"n":337,"f":"divideTo","line":338,"pos":11552,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":338,"f":"divideTo","line":339,"pos":11624,"o":"compare(s, 11, s, 9) >= 0","r":"true","out":"unreached","cls":null}
+{"n":339,"f":"divideTo","line":339,"pos":11624,"o":"compare(s, 11, s, 9) >= 0","r":"false","out":"unreached","cls":null}
+{"n":340,"f":"divideTo","line":339,"pos":11645,"o":">=","r":">","out":"unreached","cls":null}
+{"n":341,"f":"divideTo","line":339,"pos":11624,"o":"compare(s, 11, s, 9)","r":"undefined","out":"unreached","cls":null}
+{"n":347,"f":"divideTo","line":343,"pos":11739,"o":"true","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":348,"f":"divideTo","line":343,"pos":11739,"o":"true","r":"false","out":"survived","cls":"not-observed"}
+{"n":349,"f":"divideTo","line":345,"pos":11758,"o":"false","r":"undefined","out":"unreached","cls":null}
+{"n":350,"f":"divideTo","line":345,"pos":11758,"o":"false","r":"true","out":"unreached","cls":null}
+{"n":352,"f":"leadingDigitOf","line":353,"pos":12041,"o":"isZero(t, at)","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":353,"f":"leadingDigitOf","line":353,"pos":12041,"o":"isZero(t, at)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":355,"f":"leadingDigitOf","line":359,"pos":12168,"o":"-","r":"+","out":"survived","cls":"not-observed"}
+{"n":357,"f":"leadingDigitOf","line":362,"pos":12289,"o":"copy(SCRATCH, 12, t, at);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":358,"f":"leadingDigitOf","line":363,"pos":12321,"o":"isNegative(SCRATCH, 12)","r":"true","out":"survived","cls":"not-observed"}
+{"n":362,"f":"leadingDigitOf","line":365,"pos":12394,"o":"shift <= 0","r":"true","out":"survived","cls":"not-observed"}
+{"n":363,"f":"leadingDigitOf","line":365,"pos":12394,"o":"shift <= 0","r":"false","out":"survived","cls":"not-observed"}
+{"n":364,"f":"leadingDigitOf","line":365,"pos":12400,"o":"<=","r":"<","out":"survived","cls":"not-observed"}
+{"n":366,"f":"leadingDigitOf","line":368,"pos":12493,"o":"Math.floor(toDouble(SCRATCH, 12) / 10 ** shift)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":367,"f":"leadingDigitOf","line":368,"pos":12504,"o":"toDouble(SCRATCH, 12)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":368,"f":"leadingDigitOf","line":370,"pos":12620,"o":"setNumber(SCRATCH, 11, first);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":369,"f":"leadingDigitOf","line":371,"pos":12655,"o":"multiplyTo(SCRATCH, 11, SCRATCH, 11, POWERS_OF_TEN, shift);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":370,"f":"leadingDigitOf","line":372,"pos":12723,"o":"compare(SCRATCH, 11, SCRATCH, 12) > 0","r":"true","out":"survived","cls":"not-observed"}
+{"n":371,"f":"leadingDigitOf","line":372,"pos":12723,"o":"compare(SCRATCH, 11, SCRATCH, 12) > 0","r":"false","out":"survived","cls":"not-observed"}
+{"n":372,"f":"leadingDigitOf","line":372,"pos":12757,"o":">","r":">=","out":"survived","cls":"not-observed"}
+{"n":373,"f":"leadingDigitOf","line":372,"pos":12723,"o":"compare(SCRATCH, 11, SCRATCH, 12)","r":"undefined","out":"survived","cls":"not-distinguished"}
+{"n":374,"f":"leadingDigitOf","line":374,"pos":12791,"o":"setNumber(SCRATCH, 11, first + 1);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":375,"f":"leadingDigitOf","line":374,"pos":12820,"o":"+","r":"-","out":"survived","cls":"not-observed"}
+{"n":376,"f":"leadingDigitOf","line":375,"pos":12832,"o":"multiplyTo(SCRATCH, 11, SCRATCH, 11, POWERS_OF_TEN, shift);","r":";","out":"survived","cls":"not-distinguished"}
+{"n":377,"f":"leadingDigitOf","line":376,"pos":12902,"o":"compare(SCRATCH, 11, SCRATCH, 12) <= 0","r":"true","out":"survived","cls":"not-observed"}
+{"n":378,"f":"leadingDigitOf","line":376,"pos":12902,"o":"compare(SCRATCH, 11, SCRATCH, 12) <= 0","r":"false","out":"survived","cls":"branch-never-taken"}
+{"n":379,"f":"leadingDigitOf","line":376,"pos":12936,"o":"<=","r":"<","out":"survived","cls":"not-infected"}
+{"n":380,"f":"leadingDigitOf","line":376,"pos":12902,"o":"compare(SCRATCH, 11, SCRATCH, 12)","r":"undefined","out":"survived","cls":"not-distinguished"}
