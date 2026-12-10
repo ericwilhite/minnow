@@ -9,6 +9,8 @@ import { afterEach, expect, it } from "vitest";
 import { autoStoreTestHooks, openAutoStore, resolveAutoStoreKind } from "./auto-store.js";
 import { DatabaseStoreUnavailableError } from "./errors.js";
 import { IndexedDbBlockStore } from "../storage/indexeddb.js";
+import { opfsDatabaseExists } from "../storage/opfs/store.js";
+import { MemoryOpfs } from "../testing/opfs-shim.js";
 import { MinnowDatabase } from "./database.js";
 import { settled } from "./client-audit-harness.js";
 
@@ -126,4 +128,191 @@ it("releases a reservation whose failed open left no database behind", async () 
   // Nothing held data, so the name is free to be chosen afresh — here by a context without OPFS.
   autoStoreTestHooks.opfsAvailable = async () => false;
   expect(await resolveAutoStoreKind("db")).toEqual({ kind: "indexeddb", reserved: true });
+});
+
+async function withOpfsGlobals(
+  options: {
+    getDirectory: () => Promise<FileSystemDirectoryHandle>;
+    syncAccessHandle?: boolean;
+  },
+  run: () => Promise<void>,
+): Promise<void> {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const originalFileHandle = Object.getOwnPropertyDescriptor(globalThis, "FileSystemFileHandle");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { storage: { getDirectory: options.getDirectory } },
+  });
+  Object.defineProperty(globalThis, "FileSystemFileHandle", {
+    configurable: true,
+    value:
+      options.syncAccessHandle === false
+        ? { prototype: {} }
+        : { prototype: { createSyncAccessHandle: () => undefined } },
+  });
+  try {
+    await run();
+  } finally {
+    if (originalNavigator === undefined) delete (globalThis as { navigator?: Navigator }).navigator;
+    else Object.defineProperty(globalThis, "navigator", originalNavigator);
+    if (originalFileHandle === undefined) {
+      delete (globalThis as { FileSystemFileHandle?: unknown }).FileSystemFileHandle;
+    } else {
+      Object.defineProperty(globalThis, "FileSystemFileHandle", originalFileHandle);
+    }
+  }
+}
+
+it("falls back to IndexedDB when Firefox or Safari private windows reject getDirectory()", async () => {
+  for (const [name, message] of [
+    ["SecurityError", "Security error when calling GetDirectory"],
+    ["UnknownError", "The operation failed for an unknown transient reason"],
+  ] as const) {
+    autoStoreTestHooks.indexedDB = new IDBFactory();
+    await withOpfsGlobals(
+      {
+        getDirectory: async () => {
+          throw new DOMException(message, name);
+        },
+      },
+      async () => {
+        await expect(
+          resolveAutoStoreKind("app", {
+            opfsDatabaseExists: (candidate) => opfsDatabaseExists({ name: candidate }),
+          }),
+          name,
+        ).resolves.toEqual({ kind: "indexeddb", reserved: true });
+      },
+    );
+  }
+});
+
+it("still prefers OPFS when getDirectory() and sync access handles work", async () => {
+  autoStoreTestHooks.indexedDB = new IDBFactory();
+  const shim = new MemoryOpfs();
+  await withOpfsGlobals(
+    {
+      getDirectory: async () => shim.root,
+    },
+    async () => {
+      await expect(
+        resolveAutoStoreKind("app", {
+          opfsDatabaseExists: (candidate) => opfsDatabaseExists({ name: candidate }),
+        }),
+      ).resolves.toEqual({ kind: "opfs", reserved: true });
+    },
+  );
+});
+
+it("still refuses to fall back to IndexedDB when getDirectory() fails unexpectedly", async () => {
+  autoStoreTestHooks.indexedDB = new IDBFactory();
+  await withOpfsGlobals(
+    {
+      getDirectory: async () => {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      },
+    },
+    async () => {
+      await expect(
+        resolveAutoStoreKind("app", {
+          opfsDatabaseExists: (candidate) => opfsDatabaseExists({ name: candidate }),
+        }),
+      ).rejects.toMatchObject({ name: "QuotaExceededError" });
+    },
+  );
+});
+
+it("self-heals a brand-new auto open onto IndexedDB when opening OPFS is refused", async () => {
+  autoStoreTestHooks.indexedDB = new IDBFactory();
+  autoStoreTestHooks.opfsAvailable = async () => true;
+  autoStoreTestHooks.opfsDatabaseExists = async () => false;
+
+  const attempts: string[] = [];
+  const opened = await openAutoStore("fresh-refused", async (kind) => {
+    attempts.push(kind);
+    if (kind === "opfs") {
+      throw new DOMException("OPFS handle creation blocked", "SecurityError");
+    }
+    return { adapter: kind };
+  });
+
+  expect(attempts).toEqual(["opfs", "indexeddb"]);
+  expect(opened).toEqual({ kind: "indexeddb", store: { adapter: "indexeddb" } });
+  // The self-healed choice is remembered so future opens go straight to IndexedDB.
+  expect(await resolveAutoStoreKind("fresh-refused")).toEqual({
+    kind: "indexeddb",
+    reserved: false,
+  });
+});
+
+it("never falls back to IndexedDB when an existing OPFS database fails to open with SecurityError", async () => {
+  autoStoreTestHooks.indexedDB = new IDBFactory();
+  autoStoreTestHooks.opfsAvailable = async () => true;
+  autoStoreTestHooks.opfsDatabaseExists = async (name) => name === "existing-opfs";
+
+  const attempts: string[] = [];
+  await expect(
+    openAutoStore("existing-opfs", async (kind) => {
+      attempts.push(kind);
+      throw new DOMException("OPFS handle creation blocked", "SecurityError");
+    }),
+  ).rejects.toMatchObject({ name: "SecurityError" });
+  expect(attempts).toEqual(["opfs"]);
+});
+
+it("rebuilds a damaged minnowdb-store-choice database missing its choices store", async () => {
+  const indexedDB = new IDBFactory();
+  // Create a v1 choice database without the "choices" object store.
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open("minnowdb-store-choice", 1);
+    request.addEventListener("success", () => {
+      request.result.close();
+      resolve();
+    });
+    request.addEventListener("error", () => reject(request.error ?? new Error("open failed")));
+  });
+
+  autoStoreTestHooks.indexedDB = indexedDB;
+  autoStoreTestHooks.opfsAvailable = async () => false;
+  autoStoreTestHooks.opfsDatabaseExists = async () => false;
+
+  expect(await resolveAutoStoreKind("repaired")).toEqual({ kind: "indexeddb", reserved: true });
+  // The rebuilt choice database now remembers the choice cleanly.
+  expect(await resolveAutoStoreKind("repaired")).toEqual({ kind: "indexeddb", reserved: false });
+});
+
+it("prevents default on the intentional AbortError during the IndexedDB open probe", async () => {
+  let defaultPrevented = false;
+  const backing = new IDBFactory();
+  const probeFactory = {
+    open: (candidate: string, version?: number) => {
+      if (candidate !== "probe-abort") {
+        return version === undefined ? backing.open(candidate) : backing.open(candidate, version);
+      }
+      const request = new EventTarget() as IDBOpenDBRequest;
+      queueMicrotask(() => {
+        Object.defineProperty(request, "transaction", {
+          configurable: true,
+          value: {
+            abort: () => {
+              queueMicrotask(() => {
+                const errorEvent = new Event("error", { cancelable: true });
+                request.dispatchEvent(errorEvent);
+                defaultPrevented = errorEvent.defaultPrevented;
+              });
+            },
+          },
+        });
+        request.dispatchEvent(new Event("upgradeneeded"));
+      });
+      return request;
+    },
+  } as unknown as IDBFactory;
+
+  autoStoreTestHooks.indexedDB = probeFactory;
+  autoStoreTestHooks.opfsAvailable = async () => true;
+  autoStoreTestHooks.opfsDatabaseExists = async () => false;
+
+  expect(await resolveAutoStoreKind("probe-abort")).toEqual({ kind: "opfs", reserved: true });
+  expect(defaultPrevented).toBe(true);
 });

@@ -39,9 +39,9 @@ failing check.
 Minnow supports the current stable Chrome, Edge, Firefox, and Safari releases at the time a Minnow
 version is published. The engine requires `CompressionStream` and `DecompressionStream`.
 IndexedDB is the general durable adapter. OPFS additionally requires a dedicated worker and
-synchronous access handles; Safari 16.4 or newer provides those handles, but Safari private
-browsing does not provide OPFS. Applications that need that environment must use IndexedDB or
-memory instead.
+synchronous access handles; Safari 16.4 or newer provides those handles, and Firefox and Safari
+private browsing do not provide OPFS. Applications that need those environments must use IndexedDB
+or memory instead.
 
 The release gate runs the library and public site in the Chromium, Firefox, and WebKit versions
 pinned by the workspace's Playwright lockfile. Before a stable release, the same release candidate
@@ -49,7 +49,7 @@ is also exercised in current stable desktop Safari and iOS Safari. Playwright We
 cross-browser coverage, but it is not presented as a substitute for that Safari check.
 
 Embedded webviews, browser extensions with restricted storage, private modes other than the named
-Safari limitation, and browsers older than the current stable line are best-effort. Feature
+Firefox and Safari limitations, and browsers older than the current stable line are best-effort. Feature
 detection must fail clearly; it must not silently select a less durable store.
 
 ## Stored-data compatibility

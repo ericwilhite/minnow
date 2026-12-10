@@ -83,7 +83,7 @@ running an older build, before deleting a store; see [OPFS storage](/docs/storag
 
 Minnow needs `CompressionStream` and `DecompressionStream` plus a storage adapter. Current Chrome,
 Firefox, Safari, and Edge support IndexedDB in a window or worker. OPFS requires a dedicated worker and is
-unavailable in Safari private browsing.
+unavailable in Firefox and Safari private browsing.
 
 Minnow targets browsers. It does not ship a Node.js engine build. Use `MemoryBlockStore` or
 `fake-indexeddb` for Node-based tests. The [v1 support policy](/docs/reference/support#browser-support)

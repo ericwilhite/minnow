@@ -68,9 +68,12 @@ describe("compressed download budgets", () => {
     // catalog-ddl-sources.js (+509), optimizer.js (+187), migration-backfill.js (+41) and
     // schema.js (+34). Raise once by 3 KiB; the client is byte-identical and no next/ or test
     // input ships.
+    // DEV-1168 private-mode auto-store fallback and choice-store repair (engine/auto-store.js,
+    // storage/opfs/store.js): 580,919 combined gzip bytes (+548 over #156; 311 bytes over cap).
+    // Raise once by 512 bytes; the client is byte-identical and no next/ or test input ships.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(567 * 1024);
+    ).toBeLessThanOrEqual(567.5 * 1024);
   });
 });

@@ -1050,6 +1050,28 @@ The 1.0 rebuild reports SQLSTATE 22007 for malformed `DATE`, `TIMESTAMP`, and `T
 
 Released 0.x behavior is unchanged; no stored-format change or migration is required.
 
+## 0.20.1 — December 10, 2026
+
+Release packages: `@minnowdb/core@0.20.1`.
+
+- **`{ kind: "auto" }` stores now fall back to IndexedDB in Firefox and Safari private windows.**
+  Previously, `opfsDatabaseExists()` called `navigator.storage.getDirectory()` before
+  `opfsAvailable()` ran and rethrew the private-mode refusals (`SecurityError` in Firefox private
+  browsing, `UnknownError` in Safari private browsing / ephemeral WebKit, and `NotSupportedError`),
+  causing `client.ready()` to reject. Root-level `getDirectory()` refusals now answer that no OPFS
+  database exists in that context so `auto` selects IndexedDB, while unexpected `getDirectory()`
+  errors and any lookup error after obtaining a storage root still propagate so an uncertain probe
+  never shadows an existing database.
+- **Self-healing `auto` open and choice-store recovery.** A brand-new `auto` open whose OPFS open
+  is refused with `SecurityError` or `NotSupportedError` without leaving an OPFS database behind
+  releases its reservation and falls back to IndexedDB automatically. A damaged
+  `minnowdb-store-choice` database missing its `choices` object store is rebuilt automatically, and
+  the IndexedDB existence probe suppresses the intentional `AbortError` event when probing an
+  absent database.
+
+No stored format changes: IndexedDB schema 8 and OPFS layout 13 are unchanged, and no data
+migration is needed.
+
 ## 0.20.0 — November 7, 2026
 
 Release packages: `@minnowdb/core@0.20.0`.

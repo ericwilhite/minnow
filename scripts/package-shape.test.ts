@@ -333,7 +333,10 @@ describe("published core tarball", () => {
       // #156 NUMERIC modifiers and binding order: 1,041,109 packed / 4,495,713 unpacked
       // (+3,996 / +13,377 over b83e5d91). The shared front end accounts for the growth;
       // next/ stays excluded, and the unpacked and isolation limits still fit.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_041_500);
+      // DEV-1168 private-mode auto-store fallback and choice-store repair (engine/auto-store.js,
+      // storage/opfs/store.js): 1,042,030 packed bytes (+921 over #156; 530 bytes over cap).
+      // Raise packed once by 750; unpacked/isolation limits stay and next/ stays excluded.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_042_250);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");

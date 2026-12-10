@@ -92,7 +92,10 @@ const SQL_ENGINE_MODULES =
 // #156 NUMERIC modifiers and type-analysis order in the shared front end: 1,198,128 raw /
 // 360,392 gzip (+7,830 / +2,700 over b83e5d91). Mostly parser and binding code; the standalone
 // client is byte-identical, and no private rebuild or test module is reachable.
-const COMPLETE_ENTRY_RAW_BUDGET = 1170.25 * 1024;
+// DEV-1168 private-mode auto-store fallback and choice-store repair (engine/auto-store.js):
+// 1,198,674 raw (+546 over #156; 338 bytes over cap). Raise raw once by 512; gzip, client, and
+// isolation caps stay unchanged.
+const COMPLETE_ENTRY_RAW_BUDGET = 1170.75 * 1024;
 const COMPLETE_ENTRY_GZIP_BUDGET = 352.25 * 1024;
 // The engine with the larger durable adapter, OPFS.
 // JSON_TABLE metadata: 1,585,069 raw / 458,168 gzip bytes; counterfactual

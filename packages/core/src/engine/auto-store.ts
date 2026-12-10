@@ -11,7 +11,7 @@ export interface AutoStoreProbes {
 
 /**
  * The `{ kind: "auto" }` store: OPFS where this context can hold synchronous access handles,
- * IndexedDB where it cannot (Safari's private browsing, a page context, an older build).
+ * IndexedDB where it cannot (Firefox or Safari private browsing, a page context, an older build).
  *
  * The choice is made once per database name and remembered in a small IndexedDB record, so a
  * database created on one store is never silently reopened, empty, on the other: a remembered
@@ -23,6 +23,13 @@ export type AutoStoreKind = "opfs" | "indexeddb";
 
 const CHOICE_DATABASE = "minnowdb-store-choice";
 const CHOICE_STORE = "choices";
+const MAX_CHOICE_RESERVATION_ATTEMPTS = 8;
+const CHOICE_REPAIR_TIMEOUT_MS = 2_000;
+const OPFS_OPEN_REFUSALS: ReadonlySet<string> = new Set(["SecurityError", "NotSupportedError"]);
+
+function errorName(error: unknown): string {
+  return typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
+}
 
 /** Test seams: the OPFS probe and the IndexedDB factory that keeps the choices. */
 export const autoStoreTestHooks: {
@@ -34,7 +41,8 @@ export const autoStoreTestHooks: {
 
 /**
  * Whether OPFS is usable here: the directory handle resolves, and file handles expose
- * synchronous access — which only a dedicated worker has, and Safari's private browsing never.
+ * synchronous access — which only a dedicated worker has, and Firefox or Safari private browsing
+ * never.
  */
 export async function opfsAvailable(): Promise<boolean> {
   if (autoStoreTestHooks.opfsAvailable !== undefined) return autoStoreTestHooks.opfsAvailable();
@@ -69,27 +77,39 @@ export async function resolveAutoStoreKind(
   name: string,
   probes: AutoStoreProbes = {},
 ): Promise<{ kind: AutoStoreKind; reserved: boolean }> {
-  const remembered = await readChoice(name);
-  if (remembered === "indexeddb") return { kind: "indexeddb", reserved: false };
-  // If nothing is remembered, a database that already exists under this name — created by an
-  // explicit `{ kind: "indexeddb" }` or `{ kind: "opfs" }` descriptor, or whose memory was
-  // lost — decides, so switching a descriptor to `auto` never reopens it, empty, elsewhere.
-  const existing = remembered ?? (await existingDatabaseStore(name, probes));
-  let kind: AutoStoreKind;
-  if (existing === "opfs" && !(await opfsAvailable())) {
-    throw new DatabaseStoreUnavailableError(
-      "opfs",
-      name,
-      `Database "${name}" lives on the OPFS store, which this context cannot open; it is not ` +
-        "reopened on IndexedDB, where it would be empty",
-    );
-  } else if (existing !== undefined) kind = existing;
-  else kind = (await opfsAvailable()) ? "opfs" : "indexeddb";
-  if (remembered !== undefined) return { kind, reserved: false };
-  const reserved = await reserveChoice(name, kind);
-  if (reserved) return { kind, reserved: true };
-  // Another connection reserved the name first; its choice stands.
-  return resolveAutoStoreKind(name, probes);
+  const { kind, reserved } = await resolveAutoStoreChoice(name, probes);
+  return { kind, reserved };
+}
+
+async function resolveAutoStoreChoice(
+  name: string,
+  probes: AutoStoreProbes,
+): Promise<{ kind: AutoStoreKind; reserved: boolean; fresh: boolean }> {
+  for (let attempt = 0; attempt < MAX_CHOICE_RESERVATION_ATTEMPTS; attempt += 1) {
+    const remembered = await readChoice(name);
+    if (remembered === "indexeddb") return { kind: "indexeddb", reserved: false, fresh: false };
+    // If nothing is remembered, a database that already exists under this name — created by an
+    // explicit `{ kind: "indexeddb" }` or `{ kind: "opfs" }` descriptor, or whose memory was
+    // lost — decides, so switching a descriptor to `auto` never reopens it, empty, elsewhere.
+    const existing = remembered ?? (await existingDatabaseStore(name, probes));
+    let kind: AutoStoreKind;
+    if (existing === "opfs" && !(await opfsAvailable())) {
+      throw new DatabaseStoreUnavailableError(
+        "opfs",
+        name,
+        `Database "${name}" lives on the OPFS store, which this context cannot open; it is not ` +
+          "reopened on IndexedDB, where it would be empty",
+      );
+    } else if (existing !== undefined) kind = existing;
+    else kind = (await opfsAvailable()) ? "opfs" : "indexeddb";
+    if (remembered !== undefined) return { kind, reserved: false, fresh: false };
+    const reserved = await reserveChoice(name, kind);
+    if (reserved) return { kind, reserved: true, fresh: existing === undefined };
+    // Another connection reserved the name first; re-read its choice.
+  }
+  throw new Error(
+    `Could not settle the auto store choice for "${name}" after ${String(MAX_CHOICE_RESERVATION_ATTEMPTS)} concurrent attempts`,
+  );
 }
 
 /**
@@ -97,20 +117,51 @@ export async function resolveAutoStoreKind(
  * again, so a first open that failed does not pin the name to a store that never held data —
  * but only when the store really holds none: another connection may have opened the same
  * reservation successfully in the meantime, and its database must keep its memory.
+ *
+ * When a brand-new database (none existed on either store) chose OPFS and opening OPFS is
+ * refused by the context (`SecurityError` or `NotSupportedError`) without leaving an OPFS
+ * database behind, the reservation is released and the open self-heals onto IndexedDB.
  */
 export async function openAutoStore<Store>(
   name: string,
   open: (kind: AutoStoreKind) => Promise<Store>,
   probes: AutoStoreProbes = {},
 ): Promise<{ store: Store; kind: AutoStoreKind }> {
-  const { kind, reserved } = await resolveAutoStoreKind(name, probes);
+  const { kind, reserved, fresh } = await resolveAutoStoreChoice(name, probes);
   try {
     return { store: await open(kind), kind };
   } catch (error) {
     if (reserved && (await existingDatabaseStore(name, probes).catch(() => kind)) !== kind) {
       await forgetStoreChoice(name).catch(() => undefined);
+      if (fresh && kind === "opfs" && OPFS_OPEN_REFUSALS.has(errorName(error))) {
+        return openIndexedDbFallback(name, open, probes, error);
+      }
     }
     throw error;
+  }
+}
+
+async function openIndexedDbFallback<Store>(
+  name: string,
+  open: (kind: AutoStoreKind) => Promise<Store>,
+  probes: AutoStoreProbes,
+  originalError: unknown,
+): Promise<{ store: Store; kind: AutoStoreKind }> {
+  const reserved = await reserveChoice(name, "indexeddb");
+  if (!reserved) {
+    const winner = await readChoice(name);
+    if (winner !== "indexeddb") throw originalError;
+  }
+  try {
+    return { store: await open("indexeddb"), kind: "indexeddb" };
+  } catch (fallbackError) {
+    if (
+      reserved &&
+      (await existingDatabaseStore(name, probes).catch(() => "indexeddb" as const)) !== "indexeddb"
+    ) {
+      await forgetStoreChoice(name).catch(() => undefined);
+    }
+    throw fallbackError;
   }
 }
 
@@ -144,23 +195,41 @@ async function indexedDbDatabaseExists(name: string): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const request = factory.open(name);
     let created = false;
+    let settled = false;
     request.addEventListener("upgradeneeded", () => {
       // A fresh database: abort its creation so the probe leaves no trace.
       created = true;
       request.transaction?.abort();
     });
     request.addEventListener("success", () => {
+      // Also close a late success after `blocked` already settled this probe.
       request.result.close();
-      resolve(!created);
+      if (!settled) {
+        settled = true;
+        resolve(!created);
+      }
     });
-    request.addEventListener("error", () => {
+    request.addEventListener("error", (event) => {
       // The one expected failure is the abort above, which proves this name was absent. An
       // existing database can also fail to open because storage is unavailable or unhealthy;
       // calling that "absent" would let `auto` create an empty same-named database in OPFS.
-      if (created) resolve(false);
-      else reject(request.error ?? new Error("IndexedDB existence probe failed"));
+      if (created) {
+        event.preventDefault();
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      } else if (!settled) {
+        settled = true;
+        reject(request.error ?? new Error("IndexedDB existence probe failed"));
+      }
     });
-    request.addEventListener("blocked", () => resolve(true));
+    request.addEventListener("blocked", () => {
+      if (!settled) {
+        settled = true;
+        resolve(true);
+      }
+    });
   });
 }
 
@@ -188,6 +257,21 @@ function choiceFactory(): IDBFactory | undefined {
 async function openChoices(): Promise<IDBDatabase | undefined> {
   const factory = choiceFactory();
   if (factory === undefined) return undefined;
+  const database = await tryOpenChoicesDatabase(factory);
+  if (database === undefined) return undefined;
+  if (database.objectStoreNames.contains(CHOICE_STORE)) return database;
+  // A choice database without its store holds no choices (e.g. an interrupted schema creation).
+  // Rebuild it once rather than failing every subsequent open with NotFoundError.
+  database.close();
+  if (!(await tryDeleteChoicesDatabase(factory))) return undefined;
+  const rebuilt = await tryOpenChoicesDatabase(factory);
+  if (rebuilt === undefined) return undefined;
+  if (rebuilt.objectStoreNames.contains(CHOICE_STORE)) return rebuilt;
+  rebuilt.close();
+  return undefined;
+}
+
+async function tryOpenChoicesDatabase(factory: IDBFactory): Promise<IDBDatabase | undefined> {
   const request = factory.open(CHOICE_DATABASE, 1);
   request.addEventListener("upgradeneeded", () => {
     if (!request.result.objectStoreNames.contains(CHOICE_STORE)) {
@@ -200,6 +284,27 @@ async function openChoices(): Promise<IDBDatabase | undefined> {
     // A context that refuses IndexedDB entirely gets no memory of the choice, and probes.
     return undefined;
   }
+}
+
+function tryDeleteChoicesDatabase(factory: IDBFactory): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), CHOICE_REPAIR_TIMEOUT_MS);
+    try {
+      const request = factory.deleteDatabase(CHOICE_DATABASE);
+      request.addEventListener("success", () => finish(true), { once: true });
+      request.addEventListener("error", () => finish(false), { once: true });
+      request.addEventListener("blocked", () => finish(false), { once: true });
+    } catch {
+      finish(false);
+    }
+  });
 }
 
 async function readChoice(name: string): Promise<AutoStoreKind | undefined> {
@@ -227,7 +332,7 @@ async function reserveChoice(name: string, kind: AutoStoreKind): Promise<boolean
     );
     return true;
   } catch (error) {
-    if (error instanceof Error && error.name === "ConstraintError") return false;
+    if (errorName(error) === "ConstraintError") return false;
     throw error;
   } finally {
     database.close();
