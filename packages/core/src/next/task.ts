@@ -137,6 +137,92 @@ const globalHost: TaskHost = {
 /** Resolves in a later task (see `createYieldTask`), over the global scope. */
 export const yieldTask: () => Promise<void> = createYieldTask(globalHost);
 
+/** A `TaskHost` that may also run a callback in a background-priority task. */
+export interface BackgroundHost extends TaskHost {
+  /** `scheduler.postTask(callback, { priority: "background" })` where the platform has it. */
+  readonly postBackground?: (callback: () => void) => void;
+}
+
+export interface BackgroundYieldOptions {
+  /** The foreground yield over the same host (shares its timer-turn state). */
+  readonly normal: () => Promise<void>;
+  /** Someone waits on this work (a flush waiter, close): yield at normal priority. */
+  readonly urgent: () => boolean;
+  /** Foreground work is running or queued: without `postBackground`, take a timer turn. */
+  readonly busy: () => boolean;
+  /** Tests: the clock a resumed task stamps (default `taskClock`). */
+  readonly clock?: TaskClock;
+}
+
+/**
+ * Yields for optional maintenance (the idle fold, F8) that should run behind foreground work.
+ * Each `pause()` resolves in a later task and stamps the task clock (R23.5):
+ * - urgent (someone waits on the work): the ordinary yield;
+ * - with `postBackground`: a background task, but at most `TIMER_TURN_MS` after the last one ran
+ *   (aging): a saturating foreground still lets the work take one slice per turn;
+ * - without it: the ordinary yield, or a `YIELD_INTERVAL_MS` timer turn while `busy()`, so
+ *   foreground continuations queued as timer tasks run first.
+ * `escalate()` resolves a pause already waiting through the ordinary yield, for a waiter that
+ * arrived after the pause began. Nothing here waits for foreground idleness.
+ */
+export function createBackgroundYield(
+  host: BackgroundHost,
+  options: BackgroundYieldOptions,
+): { pause: () => Promise<void>; escalate: () => void } {
+  const clock = options.clock ?? taskClock;
+  const post = host.postBackground;
+  let lastBackground = host.now();
+  let waiting: ((how: "background" | "normal") => void) | null = null;
+  const pause = (): Promise<void> => {
+    if (options.urgent()) return options.normal();
+    if (post === undefined) {
+      if (!options.busy()) return options.normal();
+      return new Promise<void>((resolve) => {
+        host.setTimeout(() => {
+          clock.begin();
+          resolve();
+        }, YIELD_INTERVAL_MS);
+      });
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const settle = (how: "background" | "normal") => {
+        if (settled) return;
+        settled = true;
+        if (waiting === settle) waiting = null;
+        if (how === "background") {
+          lastBackground = host.now();
+          clock.begin();
+          resolve();
+          return;
+        }
+        // Aging or escalation: one ordinary yield, which stamps the clock.
+        options.normal().then(() => {
+          lastBackground = host.now();
+          if (clock !== taskClock) clock.begin();
+          resolve();
+        }, reject);
+      };
+      waiting = settle;
+      post(() => {
+        settle("background");
+      });
+      host.setTimeout(
+        () => {
+          settle("normal");
+        },
+        Math.max(0, lastBackground + TIMER_TURN_MS - host.now()),
+      );
+    });
+  };
+  return {
+    pause,
+    escalate: () => {
+      waiting?.("normal");
+    },
+  };
+}
+
 /** Optional cancellation and explicit clock/scheduler injection; defaults are worker-wide. */
 export interface TaskWork {
   readonly signal?: AbortSignal;
