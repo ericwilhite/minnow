@@ -177,14 +177,9 @@ jobs:
           path: durations/affected
           merge-multiple: true
       # The parts split the selection by measured duration; this proves from what each part
-      # reported that together they ran every selected file, each exactly once. Listing loads
-      # the test files, which import the built packages.
-      - run: npx tsc -b
+      # reported that together they ran every file of the plan itself, each exactly once.
       - name: Require every selected file in exactly one part
-        run: |
-          files=$(node -p 'require("./selection.json").files.join(" ")')
-          if [ -z "$files" ]; then echo "No test file is affected."; exit 0; fi
-          npx vite-node scripts/check-parts.mts vitest durations/affected $files
+        run: npx vite-node scripts/check-parts.mts plan selection.json durations/affected
 
   # ── The whole gate: every push to main, and dispatch ───────────────────────────────────────────
 
@@ -226,6 +221,22 @@ jobs:
       # takes seconds, so it rides on this job's install rather than holding a runner of its own.
       - name: Heap plateau
         run: npm run soak:memory
+
+  # Differential, conformance and SQLLogicTest suites with every segment packed that can be
+  # (`MINNOW_FORCE_PACKING=1`). The pre-push hook used to be its only runner; it now runs here,
+  # on every push to main and on dispatch, and the check below requires it.
+  packed:
+    name: Forced packing (test:packed)
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - run: npm run test:prepare
+      - run: npm run test:packed
 
   # A fresh hosted runner executes only these latency workloads, one worker and no
   # coverage instrumentation. The parallel unit lane keeps deterministic work counts.
@@ -343,7 +354,7 @@ jobs:
   check:
     name: Format, types, lint, build, unit tests
     if: always() && github.event_name != 'pull_request'
-    needs: [static, unit, coverage, stall-latency]
+    needs: [static, unit, coverage, stall-latency, packed]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -353,12 +364,14 @@ jobs:
           UNIT_RESULT: ${{ needs.unit.result }}
           COVERAGE_RESULT: ${{ needs.coverage.result }}
           STALL_RESULT: ${{ needs.stall-latency.result }}
+          PACKED_RESULT: ${{ needs.packed.result }}
         run: |
           echo "static: $STATIC_RESULT, unit parts: $UNIT_RESULT, coverage: $COVERAGE_RESULT"
           test "$STATIC_RESULT" = "success"
           test "$UNIT_RESULT" = "success"
           test "$COVERAGE_RESULT" = "success"
           test "$STALL_RESULT" = "success"
+          test "$PACKED_RESULT" = "success"
 
   browser-matrix:
     name: Real browser (${{ matrix.name }})

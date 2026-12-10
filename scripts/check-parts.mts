@@ -3,6 +3,7 @@
  * equals what one unsplit run would run, with nothing twice.
  *
  *   vite-node scripts/check-parts.mts vitest <dir of vitest JSON reports> [vitest args...]
+ *   vite-node scripts/check-parts.mts plan <selection.json> <dir of vitest JSON reports>
  *   vite-node scripts/check-parts.mts playwright <browser> <dir of Playwright JSON reports>
  *
  * The parts choose their files by measured duration (scripts/test-parts.mjs); every part must
@@ -47,6 +48,30 @@ function compare(what: string, expected: readonly string[], ran: readonly string
   return problems;
 }
 
+/** What the Vitest reports in `dir` say ran, repository-relative, once per report entry. */
+function vitestRan(dir: string): string[] {
+  return reports(dir)
+    .filter((path) => path.endsWith(".json"))
+    .flatMap(
+      (path) =>
+        (JSON.parse(readFileSync(path, "utf8")) as { testResults: Array<{ name: string }> })
+          .testResults,
+    )
+    .map((result) => repositoryPath(result.name));
+}
+
+/**
+ * A pull request's affected-test parts against the plan they split: the selected files in
+ * `selection.json` themselves, not a fresh listing, which would silently drop a planned file
+ * that no longer matches anything.
+ */
+function checkPlan(selection: string, dir: string): string[] {
+  const { files } = JSON.parse(readFileSync(selection, "utf8")) as { files: string[] };
+  const ran = vitestRan(dir);
+  console.log(`plan: ${String(files.length)} files selected, ${String(ran.length)} run`);
+  return compare("selected test file", files, ran);
+}
+
 function checkVitest(dir: string, args: readonly string[]): string[] {
   // `--json=<file>`, not a bare `--json`: Vitest takes the argument after a bare `--json` as the
   // file to write, so a file filter there would be overwritten with the listing.
@@ -63,14 +88,7 @@ function checkVitest(dir: string, args: readonly string[]): string[] {
     rmSync(scratch, { recursive: true, force: true });
   }
   const expected = listing.map((entry) => repositoryPath(entry.file));
-  const ran = reports(dir)
-    .filter((path) => path.endsWith(".json"))
-    .flatMap(
-      (path) =>
-        (JSON.parse(readFileSync(path, "utf8")) as { testResults: Array<{ name: string }> })
-          .testResults,
-    )
-    .map((result) => repositoryPath(result.name));
+  const ran = vitestRan(dir);
   console.log(`vitest: ${String(expected.length)} files listed, ${String(ran.length)} run`);
   return compare("test file", expected, ran);
 }
@@ -142,11 +160,13 @@ function checkPlaywright(browser: string, dir: string): string[] {
 const [mode, ...rest] = process.argv.slice(2);
 let problems: string[];
 if (mode === "vitest" && rest[0] !== undefined) problems = checkVitest(rest[0], rest.slice(1));
+else if (mode === "plan" && rest[0] !== undefined && rest[1] !== undefined)
+  problems = checkPlan(rest[0], rest[1]);
 else if (mode === "playwright" && rest[0] !== undefined && rest[1] !== undefined)
   problems = checkPlaywright(rest[0], rest[1]);
 else {
   console.error(
-    "usage: check-parts.mts vitest <reports> [vitest args] | playwright <browser> <reports>",
+    "usage: check-parts.mts vitest <reports> [vitest args] | plan <selection.json> <reports> | playwright <browser> <reports>",
   );
   process.exit(2);
 }

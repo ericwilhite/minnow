@@ -193,7 +193,7 @@ parts together ran every selected file exactly once.
 
 A pull request does not run, and leaves to the whole gate on `main`: unaffected unit test files,
 the coverage floors, lint's type-aware rules on unchanged files, the oldest-Node suite, the
-event-loop latency suite, and the real browsers. To run the whole gate on a branch before merging,
+event-loop latency suite, the forced-packing suites (`npm run test:packed`), and the real browsers. To run the whole gate on a branch before merging,
 run `gh workflow run CI --ref <branch>`. Release readiness (full SQL, long simulator, full browser
 conformance) runs only on demand, with `gh workflow run "Release readiness" --ref <branch>`; the
 release workflow runs the same profiles after every green CI run on `main`, before publishing.
@@ -204,7 +204,9 @@ The merge gate and fast SQLLogicTest profile run in `.github/workflows/ci.yml` o
 `main` and on demand, spread across parallel jobs. One job runs the format, type, lint, build, API contract,
 SQLLogicTest, and heap-plateau checks. The unit suite runs under coverage in seven Vitest parts; a
 final job merges their results and coverage and enforces the coverage floors on the whole suite,
-exactly as `npm run test:coverage` does. The `Format, types, lint, build, unit tests` check requires
+exactly as `npm run test:coverage` does. Another job runs `npm run test:packed`, the differential,
+conformance, and SQLLogicTest suites with every segment packed. The `Format, types, lint, build,
+unit tests` check requires
 all of them, and the `Unit tests on the oldest supported Node` check requires every Node 22 shard.
 The first Node 22 shard also runs the full `npm run build`. The aggregate check warns without
 failing if any Node 22 shard takes more than 21 minutes of its 30-minute timeout, excluding queue
