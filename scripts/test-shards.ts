@@ -29,7 +29,7 @@ const together = new Map<string, string>(
 );
 
 /**
- * The replay-admission campaigns: each file replays crash tails for a quarter of an hour or more,
+ * The replay-admission campaigns: each file replays crash tails for about ten minutes,
  * CPU-bound throughout. Beside them, other long tests slowed past their limits (the paged directory
  * and point-recipe cases in run 48353013074, two import-publication cases at 180 s in run
  * 48424074126), so their parts take only files `safeBesideCampaigns` admits.

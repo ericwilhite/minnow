@@ -2644,7 +2644,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
 }
 
 /**
- * The seeds seed slot `slot`'s files run: each seed's histories run in three parts there
+ * The seeds seed slot `slot`'s files run: each seed's histories run in six parts there
  * (`replayAdmissionSeed`). A seed's slot is its place in the committed list, so `MINNOW_SEED`
  * replays a committed seed in the files whose names its failure gave; any other seed replays in
  * slot 1's files.
