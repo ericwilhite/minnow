@@ -1,10 +1,12 @@
-# Run the exhaustive release gates before merge, without registry credentials or publishing.
+# Run the exhaustive release gates on demand, without registry credentials or publishing.
+#
+# On dispatch only (`gh workflow run "Release readiness" --ref <branch>`). It used to run on every
+# pull request, where its eight long jobs, three on macOS, queued behind and starved the merge gate;
+# release.yml runs the same full SQL, simulator and browser conformance after every green CI run on
+# main, before anything is published.
 name: Release readiness
 
 on:
-  pull_request:
-    # Drafts skip the gate; marking a PR ready for review runs it.
-    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -17,7 +19,6 @@ concurrency:
 jobs:
   conformance:
     name: Full SQL and simulator conformance
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -32,7 +33,6 @@ jobs:
 
   browser-conformance:
     name: Full browser conformance (${{ matrix.browser }} ${{ matrix.shard }})
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 360
     # The browser step builds packages/core first, which outgrew Node's default ~2 GiB heap on

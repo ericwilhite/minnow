@@ -1,14 +1,23 @@
 #!/bin/sh
-# The merge gate, run before anything leaves the machine.
+# A local gate, run before anything leaves the machine.
 #
-# This is the same suite CI's `Format, types, lint, build, unit tests` gate runs — CI spreads it
-# across parallel jobs, this runs it in order — so a red build is something you see here rather
-# than on GitHub after the push. `git push --no-verify` skips it when you need to.
+# `npm run check:fast`: the version check, Prettier and ESLint on the files changed since the
+# merge base with origin/main, the whole typecheck, and only the unit tests those changes can
+# affect, selected as a pull request's CI lane selects them. A branch stacked on another branch
+# compares with origin/main unless MINNOW_FAST_BASE names its base. It fits an 8 GiB machine in
+# minutes. The whole gate (coverage floors, every unit test, oldest Node, browsers) runs in CI on
+# every push to main; `MINNOW_PRE_PUSH=full git push` runs `npm run check` here instead.
+# `git push --no-verify` skips the hook.
 #
 # It checks the working tree, not the commits being pushed, which is deliberate: this repository
 # is often worked on by more than one session at a time, and a file left unformatted or broken by
 # a neighbouring one is exactly what you want to find before you push from the same tree.
 set -e
 
-printf 'pre-push: running npm run check\n'
-npm run check
+if [ "${MINNOW_PRE_PUSH:-}" = full ]; then
+  printf 'pre-push: running npm run check\n'
+  npm run check
+else
+  printf 'pre-push: running npm run check:fast (MINNOW_PRE_PUSH=full for the whole gate)\n'
+  npm run check:fast
+fi

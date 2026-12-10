@@ -52,7 +52,7 @@ after generated declarations or asynchronous signatures change.
 ### Proving one change: `check:fast`
 
 `npm run check:fast` compares your branch and working tree with their merge base on `origin/main`
-(`--base <ref>` for another), builds the packages incrementally, and runs the version check,
+(`--base <ref>` or `MINNOW_FAST_BASE=<ref>` for another, such as a stacked branch's base), builds the packages incrementally, and runs the version check,
 Prettier and ESLint on the changed files, the whole typecheck, and the unit test files the change
 can affect. `npm run check:fast -- --list` builds the packages, then prints the selected files and why each one
 runs, without running them. Any other argument goes to Vitest, such as `--shard=1/2`.
@@ -180,13 +180,33 @@ protocol survives it: every broker request is bounded and retried, and each brok
 announces an id so clients resend and owners register again;
 [the SharedWorker restart note](https://github.com/ericwilhite/minnow/blob/main/packages/core/src/next/owner/webkit-sharedworker.md) has the measurements and the repro.
 
+### What a pull request runs
+
+A pull request, draft or not, runs the affected-test lane in `.github/workflows/ci.yml`, not the
+whole gate. One job selects the unit test files the diff can affect, exactly as `check:fast` does,
+and writes the list and why each file runs to the run's summary. Up to eight Linux jobs run them
+without coverage, split by measured duration (about eight minutes of test time per part), and stop
+together when one fails. Another job runs the version check, Prettier and ESLint on the changed
+files, the whole typecheck, the site build, the API contract, the fast SQLLogicTest profile, and
+the heap plateau. The `Affected tests and checks` check requires all of them and fails unless the
+parts together ran every selected file exactly once.
+
+A pull request does not run, and leaves to the whole gate on `main`: unaffected unit test files,
+the coverage floors, lint's type-aware rules on unchanged files, the oldest-Node suite, the
+event-loop latency suite, the forced-packing suites (`npm run test:packed`), and the real browsers. To run the whole gate on a branch before merging,
+run `gh workflow run CI --ref <branch>`. Release readiness (full SQL, long simulator, full browser
+conformance) runs only on demand, with `gh workflow run "Release readiness" --ref <branch>`; the
+release workflow runs the same profiles after every green CI run on `main`, before publishing.
+
+### The whole gate
+
 The merge gate and fast SQLLogicTest profile run in `.github/workflows/ci.yml` on every push to
-`main` and every pull request that is not a draft, spread across parallel jobs. Draft pull requests
-skip this gate, the release-readiness conformance and the performance gate; marking a draft ready
-for review runs them. One job runs the format, type, lint, build, API contract,
+`main` and on demand, spread across parallel jobs. One job runs the format, type, lint, build, API contract,
 SQLLogicTest, and heap-plateau checks. The unit suite runs under coverage in seven Vitest parts; a
 final job merges their results and coverage and enforces the coverage floors on the whole suite,
-exactly as `npm run test:coverage` does. The `Format, types, lint, build, unit tests` check requires
+exactly as `npm run test:coverage` does. Another job runs `npm run test:packed`, the differential,
+conformance, and SQLLogicTest suites with every segment packed. The `Format, types, lint, build,
+unit tests` check requires
 all of them, and the `Unit tests on the oldest supported Node` check requires every Node 22 shard.
 The first Node 22 shard also runs the full `npm run build`. The aggregate check warns without
 failing if any Node 22 shard takes more than 21 minutes of its 30-minute timeout, excluding queue
@@ -219,7 +239,11 @@ library suite is split into parts the same way, by the per-spec times in
 locally). The rebuild-owner and site suites run once per engine: on the first Chromium and Firefox
 parts, which take correspondingly less of the library, and in a WebKit job of their own. Chromium
 also runs the packed consumer. Every engine there has OPFS in workers, so a missing OPFS API fails these jobs rather than
-skipping their OPFS cases. The `Real browsers` check requires every engine to pass. Splitting the
+skipping their OPFS cases. The `Real browsers` check requires every engine to pass, with one
+exception: hosted macOS capacity sometimes never assigns a runner to a WebKit job. Such a job
+warns, in the run's annotations and summary, instead of failing the check; a WebKit job that ran
+and failed still fails it. On `main`, the check also fails when no WebKit job has passed on `main`
+in the last 24 hours, so Safari coverage cannot lapse unnoticed. Splitting the
 jobs preserves their 45-minute deadlines and leaves time to save failure artifacts. A test that passes only on retry still fails the gate. Workflow dependency installation
 retries network failures up to three times, with short delays; other installation failures stop
 immediately. These retries do not rerun tests or bypass release gates. The merge gate restores
