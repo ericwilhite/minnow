@@ -16,6 +16,7 @@
  */
 import type { SimpleDataType, SqlDomain } from "../storage/types.js";
 import { CATALOG_NATIVE_GRAMMAR } from "./durable-format.js";
+export { integerInput } from "../numeric-input.js";
 
 export interface BoolType {
   readonly kind: "bool";
@@ -212,52 +213,6 @@ function radixValue(prefix: string, digits: string): bigint | null {
   return BigInt(`0${prefix.toLowerCase()}${plain}`);
 }
 
-const isSpace = (char: string | undefined) =>
-  char === " " || (char !== undefined && char >= "\t" && char <= "\r");
-const digitValue = (char: string | undefined, base: bigint): bigint | null => {
-  const digit = char === undefined ? NaN : Number.parseInt(char, Number(base));
-  return Number.isNaN(digit) ? null : BigInt(digit);
-};
-
-/**
- * An integer type's input, as PostgreSQL 16+'s pg_strtoint16/32/64 (numutils.c) scans it: spaces,
- * a sign, then decimal digits, or 0x, 0o or 0b and digits of that base, an underscore only before
- * a digit (in decimal, not before the first), then spaces. Its value, or the code it is refused
- * with, in the order it scans: 22003 as soon as the digits so far overflow (`-27529118041609.88`
- * for a smallint is out of range, not a syntax error), 22P02 at the first character it cannot
- * take, 22003 when the whole value does not fit. Constants (lower/coerce.ts) and parameters
- * (exec/parameters.ts) alike.
- */
-export function integerInput(text: string, bits: 16 | 32 | 64): bigint | "22P02" | "22003" {
-  const limit = 1n << BigInt(bits - 1);
-  let at = 0;
-  while (isSpace(text[at])) at++;
-  const negative = text[at] === "-";
-  if (negative || text[at] === "+") at++;
-  const prefix = text[at] === "0" ? text[at + 1]?.toLowerCase() : undefined;
-  const base = prefix === "x" ? 16n : prefix === "o" ? 8n : prefix === "b" ? 2n : 10n;
-  if (base !== 10n) at += 2;
-  const first = at;
-  let value = 0n;
-  for (;;) {
-    const digit = digitValue(text[at], base);
-    if (digit !== null) {
-      if (value > limit / base) return "22003";
-      value = value * base + digit;
-      at++;
-    } else if (text[at] === "_") {
-      if (base === 10n && at === first) return "22P02";
-      at++;
-      if (digitValue(text[at], base) === null) return "22P02";
-    } else break;
-  }
-  if (at === first) return "22P02";
-  while (isSpace(text[at])) at++;
-  if (at !== text.length) return "22P02";
-  if (negative ? value > limit : value >= limit) return "22003";
-  return negative ? -value : value;
-}
-
 /** The common spelling, a sign, digits, a point and an exponent with nothing around them: a
  * subset of NUMERIC_TEXT, read without its underscores, spaces and other forms. */
 const PLAIN_DECIMAL = /^([+-]?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/u;
@@ -269,6 +224,69 @@ const plain = (digits: string | undefined) =>
 export interface NumericValue {
   readonly coefficient: bigint;
   readonly scale: number;
+}
+
+/** Finite decimal to a float, correctly rounded through its exact decimal text. */
+export function decimalToFloat(c: bigint, scale: number): number {
+  return Number(scale === 0 ? c.toString() : `${c.toString()}e-${String(scale)}`);
+}
+
+/** PostgreSQL float to NUMERIC: 15 digits for float8, 6 for float4, and exact ties to even. */
+export function floatToDecimal(x: number, significant: number): NumericValue {
+  const magnitude = Math.abs(x);
+  const [mantissa = "0", exponentText] = magnitude.toPrecision(significant).split("e");
+  const exponent = exponentText === undefined ? 0 : Number(exponentText);
+  const [whole = "0", fraction = ""] = mantissa.split(".");
+  let coefficient = BigInt(whole + fraction);
+  let scale = fraction.length - exponent;
+
+  // toPrecision rounds the exact binary value, but chooses the larger magnitude at a tie.
+  // An odd result at its lower midpoint should be one unit smaller. A fractional midpoint
+  // must cancel every factor of five to be binary, then the numerator fits exactly in 53 bits.
+  if (coefficient % 2n !== 0n) {
+    const midpoint = (2n * coefficient - 1n) * 5n;
+    const places = scale + 1;
+    if (places <= 0) {
+      if (Number.isInteger(magnitude) && BigInt(magnitude) === midpoint * 10n ** BigInt(-places))
+        coefficient--;
+    } else {
+      const fives = 5n ** BigInt(places);
+      if (midpoint % fives === 0n && Number(midpoint / fives) * 2 ** -places === magnitude)
+        coefficient--;
+    }
+  }
+  while (scale > 0 && coefficient % 10n === 0n) {
+    coefficient /= 10n;
+    scale--;
+  }
+  if (scale < 0) {
+    coefficient *= 10n ** BigInt(-scale);
+    scale = 0;
+  }
+  return { coefficient: x < 0 ? -coefficient : coefficient, scale };
+}
+
+/** Round an exact NUMERIC coefficient to a lower scale, half away from zero. */
+export function roundDecimalCoefficient(c: bigint, from: number, to: number): bigint {
+  const divisor = 10n ** BigInt(from - to);
+  const q = c / divisor;
+  const r = c - q * divisor;
+  const twice = (r < 0n ? -r : r) * 2n;
+  return twice >= divisor ? q + (c < 0n ? -1n : 1n) : q;
+}
+
+/** Apply a NUMERIC typmod exactly, or return null on overflow. For negative scales, check
+ * precision at the declared scale and return the coefficient at scale zero for storage. */
+export function applyDecimalTypmod(
+  c: bigint,
+  scale: number,
+  target: number | null,
+  limit: bigint | null,
+): bigint | null {
+  if (target !== null && scale > target) c = roundDecimalCoefficient(c, scale, target);
+  else if (target !== null && scale < target) c *= 10n ** BigInt(target - scale);
+  if (limit !== null && (c < 0n ? -c : c) >= limit) return null;
+  return target !== null && target < 0 ? c * 10n ** BigInt(-target) : c;
 }
 
 /**
@@ -433,7 +451,7 @@ export function physicalTypeOf(descriptor: SqlTypeDescriptor): PhysicalType {
         return {
           kind: "decimal",
           precision: domain.precision ?? null,
-          scale: domain.scale ?? null,
+          scale: domain.scale ?? (domain.precision === undefined ? null : 0),
         };
       case "json":
         return { kind: "json", binary: false };

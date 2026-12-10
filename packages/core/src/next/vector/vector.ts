@@ -58,6 +58,7 @@
  */
 import { DURABLE_CODECS } from "../durable-format.js";
 import { layoutOf, type Layout, type PhysicalType } from "../types.js";
+import { int128At } from "./int128.js";
 
 /** Most rows in a batch: keeps selections in Uint16Array and a narrow column in L1/L2. */
 export const BATCH_ROWS = 2048;
@@ -133,6 +134,33 @@ export type VectorData =
       readonly days: Int32Array;
       readonly micros: Int64Values;
     };
+
+export type DecimalData = Extract<VectorData, { layout: "decimal" }>;
+
+/** Scale of decimal slot `index`. */
+export function scaleAt(data: DecimalData, index: number): number {
+  return data.scale ?? data.scales?.[index] ?? 0;
+}
+
+/** Coefficient of decimal slot `index`, any tier. */
+export function coefficientAt(data: DecimalData, index: number): bigint {
+  const c = data.coefficients;
+  switch (c.repr) {
+    case "safe":
+      return BigInt(c.values[index] ?? 0);
+    case "int64":
+      return c.values[index] ?? 0n;
+    case "int128":
+      return int128At(c.limbs, index);
+    case "wide":
+      return c.values[index] ?? 0n;
+  }
+}
+
+/** `DecimalSpecial` of slot `index` (0 finite, 1 NaN, 2 +Infinity, 3 −Infinity). */
+export function specialAt(data: DecimalData, index: number): number {
+  return data.specials?.[index] ?? 0;
+}
 
 export interface FlatVector {
   readonly form: "flat";

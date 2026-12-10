@@ -99,7 +99,10 @@ export function ruleReferences(
 }
 
 /** The default of `def` (assignment-cast to its type), or NULL. Reads no column. */
-export function defaultValue(def: ColumnDef, state: ExpressionState): Typed {
+export function defaultValue(
+  def: Pick<ColumnDef, "type" | "defaultSql" | "identitySequence">,
+  state: ExpressionState,
+): Typed {
   if (def.identitySequence !== null) {
     const id = integerLiteral(BigInt(def.identitySequence), { kind: "int64" });
     if (id === null) throw new PlanningError("sequence id out of range", "XX000");

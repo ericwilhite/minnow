@@ -7,6 +7,8 @@ import type { CatalogView } from "../access/catalog.js";
  * float64 by accident.
  */
 import type { CompiledStatement } from "../../engine/query.js";
+import { typeModifierError } from "../../engine/catalog-ddl-sources.js";
+import { numericTypmodError } from "../../numeric-input.js";
 import {
   physicalTypeOf,
   requireDeclaredWidths,
@@ -37,6 +39,16 @@ export function declaredColumnType(
   context: string,
   catalog?: CatalogView,
 ): DeclaredColumnType {
+  const modifierError = typeModifierError(column.sqlDomain);
+  if (modifierError !== undefined)
+    throw new PlanningError(modifierError.message, modifierError.sqlState);
+  if (column.sqlDomain?.kind === "numeric") {
+    const error = numericTypmodError(
+      column.sqlDomain.precision ?? null,
+      column.sqlDomain.scale ?? null,
+    );
+    if (error !== null) throw new PlanningError(error, "22023");
+  }
   const declared: SqlTypeDescriptor = {
     type: column.type,
     ...(column.integer === true ? { integer: true as const } : {}),

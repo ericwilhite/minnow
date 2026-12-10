@@ -7,6 +7,7 @@ import {
 } from "../../engine/json-call-sources.js";
 import { isDatePart } from "../../engine/date-part-sources.js";
 import { identifierSource } from "../../engine/identifier-sources.js";
+import { invalidNumericTarget } from "../../engine/catalog-ddl-sources.js";
 /**
  * Front-end expressions (plan/model.ts `Expression`, `Predicate`) to typed IR scalar
  * expressions. Names resolve through a `Scope`; types follow PostgreSQL (lower/coerce.ts).
@@ -204,6 +205,8 @@ export function castTargetType(
   if (target.kind !== "literal" || typeof target.value !== "string")
     throw new PlanningError("Malformed CAST target", "42601");
   const value = target.value;
+  const error = invalidNumericTarget(value);
+  if (error !== undefined) throw new PlanningError(error.message, error.sqlState);
   if (value.startsWith("enum:")) {
     const name = value.slice(5),
       named = catalog?.typeByName(name);
@@ -243,7 +246,7 @@ export function castTargetType(
     case "interval":
       return { kind: "interval" };
   }
-  const numeric = /^numeric:(\d*):(\d*)$/u.exec(value);
+  const numeric = /^numeric:(\d*):(-?\d+)?$/u.exec(value);
   if (numeric !== null) {
     const [, precision = "", scale = ""] = numeric;
     return {
@@ -1111,8 +1114,8 @@ function lowerCall(
       const [operand, target] = args;
       if (operand === undefined || target === undefined)
         throw new PlanningError("Malformed CAST", "42601");
-      const input = lowerExpression(operand, scope, state),
-        type = castTargetType(target, state.catalog);
+      const type = castTargetType(target, state.catalog),
+        input = lowerExpression(operand, scope, state);
       // enum_out can change after a label rename. Assignment coercion is distinct:
       // PostgreSQL permits a generated TEXT column assigned an enum expression.
       if (input.expr.type.kind === "enum" && type.kind === "text") state.stable = true;

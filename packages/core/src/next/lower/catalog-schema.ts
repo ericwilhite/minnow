@@ -8,7 +8,17 @@ import { int64At } from "../vector/int64.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import { formatDate, PG_EPOCH_UNIX_MICROS } from "../temporal.js";
 import { formatSqlInterval } from "../temporal-text.js";
-import { int128At } from "../vector/int128.js";
+import { coefficientAt, scaleAt, specialAt, type DecimalData } from "../vector/vector.js";
+
+export function decimalBackfillText(data: DecimalData): string {
+  const special = specialAt(data, 0);
+  if (special !== 0) return special === 1 ? "NaN" : special === 2 ? "Infinity" : "-Infinity";
+  const n = coefficientAt(data, 0),
+    scale = scaleAt(data, 0),
+    digits = (n < 0n ? -n : n).toString().padStart(scale + 1, "0"),
+    end = digits.length - scale;
+  return `${n < 0n ? "-" : ""}${scale === 0 ? digits : `${digits.slice(0, end)}.${digits.slice(end)}`}`;
+}
 
 function backfill(column: ColumnDef): boolean | number | string | Date | undefined {
   const value = column.missing;
@@ -33,18 +43,8 @@ function backfill(column: ColumnDef): boolean | number | string | Date | undefin
           ? Number(n)
           : n.toString();
     }
-    case "decimal": {
-      const n =
-        data.coefficients.repr === "wide"
-          ? (data.coefficients.values[0] ?? 0n)
-          : data.coefficients.repr === "int128"
-            ? int128At(data.coefficients.limbs, 0)
-            : int64At(data.coefficients, 0);
-      const scale = data.scales?.[0] ?? data.scale ?? 0,
-        digits = (n < 0n ? -n : n).toString().padStart(scale + 1, "0"),
-        end = digits.length - scale;
-      return `${n < 0n ? "-" : ""}${scale === 0 ? digits : `${digits.slice(0, end)}.${digits.slice(end)}`}`;
-    }
+    case "decimal":
+      return decimalBackfillText(data);
     case "interval":
       return formatSqlInterval(data.months[0] ?? 0, data.days[0] ?? 0, int64At(data.micros, 0));
     case "fixed16":

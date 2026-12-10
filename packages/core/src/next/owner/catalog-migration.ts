@@ -7,10 +7,14 @@ import {
   type PlanMigrationOptions,
   type MigrationPlan,
 } from "../../engine/schema.js";
+import {
+  coerceMigrationBackfill,
+  type NativeBackfillOptions,
+} from "../../engine/migration-backfill.js";
 import type { WritePath } from "../access/write-path.js";
 import type { StatementPlanner } from "./planner.js";
 import { inspectCatalog } from "../lower/catalog-schema.js";
-import { lowerMigrationStep } from "../lower/migration.js";
+import { lowerMigrationStep, migrationBackfill } from "../lower/migration.js";
 import { compileTableRules } from "../exec/rules.js";
 import { EXECUTOR_COSTS } from "../exec/executor.js";
 import { PlanningError } from "../lower/errors.js";
@@ -40,7 +44,12 @@ export async function migrateCatalog(
       options.expectedVersion !== transaction.catalog.version
     )
       throw new PlanningError("Schema changed while planning migration", "40001");
-    const plan = planMigration(inspectCatalog(transaction.catalog), definition, options);
+    const planningOptions: PlanMigrationOptions & NativeBackfillOptions = {
+      schemaOwnsDatabase: options.schemaOwnsDatabase === true,
+      [coerceMigrationBackfill]: (name, column, value) =>
+        migrationBackfill(name, column, value, transaction.catalog),
+    };
+    const plan = planMigration(inspectCatalog(transaction.catalog), definition, planningOptions);
     if (options.allowDestructive !== true && plan.steps.some(isDestructiveStep))
       throw new PlanningError("Migration would destroy data; pass allowDestructive: true", "0A000");
     const changedTables = new Set(transaction.catalog.tables.map((table) => table.id));

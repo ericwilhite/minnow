@@ -8,6 +8,7 @@
 import { mint } from "../../engine/minted-names.js";
 import { strongestRowLock } from "../../engine/row-locking.js";
 import { rowOutputName, jsonCallSource } from "../../engine/json-call-sources.js";
+import { needsTypeAnalysis } from "../../engine/catalog-ddl-sources.js";
 import type { AggregateCall, AggregateFn, Bound, Rel, ScalarExpr, SortKey } from "../ir/ir.js";
 import { aggregateArgument, aggregateResult } from "../ir/functions.js";
 import type { PhysicalType } from "../types.js";
@@ -465,7 +466,30 @@ class Grouping {
   }
 
   /** The scope of expressions over the grouped rows (HAVING, the select list, ORDER BY). */
-  scope(): Scope {
+  scope(beforeGroupKeys = false): Scope {
+    const match = (expression: Expression): Typed | undefined => {
+      const identity = encodeQueryIdentity(expression);
+      const key = this.#keyIdentities.get(identity);
+      if (key !== undefined) return this.#keyColumn(key);
+      const array = arrayAggregate(expression);
+      if (!isAggregateCall(expression) && array === null) return undefined;
+      let position = this.#aggregateIdentities.get(identity);
+      if (position === undefined) {
+        position = this.aggregates.length;
+        this.aggregates.push(
+          array
+            ? arrayDraft(array, this.source, this.builder)
+            : aggregateDraft(
+                expression as Extract<Expression, { kind: "call" }>,
+                this.source,
+                this.builder,
+              ),
+        );
+        this.#aggregateIdentities.set(identity, position);
+      }
+      return this.#aggregateColumn(position);
+    };
+    if (beforeGroupKeys) return { ...this.source, match };
     return {
       ...(this.source.rowPresence === undefined
         ? {}
@@ -502,28 +526,7 @@ class Grouping {
               return this.#keyColumn(key);
             },
           }),
-      match: (expression) => {
-        const identity = encodeQueryIdentity(expression);
-        const key = this.#keyIdentities.get(identity);
-        if (key !== undefined) return this.#keyColumn(key);
-        const array = arrayAggregate(expression);
-        if (!isAggregateCall(expression) && array === null) return undefined;
-        let position = this.#aggregateIdentities.get(identity);
-        if (position === undefined) {
-          position = this.aggregates.length;
-          this.aggregates.push(
-            array
-              ? arrayDraft(array, this.source, this.builder)
-              : aggregateDraft(
-                  expression as Extract<Expression, { kind: "call" }>,
-                  this.source,
-                  this.builder,
-                ),
-          );
-          this.#aggregateIdentities.set(identity, position);
-        }
-        return this.#aggregateColumn(position);
-      },
+      match,
       ...(this.source.knowsQualifier === undefined
         ? {}
         : { knowsQualifier: this.source.knowsQualifier.bind(this.source) }),
@@ -675,6 +678,8 @@ function expandWildcards(
   return select.flatMap((item) => {
     const expression = item.expression;
     if (expression.kind !== "wildcard") return [item];
+    if (expression.table !== undefined && from.scope.knowsQualifier?.(expression.table) === false)
+      throw new PlanningError(`missing FROM-clause entry for table "${expression.table}"`, "42P01");
     return from.wildcard(expression.table).map((reference) => ({
       expression: reference,
       alias:
@@ -694,7 +699,8 @@ export function lowerBlock(
 ): LoweredRel & { readonly pointRead?: boolean } {
   builder.catalogDeclarations?.(block, outer);
   builder.rowLocking = strongestRowLock([builder.rowLocking, block.rowLocking]);
-  if (block.pendingSelectShape !== undefined)
+  const diagnostic = needsTypeAnalysis(block);
+  if (block.pendingSelectShape !== undefined && !diagnostic)
     throw new PlanningError("unbound select shape", "XX000");
   const state = builder.state;
   const from = lowerFrom(block.base, block.joins, builder, {
@@ -703,19 +709,37 @@ export function lowerBlock(
   });
   const source = from.scope;
   const select = expandWildcards(block.select, from);
-  const conjuncts = block.predicates.map((predicate) =>
-    asBool(lowerPredicate(predicate, source, state), state),
-  );
+  const lowerWhere = () =>
+    block.predicates.map((predicate) => asBool(lowerPredicate(predicate, source, state), state));
+  const lowerHaving = (scope: Scope) =>
+    block.having.map((predicate) => asBool(lowerPredicate(predicate, scope, state), state));
+  let where = diagnostic ? null : lowerWhere();
   const grouped =
     block.groupBy.length > 0 ||
     select.some((item) => hasAggregateCall(item.expression)) ||
     block.having.length > 0;
+  if (diagnostic && grouped) {
+    // PostgreSQL resolves these expressions before analyzing group keys or checking whether
+    // columns are grouped. Resolve their types without assigning real aggregate slots yet.
+    const scope = new Grouping([], source, builder).scope(true);
+    for (const item of select) lowerJsonValue(item.expression, scope, state);
+    where = lowerWhere();
+    lowerHaving(scope);
+    for (const { expression } of block.orderBy)
+      if (
+        expression.kind !== "column" ||
+        !select.some((item) => item.alias === expression.reference)
+      )
+        lowerExpression(expression, scope, state);
+  }
   const grouping = grouped ? new Grouping(block.groupBy, source, builder) : null;
   const outputScope = grouping?.scope() ?? source;
-  const having = block.having.map((predicate) =>
-    asBool(lowerPredicate(predicate, outputScope, state), state),
-  );
+  const earlyHaving = diagnostic ? null : lowerHaving(outputScope);
   const raw = select.map((item) => lowerJsonValue(item.expression, outputScope, state));
+  // PostgreSQL analyzes target expressions before WHERE and HAVING. Keep the ordinary
+  // execution path's inference order; this order only arbitrates a deferred type error.
+  const conjuncts = where ?? lowerWhere();
+  const having = earlyHaving ?? lowerHaving(outputScope);
   // A set operation's member leaves its untyped `$n` unknown, as PostgreSQL's leaves do: the set
   // operation's column matching types it (`SELECT $1 UNION SELECT 1.5` is numeric), so it is
   // neither settled to text here nor fixed before the other members are lowered.

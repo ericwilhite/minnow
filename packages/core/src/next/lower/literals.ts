@@ -132,7 +132,7 @@ export function numericSpecialLiteral(
     type,
     value: flat(type, {
       layout: "decimal",
-      scale: 0,
+      scale: type.kind === "decimal" ? Math.max(0, type.scale ?? 0) : 0,
       scales: null,
       coefficients: int64Values(0n),
       specials: Uint8Array.of(special === "NaN" ? 1 : special === "Infinity" ? 2 : 3),
