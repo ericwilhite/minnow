@@ -1046,7 +1046,7 @@ The unexported 1.0 rebuild reads a bound integer, float, `NUMERIC` or text param
 - An unquoted numeric literal of more than 100,000 digits, or with an exponent past 100,000, fails with 42601, as before. PostgreSQL answers `SELECT 0e200000` with 0, `SELECT 1e131071` with its value, and `SELECT 1e1073741823` with 22003.
 - A boolean parameter still refuses text and numbers with 22023 (`$1::boolean` with `'true'` or `1`). A date parameter still refuses numbers with 22023 (`$1::date` with `20261203`). PostgreSQL reads their text.
 
-The 1.0 rebuild reports SQLSTATE 22007 for malformed `DATE`, `TIMESTAMP`, and `TIMESTAMPTZ` parameter text, with PostgreSQL's message naming the type and the original input. This changes the syntax error only. `TIME` parameters are still unsupported.
+The 1.0 rebuild reports SQLSTATE 22007 for malformed `DATE`, `TIMESTAMP`, and `TIMESTAMPTZ` parameter text. The message names the type and quotes the input as PostgreSQL receives it in UTF-8. This changes the syntax error only. `TIME` parameters are still unsupported.
 
 Released 0.x behavior is unchanged; no stored-format change or migration is required.
 

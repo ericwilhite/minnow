@@ -484,7 +484,7 @@ const parameter = fc.oneof(
     value: fc.constantFrom(...NUL_TEXTS, "plain", "é😀", "12"),
     type: fc.constantFrom("text", "integer", "varchar"),
   }),
-  // next/ reads date text with its own codes (22023 for 22007), so dates only hold a zero byte.
+  // Keep DATE as another non-text target for the zero-byte check.
   fc.record({ value: fc.constantFrom(...NUL_TEXTS), type: fc.constant("date") }),
 );
 

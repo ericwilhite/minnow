@@ -88,7 +88,8 @@ export function formatDate(days: number): string {
 /** Malformed datetime text, distinct from fields or values outside their valid range. */
 export class DatetimeSyntaxError extends RangeError {
   constructor(type: "date" | "timestamp" | "timestamp with time zone", text: string) {
-    super(`invalid input syntax for type ${type}: "${text}"`);
+    // PostgreSQL quotes the UTF-8 it received. Unicode mode matches lone surrogates only.
+    super(`invalid input syntax for type ${type}: "${text.replace(/\p{Surrogate}/gu, "\uFFFD")}"`);
   }
 }
 

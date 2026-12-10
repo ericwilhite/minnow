@@ -57,13 +57,14 @@ it.each(["date", "timestamp", "timestamptz"])(
   "reports PostgreSQL's syntax error for malformed %s parameter text",
   async (type) => {
     const sql = `SELECT $1::${type}`;
-    const args = ['  not a datetime "value"  '];
-    const error: unknown = await pg.query(sql, args).catch((error: unknown) => error);
-    expect(error).toMatchObject({ code: "22007" });
-    await expect(db.query(sql, args)).rejects.toMatchObject({
-      sqlState: "22007",
-      message: (error as Error).message,
-    });
+    for (const value of ['  not a datetime "value"  ', "\uDC00a😀\uD800b"]) {
+      const error: unknown = await pg.query(sql, [value]).catch((error: unknown) => error);
+      expect(error).toMatchObject({ code: "22007" });
+      await expect(db.query(sql, [value])).rejects.toMatchObject({
+        sqlState: "22007",
+        message: (error as Error).message,
+      });
+    }
   },
 );
 
