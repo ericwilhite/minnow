@@ -230,22 +230,14 @@ test("F10 a healthy owner running a long query keeps answering well inside 12 s"
     "SELECT max(i) AS m FROM (SELECT i FROM generate_series(1, 3000000) AS g(i) ORDER BY i % 9973, i DESC) AS q",
   ];
   const results: unknown[] = [];
+  // Validates every measurement, the first of a resized shape included, before it is replaced.
   const measure = async (sql: string) => {
     await call(a, "startProbes", 200);
     const statement = await call(b, "silenceDuring", sql);
     // A probe still in flight counts: it is waited for up to the bound, never dropped.
     const probes = await call(a, "stopProbes", 3_000);
     results.push({ sql: sql.slice(0, 70), statement, probes: probes.length });
-    return { statement, probes };
-  };
-  for (const [index, shape] of shapes.entries()) {
-    let { statement, probes } = await measure(shape);
-    if (index === 0 && statement.ok && statement.ms <= 12_000)
-      ({ statement, probes } = await measure(
-        long(Math.ceil((120_000_000 * 16_000) / Math.max(statement.ms, 1))),
-      ));
     expect(statement.ok, JSON.stringify(statement)).toBe(true);
-    if (index === 0) expect(statement.ms).toBeGreaterThan(12_000);
     // The waiting client hears its owner (`alive`, frames) and another tab's reads are answered
     // throughout, far inside item 3's 12 s bound: a busy owner is never mistaken for a hung one.
     expect(statement.maxGapMs).toBeLessThan(3_000);
@@ -260,6 +252,15 @@ test("F10 a healthy owner running a long query keeps answering well inside 12 s"
       Math.max(1, Math.floor(statement.ms / 1_000)),
     );
     for (const probe of probes) expect((probe.end ?? Infinity) - probe.start).toBeLessThan(3_000);
+    return statement;
+  };
+  for (const [index, shape] of shapes.entries()) {
+    let statement = await measure(shape);
+    if (index === 0 && statement.ms <= 12_000)
+      statement = await measure(
+        long(Math.ceil((120_000_000 * 16_000) / Math.max(statement.ms, 1))),
+      );
+    if (index === 0) expect(statement.ms).toBeGreaterThan(12_000);
   }
   record("F10-busy-owner", { results });
 });
