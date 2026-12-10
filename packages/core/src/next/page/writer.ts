@@ -1757,6 +1757,7 @@ export class GroupWriter {
    * Appends rows `[from, from + count)` of `columns` (one vector per writer column, in order).
    * Returns the rows taken: fewer than `count` when the group is full (`rowCount === maxRows`);
    * the caller then calls `finish` and continues in a new group.
+   * @mustUse
    */
   async append(columns: readonly Vector[], count: number, from = 0): Promise<number> {
     if (this.#state !== "open") throw new Error("The group writer is closed");

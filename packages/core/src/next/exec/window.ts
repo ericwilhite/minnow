@@ -291,6 +291,52 @@ function deferClose(grant: Grant): Grant {
   });
 }
 
+/**
+ * The window's grant as the window and its input sort both use it. They share one admitted
+ * progress lane, which holds one loan at a time, and the sort can hold its merge step's loan
+ * while it pushes rows into the window. A borrow while the other holds the loan is refused
+ * with the typed memory refusal (53200): the two steps together were never admitted.
+ */
+function sharedLane(grant: Grant): Grant {
+  let held = 0;
+  const borrow = async (bytes: number, signal?: AbortSignal): Promise<Loan> => {
+    if (held > 0)
+      throw new MemoryAdmissionError(
+        `${grant.label} progress`,
+        bytes,
+        0,
+        "needs the progress loan its window and input sort share, which the other holds",
+      );
+    held++;
+    let loan: Loan;
+    try {
+      loan = await grant.borrow(bytes, signal);
+    } catch (error) {
+      held--;
+      throw error;
+    }
+    let repaid = false;
+    return {
+      bytes: loan.bytes,
+      repay: () => {
+        if (repaid) return;
+        repaid = true;
+        held--;
+        loan.repay();
+      },
+    };
+  };
+  return new Proxy(grant, {
+    get(target, property) {
+      if (property === "borrow") return borrow;
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+  });
+}
+
 /** Output demand applies to evaluation, never to the blocking input sort. */
 export interface WindowContext extends SortContext {
   readonly stopped?: () => boolean;
@@ -322,7 +368,8 @@ export class WindowOperator implements Operator {
   constructor(spec: WindowSpec, context: WindowContext, downstream: Operator) {
     validateWindowSpec(spec);
     this.spec = spec;
-    const grant = deferClose(context.grant);
+    const lane = sharedLane(context.grant);
+    const grant = deferClose(lane);
     this.#grant = context.grant;
     const shared: WindowContext = {
       ...context,
@@ -336,7 +383,7 @@ export class WindowOperator implements Operator {
         : {}),
     };
     this.#context = shared;
-    this.#evaluator = new Evaluator(spec, shared, context.grant, downstream);
+    this.#evaluator = new Evaluator(spec, shared, lane, downstream);
     const call = spec.functions.length === 1 ? spec.functions[0] : undefined;
     this.#boundedRanking =
       spec.topK !== undefined &&
@@ -1160,7 +1207,7 @@ class Evaluator implements Operator {
       if (this.#loan !== null)
         throw new MemoryAdmissionError(
           "window partition arguments",
-          count - done,
+          target.appendFromNeed(source, columns, ids[at + done] ?? 0),
           0,
           "need a second loan while one is held",
         );
@@ -1378,7 +1425,7 @@ class Evaluator implements Operator {
       if (this.#loan !== null)
         throw new MemoryAdmissionError(
           "window partition arguments",
-          count - done,
+          store.appendNeed(vectors, from + done),
           0,
           "need a second loan while one is held",
         );
@@ -1988,12 +2035,26 @@ class Evaluator implements Operator {
             useDefault && fallback !== null
               ? output.gather.append([fallback], null, taken, end - taken)
               : output.gather.appendFrom(source, [0], output.ids, taken, end - taken);
-          if (amount === 0)
-            yield this.io.need(
+          if (amount === 0) {
+            const need =
               useDefault && fallback !== null
                 ? output.gather.appendNeed([fallback], taken)
-                : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0),
-            );
+                : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0);
+            yield this.io.needOrRefuse(need, "window value gather");
+            const retried =
+              useDefault && fallback !== null
+                ? output.gather.append([fallback], null, taken, end - taken)
+                : output.gather.appendFrom(source, [0], output.ids, taken, end - taken);
+            if (retried === 0)
+              throw new MemoryAdmissionError(
+                "window value gather",
+                need,
+                0,
+                "did not fit the room made for it",
+              );
+            taken += retried;
+            continue;
+          }
           taken += amount;
         }
         columns.push(columnOf(output.gather.vectors(), 0));

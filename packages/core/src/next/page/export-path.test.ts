@@ -168,7 +168,7 @@ async function onDisk(wrap?: (session: StoreSession) => StoreSession, text = fal
     pageBytes: 1024,
     rawPageBytes: 1024,
   });
-  await writer.append([vectorOf(type, values)], values.length);
+  expect(await writer.append([vectorOf(type, values)], values.length)).toBe(values.length);
   const chunk = defined((await writer.finish()).columns[0]);
   const probe = await ChunkReader.open(space, chunk, { budget, once: true });
   const refs: BlobRef[] = probe.directory.pages.map((page) => ({
@@ -300,7 +300,7 @@ describe("one-pass page buffers are pooled; the dictionary is not", () => {
       pageBytes: 1024,
       rawPageBytes: 1024,
     });
-    await writer.append([vectorOf(type, values)], values.length);
+    expect(await writer.append([vectorOf(type, values)], values.length)).toBe(values.length);
     const chunk = defined((await writer.finish()).columns[0]);
     const reader = await ChunkReader.open(space, chunk, { budget, once: true });
     await reader.load(reader.directory.pages.map((_, page) => page));

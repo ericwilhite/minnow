@@ -12,6 +12,7 @@
  */
 import type { SpillPageRef } from "../spill/contract.js";
 import type { Grant, Loan } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { Vector, FlatVector } from "../vector/vector.js";
@@ -133,6 +134,8 @@ export class Pool implements ByteCharge {
     grant: Grant,
     signal?: AbortSignal,
     privateStep = false,
+    /** A caller whose step may legitimately outgrow one loan: refuse it typed (53200). */
+    refuse?: string,
   ): Promise<void> {
     if (this.#used + bytes <= this.#size) return;
     this.settle();
@@ -154,6 +157,13 @@ export class Pool implements ByteCharge {
         this.#beginStep(shortfall);
         return;
       }
+      if (refuse !== undefined)
+        throw new MemoryAdmissionError(
+          refuse,
+          shortfall,
+          0,
+          "needs more memory than one progress step admits",
+        );
       throw new RangeError("A join step needed a second progress loan before repaying its first");
     }
     const loan = await grant.borrow(shortfall, signal);
@@ -294,6 +304,14 @@ export class SpillIo {
   /** Room in the pool for one bounded step of `bytes` (see `Pool`). */
   need(bytes: number): Promise<void> {
     return this.pool.need(bytes, this.context.grant, this.context.signal);
+  }
+
+  /**
+   * `need` for a step that may outgrow one loan (a gather of several wide values): past it the
+   * statement is refused typed (53200) as `label`, not with the pool's invariant error.
+   */
+  needOrRefuse(bytes: number, label: string): Promise<void> {
+    return this.pool.need(bytes, this.context.grant, this.context.signal, false, label);
   }
 
   /** Resets an output or staging store, shrinking its arenas while the pool holds a step. */

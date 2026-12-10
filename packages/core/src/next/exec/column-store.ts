@@ -839,8 +839,12 @@ export class ColumnStore {
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined) continue;
-      if (newChunk) bytes += this.#chunkBytes(column);
       const source = sources[c];
+      const tier =
+        source === undefined
+          ? column.tier
+          : this.#tierNeedVector(column, source, { ids: [row], from: 0, count: 1 });
+      bytes += this.#tierGrowth(column, tier, newChunk);
       if (column.layout !== "varlen" || source === undefined) continue;
       const length = this.#varlenNeedVector(source, { ids: [row], from: 0, count: 1 });
       bytes += this.#arenaGrowth(column, k, newChunk, length);
@@ -856,7 +860,8 @@ export class ColumnStore {
     for (let c = 0; c < this.#columns.length; c++) {
       const column = this.#columns[c];
       if (column === undefined) continue;
-      if (newChunk) bytes += this.#chunkBytes(column);
+      const from = columns[c] ?? 0;
+      bytes += this.#tierGrowth(column, from < 0 ? column.tier : source.#col(from).tier, newChunk);
       if (column.layout !== "varlen") continue;
       const length = this.#varlenNeedStore(source, columns[c] ?? 0, {
         ids: [id],
@@ -866,6 +871,21 @@ export class ColumnStore {
       bytes += this.#arenaGrowth(column, k, newChunk, length);
     }
     return bytes;
+  }
+
+  /**
+   * Peak fixed-width bytes a row at `tier` allocates in `column`: a new chunk at the current
+   * tier, then (`#upgrade`) every chunk, the new one included, again at the wider tier while the
+   * old ones are still live.
+   */
+  #tierGrowth(column: Column, tier: number, newChunk: boolean): number {
+    const fresh = newChunk ? this.#chunkBytes(column) : 0;
+    if (tier <= column.tier) return fresh;
+    const previous = column.tier;
+    column.tier = tier;
+    const wider = this.#chunkBytes(column);
+    column.tier = previous;
+    return fresh + wider * (column.chunks.length + (newChunk ? 1 : 0));
   }
 
   /** Drops rows past `rows`, freeing whole chunks beyond it. */

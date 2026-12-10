@@ -256,7 +256,7 @@ async function onDisk(
     type.kind === "text"
       ? Array.from({ length: 4000 }, (_, k) => encoder.encode(`v${String(k % 7)}`))
       : Array.from({ length: 10_000 }, (_, k) => (k * 7919) % 100_000);
-  await writer.append([vectorOf(type, values)], values.length);
+  expect(await writer.append([vectorOf(type, values)], values.length)).toBe(values.length);
   const chunk = defined((await writer.finish()).columns[0]);
   const probe = await ChunkReader.open(space, chunk, { budget, once: true });
   const blob = (entry: { offset: number; length: number; checksum: number }): BlobRef => ({

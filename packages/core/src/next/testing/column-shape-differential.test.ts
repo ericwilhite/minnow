@@ -143,7 +143,7 @@ describe.each(PROFILES)("shape differential: %s", (profile) => {
                 dictionaryEntries: profile.startsWith("dictionary") ? 65536 : 1,
                 gzip: profile === "gzip",
               });
-              await columns.append([vectorOf(type, source)], count);
+              expect(await columns.append([vectorOf(type, source)], count)).toBe(count);
               const written = await columns.finish(),
                 chunk = defined(written.columns[0]);
               extents.push(...written.extents);

@@ -324,7 +324,9 @@ describe("B2-1 #6 / R15.1–R15.2: chunks are written through ExtentBuilders; re
       inlineBytes: 0,
     });
     const values = Array.from({ length: 30_000 }, (_, row) => BigInt(row) * 1_000_003n);
-    await group.append([vectorOf({ kind: "int64" }, values)], values.length);
+    expect(await group.append([vectorOf({ kind: "int64" }, values)], values.length)).toBe(
+      values.length,
+    );
     await group.abort();
     expect(space.allocator.reserved).toBe(0);
     expect(writer.extents).toEqual([]);
@@ -432,7 +434,7 @@ describe("ruling: writer memory is bounded per column and charged before allocat
           ),
         ),
       );
-      await writer.append(vectors, batch);
+      expect(await writer.append(vectors, batch)).toBe(batch);
     }
     const group = await writer.finish();
     expect(group.rowCount).toBe(rows);

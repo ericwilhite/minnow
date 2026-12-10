@@ -408,92 +408,97 @@ export class PartitionStream {
       { chunkRows: 1, varlenBytes: 64 },
     );
     let prevVectors: Vector[] = [];
-    for (let p = 0; p < run.pages.length; p++) {
-      const page = yield* this.#readPage(run, p);
-      try {
-        for (const state of this.#calls) {
-          const arg = state.call.arg;
-          if (arg !== null && !VALUE.has(state.call.fn)) {
-            const vector = page.columns[arg];
-            if (vector === undefined) continue;
-            for (let r = 0; r < page.rows; r++) {
-              const x = numberAt(vector, r);
-              if (!x.ok) continue;
-              state.totalCount++;
-              if (state.sums) {
-                if (state.totalFloat !== null) {
-                  state.totalFloat.add(x.value);
-                  state.totalSum = state.totalFloat.sum;
-                  if (state.totalError < 0 && state.totalFloat.bad) state.totalError = n + r;
-                } else if (
-                  state.exact &&
-                  (state.totalBig !== null ||
-                    x.big !== null ||
-                    Math.abs(state.totalSum + x.value) > SAFE)
-                ) {
-                  state.totalBig =
-                    (state.totalBig ?? BigInt(state.totalSum)) + (x.big ?? BigInt(x.value));
-                } else state.totalSum += x.value;
-              }
-              if (state.extremes) {
-                const max = state.call.fn === "max";
-                if (state.totalExtremeBig !== null || wide(x)) {
-                  const v = x.big ?? BigInt(x.value);
-                  const best =
-                    state.totalExtremeBig ?? (state.totalSeen ? BigInt(state.totalExtreme) : null);
-                  state.totalExtremeBig = best === null || (max ? v > best : v < best) ? v : best;
-                  state.totalExtreme = Number(state.totalExtremeBig);
-                } else if (!state.totalSeen || better(x.value, state.totalExtreme, max))
-                  state.totalExtreme = x.value;
-                state.totalSeen = true;
+    // The kept key is charged: it goes back however the pass ends (a refusal, an abort).
+    try {
+      for (let p = 0; p < run.pages.length; p++) {
+        const page = yield* this.#readPage(run, p);
+        try {
+          for (const state of this.#calls) {
+            const arg = state.call.arg;
+            if (arg !== null && !VALUE.has(state.call.fn)) {
+              const vector = page.columns[arg];
+              if (vector === undefined) continue;
+              for (let r = 0; r < page.rows; r++) {
+                const x = numberAt(vector, r);
+                if (!x.ok) continue;
+                state.totalCount++;
+                if (state.sums) {
+                  if (state.totalFloat !== null) {
+                    state.totalFloat.add(x.value);
+                    state.totalSum = state.totalFloat.sum;
+                    if (state.totalError < 0 && state.totalFloat.bad) state.totalError = n + r;
+                  } else if (
+                    state.exact &&
+                    (state.totalBig !== null ||
+                      x.big !== null ||
+                      Math.abs(state.totalSum + x.value) > SAFE)
+                  ) {
+                    state.totalBig =
+                      (state.totalBig ?? BigInt(state.totalSum)) + (x.big ?? BigInt(x.value));
+                  } else state.totalSum += x.value;
+                }
+                if (state.extremes) {
+                  const max = state.call.fn === "max";
+                  if (state.totalExtremeBig !== null || wide(x)) {
+                    const v = x.big ?? BigInt(x.value);
+                    const best =
+                      state.totalExtremeBig ??
+                      (state.totalSeen ? BigInt(state.totalExtreme) : null);
+                    state.totalExtremeBig = best === null || (max ? v > best : v < best) ? v : best;
+                    state.totalExtreme = Number(state.totalExtremeBig);
+                  } else if (!state.totalSeen || better(x.value, state.totalExtreme, max))
+                    state.totalExtreme = x.value;
+                  state.totalSeen = true;
+                }
               }
             }
+            if (state.last !== null && arg !== null && page.rows > 0) {
+              state.last.reset();
+              keepRow(
+                state.last,
+                [page.columns[arg] ?? nullConstant(state.call.type, 1)],
+                page.rows - 1,
+                "last value",
+              );
+            }
           }
-          if (state.last !== null && arg !== null && page.rows > 0) {
-            state.last.reset();
+          // Peer groups (the last group's end is then known without reading ahead).
+          const types = this.spec.types;
+          const order = this.spec.orderBy;
+          for (let r = 0; r < page.rows; r++) {
+            const same =
+              n + r > 0 &&
+              (r === 0
+                ? keysEqual(types, order, prevVectors, 0, page.columns, r)
+                : keysEqual(types, order, page.columns, r - 1, page.columns, r));
+            if (!same) groups++;
+          }
+          if (page.rows > 0 && this.#orderColumns.length > 0) {
+            prev.reset();
             keepRow(
-              state.last,
-              [page.columns[arg] ?? nullConstant(state.call.type, 1)],
+              prev,
+              this.#orderColumns.map(
+                (c) => page.columns[c] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
+              ),
               page.rows - 1,
-              "last value",
+              "order key",
             );
+            const held = prev.vectors();
+            prevVectors = [];
+            this.#orderColumns.forEach((c, k) => {
+              const v = held[k];
+              if (v !== undefined) prevVectors[c] = v;
+            });
           }
+          n += page.rows;
+        } finally {
+          this.host.io.releasePage(page.held);
         }
-        // Peer groups (the last group's end is then known without reading ahead).
-        const types = this.spec.types;
-        const order = this.spec.orderBy;
-        for (let r = 0; r < page.rows; r++) {
-          const same =
-            n + r > 0 &&
-            (r === 0
-              ? keysEqual(types, order, prevVectors, 0, page.columns, r)
-              : keysEqual(types, order, page.columns, r - 1, page.columns, r));
-          if (!same) groups++;
-        }
-        if (page.rows > 0 && this.#orderColumns.length > 0) {
-          prev.reset();
-          keepRow(
-            prev,
-            this.#orderColumns.map(
-              (c) => page.columns[c] ?? nullConstant({ kind: "int32", bits: 32 }, 1),
-            ),
-            page.rows - 1,
-            "order key",
-          );
-          const held = prev.vectors();
-          prevVectors = [];
-          this.#orderColumns.forEach((c, k) => {
-            const v = held[k];
-            if (v !== undefined) prevVectors[c] = v;
-          });
-        }
-        n += page.rows;
-      } finally {
-        this.host.io.releasePage(page.held);
+        if (this.host.slice.due()) yield;
       }
-      if (this.host.slice.due()) yield;
+    } finally {
+      prev.close();
     }
-    prev.close();
     this.#n = n;
     this.#totalGroups = groups;
   }
@@ -1471,10 +1476,19 @@ export class PartitionStream {
 
   /**
    * Appends one row to a gather store, making room in the pool for it first when it does not
-   * fit (one bounded step). A value is stored whole or the step is refused; never skipped.
+   * fit (one bounded step). A value is stored whole or refused (53200); never skipped, and never
+   * retried without progress when the room made for it still does not take it.
    */
   *#fill(append: () => number, need: () => number): SlicedJob<void> {
-    while (append() === 0) yield this.host.io.need(need());
+    if (append() !== 0) return;
+    yield this.host.io.needOrRefuse(need(), "window stream value");
+    if (append() === 0)
+      throw new MemoryAdmissionError(
+        "window stream value",
+        need(),
+        0,
+        "did not fit the room made for it",
+      );
   }
 
   /** A value function's result row for row i, appended to its gather store. */

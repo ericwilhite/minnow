@@ -28,7 +28,7 @@ async function fixture(width = 80) {
     pageBytes: 1024,
     rawPageBytes: 1024,
   });
-  await writer.append([vectorOf(type, values)], values.length);
+  expect(await writer.append([vectorOf(type, values)], values.length)).toBe(values.length);
   return { space, budget, values, chunk: defined((await writer.finish()).columns[0]) };
 }
 

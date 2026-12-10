@@ -163,7 +163,9 @@ for (const seed of seedsFor("next-group-aggregate-tail", [0xb2f1, 0xb2f2]))
           const values = Array.from({ length: rows }, (_, row) =>
             decimal ? { coefficient: BigInt(row - 31), special: 0 } : row - 31,
           );
-          await writer.append([vectorOf(type, values, { tier: "int128", scale: 2 })], rows);
+          expect(
+            await writer.append([vectorOf(type, values, { tier: "int128", scale: 2 })], rows),
+          ).toBe(rows);
           const finishing = writer.finish().then(
             (value) => ({ value }),
             (error: unknown) => ({ error }),

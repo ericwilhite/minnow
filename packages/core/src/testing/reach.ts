@@ -1813,6 +1813,8 @@ export const COLUMN_STORE_REACH = [
   "varlen null constant",
   "null constant spans a whole word",
   "selected null constant",
+  "one row fits its need",
+  "one row's need covers a tier widening",
 ] as const;
 
 /** Join output demand over every expression shape and placement (join-demand-expressions). */

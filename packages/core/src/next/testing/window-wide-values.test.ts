@@ -33,36 +33,32 @@ function typedRefusal(error: unknown, context: string): void {
   expect(error, context).toMatchObject({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" });
 }
 
-/**
- * KNOWN DEFECTS in the window's input sort, allowed here only by name. The sort and the window's
- * spill pool share one progress lane and each may hold a step loan, so the second borrow is
- * refused untyped; and the sort's one-row views can outgrow its admitted minimum. Either way the
- * statement fails before it writes anything (no value changes); the typed form is open work.
- */
-const SORT_UNTYPED =
-  /must repay its step loan before borrowing|needed a second progress loan before repaying|Sort row views exceeded their admitted minimum/;
-
-/** A statement's refusal: typed, or one of the named sort defects. Never anything else. */
+/** A statement's refusal: the typed memory refusal (53200), never anything else. */
 function refusal(error: unknown, context: string): void {
-  if (error instanceof RangeError && SORT_UNTYPED.test(error.message)) return;
   typedRefusal(error, context);
 }
 
-/** Row `id` of `table`'s `w`, read alone; undefined when that read is refused (typed). */
+/** A query's rows; the statement must return rows. */
+async function read(core: StorageCore, sql: string): Promise<ReturnType<typeof oracleRows>> {
+  const result = await core.execute(sql);
+  if (!("batches" in result)) throw new TypeError(`${sql} returned no rows`);
+  return oracleRows(result);
+}
+
+/**
+ * Row `id` of `table`'s `w`, read alone. One row of one value is far below every cap swept, so
+ * the read must succeed: a write is verified, never skipped.
+ */
 async function stored(core: StorageCore, table: string, id: number): Promise<unknown> {
-  const result: unknown = await core
-    .execute(`SELECT w FROM ${table} WHERE id = ${String(id)}`)
-    .then(
-      (rows) => rows,
-      (error: unknown) => error,
-    );
-  if (typeof result === "object" && result !== null && "batches" in result) {
-    const rows = oracleRows(result as Parameters<typeof oracleRows>[0]);
-    expect(rows, `${table} row ${String(id)}`).toHaveLength(1);
-    return rows[0]?.w ?? null;
-  }
-  typedRefusal(result, `reading ${table} row ${String(id)}`);
-  return undefined;
+  const rows = await read(core, `SELECT w FROM ${table} WHERE id = ${String(id)}`);
+  expect(rows, `${table} row ${String(id)}`).toHaveLength(1);
+  return rows[0]?.w ?? null;
+}
+
+/** A refused statement wrote nothing: `table` has no rows. */
+async function untouched(core: StorageCore, table: string, context: string): Promise<void> {
+  const rows = await read(core, `SELECT count(*) AS n FROM ${table}`);
+  expect(Number(rows[0]?.n), `${context}: ${table} is unchanged`).toBe(0);
 }
 
 const same = (actual: unknown, expected: string | null) =>
@@ -96,9 +92,11 @@ for (const capMiB of [30, 64])
       );
       if (written === null) {
         expect(same(await stored(core, "u", 1), null)).toBe(true);
-        const second = await stored(core, "u", 2);
-        if (second !== undefined) expect(same(second, wide), "row 2 is the whole value").toBe(true);
-      } else typedRefusal(written, "INSERT … SELECT lag");
+        expect(same(await stored(core, "u", 2), wide), "row 2 is the whole value").toBe(true);
+      } else {
+        typedRefusal(written, "INSERT … SELECT lag");
+        await untouched(core, "u", "INSERT … SELECT lag");
+      }
       if (capMiB === 64) expect(written).toBeNull();
     } finally {
       await core.close();
@@ -180,12 +178,12 @@ for (const seed of seedsFor("next-window-wide-values", [0x77a1, 0x77a2, 4, 5, 10
           const error = await outcome(core.execute(`INSERT INTO u ${query}`));
           if (error !== null) {
             refusal(error, context);
+            await untouched(core, "u", context);
             reach.reach("refused typed");
             continue;
           }
           for (let i = 0; i < rows; i++) {
             const value = await stored(core, "u", i + 1);
-            if (value === undefined) continue;
             expect(same(value, expected(fn, values, i)), `${context}: row ${String(i + 1)}`).toBe(
               true,
             );

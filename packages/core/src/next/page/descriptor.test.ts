@@ -109,7 +109,9 @@ describe("parsed page descriptors on cache entries", () => {
       writer,
       inlineBytes: 0,
     });
-    await group.append([vectorOf({ kind: "int32", bits: 32 }, values)], values.length);
+    expect(await group.append([vectorOf({ kind: "int32", bits: 32 }, values)], values.length)).toBe(
+      values.length,
+    );
     const chunk = defined((await group.finish()).columns[0]);
     const baseline = memory.used;
     // Cold: pages come through a lease (pinned while parsed): charged when the lease goes.
@@ -145,7 +147,9 @@ describe("parsed page descriptors on cache entries", () => {
       writer,
       inlineBytes: 0,
     });
-    await group.append([vectorOf({ kind: "int32", bits: 32 }, values)], values.length);
+    expect(await group.append([vectorOf({ kind: "int32", bits: 32 }, values)], values.length)).toBe(
+      values.length,
+    );
     const chunk = defined((await group.finish()).columns[0]);
     const probe = await ChunkReader.open(space, chunk, { budget });
     const pages = probe.directory.pages;
@@ -222,15 +226,17 @@ describe("parsed page descriptors on cache entries", () => {
       writer,
       inlineBytes: 0,
     });
-    await group.append(
-      [
-        vectorOf(
-          { kind: "text" },
-          Array.from({ length: 6000 }, (_, row) => encoder.encode(`label-${String(row % 300)}`)),
-        ),
-      ],
-      6000,
-    );
+    expect(
+      await group.append(
+        [
+          vectorOf(
+            { kind: "text" },
+            Array.from({ length: 6000 }, (_, row) => encoder.encode(`label-${String(row % 300)}`)),
+          ),
+        ],
+        6000,
+      ),
+    ).toBe(6000);
     const chunk = defined((await group.finish()).columns[0]);
     const reader = await ChunkReader.open(space, chunk, { budget });
     const entry = defined(reader.directory.dictionary ?? undefined);
