@@ -1,15 +1,15 @@
-/** Part 4 of 8 of the replay admission campaign: seed slot 2, the first half of its 64 drawn histories. Its cases and laws are in
- * replay-admission.test-support.ts; the slot's reach is asserted over its parts 4 to 6 in
- * replay-admission-seed-2.reach.test.ts. */
+/** Part 4 of 16 of the replay admission campaign: seed slot 1, the last quarter of its 64 drawn histories. Its cases and laws
+ * are in replay-admission.test-support.ts; the slot's reach is asserted over its parts 1 to 6 in
+ * replay-admission-seed-1.reach.test.ts. */
 import { createReach, REPLAY_ADMISSION_REACH } from "../../testing/reach.js";
 import { recordReach } from "../../testing/reach-union.js";
 import { replayAdmissionSeed } from "./replay-admission.test-support.js";
 
 replayAdmissionSeed(
-  2,
-  "draws-1",
+  1,
+  "draws-4",
   recordReach(
-    "next-replay-admission-seed-2",
+    "next-replay-admission-seed-1",
     createReach("replay admission", REPLAY_ADMISSION_REACH),
     import.meta.url,
   ),

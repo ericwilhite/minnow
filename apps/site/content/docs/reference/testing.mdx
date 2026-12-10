@@ -220,8 +220,8 @@ time.
 The parts are balanced by measured duration, not by file count. Every test file runs in exactly one
 part, and each part starts its longest files first. `scripts/test-shards.ts` does this for Vitest's
 `--shard`, using the per-file times in `scripts/test-durations.json`; the maintenance workload still
-runs alone, after the rest of whichever part holds it. The replay-admission campaigns, each a
-quarter of an hour of CPU-bound replay, share as few parts as a greedy even split allows, and those
+runs alone, after the rest of whichever part holds it. The replay-admission campaigns, each file
+about ten minutes of CPU-bound replay, share as few parts as a greedy even split allows, and those
 parts take only files whose longest measured run is under half their shortest per-test limit, so no
 test near its time limit runs beside them. A file without both figures counts as unsafe. The
 weights only steer the split: a stale or
@@ -641,8 +641,8 @@ checks one history, so reach stands aside then.
 
 A campaign can be split across several test files so parallel runners share its histories. The
 directory publication compatibility campaign runs in four files, one slot of its seeds each; the
-replay admission campaign runs each of its two seeds in three files, two halves of the seed's drawn
-histories and one history of each of its corners, and checks each seed's reach. Each test in those
+replay admission campaign runs each of its two seeds in six files, four quarters of the seed's
+drawn histories and one history of each of its corners in two runs, and checks each seed's reach. Each test in those
 files replays at most four histories: a drawn history keeps its place in the seed's 64-run stream,
 and each corner keeps its own seed, derived from the seed and the corner's position. No single file
 sees every history, so no file asserts reach on its own subset. Each file records what its

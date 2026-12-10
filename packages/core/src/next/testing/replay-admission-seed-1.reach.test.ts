@@ -1,5 +1,5 @@
 /** Seed slot 1 of the replay admission campaign: its reach, asserted over the union of what its
- * three files' drawn histories reached (replay-admission-generated-1..3.test.ts;
+ * six files' drawn histories reached (replay-admission-generated-1..6.test.ts;
  * testing/reach-union.ts). The test sequencer keeps those files in the same run part as this one,
  * and the `reach` project runs it after them. */
 import { it } from "vitest";
