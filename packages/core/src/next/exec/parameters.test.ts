@@ -1,7 +1,11 @@
 import fc from "fast-check";
 import { PGlite } from "@electric-sql/pglite";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { createReach, NUMERIC_CLIENT_BIND_REACH } from "../../testing/reach.js";
+import {
+  createReach,
+  DECIMAL_RUN_BIND_REACH,
+  NUMERIC_CLIENT_BIND_REACH,
+} from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { PhysicalType } from "../types.js";
 import { PG_EPOCH_UNIX_MICROS } from "../temporal.js";
@@ -9,7 +13,15 @@ import { int64At } from "../vector/int64.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import { ParameterBindError, UnsupportedPlanError } from "./errors.js";
-import { bindParameter as bindChargedParameter, checkParameterType } from "./parameters.js";
+import type { PhysicalPlan } from "../ir/ir.js";
+import type { FlatVector } from "../vector/vector.js";
+import {
+  bindParameter as bindChargedParameter,
+  bindParameters,
+  checkParameterType,
+  prepareParameters,
+} from "./parameters.js";
+import { taskClock } from "./pipeline.js";
 
 import { Governor, type Grant } from "../memory/governor.js";
 import type { ParameterValue } from "./executor.js";
@@ -434,4 +446,313 @@ it("refuses unavailable parameter families during preparation", () => {
     UnsupportedPlanError,
   );
   expect(() => checkParameterType({ kind: "text", maxLength: 3 })).toThrow(UnsupportedPlanError);
+});
+
+/**
+ * Adjacent NUMERIC client slots of one declared type bind as one batch (`bindParameters`).
+ * Law: every slot's vector, and the refusal (its slot, code and message), are what binding each
+ * slot alone in slot order gives (`bindParameter`, the per-value path), and no two slots share a
+ * mutable buffer. Runs reach past the batch bound (64 slots) and mix with int4 and text slots.
+ */
+const DECIMAL_TYPES: readonly PhysicalType[] = [
+  { kind: "decimal", precision: null, scale: null },
+  { kind: "decimal", precision: 12, scale: 2 },
+  { kind: "decimal", precision: 4, scale: 2 },
+  { kind: "decimal", precision: 5, scale: -2 },
+  { kind: "decimal", precision: 3, scale: 1 },
+];
+const decimalValue: fc.Arbitrary<ParameterValue> = fc.oneof(
+  {
+    weight: 8,
+    arbitrary: fc
+      .tuple(
+        fc.bigInt({ min: -(10n ** 20n), max: 10n ** 20n }),
+        fc.integer({ min: 0, max: 6 }),
+        fc.boolean(),
+      )
+      .map(([c, scale, notation]): ParameterValue => {
+        const sign = c < 0n ? "-" : "";
+        const digits = (c < 0n ? -c : c).toString().padStart(scale + 1, "0");
+        return notation
+          ? `${String(c)}e-${String(scale)}`
+          : `${sign}${scale === 0 ? digits : `${digits.slice(0, -scale)}.${digits.slice(-scale)}`}`;
+      }),
+  },
+  fc.constantFrom<ParameterValue>("NaN", "Infinity", "-Infinity", " 12.5 ", "abc", "1e131072"),
+  fc.double().map((n): ParameterValue => n),
+  fc.integer().map((n): ParameterValue => n),
+  fc.bigInt({ min: -(1n << 70n), max: 1n << 70n }).map((n): ParameterValue => n),
+  fc.constantFrom<ParameterValue>(null, true, "9".repeat(40)),
+);
+/** A segment of adjacent slots of one type: long NUMERIC segments cross the batch bound. */
+const segment = fc.oneof(
+  {
+    weight: 6,
+    arbitrary: fc.record({
+      type: fc.constantFrom(...DECIMAL_TYPES),
+      values: fc.oneof(
+        { weight: 4, arbitrary: fc.array(decimalValue, { minLength: 1, maxLength: 8 }) },
+        // Every value eligible: one run past the 64-slot batch bound.
+        fc.array(
+          fc.integer({ min: -99, max: 99 }).map((n): ParameterValue => String(n)),
+          { minLength: 65, maxLength: 140 },
+        ),
+        // Mostly valid, so a long run casts as batches rather than falling back at once.
+        fc.array(
+          fc.oneof(
+            { weight: 30, arbitrary: fc.integer({ min: -999, max: 999 }).map(String) },
+            { weight: 1, arbitrary: decimalValue },
+          ),
+          { minLength: 60, maxLength: 140 },
+        ),
+      ),
+    }),
+  },
+  fc.record({
+    type: fc.constant<PhysicalType>({ kind: "int32", bits: 32 }),
+    values: fc.array(fc.constantFrom<ParameterValue>(7, null, "x"), { minLength: 1, maxLength: 3 }),
+  }),
+  fc.record({
+    type: fc.constant<PhysicalType>({ kind: "text" }),
+    values: fc.array(fc.constantFrom<ParameterValue>("t", null, 3), { minLength: 1, maxLength: 3 }),
+  }),
+);
+
+/** The backing buffers a bound slot owns. */
+function buffersOf(vector: FlatVector): ArrayBufferLike[] {
+  const found: ArrayBufferLike[] = [];
+  const visit = (value: unknown): void => {
+    if (ArrayBuffer.isView(value)) found.push(value.buffer);
+    else if (Array.isArray(value)) found.push(value as unknown as ArrayBufferLike);
+    else if (value !== null && typeof value === "object")
+      for (const v of Object.values(value)) visit(v);
+  };
+  visit(vector.data);
+  if (vector.validity !== null) found.push(vector.validity.buffer);
+  return found;
+}
+
+for (const seed of seedsFor("next-exec-bind-decimal-columns", [0xc01, 0xc02]))
+  it(`binds NUMERIC runs exactly as one slot at a time (${String(seed)})`, async () => {
+    const reach = createReach(`bind decimal runs ${String(seed)}`, DECIMAL_RUN_BIND_REACH);
+    await fc.assert(
+      fc.asyncProperty(fc.array(segment, { minLength: 1, maxLength: 6 }), async (segments) => {
+        reach.beginHistory();
+        const types = segments.flatMap((s) => s.values.map(() => s.type));
+        const values = segments.flatMap((s) => s.values);
+        // Each slot alone, independently of the batch: its vector or its refusal.
+        const alone = values.map((value, index) => {
+          try {
+            return bindParameter(types[index] as PhysicalType, value, index);
+          } catch (error) {
+            if (!(error instanceof ParameterBindError)) throw error;
+            return error;
+          }
+        });
+        const firstRefusal = alone.findIndex((outcome) => outcome instanceof ParameterBindError);
+        // Batch runs, by the eligibility rule (parameters.ts `decimalRunEnd`): adjacent slots of
+        // one typmod, each value an int64 bigint or at most 32 code units without an exponent.
+        const eligible = (index: number) => {
+          const value = values[index];
+          if (types[index]?.kind !== "decimal") return false;
+          if (typeof value === "bigint") return value >= -(1n << 63n) && value < 1n << 63n;
+          if (typeof value !== "string" && typeof value !== "number") return false;
+          const text = String(value);
+          return text.length <= 32 && !/e/iu.test(text);
+        };
+        const runLength = types.map(() => 0);
+        for (let index = 0; index < types.length; index++)
+          if (eligible(index))
+            runLength[index] =
+              index > 0 && eligible(index - 1) && types[index - 1] === types[index]
+                ? (runLength[index - 1] ?? 0) + 1
+                : 1;
+        // A slot is in a run when the maximal run holding it has two or more slots.
+        const inRun = (index: number) =>
+          (runLength[index] ?? 0) >= 2 ||
+          ((runLength[index] ?? 0) === 1 && (runLength[index + 1] ?? 0) === 2);
+        const plan: PhysicalPlan = {
+          root: { id: 1, op: "values", rows: [], output: [] },
+          columns: [],
+          parameters: types,
+          placeholderCount: types.length,
+          clockSlot: null,
+          initPlans: [],
+          catalogVersion: 0,
+          volatile: false,
+        };
+        const grant = new Governor(256 << 20).tryAdmit({
+          label: "test/runs",
+          minimumBytes: 0,
+          spillable: true,
+        });
+        if (grant === null) throw new Error("parameter admission failed");
+        cellGrants.push(grant);
+        let actual: FlatVector[] | ParameterBindError;
+        try {
+          actual = [...(await bindParameters(plan, values, grant)).slots];
+        } catch (error) {
+          if (!(error instanceof ParameterBindError)) throw error;
+          actual = error;
+        }
+        if (firstRefusal >= 0) {
+          const expected = alone[firstRefusal] as ParameterBindError;
+          expect(actual).toBeInstanceOf(ParameterBindError);
+          const refused = actual as ParameterBindError;
+          expect([refused.slot, refused.sqlState, refused.message]).toEqual([
+            expected.slot,
+            expected.sqlState,
+            expected.message,
+          ]);
+          if (inRun(firstRefusal)) reach.reach("refused inside a run");
+          else if (types.some((_, index) => index > firstRefusal && inRun(index)))
+            reach.reach("refused before a run");
+          return;
+        }
+        expect(actual).toEqual(alone);
+        reach.reach("accepted");
+        const owners = new Map<unknown, number>();
+        for (const [index, vector] of (actual as FlatVector[]).entries())
+          for (const buffer of buffersOf(vector)) {
+            expect(owners.get(buffer) ?? index, `slot ${String(index)} shares a buffer`).toBe(
+              index,
+            );
+            owners.set(buffer, index);
+          }
+        if (runLength.some((length) => length > 64)) reach.reach("run past the batch bound");
+        for (const [index, vector] of (actual as FlatVector[]).entries()) {
+          const between =
+            types[index]?.kind === "decimal" &&
+            !eligible(index) &&
+            eligible(index - 1) &&
+            eligible(index + 1) &&
+            types[index - 1] === types[index] &&
+            types[index + 1] === types[index];
+          if (between) reach.reach("run broken by an ineligible value");
+          if (!inRun(index) || vector.data.layout !== "decimal") continue;
+          reach.reach("run");
+          if (vector.data.specials !== null) reach.reach("special in a run");
+          else if (vector.data.coefficients.repr === "wide") reach.reach("wide in a run");
+        }
+      }),
+      { seed, numRuns: 300 },
+    );
+    reach.assertReached();
+  });
+
+function decimalPlan(types: readonly PhysicalType[]): PhysicalPlan {
+  return {
+    root: { id: 1, op: "values", rows: [], output: [] },
+    columns: [],
+    parameters: types,
+    placeholderCount: types.length,
+    clockSlot: null,
+    initPlans: [],
+    catalogVersion: 0,
+    volatile: false,
+  };
+}
+
+// #151 review, P2: a NUMERIC run binds when conversion reaches it, so an earlier slot's refusal
+// comes first, before any later NUMERIC is parsed.
+it("refuses an earlier slot before parsing a later NUMERIC run", async () => {
+  const numeric: PhysicalType = { kind: "decimal", precision: null, scale: null };
+  const types = [
+    { kind: "int32", bits: 32 } as PhysicalType,
+    ...Array<PhysicalType>(768).fill(numeric),
+  ];
+  const values: ParameterValue[] = ["x", ...Array<ParameterValue>(768).fill("12.5")];
+  const grant = new Governor(256 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  // Cancelled after admission: binding the run before slot 0 would report the cancellation.
+  const cancel = new AbortController();
+  const binding = await prepareParameters(decimalPlan(types), values, cancel.signal);
+  cancel.abort(new Error("cancelled"));
+  expect(() => binding.bind(grant)).toThrow(
+    expect.objectContaining({ slot: 0, sqlState: "22P02" }) as Error,
+  );
+});
+
+// #151 review, P2: the deadline is checked at the end of a short bind, so a bind that starts
+// after the task's slice is due yields instead of finishing synchronously.
+it("yields at the end of a short bind when the task's slice is already due", async () => {
+  const types: PhysicalType[] = [{ kind: "int32", bits: 32 }];
+  const grant = new Governor(8 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  const binding = await prepareParameters(decimalPlan(types), [1]);
+  taskClock.begin();
+  const now = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_000);
+  let result;
+  try {
+    result = binding.bind(grant);
+  } finally {
+    now.mockRestore();
+  }
+  expect(result).toBeInstanceOf(Promise);
+  expect((await result).slots).toHaveLength(1);
+});
+
+// A run is adjacent slots of one exact typmod: NUMERIC(12,2) then NUMERIC(4,2) share a scale,
+// and 123 fits the first but overflows the second (22003), as binding it alone refuses it.
+it("ends a NUMERIC run where the precision changes", async () => {
+  const wide: PhysicalType = { kind: "decimal", precision: 12, scale: 2 };
+  const narrow: PhysicalType = { kind: "decimal", precision: 4, scale: 2 };
+  const grant = new Governor(8 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  await expect(
+    Promise.resolve().then(() =>
+      bindParameters(decimalPlan([wide, wide, narrow]), ["1", "2", "123"], grant),
+    ),
+  ).rejects.toMatchObject({ slot: 2, sqlState: "22003" });
+});
+
+// #151 re-review, P1: a NUMERIC bound alone may be costly ('1e131071' expands to 131,072
+// digits), so the deadline is checked right after it rather than amortized over cheap slots;
+// a cancellation queued behind it is observed before a later slot's refusal.
+it("checks the deadline right after a costly NUMERIC conversion", async () => {
+  const numeric: PhysicalType = { kind: "decimal", precision: null, scale: null };
+  const types: PhysicalType[] = [numeric, numeric, { kind: "int32", bits: 32 }];
+  const grant = new Governor(64 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  const binding = await prepareParameters(decimalPlan(types), ["1e131071", "1e131071", "x"]);
+  taskClock.begin();
+  const now = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_000);
+  let result;
+  try {
+    result = binding.bind(grant);
+  } finally {
+    now.mockRestore();
+  }
+  expect(result).toBeInstanceOf(Promise);
+  await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
+});
+
+// #151 third review, P2: an enum label is searched among its type's labels, so it is not a
+// cheap slot: the deadline is checked after it rather than amortized.
+it("checks the deadline right after an enum label search", async () => {
+  const labels = Array.from(
+    { length: 8000 },
+    (_, i) => `${"x".repeat(59)}${String(i).padStart(4, "0")}`,
+  );
+  const mood: PhysicalType = { kind: "enum", name: "mood", labels };
+  const types: PhysicalType[] = [mood, mood, { kind: "int32", bits: 32 }];
+  const grant = new Governor(8 << 20).tryAdmit({ label: "t", minimumBytes: 0, spillable: true });
+  if (grant === null) throw new Error("parameter admission failed");
+  cellGrants.push(grant);
+  const last = labels.at(-1) ?? "";
+  const binding = await prepareParameters(decimalPlan(types), [last, last, "bad"]);
+  taskClock.begin();
+  const now = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 1_000);
+  let result;
+  try {
+    result = binding.bind(grant);
+  } finally {
+    now.mockRestore();
+  }
+  expect(result).toBeInstanceOf(Promise);
+  await expect(result).rejects.toMatchObject({ slot: 2, sqlState: "22P02" });
 });

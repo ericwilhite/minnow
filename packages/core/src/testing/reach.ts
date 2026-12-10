@@ -15444,6 +15444,18 @@ export const LIVE_UPDATE_KEPT_KEYS_REACH = [
 ] as const;
 
 /** NUMERIC parameters from a client's numbers and text, against numeric_in and its typmod. */
+/** next/exec/parameters.test.ts: NUMERIC runs bound as batches against one slot at a time. */
+export const DECIMAL_RUN_BIND_REACH = [
+  "accepted",
+  "run",
+  "run past the batch bound",
+  "run broken by an ineligible value",
+  "special in a run",
+  "wide in a run",
+  "refused inside a run",
+  "refused before a run",
+] as const;
+
 export const NUMERIC_CLIENT_BIND_REACH = [
   "number",
   "text",

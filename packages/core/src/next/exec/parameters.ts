@@ -25,6 +25,7 @@ import { allocateFlat, dataBytes, type FlatVector, type VectorData } from "../ve
 import type { BoundParameters, ParameterValue } from "./executor.js";
 import { ExecutionError, ParameterBindError, UnsupportedPlanError } from "./errors.js";
 import { compileCast } from "./kernels/cast.js";
+import { coefficientAt, scaleAt, specialAt } from "./kernels/numeric.js";
 import { flatOf, OutputArena } from "./kernels/vectors.js";
 import { numericFits } from "../vector/array-value.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -120,6 +121,29 @@ interface ParameterSize {
   readonly utf8Bytes: number | null;
   readonly scratch: number;
 }
+/** Proven-cheap slots bound between deadline checks while binding (`cheapSlot`). */
+const SLOTS_PER_CHECK = 64;
+
+/**
+ * Whether binding `value` alone costs a small constant: NULL, a boolean, an integer slot given
+ * a safe integer or a bigint, a double given a number, or a text of at most 64 code units. Every
+ * other conversion may be costly (NUMERIC text or BigInts, float text, temporal parsing, an enum
+ * label searched among its type's labels).
+ */
+function cheapSlot(type: PhysicalType, value: ParameterValue): boolean {
+  if (value === null || typeof value === "boolean") return true;
+  switch (type.kind) {
+    case "int32":
+    case "int64":
+      return typeof value === "bigint" || Number.isSafeInteger(value);
+    case "float64":
+      return typeof value === "number";
+    case "text":
+      return typeof value === "string" && value.length <= 64;
+    default:
+      return false;
+  }
+}
 const sized = (bytes: number): ParameterSize => ({ bytes, utf8Bytes: null, scratch: 0 });
 
 function* sizeOf(
@@ -128,12 +152,28 @@ function* sizeOf(
   slice: Slice,
   scratch?: ByteCharge,
 ): SlicedJob<ParameterSize> {
+  return isText(type, value) ? yield* textSize(value, slice) : scalarSize(type, value, scratch);
+}
+
+/** A text or enum slot given a string: the one size that measures UTF-8, in slices. */
+function isText(type: PhysicalType, value: ParameterValue): value is string {
+  return (type.kind === "text" || type.kind === "enum") && typeof value === "string";
+}
+
+/** Every other slot's size, without a generator: the per-slot sizing loop's common case. */
+function scalarSize(
+  type: PhysicalType,
+  value: ParameterValue,
+  scratch?: ByteCharge,
+): ParameterSize {
   if (value === null) return sized(SLOT_BYTES + dataBytes(type, 1) + 4);
   if (type.kind === "decimal") return sized(numericBytes(type, value, scratch));
   if (type.kind === "bytes" && value instanceof Uint8Array)
     return sized(SLOT_BYTES + value.byteLength);
-  if ((type.kind !== "text" && type.kind !== "enum") || typeof value !== "string")
-    return sized(SLOT_BYTES + (typeof value === "string" ? 8 * value.length : 0));
+  return sized(SLOT_BYTES + (typeof value === "string" ? 8 * value.length : 0));
+}
+
+function* textSize(value: string, slice: Slice): SlicedJob<ParameterSize> {
   let bytes = 0,
     nextCheck = 8192;
   for (let i = 0; i < value.length; i++) {
@@ -259,7 +299,9 @@ export function prepareParameters(
             : 0;
       if (bytes + length > capacity)
         throw new MemoryAdmissionError("parameters", bytes + length, capacity);
-      const size = yield* sizeOf(type, value, slice, scratch);
+      const size = isText(type, value)
+        ? yield* textSize(value, slice)
+        : scalarSize(type, value, scratch);
       sizes.push(size.bytes);
       utf8Sizes.push(size.utf8Bytes);
       largestSlot = Math.max(largestSlot, size.bytes);
@@ -281,16 +323,29 @@ export function prepareParameters(
         const pool = prepaid(charge, bytes);
         function* convert(): SlicedJob<BoundParameters> {
           const slots: FlatVector[] = [];
+          // Deadline checks per run of cheap slots, never per value (slices.ts), and once after
+          // the last slot; a long text or byte string checks inside its own copy loop.
+          let since = 0;
+          // The NUMERIC run (`decimalRunEnd`) holding the current slot, bound when conversion
+          // reaches its first slot, or null when its slots bind one at a time.
+          let run: FlatVector[] | null = null,
+            runStart = 0,
+            runEnd = 0;
           for (let slot = 0; slot < plan.parameters.length; slot++) {
             const type = plan.parameters[slot];
             if (type === undefined) throw new TypeError("missing parameter type");
-            if (slot === plan.clockSlot) {
-              slots.push(clockParameter(type, statementTime));
-              continue;
-            }
-            const value = inputValue(plan, values, slot);
+            const value = slot === plan.clockSlot ? null : inputValue(plan, values, slot);
             if (value === undefined) throw new ParameterBindError("missing parameter", slot);
-            if ((type.kind === "text" || type.kind === "enum") && typeof value === "string") {
+            if (type.kind === "decimal" && slot >= runEnd && slot !== plan.clockSlot) {
+              runStart = slot;
+              runEnd = decimalRunEnd(plan, values, slot);
+              run =
+                runEnd - slot > 1 ? castDecimalRun(plan, type, slot, runEnd, values, pool) : null;
+            }
+            const batched = slot < runEnd ? run?.[slot - runStart] : undefined;
+            if (slot === plan.clockSlot) slots.push(clockParameter(type, statementTime));
+            else if (batched !== undefined) slots.push(batched);
+            else if ((type.kind === "text" || type.kind === "enum") && typeof value === "string") {
               if (type.kind === "enum" && !type.labels.includes(value))
                 throw new ParameterBindError(
                   `invalid input value for enum ${type.name}: "${value}"`,
@@ -314,10 +369,16 @@ export function prepareParameters(
                   next <= 0xdfff
                 )
                   end--;
-                written += encodeUtf8Into(value.slice(at, end), bytes.subarray(written));
+                // A whole value in one piece has its measured length; a piece is measured again.
+                written +=
+                  at === 0 && end === value.length
+                    ? encodeUtf8Into(value, bytes, length)
+                    : encodeUtf8Into(value.slice(at, end), bytes.subarray(written));
                 at = end;
-                signal?.throwIfAborted();
-                if (slice.due()) yield;
+                if (at < value.length) {
+                  signal?.throwIfAborted();
+                  if (slice.due()) yield;
+                }
               }
               if (written !== length)
                 throw new Error("UTF-8 parameter size changed during binding");
@@ -336,8 +397,18 @@ export function prepareParameters(
               );
             } else slots.push(materialize(type, value, slot, pool));
             signal?.throwIfAborted();
-            if (slice.due()) yield;
+            // Only proven-cheap slots share a deadline check; after any other conversion (a
+            // NUMERIC parsed or rounded alone, a long text) the deadline is checked at once
+            // (#151 re-review, P1: 48 NUMERICs of '1e131071' counted as 48 cheap slots).
+            if (batched !== undefined || cheapSlot(type, value)) since++;
+            else since = SLOTS_PER_CHECK;
+            if (since >= SLOTS_PER_CHECK) {
+              since = 0;
+              if (slice.due()) yield;
+            }
           }
+          // A short bind still observes a deadline that is already due (#151 review, P2).
+          if (since > 0 && slice.due()) yield;
           return { slots };
         }
         return runSliced(convert(), slice, () => signal?.throwIfAborted());
@@ -371,22 +442,21 @@ export function bindParameter(
 const TEXT: PhysicalType = { kind: "text" };
 const NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };
 
+const BINDABLE: ReadonlySet<PhysicalType["kind"]> = new Set([
+  "bool",
+  "int32",
+  "int64",
+  "float32",
+  "float64",
+  "decimal",
+  "date",
+  "timestamp",
+  "bytes",
+]);
+
 /** Refuse unsupported binding types at prepare, before admitting or touching a snapshot. */
 export function checkParameterType(type: PhysicalType): void {
-  if (
-    [
-      "bool",
-      "int32",
-      "int64",
-      "float32",
-      "float64",
-      "decimal",
-      "date",
-      "timestamp",
-      "bytes",
-    ].includes(type.kind)
-  )
-    return;
+  if (BINDABLE.has(type.kind)) return;
   if (type.kind === "text" && type.maxLength === undefined) return;
   if (type.kind === "enum") return;
   throw new UnsupportedPlanError(`a ${type.kind} parameter`, { construct: "parameter" });
@@ -715,7 +785,8 @@ function materialize(
           { kind: "float64" },
           { layout: "f64", values: Float64Array.of(floatParameter(type, value)) },
         );
-        return cast(type, source, charge);
+        // float64 to float64 compiles to its input (cast.ts `compileCast`).
+        return type.kind === "float64" ? source : cast(type, source, charge);
       }
       case "decimal": {
         if (typeof value === "boolean")
@@ -782,6 +853,138 @@ function materialize(
     );
   }
 }
+
+/**
+ * Batched NUMERIC binding casts a run of adjacent client slots of one declared type together:
+ * one cast compiled per run, not per value (a multi-row INSERT names its NUMERIC columns side by
+ * side). A run starts when conversion reaches it, never earlier, so a refusal of an earlier slot
+ * comes first, as one slot at a time. Its work is bounded: at most `DECIMAL_RUN` slots, each a
+ * short value (`batchable`) that a declared scale of at most `DECIMAL_RUN_SCALE` digits cannot
+ * expand far, so a run stays far inside one slice. Other values bind one at a time.
+ */
+const DECIMAL_RUN = 64;
+const DECIMAL_RUN_TEXT = 32;
+const DECIMAL_RUN_SCALE = 38;
+
+function batchable(value: ParameterValue | undefined): boolean {
+  if (typeof value === "bigint") return value >= INT64_MIN && value <= INT64_MAX;
+  // An exponent can expand a short text to many digits; such text binds one at a time.
+  const text = typeof value === "number" ? String(value) : value;
+  return (
+    typeof text === "string" &&
+    text.length <= DECIMAL_RUN_TEXT &&
+    !text.includes("e") &&
+    !text.includes("E")
+  );
+}
+
+/** The end of the NUMERIC run that starts at `start`: adjacent client slots of its exact type. */
+function decimalRunEnd(
+  plan: PhysicalPlan,
+  values: readonly ParameterValue[],
+  start: number,
+): number {
+  const first = plan.parameters[start];
+  if (
+    first?.kind !== "decimal" ||
+    (first.scale !== null && Math.abs(first.scale) > DECIMAL_RUN_SCALE)
+  )
+    return start;
+  const limit = Math.min(plan.placeholderCount, start + DECIMAL_RUN);
+  let end = start;
+  while (end < limit && end !== plan.clockSlot && batchable(values[end])) {
+    const type = plan.parameters[end];
+    if (
+      type?.kind !== "decimal" ||
+      type.precision !== first.precision ||
+      type.scale !== first.scale
+    )
+      break;
+    end++;
+  }
+  return end;
+}
+
+/**
+ * Slots `[start, end)` cast as one batch, each slot its own copy with the representation its own
+ * one-row cast gives (safe coefficients unless it needs wide ones, specials only for a special
+ * value), or null when any value would be refused: the caller then binds each slot alone, so
+ * the refusal and its slot are exactly the per-slot path's.
+ */
+function castDecimalRun(
+  plan: PhysicalPlan,
+  type: Extract<PhysicalType, { kind: "decimal" }>,
+  start: number,
+  end: number,
+  values: readonly ParameterValue[],
+  charge: ByteCharge,
+): FlatVector[] | null {
+  const rows = end - start;
+  const scales = new Uint16Array(rows);
+  const coefficients = new Array<bigint>(rows);
+  let specials: Uint8Array | null = null;
+  for (let row = 0; row < rows; row++) {
+    const value = values[start + row];
+    if (typeof value === "bigint") {
+      coefficients[row] = value;
+      continue;
+    }
+    // materialize's `numeric(String(value))`, refusals left to it.
+    const parsed = numericInput(String(value));
+    if (parsed === "22P02" || parsed === "22003") return null;
+    if (typeof parsed === "string") {
+      specials ??= new Uint8Array(rows);
+      specials[row] = parsed === "NaN" ? 1 : parsed === "Infinity" ? 2 : 3;
+      coefficients[row] = 0n;
+    } else {
+      scales[row] = parsed.scale;
+      coefficients[row] = parsed.coefficient;
+    }
+  }
+  const source: FlatVector = {
+    form: "flat",
+    type: NUMERIC,
+    length: rows,
+    validity: null,
+    data: {
+      layout: "decimal",
+      scale: null,
+      scales,
+      coefficients: { repr: "wide", values: coefficients },
+      specials,
+    },
+  };
+  const arena = new OutputArena(charge, rows);
+  try {
+    const compiled = compileCast(type, { type: NUMERIC, evaluate: () => source }, arena);
+    const out = flatOf(compiled.evaluate({ length: rows, columns: [], selection: null }, null));
+    const data = out.data;
+    if (data.layout !== "decimal" || out.validity !== null) return null;
+    const bound: FlatVector[] = [];
+    for (let row = 0; row < rows; row++) {
+      const special = specialAt(data, row);
+      const coefficient = special === 0 ? coefficientAt(data, row) : 0n;
+      const safe = coefficient >= -MAX_SAFE_BIG && coefficient <= MAX_SAFE_BIG;
+      bound.push(
+        vector(plan.parameters[start + row] ?? type, {
+          layout: "decimal",
+          scale: data.scale,
+          scales: data.scale === null ? Uint16Array.of(scaleAt(data, row)) : null,
+          coefficients: safe
+            ? { repr: "safe", values: Float64Array.of(Number(coefficient)) }
+            : { repr: "wide", values: [coefficient] },
+          specials: special === 0 ? null : Uint8Array.of(special),
+        }),
+      );
+    }
+    return bound;
+  } catch {
+    return null;
+  } finally {
+    arena.close();
+  }
+}
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
 
 function cast(type: PhysicalType, source: FlatVector, charge: ByteCharge): FlatVector {
   const arena = new OutputArena(charge, 1);

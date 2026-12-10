@@ -159,6 +159,19 @@ describe("parameterize: what is lifted", () => {
     ])
       expect(parameterize(sql), sql).toBeNull();
   });
+
+  // Text without `=` returns before the scan (parameterize.ts): it can lift nothing, since every
+  // lift follows an `=` operator token.
+  it("lifts nothing from text without =", () => {
+    for (const sql of [
+      "INSERT INTO t (a, b) VALUES ($1, $2), ($3, $4)",
+      "INSERT INTO t (a) VALUES (5)",
+      "SELECT name FROM customers WHERE id IN (5, 6)",
+      "SELECT name FROM customers WHERE id > 5",
+    ])
+      expect(parameterize(sql), sql).toBeNull();
+    expect(parameterize("SELECT name FROM customers WHERE id=5")?.values).toEqual([5]);
+  });
 });
 
 describe("lowerParameterized: accepted only where a slot is the literal", () => {

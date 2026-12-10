@@ -279,6 +279,9 @@ function scan(text: string): Token[] | null {
  * when nothing is liftable.
  */
 export function parameterize(text: string): ParameterizedText | null {
+  // Only a literal after an `=` operator is lifted, so text without `=` lifts nothing (a
+  // multi-row INSERT … VALUES of placeholders, the SQL load route's statement).
+  if (!text.includes("=")) return null;
   // Text holding NUL is the tokenizer's to refuse (0A000), never a lifted literal's to bind.
   if (text.includes(NUL)) return null;
   const tokens = scan(text);
