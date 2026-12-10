@@ -191,8 +191,8 @@ export class OwnerUnreachableError extends Error {
   /**
    * What is known about that request's effect, as `SessionLostError.effect`. `none`: it was never
    * sent on any connection, or it was a read outside any transaction (`query()`, `cursor()`), so
-   * nothing took effect; rows it already delivered are incomplete. `unknown`: it was sent and never answered; it may have
-   * taken effect: check before retrying. `none` when no request failed (a connection attempt).
+   * nothing took effect; rows it already delivered are incomplete. `unknown`: it was sent and
+   * never answered; it may have taken effect: check before retrying. `none` when no request failed (a connection attempt).
    */
   readonly effect: "none" | "unknown";
   /** Why the owner could not be reached, without the request part. */
@@ -208,7 +208,7 @@ export class OwnerUnreachableError extends Error {
   ) {
     const effect = options.effect ?? "none";
     super(
-      `Another tab owns the database and this context cannot reach it: ${detail}` +
+      `The database owner cannot be reached: ${detail}` +
         (options.sequence === undefined
           ? ""
           : effect === "none"

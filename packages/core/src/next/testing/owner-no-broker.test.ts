@@ -63,6 +63,11 @@ it("waits for a host it cannot reach no longer than the stepping-down bound", ()
   expect(NO_BROKER_HOST_WAIT_MS).toBeLessThan(15_000 / 2);
 });
 
+const NO_BROKER =
+  "no broker is configured and the host lock is held by an owner this context cannot reach: " +
+  "another tab's, or one this context started that has not let go yet; retry once it closes, " +
+  "or configure a broker";
+
 it("refuses promptly, naming the missing broker, while another context hosts", async () => {
   const registry = new FakeLockRegistry();
   void registry
@@ -78,10 +83,9 @@ it("refuses promptly, naming the missing broker, while another context hosts", a
     );
   const elapsed = Date.now() - begun;
   expect(error).toBeInstanceOf(OwnerUnreachableError);
-  expect((error as Error).message).toMatch(/no broker/u);
-  // The holder may be this context's own owner that has not let go: the error must not claim
-  // another tab.
-  expect((error as OwnerUnreachableError).detail).not.toMatch(/another context holds/u);
+  // The holder may be this context's own owner that has not let go: the whole message, not only
+  // its detail, must not claim another tab.
+  expect((error as Error).message).toBe(`The database owner cannot be reached: ${NO_BROKER}`);
   expect(elapsed).toBeGreaterThanOrEqual(290);
   expect(elapsed).toBeLessThan(2_000);
   expect(started.count).toBe(0);
@@ -140,6 +144,8 @@ it("a request waiting for the owner keeps why connecting failed", async () => {
   await value.start().catch(() => undefined);
   const error = await waiting;
   expect(error).toBeInstanceOf(OwnerUnreachableError);
-  expect((error as Error).message).toMatch(/no database owner was reachable for 200 ms/u);
-  expect((error as Error).message).toMatch(/last attempt failed: no broker is configured/u);
+  expect((error as Error).message).toBe(
+    "The database owner cannot be reached: no database owner was reachable for 200 ms; " +
+      `the last attempt failed: ${NO_BROKER}; request 1 was never sent, so nothing took effect`,
+  );
 });
