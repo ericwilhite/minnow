@@ -83,13 +83,24 @@ interface Result {
   readonly output: string;
 }
 
+/**
+ * The package build and the type-aware tools outgrow Node's default heap, which is about 2 GiB on
+ * an 8 GiB machine (the build ran out of memory there). Keep a heap size the caller chose.
+ */
+const childEnv = /--max-old-space-size/u.test(process.env.NODE_OPTIONS ?? "")
+  ? process.env
+  : {
+      ...process.env,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --max-old-space-size=4096`.trim(),
+    };
+
 /** Runs a command, buffering its output unless `live`, so parallel steps do not interleave. */
 function run(name: string, command: string, args: readonly string[], live = false) {
   return new Promise<Result>((done) => {
     const child = spawn(command, args, {
       cwd: root,
       stdio: live ? "inherit" : ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env: childEnv,
     });
     let output = "";
     child.stdout?.on("data", (chunk: Buffer) => (output += chunk.toString()));
