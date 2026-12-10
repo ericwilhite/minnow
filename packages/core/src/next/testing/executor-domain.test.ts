@@ -11,6 +11,10 @@ import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
+import { Governor } from "../memory/governor.js";
+
+/** A query governor the sparse case’s direct plan fits and its general plan does not. */
+const CAPPED_QUERY_BYTES = 7 * 1024 * 1024;
 
 const modes = [
   "stored",
@@ -24,7 +28,7 @@ const modes = [
   "all-null",
   "zero",
   "parameter",
-  // Stored keys at most four slots a row apart: direct. Five a row apart: the general aggregate,
+  // Stored keys spanning exactly four slots a row: direct. One slot more: the general aggregate,
   // since zero-filling and ranking the empty slots costs more than hashing the rows.
   "dense-edge",
   "sparse",
@@ -70,19 +74,22 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
             await core.execute(ddl);
             await pg.exec(ddl);
             await current.run({ kind: "sql", sql: ddl });
+            const edged = mode === "dense-edge" || mode === "sparse";
             let rows =
               mode === "empty"
                 ? []
                 : Array.from({ length: count }, (_, id) => ({
                     id,
-                    g:
-                      mode === "all-null" || id % 11 === 0
+                    g: edged
+                      ? // Non-NULL endpoints: a span of exactly 4 × count, or one key past it.
+                        id === count - 1
+                        ? base + 4 * count - (mode === "dense-edge" ? 1 : 0)
+                        : id % 11 === 0 && id !== 0
+                          ? null
+                          : base + id * 4
+                      : mode === "all-null" || id % 11 === 0
                         ? null
-                        : mode === "dense-edge"
-                          ? base + id * 4
-                          : mode === "sparse"
-                            ? base + id * 5
-                            : base + ((id * 17) % 13),
+                        : base + ((id * 17) % 13),
                     v: id % 19 === 0 ? null : ((id % 17) - 8) * 0.125,
                   }));
             if (mode === "wide" && rows[1] && rows[2]) {
@@ -219,3 +226,52 @@ it.each(seedsFor("next-executor-domain", [0xb4a3, 0xb4a4]))(
   },
   120000,
 );
+
+it("keeps a sparse domain's direct plan when the general plan does not fit the query memory", async () => {
+  // 64 stored keys five apart (span 316): the general aggregate is preferred, but its minimum
+  // exceeds a small query governor while the direct state (16 B a slot) fits. Main answered
+  // here; preferring density must not turn the answer into a refusal.
+  const core = await new StorageCore(8192).open(),
+    pg = new PGlite();
+  const push = vi.spyOn(DomainCountSumOperator.prototype, "push");
+  const ample = core.harness.governor;
+  try {
+    const ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY,g INTEGER,v DOUBLE PRECISION)";
+    await core.execute(ddl);
+    await pg.exec(ddl);
+    const rows = Array.from({ length: 64 }, (_, id) => ({ id, g: id * 5, v: 1 }));
+    await core.writeBatch("insertBatch", "t", rows);
+    await core.harness.path.recycleLog();
+    await core.harness.path.quiesce();
+    await pg.query(
+      `INSERT INTO t VALUES ${rows.map((r) => `(${String(r.id)},${String(r.g)},${String(r.v)})`).join(",")}`,
+    );
+    const sql =
+      "SELECT g,COUNT(*) AS n,SUM(v) AS s FROM t GROUP BY g ORDER BY n DESC,g ASC LIMIT 10";
+    const expected = (await pg.query<Record<string, unknown>>(sql)).rows;
+    for (const [cap, direct] of [
+      [null, false],
+      [CAPPED_QUERY_BYTES, true],
+    ] as const) {
+      if (cap !== null)
+        Object.defineProperty(core.harness, "governor", { value: new Governor(cap) });
+      push.mockClear();
+      const result = await core.execute(sql);
+      if (!("batches" in result)) throw new Error("rows");
+      expect(oracleRows(result)).toEqual(expected);
+      expect(
+        push.mock.contexts.some(
+          (value) => value instanceof DomainCountSumOperator && value.directRows > 0,
+        ),
+        `cap ${String(cap)}`,
+      ).toBe(direct);
+      // The capped governor serves only this query (the write path keeps the ample one).
+      if (cap !== null) expect(core.harness.governor.usedBytes).toBe(0);
+    }
+  } finally {
+    Object.defineProperty(core.harness, "governor", { value: ample });
+    push.mockRestore();
+    await pg.close();
+    await core.close();
+  }
+});

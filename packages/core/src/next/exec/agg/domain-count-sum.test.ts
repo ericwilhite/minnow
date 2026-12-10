@@ -292,11 +292,13 @@ it.each(seedsFor("domain-count-sum", [0xb491, 0xb492]))(
 
 it("keeps a direct state up to four slots a row, and the ordinary aggregate past it", async () => {
   // 128 rows over keys 0, 4, … : a certified span of exactly 512 (4 a row) stays direct; 513
-  // (one key past it) falls back. PostgreSQL judges both answers.
+  // (one key past it) falls back unless the planner admitted the direct state (it chose it as the
+  // smaller plan). PostgreSQL judges every answer.
   const n = 128;
-  for (const [high, direct] of [
-    [511, true],
-    [512, false],
+  for (const [high, admitted, direct] of [
+    [511, false, true],
+    [512, false, false],
+    [512, true, true],
   ] as const) {
     const keys = Array.from({ length: n }, (_, i) => (i === n - 1 ? high : (i * 4) % 508));
     const batch: Batch = {
@@ -340,12 +342,13 @@ it("keeps a direct state up to four slots a row, and the ordinary aggregate past
     );
     try {
       operator.bounds(0, high, n);
-      operator.seal();
+      operator.seal(admitted);
       operator.push(batch);
       await operator.finish();
-      expect(operator.directRows > 0, `span ${String(high + 1)} over ${String(n)} rows`).toBe(
-        direct,
-      );
+      expect(
+        operator.directRows > 0,
+        `span ${String(high + 1)} over ${String(n)} rows, admitted ${String(admitted)}`,
+      ).toBe(direct);
       expect(rows.sort(compare)).toEqual(await expected([batch]));
     } finally {
       operator.abort(undefined);
@@ -533,9 +536,11 @@ it("uses the worker's existing task deadline while ranking empty domain slots", 
       columns: [numbers(I32, [-3]), numbers(F64, [2])],
       selection: null,
     };
-    operator.bounds(-8192, 8191, 1);
+    // 16,384 slots a dense certificate pays for: the rank loop under test is the direct one.
+    operator.bounds(-8192, 8191, 4096);
     operator.seal();
     operator.push(batch);
+    expect(operator.directRows).toBeGreaterThan(0);
     now = YIELD_INTERVAL_MS;
     const finishing = operator.finish();
     expect(pushed).toBe(false);

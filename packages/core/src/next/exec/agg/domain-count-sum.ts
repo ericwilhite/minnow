@@ -192,7 +192,11 @@ export class DomainCountSumOperator implements Operator {
     this.#probeRows = rows;
   }
 
-  seal(): void {
+  /**
+   * Sizes the direct state, or leaves the exact fallback to answer. `admitted`: the planner chose
+   * this state against the query's complete minimum, so a sparse span still takes it.
+   */
+  seal(admitted = false): void {
     if (this.#sealed) throw new TypeError("Domain already sealed");
     this.#sealed = true;
     const span = this.#high - this.#low + 1;
@@ -205,7 +209,7 @@ export class DomainCountSumOperator implements Operator {
       this.#high > 2147483647 ||
       span < 1 ||
       span > 1 << 22 ||
-      !directDomainPays(span, this.#probeRows)
+      (!admitted && !directDomainPays(span, this.#probeRows))
     )
       return;
     const bytes = 16 * span + 2 * OBJECT_OVERHEAD_BYTES;
