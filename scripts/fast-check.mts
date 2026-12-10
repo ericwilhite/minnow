@@ -21,9 +21,11 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { glob } from "node:fs/promises";
 import { tmpdir, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ESLint } from "eslint";
 import { createVitest } from "vitest/node";
 import {
   isGlobalInput,
@@ -283,13 +285,43 @@ async function staticChecks(): Promise<Result[]> {
         " && npx tsc --noEmit --pretty false -p packages/core/browser-tests",
     ]),
   );
-  results.push(
-    await (lintAll
-      ? run("lint (whole repository)", "npx", ["eslint", "."])
-      : lintable.length > 0
+  if (lintAll) results.push(...(await lintRepository()));
+  else
+    results.push(
+      await (lintable.length > 0
         ? run("lint", "npx", ["eslint", "--no-warn-ignored", ...lintable])
         : skip("lint")),
-  );
+    );
+  return results;
+}
+
+/**
+ * The files `eslint .` lints, in parts of a few hundred, one after another: a single type-aware run
+ * over the whole repository outgrows the heap on an 8 GB machine. Sorted paths keep each
+ * TypeScript project's files together, so few parts load the same program twice.
+ */
+async function lintRepository(): Promise<Result[]> {
+  const eslint = new ESLint({ cwd: root });
+  const candidates: string[] = [];
+  for await (const file of glob("**/*.{js,jsx,cjs,mjs,ts,tsx,cts,mts}", {
+    cwd: root,
+    exclude: (path) => path === ".git" || path.endsWith("node_modules"),
+  }))
+    candidates.push(file);
+  const files: string[] = [];
+  for (const file of candidates.sort()) if (!(await eslint.isPathIgnored(file))) files.push(file);
+  const size = 400;
+  const count = Math.ceil(files.length / size);
+  const results: Result[] = [];
+  for (let part = 0; part < count; part += 1)
+    results.push(
+      await run(`lint (whole repository, ${String(part + 1)}/${String(count)})`, "npx", [
+        "eslint",
+        // A file no configuration covers (`eslint .` passes over it) is skipped quietly.
+        "--no-warn-ignored",
+        ...files.slice(part * size, (part + 1) * size),
+      ]),
+    );
   return results;
 }
 
