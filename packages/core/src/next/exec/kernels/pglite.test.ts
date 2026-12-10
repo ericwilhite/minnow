@@ -481,12 +481,26 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
             const a = repA === "constant" ? a0.map(() => a0[0] ?? null) : a0;
             const b = repB === "constant" ? b0.map(() => b0[0] ?? null) : b0;
             // Credited before judging: a mismatch fails the property, so a passing history
-            // was judged by PG with a −2^127 operand in a row where both sides are present.
+            // was judged by PG on a −2^127 row that reached the limb path: a finite partner, no
+            // zero divisor anywhere (22012 would end the batch first), and both columns within
+            // ±2^127 (a wider value sends the whole batch to BigInt).
             const isMin = (v: Value) => Array.isArray(v) && v[0] === MIN;
-            const minRow = a.some(
-              (x, i) => (isMin(x) || isMin(b[i] ?? null)) && x !== null && (b[i] ?? null) !== null,
+            const fits = (v: Value) =>
+              !Array.isArray(v) || ((v[0] as bigint) >= MIN && (v[0] as bigint) < -MIN);
+            const limbRow = a.some((x, i) => {
+              const y = b[i] ?? null;
+              return (isMin(x) || isMin(y)) && Array.isArray(x) && Array.isArray(y);
+            });
+            const zeroDivisor = b.some(
+              (y, i) => Array.isArray(y) && y[0] === 0n && (a[i] ?? null) !== null,
             );
-            if (minRow && (op === "div" || op === "mod")) {
+            if (
+              (op === "div" || op === "mod") &&
+              limbRow &&
+              !zeroDivisor &&
+              a.every(fits) &&
+              b.every(fits)
+            ) {
               reach.reach("-2^127 in / or %");
               if (repA !== "flat" || repB !== "flat") reach.reach("-2^127 in / or %, not flat");
               if (a.concat(b).some((v) => typeof v === "string"))
