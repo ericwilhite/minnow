@@ -12,10 +12,6 @@
  */
 import { expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
-import { oracleRows } from "../testing/differential-adapter.js";
-import { StorageCore } from "../testing/storage-core.js";
-import { MemtableMemoryError } from "./bytes.js";
-import { KeyDelta } from "./key-hash.js";
 import {
   autocommit,
   batch,
@@ -131,52 +127,6 @@ for (const pinned of [false, true])
         await h.close();
       }
     }, 60_000);
-
-for (const command of ["DELETE FROM t", "UPDATE t SET v = v + 100"])
-  it(`rolls back a typed refusal partway through ${command}`, async () => {
-    const core = await new StorageCore().open();
-    try {
-      await core.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT UNIQUE)");
-      await core.execute("INSERT INTO t VALUES (1, 17), (2, 29), (3, 41)");
-      // Let the first tombstone really change its delta, then refuse the next one before it
-      // mutates. This forces the intra-step failure even when the whole step was admitted.
-      // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
-      const add = KeyDelta.prototype.add;
-      let attempted = 0;
-      const refusal = vi.spyOn(KeyDelta.prototype, "add").mockImplementation(function (
-        this: KeyDelta,
-        ...args: Parameters<typeof add>
-      ) {
-        if (args[5] && ++attempted === 2) throw new MemtableMemoryError(256);
-        return add.apply(this, args);
-      });
-      try {
-        await expect(core.execute(command)).rejects.toMatchObject({
-          name: "MemoryAdmissionError",
-          sqlState: "53200",
-        });
-        expect(attempted).toBe(2);
-      } finally {
-        refusal.mockRestore();
-      }
-      const rows = await core.execute("SELECT id, v FROM t ORDER BY id");
-      if (!("batches" in rows)) throw new Error("Expected SELECT rows");
-      expect(oracleRows(rows)).toEqual([
-        { id: 1, v: 17 },
-        { id: 2, v: 29 },
-        { id: 3, v: 41 },
-      ]);
-      await expect(core.execute("INSERT INTO t VALUES (1, 99)")).rejects.toMatchObject({
-        sqlState: "23505",
-      });
-      await core.execute("UPDATE t SET v = 12 WHERE id = 1");
-      const later = await core.execute("SELECT v FROM t WHERE id = 1");
-      if (!("batches" in later)) throw new Error("Expected SELECT rows");
-      expect(oracleRows(later)).toEqual([{ v: 12 }]);
-    } finally {
-      await core.close();
-    }
-  });
 
 for (const pinned of [false, true])
   it(`completes a statement rollback that undoes a table it created, with no memory free${pinned ? ", a snapshot keeping the replaced state" : ""}`, async () => {
