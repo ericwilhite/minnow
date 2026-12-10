@@ -365,7 +365,8 @@ for (const direct of [false, true])
       closed = true;
     });
     op.abort(reason);
-    await Promise.resolve();
+    // A full task, not one microtask: the fence must hold until the gate opens.
+    await new Promise((resolve) => setImmediate(resolve));
     const held = { closed, allocated: context.grant.allocated, used: governor.usedBytes };
     release();
     await expect(finishing).rejects.toBe(reason);

@@ -4475,6 +4475,11 @@ export const SORT_COMPRESSION_REACH = [
   "direct nulls first",
   "direct nulls last",
   "direct descending",
+  "direct opposed digits",
+  "direct nullable descending nulls first",
+  "direct nullable descending nulls last",
+  "late suffix inversion stays packed",
+  "direct words are not copied",
 ] as const;
 
 /** Native buffers change accounts exactly once, including failed adoption and frame credit. */

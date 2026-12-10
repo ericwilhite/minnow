@@ -326,6 +326,123 @@ for (const seed of seedsFor("next-sort-compress-selection", [0xa6e1, 0x06b5]))
     }
   }, 120_000);
 
+for (const seed of seedsFor("next-sort-compress-direct-digits", [0x5d17, 0xc3a9]))
+  it(`orders opposed int32 digits directly and declines a late suffix inversion (${String(seed)})`, async () => {
+    const random = mulberry32(seed),
+      shift = Math.floor(random() * 32768),
+      n = 65536,
+      types = [INT, INT, INT];
+    for (const late of [false, true])
+      for (const [direction, nulls] of [
+        ["asc", "first"],
+        ["desc", "first"],
+        ["desc", "last"],
+      ] as const) {
+        // The high digit rises with d while the low digit falls, so swapping or merging the
+        // two direct passes reorders keys. d = 0 is NULL. In the late history only the final
+        // row breaks the trailing order, against the peer that shares its key.
+        const rows: Row[] = Array.from({ length: n }, (_, id) => {
+          const d = ((((id >>> 1) * 7919 + shift) % 32768) % 8193) | 0;
+          const suffix = late && id === n - 1 ? -1 : id >>> 1;
+          return [id, d === 0 ? null : (d - 4097) * 65536 + (8193 - d), suffix];
+        });
+        const d = `((((i/2)*7919+${String(shift)})%32768)%8193)`;
+        const expected = (
+          await pg.query<{ id: number }>(
+            `SELECT i AS id FROM generate_series(0,${String(n - 1)}) g(i) ORDER BY CASE ${d} WHEN 0 THEN NULL ELSE (${d}-4097)*65536+(8193-${d}) END ${direction} NULLS ${nulls}, CASE WHEN i=${String(n - 1)} AND ${String(late)} THEN -1 ELSE i/2 END, i`,
+          )
+        ).rows.map((r) => r.id);
+        const governor = new Governor(64 << 20),
+          spill = new MemorySpillService(),
+          grant = await governor.admit({
+            label: "direct-digits",
+            minimumBytes: sortMinimumBytes(types),
+            spillable: true,
+          }),
+          sink = new CollectSink();
+        const op = new SortOperator(
+          {
+            types,
+            keys: [
+              { column: 1, direction, nulls, collation: null },
+              { column: 2, direction: "asc", nulls: "last", collation: null },
+            ],
+            limit: null,
+            offset: 0,
+            withTies: false,
+          },
+          { grant, spill, queryId: 1, columnar: true },
+          sink,
+        );
+        for (const batch of batchesOf(types, rows, { batchRows: 997 }))
+          if (op.push(batch) === "blocked") await op.ready();
+        await op.finish();
+        await op.closed;
+        expect(sink.rows).toHaveLength(n);
+        const mismatch = sink.rows.findIndex((row, at) => row[0] !== expected[at]);
+        expect(
+          mismatch < 0
+            ? null
+            : { at: mismatch, actual: sink.rows[mismatch]?.[0], expected: expected[mismatch] },
+        ).toBeNull();
+        if (late) {
+          expect(op.profile.orderedSuffixKeys).toBe(0);
+          expect(op.profile.directDigits).toBeUndefined();
+        } else {
+          const digits = op.profile.directDigits ?? 0;
+          expect(digits).toBeGreaterThanOrEqual(3);
+          expect(digits).toBeLessThanOrEqual(4);
+          expect(op.profile).toMatchObject({ rankedKeys: 0, radixPasses: digits });
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+        reach.beginHistory();
+        reach.reach(
+          late
+            ? "late suffix inversion stays packed"
+            : direction === "asc"
+              ? "direct opposed digits"
+              : nulls === "first"
+                ? "direct nullable descending nulls first"
+                : "direct nullable descending nulls last",
+        );
+      }
+  }, 120_000);
+
+it("selects the existing key words for direct radix without copying them", async () => {
+  const { SortKeyCompression } = await import("./sort-compress.js");
+  const { Slice, runSliced } = await import("./slices.js");
+  const { TaskClock } = await import("./pipeline.js");
+  const n = 65536,
+    high = Uint32Array.from({ length: n }, (_, i) => ((i * 7919) % 8193) * 65537),
+    low = Uint32Array.from({ length: n }, (_, i) => (8193 - ((i * 7919) % 8193)) * 65537),
+    suffix = Uint32Array.from({ length: n }, (_, i) => i);
+  let live = 0;
+  const compression = new SortKeyCompression({
+    allocate(bytes) {
+      live += bytes;
+      return true;
+    },
+    free(bytes) {
+      live -= bytes;
+    },
+  });
+  const clock = new TaskClock(() => 0);
+  clock.begin();
+  const slice = new Slice(1 << 30, clock),
+    job = compression.pack([high, low, suffix], [2, 1], n, slice);
+  const selected = await runSliced(job, slice, () => undefined);
+  expect(compression.stats.directDigits).toBe(4);
+  // Direct radix reads the caller's charged words: a copy would be uncharged storage.
+  expect(selected).toHaveLength(2);
+  expect(selected?.[0]).toBe(high);
+  expect(selected?.[1]).toBe(low);
+  compression.close();
+  expect(live).toBe(0);
+  reach.beginHistory();
+  reach.reach("direct words are not copied");
+});
+
 it("checks the shared deadline in compression and aborts before reading again on resume", async () => {
   const { SortKeyCompression } = await import("./sort-compress.js");
   const { Slice, runSliced } = await import("./slices.js");
