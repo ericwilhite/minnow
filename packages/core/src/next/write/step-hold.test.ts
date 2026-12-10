@@ -285,6 +285,11 @@ interface History {
    * governor took to wait on R, a cycle it could not see, and the step stalled (#89 r4 review
    * P2-1). */
   readonly rHolds?: boolean;
+  /** The other holder keeps its memory for good, registered as a lifetime holding
+   * (`registerPermanent`), instead of closing once the step waits on a request of its own: no
+   * release the step could wait for comes, so it must be written or refused typed, never stall
+   * (OWN_CREDIT_HOLD_AND_WAIT's control). */
+  readonly otherHolds?: boolean;
   /** Committed rows left in the live memtable before the statement (its relief flushes them),
    * `width` wide or one byte (`preWide`); earlier rows are flushed first. */
   readonly preRows?: number;
@@ -401,6 +406,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
     pinsSeen = path.maintenance.stepPins;
     const undo: Array<() => void> = [];
     let other: Grant | null = null;
+    let otherLifetime: (() => void) | null = null;
     let snapshot: Snapshot | null = null;
     try {
       let t = 0;
@@ -585,6 +591,9 @@ async function history(h: History, withR = true, released?: () => void): Promise
           spillable: false,
         });
         if (other === null) throw new Error("the other holder");
+        const held = other;
+        if (h.otherHolds === true)
+          otherLifetime = governor.registerPermanent(() => held.held, "another holder");
         const waitsBefore = path.maintenance.rowWaits;
         const flushesBefore = path.maintenance.flushes;
         const pinsBefore = path.maintenance.stepPins;
@@ -673,8 +682,10 @@ async function history(h: History, withR = true, released?: () => void): Promise
           rBehind = rAsked.behind && r === "none";
         }
         await sleep(10);
-        other.close();
-        other = null;
+        if (h.otherHolds !== true) {
+          other.close();
+          other = null;
+        }
         released?.();
         for (const step of undo.splice(0)) step();
         // A free of the writer's credit wakes reclaim as production's does (`MetadataBudget.free` →
@@ -687,6 +698,10 @@ async function history(h: History, withR = true, released?: () => void): Promise
         account?.release(0);
         const settled = await within(write, 8_000);
         result = settled === PENDING ? "pending" : settled;
+        // Beside a holder kept for good, the writer's own growth left the queue once settled: a
+        // growth its own credit funded was withdrawn cleanly, none left queued behind.
+        if (h.otherHolds === true && result !== "pending")
+          expect(governor.queueLengths.holders, "no writer growth left queued").toBe(0);
         const rowWaited = path.maintenance.rowWaits > waitsBefore;
         const flushes = path.maintenance.flushes - flushesBefore;
         const pins = path.maintenance.stepPins - pinsBefore;
@@ -749,6 +764,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
         }
       }
     } finally {
+      otherLifetime?.();
       other?.close();
       snapshot?.release();
       for (const step of undo) step();
@@ -799,6 +815,183 @@ it("keeps a step's idle row credit while its metadata step waits", async () => {
   expect(outcome.step, "written, never refused part way").toBe("written");
   expect(outcome.r, "R served once the statement ended").toBe("served");
   expect(outcome.failure, "the write path stays usable").toBe("null");
+}, 60_000);
+
+// OWN_CREDIT_HOLD_AND_WAIT's control: the other holder keeps its memory for good. The step's relief
+// flushes the committed rows, and the flush's metadata growth (2 MiB beside it) queues while the
+// writer's commit and merge credit is in use; once the step waits on it, that credit is freed (the
+// harness's `undo`) and lies idle in the writer's own accounts. It funds the growth: the step is
+// written. Without the re-check on a free, the growth waited beside it for memory only the other
+// holder's release gives, here never: the governor's stall detector ended it (3/3 on main).
+it("funds a relief flush's growth from the writer's own credit freed while it waits, beside a holder kept for good", async () => {
+  const outcome = await history(
+    {
+      kind: "insert",
+      rows: 2,
+      width: MiB,
+      memtableRows: undefined,
+      share: 0.95,
+      rFirst: true,
+      rHolds: true,
+      snapshot: true,
+      flushRunning: true,
+      flushMetadata: 2 * MiB,
+      idleRows: false,
+      leftKiB: 512,
+      preWide: true,
+      preRows: 2,
+      otherHolds: true,
+    },
+    false,
+  );
+  expect(outcome.step, "written, never stalled").toBe("written");
+  expect(outcome.flushes, "its relief flushed the committed rows").toBeGreaterThan(0);
+  expect(outcome.failure, "the write path stays usable").toBe("null");
+  expect(outcome.ended, "committed").toBe("committed");
+}, 60_000);
+
+// OWN_CREDIT_HOLD_AND_WAIT through the engine, with nothing allocated by the test: a commit's log
+// append is in flight (held in the store) when a flush's metadata growth queues, so the commit's
+// window (`COMMIT_MINIMUM_BYTES`) is the writer's working floor and the growth waits beside it. Once
+// the append lands the window closes, and its credit, idle in the writer's commit account, funds the
+// growth. Without the re-check it waited for memory only the other holder's release gives, here
+// never: the governor's stall detector ended it and failed the write path. With more metadata than
+// the window frees, the window and the free memory the other holder leaves fund it together
+// (OWN_CREDIT_WITH_FREE): without the surrender it waited beside both, as before.
+async function flushBesideClosingWindow(metadata: number, freeKiB: number, alone: boolean) {
+  Governor.stallAfterMs = 5_000;
+  let flushing = false;
+  // The first flush waits at its publish (`hold`, after its charge): the next one charges once it
+  // is resumed.
+  let hold: Promise<void> | null = null;
+  let atPublish: (() => void) | null = null;
+  let resume: (() => void) | null = null;
+  const harness = new Harness("strict", "memory", 2, undefined, {
+    // Beyond what the writer holds idle beside its commit window, with the other holder in place.
+    flushMetadataBytes: () => (flushing ? metadata : 0),
+    beforeFlushPublish: () => {
+      const held = hold;
+      hold = null;
+      if (held === null) return Promise.resolve();
+      atPublish?.();
+      return held;
+    },
+    merges: { mode: "off" },
+  });
+  const governor = new Governor(32 * MiB);
+  Object.defineProperty(harness, "governor", { value: governor });
+  // The store's log append, held until `landed` (a slow disk): the commit's frames stay in flight.
+  interface Session {
+    appendLog(bytes: Uint8Array): Promise<number>;
+  }
+  const backend = harness.backend as unknown as { open(lease: unknown): Promise<Session> };
+  const open = backend.open.bind(backend);
+  let land: (() => void) | null = null;
+  let landed: Promise<void> | null = null;
+  backend.open = async (lease) => {
+    const session = await open(lease);
+    const append = session.appendLog.bind(session);
+    session.appendLog = (bytes) =>
+      landed === null ? append(bytes) : landed.then(() => append(bytes));
+    return session;
+  };
+  const path = await harness.open();
+  let other: Grant | null = null;
+  let lifetime: (() => void) | null = null;
+  try {
+    const ids: number[] = [];
+    await autocommit(path, async (s) => {
+      for (const name of ["x", "t", "w"])
+        ids.push(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(name, [column("id", INT, false), column("v", TEXT)]),
+            })
+          ).id ?? 0,
+        );
+    });
+    const [x, t, w] = ids as [number, number, number];
+    await path.quiesce();
+    // Two full memtables, x's and t's, committed and durable: two flushes, the first held.
+    const reached = new Promise<void>((resolve) => {
+      atPublish = resolve;
+    });
+    hold = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    for (const table of [x, t]) {
+      await autocommit(path, async (s) => {
+        await s
+          .table(table)
+          .insert(batch(ints([1, 2]), texts(["a", "b"].map((v) => v.repeat(4096)))), null);
+      });
+      await autocommit(path, async (s) => {
+        await s.table(table).insert(batch(ints([3]), texts(["c".repeat(4096)])), null);
+      });
+    }
+    expect(await within(reached, 2_000), "the first flush waits at its publish").not.toBe(PENDING);
+    // A commit whose log append is in flight: its window stays the writer's floor until it lands.
+    landed = new Promise<void>((resolve) => {
+      land = resolve;
+    });
+    const tx = await path.begin();
+    const statement = tx.statement({ rules });
+    await statement.table(w).insert(batch(ints([1]), texts(["w"])), null);
+    await statement.end();
+    // Committed, not yet durable: its frames are in flight.
+    const receipt = await tx.commit(null);
+    const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - freeKiB * 1024;
+    other = governor.tryAdmit({ label: "another holder", minimumBytes: free, spillable: false });
+    if (other === null) throw new Error("the other holder");
+    const held = other;
+    lifetime = governor.registerPermanent(() => held.held, "another holder");
+    flushing = true;
+    (resume as (() => void) | null)?.();
+    for (let i = 0; i < 200 && governor.queueLengths.holders === 0; i++) await sleep(10);
+    const commits = need(path.writerHoldings().grants[2]);
+    expect(governor.queueLengths.holders, "the flush's growth waits").toBe(1);
+    expect(commits.held - commits.allocated, "beside the commit's window").toBeGreaterThan(4 * MiB);
+    const lacks = metadata - need(path.writerHoldings().grants[1]).held;
+    expect(commits.held - commits.allocated >= lacks, "the window alone funds it").toBe(alone);
+    landed = null;
+    (land as (() => void) | null)?.();
+    await receipt.durable;
+    expect(
+      await within(
+        path.quiesce().then(
+          () => "quiet",
+          (error: unknown) => answerOf(error),
+        ),
+        8_000,
+      ),
+      "the flushes end",
+    ).toBe("quiet");
+    expect(path.failure, "the write path stays usable").toBe(null);
+    expect(governor.queueLengths.holders, "no growth left queued").toBe(0);
+    const view = path.pin();
+    try {
+      for (const table of [x, t]) expect((await rowsOf(view, table)).length).toBe(3);
+      expect((await rowsOf(view, w)).length).toBe(1);
+    } finally {
+      view.release();
+    }
+  } finally {
+    lifetime?.();
+    other?.close();
+    (land as (() => void) | null)?.();
+    (resume as (() => void) | null)?.();
+    await harness.close();
+    Governor.stallAfterMs = null;
+  }
+}
+
+it("funds a flush's growth from a commit window that closes while it waits, beside a holder kept for good", async () => {
+  await flushBesideClosingWindow(4 * MiB, 64, true);
+}, 60_000);
+
+it("funds a flush's growth from a closing commit window and free memory together, beside a holder kept for good", async () => {
+  await flushBesideClosingWindow(10 * MiB, 3 * 1024, false);
 }, 60_000);
 
 /** The write path's typed memory refusal (53200 over SQL), or the governor's. */

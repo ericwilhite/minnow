@@ -14629,6 +14629,31 @@ export const STEP_HOLD_REACH = [
 ] as const;
 
 /**
+ * The writer's own growth queued in the governor while credit is freed on its own commit or merge
+ * account (next/write/credits-queued-growth.test.ts, OWN_CREDIT_HOLD_AND_WAIT): that idle credit
+ * funds it, or the governor serves it first, exactly one of the two.
+ */
+export const OWN_CREDIT_WAIT_REACH = [
+  "served by the re-check",
+  "served by the governor first",
+  "freed on the commit account",
+  "freed on the merge account",
+  "a commit window closed with no free",
+  "a merge step ended with no free",
+  "own credit short of the growth",
+  "own credit and free memory fund it together",
+  "a later waiter queued behind it",
+  "a funded commit taken up with no free",
+  "a funded commit taken up, then re-checked",
+  "a merge preparation ended without its step",
+  "a merge preparation ended, then re-checked",
+  "metadata short beside its funded target",
+  "metadata short beside it, re-checked",
+  "another growth of its own left while it waited",
+  "freed after another growth of its own left, then re-checked",
+] as const;
+
+/**
  * A write step rolled back while it waits for its rows, then the next step
  * (next/write/step-hold.test.ts, #89 r6 review P2-2): the rolled-back step's admission resumes
  * after the next one began, and must take nothing from it.
