@@ -134,6 +134,37 @@ it("writes a 2.5 MB row once a background flush that holds memory publishes", as
   }
 }, 60_000);
 
+it("writes a wide value of an unknown-size column through its own progress lane", async () => {
+  // `lag(…, 1, default)` has no sizing rule, so the row bound marks it unknown and the spool
+  // row step adds the source envelope (exec/run.ts #resultLanes). Here the step is no larger
+  // than the result window, so without that term the lane is its 64 KiB floor and the
+  // 1.2 MB default is refused by the lane (53200 on result/progress) instead of written.
+  const core = new StorageCore();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE u(id INT, w TEXT, q TEXT)");
+    const wide = "€".repeat(400_000);
+    const outcome = await core
+      .execute(
+        `INSERT INTO u SELECT id, lag('s'::text, 1, '${wide}'::text) OVER (ORDER BY id), 'q' FROM generate_series(1, 2) g(id)`,
+      )
+      .then(
+        () => null,
+        (error: unknown) => error,
+      );
+    expect(checked(outcome, "unknown-size column"), "written").toBe(true);
+    const after = await core.execute("SELECT id, w FROM u ORDER BY id");
+    if (!("batches" in after)) throw new Error("rows");
+    const rows = oracleRows(after);
+    expect(rows.map((r) => Number(r.id))).toEqual([1, 2]);
+    expect(rows[0]?.w === wide).toBe(true);
+    expect(rows[1]?.w).toBe("s");
+  } finally {
+    await core.close();
+  }
+}, 60_000);
+
 /** Another connection's read of a 1.5 MB row, held undelivered until `end` (C1's holder). */
 async function holdRead(core: StorageCore) {
   await core.execute("CREATE TABLE r(id INT PRIMARY KEY, v TEXT)");
