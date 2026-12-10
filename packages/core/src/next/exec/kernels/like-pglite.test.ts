@@ -10,7 +10,8 @@ import type { ScalarExpr } from "../../ir/ir.js";
 import type { Batch, Vector } from "../../vector/vector.js";
 
 /**
- * The alphabet, with case pairs in every UTF-8 width. Under C.UTF-8 simple case mapping İ lowers
+ * The alphabet, with case pairs in every UTF-8 width. ILIKE folds by C.UTF-8 simple case mapping
+ * by default (C and POSIX fold ASCII only, so Ａ ILIKE ａ is false there): İ lowers
  * to i, the Kelvin sign to k, the Ohm sign to ω, Ａ to ａ and 𐐀 to 𐐨; ſ stays itself. Widths are
  * measured, never hand-grouped, so a same-width substitution keeps the byte width.
  */
@@ -109,9 +110,10 @@ const prefixPercent = fc
  * character) the text shares, so the path is reached after that prefix is consumed.
  */
 const witnesses = fc.oneof(
-  // A literal escape ends the pattern after a nonempty matched prefix: PG raises 22025.
+  // A literal escape ends the pattern after a nonempty matched prefix, with text left to reach
+  // it: PG raises 22025 ('aa' LIKE 'a\'). With no text left the match ends first: 'a' gives false.
   fc
-    .tuple(word(LITERALS, 1, 4), word(CHARS, 0, 4), fc.constantFrom(...LITERAL_ESCAPES))
+    .tuple(word(LITERALS, 1, 4), word(CHARS, 1, 4), fc.constantFrom(...LITERAL_ESCAPES))
     .map(([prefix, rest, escape]): LikeCase => [
       prefix + rest,
       prefix + (escape ?? "\\"),
@@ -267,7 +269,7 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
             [["a%", "a汉%", "汉", []], "like", false, "flat"],
             [["a\\", "a\\", "", []], "like", false, "flat"],
             [["a", "%_\\", null, []], "like", false, "flat"],
-            [["", "a%", null, ["empty text before percent"]], "like", false, "flat"],
+            [["", "a%", null, []], "like", false, "flat"],
           ],
         },
       );
