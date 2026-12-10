@@ -89,7 +89,7 @@ export const virtual = (source: number, local: number): number => source * SOURC
 export const sourceOf = (index: number): number => Math.floor(index / SOURCE_STRIDE);
 
 /** Resolves a name the clause's own sources do not have: an enclosing query's column. */
-export type OuterResolver = ((reference: string) => Typed | undefined) & {
+export type OuterResolver = ((reference: string, twoNames?: boolean) => Typed | undefined) & {
   /** Whether an enclosing query has a FROM entry of this name (Scope.knowsQualifier). */
   knowsQualifier?: (qualifier: string) => boolean;
 };
@@ -461,7 +461,7 @@ export function lowerFrom(
         big: false,
       };
     },
-    column: (reference) => {
+    column: (reference, twoNames) => {
       const dot = reference.indexOf(".");
       if (dot !== -1) {
         const qualified = byQualifier(reference.slice(0, dot));
@@ -469,6 +469,8 @@ export function lowerFrom(
           const found = entry.resolve(reference.slice(dot + 1));
           if (found !== undefined) return typedOf(entry, found);
         }
+        // Written as `t.b`: an output labelled `"t.b"` is another name (PostgreSQL: 42P01).
+        if (twoNames === true) return options.outer?.(reference, twoNames);
       }
       const matches = entries.flatMap((entry) => {
         const found = entry.resolve(reference);
@@ -476,7 +478,7 @@ export function lowerFrom(
       });
       if (matches.length > 1)
         throw new PlanningError(`column reference "${reference}" is ambiguous`, "42702");
-      return matches[0] ?? options.outer?.(reference);
+      return matches[0] ?? options.outer?.(reference, twoNames);
     },
     knowsQualifier: (qualifier) =>
       byQualifier(qualifier).length > 0 || (options.outer?.knowsQualifier?.(qualifier) ?? false),
@@ -489,8 +491,8 @@ export function lowerFrom(
     if (mark !== null) return mark;
     const bindings: Array<{ readonly slot: number; readonly typed: Typed }> = [];
     const resolver: OuterResolver = Object.assign(
-      (reference: string): Typed | undefined => {
-        const outer = scope.column(reference);
+      (reference: string, twoNames?: boolean): Typed | undefined => {
+        const outer = scope.column(reference, twoNames);
         if (outer === undefined) return undefined;
         const slot = builder.slot(outer.expr.type);
         bindings.push({ slot, typed: outer });
@@ -666,7 +668,7 @@ export function lowerFrom(
     if (!simple) return null;
     // Outer references are typed directly (virtual ids are statement-wide): conditions over both.
     const inner = lowerFrom(block.base, block.joins, builder, {
-      outer: (reference) => scope.column(reference),
+      outer: (reference, twoNames) => scope.column(reference, twoNames),
       lowerBlock: lowerInner,
     });
     const state = builder.state;

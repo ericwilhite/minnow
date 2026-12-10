@@ -12,6 +12,7 @@ import type { CreateTableInput } from "../../engine/catalog-mutations.js";
 import {
   compileWithDeclaredTypes,
   namedPlaceholders,
+  starSubqueryName,
   type CompiledStatement,
   type TransactionMode,
 } from "../../engine/query.js";
@@ -502,7 +503,7 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       )
         outputs.forEach((output, i) => {
           const item = parsed.select[i];
-          if (item) output.name = rowOutputName(item) ?? item.alias;
+          if (item) output.name = starSubqueryName(item) ?? rowOutputName(item) ?? item.alias;
         });
       if (new Set(outputs.map((column) => column.name)).size !== outputs.length)
         throw new PlanningError("column specified more than once in view", "42701");
