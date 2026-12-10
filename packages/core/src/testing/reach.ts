@@ -5461,6 +5461,9 @@ export const LIKE_REACH = [
   "same-width substitution",
   "escape ends percent run",
   "percent retry over 4-byte text",
+  "exhausted text before trailing percent",
+  "retry at pattern end",
+  "garbage before text",
 ] as const;
 
 /** Star-proof eligibility of a LIKE pattern, judged by whether PostgreSQL can raise for it. */
