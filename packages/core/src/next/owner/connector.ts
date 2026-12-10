@@ -95,6 +95,8 @@ import {
   ALIVE_INTERVAL_MS,
   DEFAULT_UNRESPONSIVE_AFTER_MS,
   OWNER_SILENT_FAIL_MS,
+  SILENT_FAIL_GRACE_MS,
+  UNREACHABLE_RETRY_MS,
   SILENCE_DEADLINE_MS,
   SILENT_PROBES_LIMIT,
   type StepDown,
@@ -352,6 +354,7 @@ export class OwnerConnector {
           this.#status = "unreachable";
           this.#lastFailure = failure;
           this.#armUnresponsive();
+          this.#retryForWaiters();
           this.#options.onUnreachable?.(failure);
           throw failure;
         }
@@ -1093,25 +1096,38 @@ export class OwnerConnector {
   #updateSilence(): void {
     const needs =
       this.#status === "connected" && (this.#client.pendingCount > 0 || this.#client.liveCount > 0);
+    const waiting = this.#client.pendingCount > 0 || this.#client.liveCount > 0;
     if (!needs) {
       if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
       this.#silenceTimer = null;
       this.#silence.probeAt = null;
-      this.#disarmSilentFail();
+      // Armed while connected, the deadline outlives a lost connection: a probe that gives up on
+      // the owner (or finds no lock to check) must not push waiting callers past it.
+      if (!waiting || this.#status === "closed" || this.#status === "superseded")
+        this.#disarmSilentFail();
       return;
     }
     if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - Date.now());
     if (this.#silentFailTimer === null && !this.#client.silent) this.#armSilentFail();
   }
 
-  /** Fails waiting callers once the owner has been silent `silentFailMs` (see "Losing the owner"). */
-  #armSilentFail(): void {
+  /**
+   * Fails waiting callers once the owner has been silent `silentFailMs` (see "Losing the owner").
+   * At the bound it first pings and waits a short grace (`SILENT_FAIL_GRACE_MS`, capped at a
+   * quarter of the bound): when this context's own timers ran late (a stalled main thread, a
+   * clamped background tab, a sleeping machine), replies already queued for it, or the ping's
+   * answer, show a healthy owner before anything fails.
+   */
+  #armSilentFail(graceFrom: number | null = null): void {
     const bound = this.#options.silentFailMs ?? OWNER_SILENT_FAIL_MS;
+    const grace = Math.min(SILENT_FAIL_GRACE_MS, Math.floor(bound / 4));
+    const due = graceFrom === null ? this.#client.lastHeardAt + bound : graceFrom + grace;
     this.#silentFailTimer = setTimeout(
       () => {
         this.#silentFailTimer = null;
         if (
-          this.#status !== "connected" ||
+          this.#status === "closed" ||
+          this.#status === "superseded" ||
           this.#client.silent ||
           (this.#client.pendingCount === 0 && this.#client.liveCount === 0)
         )
@@ -1121,19 +1137,43 @@ export class OwnerConnector {
           this.#armSilentFail();
           return;
         }
+        // Heard nothing since the grace began (or it has not begun): ping, then look again.
+        if (graceFrom === null || this.#client.lastHeardAt > graceFrom) {
+          this.#client.ping();
+          this.#armSilentFail(Date.now());
+          return;
+        }
         this.#client.ownerSilent(
           `it sent nothing for ${String(silentFor)} ms; it may be hung or frozen, ` +
             "and no other tab can take over while it holds the database",
           new OwnerUnresponsiveError(bound),
         );
       },
-      Math.max(0, this.#client.lastHeardAt + bound - Date.now()),
+      Math.max(0, due - Date.now()),
     );
   }
+
+  /**
+   * Live subscriptions, and callers refused while the owner was silent, have nothing that sends
+   * a request to try again once the owner thaws: try again after `UNREACHABLE_RETRY_MS`, as long
+   * as they wait. Each attempt is bounded as always.
+   */
+  #retryForWaiters(): void {
+    if (this.#retryTimer !== null) return;
+    if (this.#client.liveCount === 0 && !this.#client.silent) return;
+    this.#retryTimer = setTimeout(() => {
+      this.#retryTimer = null;
+      this.#retryIfUnreachable();
+    }, UNREACHABLE_RETRY_MS);
+  }
+
+  #retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   #disarmSilentFail(): void {
     if (this.#silentFailTimer !== null) clearTimeout(this.#silentFailTimer);
     this.#silentFailTimer = null;
+    if (this.#retryTimer !== null) clearTimeout(this.#retryTimer);
+    this.#retryTimer = null;
   }
 
   #silenceDeadlineMs(): number {

@@ -707,7 +707,7 @@ export class ProtocolClient {
    * answer ends the silence.
    */
   ownerSilent(detail: string, cause: Error): void {
-    if (this.#closed || !this.connected) return;
+    if (this.#closed) return;
     this.#silent = detail;
     for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
       if (pending.abandoned) continue;
@@ -765,6 +765,7 @@ export class ProtocolClient {
       } else {
         this.#releaseFrames(pending, pending.cursor.frames);
         pending.cursor.frames.length = 0;
+        pending.cursor.rejectColumns(error);
       }
       pending.cursor.error = error;
       pending.cursor.wake?.();
@@ -1167,8 +1168,10 @@ export class ProtocolClient {
   retireSession(session: number): void {
     if (!Number.isSafeInteger(session) || session <= 0)
       throw new TypeError("Only a callback session may retire");
+    // An abandoned request (`ownerSilent`) keeps its wire identity until the owner answers it;
+    // its caller already failed, so it does not hold the session open.
     for (const pending of this.#pending.values())
-      if (pending.session === session)
+      if (pending.session === session && !pending.abandoned)
         throw new TypeError("A callback session still has pending requests");
     this.#sessions.delete(session);
     this.#lostCauses.delete(session);
@@ -1527,7 +1530,7 @@ export class ProtocolClient {
       this.onActivity?.();
       return refused;
     }
-    if (this.#silent !== null) {
+    if (this.#silent !== null && body.t !== "rollback") {
       // The owner is known silent: never sent, so nothing takes effect. A ping lets a thawed
       // owner end the silence even when nothing else is in flight to hear it.
       const refused = this.#refuse(
@@ -1591,7 +1594,8 @@ export class ProtocolClient {
     };
     if (control && session === 0) this.#session0.unresolvedControl++;
     // Silence is counted from when requests came into flight, not from an idle stretch before.
-    if (this.#pending.size === 0) this.#lastHeardAt = this.#now();
+    // A live subscription keeps the owner sending `alive`, so its silence counts as well.
+    if (this.#pending.size === 0 && this.#live.size === 0) this.#lastHeardAt = this.#now();
     this.#pending.set(seq, pending);
     if (cursor !== null) {
       cursor.dictionaries = pending.dictionaries;
@@ -1612,6 +1616,14 @@ export class ProtocolClient {
       return { seq, promise, retired, sent: () => pending.sent };
     if (signal) this.#bindSignal(pending, signal);
     if (this.#pending.has(seq)) this.#send(pending, false);
+    if (this.#silent !== null && this.#pending.get(seq) === pending) {
+      // A ROLLBACK while the owner is silent (a callback transaction ending): sent, so a thawed
+      // owner ends the transaction and releases its writer slot, but its caller does not wait.
+      this.#abandon(
+        pending,
+        formatted(new OwnerUnreachableError(this.#silent, { sequence: seq, effect: "unknown" })),
+      );
+    }
     this.onActivity?.();
     return { seq, promise, retired, sent: () => pending.sent };
   }
@@ -1966,7 +1978,16 @@ export class ProtocolClient {
         if (pending.abandoned) {
           this.#releaseFrames(pending, message.frames);
           if (message.t === "done") {
-            this.#acceptSummary(pending, message.summary);
+            // A retired callback session stays retired: only its retiring ROLLBACK may touch it.
+            const session = pending.session;
+            if (
+              session === null ||
+              session === 0 ||
+              this.#sessions.has(session) ||
+              this.#lostCauses.has(session) ||
+              pending.body.t === "rollback"
+            )
+              this.#acceptSummary(pending, message.summary);
             this.#settle(message.seq);
           }
           return;

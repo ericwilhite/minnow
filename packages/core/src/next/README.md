@@ -3626,14 +3626,25 @@ not require a home cache directory.
   connection-availability bound, not a timeout on connected SQL execution.
 - A connected owner that sends nothing for `OWNER_SILENT_FAIL_MS` (12 s) while requests are in
   flight is hung or frozen, not busy: a busy owner sends `alive` every second, and the worst gap
-  measured during a long statement was 1.05 s in Chromium, Firefox and WebKit. Every waiting caller
-  then fails (`ProtocolClient.ownerSilent`), with the effect rule above. A sent request is
+  measured during a long statement was 1.05 s in Chromium, Firefox and WebKit. At the bound the
+  client first sends a `ping` and waits `SILENT_FAIL_GRACE_MS` (1 s, at most a quarter of the
+  bound), so a client whose own timers ran late (a stalled main thread, a clamped background tab,
+  a sleeping machine) hears replies already queued for it before it fails anything. Silence
+  counts while live subscriptions are open too, not from the next request. The deadline holds
+  after a probe gives up on the connection. Every waiting caller then fails
+  (`ProtocolClient.ownerSilent`), with the effect rule above, a cursor's columns included. A sent request is
   abandoned, not dropped: it keeps its sequence, so the owner's late frames are released, its
   terminal reply settles it, and a reconnect resends it for the ledger to answer. A session whose
   transaction the request may have changed (a BEGIN, unknown text, or any statement while its
   transaction is open) is lost until a confirmed ROLLBACK, so its caller cannot commit work it
   could not see finish. New requests fail at once with `none` and send a `ping`, until any
-  message from the owner or a new connection ends the silence. The connection, the silence
+  message from the owner or a new connection ends the silence. A ROLLBACK is the exception: it is
+  sent, so a thawed owner ends the transaction and frees its writer slot, but its caller does not
+  wait (a callback transaction ends at the bound). While live subscriptions or a known silence
+  wait on an owner that became unreachable, the connector tries again every
+  `UNREACHABLE_RETRY_MS` (1 s), so a thawed owner's live queries resume. The bound covers
+  silence, not statement length: an owner that keeps sending `alive` while a statement waits
+  (for storage another program holds, for example) is busy, and its callers wait. The connection, the silence
   probes and their reconnect are unchanged, and nothing takes the fence or the host lock: a
   thawed owner resumes, and a dead one is replaced as before.
   Supersession by a newer protocol fails pending SQL immediately with the same effect rule;

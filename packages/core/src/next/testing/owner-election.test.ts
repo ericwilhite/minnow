@@ -23,6 +23,9 @@ import { Broker } from "../owner/broker.js";
 import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerConnector, type OwnerHandle, type StartOwner } from "../owner/connector.js";
+import { MinnowDatabaseClient } from "../owner/database-client.js";
+import { startNativeOwnerHost } from "../owner/native-boot.js";
+import { MemoryBackend } from "../storage/memory-store.js";
 import { OutcomeUnknownError, OwnerUnreachableError } from "../owner/errors.js";
 import { SessionLostError } from "../errors.js";
 import {
@@ -75,6 +78,12 @@ interface World {
   readonly brokerPorts: Map<ProtocolClient, number>;
   /** Owners started, newest last. */
   readonly owners: Array<{ host: OwnerHost | null; kill: () => void; context: FakeLockContext }>;
+  /**
+   * Freezes every owner's client connections for `ms`, as a hung worker thread: nothing reaches
+   * the owner and nothing leaves it (a `ping` included) until the thaw, which delivers both in
+   * order. The owner's own work and timers are not stopped, only heard.
+   */
+  readonly freeze: (ms: number) => void;
 }
 
 function world(options: { readonly brokerQueryDelayMs?: number } = {}): World {
@@ -91,7 +100,62 @@ function world(options: { readonly brokerQueryDelayMs?: number } = {}): World {
     ),
     brokerPorts: new Map(),
     owners: [],
+    freeze: (ms) => {
+      frozen.until = Date.now() + ms;
+    },
   };
+}
+
+/** World freezes (`World.freeze`), shared by every owner port of every world in a test. */
+const frozen = { until: 0 };
+afterEach(() => {
+  frozen.until = 0;
+});
+
+/** An owner-side port whose traffic waits while the world is frozen (`World.freeze`). */
+function freezable(port: MessagePort): MessagePort {
+  const post = port.postMessage.bind(port);
+  const out: Array<() => void> = [];
+  const inbound: MessageEvent[] = [];
+  let handler: ((event: MessageEvent) => void) | null = null;
+  const thawed = () => Date.now() >= frozen.until;
+  const flush = () => {
+    if (!thawed()) return;
+    for (const send of out.splice(0)) send();
+    for (const event of inbound.splice(0)) handler?.call(port, event);
+  };
+  const timer = setInterval(flush, 5);
+  cleanups.push(() => {
+    clearInterval(timer);
+  });
+  return new Proxy(port, {
+    get(target, prop) {
+      if (prop === "postMessage")
+        return (message: unknown, transfer?: Transferable[]) => {
+          const send = () => {
+            post(message, transfer ?? []);
+          };
+          if (thawed() && out.length === 0) send();
+          else out.push(send);
+        };
+      const value = Reflect.get(target, prop, target) as unknown;
+      return typeof value === "function"
+        ? (value as (...args: unknown[]) => unknown).bind(target)
+        : value;
+    },
+    set(target, prop, value: unknown) {
+      if (prop !== "onmessage") return Reflect.set(target, prop, value, target);
+      handler = value as ((event: MessageEvent) => void) | null;
+      target.onmessage =
+        handler === null
+          ? null
+          : (event: MessageEvent) => {
+              if (thawed() && inbound.length === 0) handler?.call(target, event);
+              else inbound.push(event);
+            };
+      return true;
+    },
+  });
 }
 
 /** The engine on an in-memory file; the open "handle" is the fence (busy while open). */
@@ -177,7 +241,7 @@ function inProcessOwner(world: World, engines = factory(world)): StartOwner {
       const accept = host.server.accept.bind(host.server);
       host.server.accept = (port) => {
         ports.push(port as MessagePort);
-        accept(port);
+        accept(freezable(port as MessagePort));
       };
       return host;
     });
@@ -3180,13 +3244,13 @@ describe("P2: acknowledged registration survives independent loss", () => {
  * Law (multi-tab plan item 3): a still-connected owner silent for `OWNER_SILENT_FAIL_MS` fails
  * every waiting caller and refuses new requests at once, without ending the connection or taking
  * the owner's place; a busy owner that keeps sending `alive` is never mistaken for it. Silence is
- * modelled by an owner that sends `alive` only once a minute and answers nothing while it spins;
- * no ping goes out during it (the probe deadline is far away).
+ * a frozen owner (`World.freeze`: nothing in or out, its `ping` answers included); the probe
+ * deadline is far away, so only the bound and its grace ping act.
  */
 describe("item 3: a silent owner's callers fail at the bound; the connection stays", () => {
   async function silentOwner(bound = 300) {
     const w = world();
-    const a = tab(w, { settings: { aliveIntervalMs: 60_000 } });
+    const a = tab(w, { settings: { aliveIntervalMs: 50 } });
     await a.connector.start();
     await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
     await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
@@ -3208,9 +3272,9 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
   });
 
   it("fails a waiting read at the bound, refuses new requests fast, and recovers when the owner speaks", async () => {
-    const { b, generation } = await silentOwner();
-    const busy = outcome(b.client.query("SELECT spin($1)", [1_200]));
-    const failed = await busy;
+    const { w, b, generation } = await silentOwner();
+    w.freeze(1_200);
+    const failed = await outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1]));
     expect(failed.ok).toBe(false);
     expect(failed.ms).toBeGreaterThanOrEqual(250);
     expect(failed.ms).toBeLessThan(900);
@@ -3222,7 +3286,7 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
     expect(fast.ok).toBe(false);
     expect(fast.ms).toBeLessThan(50);
     expect(fast.error).toMatchObject({ effect: "none" });
-    // The spin ends; its late reply settles the abandoned request on the same connection.
+    // The owner thaws; its late reply settles the abandoned request on the same connection.
     await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
     expect(b.client.generation).toBe(generation);
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
@@ -3242,10 +3306,13 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
   });
 
   it("loses a transaction whose statement failed at the bound: it cannot be committed", async () => {
-    const { b, generation } = await silentOwner();
+    const { w, b, generation } = await silentOwner();
     await b.client.query("BEGIN", [], { session: 1 });
     await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
-    const failed = await outcome(b.client.query("SELECT spin($1)", [1_200], { session: 1 }));
+    w.freeze(1_200);
+    const failed = await outcome(
+      b.client.query("SELECT n FROM t WHERE id = $1", [1], { session: 1 }),
+    );
     expect(failed.error).toMatchObject({ effect: "unknown" });
     await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
     expect(b.client.generation).toBe(generation);
@@ -3259,8 +3326,9 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
   });
 
   it("an autocommit write waiting at the bound is outcome-unknown and still runs exactly once", async () => {
-    const { b, generation } = await silentOwner();
-    const spin = outcome(b.client.query("SELECT spin($1)", [1_200]));
+    const { w, b, generation } = await silentOwner();
+    w.freeze(1_200);
+    const spin = outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1]));
     const write = outcome(
       b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { mutation: true }),
     );
@@ -3323,7 +3391,7 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
         fc.asyncProperty(scenario, async ({ busy, spinMs, requests }) => {
           const entered = new Set<string>();
           const w = world();
-          const a = tab(w, { settings: { aliveIntervalMs: busy ? 50 : 60_000 } });
+          const a = tab(w, { settings: { aliveIntervalMs: 50 } });
           await a.connector.start();
           await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
           for (let id = 1; id <= requests.length; id++)
@@ -3332,7 +3400,11 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
           await b.connector.start();
           const generation = b.client.generation;
           const started = Date.now();
-          const spin = b.client.query("SELECT spin($1)", [spinMs]).then(
+          // Busy: a statement of `spinMs` that keeps sending `alive`. Silent: the owner frozen for
+          // `spinMs` (`World.freeze`), with a read in flight.
+          if (!busy) w.freeze(spinMs);
+          const stall = busy ? spinMs : 0;
+          const spin = b.client.query("SELECT spin($1)", [stall]).then(
             () => null,
             (error: unknown) => error,
           );
@@ -3366,7 +3438,7 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
               const done = await step(
                 sql === null
                   ? update(session, false)
-                  : b.client.query(sql, sql === "SELECT spin($1)" ? [spinMs] : [], { session }),
+                  : b.client.query(sql, sql === "SELECT spin($1)" ? [stall] : [], { session }),
               );
               if (!done.ok && done.effect === "unknown") {
                 // The silence failed a sent statement of this transaction: its caller cannot
@@ -3476,4 +3548,396 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
     },
     300_000,
   );
+});
+
+/**
+ * Item 3 against the native engine on memory storage (adversarial review of #173, Gemini 4 Neon):
+ * a hang is the owner's ports going quiet in both directions. Each case failed on 03fcb287.
+ */
+describe("item 3 adversarial findings: the silence bound holds across APIs and connection states", () => {
+  interface NativeWorld {
+    readonly registry: FakeLockRegistry;
+    readonly broker: RestartingBroker;
+    hang: boolean;
+    answerPingsWhileHung: boolean;
+    sendEmptyRowsOnPing: boolean;
+  }
+
+  function nativeWorld(): NativeWorld {
+    const registry = new FakeLockRegistry();
+    return {
+      registry,
+      broker: new RestartingBroker(registry.context()),
+      hang: false,
+      answerPingsWhileHung: false,
+      sendEmptyRowsOnPing: false,
+    };
+  }
+
+  function nativeOwner(w: NativeWorld): StartOwner {
+    const backends = new Map<string, MemoryBackend>();
+    return (init) => {
+      const context = w.registry.context();
+      const ports: MessagePort[] = [];
+      let resolveStopped: (reason: StepDown["reason"]) => void = () => undefined;
+      const stopped = new Promise<StepDown["reason"]>((resolve) => {
+        resolveStopped = resolve;
+      });
+      const wrapPort = (port: MessagePort): MessagePort => {
+        ports.push(port);
+        const origPost = port.postMessage.bind(port);
+        let handler: ((event: MessageEvent) => void) | null = null;
+        const queued: MessageEvent[] = [];
+        const drain = () => {
+          while (!w.hang && queued.length > 0) {
+            const event = queued.shift();
+            if (event !== undefined) handler?.call(port, event);
+          }
+        };
+        const timer = setInterval(drain, 10);
+        cleanups.push(() => clearInterval(timer));
+        return new Proxy(port, {
+          get(target, prop) {
+            if (prop === "postMessage")
+              return (msg: unknown, transfer?: Transferable[]) => {
+                if (w.hang) return;
+                return transfer ? origPost(msg, transfer) : origPost(msg);
+              };
+            const value = Reflect.get(target, prop, target) as unknown;
+            return typeof value === "function"
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+          set(target, prop, value: unknown) {
+            if (prop === "onmessage") {
+              handler = value as ((event: MessageEvent) => void) | null;
+              target.onmessage =
+                handler === null
+                  ? null
+                  : (event: MessageEvent) => {
+                      if (w.hang) {
+                        const data = event.data as { t?: string };
+                        if (data.t === "ping" && w.answerPingsWhileHung) {
+                          origPost({ t: "alive" });
+                          return;
+                        }
+                        if (data.t === "ping" && w.sendEmptyRowsOnPing) {
+                          origPost({ t: "rows", seq: 999_999, columns: null, frames: [] });
+                          return;
+                        }
+                        queued.push(event);
+                        return;
+                      }
+                      drain();
+                      handler?.call(target, event);
+                    };
+              return true;
+            }
+            return Reflect.set(target, prop, value, target);
+          },
+        });
+      };
+      let ownerHost: OwnerHost | null = null;
+      const started = startNativeOwnerHost(
+        { ...init, t: "minnow:host", clientPort: wrapPort(init.clientPort) },
+        (db) => {
+          let backend = backends.get(db);
+          if (backend === undefined) {
+            backend = new MemoryBackend();
+            backends.set(db, backend);
+          }
+          return backend;
+        },
+        { memoryLimitBytes: 64 * 1024 * 1024 },
+        {
+          locks: context,
+          post: (status) => {
+            if (status.t === "minnow:stopped") resolveStopped(status.reason);
+          },
+        },
+      ).then((host) => {
+        ownerHost = host;
+        const origAccept = host.server.accept.bind(host.server);
+        host.server.accept = (port) => origAccept(wrapPort(port as MessagePort));
+        return host;
+      });
+      started.catch(() => undefined);
+      const kill = () => {
+        for (const p of ports) {
+          p.onmessage = null;
+          p.close();
+        }
+        void ownerHost?.stop("closing", false);
+        context.kill();
+        resolveStopped("closing");
+      };
+      cleanups.push(kill);
+      return {
+        ready: started.then((h) => h.ownerId),
+        stopped,
+        lifecycle: () => undefined,
+        terminate: kill,
+        stepDown: async (reason) => {
+          const h = await started.catch(() => null);
+          if (h !== null) await h.stop(reason, true);
+          kill();
+        },
+      };
+    };
+  }
+
+  function nativeTab(
+    w: NativeWorld,
+    options: {
+      readonly settings?: Record<string, unknown>;
+      readonly silenceDeadlineMs?: number;
+      readonly silentFailMs?: number;
+      readonly brokerBoundMs?: number;
+      readonly unresponsiveAfterMs?: number;
+      readonly noBrokerHostWaitMs?: number;
+      readonly handshakeTimeoutMs?: number;
+      readonly openBroker?: boolean;
+      readonly noLockQuery?: boolean;
+    } = {},
+  ) {
+    const rawLocks = w.registry.context();
+    const locks = options.noLockQuery ? { request: rawLocks.request.bind(rawLocks) } : rawLocks;
+    const client = new ProtocolClient();
+    const connector = new OwnerConnector({
+      database: "db",
+      client,
+      locks,
+      openBroker:
+        options.openBroker === false
+          ? null
+          : () => {
+              const { port1, port2 } = new MessageChannel();
+              w.broker.accept(port1, port2);
+              cleanups.push(() => {
+                port1.close();
+                port2.close();
+              });
+              return port2;
+            },
+      startOwner: nativeOwner(w),
+      context: (): HostContext => ({
+        kind: "page",
+        visible: true,
+        platform: { mobile: false },
+        superseded: false,
+      }),
+      settings: options.settings ?? {},
+      retryMs: 50,
+      ...(options.silenceDeadlineMs === undefined
+        ? {}
+        : { silenceDeadlineMs: options.silenceDeadlineMs }),
+      ...(options.silentFailMs === undefined ? {} : { silentFailMs: options.silentFailMs }),
+      ...(options.brokerBoundMs === undefined ? {} : { brokerBoundMs: options.brokerBoundMs }),
+      ...(options.unresponsiveAfterMs === undefined
+        ? {}
+        : { unresponsiveAfterMs: options.unresponsiveAfterMs }),
+      ...(options.noBrokerHostWaitMs === undefined
+        ? {}
+        : { noBrokerHostWaitMs: options.noBrokerHostWaitMs }),
+      ...(options.handshakeTimeoutMs === undefined
+        ? {}
+        : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
+    });
+    cleanups.push(() => connector.close());
+    const db = new MinnowDatabaseClient(client, {
+      get ready() {
+        return connector.start();
+      },
+      close: () => {
+        connector.close();
+        return Promise.resolve();
+      },
+    });
+    return { client, connector, db };
+  }
+
+  const timed = (promise: Promise<unknown>) => {
+    const started = Date.now();
+    return promise.then(
+      () => ({ ok: true as const, ms: Date.now() - started, error: null }),
+      (error: unknown) => ({ ok: false as const, ms: Date.now() - started, error }),
+    );
+  };
+
+  it("ADV-U1: a cursor failed at the bound settles its columns too", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 10)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+
+    w.hang = true;
+    const cur = b.db.cursor("SELECT n FROM t");
+    let columnsSettled = false;
+    void cur.columns.then(
+      () => {
+        columnsSettled = true;
+      },
+      () => {
+        columnsSettled = true;
+      },
+    );
+    const nextRes = await timed(cur.next());
+    expect(nextRes.ok).toBe(false);
+    expect(nextRes.error).toBeInstanceOf(OwnerUnreachableError);
+
+    w.hang = false;
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    await cur.close();
+    await b.db.close();
+    await sleep(200);
+    expect(columnsSettled).toBe(true);
+  });
+
+  it("ADV-U2: a callback transaction failed at the bound reports it and releases the writer on thaw", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50, transactionIdleTimeoutMs: 4_000 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+
+    const txRes = await timed(
+      b.db.transaction(async (tx) => {
+        await tx.execute("UPDATE t SET n = 1 WHERE id = 1");
+        w.hang = true;
+        await tx.query("SELECT n FROM t WHERE id = 1");
+      }),
+    );
+    w.hang = false;
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    const writeA = await timed(a.db.execute("UPDATE t SET n = 2 WHERE id = 1"));
+    expect(txRes.error).toBeInstanceOf(OwnerUnreachableError);
+    expect(writeA.ms).toBeLessThan(1_000);
+  }, 15_000);
+
+  it("ADV-U3: with a live query open, silence counts from the last message, not the next request", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 1_000 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+    const b = nativeTab(w, {
+      brokerBoundMs: 3_000,
+      unresponsiveAfterMs: 3_000,
+      handshakeTimeoutMs: 1_000,
+    });
+    await b.db.ready();
+
+    let gotInitial = false;
+    const live = b.client.subscribeLive("SELECT n FROM t", [], {
+      onResult: () => {
+        gotInitial = true;
+      },
+      onError: () => undefined,
+    });
+    cleanups.push(() => live.close());
+    await until(() => gotInitial && b.client.pendingCount === 0 && b.client.liveCount === 1);
+
+    w.hang = true;
+    await sleep(10_200);
+    const q = await timed(b.db.query("SELECT n FROM t"));
+    expect(q.ms).toBeLessThan(OWNER_SILENT_FAIL_MS + 1_000);
+  }, 40_000);
+
+  it("ADV-U4: the bound holds after a probe gives up on the connection (no lock query, no broker)", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, {
+      openBroker: false,
+      noLockQuery: true,
+      silenceDeadlineMs: 200,
+      silentFailMs: 600,
+      noBrokerHostWaitMs: 800,
+      unresponsiveAfterMs: 800,
+    });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+
+    w.hang = true;
+    const q = await timed(a.db.query("SELECT n FROM t"));
+    expect(q.ms).toBeLessThan(900);
+  }, 15_000);
+
+  it("ADV-U5: after the owner was unreachable and thaws, the client reconnects and the live query resumes", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+    const b = nativeTab(w, {
+      silenceDeadlineMs: 100,
+      silentFailMs: 250,
+      brokerBoundMs: 400,
+      unresponsiveAfterMs: 5_000,
+      handshakeTimeoutMs: 150,
+    });
+    await b.db.ready();
+
+    const seen: unknown[] = [];
+    const live = b.client.subscribeLive("SELECT n FROM t", [], {
+      onResult: (r) => {
+        seen.push(r.rows());
+      },
+      onError: () => undefined,
+    });
+    cleanups.push(() => live.close());
+    await until(() => seen.length === 1);
+
+    w.hang = true;
+    await until(() => b.client.silent, 2_000);
+    await until(() => b.connector.status === "unreachable", 3_000);
+
+    w.hang = false;
+    await a.db.execute("UPDATE t SET n = 99 WHERE id = 1");
+    await sleep(1_000);
+    expect(b.client.silent).toBe(false);
+    expect(seen.at(-1)).toEqual([[99]]);
+  }, 15_000);
+
+  it("ADV-U7: late timers ping first, so a healthy owner is not failed", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const w = world();
+    const a = tab(w, { settings: { aliveIntervalMs: 60_000 } });
+    await a.connector.start();
+    await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+    await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
+
+    const b = tab(w, { silenceDeadlineMs: 2_500, silentFailMs: 12_000 });
+    await b.connector.start();
+
+    const clamped: Array<() => void> = [];
+    const baseNow = Date.now();
+    let offset = 0;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => baseNow + offset);
+    const timerSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      if (ms !== undefined && ms >= 2_000) {
+        clamped.push(fn);
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      }
+      return origSetTimeout(fn, ms);
+    }) as typeof setTimeout);
+    try {
+      const req = timed(b.client.query("SELECT spin($1)", [600]));
+      expect(clamped.length).toBe(2);
+      offset = 13_000;
+      for (const fn of clamped.splice(0)) fn();
+      const res = await req;
+      expect(res.ok, String(res.error)).toBe(true);
+    } finally {
+      timerSpy.mockRestore();
+      nowSpy.mockRestore();
+    }
+  });
 });

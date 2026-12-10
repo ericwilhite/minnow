@@ -266,6 +266,14 @@ export const SILENCE_DEADLINE_MS = 2_500;
  */
 export const OWNER_SILENT_FAIL_MS = 12_000;
 /**
+ * At `OWNER_SILENT_FAIL_MS` the client pings and waits this long (at most a quarter of the
+ * bound) before failing anything: its own timers may have run late, behind replies already
+ * queued for it.
+ */
+export const SILENT_FAIL_GRACE_MS = 1_000;
+/** While live subscriptions or a known silence wait on an unreachable owner, retry this often. */
+export const UNREACHABLE_RETRY_MS = 1_000;
+/**
  * Unanswered `ping`s after which a client treats its connection as dead, even when its owner still
  * holds the host lock or is the one rediscovery returns: a broker's answer, or a held lock, shows
  * the owner lives, not that the connection does. With the backoff and each probe's wait (up to
