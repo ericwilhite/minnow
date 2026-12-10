@@ -287,6 +287,30 @@ export interface NumericValue {
 export function numericInput(
   text: string,
 ): NumericValue | "NaN" | "Infinity" | "-Infinity" | "22P02" | "22003" {
+  // The commonest spelling, a sign and at most 15 digits around one point, read as an exact
+  // integer: below 10^15 every digit string is a safe integer, and its weight and scale are
+  // far inside numeric_in's range. Anything else takes the general reading below.
+  const length = text.length;
+  if (length > 0 && length <= 17) {
+    let at = 0;
+    const first = text.charCodeAt(0);
+    if (first === 45 || first === 43) at = 1; // - +
+    let coefficient = 0;
+    let digits = 0;
+    let point = -1;
+    for (; at < length; at++) {
+      const code = text.charCodeAt(at);
+      if (code >= 48 && code <= 57) {
+        coefficient = coefficient * 10 + (code - 48);
+        digits++;
+      } else if (code === 46 && point === -1) point = at;
+      else break;
+    }
+    if (at === length && digits > 0 && digits <= 15) {
+      const scale = point === -1 ? 0 : length - point - 1;
+      return { coefficient: BigInt(first === 45 ? -coefficient : coefficient), scale };
+    }
+  }
   const simple = PLAIN_DECIMAL.exec(text);
   if (simple !== null && (simple[2] !== "" || (simple[3] ?? "") !== ""))
     return decimalValue(

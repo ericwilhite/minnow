@@ -36,6 +36,7 @@ import type { Batch, FlatVector, Int64Values, Selection, Vector } from "../../ve
 import {
   CannotConvertError,
   DatetimeOverflowError,
+  ExecutionError,
   NumericOutOfRangeError,
   UnsupportedPlanError,
 } from "../errors.js";
@@ -106,18 +107,18 @@ type Reader = (row: number) => number | bigint;
 
 /** One output slot writer per target layout; rows are written only when valid. */
 abstract class CastNode implements Compiled {
-  readonly #null: Vector;
+  /** Made on first use: a bound parameter compiles a cast per value and is rarely NULL. */
+  #null: Vector | null = null;
   constructor(
     readonly type: PhysicalType,
     readonly input: Compiled,
-  ) {
-    this.#null = nullConstant(type);
-  }
+  ) {}
   evaluate(batch: Batch, rows: Selection | null): Vector {
     const value = this.input.evaluate(batch, rows);
     if (value.form === "constant" && !validAt(value.value.validity, 0)) {
-      (this.#null as { length: number }).length = batch.length;
-      return this.#null;
+      const empty = (this.#null ??= nullConstant(this.type));
+      (empty as { length: number }).length = batch.length;
+      return empty;
     }
     const active = rowsIn(rows);
     const count = countIn(rows, batch.length);
@@ -376,66 +377,148 @@ class ToFloat extends CastNode {
   }
 }
 
+/** 10^k for k ≤ 22, each exact in a double. */
+const POW10 = Array.from({ length: 23 }, (_, k) => 10 ** k);
+const MAX_SAFE_BIG = BigInt(MAX_SAFE);
+
 class ToDecimal extends CastNode {
   /** Results by tier and specials: safe, safe + specials, wide, wide + specials. */
-  readonly #outputs: FlatVector[];
-  readonly #scales: Uint16Array;
-  readonly #safe: Float64Array;
-  readonly #wide: bigint[];
-  readonly #specials: Uint8Array;
+  readonly #outputs: Array<FlatVector | undefined> = [undefined, undefined, undefined, undefined];
+  readonly #capacity: number;
+  // Buffers are charged at compile time and made on first use: a parameter binds through a
+  // one-row cast per value, which mostly needs the safe tier alone.
+  #scales: Uint16Array | null = null;
+  #safe: Float64Array | null = null;
+  #wide: bigint[] | null = null;
+  /** An evaluation wrote wide coefficients: the next one clears them, so a later safe batch
+   * does not keep the earlier batch's BigInts alive. */
+  #wideDirty = false;
+  #specials: Uint8Array | null = null;
   readonly #precision: number | null;
   readonly #scale: number | null;
+  /** 10^precision, exact as a double when precision ≤ 22 and far above 2^53 otherwise. */
+  readonly #limit: number;
+  #wideLimit: bigint | null = null;
   constructor(type: PhysicalType, input: Compiled, arena: OutputArena) {
     super(type, input);
     const capacity = arena.capacity;
     arena.take(2 * capacity + 8 * capacity + capacity + 32 * capacity);
-    this.#scales = new Uint16Array(capacity);
-    this.#safe = new Float64Array(capacity);
-    this.#wide = new Array<bigint>(capacity).fill(0n);
-    this.#specials = new Uint8Array(capacity);
+    this.#capacity = capacity;
     this.#precision = type.kind === "decimal" ? type.precision : null;
     this.#scale = type.kind === "decimal" ? type.scale : null;
-    // A declared scale (negative ones are stored at 0) makes the result uniform.
-    const uniform = this.#scale === null ? null : Math.max(0, this.#scale);
-    const scales = uniform === null ? this.#scales : null;
-    this.#outputs = [
-      { repr: "safe", values: this.#safe } as const,
-      { repr: "wide", values: this.#wide } as const,
-    ].flatMap((coefficients) =>
-      [null, this.#specials].map((specials): FlatVector => ({
+    this.#limit = this.#precision === null ? Infinity : 10 ** this.#precision;
+  }
+  #output(wide: boolean, special: boolean): FlatVector {
+    const at = (wide ? 2 : 0) + (special ? 1 : 0);
+    let out = this.#outputs[at];
+    if (out === undefined) {
+      // A declared scale (negative ones are stored at 0) makes the result uniform.
+      const uniform = this.#scale === null ? null : Math.max(0, this.#scale);
+      const coefficients = wide
+        ? ({ repr: "wide", values: this.#wide ?? [] } as const)
+        : ({ repr: "safe", values: this.#safe ?? new Float64Array(0) } as const);
+      out = {
         form: "flat",
-        type,
+        type: this.type,
         length: 0,
         validity: null,
-        data: { layout: "decimal", scale: uniform, scales, coefficients, specials },
-      })),
-    );
+        data: {
+          layout: "decimal",
+          scale: uniform,
+          scales: uniform === null ? this.#scales : null,
+          coefficients,
+          specials: special ? this.#specials : null,
+        },
+      };
+      this.#outputs[at] = out;
+    }
+    return out;
+  }
+  /**
+   * The typmod applied to the integer `c` (|c| ≤ 2^53 − 1) at scale `s`, in doubles: the
+   * coefficient at the stored scale, or NaN when an intermediate would leave the exact integers
+   * (the caller then takes the BigInt path). Every step is exact: `%` is exact, `c − r` is a
+   * multiple of 10^k whose quotient is a safe integer, and a product that is not a safe integer
+   * is refused rather than rounded.
+   */
+  #typmodNumber(c: number, s: number): number {
+    const target = this.#scale;
+    if (target !== null) {
+      if (s > target) {
+        // Half away from zero (numeric.c round_var), as roundCoefficient.
+        const d = POW10[s - target];
+        if (d === undefined)
+          c = 0; // 10^23 > 2 × 2^53 > 2|c|: rounds to zero
+        else {
+          const r = c % d;
+          const q = (c - r) / d;
+          c = 2 * Math.abs(r) >= d ? q + (c < 0 ? -1 : 1) : q;
+        }
+      } else if (s < target) {
+        c *= POW10[target - s] ?? Infinity;
+        if (!Number.isSafeInteger(c)) return NaN;
+      }
+    }
+    if (Math.abs(c) >= this.#limit) throw new NumericOutOfRangeError("numeric field overflow");
+    if (target !== null && target < 0) {
+      c *= POW10[-target] ?? Infinity;
+      if (!Number.isSafeInteger(c)) return NaN;
+    }
+    return c + 0; // never −0
+  }
+  /** `#typmodNumber` in BigInt, for coefficients and intermediates past 2^53. */
+  #typmodBig(c: bigint, s: number): bigint {
+    const target = this.#scale;
+    // Round to the declared scale, which may be negative (NUMERIC(3, −2) rounds to hundreds);
+    // the precision counts the digits at that scale. A negative scale is stored at scale 0.
+    if (target !== null && s > target) c = roundCoefficient(c, s, target);
+    else if (target !== null && s < target) c *= 10n ** BigInt(target - s);
+    if (this.#precision !== null) {
+      this.#wideLimit ??= 10n ** BigInt(this.#precision);
+      if ((c < 0n ? -c : c) >= this.#wideLimit)
+        throw new NumericOutOfRangeError("numeric field overflow");
+    }
+    return target !== null && target < 0 ? c * 10n ** BigInt(-target) : c;
+  }
+  override evaluate(batch: Batch, rows: Selection | null): Vector {
+    // Before the base class can answer a NULL constant without calling `cast`.
+    if (this.#wideDirty) {
+      this.#wide?.fill(0n);
+      this.#wideDirty = false;
+    }
+    return super.evaluate(batch, rows);
   }
   cast(value: Vector, rows: Uint16Array, count: number, length: number): Vector {
     const from = this.input.type.kind;
     const target = this.#scale;
-    const precision = this.#precision;
-    const limit = precision === null ? null : 10n ** BigInt(precision);
-    const scales = this.#scales;
-    const wide = this.#wide;
-    const safe = this.#safe;
-    const specials = this.#specials;
+    const capacity = this.#capacity;
+    const scales = target === null ? (this.#scales ??= new Uint16Array(capacity)) : null;
+    const safe = (this.#safe ??= new Float64Array(capacity));
+    let specials = this.#specials;
+    if (specials !== null) for (let k = 0; k < count; k++) specials[rows[k] ?? 0] = 0;
+    // Written only once a row of this batch is past the safe tier.
+    let wide: bigint[] | null = null;
     let anySpecial = false;
-    let allSafe = true;
     const read = from === "decimal" ? null : readerOf(value);
     for (let k = 0; k < count; k++) {
       const i = rows[k] ?? 0;
-      specials[i] = 0;
       if (!isValidRow(value, i)) continue;
-      let c: bigint;
-      let s: number;
+      // The input as an integer coefficient at scale `s`: a double when it is a safe integer
+      // (`big` null), otherwise a BigInt.
+      let n = 0;
+      let big: bigint | null = null;
+      let s = 0;
       let special = 0;
       if (read === null) {
         const [f, slot] = slotOf(value, i);
         const d = f.data as DecimalData;
         special = specialAt(d, slot);
-        c = special === 0 ? coefficientAt(d, slot) : 0n;
         s = scaleAt(d, slot);
+        if (special === 0) {
+          const coefficients = d.coefficients;
+          if (coefficients.repr === "safe") n = coefficients.values[slot] ?? 0;
+          else big = coefficientAt(d, slot);
+        }
       } else {
         const raw = read(i);
         if (from === "float64" || from === "float32") {
@@ -444,47 +527,50 @@ class ToDecimal extends CastNode {
           else if (x === Infinity) special = 2;
           else if (x === -Infinity) special = 3;
           // PostgreSQL: float8 → numeric through 15 significant digits, float4 through 6.
-          if (special === 0)
-            ({ coefficient: c, scale: s } = floatToDecimal(x, from === "float32" ? 6 : 15));
-          else {
-            c = 0n;
-            s = 0;
-          }
-        } else {
-          c = typeof raw === "bigint" ? raw : BigInt(raw);
-          s = 0;
-        }
+          else ({ coefficient: big, scale: s } = floatToDecimal(x, from === "float32" ? 6 : 15));
+        } else if (typeof raw === "bigint") big = raw;
+        else n = raw;
       }
       if (special !== 0) {
-        if (special !== 1 && precision !== null)
+        if (special !== 1 && this.#precision !== null)
           throw new NumericOutOfRangeError("numeric field overflow");
+        specials ??= this.#specials = new Uint8Array(capacity);
         specials[i] = special;
         anySpecial = true;
-        scales[i] = 0;
-        wide[i] = 0n;
+        if (scales !== null) scales[i] = 0;
         safe[i] = 0;
+        if (wide !== null) wide[i] = 0n;
         continue;
       }
-      if (target !== null) {
-        // Round to the declared scale, which may be negative (NUMERIC(3, −2) rounds to hundreds);
-        // the precision counts the digits at that scale. A negative scale is stored at scale 0.
-        if (s > target) c = roundCoefficient(c, s, target);
-        else if (s < target) c *= 10n ** BigInt(target - s);
-        s = target;
+      if (big !== null && big >= -MAX_SAFE_BIG && big <= MAX_SAFE_BIG) {
+        n = Number(big);
+        big = null;
       }
-      if (limit !== null && (c < 0n ? -c : c) >= limit)
-        throw new NumericOutOfRangeError("numeric field overflow");
-      if (s < 0) {
-        c *= 10n ** BigInt(-s);
-        s = 0;
+      const c = big === null ? this.#typmodNumber(n, s) : NaN;
+      if (scales !== null) scales[i] = s;
+      if (c === c) {
+        safe[i] = c;
+        if (wide !== null) wide[i] = BigInt(c);
+        continue;
       }
-      scales[i] = s;
-      wide[i] = c;
-      if (c >= -BigInt(MAX_SAFE) && c <= BigInt(MAX_SAFE)) safe[i] = Number(c);
-      else allSafe = false;
+      const exact = this.#typmodBig(big ?? BigInt(n), s);
+      if (exact >= -MAX_SAFE_BIG && exact <= MAX_SAFE_BIG) {
+        safe[i] = Number(exact);
+        if (wide !== null) wide[i] = exact;
+        continue;
+      }
+      if (wide === null) {
+        // The first row past the safe tier: the batch's earlier rows move to the wide tier too.
+        wide = this.#wide ??= new Array<bigint>(capacity).fill(0n);
+        this.#wideDirty = true;
+        for (let j = 0; j < k; j++) {
+          const at = rows[j] ?? 0;
+          wide[at] = BigInt(safe[at] ?? 0);
+        }
+      }
+      wide[i] = exact;
     }
-    const out = this.#outputs[(allSafe ? 0 : 2) + (anySpecial ? 1 : 0)];
-    if (out === undefined) throw new TypeError("no decimal cast output");
+    const out = this.#output(wide !== null, anySpecial);
     out.length = length;
     out.validity = validityOf(value);
     return out;
@@ -585,6 +671,26 @@ class Retype implements Compiled {
 const NUMERIC = new Set(["int32", "int64", "float64", "float32", "decimal"]);
 
 /**
+ * PostgreSQL's numeric typmodin (numeric.c): 22023 for a precision outside 1 … 1000 or a scale
+ * outside −1000 … 1000, before any value is read.
+ */
+function checkTypmod(type: Extract<PhysicalType, { kind: "decimal" }>): void {
+  const { precision, scale } = type;
+  if (precision !== null && !(Number.isInteger(precision) && precision >= 1 && precision <= 1000))
+    throw new ExecutionError(
+      `NUMERIC precision ${String(precision)} must be between 1 and 1000`,
+      "MINNOW_INVALID_TYPMOD",
+      "22023",
+    );
+  if (scale !== null && !(Number.isInteger(scale) && scale >= -1000 && scale <= 1000))
+    throw new ExecutionError(
+      `NUMERIC scale ${String(scale)} must be between -1000 and 1000`,
+      "MINNOW_INVALID_TYPMOD",
+      "22023",
+    );
+}
+
+/**
  * The kernel for `CAST(input AS type)`: the pairs ir/functions.ts allows minus bindings.ts
  * `CAST_REFUSALS` (bindings.test.ts checks every pair). Assignment casts (`cast.assignment`) use
  * the same kernels: numeric range and precision errors are the same, and the one difference,
@@ -592,6 +698,10 @@ const NUMERIC = new Set(["int32", "int64", "float64", "float32", "decimal"]);
  */
 export function compileCast(type: PhysicalType, input: Compiled, arena: OutputArena): Compiled {
   const from = input.type;
+  // First: no refusal applies between numeric kinds, and a bound NUMERIC parameter compiles
+  // one of these per value.
+  if (type.kind === "decimal") checkTypmod(type);
+  if (type.kind === "decimal" && NUMERIC.has(from.kind)) return new ToDecimal(type, input, arena);
   const source = sqlTypeOf(from);
   const target = sqlTypeOf(type);
   if (type.kind === "enum" && from.kind === "text") return new EnumCast(type, input);
@@ -632,8 +742,6 @@ export function compileCast(type: PhysicalType, input: Compiled, arena: OutputAr
       case "float64":
       case "float32":
         return from.kind === type.kind ? input : new ToFloat(type, input, arena);
-      case "decimal":
-        return new ToDecimal(type, input, arena);
     }
   }
   if (from.kind === "date" && type.kind === "timestamp")
