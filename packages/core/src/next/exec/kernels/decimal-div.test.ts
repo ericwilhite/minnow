@@ -85,7 +85,15 @@ describe("leadingDigitOf", () => {
     const MAX = 2n ** 127n - 1n;
     // Coefficients near powers of ten and near the 128-bit limit, where the exact correction
     // step multiplies (first + 1)·10^shift past 2^127 (10^38 at scale 2 mod 4, for example).
-    const coefficients = [0n, 1n, MAX, MAX - 1n, 17n * 10n ** 37n - 1n, 17n * 10n ** 37n];
+    const coefficients = [
+      0n,
+      1n,
+      MAX,
+      MAX - 1n,
+      17n * 10n ** 37n - 1n,
+      17n * 10n ** 37n,
+      17n * 10n ** 37n + 1n,
+    ];
     for (let k = 0; k <= 38; k++)
       for (const c of [10n ** BigInt(k), 10n ** BigInt(k) - 1n, 10n ** BigInt(k) + 2n])
         if (c <= MAX) coefficients.push(c);
