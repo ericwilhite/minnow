@@ -17,30 +17,57 @@
  * part. `reserved[p]` is work part `p` already has (an extra suite it also runs). Deterministic for
  * a given set of distinct keys and weights, whatever order they arrive in.
  *
+ * `apart` keeps contention away from long, CPU-bound keys. Marked keys share the fewest parts an
+ * even share allows (each joins the least loaded part already holding one while it stays within
+ * the even share), and a part holding a marked key takes no other key heavier than `apart.light`
+ * while some part without one remains.
+ *
  * @param {readonly string[]} keys
  * @param {readonly number[]} weights
  * @param {number} count
  * @param {readonly number[]} [reserved]
+ * @param {{ readonly marked: readonly boolean[]; readonly light: number }} [apart]
  * @returns {number[]}
  */
-export function assignParts(keys, weights, count, reserved = []) {
+export function assignParts(keys, weights, count, reserved = [], apart) {
   if (!Number.isInteger(count) || count < 1)
     throw new RangeError(`bad part count ${String(count)}`);
   if (new Set(keys).size !== keys.length) throw new Error("part keys must be distinct");
   const order = keys
     .map((key, index) => ({ key, index, weight: weights[index] ?? 0 }))
-    .sort((a, b) => b.weight - a.weight || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    // Marked keys first, so none can land beside a heavy key placed before it.
+    .sort(
+      (a, b) =>
+        Number(apart?.marked[b.index] === true) - Number(apart?.marked[a.index] === true) ||
+        b.weight - a.weight ||
+        (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+    );
   const load = Array.from({ length: count }, (_, p) => reserved[p] ?? 0);
+  const share = (weights.reduce((a, b) => a + b, 0) + load.reduce((a, b) => a + b, 0)) / count;
+  const holdsMarked = new Array(count).fill(false);
   /** @type {number[]} */
   const part = new Array(keys.length).fill(0);
   for (const item of order) {
-    let best = 0;
-    let least = Infinity;
-    load.forEach((sum, p) => {
-      if (sum < least) [best, least] = [p, sum];
-    });
+    const marked = apart?.marked[item.index] === true;
+    /** The least loaded part `allowed` accepts, or -1. */
+    const choose = (/** @type {(p: number) => boolean} */ allowed) => {
+      let best = -1;
+      let least = Infinity;
+      load.forEach((sum, p) => {
+        if (allowed(p) && sum < least) [best, least] = [p, sum];
+      });
+      return best;
+    };
+    const heavy = apart !== undefined && !marked && item.weight > apart.light;
+    let best = marked
+      ? choose((p) => holdsMarked[p] && (load[p] ?? 0) + item.weight <= share)
+      : heavy
+        ? choose((p) => !holdsMarked[p])
+        : -1;
+    if (best < 0) best = choose(() => true);
     part[item.index] = best;
-    load[best] = least + item.weight;
+    load[best] = (load[best] ?? 0) + item.weight;
+    if (marked) holdsMarked[best] = true;
   }
   return part;
 }

@@ -215,7 +215,10 @@ time.
 The parts are balanced by measured duration, not by file count. Every test file runs in exactly one
 part, and each part starts its longest files first. `scripts/test-shards.ts` does this for Vitest's
 `--shard`, using the per-file times in `scripts/test-durations.json`; the maintenance workload still
-runs alone, after the rest of whichever part holds it. The weights only steer the split: a stale or
+runs alone, after the rest of whichever part holds it. The replay-admission campaigns, each a
+quarter of an hour of CPU-bound replay, share as few parts as an even share allows, and those parts
+take no other file measured above 30 seconds, so no test near its time limit runs beside them. The
+weights only steer the split: a stale or
 missing weight makes a part slower, but it cannot skip a file or run one twice. That holds only if
 every part computes the same split, so after the parts finish, each gate reads what every part
 reported running and fails unless together they ran exactly what one unsplit run lists, each test

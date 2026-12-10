@@ -28,6 +28,16 @@ const together = new Map<string, string>(
   ),
 );
 
+/**
+ * The replay-admission campaigns: each file replays crash tails for a quarter of an hour or more,
+ * CPU-bound throughout. Beside them, other long tests slowed past their limits (the paged directory
+ * and point-recipe cases in run 48353013074, two import-publication cases at 180 s in run
+ * 48424074126), so their parts take only files measured at most `LIGHT` milliseconds.
+ */
+const CAMPAIGN = /\/replay-admission-generated-\d+\.test\.ts$/u;
+/** At most half of the shortest per-test limit in use (60 s), so no file near its limit fits. */
+const LIGHT = 30_000;
+
 /** Milliseconds per repository-relative test file, measured under one way of running the suite. */
 export type DurationProfile = Readonly<Record<string, number>>;
 
@@ -79,11 +89,15 @@ export default class DurationSequencer extends BaseSequencer {
     // Other work the first part also does before its tests (`MINNOW_SHARD_RESERVE`, milliseconds
     // of wall time: the oldest-Node part that runs the full build) holds all its workers.
     const reserve = (Number(process.env.MINNOW_SHARD_RESERVE ?? "") || 0) * all;
+    const campaign = new Set(
+      unitOf.filter((_, i) => files[i] && CAMPAIGN.test(this.key(files[i]))),
+    );
     const unitParts = assignParts(
       units,
       units.map((unit) => unitWeight.get(unit) ?? 0),
       count,
       [reserve],
+      { marked: units.map((unit) => campaign.has(unit)), light: LIGHT },
     );
     const partOf = new Map(units.map((unit, i) => [unit, unitParts[i]]));
     const parts = unitOf.map((unit) => partOf.get(unit));
