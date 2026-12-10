@@ -496,17 +496,22 @@ export class ColumnarSortOperator implements Operator {
       if (previous !== null) await previous;
       if (!this.#done) await this.#external();
     })();
-    this.#reclaiming = work;
-    void work.then(
+    const pending = work.then(
       () => {
         this.#reclaiming = null;
       },
       (error: unknown) => {
         this.#reclaiming = null;
+        // Cancelled by its signal or aborted by its owner: that abort frees this sort's
+        // memory. Its reason belongs to its own statement and never answers another
+        // statement's request for room.
+        const cancelled = this.#done || this.#abort.signal.aborted;
         this.abort(error);
+        if (!cancelled) throw error;
       },
     );
-    return work;
+    this.#reclaiming = pending;
+    return pending;
   }
 
   *#order(): SlicedJob<boolean> {
