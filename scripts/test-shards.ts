@@ -44,7 +44,10 @@ export interface DurationTable {
   readonly coverage: DurationProfile;
   /** `vitest run` without coverage, as the oldest-Node parts and local runs use it. */
   readonly plain: DurationProfile;
-  /** Each file's longest measured run per profile, decaying only halfway per refresh. */
+  /**
+   * Each file's slowest run per profile among the last refresh's runs that tested its current
+   * version (scripts/test-durations.mts); a file without one is not known to be safe.
+   */
   readonly peaks: { readonly coverage: DurationProfile; readonly plain: DurationProfile };
   /** Each file's shortest per-test limit when `CI` is set, as Vitest collects it. */
   readonly limits: DurationProfile;
@@ -57,9 +60,13 @@ export const durations: DurationTable = table;
  * every test in it, stays under half of its shortest per-test limit. A file missing either figure
  * is not known to be safe, so it is not.
  */
-export function safeBesideCampaigns(file: string, coverage: boolean): boolean {
-  const peak = (coverage ? durations.peaks.coverage : durations.peaks.plain)[file];
-  const limit = durations.limits[file];
+export function safeBesideCampaigns(
+  file: string,
+  coverage: boolean,
+  from: Pick<DurationTable, "peaks" | "limits"> = durations,
+): boolean {
+  const peak = (coverage ? from.peaks.coverage : from.peaks.plain)[file];
+  const limit = from.limits[file];
   return peak !== undefined && limit !== undefined && peak < limit / 2;
 }
 

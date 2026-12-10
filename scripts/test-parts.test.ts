@@ -186,21 +186,20 @@ describe("test parts", () => {
   });
 
   it("counts a file as safe beside campaigns only with a peak under half its limit", () => {
-    const limited = Object.keys(durations.limits);
-    const unmeasured = limited.find((file) => durations.peaks.coverage[file] === undefined);
-    const measured = limited.find(
-      (file) => (durations.peaks.coverage[file] ?? Infinity) * 2 < (durations.limits[file] ?? 0),
-    );
-    expect(unmeasured, "a file with a limit but no measured peak").toBeDefined();
-    expect(measured, "a file measured well under its limit").toBeDefined();
-    expect(safeBesideCampaigns(unmeasured ?? "", true)).toBe(false);
-    expect(safeBesideCampaigns("no/such/file.test.ts", true)).toBe(false);
-    expect(safeBesideCampaigns(measured ?? "", true)).toBe(true);
-    // A peak of exactly half the limit is not under it.
-    const peaks = Object.entries(durations.peaks.coverage);
-    const over = peaks.find(([file, peak]) => peak * 2 >= (durations.limits[file] ?? 0));
-    expect(over).toBeDefined();
-    expect(safeBesideCampaigns(over?.[0] ?? "", true)).toBe(false);
+    const from = {
+      peaks: {
+        coverage: { "under.ts": 29_999, "half.ts": 30_000, "nolimit.ts": 1 },
+        plain: { "under.ts": 30_000 },
+      },
+      limits: { "under.ts": 60_000, "half.ts": 60_000, "nopeak.ts": 60_000 },
+    };
+    expect(safeBesideCampaigns("under.ts", true, from)).toBe(true);
+    expect(safeBesideCampaigns("half.ts", true, from)).toBe(false);
+    expect(safeBesideCampaigns("nopeak.ts", true, from)).toBe(false);
+    expect(safeBesideCampaigns("nolimit.ts", true, from)).toBe(false);
+    expect(safeBesideCampaigns("absent.ts", true, from)).toBe(false);
+    // Each profile is judged by its own peak.
+    expect(safeBesideCampaigns("under.ts", false, from)).toBe(false);
   });
 
   it("keeps the slowest current sample as a file's peak, whatever came after it", () => {

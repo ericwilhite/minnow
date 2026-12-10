@@ -178,7 +178,12 @@ if (peaks.size > 0) {
   } & Record<string, Profile>;
   for (const vitest of vitestRuns)
     for (const [profile, measured] of vitest) table[profile] = settle(table[profile], measured);
-  table.peaks = Object.fromEntries([...peaks].map(([profile, peak]) => [profile, sorted(peak)]));
+  // Both profiles every time: one this refresh did not measure has no peaks, so nothing in it
+  // counts as safe beside a campaign until a refresh measures it.
+  table.peaks = {
+    coverage: sorted(peaks.get("coverage") ?? {}),
+    plain: sorted(peaks.get("plain") ?? {}),
+  };
   console.log("collecting each file's per-test limits (a few minutes)");
   table.limits = await collectLimits();
   writeFileSync(vitestTable, `${JSON.stringify(table, null, 2)}\n`);
