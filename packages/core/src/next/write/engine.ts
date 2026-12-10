@@ -115,6 +115,9 @@ export type EngineInput = OpenWritePathInput & {
     readonly beforeFundPins?: (kind: PublicationKind) => void;
     /** The garbage floor of the idle publish (ruling R10; default `IDLE_GARBAGE_BYTES`). */
     readonly idleGarbageBytes?: number;
+    /** The idle fold's row and byte floors (F8; defaults `FOLD_ROWS`, `FOLD_BYTES`). */
+    readonly foldRows?: number;
+    readonly foldBytes?: number;
     /**
      * Tests: called at each step of a staging publication, for part `part` (the memtable's index
      * among those it stages in its table; −1 for the directory); a throw fails there.
@@ -311,7 +314,7 @@ import {
   type MergePlan,
   type MergePolicy,
 } from "./merge.js";
-import { taskClock, yieldTask } from "../task.js";
+import { beginTask, taskClock, yieldTask } from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
@@ -355,6 +358,21 @@ export const LOG_RECYCLE_BYTES = 8 * 1024 * 1024;
  * reusable.
  */
 export const IDLE_GARBAGE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The idle fold (F8): once the database is idle after a write, or after recovery, a table's live
+ * memtable with at least this many committed rows, or `FOLD_BYTES` of them, is flushed into a
+ * stored group, so reads stop copying and sizing resident rows. Below both, rows stay resident
+ * until the memtable bound or memory pressure flushes them: groups are never compacted, so a
+ * trickle of small idle-separated writes would otherwise leave one tiny group per write. Groups
+ * the fold writes are as small as this (against `MEMTABLE_ROWS`, 65,536, otherwise): at most 64×
+ * the groups for a table written in idle-separated bursts.
+ */
+export const FOLD_ROWS = 1024;
+/** The idle fold's byte floor: a wide memtable folds before `FOLD_ROWS` (see `FOLD_ROWS`). */
+export const FOLD_BYTES = 4 * 1024 * 1024;
+/** How long live readers may postpone a due idle fold before it runs beside them (ms). */
+export const FOLD_READER_WAIT_MS = 250;
 
 /** The write path's working memory admitted at open (scan buffer, key batches, metadata). */
 const MINIMUM_BYTES = RECOVERY_SCAN_BYTES + 4 * 1024 * 1024;
@@ -911,6 +929,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** The running log recycle, if any. */
   #recycling: Promise<void> | null = null;
   readonly #idleGarbageBytes: number;
+  readonly #foldRows: number;
+  readonly #foldBytes: number;
   readonly #extentDeltas: ExtentDeltaSink | null;
   /** Ruling R25: the committed extent list every root this write path publishes carries. */
   readonly #lists: ExtentListKeeper;
@@ -930,6 +950,10 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #idleTimer: ReturnType<typeof setTimeout> | null = null;
   /** An idle publication the timer started and that has not finished. */
   #idleRun: Promise<void> | null = null;
+  /** The armed idle-fold check (F8), if any. */
+  #foldTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When live readers first postponed a due idle fold (null: none is postponed). */
+  #foldWaitingSince: number | null = null;
   /** `performance.now()` of the last commit (idleness for R10). */
   #lastCommitAt = 0;
   /** True while maintenance (a log recycle) holds the writer slot. */
@@ -1027,6 +1051,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     rowlessRuns: 0,
     /** No-change roots published on an idle database to free waiting space (R10). */
     idlePublishes: 0,
+    /** Live memtables the idle fold froze for a flush (F8). */
+    idleFolds: 0,
     mergeMs: 0,
     mergesByLevel: [] as number[],
   };
@@ -1138,6 +1164,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#rootSelectionBoundary = input.tuning?.rootSelectionBoundary ?? null;
     this.#logRecycleBytes = input.tuning?.logRecycleBytes ?? LOG_RECYCLE_BYTES;
     this.#idleGarbageBytes = input.tuning?.idleGarbageBytes ?? IDLE_GARBAGE_BYTES;
+    this.#foldRows = input.tuning?.foldRows ?? FOLD_ROWS;
+    this.#foldBytes = input.tuning?.foldBytes ?? FOLD_BYTES;
     this.#extentDeltas = input.extentDeltas ?? null;
     this.#afterDeltaPrepared = input.tuning?.afterDeltaPrepared ?? null;
     this.#publicationSwitch = input.tuning?.publicationSwitch ?? null;
@@ -6239,6 +6267,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#changes?.install(tx, lsn);
     this.#afterAppend();
     this.#lastCommitAt = performance.now();
+    this.#armIdleFold();
     const receipt = new Receipt(lsn, this.#appender);
     if (request !== null) {
       const record = () => {
@@ -6362,6 +6391,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#scheduleFlush();
     this.#scheduleMerge();
     if (this.#appender.end >= this.#logRecycleBytes) this.#maybeRecycle();
+    // Rows recovery replayed fold once the database is idle (F8). Armed here, not in the open:
+    // an owner that defers this call keeps startup free of it.
+    this.#armIdleFold();
   }
 
   /** In-flight state; completed counters alone do not identify startup work. */
@@ -6460,6 +6492,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     ownedOrNone(this.#signal)?.removeEventListener("abort", this.#abortCommit);
     if (this.#idleTimer !== null) clearTimeout(this.#idleTimer);
     this.#idleTimer = null;
+    if (this.#foldTimer !== null) clearTimeout(this.#foldTimer);
+    this.#foldTimer = null;
     // A sliced admission calculation retains its input state until cancellation settles.
     await Promise.allSettled(this.#minimumRuns);
     // Staging owns memtables until its writer has settled. Rollback may release them.
@@ -6751,13 +6785,19 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * memtable pressure does (`#relieve`). Only with no transaction on the write slot, so every
    * frozen row is committed. Deferred out of the governor's drain: republishing the state
    * charges its pin, which may need the metadata grant to grow.
+   *
+   * `fold` is the idle fold (F8, `#idleFold`): only memtables past the fold floors
+   * (`#foldable`), and no no-change publication. Reclaim and the fold share this one run, so a
+   * reclaim request during a fold joins it instead of freezing beside it.
    */
-  #spillIdleMemtables(): boolean {
+  #spillIdleMemtables(fold = false): boolean {
     if (this.#spilling) return true;
     if (this.#closed || this.failure !== null || this.#holder !== null) return false;
+    const chosen = (state: TableState): Memtable | null =>
+      fold ? this.#foldable(state) : this.#liveContent(state);
     if (
-      ![...this.#tables.values()].some((state) => this.#liveContent(state) !== null) &&
-      !this.#unpublishedIdleState()
+      ![...this.#tables.values()].some((state) => chosen(state) !== null) &&
+      (fold || !this.#unpublishedIdleState())
     )
       return false;
     this.#spilling = true;
@@ -6768,8 +6808,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
           if (this.#holder !== null) return false;
           let frozen = false;
           for (const state of this.#tables.values()) {
-            const memtable = this.#liveContent(state);
+            const memtable = chosen(state);
             if (memtable === null) continue;
+            if (fold) this.maintenance.idleFolds += 1;
             memtable.state = "frozen";
             state.view = { ...state.view };
             frozen = true;
@@ -6788,6 +6829,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         // records): one root with no table changes, once per logged change, so repeated reclaim
         // requests never publish in a loop.
         if (
+          !fold &&
           !this.#closed &&
           this.failure === null &&
           this.#holder === null &&
@@ -6810,8 +6852,21 @@ export class WritePathImpl implements WritePath, EngineHooks {
       .finally(() => {
         this.#spilling = false;
         this.#reclaimable();
+        // Rows committed during the run may qualify for a fold of their own.
+        this.#armIdleFold();
       });
     return true;
+  }
+
+  /** The table's live memtable when the idle fold takes it: committed rows past either floor. */
+  #foldable(state: TableState): Memtable | null {
+    if (this.#catalog.table(state.tableId) === undefined) return null;
+    const memtable = this.#liveContent(state);
+    return memtable !== null &&
+      memtable.rowCount > 0 &&
+      (memtable.rowCount >= this.#foldRows || memtable.bytes >= this.#foldBytes)
+      ? memtable
+      : null;
   }
 
   /** The next table flush that can run now (null when none), or a wait for durability. */
@@ -8236,6 +8291,74 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#idleRun = run;
     }, IDLE_FLUSH_MS);
     (this.#idleTimer as { unref?: () => void }).unref?.();
+  }
+
+  /**
+   * Arms one idle-fold check `IDLE_FLUSH_MS` from now while some table's live memtable is past
+   * the fold floors (F8, `FOLD_ROWS`); called after a commit, after recovery
+   * (`startInitialMaintenance`), and when a spill ends. Nothing is armed otherwise, so an idle
+   * database with nothing to fold has no timer, as for R10.
+   */
+  #armIdleFold(): void {
+    if (
+      this.#foldTimer !== null ||
+      this.#closed ||
+      this.failure !== null ||
+      this.#recovering ||
+      !this.#initialMaintenanceStarted ||
+      !this.#hasFoldable()
+    )
+      return;
+    this.#foldTimer = setTimeout(() => {
+      this.#foldTimer = null;
+      beginTask();
+      this.#idleFold();
+    }, IDLE_FLUSH_MS);
+    (this.#foldTimer as { unref?: () => void }).unref?.();
+  }
+
+  #hasFoldable(): boolean {
+    for (const state of this.#tables.values()) if (this.#foldable(state) !== null) return true;
+    return false;
+  }
+
+  /**
+   * The idle fold (F8): on an idle database, freezes every live memtable past the fold floors and
+   * flushes it into a stored group, through the idle spill. The flush is the ordinary one: its
+   * groups and runs are written first and one root publishes them, so a crash anywhere before
+   * that root recovers the rows from the log, and after it from the groups. It never takes the
+   * writer slot (a writer meanwhile commits into a new live memtable), slices its work on the
+   * task clock, and stops at close.
+   *
+   * It waits, re-arming, while anything else runs or is due (`#idle`) and within the interval of
+   * a commit. While a reader is live it waits too, up to `FOLD_READER_WAIT_MS`: a fold competes
+   * with foreground queries for the worker, so it prefers the gaps between them. No reader
+   * depends on it: a pinned state keeps its memtables, so a reader's rows never change.
+   */
+  #idleFold(): void {
+    if (this.#closed || this.failure !== null || this.#recovering || !this.#hasFoldable()) {
+      this.#foldWaitingSince = null;
+      return;
+    }
+    const now = performance.now();
+    if (this.#spilling || !this.#idle() || now - this.#lastCommitAt < IDLE_FLUSH_MS) {
+      // Only readers of an otherwise idle database count toward the wait.
+      this.#foldWaitingSince = null;
+      this.#armIdleFold();
+      return;
+    }
+    if (this.shared.readers.count > 0) {
+      // Readers postpone the fold at most `FOLD_READER_WAIT_MS`: back-to-back queries would
+      // otherwise starve it, and they are the reads it makes cheaper. It then runs beside them,
+      // a slice at a time.
+      this.#foldWaitingSince ??= now;
+      if (now - this.#foldWaitingSince < FOLD_READER_WAIT_MS) {
+        this.#armIdleFold();
+        return;
+      }
+    }
+    this.#foldWaitingSince = null;
+    this.#spillIdleMemtables(true);
   }
 
   /** Whether nothing runs or is due: no writer, maintenance, flush, merge or unflushed commit. */

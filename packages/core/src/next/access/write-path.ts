@@ -133,6 +133,19 @@ import type { ChangeFeed } from "./changes.js";
  * becomes reusable. The space never publishes on its own. Then it is quiet again: no timers until
  * the next commit (zero wakeups when idle).
  *
+ * ## Idle fold (F8)
+ * Committed rows below the memtable bound would otherwise stay resident until that bound or memory
+ * pressure flushes them, and every read copies and sizes them. Once the database is idle in the
+ * same sense, after a commit or after recovery replays the log, each table's live memtable with at
+ * least 1,024 rows or 4 MiB is frozen and flushed into a stored group, by the ordinary flush: its
+ * groups and runs are written, then one root publishes them, so a crash before that root recovers
+ * the rows from the log and one after it from the groups. Smaller memtables stay resident: groups
+ * are never compacted, and the floor bounds a table written in idle-separated bursts to 64× the
+ * groups. The fold never takes the writer slot, yields on the task clock like any maintenance,
+ * prefers the gaps between readers (a live reader postpones it up to 250 ms; no reader depends on
+ * it, since a pinned state keeps its memtables), and stops at close. A timer is armed only while
+ * a memtable qualifies.
+ *
  * ## Memory (rulings R5, R16.3)
  * Copied input is borrowed only for the synchronous column append. Source scratch must release
  * that reference on success and failure; charged chunks and their retained views own copies,
