@@ -283,6 +283,51 @@ test("F10 a healthy owner running a long query keeps answering well inside 12 s"
   record("F10-busy-owner", { results });
 });
 
+// ADV-D1-1 (adversarial review of #173): a backtracking LIKE must not silence a healthy owner.
+// It fails until the LIKE kernel yields between rows; #173 merges after that fix.
+test("F11 a healthy owner running a slow LIKE keeps answering well inside 12 s", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(240_000);
+  const name = dbName("like");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await b.evaluate(async (url) => {
+    const run = (await import(url)) as { recordPortMessages(): void };
+    run.recordPortMessages();
+  }, RUN);
+  await call(b, "open", name, { store, broker: true });
+  expect(
+    await call(a, "execute", "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT)"),
+  ).toMatchObject({ ok: true });
+  // 20 KB rows against a 10 KB pattern that never matches: the backtracking LIKE costs about 1 s
+  // a row before the fix, all in one batch.
+  expect(
+    await call(
+      a,
+      "execute",
+      "INSERT INTO docs SELECT i, $1 || i::text FROM generate_series(1, 256) AS g(i)",
+      ["a".repeat(20_000)],
+    ),
+  ).toMatchObject({ ok: true });
+  const like = (rows: number) =>
+    `SELECT count(*) AS c FROM docs WHERE id <= ${String(rows)} AND body LIKE '%${"a".repeat(10_000)}z'`;
+  // Calibrate so the statement outlasts item 3's 12 s bound at the measured speed.
+  const cal = await call(b, "query", like(8));
+  const rows = Math.min(256, Math.max(16, Math.ceil((8 * 18_000) / Math.max(cal.ms, 1))));
+  await call(a, "startProbes", 200);
+  const statement = await call(b, "silenceDuring", like(rows));
+  const probes = await call(a, "stopProbes", 3_000);
+  record("F11-slow-like", { calMs: cal.ms, rows, statement, probes: probes.length });
+  expect(statement.ok, JSON.stringify(statement)).toBe(true);
+  expect(statement.rows).toEqual([{ c: 0 }]);
+  expect(statement.maxGapMs).toBeLessThan(3_000);
+  const failed = probes.filter((probe) => !probe.ok);
+  expect(failed, JSON.stringify(failed.slice(0, 3))).toEqual([]);
+  for (const probe of probes) expect((probe.end ?? Infinity) - probe.start).toBeLessThan(3_000);
+});
+
 test("F8 a closed owner's next open in the same page (OPFS_OWNER_OPEN_UNREACHABLE shape)", async ({
   page,
 }) => {
