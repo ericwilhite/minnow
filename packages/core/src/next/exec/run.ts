@@ -1,6 +1,7 @@
 import { ownedController, ownedOrNone } from "../signals.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
+import { largestInputRow } from "./input-relation.js";
 import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
 import { sourceValueBytes } from "./input-size-plan.js";
 import type { Operator } from "./pipeline.js";
@@ -910,7 +911,7 @@ export class QueryRuntime {
       const canBorrow =
         (entry.loanSlots ?? 0) > 0 ||
         this.#stepOwners.has(entry.rel.id) ||
-        ["sort", "aggregate", "join", "window", "setOp", "modify"].includes(entry.rel.op);
+        ["sort", "aggregate", "join", "window", "setOp", "modify", "input"].includes(entry.rel.op);
       if (!canBorrow) continue;
       const progress = this.#operatorStepBytes(entry.rel, inputs, largestInput, slots);
       const lanes = Array.from({ length: entry.loanSlots ?? 0 }, (_, slot) =>
@@ -1015,13 +1016,19 @@ export class QueryRuntime {
     idleCredit?: Grant,
   ): MaybePromise<void> {
     this.#parameterSlotBytes = binding.slotBytes;
+    // A batch write's rows stream through its input relation; its largest row needs a step as
+    // a parameter of that size does (exec/input-relation.ts).
+    const largestSlot =
+      this.request.input === undefined
+        ? binding.largestSlot
+        : Math.max(binding.largestSlot, largestInputRow(this.request.input));
     const atomic = this.#atomicResult !== null;
     const progress = (rel: OperatorIdentity) =>
       atomic
         ? this.#operatorStepBytes(
             rel,
             binding.logicalBytes ?? binding.bytes,
-            binding.largestSlot,
+            largestSlot,
             binding.slotBytes,
           )
         : 0;
@@ -1039,7 +1046,8 @@ export class QueryRuntime {
       rel.op === "join" ||
       rel.op === "window" ||
       rel.op === "setOp" ||
-      rel.op === "modify";
+      rel.op === "modify" ||
+      rel.op === "input";
     this.#operatorProgress = new Map(
       entries.filter(({ rel }) => canBorrow(rel)).map(({ rel }) => [rel.id, progress(rel)]),
     );
@@ -1047,7 +1055,7 @@ export class QueryRuntime {
       atomic && (entries.length > 0 || this.plan.root.op === "modify")
         ? this.#resultLanes(
             binding.logicalBytes ?? binding.bytes,
-            binding.largestSlot,
+            largestSlot,
             binding.slotBytes ?? [],
           )
         : { window: 0, progress: 0 };
@@ -1078,14 +1086,7 @@ export class QueryRuntime {
       const lanes = entries
         .filter((e) => e.rel.id === entry.rel.id && e.loanSlot !== undefined)
         .map((e) =>
-          this.#laneBytes(
-            e.rel,
-            e.loanSlot,
-            baseline,
-            binding.slotBytes,
-            binding.largestSlot,
-            e.minimum,
-          ),
+          this.#laneBytes(e.rel, e.loanSlot, baseline, binding.slotBytes, largestSlot, e.minimum),
         );
       const peak = aggregateSharedBytes(
         recipe.layout,
@@ -1108,7 +1109,7 @@ export class QueryRuntime {
               entry.loanSlot,
               this.#operatorProgress.get(entry.rel.id) ?? 0,
               binding.slotBytes,
-              binding.largestSlot,
+              largestSlot,
               entry.minimum,
             )
           : 0;
@@ -1124,7 +1125,7 @@ export class QueryRuntime {
       this.#resultProgressOverride === null
         ? Math.max(
             0,
-            this.#fallbackResultStep(binding.logicalBytes ?? binding.bytes, binding.largestSlot) -
+            this.#fallbackResultStep(binding.logicalBytes ?? binding.bytes, largestSlot) -
               window -
               resultProgress,
           )
