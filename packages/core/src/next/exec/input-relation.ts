@@ -235,7 +235,6 @@ function plainValue(type: PhysicalType, value: ParameterValue): boolean {
 export function inputRefusal(
   input: InputRows,
   types: readonly PhysicalType[],
-  unsupported: ReadonlyArray<Error | null>,
   names: readonly string[],
   charge: ByteCharge,
   start = 0,
@@ -250,15 +249,6 @@ export function inputRefusal(
           type = types[c];
         if (column === undefined || type === undefined) continue;
         const value = valueAt(column, r) ?? null;
-        // The binder takes a string into a text or enum slot as it is, any other value through
-        // its type's conversion, which refuses a type it cannot bind (exec/parameters.ts).
-        const refusedType = unsupported[c];
-        if (
-          refusedType !== null &&
-          refusedType !== undefined &&
-          !((type.kind === "text" || type.kind === "enum") && typeof value === "string")
-        )
-          throw refusedType;
         if (value === null || plainValue(type, value)) continue;
         const scratchCharge = scratch(charge);
         try {
@@ -477,9 +467,10 @@ export function sizeInput(
           if (bytes + length > capacity)
             throw new MemoryAdmissionError("parameters", bytes + length, capacity);
           size = valueSize(type, value, probe);
+          // A null slot carries nothing, whatever bytes a raw client put between its offsets.
           if (payload[c] === true)
             build +=
-              column.kind === "utf8"
+              column.kind === "utf8" && value !== null
                 ? (column.offsets[r + 1] ?? 0) - (column.offsets[r] ?? 0)
                 : payloadBytes(value);
         }
@@ -560,16 +551,9 @@ export function inputRecipe(
   stops: ReadonlyArray<() => boolean>,
 ) => MaybePromise<void> {
   const types = rel.output.map((column) => column.type);
-  // A column whose type a parameter cannot take refuses where the binder would: at its first
-  // value the binder converts (`inputRefusal`), after every value before it in row order.
-  const unsupported = types.map((type): Error | null => {
-    try {
-      checkParameterType(type);
-      return null;
-    } catch (error) {
-      return error as Error;
-    }
-  });
+  // A column whose type no parameter can take (VARCHAR(n), CHAR(n), TIME, JSON, …) refuses the
+  // batch as preparing the parameterized INSERT refuses (exec/create.ts), before any value.
+  for (const type of types) checkParameterType(type);
   // One small batch's fixed lanes, offsets and validity words, so a wide table needs no more than
   // a parameterized INSERT of one row does. A larger batch grows the grant, a refused one is
   // halved, and a row that still does not fit takes a progress loan, which the execution funds
@@ -595,7 +579,6 @@ export function inputRecipe(
         const source = new InputSource(
           input,
           types,
-          unsupported,
           rel.output.map((column) => column.name),
           grant,
           workspace,
@@ -634,8 +617,6 @@ class InputSource implements BatchSource {
   constructor(
     readonly input: InputRows,
     readonly types: readonly PhysicalType[],
-    /** Per column, the binder's refusal of its type, or null (`inputRefusal`). */
-    readonly unsupported: ReadonlyArray<Error | null>,
     readonly names: readonly string[],
     readonly grant: Grant,
     /** The execution's room for one input row's parameters: each value converts in it. */
