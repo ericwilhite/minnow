@@ -17,6 +17,7 @@ import {
   TIMESTAMP_END,
   TIMESTAMP_NEG_INFINITY,
   TIMESTAMP_POS_INFINITY,
+  DatetimeSyntaxError,
   parseDate,
   parseTimestamp,
   timestampFromDate,
@@ -536,7 +537,8 @@ function timestamp(value: string | Date, zoned: boolean): bigint {
       /^([+-]?\d{1,6})-(\d{2})-(\d{2})(?:[T ](\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?))?(Z|[+-]\d{2}(?::?\d{2})?)?(?:\s+(BC))?$/iu.exec(
         source,
       );
-    if (match === null) throw new RangeError("timestamp text expected");
+    if (match === null)
+      throw new DatetimeSyntaxError(zoned ? "timestamp with time zone" : "timestamp", value);
     const year = match[6] === undefined ? Number(match[1]) : 1 - Number(match[1]);
     const isoYear =
       year >= 0 && year <= 9999
@@ -836,6 +838,8 @@ function materialize(
     }
   } catch (error) {
     if (error instanceof ParameterBindError) throw error;
+    if (error instanceof DatetimeSyntaxError)
+      throw new ParameterBindError(error.message, slot, "22007");
     // A refusal that has PostgreSQL's code keeps it (a typmod cast's 22003 "numeric field
     // overflow"); the rest are values outside the accepted forms (22023).
     const state =

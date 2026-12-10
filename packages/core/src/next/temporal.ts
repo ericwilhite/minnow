@@ -85,12 +85,20 @@ export function formatDate(days: number): string {
   return `${pad(bc ? 1 - year : year, 4)}-${pad(month, 2)}-${pad(day, 2)}${bc ? " BC" : ""}`;
 }
 
+/** Malformed datetime text, distinct from fields or values outside their valid range. */
+export class DatetimeSyntaxError extends RangeError {
+  constructor(type: "date" | "timestamp" | "timestamp with time zone", text: string) {
+    // PostgreSQL quotes the UTF-8 it received. Unicode mode matches lone surrogates only.
+    super(`invalid input syntax for type ${type}: "${text.replace(/\p{Surrogate}/gu, "\uFFFD")}"`);
+  }
+}
+
 /** Parse canonical PostgreSQL DATE text, including BC and infinities; reject invalid dates. */
 export function parseDate(value: string): number {
   if (/^\s*\+?infinity\s*$/iu.test(value)) return DATE_POS_INFINITY;
   if (/^\s*-infinity\s*$/iu.test(value)) return DATE_NEG_INFINITY;
   const m = /^(\d+)-(\d{2})-(\d{2})(?:\s+(BC))?$/iu.exec(value.trim());
-  if (m === null) throw new RangeError("date text expected");
+  if (m === null) throw new DatetimeSyntaxError("date", value);
   const y = Number(m[1]);
   const year = m[4] === undefined ? y : 1 - y;
   const month = Number(m[2]),
