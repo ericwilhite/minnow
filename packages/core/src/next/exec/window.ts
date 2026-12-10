@@ -128,7 +128,8 @@ export interface WindowSpec {
  * Partitions up to this many rows are evaluated resident while the grant holds them (one it
  * refuses streams anyway); larger ones always stream.
  */
-export const STREAM_ROWS = 1 << 22;
+export const STREAM_ROWS = 2 ** 22;
+if (STREAM_ROWS >= 2 ** 31) throw new RangeError("Resident window row indices must fit int32");
 
 export interface WindowProfile {
   /** A proven sole ranking bound avoids full window payload/evaluation. */
@@ -215,6 +216,9 @@ function integral(type: PhysicalType): boolean {
 
 /** Refuses what the evaluator does not support (lowering produced it; see the module comment). */
 export function validateWindowSpec(spec: WindowSpec): void {
+  const rows = spec.streamRows;
+  if (rows !== undefined && (!Number.isInteger(rows) || rows < 0 || rows > STREAM_ROWS))
+    throw new RangeError(`Window streamRows must be between 0 and ${String(STREAM_ROWS)}`);
   for (const call of spec.functions) {
     const known = RANKING.has(call.fn) || VALUE.has(call.fn) || AGGREGATE.has(call.fn);
     if (!known) throw new TypeError(`Window function ${call.fn} is not supported`);
@@ -725,7 +729,9 @@ export class WindowOperator implements Operator {
       this.#aborting = (async () => {
         await Promise.allSettled([work, this.#inputWork]);
         this.#dropOrdinals();
-        this.#grouped?.close();
+        // The evaluator may still borrow the grouped break buffer: close its owner only once
+        // the evaluator has settled, as the non-checkpointable path does.
+        const grouped = this.#grouped;
         this.#grouped = null;
         this.#sort.abort(reason);
         const errors: unknown[] = [];
@@ -734,7 +740,7 @@ export class WindowOperator implements Operator {
         } catch (error) {
           errors.push(error);
         }
-        this.#evaluator.abort(reason);
+        this.#evaluator.abort(reason, grouped === null ? undefined : () => grouped.close());
         try {
           await this.#evaluator.closed;
         } catch (error) {
@@ -1110,13 +1116,10 @@ class Evaluator implements Operator {
       }
       for (let at = s; at < e; at += BATCH_ROWS) {
         const count = Math.min(BATCH_ROWS, e - at);
-        for (let i = 0; i < count; i++) {
-          const j = at + i;
-          this.#flag(this.#rows + i, j === s ? 1 : (breaks[j] ?? 1));
-        }
         yield* this.#gatherFrom(rows.store, ids, at, count);
       }
-      yield* this.#flushPartition();
+      // The grouped sort owns these bytes until this job (including emission) settles.
+      yield* this.#flushPartition(breaks.subarray(s, e));
       this.#partitionValue = null;
     }
     return true;
@@ -1494,7 +1497,7 @@ class Evaluator implements Operator {
   // --- a partition ------------------------------------------------------------------------
 
   /** Computes and emits the current partition, then empties it. */
-  *#flushPartition(): SlicedJob<void> {
+  *#flushPartition(groupedBreaks?: Uint8Array): SlicedJob<void> {
     const n = this.#rows;
     if (n === 0) return;
     if (this.context.stopped?.()) {
@@ -1520,7 +1523,7 @@ class Evaluator implements Operator {
       yield* this.#reset();
       return;
     }
-    fillPeers(scratch.peers, this.#newGroup?.value ?? new Uint8Array(0), n);
+    fillPeers(scratch.peers, groupedBreaks ?? this.#newGroup?.value ?? new Uint8Array(0), n);
     // Exact arguments and potentially unsafe sums keep charged bigint arrays before they exist.
     const bytes = yield* this.#bigReservation(n);
     if (bytes > 0) {
@@ -2111,8 +2114,13 @@ class Evaluator implements Operator {
       columns.push(this.#resultVector(call, output, scratch, f, at, count));
     }
     this.profile.rowsOut += count;
-    if (this.downstream.push({ length: count, columns, selection: null }) === "blocked")
-      yield this.downstream.ready();
+    try {
+      if (this.downstream.push({ length: count, columns, selection: null }) === "blocked")
+        yield this.downstream.ready();
+    } finally {
+      // Resident NUMERIC reserves one batch of output space, reused by the next push.
+      this.#decimalResults?.releaseBuffers();
+    }
   }
 
   /** A numeric function's results for rows `at … at + count` as a vector of its type. */
@@ -2124,8 +2132,10 @@ class Evaluator implements Operator {
     at: number,
     count: number,
   ): FlatVector {
-    const decimal = this.#decimalResults?.value?.[f];
-    if (decimal !== undefined) return decimalWindowVector(call.type, decimal, count, at);
+    const owner = this.#decimalResults;
+    const decimal = owner?.value?.[f];
+    if (owner !== null && decimal !== undefined)
+      return decimalWindowVector(owner, call.type, decimal, count, at);
     return this.#vectorOf(
       call,
       output,

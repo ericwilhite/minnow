@@ -393,8 +393,9 @@ export class DecimalFrame {
   }
 }
 
-/** The vector owns the results through downstream backpressure. Use the smallest exact tier. */
+/** Register a result vector's buffers through downstream backpressure. Use the smallest exact tier. */
 export function decimalWindowVector(
+  owner: Pick<WindowOwner<object>, "own" | "ownArray">,
   type: PhysicalType,
   values: ReadonlyArray<DecimalResult | null>,
   length: number,
@@ -423,8 +424,12 @@ export function decimalWindowVector(
         : tier === 2
           ? { repr: "int128" as const, limbs: new Uint32Array(4 * length) }
           : { repr: "wide" as const, values: big };
-  if (coefficients.repr === "int128")
+  owner.own(validity, scales, specials);
+  if (coefficients.repr === "int128") {
     for (let i = 0; i < length; i++) setInt128(coefficients.limbs, i, big[i] ?? 0n);
+    owner.own(coefficients.limbs);
+  } else if (coefficients.repr === "wide") owner.ownArray(coefficients.values);
+  else owner.own(coefficients.values);
   return {
     type,
     form: "flat",

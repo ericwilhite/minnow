@@ -33,8 +33,11 @@ import { drive, type Operator } from "./pipeline.js";
 import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound, Peers } from "./window-frames.js";
 import { WindowOwner } from "./window-owner.js";
+import { GroupedRows } from "./window-sort.js";
 import { streamable } from "./window-stream.js";
 import {
+  STREAM_ROWS,
+  validateWindowSpec,
   WindowOperator,
   windowMinimumBytes,
   type WindowFunctionSpec,
@@ -1151,6 +1154,55 @@ describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 
   });
 });
 
+describe("window: wide NUMERIC results end with their borrow", () => {
+  // 128 values of 10^37 sum past int128, so the running SUM emits wide bigint coefficients. A
+  // downstream operator that keeps the vector must not keep them past the window's close.
+  for (const streamed of [false, true])
+    it(`${streamed ? "streamed" : "resident"} output`, async () => {
+      const governor = new Governor(64 << 20);
+      const spec: WindowSpec = {
+        types: [INT, ANYNUM],
+        partitionBy: [],
+        orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+        functions: [{ fn: "sum", arg: 1, frame: null, type: ANYNUM }],
+        ...(streamed ? { streamRows: 1 } : {}),
+      };
+      const grant = await governor.admit({
+        label: "wide numeric output",
+        minimumBytes: windowMinimumBytes(spec.types),
+        spillable: true,
+      });
+      const kept: bigint[][] = [];
+      const sink: Operator = {
+        push: (batch) => {
+          const result = batch.columns.at(-1);
+          if (
+            result?.form === "flat" &&
+            result.data.layout === "decimal" &&
+            result.data.coefficients.repr === "wide"
+          )
+            kept.push(result.data.coefficients.values);
+          return "ready";
+        },
+        ready: () => Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const window = new WindowOperator(
+        spec,
+        { grant, spill: new MemorySpillService(), queryId: 1 },
+        sink,
+      );
+      const rows = Array.from({ length: 128 }, (_, i) => [i, 10n ** 37n]);
+      await drive(new ArraySource(batchesOf(spec.types, rows)), window);
+      await window.closed;
+      expect(window.profile.streamedPartitions > 0).toBe(streamed);
+      expect(kept.length, "wide coefficients were emitted").toBeGreaterThan(0);
+      expect(kept.map((values) => values.length)).toEqual(kept.map(() => 0));
+      expect(governor.usedBytes).toBe(0);
+    });
+});
+
 describe("window: streamed partitions against the oracle", () => {
   // `streamRows` 64: nearly every partition streams (window-stream.ts), through its frames.
   for (const seed of SEEDS)
@@ -1252,6 +1304,12 @@ describe("window: R23 slices and the abort signal", () => {
     ],
     ...(streamRows === undefined ? {} : { streamRows }),
   });
+  it("rejects a resident threshold beyond the row cap", () => {
+    expect(() => validateWindowSpec(spec(STREAM_ROWS))).not.toThrow();
+    for (const threshold of [STREAM_ROWS + 1, Number.NaN])
+      expect(() => validateWindowSpec(spec(threshold))).toThrow(/Window streamRows/u);
+  });
+
   async function operator(s: WindowSpec, sink: Operator, signal?: AbortSignal) {
     const minimum = windowMinimumBytes(s.types, s.functions.length);
     const governor = new Governor(512 << 20);
@@ -1359,8 +1417,15 @@ describe("window: R23 slices and the abort signal", () => {
     expect(governor.usedBytes).toBe(0);
   });
 
-  for (const mode of ["resident output", "streamed output", "spill read"] as const)
-    it(`abort waits for the borrower (${mode})`, async () => {
+  it.each(
+    (["resident output", "streamed output", "spill read"] as const).flatMap((mode) =>
+      seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]).flatMap((seed) =>
+        [false, true].map((checkpointable) => [mode, seed, checkpointable] as const),
+      ),
+    ),
+  )(
+    "abort waits for the borrower (%s, seed %i, checkpointable %s)",
+    async (mode, seed, checkpointable) => {
       let entered!: () => void;
       let release!: () => void;
       const borrowed = new Promise<void>((resolve) => {
@@ -1372,9 +1437,25 @@ describe("window: R23 slices and the abort signal", () => {
       const streamed = mode !== "resident output";
       const reading = mode === "spill read";
       let pushes = 0;
+      const buffers: ArrayBufferLike[] = [];
       const sink: Operator = {
-        push: () => {
+        push: (batch) => {
           pushes++;
+          const result = batch.columns.at(-1);
+          if (
+            result?.form === "flat" &&
+            result.data.layout === "decimal" &&
+            result.data.coefficients.repr === "safe" &&
+            result.validity !== null &&
+            result.data.scales !== null &&
+            result.data.specials !== null
+          )
+            buffers.push(
+              result.validity.buffer,
+              result.data.scales.buffer,
+              result.data.specials.buffer,
+              result.data.coefficients.values.buffer,
+            );
           entered();
           return "blocked";
         },
@@ -1382,8 +1463,19 @@ describe("window: R23 slices and the abort signal", () => {
         finish: () => undefined,
         abort: () => undefined,
       };
+      const base = spec(streamed ? 1 : undefined);
+      const borrowedSpec: WindowSpec = reading
+        ? base
+        : {
+            ...base,
+            types: [...base.types, ANYNUM],
+            functions: [
+              ...base.functions,
+              { fn: "sum", arg: base.types.length, frame: null, type: ANYNUM },
+            ],
+          };
       const { op, grant, governor, spill } = await operator(
-        { ...spec(streamed ? 1 : undefined), sortPath: "grouped" },
+        { ...borrowedSpec, sortPath: "grouped", checkpointable },
         sink,
       );
       if (reading) {
@@ -1399,7 +1491,24 @@ describe("window: R23 slices and the abort signal", () => {
           return file;
         };
       }
-      await pushAll(op, generateRows(mulberry32(5), 6000, 1));
+      const rows = generateRows(mulberry32(seed), 6000, 1);
+      for (const batch of batchesOf(
+        borrowedSpec.types,
+        reading ? rows : rows.map((row) => [...row, 37]),
+      ))
+        if (op.push(batch) === "blocked") await op.ready();
+      // Observe the actual flag allocation from the grouped sort's owner, not a copy.
+      let flags: ArrayBufferLike | undefined;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const sort = GroupedRows.prototype.sortJob;
+      const sorted = vi.spyOn(GroupedRows.prototype, "sortJob").mockImplementation(function* (
+        this: GroupedRows,
+        slice,
+      ) {
+        const order = yield* sort.call(this, slice);
+        flags = order?.breaks.buffer;
+        return order;
+      });
       const finishing = Promise.resolve().then(() => op.finish());
       void finishing.catch(() => undefined);
       const reason = new Error("cancel while borrowed");
@@ -1409,21 +1518,34 @@ describe("window: R23 slices and the abort signal", () => {
         expect(op.profile.streamedPartitions > 0).toBe(streamed);
         const allocated = grant.allocated;
         expect(allocated).toBeGreaterThan(0);
+        expect(flags?.byteLength).toBe(rows.length);
+        expect(buffers).toHaveLength(reading ? 0 : 4);
+        const byteLengths = buffers.map((buffer) => buffer.byteLength);
+        for (const bytes of byteLengths) expect(bytes).toBeGreaterThan(0);
+        expect(allocated).toBeGreaterThanOrEqual(byteLengths.reduce((a, b) => a + b, 0));
         op.abort(reason);
         const closed = op.closed;
         await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(flags?.byteLength, "grouped flags stay live until the group job settles").toBe(
+          rows.length,
+        );
         expect(grant.allocated, "borrowed bytes stay charged").toBe(allocated);
+        expect(buffers.map((buffer) => buffer.byteLength)).toEqual(byteLengths);
         release();
         await expect(finishing).rejects.toBe(reason);
         await closed;
+        expect(flags?.byteLength).toBe(0);
+        expect(buffers.every((buffer) => buffer.byteLength === 0)).toBe(true);
         expect(governor.usedBytes).toBe(0);
         expect(spill.bytesInUse).toBe(0);
       } finally {
         release();
         await finishing.catch(() => undefined);
+        sorted.mockRestore();
       }
       expect(pushes).toBe(reading ? 0 : 1);
-    });
+    },
+  );
 });
 
 describe("window: a streamed partition across ring slides", () => {

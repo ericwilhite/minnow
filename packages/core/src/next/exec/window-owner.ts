@@ -7,6 +7,7 @@ import type { SpillIo } from "./spill-pool.js";
 export class WindowOwner<T extends object | bigint> {
   #value: T | null;
   #buffers: ArrayBuffer[] | null = null;
+  #arrays: unknown[][] | null = null;
 
   constructor(
     value: T,
@@ -50,6 +51,12 @@ export class WindowOwner<T extends object | bigint> {
     }
   }
 
+  /** List plain arrays a result batch lends out, such as wide NUMERIC coefficients; ending the
+   * borrow empties them, since they cannot be detached. */
+  ownArray(array: unknown[]): void {
+    if (array.length > 0) (this.#arrays ??= []).push(array);
+  }
+
   /** Replace a scalar after admitting any growth. Drop the old value before refunding shrinkage. */
   replaceScalar(this: WindowOwner<bigint>, value: bigint, bytes: number): void {
     const released = this.bytes - bytes;
@@ -58,12 +65,20 @@ export class WindowOwner<T extends object | bigint> {
     if (released > 0) this.charge.free(released);
   }
 
-  release(): void {
-    if (this.#value === null) return;
+  /** End a result batch's borrow without refunding the reusable emission charge. */
+  releaseBuffers(): void {
     const buffers = this.#buffers;
-    this.#value = null;
     this.#buffers = null;
     if (buffers !== null) structuredClone(null, { transfer: buffers });
+    const arrays = this.#arrays;
+    this.#arrays = null;
+    if (arrays !== null) for (const array of arrays) array.length = 0;
+  }
+
+  release(): void {
+    if (this.#value === null) return;
+    this.#value = null;
+    this.releaseBuffers();
     if (this.bytes > 0) this.charge.free(this.bytes);
   }
 }

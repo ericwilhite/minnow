@@ -5256,6 +5256,12 @@ export const WINDOW_DECIMAL_SQL_REACH = (["resident", "streamed"] as const).flat
   ),
 );
 
+export const WINDOW_GROUPED_RADIX_REACH = [
+  "empty input",
+  "one partition",
+  "multiple partitions with a filtered-out partition",
+] as const;
+
 export const WINDOW_POSITION_OFFSETS = [
   "1",
   "2147483647", // 2^31 − 1

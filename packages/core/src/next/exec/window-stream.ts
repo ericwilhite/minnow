@@ -1144,9 +1144,10 @@ export class PartitionStream {
       for (let f = 0; f < this.#calls.length; f++) {
         const s = this.#calls[f];
         if (s === undefined) continue;
-        const decimal = this.#decimalResults?.value?.[f];
-        if (decimal !== undefined) {
-          columns.push(decimalWindowVector(s.call.type, decimal, outRows));
+        const owner = this.#decimalResults;
+        const decimal = owner?.value?.[f];
+        if (owner !== null && decimal !== undefined) {
+          columns.push(decimalWindowVector(owner, s.call.type, decimal, outRows));
           continue;
         }
         const gather = this.#gathers[f];

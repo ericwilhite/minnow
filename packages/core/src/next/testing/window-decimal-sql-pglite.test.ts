@@ -5,6 +5,7 @@ import {
   createReach,
   WINDOW_DECIMAL_BOUNDARY_REACH,
   WINDOW_DECIMAL_SQL_REACH,
+  WINDOW_GROUPED_RADIX_REACH,
   WINDOW_POSITION_OFFSETS,
 } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
@@ -249,6 +250,63 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
       } finally {
         refundAudit.finish();
       }
+    }
+  }, 60000);
+
+for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
+  it(`keeps grouped order and peers across partition counts (${String(seed)})`, async () => {
+    const reach = createReach("grouped window radix", WINDOW_GROUPED_RADIX_REACH);
+    const random = mulberry32(seed);
+    const core = await new StorageCore().open();
+    const ddl =
+      "CREATE TABLE radix_window(id integer PRIMARY KEY, k integer, peer integer, x numeric)";
+    route.threshold = 10000;
+    try {
+      await core.execute(ddl);
+      await pg.exec(ddl);
+      for (let draw = 0; draw < 6; draw++) {
+        reach.beginHistory();
+        const populated = 2 + Math.floor(random() * 3);
+        const key = 1 + Math.floor(random() * 80);
+        const data = Array.from({ length: 5 + Math.floor(random() * 6) }, (_, peer) =>
+          // Reverse partition rank on arrival. Other partitions separate every two peer rows.
+          Array.from({ length: 2 * (populated + 1) }, (_, index) => [
+            key + populated - (index % (populated + 1)),
+            peer,
+            Math.floor(random() * 800) - 300,
+          ]),
+        ).flat();
+        const insert = `INSERT INTO radix_window VALUES ${data.map((row, id) => `(${[id, ...row].join(",")})`).join(",")}`;
+        await core.execute("DELETE FROM radix_window");
+        await pg.exec("DELETE FROM radix_window");
+        await core.execute(insert);
+        await pg.exec(insert);
+        const selections = [
+          [`k < ${String(key)}`, 0],
+          [`k = ${String(key)}`, 1],
+          [`k <> ${String(key + 1)}`, populated],
+        ] as const;
+        for (const [index, [where, partitions]] of selections.entries()) {
+          route.operators.length = 0;
+          const sql = `SELECT id, dense_rank() OVER (PARTITION BY k ORDER BY peer DESC) AS r,
+            sum(x) OVER (PARTITION BY k ORDER BY peer DESC GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s
+            FROM radix_window WHERE ${where} ORDER BY id`;
+          const expected = (await pg.query(sql)).rows;
+          const result = await core.execute(sql);
+          if (!("batches" in result)) throw new Error("Expected SELECT rows");
+          expect(oracleRows(result), sql).toEqual(expected);
+          const profile = route.operators.at(-1)?.profile;
+          expect(profile?.partitions ?? 0, sql).toBe(partitions);
+          expect(profile?.groupedRows ?? 0, sql).toBe(expected.length);
+          const state = WINDOW_GROUPED_RADIX_REACH[index];
+          if (state !== undefined) reach.reach(state);
+        }
+      }
+      reach.assertReached();
+    } finally {
+      route.operators.length = 0;
+      await core.close();
+      await pg.exec("DROP TABLE IF EXISTS radix_window");
     }
   }, 60000);
 

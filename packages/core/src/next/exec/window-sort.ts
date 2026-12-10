@@ -655,13 +655,16 @@ export class GroupedRows {
     const starts = new Int32Array(groups + 1);
     allocations.push(starts);
     work.own(starts);
-    const gids = this.#heldArrays.gids;
-    for (let i = 0; i < n; i++) {
-      const r = (rankOf[gids[i] ?? 0] ?? 0) + 1;
-      starts[r] = (starts[r] ?? 0) + 1;
-      if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    if (groups === 1) starts[1] = n;
+    else {
+      const gids = this.#heldArrays.gids;
+      for (let i = 0; i < n; i++) {
+        const r = (rankOf[gids[i] ?? 0] ?? 0) + 1;
+        starts[r] = (starts[r] ?? 0) + 1;
+        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+      }
+      for (let r = 0; r < groups; r++) starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
     }
-    for (let r = 0; r < groups; r++) starts[r + 1] = (starts[r + 1] ?? 0) + (starts[r] ?? 0);
     const ids = new Int32Array(n);
     const breaks = new Uint8Array(n);
     const radix = new RadixBuffers(n);
@@ -709,6 +712,20 @@ export class GroupedRows {
     const n = this.rows;
     const { gids, keys } = this.#heldArrays;
     const first = keys[0];
+    if (groups === 1) {
+      // Stable partitioning is the identity. Move the first key in bounded slices and
+      // leave rankA at its zero initialization, just as the radix pass would.
+      for (let at = 0; at < n; at += SLICE_ROWS) {
+        const end = Math.min(at + SLICE_ROWS, n);
+        for (let i = at; i < end; i++) ids[i] = i;
+        if (first !== undefined) {
+          radix.loA.set(first.lo.subarray(at, end), at);
+          radix.hiA.set(first.hi.subarray(at, end), at);
+        }
+        if (slice.due()) yield;
+      }
+      return;
+    }
     const width = Math.max(1, Math.ceil(Math.log2(Math.max(2, groups))));
     const passes = Math.ceil(width / RANK_BITS);
     const bits = Math.ceil(width / passes);
