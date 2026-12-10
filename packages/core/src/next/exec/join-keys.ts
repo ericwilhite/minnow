@@ -346,6 +346,7 @@ function extractNullMasks(
  * Canonical keys of rows `ids[from … from + count)` (or `from …` when `ids` is null) of the key
  * vectors `keys` into `out` (positions 0 … count). Returns the rows done: `count`, or fewer when
  * the `enc` encoder was refused memory (the caller borrows and calls again for the rest).
+ * @mustUse
  */
 export function extractKeys(
   keys: readonly Vector[],
@@ -738,6 +739,7 @@ export function* equalJob(
  * `extractKeys` as a sliced job: bounded short keys hash inline; long keys use `hashKeyJob` (every
  * byte counted, long keys streamed) and repeated dictionary slots are hashed once per `memo`
  * (a caller's per-batch cache: slot → [h1, h2]); the words family is extracted at once.
+ * @mustUse
  */
 export function* extractKeysJob(
   keys: readonly Vector[],

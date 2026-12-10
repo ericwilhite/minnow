@@ -137,7 +137,7 @@ function call(fn: Fn): string {
   }
 }
 
-for (const seed of seedsFor("next-window-wide-values", [0x77a1, 0x77a2, 4, 5, 10, 23]))
+for (const seed of seedsFor("next-window-wide-values", [0x77a1, 0x77a2, 4, 5, 10, 11, 17, 23]))
   it(`never stores or returns a changed window value under any cap (seed ${String(seed)})`, async () => {
     const reach = createReach("window wide values", WINDOW_WIDE_VALUE_REACH);
     const random = mulberry32(seed);

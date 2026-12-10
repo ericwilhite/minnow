@@ -57,22 +57,23 @@ export function runSliced<T>(job: SlicedJob<T>, slice: Slice, between: () => voi
     try {
       for (;;) {
         const blocked = step.value;
+        let failed: { readonly error: unknown } | null = null;
         if (blocked !== undefined)
           try {
             await blocked;
           } catch (error) {
-            // The job sees the rejection where it yielded, so its own finally blocks run.
-            step = job.throw(error);
-            if (step.done === true) return step.value;
-            continue;
+            failed = { error };
           }
         if (blocked === undefined || slice.due()) {
           // The yield begins a task (it stamps the worker's clock; a test clock begins here).
           await yieldTask();
           afterYield(slice.clock);
         }
+        // The same checks before either resumption: an abort wins over a refused wait.
         between();
-        step = job.next();
+        // A refused wait resumes the job with its error where it yielded, so the job's own
+        // catch and finally blocks run.
+        step = failed === null ? job.next() : job.throw(failed.error);
         if (step.done === true) return step.value;
       }
     } finally {

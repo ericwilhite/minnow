@@ -23,6 +23,14 @@ declare const store: Store;
 declare const maybe: Store | undefined;
 declare const other: Store;
 declare const flag: boolean;
+/** @mustUse */
+declare function job(): Generator<void, number, void>;
+export function* jobs(): Generator<void, number, void> {
+  yield* job(); // flag
+  yield; // ok
+  const done = yield* job(); // ok
+  return done; // ok
+}
 export async function cases(): Promise<number> {
   store.append(1); // flag
   void store.append(1); // flag
@@ -35,13 +43,18 @@ export async function cases(): Promise<number> {
   store.appendAsync(1); // flag
   void Promise.resolve().then(() => store.append(1)); // flag
   (store.append(1) as number); // flag
+  [1, 2].forEach(() => { return store.append(1); }); // flag
+  void Promise.resolve().then(() => { return store.append(1); }); // flag
+  void store.appendAsync(1).then(() => undefined); // flag
+  void store.appendAsync(1).then((n) => { if (n !== 1) throw new Error("short"); }); // ok
+  const blocks = [1, 2].map(() => { return store.append(1); }); // ok
   store.free(1); // ok
   const kept = store.append(1); // ok
   if (store.append(1) !== 1) throw new Error("short"); // ok
   const taken = await store.appendAsync(1); // ok
   const counts = [1, 2].map(() => store.append(1)); // ok
   const later = Promise.resolve().then(() => store.append(1)); // ok
-  return kept + taken + counts.length + (flag ? store.append(1) : 0) + (await later); // ok
+  return kept + taken + counts.length + blocks.length + (flag ? store.append(1) : 0) + (await later); // ok
 }
 `;
 
@@ -80,7 +93,7 @@ it("flags each discarded @mustUse result and accepts each used one", async () =>
   const flagged = [...new Set(result?.messages.map((m) => m.line))].sort((a, b) => a - b);
   const lines = FIXTURE.split("\n");
   const expected = lines.flatMap((line, i) => (line.endsWith("// flag") ? [i + 1] : []));
-  expect(expected.length).toBe(11);
+  expect(expected.length).toBe(15);
   expect(flagged.map((line) => lines[line - 1]?.trim())).toEqual(
     expected.map((line) => lines[line - 1]?.trim()),
   );

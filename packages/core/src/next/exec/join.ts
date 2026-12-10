@@ -89,6 +89,7 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  */
 import type { JoinKind } from "../ir/ir.js";
 import type { Grant } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { SpillService } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -1952,32 +1953,68 @@ function* compatibleJob(
   buildRow: number,
 ): SlicedJob<boolean> {
   const probeKeys = shared.spec.probeKeys;
-  for (let i = shared.correlated; i < probeKeys.length; i++) {
-    const scratch = shared.compat[i];
-    if (scratch === undefined) continue;
-    scratch.ids[0] = row;
-    extractKeys(
-      [columnOf(batch.columns, probeKeys[i] ?? 0)],
-      scratch.ids,
-      0,
-      1,
-      scratch.probe,
-      false,
-    );
-    const column = shared.spec.buildKeys[i] ?? 0;
-    scratch.ids[0] = buildRow & store.chunkMask;
-    extractKeys(
-      [store.chunk(column, buildRow >>> store.chunkShift)],
-      scratch.ids,
-      0,
-      1,
-      scratch.build,
-      false,
-    );
-    if ((scratch.probe.nulls[0] ?? 0) !== 0 || (scratch.build.nulls[0] ?? 0) !== 0) continue;
-    if (!(yield* sameKeyJob(scratch.probe, scratch.build, shared.work, shared.slice))) return false;
+  try {
+    for (let i = shared.correlated; i < probeKeys.length; i++) {
+      const scratch = shared.compat[i];
+      if (scratch === undefined) continue;
+      yield* compatKeyJob(
+        shared,
+        columnOf(batch.columns, probeKeys[i] ?? 0),
+        row,
+        scratch,
+        scratch.probe,
+      );
+      const column = shared.spec.buildKeys[i] ?? 0;
+      yield* compatKeyJob(
+        shared,
+        store.chunk(column, buildRow >>> store.chunkShift),
+        buildRow & store.chunkMask,
+        scratch,
+        scratch.build,
+      );
+      if ((scratch.probe.nulls[0] ?? 0) !== 0 || (scratch.build.nulls[0] ?? 0) !== 0) continue;
+      if (!(yield* sameKeyJob(scratch.probe, scratch.build, shared.work, shared.slice)))
+        return false;
+    }
+    return true;
+  } finally {
+    // A test that borrowed gives its key buffers back, so the loan is repaid before the next step.
+    if (shared.pool.owes) {
+      for (const scratch of shared.compat) {
+        scratch?.probe.encoded?.writer.reset();
+        scratch?.build.encoded?.writer.reset();
+      }
+      shared.pool.settle();
+    }
   }
-  return true;
+}
+
+/**
+ * One tested key of one row into `out`. An encoder refused memory returns no key (comparing two
+ * empty keys would call different keys equal): the routed batch's spent key bytes go back to the
+ * pool first, then one bounded step makes room; a key that still does not fit is refused (53200).
+ */
+function* compatKeyJob(
+  shared: Shared,
+  vector: Vector,
+  row: number,
+  scratch: CompatScratch,
+  out: KeyScratch,
+): SlicedJob<void> {
+  scratch.ids[0] = row;
+  if (extractKeys([vector], scratch.ids, 0, 1, out, false) === 1) return;
+  // Lookups are done when tests run: the routed batch's encoded keys are spent.
+  shared.scratch.encoded?.writer.reset();
+  shared.scratch.encodedParts?.writer.reset();
+  shared.pool.settle();
+  yield shared.io.needOrRefuse(2 * out.requiredBytes, "hash join mark test");
+  if (extractKeys([vector], scratch.ids, 0, 1, out, false) === 1) return;
+  throw new MemoryAdmissionError(
+    "hash join mark test",
+    out.requiredBytes,
+    0,
+    "needs more memory than one progress step admits",
+  );
 }
 
 function* sameKeyJob(

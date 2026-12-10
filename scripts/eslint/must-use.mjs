@@ -16,6 +16,26 @@ function mustUse(checker, call) {
   return ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === "mustUse");
 }
 
+function isFunction(node) {
+  return node?.type === "ArrowFunctionExpression" || node?.type === "FunctionExpression";
+}
+
+/** The values a function returns: its expression body, or each `return` of its own block. */
+function returnsOf(fn) {
+  if (fn.body.type !== "BlockStatement") return [fn.body];
+  const values = [];
+  const visit = (node) => {
+    if (node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) return node.forEach(visit);
+    // A nested function's returns are its own.
+    if (node !== fn.body && /Function/.test(node.type ?? "")) return;
+    if (node.type === "ReturnStatement" && node.argument !== null) values.push(node.argument);
+    for (const [key, value] of Object.entries(node)) if (key !== "parent") visit(value);
+  };
+  visit(fn.body);
+  return values;
+}
+
 export const mustUseRule = create({
   name: "must-use",
   meta: {
@@ -52,6 +72,10 @@ export const mustUseRule = create({
           check(node.consequent);
           check(node.alternate);
           return;
+        case "YieldExpression":
+          // `yield* job()` is the job's result; a plain `yield`'s value is what the caller sends.
+          if (node.delegate) check(node.argument);
+          return;
         case "LogicalExpression":
           // `ok && store.append(…)`: the right side's value is the expression's, discarded.
           check(node.right);
@@ -66,31 +90,33 @@ export const mustUseRule = create({
         callee.type === "MemberExpression" && callee.property.type === "Identifier"
           ? callee.property.name
           : "call";
-      // A discarded promise chain discards what its callbacks return as well.
+      // A discarded promise chain discards its final value: what its callbacks return, and the
+      // receiver's value unless an onFulfilled callback takes it as a parameter.
       if (["then", "catch", "finally"].includes(name) && callee.type === "MemberExpression") {
-        check(callee.object);
+        const [onFulfilled] = node.arguments;
+        const consumed =
+          name === "then" && isFunction(onFulfilled) && onFulfilled.params.length > 0;
+        if (!consumed) check(callee.object);
         for (const argument of node.arguments)
-          if (
-            (argument.type === "ArrowFunctionExpression" ||
-              argument.type === "FunctionExpression") &&
-            argument.expression === true
-          )
-            check(argument.body);
+          if (isFunction(argument)) for (const value of returnsOf(argument)) check(value);
       }
       const call = services.esTreeNodeToTSNodeMap.get(node);
       if (!mustUse(checker, call)) return;
       context.report({ node, messageId: "discarded", data: { name } });
     };
+    // A callback whose contextual return type is void (forEach, a listener) discards what it
+    // returns: `() => store.append(…)` and `() => { return store.append(…); }` alike.
+    const voidCallback = (node) => {
+      const fn = services.esTreeNodeToTSNodeMap.get(node);
+      const type = checker.getContextualType(fn);
+      const returns = type?.getCallSignatures().map((s) => s.getReturnType()) ?? [];
+      if (returns.length > 0 && returns.every((t) => t.flags & ts.TypeFlags.Void))
+        for (const value of returnsOf(node)) check(value);
+    };
     return {
       ExpressionStatement: (node) => check(node.expression),
-      // `() => store.append(…)` as a void-typed callback (forEach, a listener) discards it too.
-      "ArrowFunctionExpression[expression=true]": (node) => {
-        const fn = services.esTreeNodeToTSNodeMap.get(node);
-        const type = checker.getContextualType(fn);
-        const returns = type?.getCallSignatures().map((s) => s.getReturnType()) ?? [];
-        if (returns.length > 0 && returns.every((t) => t.flags & ts.TypeFlags.Void))
-          check(node.body);
-      },
+      ArrowFunctionExpression: voidCallback,
+      FunctionExpression: voidCallback,
     };
   },
 });

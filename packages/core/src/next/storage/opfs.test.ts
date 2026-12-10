@@ -99,7 +99,9 @@ describe("OPFS backend over simulated handles", () => {
               write: (buffer, options) => {
                 if (mode !== null) return failing(mode)();
                 if (reported === null) return file.write(buffer, options);
-                file.write(buffer.subarray(0, buffer.length >>> 1), options);
+                // A short write that reports a different count, on purpose.
+                const half = buffer.subarray(0, buffer.length >>> 1);
+                expect(file.write(half, options)).toBe(half.length);
                 return reported;
               },
               truncate: (size) =>

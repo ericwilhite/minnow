@@ -413,7 +413,13 @@ function writeIdentity(
 ): void {
   const current = readIdentity(file, unused);
   requireIdentity(current.identity, expected);
-  file.write(encodeOwnerIdentity(next), { at: current.slot * EPOCH_SLOT_BYTES });
+  const fence = encodeOwnerIdentity(next);
+  // A short write would leave a torn fence: refuse it as the store's write path does.
+  const written = file.write(fence, { at: current.slot * EPOCH_SLOT_BYTES });
+  if (written !== fence.length)
+    throw new StoreQuotaError(
+      `OPFS cut a ${String(fence.length)}-byte identity write short (it reported ${String(written)})`,
+    );
   file.flush();
 }
 

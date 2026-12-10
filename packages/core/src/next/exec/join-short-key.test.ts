@@ -100,7 +100,7 @@ it("generated boundary keys keep exact hashes, row IDs and dictionary-local valu
           const sync = new KeyScratch(layout, values.length, charged);
           const slice = new Slice(0, new TaskClock(() => performance.now()));
           const work = new KeyWork(1);
-          extractKeys([vector], ids, 0, values.length, sync);
+          expect(extractKeys([vector], ids, 0, values.length, sync)).toBe(values.length);
           const out = run(
             extractKeysJob([vector], ids, 0, values.length, scratch, work, slice, new Map()),
             work,
@@ -202,7 +202,7 @@ it("forced short-key collisions preserve duplicate heads and exact comparison wo
             dictionary,
           });
           const work = new KeyWork(1);
-          extractKeys([probe], null, 0, 4, scratch);
+          expect(extractKeys([probe], null, 0, 4, scratch)).toBe(4);
           const heads = new Int32Array(4);
           const found = run(table.lookupJob(scratch, 4, heads, work, slice), work, slice);
           expect([...heads]).toEqual([2, 4, 0, 0]);

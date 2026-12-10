@@ -36,6 +36,26 @@ describe("runSliced", () => {
     await expect(runSliced(job(), new Slice(Infinity), () => undefined)).resolves.toBe("recovered");
   });
 
+  it("checks for an abort before resuming a job with a refused step", async () => {
+    let recovered = false;
+    function* job(): SlicedJob<string> {
+      try {
+        yield Promise.reject(new RangeError("refused"));
+        return "unreached";
+      } catch {
+        recovered = true;
+        return "recovered";
+      }
+    }
+    const abort = new Error("aborted");
+    await expect(
+      runSliced(job(), new Slice(Infinity), () => {
+        throw abort;
+      }),
+    ).rejects.toBe(abort);
+    expect(recovered).toBe(false);
+  });
+
   it("runs the job's cleanup when the run is aborted between resumptions", async () => {
     let held = 0;
     function* job(): SlicedJob<void> {

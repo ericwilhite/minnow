@@ -91,21 +91,21 @@ for (const seed of seedsFor("sim-disk-append", [27921, 27922, 27923, 27924]))
         for (let append = 0; append < 8; append++) {
           const bytes = bytesOf(1 + Math.floor(random() * 4096), phase * 8 + append);
           const at = file.getSize();
-          mutate((handle) => handle.write(bytes, { at }));
+          mutate((handle) => expect(handle.write(bytes, { at })).toBe(bytes.length));
         }
         mutate((handle) => handle.flush());
         const size = file.getSize();
         const offset = Math.floor(random() * Math.max(1, size));
         const patch = bytesOf(1 + Math.floor(random() * 512), phase);
-        mutate((handle) => handle.write(patch, { at: offset }));
+        mutate((handle) => expect(handle.write(patch, { at: offset })).toBe(patch.length));
         mutate((handle) => handle.truncate(Math.floor(size / 2)));
         const gap = file.getSize() + 1 + Math.floor(random() * 4096);
-        mutate((handle) => handle.write(patch, { at: gap }));
+        mutate((handle) => expect(handle.write(patch, { at: gap })).toBe(patch.length));
         reach.reach("overwrite truncate and gap");
         mutate((handle) => handle.flush());
         const before = file.getSize();
         const suffix = bytesOf(4096, phase);
-        mutate((handle) => handle.write(suffix, { at: before }));
+        mutate((handle) => expect(handle.write(suffix, { at: before })).toBe(suffix.length));
         disk.powerLoss();
         cold.powerLoss();
         compare();

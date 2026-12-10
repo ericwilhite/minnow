@@ -605,7 +605,7 @@ describe("review B7-p2c-1 #3: join work is bounded by key bytes", () => {
     const [batch] = [...batchesOf(types, rows, { dictionary: true })];
     if (batch === undefined || table === null) throw new Error("setup");
     const start = performance.now();
-    extractKeys(batch.columns.slice(0, 1), null, 0, 2048, scratch, true);
+    expect(extractKeys(batch.columns.slice(0, 1), null, 0, 2048, scratch, true)).toBe(2048);
     const heads = new Int32Array(2048);
     expect(table.lookup(scratch, 2048, heads)).toBe(2048);
     expect(performance.now() - start).toBeLessThan(100);
@@ -729,7 +729,7 @@ describe("review B7-p2c-2: every byte of key work is in a step", () => {
       ]),
     ];
     if (batch === undefined) throw new Error("no batch");
-    extractKeys(batch.columns.slice(0, 1), null, 0, 2, scratch, true);
+    expect(extractKeys(batch.columns.slice(0, 1), null, 0, 2, scratch, true)).toBe(2);
     const bytes = new TextEncoder().encode(long);
     expect(scratch.hashes2[0]).toBe(hashing.xxHash32(bytes, 0x6a09_e667));
     expect(scratch.hashes2[1]).toBe(0);
@@ -870,7 +870,7 @@ describe("review B7-p2c-3: no key work past a due step", () => {
           if (table === null) throw new Error("no table");
           const [probe] = [...batchesOf([TEXT, INT], [[key("z"), 99]])];
           if (probe === undefined) throw new Error("no probe");
-          extractKeys([probe.columns[0] as never], null, 0, 1, scratch);
+          expect(extractKeys([probe.columns[0] as never], null, 0, 1, scratch)).toBe(1);
           const lookupWork = new KeyWork();
           lookupWork.left = Math.max(1, left);
           const heads = new Int32Array(1);

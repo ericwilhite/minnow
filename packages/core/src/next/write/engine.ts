@@ -132,6 +132,11 @@ export type EngineInput = OpenWritePathInput & {
      */
     readonly flushMetadataBytes?: () => number;
     /**
+     * Tests: the byte limit of one stored column chunk (default and ceiling `MAX_CHUNK_BYTES`,
+     * 1 GiB), so a flush can reach it with a few rows.
+     */
+    readonly maxChunkBytes?: number;
+    /**
      * Tests: credit a merge asks for beyond its working bytes when it acquires its credit, before
      * it runs (0 when absent): its preparation's growth waits in the governor.
      */
@@ -895,6 +900,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   readonly #beforeDropPublish: (() => boolean) | null;
   /** `EngineInput.tuning.stagedDirectoryPageGroups`. */
   readonly #stagedDirectoryPageGroups: number;
+  /** `EngineInput.tuning.maxChunkBytes`. */
+  readonly #maxChunkBytes: number | undefined;
   /** Rows a new memtable takes (`EngineHooks.memtableRows`). */
   get memtableRows(): number {
     return this.#memtableRows;
@@ -1070,6 +1077,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#memtableRows = input.tuning?.memtableRows ?? MEMTABLE_ROWS;
     this.#stagedDirectoryPageGroups = input.tuning?.stagedDirectoryPageGroups ?? GROUPS_PER_PAGE;
     this.#flushMetadataBytes = input.tuning?.flushMetadataBytes ?? null;
+    this.#maxChunkBytes = input.tuning?.maxChunkBytes;
     this.#mergeCreditBytes = input.tuning?.mergeCreditBytes ?? null;
     this.#beforeDropPublish = input.tuning?.beforeDropPublish ?? null;
     this.#session = input.session;
@@ -8995,6 +9003,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Page working buffers are metadata work, not a reclaimable row estimate.
       // Their owner aborts the provisional writer before #metadataAsync can wait.
       charge: this.#metadataBudget,
+      ...(this.#maxChunkBytes === undefined ? {} : { maxChunkBytes: this.#maxChunkBytes }),
     });
     const chunks = Math.ceil(memtable.rowCount / MEMORY_CHUNK_ROWS);
     for (let chunk = 0; chunk < chunks; chunk++) {

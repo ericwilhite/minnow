@@ -1888,16 +1888,17 @@ class Evaluator implements Operator {
     const run = this.#run;
     if (run !== null) {
       for (let p = 0; p < run.pages.length && !this.context.stopped?.(); p++) {
-        let page: { bytes: Uint8Array; charged: number } | null = null;
-        yield this.io.readPage(run, p).then((held) => {
-          page = held;
-        });
-        const held = page as { bytes: Uint8Array; charged: number } | null;
-        if (held === null) throw new RangeError("A window page was not read");
+        // The page is this job's from its read on: an abort before the decode releases it too.
+        const read: { page: { bytes: Uint8Array; charged: number } | null } = { page: null };
         try {
+          yield this.io.readPage(run, p, "window page").then((held) => {
+            read.page = held;
+          });
+          const held = read.page;
+          if (held === null) throw new RangeError("A window page was not read");
           let columns: readonly Vector[] = [];
           let rows = 0;
-          yield this.io.decode(held, this.spec.types).then((decoded) => {
+          yield this.io.decode(held, this.spec.types, "window page").then((decoded) => {
             columns = decoded.columns;
             rows = decoded.rows;
           });
@@ -1905,7 +1906,7 @@ class Evaluator implements Operator {
           yield* this.#push(columns, scratch, at, rows, n);
           at += rows;
         } finally {
-          this.io.releasePage(held);
+          if (read.page !== null) this.io.releasePage(read.page);
         }
       }
     }

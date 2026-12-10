@@ -232,7 +232,8 @@ class SimDatabase {
       record.set(body, HEADER);
       const checksum = xxHash32(record, 0, 0, HEADER + body.length);
       view.setUint32(HEADER + body.length, checksum, true);
-      this.#file.write(record, { at: this.#end });
+      if (this.#file.write(record, { at: this.#end }) !== record.length)
+        throw new RangeError("The simulated IndexedDB's record write was cut short");
       this.#end += record.length;
       this.#sequence += 1;
       this.#chain = checksum;

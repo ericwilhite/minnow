@@ -135,6 +135,8 @@ export const LOG_HEADER_SLOT_BYTES = 512;
  */
 export interface SyncFile {
   read(buffer: Uint8Array, options: { at: number }): number;
+  /** Bytes written: possibly fewer than `buffer.length` (a short write).
+   * @mustUse */
   write(buffer: Uint8Array, options: { at: number }): number;
   truncate(size: number): void;
   getSize(): number;

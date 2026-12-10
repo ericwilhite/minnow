@@ -226,6 +226,7 @@ export class PageWriter {
   /**
    * Encodes rows 0 … rows of `columns` into the buffer and returns a view of the page (valid
    * until the next `encode`), or null when growing the buffer was refused.
+   * @mustUse
    */
   encode(header: PageHeader, columns: readonly FlatVector[], rows: number): Uint8Array | null {
     const parts = columns.map((column) => buffersOf(column, rows));

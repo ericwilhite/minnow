@@ -275,7 +275,9 @@ export class JoinRuntimeFilter {
     const max = this.max;
     for (let from = 0; from < count; from += scratch.capacity) {
       const n = Math.min(scratch.capacity, count - from);
-      extractKeys([vector], ids, from, n, scratch);
+      // The filter's scratch grows uncharged: its encoder is never refused.
+      if (extractKeys([vector], ids, from, n, scratch) < n)
+        throw new RangeError("A runtime filter's key scratch was refused memory");
       for (let k = 0; k < n; k++) {
         const row = ids === null ? from + k : (ids[from + k] ?? 0);
         let keep: boolean;

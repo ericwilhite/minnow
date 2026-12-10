@@ -327,22 +327,28 @@ export class SpillIo {
   }
 
   /** Reads and verifies a page (a bounded step), charged to the pool while the caller holds it. */
-  async readPage(run: SpilledRun, index: number): Promise<{ bytes: Uint8Array; charged: number }> {
+  /** `refuse` names a caller whose read may need a second step: it is refused 53200 then. */
+  async readPage(
+    run: SpilledRun,
+    index: number,
+    refuse?: string,
+  ): Promise<{ bytes: Uint8Array; charged: number }> {
     this.#checkOpen();
     const ref = run.pages[index];
     if (ref === undefined) throw new RangeError("No such spill page");
-    return this.readRef(run, ref);
+    return this.readRef(run, ref, refuse);
   }
   /** Read a ref held by an on-disk tape directory, through the same charge/drain boundary. */
   async readRef(
     run: SpilledRun,
     ref: SpillPageRef,
+    refuse?: string,
   ): Promise<{ bytes: Uint8Array; charged: number }> {
     this.#checkOpen();
     const file = run.file;
     if (file === null) throw new RangeError("No such spill page");
     if (!this.pool.allocate(ref.length)) {
-      await this.need(ref.length);
+      await (refuse === undefined ? this.need(ref.length) : this.needOrRefuse(ref.length, refuse));
       this.#checkOpen();
       if (!this.pool.allocate(ref.length)) throw new RangeError("A spill page could not be read");
     }
@@ -375,11 +381,14 @@ export class SpillIo {
   async decode(
     page: { bytes: Uint8Array; charged: number },
     types: readonly PhysicalType[],
+    refuse?: string,
   ): Promise<DecodedPage> {
     this.#checkOpen();
     let decoded = decodePage(page.bytes, types, this.pool);
     if ("needed" in decoded) {
-      await this.need(decoded.needed);
+      await (refuse === undefined
+        ? this.need(decoded.needed)
+        : this.needOrRefuse(decoded.needed, refuse));
       this.#checkOpen();
       decoded = decodePage(page.bytes, types, this.pool);
       if ("needed" in decoded) throw new RangeError("A spill page could not be decoded");

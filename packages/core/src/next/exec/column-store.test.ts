@@ -267,6 +267,72 @@ describe("column store", () => {
     const vector = nullConstant(TEXT, 5);
     expect([0, 1, 4].map((i) => valueAt(vector, i))).toEqual([null, null, null]);
   });
+
+  it("charges a wide coefficient before it writes the row, through both append forms", () => {
+    // Past 128 bits a coefficient is a BigInt the store keeps (and charges) per row. With no
+    // room the row is refused whole, with its quoted need (an upper bound) it is taken, and the
+    // charge equals what the store holds either way.
+    const values = [5n, 2n ** 1024n, -(2n ** 700n), 7n];
+    const wide: Vector = {
+      form: "flat",
+      type: ANYNUM,
+      length: values.length,
+      validity: null,
+      data: {
+        layout: "decimal",
+        scale: null,
+        scales: new Uint16Array(values.length),
+        coefficients: { repr: "wide", values },
+        specials: null,
+      },
+    };
+    const ledger = new Ledger();
+    const source = new ColumnStore([ANYNUM], ledger, { chunkRows: 2 });
+    const target = new ColumnStore([ANYNUM], ledger, { chunkRows: 2 });
+    for (let row = 0; row < values.length; row++) {
+      const need = source.appendNeed([wide], row);
+      ledger.limit = ledger.held;
+      expect(source.append([wide], null, row, 1), `append row ${String(row)} short`).toBe(0);
+      expect(ledger.held).toBe(source.retainedBytes + target.retainedBytes);
+      expect(source.rows).toBe(row);
+      ledger.limit = ledger.held + need;
+      expect(source.append([wide], null, row, 1), `append row ${String(row)}`).toBe(1);
+      ledger.limit = Infinity;
+      expect(ledger.held).toBe(source.retainedBytes + target.retainedBytes);
+    }
+    expect(storeValues(source, 0)).toEqual(values);
+    const ids = Int32Array.from(values, (_, i) => i);
+    for (let row = 0; row < values.length; row++) {
+      const need = target.appendFromNeed(source, [0], row);
+      ledger.limit = ledger.held;
+      expect(target.appendFrom(source, [0], ids, row, 1), `gather row ${String(row)} short`).toBe(
+        0,
+      );
+      ledger.limit = ledger.held + need;
+      expect(target.appendFrom(source, [0], ids, row, 1), `gather row ${String(row)}`).toBe(1);
+      ledger.limit = Infinity;
+      expect(ledger.held).toBe(source.retainedBytes + target.retainedBytes);
+    }
+    expect(storeValues(target, 0)).toEqual(values);
+    target.close();
+    source.close();
+    expect(ledger.held).toBe(0);
+  });
+
+  it("quotes a skipped column's slots only, without reading a source column", () => {
+    const ledger = new Ledger();
+    const source = new ColumnStore([INT], ledger, { chunkRows: 4 });
+    expect(source.append([vectorOf(INT, [1])], null, 0, 1)).toBe(1);
+    const target = new ColumnStore([TEXT, INT], ledger, { chunkRows: 4 });
+    const need = target.appendFromNeed(source, [-1, 0], 0);
+    ledger.limit = ledger.held + need;
+    expect(target.appendFrom(source, [-1, 0], [0], 0, 1)).toBe(1);
+    ledger.limit = Infinity;
+    expect(storeValues(target, 1)).toEqual([1]);
+    target.close();
+    source.close();
+    expect(ledger.held).toBe(0);
+  });
 });
 
 const gatherReach = createReach("next-column-gather", [

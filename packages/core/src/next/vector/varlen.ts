@@ -53,6 +53,7 @@ export interface ByteCharge {
   /** Fund the required step before any buffer. Optional headroom is best effort,
    * synchronous and never part of a minimum or an asynchronous admission. */
   preflightAllocation?(bytes: number, optionalBytes?: number): void;
+  /** @mustUse */
   allocate(bytes: number): boolean;
   free(bytes: number): void;
 }

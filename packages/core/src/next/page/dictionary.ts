@@ -105,7 +105,8 @@ export class DictionaryBuilder {
     return true;
   }
 
-  /** The code of `source[start … end)`, inserting it if new; −1 when the dictionary is full. */
+  /** The code of `source[start … end)`, inserting it if new; −1 when the dictionary is full.
+   * @mustUse */
   codeOf(source: Uint8Array, start: number, end: number): number {
     if (this.#frozen) return -1;
     const hash = hashBytes(source, start, end);

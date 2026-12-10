@@ -383,20 +383,30 @@ export class PartitionStream {
 
   // --- pass A ----------------------------------------------------------------------------
 
+  /**
+   * Reads and decodes page `p`. A read or decode that needs a second step is refused 53200. The
+   * page is this job's until it is returned: an abort or a failed decode in between releases it.
+   */
   *#readPage(run: SpilledRun, p: number): SlicedJob<Page> {
-    let held: { bytes: Uint8Array; charged: number } | null = null;
-    yield this.host.io.readPage(run, p).then((page) => {
-      held = page;
-    });
-    const page = held as { bytes: Uint8Array; charged: number } | null;
-    if (page === null) throw new RangeError("A window page was not read");
-    let columns: readonly FlatVector[] = [];
-    let rows = 0;
-    yield this.host.io.decode(page, this.spec.types).then((decoded) => {
-      columns = decoded.columns;
-      rows = decoded.rows;
-    });
-    return { start: 0, rows, columns, held: page };
+    const read: { page: { bytes: Uint8Array; charged: number } | null } = { page: null };
+    let returned = false;
+    try {
+      yield this.host.io.readPage(run, p, "window stream page").then((page) => {
+        read.page = page;
+      });
+      const page = read.page;
+      if (page === null) throw new RangeError("A window page was not read");
+      let columns: readonly FlatVector[] = [];
+      let rows = 0;
+      yield this.host.io.decode(page, this.spec.types, "window stream page").then((decoded) => {
+        columns = decoded.columns;
+        rows = decoded.rows;
+      });
+      returned = true;
+      return { start: 0, rows, columns, held: page };
+    } finally {
+      if (!returned && read.page !== null) this.host.io.releasePage(read.page);
+    }
   }
 
   *#count(run: SpilledRun): SlicedJob<void> {
@@ -1124,12 +1134,29 @@ export class PartitionStream {
           this.#ready(end)
         )
           end++;
-        const taken = this.#out.append(page.columns, null, next - page.start, end - next);
+        let taken = this.#out.append(page.columns, null, next - page.start, end - next);
         if (taken === 0) {
-          // The output chunk is full of bytes: flush it; an empty one makes room for one row.
-          if (outRows > 0) yield* flush();
-          else yield this.host.io.need(this.#out.appendNeed(page.columns, next - page.start));
-          continue;
+          // The output chunk is full of bytes: flush it.
+          if (outRows > 0) {
+            yield* flush();
+            continue;
+          }
+          // An empty chunk that refused the rows (a later row may widen a column) takes the first
+          // row alone, making room for it once; then the statement is refused (53200).
+          const row = next - page.start;
+          taken = this.#out.append(page.columns, null, row, 1);
+          if (taken === 0) {
+            const need = this.#out.appendNeed(page.columns, row);
+            yield this.host.io.needOrRefuse(need, "window stream output");
+            taken = this.#out.append(page.columns, null, row, 1);
+            if (taken === 0)
+              throw new MemoryAdmissionError(
+                "window stream output",
+                need,
+                0,
+                "did not fit the room made for it",
+              );
+          }
         }
         for (let j = next; j < next + taken; j++) {
           try {
