@@ -52,18 +52,40 @@ describe("ledgerAction", () => {
     expect(ledgerAction({ ...base, before: "timedOut", failed: true })).toBe("statement");
   });
 
-  it("settles queries inside a transaction, ROLLBACK, and a read-only COMMIT", () => {
+  it("settles queries inside a transaction and standalone reads", () => {
     expect(ledgerAction({ ...base, before: "open" })).toBe("settle");
     // SHOW reads a setting: settled like a query. A failed SHOW aborts the transaction and is
     // recorded; any other utility statement is recorded.
     expect(ledgerAction({ ...base, before: "open", plan: "show" })).toBe("settle");
     expect(ledgerAction({ ...base, before: "open", plan: "show", failed: true })).toBe("statement");
     expect(ledgerAction({ ...base, before: "open", plan: "utility" })).toBe("statement");
-    expect(ledgerAction({ ...base, kind: "rollback", plan: null, before: "open" })).toBe("settle");
+    // A standalone read that fails runs again (R16.2), as do a prepare and an admin call.
+    expect(ledgerAction({ ...base, failed: true })).toBe("settle");
+    expect(ledgerAction({ ...base, kind: "prepare", plan: null, failed: true })).toBe("settle");
+    expect(ledgerAction({ ...base, kind: "admin", plan: null, failed: true })).toBe("settle");
+  });
+
+  /**
+   * NOOP_WRITE_RESEND_REEXECUTES (coordinator ruling 2026-12-10: no resend runs a write twice). A
+   * transaction end that ran is recorded, so its duplicate cannot end a later transaction; a
+   * standalone write that failed before the write path is recorded, so its duplicate cannot
+   * succeed against later state. Before, both settled.
+   */
+  it("records ROLLBACK, a COMMIT that wrote nothing, and a standalone write's early failure", () => {
+    expect(ledgerAction({ ...base, kind: "rollback", plan: null, before: "open" })).toBe(
+      "unchanged",
+    );
     expect(
       ledgerAction({ ...base, plan: "transactionControl", control: "rollback", before: "failed" }),
-    ).toBe("settle");
-    expect(ledgerAction({ ...base, kind: "commit", plan: null, before: "open" })).toBe("settle");
+    ).toBe("unchanged");
+    expect(ledgerAction({ ...base, kind: "commit", plan: null, before: "open" })).toBe("unchanged");
+    expect(
+      ledgerAction({ ...base, plan: "transactionControl", control: "commit", before: "idle" }),
+    ).toBe("unchanged");
+    expect(ledgerAction({ ...base, kind: "commit", plan: null, failed: true })).toBe("failed");
+    expect(ledgerAction({ ...base, plan: null, failed: true })).toBe("failed");
+    expect(ledgerAction({ ...base, plan: "modify", failed: true })).toBe("failed");
+    expect(ledgerAction({ ...base, kind: "write", plan: null, failed: true })).toBe("failed");
   });
 });
 

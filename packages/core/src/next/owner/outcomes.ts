@@ -5,9 +5,12 @@
  * | Request                                                     | Ledger                                   | Retry gets          |
  * | ----------------------------------------------------------- | ---------------------------------------- | ------------------- |
  * | Reached the write path's `commit()` and committed           | `committed`, recorded by the write path  | the commit (counts) |
+ * | Would have committed, wrote nothing (0 rows, `lsn: null`)   | `unchanged`, recorded by the owner       | the same tag and counts |
  * | Would have committed, failed before `commit()`              | `failed`, recorded by the owner          | the same error      |
+ * | COMMIT or ROLLBACK that wrote nothing (idle, read-only, a failed transaction's COMMIT) | `unchanged` (its own tag) | the same tag |
+ * | A standalone SQL or typed write that failed before the write path (planning, lowering, refusal) | `failed` | the same error |
  * | Inside a transaction: changes it, or fails                  | `statement`, session-scoped, by owner    | the same outcome    |
- * | Anything else: reads, standalone queries (`nextval` too), queries in a transaction, ROLLBACK, prepare, subscribe | `settle`: nothing recorded | a fresh run |
+ * | Anything else: reads, standalone queries (`nextval` too), queries in a transaction, prepare, subscribe, admin | `settle`: nothing recorded | a fresh run |
  * | Failed at or after `commit()` (the write path failed)       | `settle`; the owner reopens the write path, and its replayed ledger answers the retry | the commit, or a fresh run |
  *
  * - "Inside a transaction" means the session's transaction was open, failed or timed out when the
@@ -97,6 +100,8 @@ export type LedgerAction =
   | "writePath"
   /** The owner records `failed`. */
   | "failed"
+  /** The owner records `unchanged`: it ran and wrote nothing (NOOP_WRITE_RESEND_REEXECUTES). */
+  | "unchanged"
   /** The owner records a session-scoped `statement` outcome. */
   | "statement"
   /** The owner settles: nothing recorded. */
@@ -110,10 +115,23 @@ export function ledgerAction(request: AnsweredRequest): LedgerAction {
     // outcome is unknown until the owner reopens it, whose replayed ledger answers the retry.
     return request.reachedCommit ? "settle" : "failed";
   }
-  if (request.kind === "rollback" || request.control === "rollback") return "settle";
-  if (request.kind === "commit" || request.control === "commit") return "settle";
+  // A transaction end ran, so its duplicate must not end a later transaction: replay its answer.
+  const ends =
+    request.kind === "rollback" ||
+    request.control === "rollback" ||
+    request.kind === "commit" ||
+    request.control === "commit";
+  if (ends) return request.failed ? "failed" : "unchanged";
   const inTransaction = request.before !== "idle" || request.opened;
-  if (!inTransaction) return "settle";
+  if (!inTransaction) {
+    // A standalone write that failed before the write path (planning, lowering, a refusal) ran:
+    // run again later, it could succeed against changed state, out of its client's order. A read
+    // (or a prepare, subscription or admin call) runs again (R16.2).
+    const write =
+      request.kind === "write" ||
+      (request.kind === "statement" && request.plan !== "query" && request.plan !== "show");
+    return request.failed && write ? "failed" : "settle";
+  }
   if (request.failed || request.opened) return "statement";
   // A read (a query, or SHOW) runs again on a duplicate: it changed nothing to replay.
   return request.plan === "query" || request.plan === "show" ? "settle" : "statement";

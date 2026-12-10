@@ -114,6 +114,19 @@ export type Outcome =
       readonly command: string;
       readonly recordedAtMs: number;
     }
+  /**
+   * A standalone request that ran and wrote nothing: a write that changed no row (`lsn: null`),
+   * or a COMMIT or ROLLBACK with nothing to write. In memory only; a duplicate gets its answer
+   * back instead of running again (NOOP_WRITE_RESEND_REEXECUTES).
+   */
+  | {
+      readonly kind: "unchanged";
+      readonly counts: Readonly<Record<string, number>>;
+      /** Whether the statement asked for rows (RETURNING); it returned none it could keep. */
+      readonly returning: boolean;
+      readonly command: string;
+      readonly recordedAtMs: number;
+    }
   | { readonly kind: "failed"; readonly code: string; readonly recordedAtMs: number }
   /** A statement inside an open transaction: session-scoped, never durable. */
   | {

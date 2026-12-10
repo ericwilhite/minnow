@@ -654,3 +654,31 @@ it("a duplicate of an idle COMMIT never commits a later transaction", async () =
     await h.close();
   }
 });
+
+/**
+ * NOOP_WRITE_RESEND_REEXECUTES (design review 1, reproduced on main). An INSERT that failed
+ * because its table did not exist ran: its duplicate, after another client creates the table,
+ * must get the same failure, not insert a row out of its client's order.
+ */
+it("a write that failed in planning is not run again after the schema changes", async () => {
+  const h = new Harness();
+  await h.open();
+  const s = serve(h);
+  try {
+    const peer = raw(s.server, clientId),
+      other = raw(s.server, otherId);
+    const insert = peer.statement(1, "INSERT INTO t VALUES (1)");
+    peer.deliver(insert);
+    const first = await peer.reply(1);
+    expect(first.t).toBe("error");
+    await done(other, 1, "CREATE TABLE t (v int)");
+    peer.replies.length = 0;
+    peer.deliver({ ...insert, retry: true });
+    const again = await peer.reply(1);
+    expect(again.t === "error" ? again.error.name : again.t).toBe("RecordedFailureError");
+    expect(summaryOf(await done(other, 2, "SELECT v FROM t")).rowCount).toBe(0);
+  } finally {
+    await s.close();
+    await h.close();
+  }
+});

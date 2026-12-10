@@ -1341,11 +1341,12 @@ class Connection {
       (request.t === "write" && request.returning !== null && request.result.wantRows);
     if (wantedRows) {
       // Only a commit proves durability: a statement of an open transaction may still roll back.
+      // A standalone write that wrote nothing ended as such a commit would, with no rows kept.
       this.post({
         t: "error",
         seq: request.seq,
         error: toWireError(
-          outcome.kind === "committed"
+          outcome.kind === "committed" || outcome.kind === "unchanged"
             ? new CommittedWithoutResultError(counts)
             : new StatementWithoutResultError(counts),
         ),
@@ -2016,8 +2017,12 @@ class Connection {
     const now = this.#server.now();
     switch (action) {
       case "writePath":
-        // The write path recorded a commit that wrote; a no-effect commit records nothing.
-        if (outcome?.lsn === null) ledger.settle(this.clientId, request.seq);
+        // The write path recorded a commit that wrote. One that wrote nothing still ran: record
+        // it, so a duplicate is answered and not run again against later state.
+        if (outcome?.lsn === null) this.#recordUnchanged(request, planned, outcome, now);
+        return;
+      case "unchanged":
+        this.#recordUnchanged(request, planned, outcome, now);
         return;
       case "failed":
         ledger.record(this.clientId, request.seq, {
@@ -2041,6 +2046,23 @@ class Connection {
         ledger.settle(this.clientId, request.seq);
         return;
     }
+  }
+
+  #recordUnchanged(
+    request: Request,
+    planned: PlannedStatement | null,
+    outcome: RunOutcome | null,
+    now: number,
+  ): void {
+    this.#server.engine.ledger.record(this.clientId, request.seq, {
+      kind: "unchanged",
+      counts: outcome?.counts ?? {},
+      returning:
+        (planned?.kind === "modify" && planned.columns.length > 0) ||
+        (request.t === "write" && request.returning !== null),
+      command: outcome?.command ?? planned?.lowered.command ?? request.t.toUpperCase(),
+      recordedAtMs: now,
+    });
   }
 
   // ---- signals ----
