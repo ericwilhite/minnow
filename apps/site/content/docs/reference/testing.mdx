@@ -55,7 +55,9 @@ after generated declarations or asynchronous signatures change.
 (`--base <ref>` or `MINNOW_FAST_BASE=<ref>` for another, such as a stacked branch's base), builds the packages incrementally, and runs the version check,
 Prettier and ESLint on the changed files, the whole typecheck, and the unit test files the change
 can affect. `npm run check:fast -- --list` builds the packages, then prints the selected files and why each one
-runs, without running them. Any other argument goes to Vitest, such as `--shard=1/2`.
+runs, without running them. Any other argument goes to Vitest, such as `--shard=1/2`. Before it
+builds, it deletes built files in the packages' `dist/` whose source is gone, such as output left by
+another branch, which an incremental build keeps and tests and packing would otherwise load.
 
 A test file is affected when it changed; when its import graph reaches a changed file (through the
 packages' built `dist/` back to their sources, through the run's setup files, and through modules

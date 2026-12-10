@@ -20,7 +20,7 @@
  * runs the whole unit suite with coverage locally.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, totalmem } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +28,7 @@ import { createVitest } from "vitest/node";
 import {
   isGlobalInput,
   onlyScriptsChanged,
+  orphanedOutputs,
   selectTests,
   type Selection,
   testNodes,
@@ -139,6 +140,29 @@ function run(name: string, command: string, args: readonly string[], live = fals
 // Before selecting too: the graph runs through `dist/`, and a missing or stale build hides edges.
 // A replayed selection was planned against a build already; its tests still need one.
 if (!own.includes("--prepared")) {
+  // The build is incremental and keeps output whose source is gone (a deleted file, or another
+  // branch's); packing and tests would then load it.
+  // Each package's dist/ and its next/dist/ (packages/*/tsconfig.json and */next/tsconfig.json).
+  const dists = readdirSync(join(root, "packages")).flatMap((name) => [
+    `packages/${name}/dist`,
+    `packages/${name}/next/dist`,
+  ]);
+  const built = dists
+    .filter((dist) => existsSync(join(root, dist)))
+    .flatMap((dist) =>
+      readdirSync(join(root, dist), { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) =>
+          `${entry.parentPath}/${entry.name}`
+            .slice(root.length + 1)
+            .split("\\")
+            .join("/"),
+        ),
+    );
+  const orphans = orphanedOutputs(built, (path) => existsSync(join(root, path)));
+  for (const file of orphans) rmSync(join(root, file));
+  if (orphans.length > 0)
+    console.log(`check:fast: removed ${String(orphans.length)} built files with no source left`);
   const prepared = await run("build", "npm", ["run", "test:prepare"]);
   if (prepared.code !== 0) {
     process.stdout.write(prepared.output);

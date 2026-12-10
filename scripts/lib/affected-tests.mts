@@ -185,6 +185,21 @@ export function sourceOf(file: string, exists: (path: string) => boolean): strin
   return candidates.find(exists) ?? null;
 }
 
+/**
+ * Built files whose source is gone, such as a deleted module's output or another branch's: an
+ * incremental build never removes them, so tests and packing would load code the checkout lacks.
+ * Every package's `dist/` is compiled from the `src/` beside it; `.tsbuildinfo` is the build's own.
+ */
+export function orphanedOutputs(
+  files: readonly string[],
+  exists: (path: string) => boolean,
+): string[] {
+  return files.filter(
+    (file) =>
+      file.includes("/dist/") && !file.endsWith(".tsbuildinfo") && sourceOf(file, exists) === null,
+  );
+}
+
 const URL_REFERENCE = /new URL\(\s*(["'`])([^"'`$]+)\1\s*,\s*import\.meta\.url\s*\)/gu;
 const FILES = new Set(["node:fs", "node:fs/promises", "fs", "fs/promises"]);
 const PROCESSES = new Set([
