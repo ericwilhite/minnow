@@ -240,11 +240,111 @@ const witnesses = fc.oneof(
     ]),
 );
 
+/**
+ * Segments between `%` that the matcher searches for (not its anchored head), over a small
+ * alphabet where partial matches and overlaps are common: `a` and `b` mostly, with a case pair
+ * and 2- and 4-byte characters. Each segment holds literals, `_` and escaped characters (`%`, `_`,
+ * the escape itself, a letter). The text holds an instance of each segment in order, each after
+ * noise that may begin a partial match of it, so a search must resume past a failed start. The
+ * pattern ends with `%`, with the last segment (which must end the text: the text may also hold
+ * it earlier), or with a dangling escape after the last segment (22025 exactly when that
+ * segment occurs with text after it).
+ */
+type Token = { kind: "literal" | "escaped"; c: string } | { kind: "any" };
+const SEARCHED = Array.from("aaabbAä😀");
+const token = fc.oneof(
+  {
+    weight: 6,
+    arbitrary: fc.constantFrom(...SEARCHED).map((c): Token => ({ kind: "literal", c })),
+  },
+  { weight: 2, arbitrary: fc.constant<Token>({ kind: "any" }) },
+  {
+    weight: 1,
+    arbitrary: fc.constantFrom("%", "_", "escape", "a").map((c): Token => ({ kind: "escaped", c })),
+  },
+);
+const searched = fc
+  .tuple(
+    fc.array(fc.array(token, { minLength: 1, maxLength: 4 }), { minLength: 1, maxLength: 3 }),
+    fc.constantFrom(null, "!", "汉"),
+    fc.array(fc.tuple(word(SEARCHED, 0, 2), fc.nat(4), fc.constantFrom(...SEARCHED)), {
+      minLength: 3,
+      maxLength: 3,
+    }),
+    fc.constantFrom("%", "last", "last", "dangling", "dangling"),
+    fc.boolean(),
+    word(SEARCHED, 0, 2),
+    fc.array(fc.constantFrom(...SEARCHED), { minLength: 4, maxLength: 4 }),
+  )
+  .map(([segments, escape, noise, tail, earlier, after, fill]): LikeCase => {
+    const esc = escape ?? "\\";
+    // A character the escaped token stands for, and what `_` takes in the text.
+    const char = (t: Token, k: number) =>
+      t.kind === "any" ? (fill[k % fill.length] ?? "a") : t.c === "escape" ? esc : t.c;
+    const render = (seg: readonly Token[]) =>
+      seg
+        .map((t) => (t.kind === "any" ? "_" : t.kind === "escaped" ? esc + char(t, 0) : t.c))
+        .join("");
+    const instance = (seg: readonly Token[]) => seg.map((t, k) => char(t, k)).join("");
+    const shapes: string[] = [];
+    let text = "";
+    segments.forEach((seg, k) => {
+      const [pre, cut, other] = noise[k] ?? ["", 0, "b"];
+      // Noise, then a prefix of the instance broken by another character, then the instance.
+      const chars = seg.map((t, i) => char(t, i));
+      const broken = Math.min(cut, chars.length - 1);
+      text += pre + (broken === 0 ? "" : chars.slice(0, broken).join("") + other) + chars.join("");
+      // The start at the broken prefix fails (even case-folded) where a literal meets `other`.
+      const at = seg[broken];
+      if (broken > 0 && at?.kind !== "any" && other.toLowerCase() !== chars[broken]?.toLowerCase())
+        shapes.push(
+          seg.some((t) => t.kind === "any")
+            ? "underscore segment after failed start"
+            : "segment after partial match",
+        );
+      if (seg.some((t) => t.kind === "escaped")) shapes.push("escaped character in segment");
+    });
+    const last = segments[segments.length - 1] ?? [];
+    let pattern = `%${segments.map(render).join("%")}`;
+    if (tail === "%") pattern += "%";
+    if (tail === "last" && earlier) {
+      // The last segment also occurs before the end: the match must take the one at the end.
+      text = instance(last) + after + text;
+      shapes.push("last segment also earlier");
+    }
+    if (tail === "dangling") {
+      pattern += esc;
+      text += after;
+      shapes.push(after === "" ? "dangling escape at text end" : "dangling escape after segment");
+    }
+    return [text, pattern, escape, ["searched segments", ...shapes]];
+  });
+
+/**
+ * `%w%` where w is the text's last characters, then its first: w would occur only if a search
+ * read on past the row's end into the next row's bytes, which in a flat vector are this text
+ * again. PG answers false.
+ */
+const pastRowEnd = fc
+  .tuple(fc.array(fc.constantFrom(...SEARCHED), { minLength: 2, maxLength: 5 }), fc.nat())
+  .map(([chars, k]): LikeCase => {
+    const tail = chars.slice(chars.length - 1 - (k % (chars.length - 1)));
+    return [chars.join(""), `%${tail.join("")}${chars[0] ?? ""}%`, null, ["segment past row end"]];
+  });
+
 const likeCase = fc.oneof(
   { arbitrary: independent, weight: 3 },
   { arbitrary: derived, weight: 2 },
   { arbitrary: prefixPercent, weight: 1 },
   { arbitrary: witnesses, weight: 3 },
+);
+
+/** The matcher's cases: `likeCase` (the safe-pattern property's too) and the searched arms. Runs
+ * rose from 320 to 500 with them, so `likeCase` keeps its share of runs per seed. */
+const matcherCase = fc.oneof(
+  { arbitrary: likeCase, weight: 9 },
+  { arbitrary: searched, weight: 3 },
+  { arbitrary: pastRowEnd, weight: 2 },
 );
 
 it.each(seedsFor("next-like", [0xb781, 0xb782]))(
@@ -256,7 +356,7 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
       await pg.waitReady;
       await fc.assert(
         fc.asyncProperty(
-          likeCase,
+          matcherCase,
           fc.constantFrom("like", "ilike"),
           fc.boolean(),
           fc.constantFrom(
@@ -334,6 +434,13 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
               const answer = q.rows[0]?.x;
               // A NULL pattern skips escape validation, so only a Boolean answer exercised it.
               if (escape === "\uffff" && typeof answer === "boolean") reach.reach("U+FFFF escape");
+              // Only a flat vector's first row has another row's bytes after it.
+              if (
+                shapes.includes("segment past row end") &&
+                answer === negated &&
+                (form === "flat" || form === "C" || form === "POSIX")
+              )
+                reach.reach("segment past row end");
               if (shapes.includes("derived pattern") && answer === !negated)
                 reach.reach("derived match");
               for (const shape of [
@@ -344,11 +451,16 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
                 "percent retry over 4-byte text",
                 "empty text before percent",
                 "garbage before text",
+                "dangling escape at text end",
               ] as const)
                 if (answer === negated && shapes.includes(shape)) reach.reach(shape);
               for (const shape of [
                 "exhausted text before trailing percent",
                 "retry at pattern end",
+                "segment after partial match",
+                "underscore segment after failed start",
+                "escaped character in segment",
+                "last segment also earlier",
               ] as const)
                 if (answer === !negated && shapes.includes(shape)) reach.reach(shape);
             } catch (e) {
@@ -370,6 +482,11 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
                 shapes.includes("percent after underscores")
               )
                 reach.reach("percent after underscores");
+              if (
+                (e as { code: string }).code === "22025" &&
+                shapes.includes("dangling escape after segment")
+              )
+                reach.reach("dangling escape after segment");
             }
             if (shapes.includes("derived pattern")) reach.reach("derived pattern");
             reach.reach(mode);
@@ -382,7 +499,7 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
         ),
         {
           seed,
-          numRuns: 320,
+          numRuns: 500,
           examples: [
             [["Ä", "ä", null, []], "ilike", false, "flat"],
             [["Ä", "ä", null, []], "ilike", false, "C"],
@@ -696,4 +813,49 @@ it("reuses charged bool output and never evaluates unselected or NULL pattern er
       selection: null,
     }),
   ).toEqual([null, null]);
+});
+
+it("charges a searched segment's tables to the arena once, and searches directly when refused", () => {
+  // An 81-character middle segment: its folded characters and failure function, 4 bytes each.
+  const segment = `${"ab".repeat(40)}c`;
+  const expr: ScalarExpr = {
+    op: "like",
+    mode: "like",
+    negated: false,
+    arg: { op: "column", index: 0, type: TEXT },
+    pattern: { op: "column", index: 1, type: TEXT },
+    escape: null,
+    type: BOOL,
+  };
+  const batch: Batch = {
+    columns: [texts([`x${"ab".repeat(60)}c y`, "abab"]), texts([`%${segment}%`, `%${segment}%`])],
+    length: 2,
+    selection: null,
+  };
+  for (const refused of [false, true]) {
+    let charged = 0,
+      limit = Infinity;
+    const arena = new OutputArena(
+      {
+        allocate(n) {
+          if (charged + n > limit) return false;
+          charged += n;
+          return true;
+        },
+        free(n) {
+          charged -= n;
+        },
+      },
+      2,
+    );
+    const compiled = compileExpr(expr, { arena, input: [TEXT, TEXT], params: { slots: [] } });
+    const before = charged;
+    if (refused) limit = before;
+    const out = compiled.evaluate(batch, null);
+    expect([valueAt(out, 0), valueAt(out, 1)]).toEqual([true, false]);
+    // Both rows' segments fit the tables the first one charged.
+    expect(charged - before).toBe(refused ? 0 : 8 * 81);
+    arena.close();
+    expect(charged).toBe(0);
+  }
 });

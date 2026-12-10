@@ -5551,6 +5551,13 @@ export const LIKE_REACH = [
   "retry at pattern end",
   "garbage before text",
   "percent after underscores",
+  "segment after partial match",
+  "underscore segment after failed start",
+  "escaped character in segment",
+  "last segment also earlier",
+  "dangling escape at text end",
+  "dangling escape after segment",
+  "segment past row end",
   "U+FFFF escape",
 ] as const;
 
