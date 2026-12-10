@@ -37,6 +37,10 @@ const files: Record<string, string> = {
     'import { createRequire } from "node:module";\nimport { it } from "vitest";\n' +
     "const require = createRequire(import.meta.url);\n" +
     'it("requires", () => void require("./input.json"));\n',
+  // Resolves a path through the ambient CommonJS require, with no node:module import.
+  "resolved.test.ts":
+    'import { it } from "vitest";\n' +
+    'it("resolves", () => void require.resolve("./input.json"));\n',
   // Sees its input through an import edge only.
   "plain.test.ts":
     'import { it } from "vitest";\nimport { value } from "./one.ts";\nit("x", () => void value);\n',
@@ -59,12 +63,14 @@ it("selects consumers whose inputs no import edge shows", async () => {
     expect(opaque["computed.test.ts"]).toMatch(/computed specifier/u);
     expect(opaque["dist-consumer.test.ts"]).toMatch(/packages\/x\/src\/corpus\.ts reads files/u);
     expect(opaque["required.test.ts"]).toMatch(/require/u);
+    expect(opaque["resolved.test.ts"]).toMatch(/require/u);
     expect(opaque["plain.test.ts"]).toBeNull();
     expect(selectTests(nodes, ["docs/new.mdx"]).files).toEqual([
       "bare-read.test.ts",
       "computed.test.ts",
       "dist-consumer.test.ts",
       "required.test.ts",
+      "resolved.test.ts",
     ]);
     expect(selectTests(nodes, ["one.ts"]).files).toContain("plain.test.ts");
   } finally {

@@ -125,6 +125,12 @@ it("finds a module opaque when the graph cannot see its inputs", () => {
   expect(opacityOf("const m = await import(`./${name}.js`);")).toBe("imports a computed specifier");
   expect(opacityOf("const m = await import(`./fixed.js`);")).toBeNull();
   expect(opacityOf('const data = require("./input.json");')).toBe("loads modules with require");
+  expect(opacityOf('const p = require.resolve("./input.json");')).toBe(
+    "loads modules with require",
+  );
+  expect(opacityOf("load(require);")).toBe("loads modules with require");
+  // A member named require is not the CommonJS binding.
+  expect(opacityOf("options.require(x);\nconst o = { require: 1 };")).toBeNull();
   expect(opacityOf('import { createRequire } from "node:module";')).toBe(
     "loads modules with require",
   );

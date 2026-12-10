@@ -59,7 +59,7 @@ export const DECLARED: ReadonlyMap<string, string> = new Map([
   [
     "scripts/pglite-snapshot.client.ts",
     "a global input; reads the run's PGlite snapshot, a temporary file unless " +
-      "MINNOW_PGLITE_SNAPSHOT names a checkout file, which testNodes then adds as a read",
+      "MINNOW_PGLITE_SNAPSHOT names one, which makes its consumers opaque in testNodes",
   ],
   [
     "packages/core/src/next/testing/replay-admission.test-support.ts",
@@ -197,6 +197,20 @@ const BUNDLERS = new Set(["esbuild", "rollup", "vite", "typescript"]);
 /** CommonJS loaders: Vite's graph has no edge for what `require` loads. */
 const LOADERS = new Set(["node:module", "module"]);
 
+/** Whether an identifier names a member (`x.require`, `{ require: … }`) rather than a binding. */
+function isMemberName(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  return (
+    (ts.isPropertyAccessExpression(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isPropertyDeclaration(parent) ||
+      ts.isPropertySignature(parent) ||
+      ts.isMethodDeclaration(parent) ||
+      ts.isMethodSignature(parent)) &&
+    parent.name === node
+  );
+}
+
 /**
  * Why a module's inputs are invisible to the graph, or null, read from its syntax: it imports
  * the file system (any path it reads, relative to anything, may be a checkout file), starts
@@ -204,7 +218,7 @@ const LOADERS = new Set(["node:module", "module"]);
  * a plain string literal.
  */
 export function opacityOf(text: string, fileName = "module.ts"): string | null {
-  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
   const found = new Set<string>();
   const specifier = (name: string) => {
     if (FILES.has(name)) found.add("reads files");
@@ -221,11 +235,11 @@ export function opacityOf(text: string, fileName = "module.ts"): string | null {
       ts.isStringLiteral(node.moduleSpecifier)
     )
       specifier(node.moduleSpecifier.text);
+    else if (ts.isIdentifier(node) && node.text === "require" && !isMemberName(node))
+      // Any value use: `require(...)`, `require.resolve(...)`, or `require` passed along.
+      found.add("loads modules with require");
     else if (ts.isCallExpression(node)) {
-      const dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const required = ts.isIdentifier(node.expression) && node.expression.text === "require";
-      if (required) found.add("loads modules with require");
-      else if (dynamic) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
         const [first] = node.arguments;
         if (!literal(first)) found.add("imports a computed specifier");
         else if (first !== undefined) specifier((first as ts.StringLiteral).text);
@@ -321,13 +335,9 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
     return found;
   };
   const exists = (path: string) => existsSync(join(root, path));
-  // A snapshot path set by hand may point into the checkout; its consumers then read that file.
-  const snapshotOverride = ((): string | null => {
-    const path = (process.env.MINNOW_PGLITE_SNAPSHOT ?? "").trim();
-    if (path === "" || path === "off") return null;
-    const inside = repo(resolve(root, path));
-    return inside.startsWith("..") || inside === "" ? null : inside;
-  })();
+  // A snapshot path set by hand can reach any file, through links too; its consumers always run.
+  const snapshot = (process.env.MINNOW_PGLITE_SNAPSHOT ?? "").trim();
+  const snapshotOverride = snapshot !== "" && snapshot !== "off";
   const opacity = new Map<string, string | null>();
   const opacityOfSource = (source: string) => {
     let why = opacity.get(source);
@@ -359,9 +369,9 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
           if (why !== null) opaque ??= `${source} ${why}`;
         }
       }
+      if (snapshotOverride && imports.has("scripts/pglite-snapshot.client.ts"))
+        opaque ??= "reads the snapshot MINNOW_PGLITE_SNAPSHOT names";
       const reads = new Set([...own.reads, ...shared.reads]);
-      if (snapshotOverride !== null && imports.has("scripts/pglite-snapshot.client.ts"))
-        reads.add(snapshotOverride);
       return {
         file,
         imports: [...imports],

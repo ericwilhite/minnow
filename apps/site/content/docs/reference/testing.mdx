@@ -63,9 +63,11 @@ named by `new URL(…, import.meta.url)`, such as workers and bundle entries); w
 names a changed path with `new URL(…, import.meta.url)`; or when it belongs to a reach campaign with
 an affected or changed file, so the union check always has every part. Selection fails closed: a
 test whose graph imports the file system, starts processes or workers, runs a bundler or compiler,
-imports a computed specifier, or loads built output with no source beside it runs on every change,
-unless `DECLARED` in `scripts/lib/affected-tests.mts` says why the graph already sees all its
-inputs. That is about 80 files and 15 CPU-minutes. A change to the lockfile, a manifest beyond its
+imports a computed specifier, uses CommonJS `require` (including `require.resolve`), or loads built
+output with no source beside it runs on every change, unless `DECLARED` in
+`scripts/lib/affected-tests.mts` says why the graph already sees all its inputs. That is about 80
+files and 15 CPU-minutes. Setting `MINNOW_PGLITE_SNAPSHOT` to a path makes every test that reads the
+PGlite snapshot run too, since that path can lead anywhere. A change to the lockfile, a manifest beyond its
 `scripts`, compiler or test configuration, or test setup runs every file.
 
 It is not the merge gate. Lint checks only the changed files (the whole repository when the lint
