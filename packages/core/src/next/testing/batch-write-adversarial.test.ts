@@ -571,3 +571,21 @@ it("key-only upsert refuses as SQL ON CONFLICT DO UPDATE SET pk = EXCLUDED.pk do
     await owner.close();
   }
 });
+
+it("an upsert naming no column is not a key-only upsert: it inserts defaults or does nothing", async () => {
+  const owner = await publicOwner();
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    await db.execute("CREATE TABLE t (id INT DEFAULT 7 PRIMARY KEY, v TEXT DEFAULT 'default')");
+    expect((await db.upsert("t", [])).affectedRows).toBe(0);
+    expect((await db.upsert("t", { columns: {} })).affectedRows).toBe(0);
+    expect((await db.upsert("t", [{}])).affectedRows).toBe(1);
+    expect((await db.query("SELECT id, v FROM t")).tuples()).toEqual([[7, "default"]]);
+    await db.execute("UPDATE t SET v = 'kept'");
+    // A conflict on the default key updates nothing: there is no supplied column to set.
+    expect((await db.upsert("t", [{}])).affectedRows).toBe(1);
+    expect((await db.query("SELECT id, v FROM t")).tuples()).toEqual([[7, "kept"]]);
+  } finally {
+    await owner.close();
+  }
+});
