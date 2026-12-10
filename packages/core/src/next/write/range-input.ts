@@ -363,8 +363,9 @@ export class RunRangeInput implements RangeInput {
     }
     return count;
   }
-  /** Initial seek over certified fixed-width put pages, before creating the entry generator.
-   * Directory lengths are checksummed metadata; no skipped block or key is materialized.
+  /** Seek over certified fixed-width put pages: from the first block before the entry generator
+   * exists, or past a loaded block that skipBlock consumed to its end. Directory lengths are
+   * checksummed metadata; no skipped block or key is materialized.
    */
   skipPages(max: number, entryBytes: number): MaybePromise<number> {
     const work = this.#skipPages(max, entryBytes);
@@ -377,6 +378,19 @@ export class RunRangeInput implements RangeInput {
   *#skipPages(max: number, entryBytes: number): Generator<Promise<unknown>, number, unknown> {
     this.#fixedEntryBytes = entryBytes;
     let skipped = 0;
+    if (this.#loadedBlock !== null) {
+      const last = this.direction > 0 ? this.#count - 1 : 0;
+      if (this.#waiting || this.#ordinal !== last)
+        throw new TypeError("Only a consumed block can be left by directory lengths");
+      // The suspended entry frame would step the directory again: the next advance starts a
+      // fresh one at the block this seek lands on.
+      this.#walk?.return();
+      this.#walk = null;
+      let ready = this.#directory.step();
+      if (ready instanceof Promise) ready = (yield ready) as boolean;
+      if (!ready) return 0;
+      this.#block += this.direction;
+    }
     while (!this.#stopped() && skipped < max) {
       const ref = this.#directory.current;
       if (ref === null) break;

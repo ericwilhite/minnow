@@ -13,13 +13,18 @@ import {
   Harness,
   autocommit,
   batch,
+  BIG,
   column,
   INT,
   ints,
   locators,
   rules,
   tableInput,
+  TEXT,
+  texts,
 } from "./test-support.js";
+import type { PhysicalType } from "../types.js";
+import type { FlatVector, VectorData } from "../vector/vector.js";
 import { need } from "./bytes.js";
 import { Governor } from "../memory/governor.js";
 import { RunRangeInput } from "./range-input.js";
@@ -33,11 +38,16 @@ afterAll(async () => {
   reach.assertReached();
 });
 
-async function locate(view: Snapshot, table: number, ids: number[]): Promise<number[]> {
+async function locate(
+  view: Snapshot,
+  table: number,
+  ids: number[],
+  type: PhysicalType = INT,
+): Promise<number[]> {
   const keys = new KeyBatch(FREE);
   encodeKeyBatch(
     "equality",
-    [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+    [{ vector: ints(ids, type), direction: "asc", nulls: "first" }],
     { length: ids.length, selection: null },
     keys,
   );
@@ -55,7 +65,13 @@ async function locate(view: Snapshot, table: number, ids: number[]): Promise<num
   }
 }
 
-async function check(view: Snapshot, table: number, source: string, offset: number): Promise<void> {
+async function check(
+  view: Snapshot,
+  table: number,
+  source: string,
+  offset: number,
+  type: PhysicalType = INT,
+): Promise<void> {
   for (const direction of ["asc", "desc"] as const) {
     reach.reach(direction);
     if (direction === "desc" && offset >= 546) reach.reach("descending multiple pages");
@@ -70,6 +86,7 @@ async function check(view: Snapshot, table: number, source: string, offset: numb
       view,
       table,
       result.rows.map((r) => r.id),
+      type,
     );
     const index = view.index(table, view.catalog.table(table)?.primaryKey ?? 0);
     if (index.planRange === undefined) throw new Error("admitted range capability missing");
@@ -126,8 +143,11 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
         ),
         fc.integer({ min: 0, max: 60 }),
         fc.boolean(),
-        async (values, actions, offset, stored) => {
+        fc.boolean(),
+        async (values, actions, offset, stored, wide) => {
           reach.beginHistory();
+          const key = wide ? BIG : INT;
+          reach.reach(wide ? "int64 key" : "int32 key");
           await need(pg).exec(
             "DROP TABLE IF EXISTS t, old, pending; CREATE TABLE t(id int PRIMARY KEY)",
           );
@@ -141,11 +161,11 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                 (
                   await s.changeCatalog({
                     kind: "createTable",
-                    table: tableInput("t", [column("id", INT, false)]),
+                    table: tableInput("t", [column("id", key, false)]),
                   })
                 ).id ?? 0;
             });
-            await autocommit(p, (s) => s.table(table).insert(batch(ints(values)), null));
+            await autocommit(p, (s) => s.table(table).insert(batch(ints(values, key)), null));
             if (stored) {
               await p.recycleLog();
               await p.quiesce();
@@ -168,24 +188,26 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                 const pin = p.pin();
                 try {
                   if (a.kind === "insert" || ids.length === 0) {
-                    await autocommit(p, (s) => s.table(table).insert(batch(ints([added])), null));
+                    await autocommit(p, (s) =>
+                      s.table(table).insert(batch(ints([added], key)), null),
+                    );
                     await need(pg).query("INSERT INTO t VALUES ($1)", [added]);
                     reach.reach("insert");
                   } else if (a.kind === "delete") {
-                    const at = await locate(pin, table, [chosen]);
+                    const at = await locate(pin, table, [chosen], key);
                     await autocommit(p, (s) =>
                       s.table(table).delete(batch(locators(at, table)), null),
                     );
                     await need(pg).query("DELETE FROM t WHERE id=$1", [chosen]);
                     reach.reach("delete");
                   } else {
-                    const at = await locate(pin, table, [chosen]);
+                    const at = await locate(pin, table, [chosen], key);
                     await autocommit(p, (s) =>
                       s
                         .table(table, {
                           assigned: [need(need(p.catalog.table(table)).columns[0]).id],
                         })
-                        .update(batch(locators(at, table), ints([added])), null),
+                        .update(batch(locators(at, table), ints([added], key)), null),
                     );
                     await need(pg).query("UPDATE t SET id=$1 WHERE id=$2", [added, chosen]);
                     reach.reach("update");
@@ -205,7 +227,7 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                 for (let from = 0; from < 20; from += 4) {
                   const s = tx.statement({ rules }),
                     ids = Array.from({ length: 4 }, (_, k) => -200 + from + k);
-                  await s.table(table).insert(batch(ints(ids)), null);
+                  await s.table(table).insert(batch(ints(ids, key)), null);
                   await s.end();
                   await need(pg).query("INSERT INTO pending SELECT unnest($1::int[])", [ids]);
                 }
@@ -219,7 +241,7 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                         (m) => m.staged !== null && m.visibleRowIdEnd(outsider.bound) !== Infinity,
                       ),
                   ).toBe(true);
-                  for (const n of [0, offset, 100]) await check(outsider, table, "t", n);
+                  for (const n of [0, offset, 100]) await check(outsider, table, "t", n, key);
                   reach.reach("other staged rows");
                 } finally {
                   outsider.release();
@@ -227,7 +249,7 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                 reach.reach("old pin");
                 const own = tx.statement({ rules });
                 try {
-                  await check(own.view, table, "pending", offset);
+                  await check(own.view, table, "pending", offset, key);
                   reach.reach("own earlier statement");
                 } finally {
                   await own.end();
@@ -236,7 +258,7 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                   [old, "old"],
                   [current, "t"],
                 ] as const) {
-                  for (const n of [0, offset, 100]) await check(view, table, source, n);
+                  for (const n of [0, offset, 100]) await check(view, table, source, n, key);
                 }
                 const late = p.pin();
                 try {
@@ -250,14 +272,14 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
                     tx.rollback();
                     reach.reach("rollback");
                   }
-                  await check(late, table, "t", offset);
+                  await check(late, table, "t", offset, key);
                   const after = p.pin();
                   try {
-                    await check(after, table, offset % 2 === 0 ? "pending" : "t", offset);
+                    await check(after, table, offset % 2 === 0 ? "pending" : "t", offset, key);
                   } finally {
                     after.release();
                   }
-                  await check(current, table, "t", offset);
+                  await check(current, table, "t", offset, key);
                 } finally {
                   late.release();
                 }
@@ -277,6 +299,257 @@ for (const seed of seedsFor("next-write-range-skip", [0xb701, 0xb702]))
       { seed, numRuns: 12 },
     );
   }, 120_000);
+
+it("skips fixed-width primary keys by directory lengths without reading skipped blocks", async () => {
+  const rows = 4000;
+  // Reverse insertion: the run's order comes from the keys, not the insertion order.
+  const ids = Array.from({ length: rows }, (_, i) => rows - 1 - i);
+  const flat = (type: PhysicalType, data: VectorData): FlatVector => ({
+    form: "flat",
+    type,
+    length: rows,
+    validity: null,
+    data,
+  });
+  const int64 = (values: number[]) =>
+    ({ layout: "int64", values: { repr: "safe", values: Float64Array.from(values) } }) as const;
+  const shapes = [
+    { name: "int32" as const, fixed: true, columns: [column("id", INT, false)], data: [ints(ids)] },
+    {
+      name: "int64" as const,
+      fixed: true,
+      columns: [column("id", BIG, false)],
+      data: [ints(ids, BIG)],
+    },
+    {
+      name: "composite" as const,
+      fixed: true,
+      columns: [column("a", INT, false), column("b", BIG, false)],
+      primaryKey: [0, 1],
+      data: [ints(ids.map((i) => i % 3)), ints(ids, BIG)],
+    },
+    {
+      // Every fixed-width kind, wide enough (137 key bytes) for a two-byte key length.
+      name: "every fixed kind" as const,
+      fixed: true,
+      columns: [
+        column("b", { kind: "bool" }, false),
+        column("d", { kind: "date" }, false),
+        column("tm", { kind: "time" }, false),
+        column("ts", { kind: "timestamp", zoned: true }, false),
+        column("f8", { kind: "float64" }, false),
+        column("f4", { kind: "float32" }, false),
+        column("u1", { kind: "uuid" }, false),
+        column("u2", { kind: "uuid" }, false),
+        column("u3", { kind: "uuid" }, false),
+        column("u4", { kind: "uuid" }, false),
+        column("iv", { kind: "interval" }, false),
+        column("id", BIG, false),
+      ],
+      primaryKey: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      data: [
+        flat({ kind: "bool" }, { layout: "bool", values: Uint8Array.from(ids, (i) => i % 2) }),
+        ints(
+          ids.map((i) => (i % 5) - 2),
+          { kind: "date" },
+        ),
+        flat({ kind: "time" }, int64(ids.map((i) => (i % 3) * 1e6))),
+        flat({ kind: "timestamp", zoned: true }, int64(ids.map((i) => -(i % 4) * 1e9))),
+        flat(
+          { kind: "float64" },
+          { layout: "f64", values: Float64Array.from(ids, (i) => (i % 7) - 3.5) },
+        ),
+        flat({ kind: "float32" }, { layout: "f32", values: Float32Array.from(ids, (i) => i % 2) }),
+        ...[0, 1, 2, 3].map((u) =>
+          flat(
+            { kind: "uuid" },
+            {
+              layout: "fixed16",
+              bytes: Uint8Array.from({ length: ids.length * 16 }, (_, k) => (k * (u + 3)) & 0xff),
+            },
+          ),
+        ),
+        flat(
+          { kind: "interval" },
+          {
+            layout: "interval",
+            months: Int32Array.from(ids, (i) => i % 2),
+            days: Int32Array.from(ids, (i) => -(i % 3)),
+            micros: int64(ids.map((i) => i % 5)).values,
+          },
+        ),
+        ints(ids, BIG),
+      ],
+    },
+    {
+      name: "text" as const,
+      fixed: false,
+      columns: [column("id", TEXT, false)],
+      data: [texts(ids.map((i) => String(i).padStart(5, "0")))],
+    },
+  ];
+  for (const shape of shapes) {
+    reach.beginHistory();
+    const h = new Harness("strict", "memory"),
+      p = await h.open();
+    let t = 0;
+    try {
+      await autocommit(p, async (s) => {
+        t =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput("t", shape.columns, {
+                ...(shape.primaryKey ? { primaryKey: shape.primaryKey } : {}),
+              }),
+            })
+          ).id ?? 0;
+      });
+      await autocommit(p, (s) => s.table(t).insert(batch(...shape.data), null));
+      await p.recycleLog();
+      await p.quiesce();
+      const pin = p.pin();
+      const index = pin.index(t, need(need(p.catalog.table(t)).primaryKey));
+      try {
+        for (const direction of ["asc", "desc"] as const) {
+          // The oracle is the ordinary visibility merge, which never skips.
+          const all: number[] = [],
+            out = new Float64Array(97);
+          const full = index.range(ALL, direction);
+          for (let n; (n = await full.next(out)) > 0;) all.push(...out.subarray(0, n));
+          full.close();
+          expect(all.length).toBe(rows);
+          for (const offsets of [
+            [1],
+            [214],
+            [215],
+            [216],
+            [2150],
+            [3999],
+            [4000],
+            [4001],
+            [107, 2043],
+            [215, 215],
+            [0, 3998, 1],
+          ]) {
+            const pages = vi.spyOn(RunRangeInput.prototype, "skipPages");
+            const advance = vi.spyOn(RunRangeInput.prototype, "advance");
+            const cursor = index.range(ALL, direction);
+            try {
+              let at = 0;
+              for (const n of offsets) {
+                const before = advance.mock.calls.length;
+                expect(await cursor.skip(n)).toBe(Math.min(n, rows - at));
+                at = Math.min(rows, at + n);
+                // A directory skip reads at most the block it lands in.
+                if (shape.fixed)
+                  expect(
+                    advance.mock.calls.length - before,
+                    `${shape.name} ${direction} ${String(offsets)}`,
+                  ).toBeLessThanOrEqual(1);
+              }
+              // Variable-width keys cannot be counted from lengths: they resolve entry by entry.
+              if (!shape.fixed) expect(pages).not.toHaveBeenCalled();
+              const rest: number[] = [];
+              for (let n; (n = await cursor.next(out)) > 0;) rest.push(...out.subarray(0, n));
+              expect(rest).toEqual(all.slice(at));
+              reach.reach(`fixed-width ${shape.name}`);
+            } finally {
+              cursor.close();
+              pages.mockRestore();
+              advance.mockRestore();
+            }
+          }
+        }
+      } finally {
+        pin.release();
+      }
+    } finally {
+      await h.close();
+    }
+    expect(h.governor.usedBytes).toBe(0);
+  }
+});
+
+it("counts a partly visible staged run entry by entry", async () => {
+  // Rolling back to a savepoint truncates a staged memtable's marks but not its stored run, so
+  // the run stays pure but bounded: lengths would count the rolled-back rows too.
+  reach.beginHistory();
+  const h = new Harness("strict", "memory", 1000),
+    p = await h.open();
+  let t = 0;
+  try {
+    await autocommit(p, async (s) => {
+      t =
+        (
+          await s.changeCatalog({
+            kind: "createTable",
+            table: tableInput("t", [column("id", BIG, false)]),
+          })
+        ).id ?? 0;
+    });
+    const tx = await p.begin();
+    try {
+      const insert = async (from: number, length: number) => {
+        const s = tx.statement({ rules });
+        const ids = Array.from({ length }, (_, i) => from + i);
+        await s.table(t).insert(batch(ints(ids, BIG)), null);
+        await s.end();
+      };
+      await insert(0, 600);
+      const point = tx.savepoint();
+      // The first memtable freezes at 1,000 rows; the next admission stages it.
+      await insert(600, 600);
+      await insert(1200, 1);
+      tx.rollbackTo(point);
+      const reader = tx.statement({ rules });
+      try {
+        const view = reader.view;
+        expect(
+          view
+            .internalTable(t)
+            .tableView.memtables.some(
+              (m) => m.staged !== null && m.visibleRowIdEnd(view.bound) !== Infinity,
+            ),
+        ).toBe(true);
+        const index = view.index(t, need(need(p.catalog.table(t)).primaryKey));
+        for (const direction of ["asc", "desc"] as const)
+          for (const offsets of [[700], [100, 600], [599, 1], [0, 2000]]) {
+            const cursor = index.range(ALL, direction);
+            try {
+              let at = 0;
+              for (const n of offsets) {
+                expect(await cursor.skip(n)).toBe(Math.min(n, 600 - at));
+                at = Math.min(600, at + n);
+              }
+              const out = new Float64Array(700);
+              const n = await cursor.next(out);
+              expect(n).toBe(600 - at);
+              const expected = await locate(
+                view,
+                t,
+                Array.from({ length: 600 - at }, (_, i) =>
+                  direction === "asc" ? at + i : 599 - at - i,
+                ),
+                BIG,
+              );
+              expect(Array.from(out.subarray(0, n))).toEqual(expected);
+            } finally {
+              cursor.close();
+            }
+          }
+        reach.reach("bounded staged run");
+      } finally {
+        await reader.end();
+      }
+    } finally {
+      tx.rollback();
+    }
+  } finally {
+    await h.close();
+  }
+  expect(h.governor.usedBytes).toBe(0);
+});
 
 it("drains disjoint stored blocks, mixes next/skip, and refuses bad counts", async () => {
   const h = new Harness("strict", "memory"),
@@ -359,8 +632,11 @@ for (const seed of seedsFor("next-write-range-skip-pages", [0xb703]))
         fc.integer({ min: 300, max: 2000 }),
         fc.integer({ min: 0, max: 100000 }),
         fc.boolean(),
-        async (count, choice, reverse) => {
+        fc.boolean(),
+        async (count, choice, reverse, wide) => {
           reach.beginHistory();
+          const key = wide ? BIG : INT;
+          if (wide) reach.reach("fixed page counts int64");
           const ids = Array.from({ length: count }, (_, i) => i - 1000);
           if (reverse) {
             ids.reverse();
@@ -377,16 +653,16 @@ for (const seed of seedsFor("next-write-range-skip-pages", [0xb703]))
                 (
                   await s.changeCatalog({
                     kind: "createTable",
-                    table: tableInput("t", [column("id", INT, false)]),
+                    table: tableInput("t", [column("id", key, false)]),
                   })
                 ).id ?? 0;
             });
-            await autocommit(p, (s) => s.table(table).insert(batch(ints(ids)), null));
+            await autocommit(p, (s) => s.table(table).insert(batch(ints(ids, key)), null));
             await p.recycleLog();
             await p.quiesce();
             const view = p.pin();
             try {
-              await check(view, table, "fixed", choice % (count + 20));
+              await check(view, table, "fixed", choice % (count + 20), key);
             } finally {
               view.release();
             }
@@ -397,6 +673,13 @@ for (const seed of seedsFor("next-write-range-skip-pages", [0xb703]))
           expect(h.governor.usedBytes).toBe(0);
         },
       ),
-      { seed, numRuns: 12, examples: [[1089, 6091, false]] },
+      {
+        seed,
+        numRuns: 12,
+        examples: [
+          [1089, 6091, false, false],
+          [1089, 6091, false, true],
+        ],
+      },
     );
   }, 120_000);

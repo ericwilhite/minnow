@@ -3721,6 +3721,15 @@ export const WRITE_RANGE_SKIP_REACH = [
   "fixed page counts generated",
   "reverse insertion",
   "descending multiple pages",
+  "int32 key",
+  "int64 key",
+  "fixed-width int32",
+  "fixed-width int64",
+  "fixed-width composite",
+  "fixed-width every fixed kind",
+  "fixed-width text",
+  "bounded staged run",
+  "fixed page counts int64",
 ] as const;
 
 /** Exact non-retaining export leases, distinct from optional gap/pool reservations. */
