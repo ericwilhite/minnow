@@ -330,7 +330,10 @@ describe("published core tarball", () => {
       // bytes (the head, +324 over main ea9ab8b6's 1,036,789), unpacked +1,001: the continuation
       // scan in escape-strings.js and query.js, and the quote-continuation.js leaf the text
       // classifiers share. Raise packed once by 400; unpacked/isolation limits stay.
-      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_037_200);
+      // #156 NUMERIC modifiers and binding order: 1,041,109 packed / 4,495,713 unpacked
+      // (+3,996 / +13,377 over b83e5d91). The shared front end accounts for the growth;
+      // next/ stays excluded, and the unpacked and isolation limits still fit.
+      expect(report?.size, "packed bytes").toBeLessThanOrEqual(1_041_500);
       expect(report?.unpackedSize, "unpacked bytes").toBeLessThanOrEqual(4_500_000);
       const emitted = await readFile(join(isolatedCore, "dist", "engine", "optimizer.js"), "utf8");
       expect(emitted).not.toContain("/**");

@@ -115,8 +115,9 @@ for (const seed of seedsFor("next-snapshot-physical", [0xb257, 0xb258]))
             null,
             { months: 0, days: 7, micros: -99n },
           ]),
+          // Mixed row scales require unconstrained NUMERIC; NUMERIC(38) has scale zero.
           make(
-            { kind: "decimal", precision: 38, scale: null },
+            { kind: "decimal", precision: null, scale: null },
             [
               { coefficient: 2n ** 100n + BigInt(salt), special: 0, scale: 3 },
               null,
