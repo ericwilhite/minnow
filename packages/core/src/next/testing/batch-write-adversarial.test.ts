@@ -9,6 +9,9 @@
  * cap, and aborts or keeps the transaction's snapshot the same way.
  */
 import { expect, it } from "vitest";
+import type { Result } from "../owner/api.js";
+import type { WireInputColumn } from "../owner/frame.js";
+import { DEFAULT_RESULT_WINDOW_BYTES } from "../owner/protocol.js";
 import type { Param } from "../owner/api.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { publicOwner } from "./public-owner.test.fixture.js";
@@ -464,23 +467,26 @@ it("failed lowerWrite inside BEGIN READ ONLY; SAVEPOINT sp does not pin the snap
   }
 });
 
-it("native trigger route: unsupported column type (VARCHAR) after bad earlier column reports 0A000 instead of 22P02", async () => {
+it("native trigger route: a VARCHAR column refuses the batch before any value, as the plain route does", async () => {
   const owner = await publicOwner();
   const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
   try {
-    for (const prefix of ["sql", "batch"]) {
-      await db.execute(`CREATE TABLE ${prefix}_aud (id INT)`);
-      await db.execute(`CREATE TABLE ${prefix}_trv (id INT PRIMARY KEY, v VARCHAR(5))`);
-      await db.execute(
-        `CREATE TRIGGER ${prefix}_trv_bi BEFORE INSERT ON ${prefix}_trv FOR EACH ROW BEGIN INSERT INTO ${prefix}_aud VALUES (NEW.id); END`,
-      );
-    }
-    const expected = await outcome(
-      db.execute("INSERT INTO sql_trv (id, v) VALUES ($1, $2)", ["not-an-int", "hi"]),
+    await db.execute("CREATE TABLE plain_trv (id INT PRIMARY KEY, v VARCHAR(5))");
+    await db.execute("CREATE TABLE batch_aud (id INT)");
+    await db.execute("CREATE TABLE batch_trv (id INT PRIMARY KEY, v VARCHAR(5))");
+    await db.execute(
+      "CREATE TRIGGER batch_trv_bi BEFORE INSERT ON batch_trv FOR EACH ROW BEGIN INSERT INTO batch_aud VALUES (NEW.id); END",
     );
-    const actual = await outcome(db.insert("batch_trv", [{ id: "not-an-int", v: "hi" }]));
-    expect(expected).toEqual({ code: "MINNOW_PARAMETER_BIND", state: "22P02" });
-    expect(actual).toEqual(expected);
+    // The plain route refuses a VARCHAR(n) parameter when it prepares, before any value. (The
+    // SQL trigger route binds strings into it unchecked, storing 'toolong' in a VARCHAR(5): a
+    // separate defect of that route, which a batch does not copy.)
+    const expected = await outcome(
+      db.execute("INSERT INTO plain_trv (id, v) VALUES ($1, $2)", ["not-an-int", "hi"]),
+    );
+    expect(expected).toEqual({ code: "MINNOW_UNSUPPORTED_PLAN", state: "0A000" });
+    for (const v of ["hi", "toolong", null, 123])
+      expect(await outcome(db.insert("batch_trv", [{ id: "not-an-int", v }]))).toEqual(expected);
+    expect((await db.query("SELECT count(*) FROM batch_trv")).tuples()).toEqual([[0]]);
   } finally {
     await owner.close();
   }
@@ -585,6 +591,169 @@ it("an upsert naming no column is not a key-only upsert: it inserts defaults or 
     // A conflict on the default key updates nothing: there is no supplied column to set.
     expect((await db.upsert("t", [{}])).affectedRows).toBe(1);
     expect((await db.query("SELECT id, v FROM t")).tuples()).toEqual([[7, "kept"]]);
+  } finally {
+    await owner.close();
+  }
+});
+
+class RawClient extends MinnowDatabaseClient {
+  raw(
+    table: string,
+    names: string[],
+    columns: WireInputColumn[],
+    rowCount: number,
+  ): Promise<Result> {
+    return this.request({
+      t: "write",
+      session: this.session,
+      table,
+      op: "insert",
+      names,
+      columns,
+      rowCount,
+      returning: null,
+      ignoreConflicts: false,
+      result: { windowBytes: DEFAULT_RESULT_WINDOW_BYTES, frameRows: null, wantRows: true },
+    });
+  }
+}
+
+type RawOutcome =
+  | { readonly ok: number | null }
+  | { readonly error: unknown; readonly state: unknown; readonly message: string };
+
+async function rawOutcome(work: Promise<unknown>): Promise<RawOutcome> {
+  try {
+    const result = (await work) as { affectedRows?: number | null } | undefined;
+    return { ok: result?.affectedRows ?? null };
+  } catch (error) {
+    const e = error as { name?: string; code?: string; sqlState?: unknown; message?: string };
+    return { error: e.code ?? e.name ?? "", state: e.sqlState, message: e.message ?? "" };
+  }
+}
+
+it("a null raw utf8 slot's bytes are not reserved: it inserts as SQL's NULL does (Neon)", async () => {
+  const owner = await publicOwner({ capBytes: 24 << 20 });
+  const db = new RawClient(owner.client, { ready: Promise.resolve() });
+  try {
+    await db.execute("CREATE TABLE null_span_sql (id INT, s TEXT)");
+    await db.execute("CREATE TABLE null_span_batch (id INT, s TEXT)");
+    const sqlOut = await rawOutcome(
+      db.execute("INSERT INTO null_span_sql (id, s) VALUES ($1, $2)", [1, null]),
+    );
+    // Row 0 is NULL (validity = 0) with valid ascending offsets within bytes.length.
+    // sizeInput adds (offsets[r+1] - offsets[r]) to buildBytes without checking validity,
+    // inflating the progress reservation by 20 MiB and failing with 53200.
+    const batchOut = await rawOutcome(
+      db.raw(
+        "null_span_batch",
+        ["id", "s"],
+        [
+          { kind: "i32", values: Int32Array.of(1), validity: null },
+          {
+            kind: "utf8",
+            bytes: new Uint8Array(20_000_000),
+            offsets: Int32Array.of(0, 20_000_000),
+            validity: Uint32Array.of(0),
+          },
+        ],
+        1,
+      ),
+    );
+    expect(sqlOut).toEqual({ ok: 1 });
+    expect(batchOut).toEqual(sqlOut);
+  } finally {
+    await owner.close();
+  }
+});
+
+it("VARCHAR(5) and CHAR(5) refuse a batch with 0A000 as they refuse a parameter (Neon)", async () => {
+  const owner = await publicOwner();
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    for (const prefix of ["sql", "batch"]) {
+      await db.execute(`CREATE TABLE ${prefix}_vc (id INT, v VARCHAR(5), c CHAR(5))`);
+      await db.execute(`CREATE TABLE ${prefix}_aud (id INT)`);
+      await db.execute(`CREATE TABLE ${prefix}_vtr (id INT, v VARCHAR(5))`);
+      await db.execute(
+        `CREATE TRIGGER ${prefix}_vtr_bi BEFORE INSERT ON ${prefix}_vtr FOR EACH ROW BEGIN INSERT INTO ${prefix}_aud VALUES (NEW.id); END`,
+      );
+    }
+    // SQL refuses VARCHAR(5)/CHAR(5) parameters with 0A000 whatever the value; so does a batch.
+    const cases: ReadonlyArray<readonly [string, string, number, string | number | null]> = [
+      ["ok string", "v", 1, "hi"],
+      ["overlong string", "v", 2, "toolong"],
+      ["null", "v", 3, null],
+      ["number", "v", 4, 123],
+      ["char", "c", 5, "hi"],
+    ];
+    for (const [label, col, id, val] of cases) {
+      const sqlOut = await rawOutcome(
+        db.execute(`INSERT INTO sql_vc (id, ${col}) VALUES ($1, $2)`, [id, val]),
+      );
+      const batchOut = await rawOutcome(db.insert("batch_vc", [{ id, [col]: val }]));
+      expect(sqlOut, label).toMatchObject({ error: "MINNOW_UNSUPPORTED_PLAN", state: "0A000" });
+      expect(batchOut, label).toEqual(sqlOut);
+    }
+
+    // The trigger route too.
+    for (const [label, id, val] of [
+      ["trigger null", 1, null],
+      ["trigger number", 2, 123],
+    ] as const) {
+      const sqlOut = await rawOutcome(
+        db.execute("INSERT INTO sql_vtr (id, v) VALUES ($1, $2)", [id, val]),
+      );
+      const batchOut = await rawOutcome(db.insert("batch_vtr", [{ id, v: val }]));
+      expect(sqlOut, label).toMatchObject({ error: "MINNOW_UNSUPPORTED_PLAN", state: "0A000" });
+      expect(batchOut, label).toEqual(sqlOut);
+    }
+  } finally {
+    await owner.close();
+  }
+});
+
+it("every type no parameter can take refuses a batch as it refuses a parameter", async () => {
+  const owner = await publicOwner();
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  try {
+    const types = ["VARCHAR(3)", "CHAR(3)", "TIME", "INTERVAL", "JSON", "JSONB", "UUID", "INT[]"];
+    for (const [i, type] of types.entries())
+      for (const prefix of ["sql", "batch"])
+        await db.execute(`CREATE TABLE ${prefix}_${String(i)} (id INT, v ${type})`);
+    for (const [i, type] of types.entries())
+      for (const value of [null, "ab", 1]) {
+        const label = `${type} ${JSON.stringify(value)}`;
+        const sql = await rawOutcome(
+          db.execute(`INSERT INTO sql_${String(i)} (id, v) VALUES ($1, $2)`, [1, value]),
+        );
+        expect(sql, label).toMatchObject({ error: "MINNOW_UNSUPPORTED_PLAN", state: "0A000" });
+        expect(
+          await rawOutcome(db.insert(`batch_${String(i)}`, [{ id: 1, v: value }])),
+          label,
+        ).toEqual(sql);
+        // Also behind a value SQL would refuse later (a zero byte): the type refuses first.
+        expect(
+          await rawOutcome(
+            db.insert(`batch_${String(i)}`, [
+              { id: 1, v: value },
+              { id: "x\0", v: null },
+            ]),
+          ),
+          label,
+        ).toEqual(
+          await rawOutcome(
+            db.execute(`INSERT INTO sql_${String(i)} (id, v) VALUES ($1, $2), ($3, $4)`, [
+              1,
+              value,
+              "x\0",
+              null,
+            ]),
+          ),
+        );
+      }
+    for (const [i] of types.entries())
+      expect((await db.query(`SELECT count(*) FROM batch_${String(i)}`)).tuples()).toEqual([[0]]);
   } finally {
     await owner.close();
   }
