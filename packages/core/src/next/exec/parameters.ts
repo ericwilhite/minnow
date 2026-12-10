@@ -121,8 +121,29 @@ interface ParameterSize {
   readonly utf8Bytes: number | null;
   readonly scratch: number;
 }
-/** Cheap slots bound between deadline checks while binding; a string counts per 64 code units. */
+/** Proven-cheap slots bound between deadline checks while binding (`cheapSlot`). */
 const SLOTS_PER_CHECK = 64;
+
+/**
+ * Whether binding `value` alone costs a small constant: NULL, a boolean, an integer slot given
+ * a safe integer or a bigint, a double given a number, or a text of at most 64 code units. Every
+ * other conversion may be costly (NUMERIC text or BigInts, float text, temporal parsing).
+ */
+function cheapSlot(type: PhysicalType, value: ParameterValue): boolean {
+  if (value === null || typeof value === "boolean") return true;
+  switch (type.kind) {
+    case "int32":
+    case "int64":
+      return typeof value === "bigint" || Number.isSafeInteger(value);
+    case "float64":
+      return typeof value === "number";
+    case "text":
+    case "enum":
+      return typeof value === "string" && value.length <= 64;
+    default:
+      return false;
+  }
+}
 const sized = (bytes: number): ParameterSize => ({ bytes, utf8Bytes: null, scratch: 0 });
 
 function* sizeOf(
@@ -376,7 +397,11 @@ export function prepareParameters(
               );
             } else slots.push(materialize(type, value, slot, pool));
             signal?.throwIfAborted();
-            since += typeof value === "string" ? 1 + (value.length >>> 6) : 1;
+            // Only proven-cheap slots share a deadline check; after any other conversion (a
+            // NUMERIC parsed or rounded alone, a long text) the deadline is checked at once
+            // (#151 re-review, P1: 48 NUMERICs of '1e131071' counted as 48 cheap slots).
+            if (batched !== undefined || cheapSlot(type, value)) since++;
+            else since = SLOTS_PER_CHECK;
             if (since >= SLOTS_PER_CHECK) {
               since = 0;
               if (slice.due()) yield;

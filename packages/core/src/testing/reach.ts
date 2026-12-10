@@ -15449,7 +15449,7 @@ export const DECIMAL_RUN_BIND_REACH = [
   "accepted",
   "run",
   "run past the batch bound",
-  "null in a run",
+  "run broken by an ineligible value",
   "special in a run",
   "wide in a run",
   "refused inside a run",

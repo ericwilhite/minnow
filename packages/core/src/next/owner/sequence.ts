@@ -234,13 +234,15 @@ function lex(sql: string): Token[] | null {
  * Kinds of recently classified texts. An application repeats a few statement texts (a bulk
  * load sends one INSERT text thousands of times), and lexing a long text is linear, so each
  * repeat is a lookup instead. The kind is a function of the text alone. Bounded by entries and
- * by the code units of the texts it holds; a text longer than `KIND_CACHE_TEXT` is not kept.
+ * by the code units of the texts it holds; a text longer than `KIND_CACHE_TEXT`, or with fewer
+ * than one token per `KIND_CACHE_UNITS_PER_TOKEN` code units, is not kept.
  */
 const kinds = new Map<string, { readonly key: string; readonly kind: StatementKind }>();
 let kindChars = 0;
 const KIND_CACHE_ENTRIES = 64;
 const KIND_CACHE_CHARS = 1 << 20;
 const KIND_CACHE_TEXT = 1 << 18;
+const KIND_CACHE_UNITS_PER_TOKEN = 64;
 
 /**
  * What SQL `text` does to its session's transaction, classified as the front end routes it
@@ -260,8 +262,11 @@ export function classifyStatementText(text: string): StatementKind {
     kinds.set(cached.key, cached);
     return cached.kind;
   }
-  const kind = classify(text);
-  if (text.length <= KIND_CACHE_TEXT) {
+  const [kind, tokens] = classify(text);
+  // Kept only when lexing cost more than the copy and lookup a repeat costs instead: a text
+  // with few tokens for its length (a long literal or comment) lexes about as fast as it copies
+  // (#151 re-review, P2: unique 200k-unit dollar-quoted texts paid the copy every time).
+  if (text.length <= KIND_CACHE_TEXT && tokens * KIND_CACHE_UNITS_PER_TOKEN >= text.length) {
     const key = detached(text);
     kinds.set(key, { key, kind });
     kindChars += key.length;
@@ -278,20 +283,23 @@ export function classifyStatementText(text: string): StatementKind {
  * A copy of `text` that holds no reference to another string. An engine may represent a
  * substring as a view of its source (V8's sliced strings), and a cached view would keep the whole
  * source alive: eight 38-unit slices of 4 MiB strings held 32 MiB on Node 24 (#151 review, P1).
- * Built from code units, so it is exact for any UTF-16, lone surrogates included.
+ * Joining a character to `text` makes a new string; reading it flattens that into one fresh
+ * buffer (a bulk copy, not a per-character loop: #151 re-review, P2), and the slice is a view of
+ * that buffer alone. A copy of code units, so it is exact for any UTF-16.
  */
 function detached(text: string): string {
-  // A character at a time (short strings, which never refer to `text`), then flattened. Lone
-  // surrogates iterate as themselves, so the copy is exact for any UTF-16.
-  let copy = "";
-  for (const character of text) copy += character;
-  copy.charCodeAt(0);
-  return copy;
+  const joined = ` ${text}`;
+  joined.charCodeAt(joined.length - 1);
+  return joined.slice(1);
 }
 
-function classify(text: string): StatementKind {
-  const normalized = text.trim().replace(/;$/u, "").trim();
-  const tokens = lex(normalized);
+/** The kind, and how many tokens lexing it took (0 when it could not lex). */
+function classify(text: string): readonly [StatementKind, number] {
+  const tokens = lex(text.trim().replace(/;$/u, "").trim());
+  return [kindOf(tokens), tokens?.length ?? 0];
+}
+
+function kindOf(tokens: Token[] | null): StatementKind {
   if (tokens === null) return "unknown";
   if (tokens.some((token) => token.kind === "semicolon")) return "unknown";
   const first = tokens[0];
