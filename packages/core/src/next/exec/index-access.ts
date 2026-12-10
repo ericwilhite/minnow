@@ -7,6 +7,7 @@ import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
 import type { Grant, Loan } from "../memory/governor.js";
 import { MemoryAdmissionError, batchTargetFor } from "../memory/governor.js";
 import { admitWorkingSet } from "../memory/working-set.js";
+import { directoryCacheFor } from "../page/directory-cache.js";
 import { trackSizing } from "../page/read-bounds.js";
 import type { WindowSegments } from "./key-order.js";
 import { compareBytes } from "../vector/varlen.js";
@@ -343,6 +344,7 @@ class IndexFetch implements Operator {
     if (input?.form !== "flat" || input.data.layout !== "f64")
       throw new TypeError("Index locator layout");
     this.#table ??= await this.runtime.table(this.rel.tableId, this.grant);
+    const directories = directoryCacheFor(this.runtime.view.pages);
     for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
       this.runtime.signal.throwIfAborted();
       if (this.stopped()) return;
@@ -369,6 +371,7 @@ class IndexFetch implements Operator {
         filter: null,
         emitLocator: false,
         pages: this.runtime.readPages(this.runtime.view.pages),
+        ...(directories === undefined ? {} : { directories }),
         reads: this.runtime.request.reads,
         budget: this.grant,
         context: this.context,

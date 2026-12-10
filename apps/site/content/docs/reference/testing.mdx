@@ -2936,7 +2936,9 @@ and check that its final release returns the remaining credit.
 sketch bodies, hit bounds, refused cache charges, eviction and late releases. The native
 `next/testing/directory-cache-native.test.ts` compares generated query histories with PGlite,
 including updated roots and portable restore. Their seeds replay through `MINNOW_SEED` like
-other generated suites. The late-fetch generator also checks both wide-sort and ordered-index
+other generated suites. `next/testing/key-lookup-sizing.test.ts` checks that point and range
+lookups return PGlite's rows without reparsing warm column directories for each match.
+The late-fetch generator also checks both wide-sort and ordered-index
 payload paths. It primes entries with a retaining scan and compares complete rows with PGlite
 before requiring non-retaining fetches to reuse them without parsing. The existing
 `next/page/manifest.test.ts` also checks refused and throwing
