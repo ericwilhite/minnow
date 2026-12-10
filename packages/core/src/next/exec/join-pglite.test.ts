@@ -294,6 +294,35 @@ describe("B9 short text boundaries against PostgreSQL", () => {
         });
       }
     }, 120_000);
+  it("short-only build (compact 2-word slots) probed by mixed short and long keys matches PostgreSQL", async () => {
+    const random = mulberry32(0xb9f77);
+    const shortKeys = [
+      "",
+      "a",
+      "a279398b-c2ee-4000-e4a1-00e4c6556295",
+      "x".repeat(63),
+      "x".repeat(64),
+      "é".repeat(32),
+      null,
+    ];
+    const probeKeys = [
+      ...shortKeys,
+      "x".repeat(65),
+      "x".repeat(80),
+      "4c84e47d-ef25-4000-fdc0-00fda3b3fa6a",
+    ];
+    const build = [...shortKeys, ...shortKeys].map((k, i): Row => [
+      i % 3,
+      k,
+      Math.floor(random() * 100) - 50,
+    ]);
+    const probe = [...probeKeys, ...probeKeys]
+      .reverse()
+      .map((k, i): Row => [i % 3, k, Math.floor(random() * 100) - 50]);
+    for (const tight of [false, true]) {
+      await compareRound(random, build, probe, tight);
+    }
+  }, 120_000);
   it("meets declared short-key SQL reach", () => reach.assertReached());
 });
 

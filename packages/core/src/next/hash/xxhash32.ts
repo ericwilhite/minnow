@@ -171,10 +171,14 @@ export function xxHash32View(view: DataView, seed = 0, start = 0, end = view.byt
     let v4 = (seed - PRIME1) | 0;
     const limit = end - 16;
     while (index <= limit) {
-      v1 = round(v1, view.getInt32(index, true));
-      v2 = round(v2, view.getInt32(index + 4, true));
-      v3 = round(v3, view.getInt32(index + 8, true));
-      v4 = round(v4, view.getInt32(index + 12, true));
+      v1 = (v1 + Math.imul(view.getInt32(index, true), PRIME2)) | 0;
+      v1 = Math.imul((v1 << 13) | (v1 >>> 19), PRIME1);
+      v2 = (v2 + Math.imul(view.getInt32(index + 4, true), PRIME2)) | 0;
+      v2 = Math.imul((v2 << 13) | (v2 >>> 19), PRIME1);
+      v3 = (v3 + Math.imul(view.getInt32(index + 8, true), PRIME2)) | 0;
+      v3 = Math.imul((v3 << 13) | (v3 >>> 19), PRIME1);
+      v4 = (v4 + Math.imul(view.getInt32(index + 12, true), PRIME2)) | 0;
+      v4 = Math.imul((v4 << 13) | (v4 >>> 19), PRIME1);
       index += 16;
     }
     hash =

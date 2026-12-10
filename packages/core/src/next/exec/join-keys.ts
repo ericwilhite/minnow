@@ -203,6 +203,8 @@ export class KeyScratch {
    * comparison per distinct slot (review B7-p2c-1 #3c).
    */
   rawShared = false;
+  #rawViewBytes: Uint8Array | null = null;
+  #rawView: DataView | null = null;
   /** `enc`: the encoded keys of the rows. */
   readonly encoded: KeyBatch | null;
   /** `enc` with text, bytes or enum columns: the persisted encoding of the other columns. */
@@ -236,6 +238,23 @@ export class KeyScratch {
       layout.rawColumns.length > 0 && layout.encodedColumns.length > 0
         ? new KeyBatch(encodedCharge, 1 << 30)
         : null;
+  }
+
+  cachedRawView(bytes: Uint8Array): DataView | null {
+    return this.#rawViewBytes === bytes ? this.#rawView : null;
+  }
+
+  rawViewOf(bytes: Uint8Array): DataView {
+    if (this.#rawViewBytes === bytes && this.#rawView !== null) return this.#rawView;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.#rawViewBytes = bytes;
+    this.#rawView = view;
+    return view;
+  }
+
+  clearRawView(): void {
+    this.#rawViewBytes = null;
+    this.#rawView = null;
   }
 
   static bytes(layout: KeyLayout, capacity: number): number {
@@ -420,10 +439,9 @@ export function extractKeys(
     if (vector === undefined) return count;
     const flat = flatOf(vector);
     const data = flat.data as { bytes: Uint8Array; offsets: Int32Array };
+    out.clearRawView();
     out.rawData = data;
-    const view = hash
-      ? new DataView(data.bytes.buffer, data.bytes.byteOffset, data.bytes.byteLength)
-      : undefined;
+    const view = hash ? out.rawViewOf(data.bytes) : undefined;
     const slots = out.slots;
     // A dictionary (or constant) repeats slots: each distinct one is hashed once.
     const shared = vector.form !== "flat";
@@ -649,13 +667,16 @@ export class KeyWork {
   constructor(readonly step = KEY_STEP_BYTES) {
     this.left = step;
   }
-  spend(bytes: number, slice: Slice): boolean {
+  checkOwed(): void {
     const owed = this.#owedClock;
     if (owed !== null) {
       if (owed.epoch === this.#owedAt)
         throw new Error("Key work went on past a due slice: a caller ignored spend's yield");
       this.#owedClock = null;
     }
+  }
+  spend(bytes: number, slice: Slice): boolean {
+    this.checkOwed();
     this.total += bytes;
     this.left -= bytes;
     if (this.left > 0) return false;
@@ -735,6 +756,125 @@ export function* equalJob(
 }
 
 /**
+ * Synchronous single-pass raw-key extraction for flat vectors: populates `nulls`, `slots`,
+ * `hashes`, and `hashes2` from `startK` without generator overhead while preserving exact
+ * `KeyWork` byte accounting and `Slice` yield bounds.
+ *
+ * Returns:
+ * - `count` when every row in `[startK, count)` finished without needing a yield;
+ * - `k` (`startK <= k < count`) when row `k` exceeds `LONG_KEY_BYTES` or reaches the remaining
+ *   slice budget on its own (rows `< k` are done; row `k`'s hash is not published yet);
+ * - `-(nextK + 1)` when a yield is required before continuing at `nextK` (`startK <= nextK <= count`).
+ */
+export function extractRawKeysSync(
+  vector: Vector,
+  ids: ArrayLike<number> | null,
+  from: number,
+  count: number,
+  out: KeyScratch,
+  work: KeyWork,
+  slice: Slice,
+  startK = 0,
+): number {
+  if (count > out.capacity) throw new RangeError("More key rows than the scratch holds");
+  work.checkOwed();
+  const flat = vector as FlatVector;
+  const data = flat.data as { bytes: Uint8Array; offsets: Int32Array };
+  if (startK === 0) {
+    out.count = count;
+    out.requiredBytes = 0;
+    out.clearRawView();
+    out.rawData = data;
+    out.rawShared = false;
+    out.unmatchable = 0;
+  }
+  if (startK >= count) return count;
+  const bytes = data.bytes;
+  const offsets = data.offsets;
+  let view = out.cachedRawView(bytes);
+  const validity = flat.validity;
+  const nulls = out.nulls;
+  const slots = out.slots;
+  const hashes = out.hashes;
+  const hashes2 = out.hashes2;
+  let unmatchable = out.unmatchable;
+  let spent = 0;
+  let budget = work.left;
+
+  if (validity === null) {
+    for (let k = startK; k < count; k++) {
+      const row = ids === null ? from + k : (ids[from + k] ?? 0);
+      nulls[k] = 0;
+      slots[k] = row;
+      const start = offsets[row] ?? 0;
+      const end = offsets[row + 1] ?? 0;
+      const len = end - start;
+      if (len > LONG_KEY_BYTES || spent + len >= budget) {
+        if (spent > 0) {
+          const due = work.spend(spent, slice);
+          spent = 0;
+          budget = work.left;
+          if (due) return -(k + 1);
+        }
+        if (len > LONG_KEY_BYTES || len >= budget) return k;
+      }
+      if (len >= 16) {
+        view ??= out.rawViewOf(bytes);
+        hashes[k] = xxHash32View(view, HASH_SEED, start, end);
+      } else {
+        hashes[k] = xxHash32(bytes, HASH_SEED, start, end);
+      }
+      hashes2[k] = 0;
+      spent += len;
+    }
+  } else {
+    for (let k = startK; k < count; k++) {
+      const row = ids === null ? from + k : (ids[from + k] ?? 0);
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+        nulls[k] = 1;
+        slots[k] = -1;
+        hashes[k] = 0;
+        hashes2[k] = 0;
+        unmatchable++;
+        continue;
+      }
+      nulls[k] = 0;
+      slots[k] = row;
+      const start = offsets[row] ?? 0;
+      const end = offsets[row + 1] ?? 0;
+      const len = end - start;
+      if (len > LONG_KEY_BYTES || spent + len >= budget) {
+        if (spent > 0) {
+          const due = work.spend(spent, slice);
+          spent = 0;
+          budget = work.left;
+          if (due) {
+            out.unmatchable = unmatchable;
+            return -(k + 1);
+          }
+        }
+        if (len > LONG_KEY_BYTES || len >= budget) {
+          out.unmatchable = unmatchable;
+          return k;
+        }
+      }
+      if (len >= 16) {
+        view ??= out.rawViewOf(bytes);
+        hashes[k] = xxHash32View(view, HASH_SEED, start, end);
+      } else {
+        hashes[k] = xxHash32(bytes, HASH_SEED, start, end);
+      }
+      hashes2[k] = 0;
+      spent += len;
+    }
+    out.unmatchable = unmatchable;
+  }
+
+  if (spent > 0 && work.spend(spent, slice)) return -(count + 1);
+  return count;
+}
+
+/**
  * `extractKeys` as a sliced job: bounded short keys hash inline; long keys use `hashKeyJob` (every
  * byte counted, long keys streamed) and repeated dictionary slots are hashed once per `memo`
  * (a caller's per-batch cache: slot → [h1, h2]); the words family is extracted at once.
@@ -755,6 +895,12 @@ export function* extractKeysJob(
     if (work.spend(8 * Math.max(1, layout.width) * count, slice)) yield;
     return done;
   }
+  if (layout.family === "raw") {
+    const vector = keys[0];
+    if (vector?.form === "flat") {
+      return yield* extractRawFlatJob(vector, ids, from, count, out, work, slice, 0);
+    }
+  }
   let done: number;
   if (layout.family === "enc") {
     // Null masks (no encoding), then the key encoding in steps of key work.
@@ -764,8 +910,7 @@ export function* extractKeysJob(
   } else done = extractKeys(keys, ids, from, count, out, false);
   const pair = new Uint32Array(2);
   const raw = layout.family === "raw" ? out.rawData?.bytes : undefined;
-  const view =
-    raw === undefined ? undefined : new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const view = raw === undefined ? undefined : out.rawViewOf(raw);
   const strict = ~layout.nullSafeMask;
   for (let k = 0; k < done; k++) {
     let bytes: Uint8Array;
@@ -816,6 +961,63 @@ export function* extractKeysJob(
     out.hashes2[k] = pair[1] ?? 0;
   }
   return done;
+}
+
+/** Resumable flat raw-key extraction starting after synchronous progress `resume`. */
+export function* extractRawFlatJob(
+  vector: Vector,
+  ids: ArrayLike<number> | null,
+  from: number,
+  count: number,
+  out: KeyScratch,
+  work: KeyWork,
+  slice: Slice,
+  startAt: number,
+  yieldFirst = false,
+): SlicedJob<number> {
+  if (count === 0 && startAt === 0) {
+    extractRawKeysSync(vector, ids, from, 0, out, work, slice, 0);
+    return 0;
+  }
+  let k = startAt;
+  if (yieldFirst) yield;
+  let pair: Uint32Array | null = null;
+  while (k < count) {
+    const res = extractRawKeysSync(vector, ids, from, count, out, work, slice, k);
+    if (res === count) return count;
+    if (res < 0) {
+      yield;
+      k = -res - 1;
+      continue;
+    }
+    // Row `res` either exceeds LONG_KEY_BYTES or crosses the slice budget on its own:
+    // fund work before publishing `out.hashes[k]` / `out.hashes2[k]`.
+    k = res;
+    const data = out.rawData;
+    if (data === null) return count;
+    const slot = out.slots[k] ?? 0;
+    const start = data.offsets[slot] ?? 0;
+    const end = data.offsets[slot + 1] ?? 0;
+    const len = end - start;
+    if (len > LONG_KEY_BYTES) {
+      pair ??= new Uint32Array(2);
+      yield* hashKeyJob(data.bytes, start, end, work, slice, pair);
+      out.hashes[k] = pair[0] ?? 0;
+      out.hashes2[k] = pair[1] ?? 0;
+    } else {
+      let h: number;
+      if (len >= 16) {
+        h = xxHash32View(out.rawViewOf(data.bytes), HASH_SEED, start, end);
+      } else {
+        h = xxHash32(data.bytes, HASH_SEED, start, end);
+      }
+      if (len > 0 && work.spend(len, slice)) yield;
+      out.hashes[k] = h;
+      out.hashes2[k] = 0;
+    }
+    k++;
+  }
+  return count;
 }
 
 function varlenOf(vector: Vector): { bytes: Uint8Array; offsets: Int32Array } | null {
@@ -935,5 +1137,29 @@ export function shortKeyCompare(
   length: number,
 ): number {
   for (let i = 0; i < length; i++) if (a[as + i] !== b[bs + i]) return -(i + 1);
+  return length;
+}
+
+/**
+ * Word-wise short-key compare using caller-owned DataViews over `a` and `b`.
+ * Identical contract and return value to `shortKeyCompare` on every input: returns `length`
+ * on equality, or `-(firstMismatchIndex + 1)` on the first differing byte.
+ */
+export function shortKeyCompareView(
+  aView: DataView,
+  a: Uint8Array,
+  as: number,
+  bView: DataView,
+  b: Uint8Array,
+  bs: number,
+  length: number,
+): number {
+  let i = 0;
+  for (; i + 4 <= length; i += 4) {
+    if (aView.getInt32(as + i, true) !== bView.getInt32(bs + i, true)) {
+      for (let j = i; j < i + 4; j++) if (a[as + j] !== b[bs + j]) return -(j + 1);
+    }
+  }
+  for (; i < length; i++) if (a[as + i] !== b[bs + i]) return -(i + 1);
   return length;
 }
