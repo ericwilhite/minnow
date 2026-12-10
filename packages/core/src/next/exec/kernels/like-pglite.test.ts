@@ -332,7 +332,7 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
               // A witness counts only where PostgreSQL gave the answer its path owes: no match
               // (under ILIKE, folded case pairs match and are not counted), or 22025.
               const answer = q.rows[0]?.x;
-              // A NULL operand skips escape validation, so only a Boolean answer exercised it.
+              // A NULL pattern skips escape validation, so only a Boolean answer exercised it.
               if (escape === "\uffff" && typeof answer === "boolean") reach.reach("U+FFFF escape");
               if (shapes.includes("derived pattern") && answer === !negated)
                 reach.reach("derived match");
