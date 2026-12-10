@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TestSpecification, Vitest } from "vitest/node";
-import { assignParts, defaultWeight, parsePart } from "./test-parts.mjs";
-import DurationSequencer, { durations } from "./test-shards.ts";
+import { assignParts, defaultWeight, measuredPeaks, parsePart } from "./test-parts.mjs";
+import DurationSequencer, { durations, safeBesideCampaigns } from "./test-shards.ts";
 
 /** A small deterministic generator, so a failure names its case without a seed table. */
 function lcg(seed: number): () => number {
@@ -135,7 +135,14 @@ describe("test parts", () => {
   it("runs every file once, with no file unproven beside a replay campaign, in CI's real split", async () => {
     // The committed table drives the repository's own sequencer, as each CI part does.
     const root = "/checkout";
-    const files = Object.keys(durations.coverage);
+    // Every file the table knows of, measured or not: an unmeasured file must count as unsafe.
+    const files = [
+      ...new Set([
+        ...Object.keys(durations.coverage),
+        ...Object.keys(durations.plain),
+        ...Object.keys(durations.limits),
+      ]),
+    ];
     const campaign = (file: string) => /\/replay-admission-generated-\d+\.test\.ts$/u.test(file);
     expect(files.filter(campaign).length).toBeGreaterThan(1);
     for (const coverage of [true, false]) {
@@ -176,6 +183,44 @@ describe("test parts", () => {
       expect([...seen.values()].every((n) => n === 1)).toBe(true);
       expect(seen.size).toBe(files.length);
     }
+  });
+
+  it("counts a file as safe beside campaigns only with a peak under half its limit", () => {
+    const limited = Object.keys(durations.limits);
+    const unmeasured = limited.find((file) => durations.peaks.coverage[file] === undefined);
+    const measured = limited.find(
+      (file) => (durations.peaks.coverage[file] ?? Infinity) * 2 < (durations.limits[file] ?? 0),
+    );
+    expect(unmeasured, "a file with a limit but no measured peak").toBeDefined();
+    expect(measured, "a file measured well under its limit").toBeDefined();
+    expect(safeBesideCampaigns(unmeasured ?? "", true)).toBe(false);
+    expect(safeBesideCampaigns("no/such/file.test.ts", true)).toBe(false);
+    expect(safeBesideCampaigns(measured ?? "", true)).toBe(true);
+    // A peak of exactly half the limit is not under it.
+    const peaks = Object.entries(durations.peaks.coverage);
+    const over = peaks.find(([file, peak]) => peak * 2 >= (durations.limits[file] ?? 0));
+    expect(over).toBeDefined();
+    expect(safeBesideCampaigns(over?.[0] ?? "", true)).toBe(false);
+  });
+
+  it("keeps the slowest current sample as a file's peak, whatever came after it", () => {
+    // upsert-point-fetch's shape: 31.1 s, then 28.3 s, against a 60 s limit. Only the slower
+    // sample shows it is over half its limit; averaging the two would call it safe.
+    const file = "a.test.ts";
+    const none = new Set<string>();
+    const peaks = measuredPeaks([
+      { measured: { [file]: 31_139 }, stale: none },
+      { measured: { [file]: 28_280 }, stale: none },
+    ]);
+    expect(peaks[file]).toBe(31_139);
+    expect(peaks[file] ?? 0).toBeGreaterThan(60_000 / 2);
+    // A run of an older version of the file is no evidence: the newer run's time stands alone,
+    // and a file measured only in other versions has no peak.
+    const changed = measuredPeaks([
+      { measured: { [file]: 108_626, "b.test.ts": 9 }, stale: new Set([file, "b.test.ts"]) },
+      { measured: { [file]: 4_709 }, stale: none },
+    ]);
+    expect(changed).toEqual({ [file]: 4_709 });
   });
 
   it("refuses duplicate keys and impossible part counts", () => {

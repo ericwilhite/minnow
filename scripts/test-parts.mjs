@@ -107,3 +107,20 @@ export function parsePart(value) {
     throw new Error(`expected a part like 2/4, got ${JSON.stringify(value)}`);
   return { index, count };
 }
+
+/**
+ * Each file's peak for judging timeout headroom: its longest time in any of `runs` that tested the
+ * file as it is now. A run's `stale` files changed since its commit, so its times for them are
+ * evidence about other code and count for nothing. A file no run measured gets no peak.
+ *
+ * @param {ReadonlyArray<{ readonly measured: Readonly<Record<string, number>>; readonly stale: ReadonlySet<string> }>} runs
+ * @returns {Record<string, number>}
+ */
+export function measuredPeaks(runs) {
+  /** @type {Record<string, number>} */
+  const peaks = {};
+  for (const { measured, stale } of runs)
+    for (const [file, ms] of Object.entries(measured))
+      if (!stale.has(file)) peaks[file] = Math.max(peaks[file] ?? 0, ms);
+  return peaks;
+}
