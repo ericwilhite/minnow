@@ -38,7 +38,7 @@ afterAll(async () => {
   await pg.close();
 });
 
-function decimalText(type: PhysicalType, source: string): string {
+function decimalText(type: PhysicalType, source: ParameterValue): string {
   const vector = bindParameter(type, source, 0);
   if (vector.data.layout !== "decimal") throw new Error("decimal expected");
   const data = vector.data;
@@ -131,6 +131,202 @@ for (const seed of seedsFor("next-exec-bind-numeric", [0xb101, 0xb102]))
         expect(decimalText(type, source)).toBe(expected);
       }),
       { seed, numRuns: 100 },
+    );
+    reach.assertReached();
+  });
+
+/** A JS number a client sends for a NUMERIC: halves just past the cents, where scaling by 100 in
+ * binary floating point lands on the wrong side (1.005 × 100 is 100.49999999999999), doubles of
+ * every size, integers either side of 2^53, and the IEEE specials. */
+const clientNumber = fc.oneof(
+  fc
+    .record({
+      units: fc.integer({ min: -99_999_999, max: 99_999_999 }),
+      cents: fc.integer({ min: 0, max: 99 }),
+      tail: fc.constantFrom("5", "49", "51", "05", "995", "4999999", "5000001", ""),
+    })
+    .map(({ units, cents, tail }) =>
+      Number(`${String(units)}.${String(cents).padStart(2, "0")}${tail}`),
+    ),
+  fc.double({ min: -1e12, max: 1e12, noNaN: true }),
+  fc.double(),
+  fc.integer({ min: -(2 ** 31), max: 2 ** 31 }),
+  fc.integer({ min: -4, max: 4 }).map((d) => 2 ** 53 + 2 * d),
+  fc.constantFrom(
+    1.005,
+    2.675,
+    0.1 + 0.2,
+    1e21,
+    -1e21,
+    1.5e-7,
+    5e-324,
+    Number.MAX_VALUE,
+    -0,
+    0,
+    9_999_999_999.995,
+    99_999_999_999.99,
+    1e10,
+    NaN,
+    Infinity,
+    -Infinity,
+  ),
+);
+
+/** Decimal text a client sends: numeric_in's spellings (spaces, signs, underscores between
+ * digits, a bare point, exponents, the special words) and near misses it refuses. */
+const clientText = fc.oneof(
+  fc
+    .record({
+      lead: fc.constantFrom("", " ", "\t\n "),
+      sign: fc.constantFrom("", "-", "+"),
+      whole: fc.oneof(
+        fc.stringMatching(/^[0-9]{0,12}$/u),
+        fc.stringMatching(/^[1-9][0-9]{14,24}$/u),
+        fc.constantFrom("9007199254740991", "9007199254740993", "0000"),
+      ),
+      point: fc.boolean(),
+      fraction: fc.stringMatching(/^[0-9]{0,10}$/u),
+      exponent: fc.oneof(
+        fc.constant(null),
+        fc.integer({ min: -20, max: 25 }),
+        fc.constantFrom(16_383, 16_384, -16_383, -16_384, 131_072, 131_073, 1_073_741_824),
+      ),
+      e: fc.constantFrom("e", "E"),
+      underscore: fc.nat(30),
+      trail: fc.constantFrom("", " ", "x", "_", "."),
+    })
+    .map(({ lead, sign, whole, point, fraction, exponent, e, underscore, trail }) => {
+      // An underscore before the digit at `underscore` (numeric_in takes one between digits).
+      const at = underscore % (whole.length + 1);
+      const digits = underscore >= 20 ? whole : `${whole.slice(0, at)}_${whole.slice(at)}`;
+      const body = `${digits}${point ? "." : ""}${point ? fraction : ""}`;
+      const power = exponent === null ? "" : `${e}${String(exponent)}`;
+      // Not after an exponent past INT32_MAX / 2: numeric_in refuses that as it scans (the
+      // limit numericInput documents), so the junk after it would be 22003 there, 22P02 here.
+      const junk = exponent !== null && exponent > 1e9 ? "" : trail.trim();
+      return `${lead}${sign}${body}${power}${junk}${lead}`;
+    }),
+  fc.constantFrom(
+    "NaN",
+    "nan",
+    " NaN ",
+    "-NaN",
+    "+NaN",
+    "Infinity",
+    "infinity",
+    "inf",
+    "INF",
+    "+inf",
+    "-inf",
+    "-Infinity",
+    "+Infinity",
+    " -Infinity\t",
+    "infinit",
+    "Infinityx",
+    "1_000_000.005",
+    "_1",
+    "1__0",
+    "1_",
+    ".",
+    "-.",
+    ".5",
+    "5.",
+    "-.005",
+    "1e",
+    "0x1F",
+    "-0b101",
+    "0o17",
+    "0.00",
+    "-0.000",
+  ),
+);
+
+/** NUMERIC typmods: the wide fixture's NUMERIC(12, 2), small and negative scales, large ones. */
+const clientTypmod = fc.oneof(
+  fc.constant(null),
+  fc.constant({ precision: 12, scale: 2 }),
+  fc.record({ precision: fc.integer({ min: 1, max: 20 }), scale: fc.integer({ min: -3, max: 8 }) }),
+  fc.constantFrom(
+    { precision: 38, scale: 10 },
+    { precision: 1000, scale: 20 },
+    { precision: 5, scale: 5 },
+  ),
+);
+
+for (const seed of seedsFor("next-exec-bind-numeric-client", [0xb201, 0xb202]))
+  it(`numeric client numbers and text bind like numeric_in and its typmod (${String(seed)})`, async () => {
+    // PostgreSQL receives a parameter as text, a number as its String (node-postgres), reads it
+    // with numeric_in and applies the column's typmod (numeric.c apply_typmod and
+    // apply_typmod_special): half away from zero to the scale, 22003 past the precision or for
+    // ±Infinity under a typmod, NaN kept, 22P02 for text it cannot read.
+    const reach = createReach(`bind numeric client ${String(seed)}`, [
+      "number",
+      "text",
+      "special",
+      "typmod",
+      "unconstrained",
+      "negativeScale",
+      "rounded",
+      "beyondSafe",
+      "fieldOverflow",
+      "formatOverflow",
+      "infiniteTypmod",
+      "syntax",
+    ] as const);
+    await fc.assert(
+      fc.asyncProperty(fc.oneof(clientNumber, clientText), clientTypmod, async (source, mod) => {
+        reach.beginHistory();
+        reach.reach(typeof source === "number" ? "number" : "text");
+        reach.reach(mod === null ? "unconstrained" : "typmod");
+        if (mod !== null && mod.scale < 0) reach.reach("negativeScale");
+        const type: PhysicalType = {
+          kind: "decimal",
+          precision: mod?.precision ?? null,
+          scale: mod?.scale ?? null,
+        };
+        const sqlType =
+          mod === null ? "numeric" : `numeric(${String(mod.precision)},${String(mod.scale)})`;
+        const text = String(source);
+        let expected: string;
+        try {
+          const [input, typed] = await Promise.all([
+            pg.query<{ v: string }>("SELECT ($1::numeric)::text AS v", [text]),
+            pg.query<{ v: string }>(`SELECT ($1::${sqlType})::text AS v`, [text]),
+          ]);
+          expected = typed.rows[0]?.v ?? "missing";
+          const read = input.rows[0]?.v ?? "missing";
+          if (/^-?[0-9.]+$/u.test(read) && read !== expected) reach.reach("rounded");
+          if (
+            /^-?[0-9.]+$/u.test(read) &&
+            read.replace(/[-.]/gu, "").replace(/^0+/u, "").length > 15
+          )
+            reach.reach("beyondSafe");
+        } catch (error) {
+          const { code, message } = error as { code?: string; message?: string };
+          if (code === "22003")
+            reach.reach(
+              message === "numeric field overflow"
+                ? /inf/iu.test(text)
+                  ? "infiniteTypmod"
+                  : "fieldOverflow"
+                : "formatOverflow",
+            );
+          else reach.reach("syntax");
+          let refusal: unknown = null;
+          try {
+            bindParameter(type, source, 0);
+          } catch (thrown) {
+            refusal = thrown;
+          }
+          expect(refusal, text).toBeInstanceOf(ParameterBindError);
+          expect((refusal as ParameterBindError).sqlState, text).toBe(code);
+          expect((refusal as ParameterBindError).message, text).toBe(message);
+          return;
+        }
+        if (/n/iu.test(expected)) reach.reach("special");
+        expect(decimalText(type, source), text).toBe(expected);
+      }),
+      { seed, numRuns: 400 },
     );
     reach.assertReached();
   });
