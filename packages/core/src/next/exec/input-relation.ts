@@ -115,7 +115,7 @@ function checkShape(column: InputColumn): void {
         column.offsets instanceof Int32Array &&
         owned(column.bytes) &&
         owned(column.offsets)
-      : column.kind in ARRAYS &&
+      : Object.hasOwn(ARRAYS, column.kind) &&
         column.values instanceof ARRAYS[column.kind] &&
         owned(column.values);
   if (
@@ -204,6 +204,16 @@ function payloadBytes(value: ParameterValue | undefined): number {
   // A number's or boolean's text: at most 24 characters.
   if (typeof value === "number" || typeof value === "boolean") return 32;
   return 0;
+}
+
+/**
+ * Bytes a text column built from `value` needs beyond the slot `valueSize` gives it: a bigint's
+ * text can be far longer than its 512-byte slot, so the workspace room alone does not hold it.
+ */
+function textExcess(type: PhysicalType, value: ParameterValue | undefined): number {
+  return type.kind === "text" && typeof value === "bigint"
+    ? Math.max(0, payloadBytes(value) + 16 - SLOT_BYTES)
+    : 0;
 }
 
 /** Bytes one row adds to a batch beyond its payload (`#batchFrom`). */
@@ -417,7 +427,8 @@ export interface InputSize {
   readonly logicalBytes: number;
   /** Its largest slot (`largestSlot`). */
   readonly largestSlot: number;
-  /** The largest row's estimated bytes in a batch of its own (`#batchFrom`). */
+  /** The largest row's estimated bytes in a batch of its own (`#batchFrom`), and at least its
+   * parameter bytes plus the text its slots do not hold (`textExcess`). */
   readonly buildBytes: number;
 }
 
@@ -467,11 +478,13 @@ export function sizeInput(
       largestLogical = 0,
       largestSlot = 0,
       largestBuild = 0,
+      largestExcess = 0,
       steps = 0;
     for (let r = 0; r < input.rows; r++) {
       let bytes = 0,
         shared = 0,
         peak = 0,
+        excess = 0,
         build = fixedRow;
       for (let c = 0; c < width; c++) {
         const column = input.columns[c],
@@ -515,6 +528,7 @@ export function sizeInput(
           if (bytes + length > capacity)
             throw new MemoryAdmissionError("parameters", bytes + length, capacity);
           size = valueSize(type, value, probe);
+          excess += textExcess(type, value);
           // A null slot carries nothing, whatever bytes a raw client put between its offsets.
           if (payload[c] === true)
             build +=
@@ -536,12 +550,14 @@ export function sizeInput(
       largestRow = Math.max(largestRow, bytes + shared, peak);
       largestLogical = Math.max(largestLogical, bytes);
       largestBuild = Math.max(largestBuild, Math.ceil(build));
+      largestExcess = Math.max(largestExcess, Math.ceil(excess));
     }
     return {
       bytes: largestRow,
       logicalBytes: largestLogical,
       largestSlot,
-      buildBytes: largestBuild,
+      // A lone row's loan also funds text its slots do not hold (`textExcess`).
+      buildBytes: Math.max(largestBuild, largestRow + largestExcess),
     };
   }
   signal?.throwIfAborted();
@@ -660,8 +676,6 @@ class InputSource implements BatchSource {
   #grows = true;
   #loan: Loan | null = null;
   #stores: ColumnStore[] = [];
-  /** Bound values a one-row batch holds in the workspace (`#bound`). */
-  #held: Array<{ release(): void }> = [];
   #closed = false;
 
   constructor(
@@ -701,7 +715,14 @@ class InputSource implements BatchSource {
       // One row neither the grant nor the workspace can hold: one progress loan for the rest
       // (governor rule 5). The execution funds the lane for the largest row (exec/run.ts); a
       // larger loan is refused with the governor's own error.
-      const want = Math.max(0, bytes - this.#workspaceRoom()) + INPUT_LOAN_SLACK;
+      let excess = 0;
+      for (let c = 0; c < this.types.length; c++) {
+        const type = this.types[c],
+          column = this.input.columns[c];
+        if (type !== undefined && column !== undefined)
+          excess += textExcess(type, valueAt(column, start));
+      }
+      const want = Math.max(0, bytes - this.#workspaceRoom(), Math.ceil(excess)) + INPUT_LOAN_SLACK;
       return this.grant.borrow(want, this.signal).then((loan) => {
         if (this.#closed) {
           // Cancelled or closed while the loan was granted: it returns at once.
@@ -780,7 +801,6 @@ class InputSource implements BatchSource {
 
   #release(): void {
     for (const store of this.#stores.splice(0)) store.close();
-    for (const charge of this.#held.splice(0)) charge.release();
     if (this.#charged > 0) this.grant.free(this.#charged);
     this.#charged = 0;
     if (this.#inWorkspace > 0) this.workspace.free(this.#inWorkspace);
@@ -1015,18 +1035,26 @@ class InputSource implements BatchSource {
     while (chunkRows < rows) chunkRows *= 2;
     if (this.#single && rows === 1) {
       // A row on its own: the bound value is the batch's column, held in the workspace as SQL
-      // holds a bound parameter in its room, with no second copy (`#release` frees it).
+      // holds a bound parameter in its room. Its binding's scratch is shared across the row's
+      // columns (`sizeInput`), so only its slot stays held after it binds (`#release` frees it).
       const value = valueAt(column, start);
       if (value === undefined) throw this.#undefined(c, start);
       const charge = scratch(this.workspace);
+      let bound: FlatVector;
       try {
-        const bound = bindParameter(type, value, c, charge);
-        this.#held.push(charge);
-        return bound;
+        bound = bindParameter(type, value, c, charge);
       } catch (error) {
-        charge.release();
+        // `sizeInput` proved the row binds in this room alone, so a refusal here means a column
+        // built before it took room from the workspace: rebuild the row under a progress loan.
+        if (error instanceof MemoryAdmissionError && this.#inWorkspace > 0) return REFUSED;
         throw refusal(error, this.names[c] ?? "", c, start);
+      } finally {
+        charge.release();
       }
+      const held = valueSize(type, value, this.workspace).bytes;
+      if (!this.workspace.allocate(held)) return REFUSED;
+      this.#inWorkspace += held;
+      return bound;
     }
     const store = new ColumnStore([type], this.grant, { chunkRows });
     this.#stores.push(store);
