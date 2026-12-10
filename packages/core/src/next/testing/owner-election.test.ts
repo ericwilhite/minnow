@@ -3324,6 +3324,136 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
     expect(b.client.generation).toBe(generation);
   });
 
+  // ---- ADV4 (fourth adversarial pass on #173 at 45ae60b2): the client's own ROLLBACK ----
+
+  /** Freezes the world again the moment this client posts its own typed ROLLBACK for `session`. */
+  const freezeOnOwnRollback = (w: World, session: number, ms: number) => {
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- called with `.call(this)`.
+    const post = MessagePort.prototype.postMessage;
+    let fired = 0;
+    const spy = vi.spyOn(MessagePort.prototype, "postMessage").mockImplementation(function (
+      this: MessagePort,
+      message: unknown,
+      transfer?: unknown,
+    ) {
+      const m = message as { t?: string; session?: number; retire?: boolean };
+      if (m.t === "rollback" && m.session === session && m.retire === undefined && fired++ === 0)
+        w.freeze(ms);
+      return (post as (m: unknown, t?: unknown) => void).call(this, message, transfer ?? []);
+    });
+    cleanups.push(() => spy.mockRestore());
+    return () => fired;
+  };
+
+  it("ADV4-1: a COMMIT in flight at the loss still commits; the client's ROLLBACK after it changes nothing", async () => {
+    const { w, a, b } = await silentOwner();
+    await b.client.query("BEGIN", [], { session: 1 });
+    await b.client.query("UPDATE t SET n = 5 WHERE id = $1", [1], { session: 1 });
+    w.freeze(1_200);
+    const commit = await outcome(b.client.query("COMMIT", [], { session: 1 }));
+    expect(commit.ok).toBe(false);
+    await until(() => !b.client.silent && b.client.pendingCount === 0, 3_000);
+    expect(await value(a.client)).toBe(5);
+    // Its late COMMIT reply was a confirmed end: the session is usable again.
+    expect([...b.client.lostSessions]).toEqual([]);
+    const other = await outcome(a.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]));
+    expect(other.ok, String(other.error)).toBe(true);
+    expect(other.ms).toBeLessThan(1_000);
+    expect(await value(a.client)).toBe(6);
+  });
+
+  it("ADV4-2: the client's ROLLBACK abandoned by a second silence is sent again, and the caller's loss holds", async () => {
+    const { w, a, b } = await silentOwner();
+    await b.client.query("BEGIN", [], { session: 1 });
+    await b.client.query("UPDATE t SET n = 5 WHERE id = $1", [1], { session: 1 });
+    const fired = freezeOnOwnRollback(w, 1, 1_200);
+    w.freeze(1_200);
+    const read = await outcome(
+      b.client.query("SELECT n FROM t WHERE id = $1", [1], { session: 1 }),
+    );
+    expect(read.error).toMatchObject({ effect: "unknown" });
+    // First thaw: the client posts its ROLLBACK, and the owner freezes again before seeing it.
+    await until(() => fired() === 1, 3_000);
+    await until(() => b.client.silent, 3_000);
+    await until(() => !b.client.silent && b.client.pendingCount === 0, 4_000);
+    const other = await outcome(a.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]));
+    expect(other.ok, String(other.error)).toBe(true);
+    expect(other.ms).toBeLessThan(1_000);
+    expect(await value(a.client)).toBe(1);
+    expect([...b.client.lostSessions]).toEqual([1]);
+    const commit = await outcome(b.client.query("COMMIT", [], { session: 1 }));
+    expect(commit.error).toBeInstanceOf(SessionLostError);
+    await b.client.query("ROLLBACK", [], { session: 1 });
+    expect([...b.client.lostSessions]).toEqual([]);
+  });
+
+  it("ADV4-3: a callback session retires while the client's ROLLBACK is in flight", async () => {
+    const { w, a, b } = await silentOwner();
+    await b.client.query("BEGIN", [], { session: 1 });
+    await b.client.query("UPDATE t SET n = 5 WHERE id = $1", [1], { session: 1 });
+    const fired = freezeOnOwnRollback(w, 1, 1_200);
+    w.freeze(1_200);
+    await outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1], { session: 1 }));
+    await until(() => fired() === 1, 3_000);
+    // The caller ends and retires its session as `transaction()` does, the client's ROLLBACK
+    // still unanswered ahead of it.
+    const end = outcome(b.client.send({ t: "rollback", session: 1, retire: true }).promise);
+    await end;
+    expect(() => b.client.retireSession(1)).not.toThrow();
+    await until(() => !b.client.silent && b.client.pendingCount === 0, 4_000);
+    expect(b.client.retainedSessionCount).toBe(0);
+    expect([...b.client.lostSessions]).toEqual([]);
+    const other = await outcome(a.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]));
+    expect(other.ok, String(other.error)).toBe(true);
+    expect(other.ms).toBeLessThan(1_000);
+    expect(await value(a.client)).toBe(1);
+  });
+
+  it("ADV4-4: session 0's lost transaction is ended for other tabs; the caller must still end it", async () => {
+    const { w, a, b } = await silentOwner();
+    await b.client.query("BEGIN");
+    await b.client.query("UPDATE t SET n = 5 WHERE id = $1", [1]);
+    w.freeze(1_200);
+    const read = await outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1]));
+    expect(read.error).toMatchObject({ effect: "unknown" });
+    await until(() => !b.client.silent && b.client.pendingCount === 0, 3_000);
+    const other = await outcome(a.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]));
+    expect(other.ok, String(other.error)).toBe(true);
+    expect(other.ms).toBeLessThan(1_000);
+    const next = await outcome(b.client.query("UPDATE t SET n = 9 WHERE id = $1", [1]));
+    expect(next.error).toBeInstanceOf(SessionLostError);
+    await b.client.query("ROLLBACK");
+    expect(await value(b.client)).toBe(1);
+  });
+
+  it("ADV4-5: the client's ROLLBACK refused by a full request window is never sent again", async () => {
+    const { w, a, b } = await silentOwner();
+    await b.client.query("BEGIN", [], { session: 1 });
+    await b.client.query("UPDATE t SET n = 5 WHERE id = $1", [1], { session: 1 });
+    w.freeze(1_200);
+    // 256 requests in flight at the bound (MAX_OUTSTANDING_REQUESTS): the oldest is a slow read,
+    // so the thawed owner's first messages are `alive`, not the reply that would free the window.
+    const flight = [
+      outcome(b.client.query("SELECT spin($1)", [1_500])),
+      outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1], { session: 1 })),
+    ];
+    for (let i = 0; i < 254; i++)
+      flight.push(outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1])));
+    const over = await outcome(b.client.query("SELECT n FROM t WHERE id = $1", [1]));
+    expect(String(over.error)).toMatch(/window is full/u);
+    await Promise.all(flight);
+    expect([...b.client.lostSessions]).toEqual([1]);
+    await until(() => !b.client.silent && b.client.pendingCount === 0, 6_000);
+    // Every abandoned request is answered now and the window is empty.
+    const other = await outcome(
+      a.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], {
+        signal: AbortSignal.timeout(3_000),
+      }),
+    );
+    expect(other.ok, `${String(other.ms)} ms: ${String(other.error)}`).toBe(true);
+    expect(other.ms).toBeLessThan(1_000);
+  }, 20_000);
+
   it("a callback session retired during the silence stays retired through giveUp and a reconnect", async () => {
     const retire = async (b: Tab) => {
       const begin = await outcome(b.client.query("BEGIN", [], { session: 1 }));

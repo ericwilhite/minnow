@@ -435,6 +435,8 @@ export class ProtocolClient {
   readonly #silenceLost = new Set<number>();
   /** The client's own ROLLBACKs (`#rollBackLost`): they never discharge the caller's loss. */
   readonly #ownRollbacks = new Set<number>();
+  /** `#rollBackLost` was refused a sequence (a full window): it tries again on the next settle. */
+  #rollBackDeferred = false;
   /** Set by `ownerSilent`; cleared by any owner message or a new connection. */
   #silent: string | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
@@ -775,7 +777,10 @@ export class ProtocolClient {
       if (queued) continue;
       const { seq, promise, retired } = this.#request({ t: "rollback", session });
       promise.catch(() => undefined);
-      if (seq < 0) continue;
+      if (seq < 0) {
+        this.#rollBackDeferred = true;
+        continue;
+      }
       // Until its wire identity retires: a silence abandons it, and its late reply is still ours.
       this.#ownRollbacks.add(seq);
       void retired.then(() => this.#ownRollbacks.delete(seq));
@@ -1818,6 +1823,14 @@ export class ProtocolClient {
     this.#sequencer.resolve(seq);
     if (pending.control && pending.session === 0) this.#session0.unresolvedControl--;
     pending.retire();
+    // A ROLLBACK the full window refused (`#rollBackLost`) goes once the window has room. Only
+    // after a refusal: one the owner answered with an error is not retried in a loop.
+    if (this.#rollBackDeferred && this.#silent === null && !this.#closed) {
+      this.#rollBackDeferred = false;
+      queueMicrotask(() => {
+        if (this.#silent === null && !this.#closed) this.#rollBackLost();
+      });
+    }
     queueMicrotask(() => this.onActivity?.());
   }
 
