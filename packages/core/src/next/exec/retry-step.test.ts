@@ -12,12 +12,14 @@ import { MemorySpillService } from "../spill/memory-spill.js";
 import type { SpillPageRef } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, FlatVector, Vector } from "../vector/vector.js";
-import { ArraySource } from "./join-fixtures.js";
+import { ANYNUM, ArraySource, CollectSink, INT, batchesOf, type Row } from "./join-fixtures.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec, type VectorPredicate } from "./join.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
 import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
 import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PartitionStream, type StreamHost } from "./window-stream.js";
+import { WindowOperator, windowMinimumBytes, type WindowSpec } from "./window.js";
+import { KeyBatch } from "../keys/key-encoding.js";
 import { drive, type Operator, type PushResult } from "./pipeline.js";
 
 const MiB = 1 << 20;
@@ -649,4 +651,198 @@ describe("a held step does not ask for a second loan (review round 3 of #154)", 
     expect(caught).not.toBeInstanceOf(MemoryAdmissionError);
     expect(governor.usedBytes).toBe(0);
   });
+});
+
+describe("review round 4 of #154", () => {
+  it("key offsets grown inside a loaned step shrink without taking their minimum back", async () => {
+    const size = 64 * 1024;
+    const governor = new Governor(8 * MiB);
+    const grant = await governor.admit({ label: "join", minimumBytes: size, spillable: true });
+    const pool = new Pool(new Charge(grant), size);
+    const keys = new KeyBatch(pool); // 4,096 + 260 bytes of the pool
+    const hold = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+    const bystander = await governor.admit({
+      label: "bystander",
+      minimumBytes: hold,
+      spillable: false,
+    });
+    expect(bystander.allocate(hold)).toBe(true);
+    try {
+      expect(pool.allocate(size - 4096 - 260 - 100)).toBe(true); // 100 bytes short of full
+      await pool.need(20_000, grant);
+      expect(keys.reserveOffsets(2049)).toBe(true); // offsets grow inside the loan
+      expect(pool.allocate(200)).toBe(true); // another live buffer of the same step
+      // Freeing every offset repaid the loan mid-call; taking 260 bytes back then threw the bare
+      // "A key batch's minimum must be held".
+      keys.shrink();
+      expect(keys.offsets.length).toBe(65);
+    } finally {
+      keys.writer.close();
+      pool.close();
+      grant.close();
+      bystander.close();
+    }
+  });
+
+  it("lag over 2,048 wide NUMERIC values at 24 MiB keeps no head copy: every value exact", async () => {
+    const BIG: PhysicalType = { kind: "int64" };
+    const spec: WindowSpec = {
+      types: [BIG, DECIMAL],
+      partitionBy: [],
+      orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: "C" }],
+      functions: [{ fn: "lag", arg: 1, frame: null, type: DECIMAL }],
+    };
+    const rows = 2048;
+    const base = 1n << 32_768n; // about 4 KiB each, 8.4 MB in all
+    const governor = new Governor(24 * MiB);
+    const grant = await governor.admit({
+      label: "window",
+      minimumBytes: windowMinimumBytes(spec.types, spec.functions.length),
+      spillable: true,
+    });
+    const got = new Map<number, bigint | null>();
+    const sink: Operator = {
+      push(out: Batch): PushResult {
+        const ids = out.columns[0] as FlatVector;
+        const lag = out.columns[2] as FlatVector;
+        const n = out.selection === null ? out.length : out.selection.count;
+        for (let k = 0; k < n; k++) {
+          const r = out.selection === null ? k : (out.selection.rows[k] ?? 0);
+          const id = (ids.data as { values: { values: ArrayLike<number> } }).values.values[r];
+          const valid =
+            lag.validity === null || ((lag.validity[r >>> 5] ?? 0) & (1 << (r & 31))) !== 0;
+          const coefficients = (
+            lag.data as { coefficients: { values: ArrayLike<bigint | number> } }
+          ).coefficients.values;
+          got.set(Number(id), valid ? BigInt(coefficients[r] ?? -1) : null);
+        }
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const op = new WindowOperator(
+      spec,
+      { grant, spill: new MemorySpillService(), queryId: 1 },
+      sink,
+    );
+    const ids: Vector = {
+      form: "flat",
+      type: BIG,
+      length: rows,
+      validity: null,
+      data: {
+        layout: "int64",
+        values: { repr: "safe", values: Float64Array.from({ length: rows }, (_, i) => i + 1) },
+      } as never,
+    };
+    const values: Vector = {
+      form: "flat",
+      type: DECIMAL,
+      length: rows,
+      validity: null,
+      data: {
+        layout: "decimal",
+        scale: 0,
+        scales: null,
+        coefficients: {
+          repr: "wide",
+          values: Array.from({ length: rows }, (_, i) => base + BigInt(i + 1)),
+        },
+        specials: null,
+      } as never,
+    };
+    // The unread head copy of 4,096 values was refused 53200 ("window stream page") here.
+    if (op.push({ length: rows, columns: [ids, values], selection: null }) === "blocked")
+      await op.ready();
+    await op.finish();
+    await op.closed;
+    grant.close();
+    expect(got.size).toBe(rows);
+    for (let id = 1; id <= rows; id++)
+      expect(got.get(id), `row ${String(id)}`).toBe(id === 1 ? null : base + BigInt(id - 1));
+    expect(governor.usedBytes).toBe(0);
+  }, 120_000);
+
+  // The adversarial review of de9f0ea1: every value function kept the partition's head, so a
+  // refused head row failed frames that never read it, where the parent returned the values.
+  for (const fn of ["first_value", "last_value"] as const)
+    it(`${fn} that never reads the partition's head keeps none: 300 wide rows at 48 MiB`, async () => {
+      const spec: WindowSpec = {
+        types: [INT, ANYNUM],
+        partitionBy: [],
+        orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+        functions: [
+          fn === "first_value"
+            ? {
+                fn,
+                arg: 1,
+                type: ANYNUM,
+                frame: {
+                  unit: "rows",
+                  start: { kind: "following", offset: 1 },
+                  end: { kind: "following", offset: 2 },
+                  exclude: "no-others",
+                },
+              }
+            : { fn, arg: 1, type: ANYNUM, frame: null },
+        ],
+        streamRows: 2,
+      };
+      const n = 300;
+      const widths = [60_000n, 4_000n, 200_000n, 120_000n];
+      const values = Array.from({ length: n }, (_, i) =>
+        i % 13 === 6
+          ? null
+          : i % 3 === 0
+            ? (1n << (widths[(i / 3) % 4] ?? 60_000n)) - BigInt(i + 1)
+            : BigInt(i + 1),
+      );
+      const order = values
+        .map((_, i) => i)
+        .sort((a, b) => ((a * 2654435761) % 1000) - ((b * 2654435761) % 1000));
+      const rows: Row[] = order.map((i) => [i, values[i] ?? null]);
+      const governor = new Governor(48 * MiB);
+      const grant = await governor.admit({
+        label: "window",
+        minimumBytes: windowMinimumBytes(spec.types),
+        spillable: true,
+      });
+      const sink = new CollectSink();
+      const op = new WindowOperator(
+        spec,
+        { grant, spill: new MemorySpillService(), queryId: 1 },
+        sink,
+      );
+      let bystander: Awaited<ReturnType<Governor["admit"]>> | null = null;
+      try {
+        const batches = batchesOf(spec.types, rows, { batchRows: 2 });
+        for (const [j, batch] of batches.entries()) {
+          // The rest of the cap is held from mid-input on: head rows past it were refused.
+          if (j === Math.floor(batches.length / 2)) {
+            const hold = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+            bystander = await governor.admit({
+              label: "bystander",
+              minimumBytes: hold,
+              spillable: false,
+            });
+            expect(bystander.allocate(hold)).toBe(true);
+          }
+          if (op.push(batch) === "blocked") await op.ready();
+        }
+        await op.finish();
+        await op.closed;
+      } finally {
+        await op.closed.catch(() => undefined);
+        grant.close();
+        bystander?.close();
+      }
+      expect(governor.usedBytes).toBe(0);
+      const got = new Map(sink.rows.map((row) => [row[0] as number, row[2]]));
+      for (let i = 0; i < n; i++)
+        expect(got.get(i), `row ${String(i)}`).toBe(
+          fn === "first_value" ? (i + 1 < n ? values[i + 1] : null) : values[i],
+        );
+    }, 300_000);
 });

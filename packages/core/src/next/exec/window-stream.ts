@@ -291,9 +291,10 @@ export class PartitionStream {
       const type = call.arg === null ? undefined : spec.types[call.arg];
       const value = VALUE.has(call.fn) && call.arg !== null;
       const floating = (call.fn === "sum" || call.fn === "avg") && !integral(type);
+      const frame = effective(call, this.#ordered);
       return {
         call,
-        frame: effective(call, this.#ordered),
+        frame,
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
         sums: call.fn === "sum" || call.fn === "avg",
         extremes: call.fn === "min" || call.fn === "max",
@@ -329,9 +330,15 @@ export class PartitionStream {
         totalCount: 0,
         totalExtreme: Number.NaN,
         totalSeen: false,
-        head: value
-          ? new ColumnStore([type ?? call.type], host.charge, { varlenBytes: 4096 })
-          : null,
+        // Only first_value / nth_value over a frame starting at the partition's head read it.
+        // Every other value function's rows stay in the kept pages (`#keepFrom`): lag / lead's
+        // targets, last_value's frame end, a later frame start.
+        head:
+          value &&
+          (call.fn === "first_value" || call.fn === "nth_value") &&
+          frame.start.kind === "unbounded-preceding"
+            ? new ColumnStore([type ?? call.type], host.charge, { varlenBytes: 4096 })
+            : null,
         last: value
           ? new ColumnStore([type ?? call.type], host.charge, { chunkRows: 1, varlenBytes: 64 })
           : null,

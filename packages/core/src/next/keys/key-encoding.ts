@@ -500,8 +500,9 @@ export class KeyBatch {
   shrink(): void {
     this.writer.reset();
     if (this.offsets.length <= 65) return;
-    this.#charge.free(4 * this.offsets.length);
-    if (!this.#charge.allocate(4 * 65)) throw new RangeError("A key batch's minimum must be held");
+    // Free only the growth: freeing everything may repay a loaned step mid-call, and the
+    // minimum could then not be taken back.
+    this.#charge.free(4 * (this.offsets.length - 65));
     this.offsets = new Int32Array(65);
   }
 
