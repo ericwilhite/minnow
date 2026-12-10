@@ -108,8 +108,9 @@ import {
   type OwnedColumn,
 } from "./column-target.js";
 import { Predicate } from "./filter.js";
+import { SLICE_DUE, hostRows } from "./kernels/vectors.js";
 import type { CompileContext } from "./kernels/compile.js";
-import { MemorySegmentScan } from "./memory-scan.js";
+import { MemorySegmentScan, type PartialSelection } from "./memory-scan.js";
 import {
   YIELD_INTERVAL_MS,
   isPromise,
@@ -617,6 +618,37 @@ export class TableScan implements BatchSource {
     afterYield(this.#clock);
   }
 
+  /**
+   * The residual's surviving rows. A batch whose rows are long enough to outlast the slice
+   * (`SLICE_DUE`: LIKE over long text) is filtered a row at a time instead, with a task yield
+   * whenever the slice is due, into `#selection` in place (a row is read before its slot is
+   * written, and survivors never outnumber the rows read).
+   */
+  *#select(batch: Batch): Step<Selection> {
+    const residual = this.#residual;
+    if (residual === null) throw new Error("No residual to select with");
+    try {
+      return hostRows(this.#slicing, () => residual.select(batch));
+    } catch (error) {
+      if (error !== SLICE_DUE) throw error;
+    }
+    const input = batch.selection,
+      out = this.#selection,
+      count = input?.count ?? batch.length,
+      one: Selection = { rows: new Uint16Array(1), count: 1 },
+      single: Batch = { ...batch, selection: one };
+    let kept = 0;
+    for (let k = 0; k < count; k++) {
+      const row = input === null ? k : (input.rows[k] ?? 0);
+      one.rows[0] = row;
+      if (residual.select(single).count === 1) out.rows[kept++] = row;
+      yield* this.#pace();
+    }
+    out.count = kept;
+    return out;
+  }
+  readonly #slicing = { due: () => this.#clock.due(this.#interval) };
+
   #rowsNeeded(): number {
     const rows = this.#options.rowsNeeded?.() ?? BATCH_ROWS;
     if (rows !== Infinity && (!Number.isSafeInteger(rows) || rows < 0))
@@ -749,9 +781,7 @@ export class TableScan implements BatchSource {
         this.#options.columns,
         out,
         selection,
-        this.#options.filter === null
-          ? undefined
-          : (batch) => this.#memoryPredicate().select(batch),
+        this.#options.filter === null ? undefined : (batch) => this.#memorySelect(batch),
         this.#options.boundedMemory === true
           ? {
               context: {
@@ -788,6 +818,43 @@ export class TableScan implements BatchSource {
       }
       return { batch };
     }
+  }
+
+  /** Once a memory batch outlasted its slice (`SLICE_DUE`), the rest are filtered a row at a time. */
+  #memoryRowwise = false;
+  /**
+   * The memory scan's filter. `#emit` is synchronous, so a batch whose rows are long enough to
+   * outlast the slice ends early instead: from then on, rows are filtered one at a time until the
+   * slice is due (at least one), and the batch ends after the last one examined; its consumer
+   * yields before the next (pipeline.ts `drive`; an empty one is paced in `#fromMemory`).
+   * Survivors go into the scan's memory selection in place (a slot is
+   * read before it is written, and survivors never outnumber the slots read).
+   */
+  #memorySelect(batch: Batch): Selection | PartialSelection {
+    const predicate = this.#memoryPredicate();
+    if (!this.#memoryRowwise)
+      try {
+        return hostRows(this.#slicing, () => predicate.select(batch));
+      } catch (error) {
+        if (error !== SLICE_DUE) throw error;
+        this.#memoryRowwise = true;
+      }
+    const input = batch.selection,
+      out = this.#memoryBuffers().selection,
+      count = input?.count ?? batch.length,
+      one: Selection = { rows: new Uint16Array(1), count: 1 },
+      single: Batch = { ...batch, selection: one };
+    let kept = 0,
+      k = 0,
+      slot: number;
+    do {
+      slot = input === null ? k : (input.rows[k] ?? 0);
+      one.rows[0] = slot;
+      if (predicate.select(single).count === 1) out.rows[kept++] = slot;
+      k++;
+    } while (k < count && !this.#slicing.due());
+    out.count = kept;
+    return k < count ? { selection: out, end: slot + 1 } : out;
   }
 
   #memoryFilter: Predicate | null = null;
@@ -1459,7 +1526,7 @@ export class TableScan implements BatchSource {
       group.pendingCount = 0;
       let batch: Batch = { length: span, columns, selection };
       if (this.#residual !== null) {
-        const rows = this.#residual.select(batch);
+        const rows = yield* this.#select(batch);
         this.stats.residualBatches += 1;
         if (rows.count === 0) return null;
         batch = { ...batch, selection: rows.count === span ? null : rows };
@@ -1490,7 +1557,7 @@ export class TableScan implements BatchSource {
       const first = all.filter((c) => this.#residualColumns.has(c));
       const probe: Vector[] = all.map(() => this.#placeholder);
       yield* this.#decode(group, specForRows(survivors, take), first, probe);
-      const rows = this.#residual.select({ length: take, columns: probe, selection: null });
+      const rows = yield* this.#select({ length: take, columns: probe, selection: null });
       this.stats.residualBatches += 1;
       kept = Math.min(rows.count, wanted);
       if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
@@ -1551,7 +1618,7 @@ export class TableScan implements BatchSource {
       group.pendingCount = 0;
       let batch: Batch = { length: span, columns, selection };
       if (this.#residual !== null) {
-        const rows = this.#residual.select(batch);
+        const rows = yield* this.#select(batch);
         this.stats.residualBatches += 1;
         if (rows.count === 0) return null;
         batch = { ...batch, selection: rows.count === span ? null : rows };
@@ -1582,7 +1649,7 @@ export class TableScan implements BatchSource {
       const first = all.filter((c) => this.#residualColumns.has(c));
       const probe: Vector[] = all.map(() => this.#placeholder);
       yield* this.#decode(group, specForRows(survivors, take), first, probe);
-      const rows = this.#residual.select({ length: take, columns: probe, selection: null });
+      const rows = yield* this.#select({ length: take, columns: probe, selection: null });
       this.stats.residualBatches += 1;
       kept = Math.min(rows.count, wanted);
       if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;

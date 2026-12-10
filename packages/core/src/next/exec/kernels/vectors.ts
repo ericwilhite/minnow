@@ -61,6 +61,35 @@ export class ExpressionMemoryError extends RangeError {
   }
 }
 
+/**
+ * A long kernel's batch was stopped between rows because its host's slice came due
+ * (`hostRows`). Internal: only a host catches it, and it then evaluates the batch a row at a
+ * time, yielding a task between rows. One shared instance, no per-batch stack.
+ */
+export const SLICE_DUE = new Error("Internal: an expression's slice came due between rows");
+
+let rowHost: { due(): boolean } | null = null;
+
+/**
+ * Runs `evaluate` with `slice` as the host of its kernels: a kernel whose rows can each cost
+ * far more than a slice (LIKE) checks `rowsDue()` between rows and throws `SLICE_DUE`. Without
+ * a host (every other caller of `Compiled.evaluate`) kernels run each batch to the end.
+ */
+export function hostRows<T>(slice: { due(): boolean }, evaluate: () => T): T {
+  const previous = rowHost;
+  rowHost = slice;
+  try {
+    return evaluate();
+  } finally {
+    rowHost = previous;
+  }
+}
+
+/** Whether a hosted batch should stop before its next row (always false without a host). */
+export function rowsDue(): boolean {
+  return rowHost?.due() === true;
+}
+
 /** Output buffers of compiled expressions, charged to one grant and freed together. */
 export class OutputArena {
   #charged = 0;

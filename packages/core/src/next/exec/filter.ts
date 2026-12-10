@@ -22,7 +22,7 @@ import type { Batch, Selection, Vector } from "../vector/vector.js";
 import { compileExpr, selectTrue, type CompileContext } from "./kernels/compile.js";
 import type { Compiled } from "./kernels/vectors.js";
 import { projectionStep } from "./projection-step.js";
-import { ExpressionMemoryError, IDENTITY } from "./kernels/vectors.js";
+import { ExpressionMemoryError, IDENTITY, SLICE_DUE, hostRows } from "./kernels/vectors.js";
 import { expressionDataError as dataError } from "./expression-errors.js";
 import { Slice } from "./slices.js";
 import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
@@ -106,9 +106,10 @@ export class FilterOperator implements Operator {
     this.#pending = null;
     let selection: Selection;
     try {
-      selection = this.#predicate.select(batch);
+      selection = hostRows(this.#slice, () => this.#predicate.select(batch));
     } catch (error) {
-      if (!dataError(error)) throw error;
+      // A data error, or a slice due between long rows: a row at a time, yielding between rows.
+      if (error !== SLICE_DUE && !dataError(error)) throw error;
       this.#pending = this.#precise(batch).finally(() => transfer?.release());
       return "blocked";
     }
@@ -226,14 +227,14 @@ export class ProjectOperator implements Operator {
       return this.downstream.push({ ...batch, columns }, transfer);
     }
     try {
-      this.#evaluate(batch);
+      hostRows(this.#slice, () => this.#evaluate(batch));
     } catch (error) {
       if (error instanceof ExpressionMemoryError && this.#step && this.progress) {
         // Failed attempts delivered nothing. Release their partial payload before sizing;
         // successful ordinary batches never scan widths or consult the preflight recipe.
         this.#context.arena.retireVarlen();
         this.#pending = this.#steps(batch).finally(() => transfer?.release());
-      } else if (dataError(error)) {
+      } else if (error === SLICE_DUE || dataError(error)) {
         this.#pending = this.#precise(batch).finally(() => transfer?.release());
       } else throw error;
       return "blocked";

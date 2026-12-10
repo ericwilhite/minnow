@@ -1,3 +1,10 @@
+/** A `selectRows` that stopped early (its slice came due): the rows it kept among the batch's
+ * slots before `end`, which is past at least one active slot. */
+export interface PartialSelection {
+  readonly selection: Selection;
+  readonly end: number;
+}
+
 /**
  * The scan source over a table's memory segments (access/snapshot.ts `MemorySegment`): one batch
  * per `MEMORY_CHUNK_ROWS` chunk (or per part of one, below), deletions applied as the batch's
@@ -86,7 +93,7 @@ export class MemorySegmentScan implements BatchSource {
     out: readonly ChunkOutput[],
     selection?: Selection,
     /** Select active rows in input order before bounding the returned interval. */
-    readonly selectRows?: (batch: Batch) => Selection,
+    readonly selectRows?: (batch: Batch) => Selection | PartialSelection,
     readonly bounded?: { readonly context: MemoryReadContext; readonly targetBytes: number },
   ) {
     if (out.length !== columnIds.length) throw new RangeError("One output per column");
@@ -243,8 +250,18 @@ export class MemorySegmentScan implements BatchSource {
       );
     }
     let selection = this.#select(start - firstRow, end - start, length);
-    if (this.selectRows !== undefined)
-      selection = this.selectRows({ length: end - firstRow, columns: this.#vectors, selection });
+    if (this.selectRows !== undefined) {
+      const selected = this.selectRows({
+        length: end - firstRow,
+        columns: this.#vectors,
+        selection,
+      });
+      if ("end" in selected) {
+        // The predicate stopped early: the batch ends at its last examined slot.
+        selection = selected.selection;
+        end = firstRow + selected.end;
+      } else selection = selected;
+    }
     if ((selection?.count ?? end - firstRow) > this.#maxRows) {
       // Keep the unconsumed suffix in this same chunk, including after a sparse predicate.
       end = firstRow + (selection?.rows[this.#maxRows - 1] ?? this.#maxRows - 1) + 1;
