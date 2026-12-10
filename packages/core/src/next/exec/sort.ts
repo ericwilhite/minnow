@@ -2610,8 +2610,12 @@ class GeneralSortOperator implements Operator {
       },
       (error: unknown) => {
         this.#reclaiming = null;
+        // Cancelled by its signal or aborted by its owner (a phase handoff, a pipeline error):
+        // that abort frees this sort's memory. Its reason belongs to its own statement and
+        // never answers another statement's request for room.
+        const cancelled = this.#done || this.#sorter.context.signal?.aborted === true;
         this.abort(error);
-        throw error;
+        if (!cancelled) throw error;
       },
     );
     this.#reclaiming = pending;
@@ -2638,6 +2642,8 @@ class GeneralSortOperator implements Operator {
           ? this.#sorter.add(batch)
           : this.#reclaiming.then(() => this.#sorter.add(batch));
     } catch (error) {
+      // The batch was not kept: its credit returns here (pipeline.ts, Ownership handoff).
+      transfer?.release();
       this.abort(error);
       throw error;
     }
@@ -2945,6 +2951,8 @@ export class GroupTopKOperator implements Operator {
     try {
       result = this.#sorter.add(batch);
     } catch (error) {
+      // The batch was not kept: its credit returns here (pipeline.ts, Ownership handoff).
+      transfer?.release();
       this.abort(error);
       throw error;
     }

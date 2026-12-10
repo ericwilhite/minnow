@@ -9,7 +9,9 @@
 import { describe, expect, it } from "vitest";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
+import type { SpillService } from "../spill/contract.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
+import { TaskClock } from "../task.js";
 import type { PhysicalType } from "../types.js";
 import {
   ArraySource,
@@ -348,4 +350,173 @@ describe("per-group top-k (ROW_NUMBER() <= k)", () => {
             expect(result.profile.runs + result.profile.compactions).toBeGreaterThan(0);
         }
       }, 120_000);
+});
+
+describe("sort: ownership across statements and errors", () => {
+  const keys: SortColumn[] = [{ column: 0, direction: "asc", nulls: "last", collation: null }];
+  const types = [INT, TEXT];
+
+  /** A clock that is always past its slice, so a columnar spill yields between chunks. */
+  function busyClock(): TaskClock {
+    let now = 0;
+    const clock = new TaskClock(() => (now += 100));
+    clock.begin();
+    return clock;
+  }
+
+  // signal: A's cancel signal fires; owner: A's driver aborts the operator directly (a phase
+  // handoff or a pipeline error), with the signal still live. The columnar sort (every numeric
+  // ORDER BY without LIMIT) spills enough rows to yield while it does.
+  it.each(
+    (["general", "columnar"] as const).flatMap((route) =>
+      (
+        [
+          ["signal", "before"],
+          ["signal", "while"],
+          ["owner", "while"],
+        ] as const
+      ).map(([by, when]) => [route, by, when] as const),
+    ),
+  )(
+    "a cancelled statement's sort never fails another statement's reclaim (%s, %s, %s A spills)",
+    async (route, by, when) => {
+      // Statement A's sort holds resident rows. Its cancel signal fires before or while it spills
+      // for statement B, which needs room only A can give back; the driver aborts A afterwards.
+      const governor = new Governor(32 << 20);
+      const a = await governor.admit({
+        label: "a",
+        minimumBytes: sortMinimumBytes(types),
+        spillable: true,
+      });
+      const cancel = new AbortController();
+      const sort = new SortOperator(
+        { types, keys, limit: null, offset: 0, withTies: false },
+        {
+          grant: a,
+          spill: new MemorySpillService(),
+          queryId: 1,
+          signal: cancel.signal,
+          ...(route === "columnar" ? { columnar: true, clock: busyClock() } : {}),
+        },
+        new CollectSink(),
+      );
+      const rows =
+        route === "columnar"
+          ? Array.from({ length: 200_000 }, (_, i): Row => [i, "v".repeat(16)])
+          : Array.from({ length: 20_000 }, (_, i): Row => [i, "v".repeat(200)]);
+      for (const batch of batchesOf(types, rows))
+        if (sort.push(batch) === "blocked") await sort.ready();
+      expect(a.allocated).toBeGreaterThan(1 << 20);
+      expect("columnarRows" in sort.profile, "the route under test").toBe(route === "columnar");
+      const b = await governor.admit({ label: "b", minimumBytes: 1 << 20, spillable: true });
+      // B keeps what it was given. The room requested below is more than is free, so only A
+      // can make it.
+      const asked = governor.capBytes - governor.usedBytes + (1 << 20);
+      const reason = new Error("statement A cancelled");
+      if (when === "before") cancel.abort(reason);
+      if (b.reclaimRoom === undefined) throw new TypeError("A spillable grant can reclaim");
+      const outcome = b.reclaimRoom(asked);
+      void outcome.catch(() => undefined);
+      if (when === "while") {
+        if (by === "signal") cancel.abort(reason);
+        else sort.abort(reason);
+      }
+      // The driver delivers the cancellation to A's operator afterwards.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      sort.abort(reason);
+      await sort.closed.catch(() => undefined);
+      // B may or may not get its room; A's cancellation reason is never B's error.
+      await expect(outcome, "B is not failed by A's cancellation").resolves.toBeTypeOf("boolean");
+      // A sort already cancelled writes no run for another statement: its abort frees the rows.
+      if (when === "before") expect(sort.profile.runs).toBe(0);
+      b.close();
+      expect(governor.usedBytes).toBe(0);
+    },
+  );
+
+  it("a genuine spill failure still fails the requester and reaches the sort's statement", async () => {
+    // A is live; its spill file refuses writes. Only a cancelled sort's reason is withheld.
+    const failure = new Error("disk full");
+    let failing = false;
+    const inner = new MemorySpillService();
+    const spill: SpillService = {
+      get bytesInUse() {
+        return inner.bytesInUse;
+      },
+      sweep: () => inner.sweep(),
+      async create(queryId) {
+        const file = await inner.create(queryId);
+        return {
+          queryId: file.queryId,
+          get length() {
+            return file.length;
+          },
+          append: async (page) => {
+            if (failing) throw failure;
+            return file.append(page);
+          },
+          read: (ref) => file.read(ref),
+          readInto: (ref, target) => file.readInto(ref, target),
+          close: () => file.close(),
+        };
+      },
+    };
+    const governor = new Governor(32 << 20);
+    const a = await governor.admit({
+      label: "a",
+      minimumBytes: sortMinimumBytes(types),
+      spillable: true,
+    });
+    const sort = new SortOperator(
+      { types, keys, limit: null, offset: 0, withTies: false },
+      { grant: a, spill, queryId: 1 },
+      new CollectSink(),
+    );
+    for (const batch of batchesOf(
+      types,
+      Array.from({ length: 20_000 }, (_, i): Row => [i, "v".repeat(200)]),
+    ))
+      if (sort.push(batch) === "blocked") await sort.ready();
+    failing = true;
+    const b = await governor.admit({ label: "b", minimumBytes: 1 << 20, spillable: true });
+    if (b.reclaimRoom === undefined) throw new TypeError("A spillable grant can reclaim");
+    await expect(b.reclaimRoom(governor.capBytes - governor.usedBytes + (1 << 20))).rejects.toBe(
+      failure,
+    );
+    await expect(Promise.resolve().then(() => sort.finish())).rejects.toBe(failure);
+    await sort.closed.catch(() => undefined);
+    b.close();
+  });
+
+  for (const kind of ["sort", "per-group top-k"] as const)
+    it(`a ${kind} push that throws returns the batch's credit once`, async () => {
+      // A batch the sort cannot key (a text column where an integer key is declared) throws
+      // synchronously from its first row: not an abort.
+      const governor = new Governor(32 << 20);
+      const grant = await governor.admit({
+        label: kind,
+        minimumBytes: sortMinimumBytes([INT]),
+        spillable: true,
+      });
+      const context = { grant, spill: new MemorySpillService(), queryId: 1 };
+      const op =
+        kind === "sort"
+          ? new SortOperator(
+              { types: [INT], keys, limit: null, offset: 0, withTies: false },
+              context,
+              new CollectSink(),
+            )
+          : new GroupTopKOperator(
+              { types: [INT], partitionBy: [0], orderBy: keys, k: 1 },
+              context,
+              new CollectSink(),
+            );
+      const [batch] = batchesOf([TEXT], [["x"], ["y"]]);
+      if (batch === undefined) throw new RangeError("No batch");
+      let releases = 0;
+      expect(() => op.push(batch, { release: () => releases++ })).toThrow(TypeError);
+      await op.closed.catch(() => undefined);
+      expect(releases, "the credit returns exactly once").toBe(1);
+      expect(governor.usedBytes).toBe(0);
+    });
 });
