@@ -1085,8 +1085,10 @@ async function writeTail(c: Case, reach: Reach) {
         }
         return chars.join("");
       };
-      for (let from = 0; from < rows; from += 32) {
-        const ids = range(from, Math.min(32, rows - from));
+      // These commits are recycled before the crash tail. Publish the same small groups in
+      // larger transactions; the backfill still has to visit each of them on reopen.
+      for (let from = 0; from < rows; from += 256) {
+        const ids = range(from, Math.min(256, rows - from));
         written += ids.length;
         await autocommit(path, (s) =>
           s
@@ -1094,10 +1096,11 @@ async function writeTail(c: Case, reach: Reach) {
             .insert(batch(ints(ids), ints(ids.map((id) => id * 7)), texts(ids.map(random))), null),
         );
         for (const id of ids) need(model.get(t)).set(id, (id * 7) as unknown as string);
-        if ((from / 32) % 8 === 7) await path.quiesce();
+        await path.quiesce();
       }
-      await path.quiesce();
       await path.recycleLog();
+      const table = need(path.state().root.tables.find((entry) => entry.tableId === t));
+      expect(table.groupCount, "the backfill's durable groups").toBe(rows / (c.groupRows ?? 8));
       holding = true;
       await autocommit(path, async (s) => {
         await s.changeCatalog({
@@ -2677,39 +2680,48 @@ export function replayAdmissionPart(part: 7 | 8): void {
 export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach): void {
   beforeEach(() => running, 1_800_000);
   afterEach(settlePrevious);
+  // Keep each test's deadline local to a few independent histories. All tests in this file
+  // record into the same reach, and draws always come from the original 64-run stream.
+  const first = which === "draws-2" ? DRAWS / 2 : 0;
+  const end = which === "corners" ? CORNERS.length : first + DRAWS / 2;
+  const groupSize = 4;
   for (const seed of SEEDS.filter((_, i) => i % 2 === slot - 1))
-    it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which})`, async ({
-      signal,
-    }) => {
-      // Each corner its own seed, derived from the seed's: the same seed would draw every
-      // corner's other dimensions alike (all, say, a crash at 27 MiB with no competition). A hash,
-      // not `seed + 1 + i`, so no corner shares a stream with another seed's corners or draws.
-      const draws: Array<[fc.Arbitrary<Case>, number, number]> =
-        which === "corners"
-          ? CORNERS.map((corner, i): [fc.Arbitrary<Case>, number, number] => [
-              cornerArb(corner),
-              1,
-              (Math.imul(seed, 0x9e3779b1) + 1 + i) | 0,
-            ])
-          : [[caseArb, DRAWS, seed]];
-      const [from, to] =
-        which === "draws-1" ? [0, DRAWS / 2] : which === "draws-2" ? [DRAWS / 2, DRAWS] : [0, 1];
-      for (const [arbitrary, numRuns, runSeed] of draws) {
-        let run = 0;
-        const property = fc.assert(
-          fc.asyncProperty(arbitrary, async (c) => {
-            const mine = run >= from && run < to;
-            run += 1;
-            if (mine) await replayCase(c, reach, signal);
-          }),
-          { seed: runSeed, numRuns, endOnFailure: true },
-        );
-        running = property.catch(() => undefined);
-        await property;
-      }
-      // 32 histories, or the corners, each opened at several caps: round 12's tails (a delete of
-      // 524,288 durable rows, several wide values a step) took a seed past 900 s at load 45.
-    }, 1_800_000);
+    for (let from = first; from < end; from += groupSize) {
+      const to = Math.min(end, from + groupSize);
+      it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which}, ${String(from + 1)}–${String(to)})`, async ({
+        signal,
+      }) => {
+        // Each corner its own seed, derived from the seed's: the same seed would draw every
+        // corner's other dimensions alike (all, say, a crash at 27 MiB with no competition). A hash,
+        // not `seed + 1 + i`, so no corner shares a stream with another seed's corners or draws.
+        const draws: Array<[fc.Arbitrary<Case>, number, number]> =
+          which === "corners"
+            ? CORNERS.slice(from, to).map((corner, i): [fc.Arbitrary<Case>, number, number] => [
+                cornerArb(corner),
+                1,
+                (Math.imul(seed, 0x9e3779b1) + 1 + from + i) | 0,
+              ])
+            : [[caseArb, DRAWS, seed]];
+        let replayed = 0;
+        for (const [arbitrary, numRuns, runSeed] of draws) {
+          let run = 0;
+          const property = fc.assert(
+            fc.asyncProperty(arbitrary, async (c) => {
+              const mine = which === "corners" || (run >= from && run < to);
+              run += 1;
+              if (!mine) return;
+              replayed += 1;
+              await replayCase(c, reach, signal);
+            }),
+            { seed: runSeed, numRuns, endOnFailure: true },
+          );
+          running = property.catch(() => undefined);
+          await property;
+        }
+        // The union sees only each file's total, so each test counts its own share.
+        expect(replayed, "histories this test replayed").toBe(to - from);
+      }, 900_000);
+    }
 }
 
 /** Slot `slot` (1 or 2) of the pinned examples: the reviews' reproducers, each a test of its own. */
