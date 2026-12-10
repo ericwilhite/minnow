@@ -19,7 +19,11 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReach, NUMERIC_128_BIT_BOUNDARY_REACH } from "../../../testing/reach.js";
+import {
+  createReach,
+  NUMERIC_128_BIT_BOUNDARY_REACH,
+  NUMERIC_TIERS_REACH,
+} from "../../../testing/reach.js";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
@@ -444,19 +448,64 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
     "numeric arithmetic (incl. / and %), comparison and negation over every tier (seed %i)",
     async (seed) => {
       const D = TYPES.numeric;
+      const reach = createReach("next-kernels-numeric-tiers", NUMERIC_TIERS_REACH);
+      const MIN = -(2n ** 127n);
+      // The int128 tier's ends: −2^127 has no 128-bit magnitude, so magnitude kernels must not
+      // take it; −2^127 + 1 and 2^127 − 1 do.
+      const value = fc.oneof(
+        { weight: 5, arbitrary: numericValue },
+        {
+          weight: 3,
+          arbitrary: fc.tuple(
+            fc.constantFrom(MIN, MIN + 1n, 2n ** 127n - 1n),
+            fc.integer({ min: 0, max: 4 }),
+          ),
+        },
+        {
+          weight: 1,
+          arbitrary: fc.constantFrom("NaN" as const, "Infinity" as const, "-Infinity" as const),
+        },
+      );
       await fc.assert(
         fc.asyncProperty(
           fc.constantFrom("add", "sub", "mul", "div", "mod", "neg", "<", "="),
           rep,
           rep,
           fc.tuple(
-            fc.array(numericValue, { minLength: 3, maxLength: 3 }),
-            fc.array(numericValue, { minLength: 3, maxLength: 3 }),
+            fc.array(value, { minLength: 3, maxLength: 3 }),
+            fc.array(value, { minLength: 3, maxLength: 3 }),
           ),
           garbageArb,
           async (op, repA, repB, [a0, b0], garbage) => {
+            reach.beginHistory();
             const a = repA === "constant" ? a0.map(() => a0[0] ?? null) : a0;
             const b = repB === "constant" ? b0.map(() => b0[0] ?? null) : b0;
+            // Credited before judging: a mismatch fails the property, so a passing history
+            // was judged by PG on a −2^127 row that reached the limb path: a finite partner, no
+            // zero divisor anywhere (22012 would end the batch first), and both columns within
+            // ±2^127 (a wider value sends the whole batch to BigInt).
+            const isMin = (v: Value) => Array.isArray(v) && v[0] === MIN;
+            const fits = (v: Value) =>
+              !Array.isArray(v) || ((v[0] as bigint) >= MIN && (v[0] as bigint) < -MIN);
+            const limbRow = a.some((x, i) => {
+              const y = b[i] ?? null;
+              return (isMin(x) || isMin(y)) && Array.isArray(x) && Array.isArray(y);
+            });
+            const zeroDivisor = b.some(
+              (y, i) => Array.isArray(y) && y[0] === 0n && (a[i] ?? null) !== null,
+            );
+            if (
+              (op === "div" || op === "mod") &&
+              limbRow &&
+              !zeroDivisor &&
+              a.every(fits) &&
+              b.every(fits)
+            ) {
+              reach.reach("-2^127 in / or %");
+              if (repA !== "flat" || repB !== "flat") reach.reach("-2^127 in / or %, not flat");
+              if (a.concat(b).some((v) => typeof v === "string"))
+                reach.reach("-2^127 in / or % beside NaN or Infinity");
+            }
             if (op === "neg")
               return judge(
                 call("neg", D, col(0, D)),
@@ -493,6 +542,7 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
         ),
         { seed, numRuns: 150 },
       );
+      reach.assertReached();
     },
   );
 
@@ -553,6 +603,106 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
       );
     },
   );
+
+  it("toDouble reads -2^127 without negating it forever", async () => {
+    // Aggregates call toDouble directly (agg/states.ts), outside the division kernel's guard.
+    const { setBigInt, toDouble } = await import("./limbs.js");
+    const t = new Uint32Array(8);
+    for (const v of [-(2n ** 127n), -(2n ** 127n) + 1n, -1n, -(2n ** 64n)]) {
+      setBigInt(t, 1, v);
+      expect(toDouble(t, 1)).toBe(Number(v));
+    }
+  });
+
+  it("NUMERIC arithmetic with a coefficient of exactly -2^127", async () => {
+    // −2^127 is a legal 128-bit coefficient, and the limb helpers cannot negate it. Each case is
+    // a single row, so the row itself takes the limb path rather than a batch fallback.
+    const D = TYPES.numeric;
+    const MIN = -(2n ** 127n);
+    const partners: Value[] = [
+      [1n, 0],
+      [-1n, 0],
+      [3n, 0],
+      [7n, 2],
+      [2n ** 64n + 1n, 0],
+      [-(2n ** 100n), 3],
+      [MIN, 0],
+      [MIN, 2],
+      [2n ** 127n - 1n, 0],
+      [0n, 0],
+      "NaN",
+      "Infinity",
+      "-Infinity",
+    ];
+    const forms = [
+      ["flat", "flat"],
+      ["dictionary", "constant"],
+      ["constant", "dictionary"],
+    ] as const;
+    for (const op of ["div", "mod", "mul", "add", "sub"] as const)
+      for (const scale of [0, 2])
+        for (const other of partners)
+          for (const [x, y] of [
+            [[MIN, scale], other],
+            [other, [MIN, scale]],
+          ] as const)
+            for (const reps of forms)
+              await judge(
+                call(op, D, col(0, D), col(1, D)),
+                `c0 ${SYMBOLS[op]} c1`,
+                "numeric",
+                [
+                  ["numeric", [x]],
+                  ["numeric", [y]],
+                ],
+                reps,
+                0,
+              );
+    // Several rows: an earlier row's results must not leak once a −2^127 row sends the batch to
+    // BigInt, and a zero divisor raises 22012 wherever it sits.
+    for (const op of ["div", "mod"] as const)
+      for (const [xs, ys] of [
+        [
+          [[7n, 0], [MIN, 0], null],
+          [
+            [2n, 0],
+            [3n, 1],
+            [1n, 0],
+          ],
+        ],
+        [
+          [
+            [MIN, 0],
+            [1n, 0],
+          ],
+          [
+            [1n, 0],
+            [0n, 0],
+          ],
+        ],
+        [
+          [
+            [1n, 0],
+            [MIN, 0],
+          ],
+          [
+            [0n, 0],
+            [1n, 0],
+          ],
+        ],
+      ] as const)
+        await judge(
+          call(op, D, col(0, D), col(1, D)),
+          `c0 ${SYMBOLS[op]} c1`,
+          "numeric",
+          [
+            ["numeric", [...xs]],
+            ["numeric", [...ys]],
+          ],
+          ["flat", "flat"],
+          0,
+        );
+  }, 60_000);
 
   it("a CASE with 300 text branches", async () => {
     const n = 300;
