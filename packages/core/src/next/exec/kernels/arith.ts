@@ -38,6 +38,7 @@ import {
   divideTo,
   fitsInt64,
   int64Words,
+  isMin,
   isZero,
   leadingDigitOf,
   multiplyTo,
@@ -1231,6 +1232,8 @@ class DecimalDivNode extends BinaryNode {
         continue;
       }
       if (isZero(SCRATCH, 1)) throw new DivisionByZeroError();
+      // divideTo and leadingDigitOf take magnitudes, and −2^127 has none in 128 bits.
+      if (isMin(SCRATCH, 0) || isMin(SCRATCH, 1)) return null;
       let scale: number;
       if (this.#modulo) {
         // x − trunc(x / y)·y at scale max(s1, s2).

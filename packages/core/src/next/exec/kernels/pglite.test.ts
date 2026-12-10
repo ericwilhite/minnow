@@ -554,6 +554,43 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
     },
   );
 
+  it("NUMERIC arithmetic with a coefficient of exactly -2^127", async () => {
+    // −2^127 is a legal 128-bit coefficient, and the limb helpers cannot negate it. Each case is
+    // a single row, so the row itself takes the limb path rather than a batch fallback.
+    const D = TYPES.numeric;
+    const MIN = -(2n ** 127n);
+    const partners: Value[] = [
+      [1n, 0],
+      [-1n, 0],
+      [3n, 0],
+      [7n, 2],
+      [2n ** 64n + 1n, 0],
+      [-(2n ** 100n), 3],
+      [MIN, 0],
+      [MIN, 2],
+      [2n ** 127n - 1n, 0],
+      [0n, 0],
+    ];
+    for (const op of ["div", "mod", "mul", "add", "sub"] as const)
+      for (const scale of [0, 2])
+        for (const other of partners)
+          for (const [x, y] of [
+            [[MIN, scale], other],
+            [other, [MIN, scale]],
+          ] as const)
+            await judge(
+              call(op, D, col(0, D), col(1, D)),
+              `c0 ${SYMBOLS[op]} c1`,
+              "numeric",
+              [
+                ["numeric", [x]],
+                ["numeric", [y]],
+              ],
+              ["flat", "flat"],
+              0,
+            );
+  }, 60_000);
+
   it("a CASE with 300 text branches", async () => {
     const n = 300;
     const branches = Array.from({ length: n }, (_, k) => ({

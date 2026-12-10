@@ -66,6 +66,12 @@ export function isNegative(t: Uint32Array, at: number): boolean {
   return (t[at * 4 + 3] ?? 0) >>> 31 === 1;
 }
 
+/** Whether t[at] is −2^127, the one value negate cannot negate. */
+export function isMin(t: Uint32Array, at: number): boolean {
+  const o = at * 4;
+  return (t[o + 3] ?? 0) === 0x8000_0000 && ((t[o] ?? 0) | (t[o + 1] ?? 0) | (t[o + 2] ?? 0)) === 0;
+}
+
 export function isZero(t: Uint32Array, at: number): boolean {
   const o = at * 4;
   return ((t[o] ?? 0) | (t[o + 1] ?? 0) | (t[o + 2] ?? 0) | (t[o + 3] ?? 0)) === 0;
