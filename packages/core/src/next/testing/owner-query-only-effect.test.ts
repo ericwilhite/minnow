@@ -167,3 +167,40 @@ const outcomeOf = (promise: Promise<unknown>) =>
     () => null,
     (error: unknown) => error,
   );
+
+// A refused query() never plans as control: the refusal withholds its plan from the ledger's
+// scope, the retry answer and the recorded action. On reconnect the owner, not the client,
+// answers for the lost reply, so these pin the owner's side.
+for (const text of ["COMMIT", "ROLLBACK"])
+  it(`a lost query(${JSON.stringify(text)}) inside a transaction is not reported as a control that changed nothing (reconnect)`, async () => {
+    const h = harness();
+    const m = await muted(h);
+    await m.client.query("CREATE TABLE t (id INT PRIMARY KEY)");
+    await m.client.query("BEGIN");
+    await m.client.query("INSERT INTO t VALUES (1)");
+    m.mute();
+    const lost = outcomeOf(m.client.send(statement(text, true)).promise);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await h.reconnect(m.client);
+    const error = await lost;
+    // The refusal failed the transaction, which then rolled back its insert: not "none".
+    expect(error).toMatchObject({ effect: "unknown" });
+    const c = await h.connect();
+    expect((await c.query("SELECT * FROM t")).rows()).toEqual([]);
+  });
+
+it("a lost idle query('BEGIN') does not invent a lost transaction (reconnect)", async () => {
+  const h = harness();
+  const m = await muted(h);
+  m.mute();
+  const lost = outcomeOf(m.client.send(statement("BEGIN", true)).promise);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await h.reconnect(m.client);
+  const error = await lost;
+  expect(error).not.toMatchObject({ name: "SessionLostError" });
+  expect((error as Error).message).toMatch(/query\(\) and cursor\(\) accept SELECT statements/u);
+  // Session 0 is idle and usable: no transaction was opened or lost.
+  expect((await m.client.query("SELECT 1")).rows()).toEqual([[1]]);
+  await m.client.query("BEGIN");
+  await m.client.query("COMMIT");
+});

@@ -1165,20 +1165,21 @@ class Connection {
     const lowering: { text: string | null } = { text: null };
     if (request.t === "statement" && session !== null) {
       try {
-        planned = this.#planStatement(session, request.text, request.prepared, lowering);
+        const plan = this.#planStatement(session, request.text, request.prepared, lowering);
         if (
           request.scopedTransaction === true &&
-          (planned.control === "begin" ||
-            planned.control === "commit" ||
-            planned.control === "rollback")
+          (plan.control === "begin" || plan.control === "commit" || plan.control === "rollback")
         )
           throw new TypeError(
             "A callback transaction owns its BEGIN, COMMIT and ROLLBACK boundary",
           );
-        if (request.queryOnly === true && planned.kind !== "query")
+        if (request.queryOnly === true && plan.kind !== "query")
           throw new TypeError(
             "query() and cursor() accept SELECT statements; use execute() for other statements",
           );
+        // Kept only once accepted: a refused BEGIN, COMMIT or ROLLBACK never ran, so its control
+        // tag must not choose the ledger scope, the retry answer or the recorded action.
+        planned = plan;
       } catch (error) {
         planError = error;
       }
