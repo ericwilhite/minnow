@@ -150,7 +150,8 @@ export interface ProtocolClientOptions {
 /**
  * A `queryOnly` statement (`query()`, `cursor()`): the owner refuses every plan but a query before
  * execution and its sequence mutations when they run (engine.ts `RunContext.queryOnly`), so it is
- * never transaction control and never a write.
+ * never transaction control and never a write. It changes nothing only outside any transaction
+ * (`changesNothing`): inside one, its error fails the transaction.
  */
 const readOnly = (body: { readonly t: string; readonly queryOnly?: boolean }): boolean =>
   body.t === "statement" && body.queryOnly === true;

@@ -1,7 +1,9 @@
 /**
- * Law: a `queryOnly` statement (the client's `query()` and `cursor()`) never changes the
- * database. The owner enforces it, so a client that loses the reply to one reports its effect as
- * `none`, never "may have taken effect". Authority for the enforcement: PostgreSQL refuses
+ * Law: a `queryOnly` statement (the client's `query()` and `cursor()`) never writes the
+ * database. The owner enforces it, so a client that loses the reply to one issued outside any
+ * transaction (session 0 known idle) reports its effect as `none`, never "may have taken effect".
+ * Inside a transaction it stays `unknown`: its error fails the transaction and its first success
+ * fixes the snapshot. Authority for the enforcement: PostgreSQL refuses
  * `nextval()` (and `setval()`) in a read-only transaction with 25006 (sequence.c,
  * `PreventCommandIfReadOnly`) and still allows `currval()`; `query()`'s contract is
  * "accept SELECT statements; use execute() for other statements" (server.ts).

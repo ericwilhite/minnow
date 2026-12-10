@@ -217,7 +217,10 @@ export interface SqlExecutor {
     params?: readonly Param[],
     options?: CallOptions,
   ): Promise<Result<TRow>>;
-  /** Streams a SELECT in frames; like query(), it changes nothing. */
+  /**
+   * Streams a SELECT in frames; like query(), it writes nothing. Inside a transaction its error
+   * still fails the transaction.
+   */
   cursor<TRow = Row>(sql: string, params?: readonly Param[], options?: CursorOptions): Cursor<TRow>;
   /** Opaque preparation. The bounded owner cache may re-plan after eviction or reconnection. */
   prepare(sql: string, options?: CallOptions): Promise<PreparedStatement>;

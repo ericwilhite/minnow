@@ -232,8 +232,9 @@ export const DEFAULT_TRANSACTION_IDLE_TIMEOUT_MS = 30_000;
 /**
  * Bumped by every change to a message in this file or in frame.ts, and by every change to what a
  * client may conclude from one: 12 has owners refuse a `queryOnly` statement's sequence mutations,
- * so a client reports a lost `queryOnly` reply's effect as `none` (client.ts "Giving up"). An
- * owner of 11 does not, and a client of 12 must not reach it.
+ * so a client reports a lost `queryOnly` reply's effect as `none` when the read was proven to run
+ * outside any transaction (client.ts `changesNothing`); inside one it stays `unknown`, because its
+ * error fails the transaction. An owner of 11 does not, and a client of 12 must not reach it.
  *
  * Until 1.0 ships, 1.0 takes one bump, 11 → 12, shared by PR #141 (above) and #84b (owner-enforced
  * request sequence), whichever lands second adding its meaning here without a further bump. A main
@@ -369,7 +370,9 @@ export interface StatementRequest extends RequestHeader {
   readonly prepared: number | null;
   /**
    * Familiar public query/cursor API: the owner refuses non-query plans before any execution and
-   * sequence mutations (`nextval()`, 25006) when they run, so the statement changes nothing.
+   * sequence mutations (`nextval()`, 25006) when they run, so the statement writes nothing. Its
+   * effect is `none` only outside any transaction: inside one, its error still fails the
+   * transaction and its first success fixes the snapshot.
    */
   readonly queryOnly?: boolean;
   /** A callback transaction owns BEGIN/COMMIT/ROLLBACK; SQL savepoints remain allowed. */
