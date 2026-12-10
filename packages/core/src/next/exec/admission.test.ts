@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import { Governor } from "../memory/governor.js";
+import { StepLoans } from "../memory/step-loans.js";
 import { ReservedGrant } from "./admission.js";
+import { Charge, Pool } from "./spill-pool.js";
 
 it("protects a later probe's fixed buffers while a hash build exhausts growth", async () => {
   const governor = new Governor(8 * 1024 * 1024);
@@ -43,4 +45,36 @@ it("keeps progress loans independent and frees both accounts exactly", async () 
   first.close();
   fixed.close();
   expect(governor.usedBytes).toBe(0);
+});
+
+it("grows a step's loan by only what its room lacks after another holder took trimmed room", async () => {
+  const KiB = 1024;
+  const governor = new Governor(8 * 1024 * 1024);
+  const [fixed, growth, lane] = await governor.admitGroup({
+    label: "modify",
+    includesProgress: true,
+    grants: [
+      { label: "fixed", minimumBytes: 64 * KiB, spillable: false },
+      { label: "growth", minimumBytes: 0, spillable: true },
+      { label: "progress", minimumBytes: 1024 * KiB, spillable: false },
+    ],
+  });
+  if (!fixed || !growth || !lane) throw new Error("admitGroup returned too few grants");
+  // Bounded, as when the cap is full: room comes from the minimum and the step's one loan.
+  const grant = new ReservedGrant(
+    fixed,
+    growth,
+    64 * KiB,
+    new StepLoans(lane, 1024 * KiB, "step"),
+    true,
+  );
+  const pool = new Pool(new Charge(grant), 64 * KiB, false, true);
+  await pool.need(400 * KiB, grant); // one loan of 336 KiB beside the pool's 64 KiB
+  expect(pool.allocate(264 * KiB)).toBe(true);
+  pool.trimStep(); // 136 KiB of loan room goes back to the grant...
+  expect(new Charge(grant).allocate(136 * KiB)).toBe(true); // ...where another holder takes it
+  const loaned = grant.loaned;
+  // The step needs 100 KiB more and the lane holds 688 KiB more: the loan grows by 100 KiB.
+  await pool.need(100 * KiB, grant);
+  expect(grant.loaned - loaned).toBe(100 * KiB);
 });

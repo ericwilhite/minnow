@@ -44,6 +44,8 @@ export class StepLoans {
    * more to hold. Never waits; false when no loan is active or the capacity would be passed.
    */
   extend(bytes: number): boolean {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0)
+      throw new RangeError("positive byte count required");
     if (this.#closed || !this.#active || this.#lent + bytes > this.capacity) return false;
     this.#lent += bytes;
     return true;

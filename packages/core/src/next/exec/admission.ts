@@ -167,9 +167,13 @@ export class ReservedGrant implements Grant {
   extendLoan(bytes: number): boolean {
     if (this.#closed || this.#closing || this.#loan === null || this.progress === null)
       return false;
-    if (!this.progress.extend(bytes)) return false;
-    this.#loanExtra += bytes;
-    this.#loanGrown += bytes;
+    // Grow only by what `allocate` cannot already take: unused fixed credit, then the loan's
+    // own unused room. Another holder on this grant may have taken room the step gave back.
+    const free = this.#credit - this.#used + (this.#loanExtra - this.progress.budget.allocated);
+    const grow = Math.max(0, bytes - free);
+    if (grow > 0 && !this.progress.extend(grow)) return false;
+    this.#loanExtra += grow;
+    this.#loanGrown += grow;
     return true;
   }
   onReclaimRequest(callback: (bytes: number) => unknown): void {

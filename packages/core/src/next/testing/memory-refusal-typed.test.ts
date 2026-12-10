@@ -145,3 +145,55 @@ it("an upsert of a flushed 500 KiB row at 64 MiB updates it", async () => {
     expect(await shapes(core, "SELECT id, v FROM s")).toEqual([`1:B${String(500 * KiB)}`]);
   });
 }, 60_000);
+
+it("an upsert of a flushed 1,000 KiB row at 25 MiB updates it", async () => {
+  await withCore(25 * MiB, async (core) => {
+    await core.execute("CREATE TABLE s (id INT PRIMARY KEY, v TEXT)");
+    await core.execute("INSERT INTO s VALUES (1, $1)", ["A".repeat(1000 * KiB)]);
+    await core.harness.path.flush();
+    // The read's outputs, refused beside it, move into its step: room for them, not double.
+    await core.execute(
+      "INSERT INTO s VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+      ["B".repeat(1000 * KiB)],
+    );
+    expect(await shapes(core, "SELECT id, v FROM s")).toEqual([`1:B${String(1000 * KiB)}`]);
+  });
+}, 60_000);
+
+it("an upsert of a flushed 800 KiB row at 23 MiB is refused 53200 and keeps the row", async () => {
+  await withCore(23 * MiB, async (core) => {
+    await core.execute("CREATE TABLE s (id INT PRIMARY KEY, v TEXT)");
+    await core.execute("INSERT INTO s VALUES (1, $1)", ["A".repeat(800 * KiB)]);
+    await core.harness.path.flush();
+    // Its outputs (822,380 bytes) are more than the 624,788 its progress lane has left.
+    await expect(
+      core.execute("INSERT INTO s VALUES (1, $1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v", [
+        "B".repeat(800 * KiB),
+      ]),
+    ).rejects.toMatchObject({ name: "MemoryAdmissionError", sqlState: "53200" });
+    expect(await shapes(core, "SELECT id, v FROM s")).toEqual([`1:A${String(800 * KiB)}`]);
+  });
+}, 60_000);
+
+it("a 5-row upsert with RETURNING of 1,000 KiB rows at 32 MiB serves every repeat", async () => {
+  await withCore(32 * MiB, async (core) => {
+    await core.execute("CREATE TABLE s (id INT PRIMARY KEY, v TEXT)");
+    for (let i = 1; i <= 4; i++)
+      await core.execute("INSERT INTO s VALUES ($1, $2)", [i, "A".repeat(1000 * KiB)]);
+    await core.harness.path.flush();
+    await core.execute("INSERT INTO s VALUES (5, $1)", ["A".repeat(1000 * KiB)]);
+    // The second run's conflict reads were refused by a page read and a metadata parse, which
+    // escaped the read's retry, and its doubled room then passed the progress lane.
+    for (const c of ["B", "C", "D", "E"]) {
+      const returned = await shapesOf(
+        core.execute(
+          "INSERT INTO s VALUES (1, $1), (2, $1), (3, $1), (4, $1), (5, $1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v",
+          [c.repeat(1000 * KiB)],
+        ),
+      );
+      expect(returned).toEqual(
+        [1, 2, 3, 4, 5].map((id) => `${String(id)}:${c}${String(1000 * KiB)}`),
+      );
+    }
+  });
+}, 60_000);

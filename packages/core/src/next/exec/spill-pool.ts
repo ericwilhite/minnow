@@ -12,6 +12,7 @@
  */
 import type { SpillPageRef } from "../spill/contract.js";
 import type { Grant, Loan } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { Vector, FlatVector } from "../vector/vector.js";
@@ -164,7 +165,7 @@ export class Pool implements ByteCharge {
       // its one loan within the progress the statement already holds, never a second loan.
       if (
         this.growsStep &&
-        grant.extendLoan?.(shortfall - this.#trimmed) === true &&
+        grant.extendLoan?.(shortfall) === true &&
         this.charge.allocate(shortfall)
       ) {
         this.#trimmed = 0;
@@ -172,6 +173,14 @@ export class Pool implements ByteCharge {
         this.#beginStep(shortfall);
         return;
       }
+      // Past the progress the statement holds: refused, typed (53200).
+      if (this.growsStep)
+        throw new MemoryAdmissionError(
+          "progress step",
+          shortfall,
+          Math.max(0, grant.held - grant.allocated),
+          "needs more memory than the statement's progress lane holds",
+        );
       throw new RangeError("A join step needed a second progress loan before repaying its first");
     }
     const loan = await grant.borrow(shortfall, signal);

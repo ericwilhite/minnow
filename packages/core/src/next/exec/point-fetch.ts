@@ -25,6 +25,8 @@ import type {
 } from "../access/snapshot.js";
 import { MEMORY_CHUNK_ROWS } from "../access/snapshot.js";
 import { PageBudgetError } from "../page/reader.js";
+import { ParseBudgetError } from "../format/manifest-codec.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import type { Grant } from "../memory/governor.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import type { PhysicalType } from "../types.js";
@@ -41,8 +43,11 @@ import { TableScan } from "./table-scan.js";
 
 /** A memory read's own call charge, held while it sizes and reads (`MemoryReads.#during`). */
 const MEMORY_READ_CALL_BYTES = 1024;
-/** Doubling rooms a refused conflict-row read asks for before its refusal stands. */
-const READ_RETRIES = 6;
+/**
+ * Rooms a refused conflict-row read asks for before its refusal stands. Each is larger than the
+ * last, and `need` refuses one past the statement's progress lane, so this only bounds the tries.
+ */
+const READ_RETRIES = 16;
 
 /** The one-row read's byte target (as the one-row scan it replaces). */
 const POINT_TARGET_BYTES = 16384;
@@ -124,8 +129,8 @@ export class PointFetcher {
     };
     let vectors: readonly Vector[];
     // The read charges its working set to the pool as it goes, and its outputs where they are
-    // kept. Refused either, it gives everything back: room for at least what it was refused
-    // (doubling), held until the read is done (a free mid-read must not repay the step), then
+    // kept. Refused either, it gives everything back: room for what it held and was refused,
+    // held until the read is done (a free mid-read must not repay the step), then
     // the read again. Past the progress the statement holds, `need` refuses the statement.
     let room = 0;
     try {
@@ -137,13 +142,27 @@ export class PointFetcher {
         } catch (error) {
           // A failed read may leave its buffers half filled: the next read prepares new ones.
           this.#closeOutputs();
+          // Outputs the step already holds stay there: the room counted them.
+          const stepped = step !== null;
           step?.close();
           step = null;
           const outputs =
             error instanceof MemoryAdmissionError && error.label === MEMORY_OUTPUT_LABEL;
-          if (!(error instanceof PageBudgetError || outputs) || tries >= READ_RETRIES) throw error;
-          room = Math.max(error.bytes + MEMORY_READ_CALL_BYTES, 2 * room);
-          if (outputs) step = new MemoryOutputs(this.options.types, this.options.pool);
+          if (
+            !(
+              error instanceof PageBudgetError ||
+              error instanceof ParseBudgetError ||
+              error instanceof ReadDeniedError ||
+              outputs
+            ) ||
+            tries >= READ_RETRIES
+          )
+            throw error;
+          // The pool refuses only when what the read held plus `error.bytes` passes its room, so
+          // room plus the refused bytes is enough for that allocation: each retry adds the next
+          // piece of the read (its outputs, a page, a parse), never doubles past the lane.
+          room = room === 0 ? error.bytes + MEMORY_READ_CALL_BYTES : room + error.bytes;
+          if (outputs || stepped) step = new MemoryOutputs(this.options.types, this.options.pool);
         } finally {
           release?.();
         }
