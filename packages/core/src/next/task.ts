@@ -59,6 +59,34 @@ export function afterYield(clock: TaskClock): void {
   if (clock !== taskClock) clock.begin();
 }
 
+/**
+ * Forward progress of long work, for whoever bounds it by progress rather than total time: the
+ * owner's startup (owner/host.ts), where recovery of a large database can run far longer than any
+ * fixed bound. Told each time a yield resumes work (every long loop yields at least every
+ * `YIELD_INTERVAL_MS` of work) and by loops that read storage without yielding (the log scan, per
+ * frame). Work that only waits (for memory, for a promise that never settles) reports nothing.
+ *
+ * Listeners are module-wide: any long work in the same worker reports to them. Today a worker
+ * runs one owner and only its startup listens (host.ts), so nothing else can keep a hung startup
+ * looking alive. An owner hosted in place beside other work, or a worker running two databases,
+ * would need per-startup attribution first.
+ */
+const progressListeners = new Set<() => void>();
+
+/** Listens for `reportProgress` until the returned function is called. */
+export function onProgress(listener: () => void): () => void {
+  progressListeners.add(listener);
+  return () => {
+    progressListeners.delete(listener);
+  };
+}
+
+/** Long work made progress (see `onProgress`); free when nothing listens. */
+export function reportProgress(): void {
+  if (progressListeners.size === 0) return;
+  for (const listener of progressListeners) listener();
+}
+
 /** What `yieldTask` schedules with (the global scope; tests pass a model event loop). */
 export interface TaskHost {
   readonly setImmediate?: (callback: () => void) => unknown;
@@ -100,6 +128,7 @@ export function createYieldTask(host: TaskHost): () => Promise<void> {
       // A task begins as the yield resolves (R23.5), before anything awaiting it resumes.
       const resolve = () => {
         taskClock.begin();
+        reportProgress();
         resolved();
       };
       if (immediate !== undefined) {

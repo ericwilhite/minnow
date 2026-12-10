@@ -52,7 +52,7 @@ function nativeHosts(
         post(status) {
           if (status.t === "minnow:ready") ready.resolve(status.ownerId);
           else if (status.t === "minnow:stopped") stopped.resolve(status.reason);
-          else ready.reject(status.error);
+          else if (status.t === "minnow:failed") ready.reject(status.error);
         },
       },
     );

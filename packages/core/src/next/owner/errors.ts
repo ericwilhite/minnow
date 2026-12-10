@@ -182,7 +182,11 @@ export class SupersededError extends Error {
   }
 }
 
-/** Another context owns the database and this one has no broker to reach it (no SharedWorker). */
+/**
+ * No database owner could be reached or started: another context owns it and cannot be reached,
+ * none was found within the discovery bound, or this context's own owner did not start. `detail`
+ * says which.
+ */
 export class OwnerUnreachableError extends Error {
   readonly code = "MINNOW_OWNER_UNREACHABLE";
   override readonly name = "OwnerUnreachableError";

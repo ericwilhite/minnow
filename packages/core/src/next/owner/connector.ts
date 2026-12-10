@@ -104,6 +104,11 @@ export interface OwnerHandle {
   readonly stopped: Promise<StepDown["reason"]>;
   /** Relays a lifecycle event (the owner decides: flush, step down, terminate). */
   lifecycle(event: LifecycleEvent): void;
+  /**
+   * Calls `listener` each time startup reaches a new phase (worker started, storage acquired,
+   * database opened). Without it, startup reports no progress: it must be ready within one bound.
+   */
+  progress?(listener: (phase: string) => void): void;
   /** Stops it now, synchronously as far as the platform allows. */
   terminate(): void;
   /**
@@ -141,7 +146,10 @@ export interface ConnectorOptions {
   readonly announcements?: boolean;
   /** One broker request attempt's timeout (default election.ts `BROKER_REQUEST_TIMEOUT_MS`). */
   readonly brokerTimeoutMs?: number;
-  /** Whole discovery/startup attempt bound, also bounding each ask (default 15 s). */
+  /**
+   * Bound on finding an owner (discovery, waiting for a host lock another context holds), also
+   * bounding each ask, and on each step of this context's own owner startup (default 15 s).
+   */
   readonly brokerBoundMs?: number;
   /**
    * With no broker, how long to wait for a host lock another context holds before failing
@@ -156,9 +164,19 @@ export interface ConnectorOptions {
 
 /**
  * - `connecting` has one whole-attempt deadline, `brokerBoundMs` (15 s by default), covering
- *   discovery, repeated negative replies, failed hellos, queued election and worker startup.
- *   Individual broker retries back off within that budget; a reply does not renew it. Expiry
+ *   discovery, repeated negative replies, failed hellos and queued election (waiting for a host
+ *   lock another context holds). Individual broker retries back off within that budget; a reply
+ *   does not renew it. While this context starts its own owner (from the host-lock grant until
+ *   this page has connected to it, or the startup failed) that clock pauses: startup is CPU-bound
+ *   and slows with load, so instead it must report progress (`OwnerHandle.progress`) at least
+ *   every `brokerBoundMs`. An owner that reports none for that long is stepped down. A failed
+ *   startup (refused, or ready and then gone before this page connected) counts its whole time
+ *   against the wall budget, so one that fails the same way each time ends the attempt at the
+ *   bound, naming its cause. Only the current startup's progress counts. Expiry of either
  *   cancels outstanding asks, hellos and startup and rejects start() with OwnerUnreachableError.
+ *   Startup reports progress within long phases too (host.ts `OwnerHostDeps.progress`:
+ *   recovery's yields and log frames), so a long recovery opens; a single step that cannot
+ *   report (the worker script starting to run) and takes longer than the bound still fails.
  * - `unreachable`: an attempt failed or this context cannot host. onUnreachable is called.
  *   Requests/activity or owner/broker announcements can retry. Waiting SQL has one additional
  *   unresponsiveAfterMs deadline (10 s by default) from the first failure since a successful
@@ -230,6 +248,12 @@ export class OwnerConnector {
   #attempt: AbortController | null = null;
   #attemptWait: Promise<never> | null = null;
   #attemptTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The attempt's wall-clock budget left, and when its timer was last armed (null: paused). */
+  #attemptBudget = { remaining: 0, armedAt: null as number | null };
+  /** The attempt's last failed own startup, named by the wall timer when it ends the attempt. */
+  #startupFailure: string | null = null;
+  /** Whether the last failed #attach saw the owner's host lock released (the owner is gone). */
+  #attachOwnerGone = false;
   #everConnected = false;
   #watch: { readonly gone: AbortSignal; stop(): void } | null = null;
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
@@ -291,14 +315,9 @@ export class OwnerConnector {
     });
     this.#attemptWait.catch(() => undefined);
     const ms = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
-    const timer = setTimeout(
-      () =>
-        attempt.abort(
-          new OwnerUnreachableError(`discovery and startup did not finish within ${String(ms)} ms`),
-        ),
-      ms,
-    );
-    this.#attemptTimer = timer;
+    this.#attemptBudget = { remaining: ms, armedAt: null };
+    this.#startupFailure = null;
+    this.#resumeAttemptClock();
     const previousHosting = this.#hosting;
     this.#connecting = this.#connect()
       .catch((error: unknown) => {
@@ -331,8 +350,7 @@ export class OwnerConnector {
         throw error;
       })
       .finally(() => {
-        clearTimeout(timer);
-        if (this.#attemptTimer === timer) this.#attemptTimer = null;
+        if (this.#attempt === attempt) this.#clearAttemptTimer();
         this.#attempt = null;
         this.#attemptWait = null;
         this.#connecting = null;
@@ -342,6 +360,74 @@ export class OwnerConnector {
 
   /** Why the last connection attempt since the last connection failed, for the give-up. */
   #lastFailure: OwnerUnreachableError | null = null;
+
+  #clearAttemptTimer(): void {
+    if (this.#attemptTimer !== null) clearTimeout(this.#attemptTimer);
+    this.#attemptTimer = null;
+  }
+
+  /** Runs the attempt's wall clock again with the budget it had left (discovery, lock waits). */
+  #resumeAttemptClock(): void {
+    const attempt = this.#attempt;
+    if (attempt === null || attempt.signal.aborted) return;
+    this.#clearAttemptTimer();
+    const ms = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
+    this.#attemptBudget.armedAt = Date.now();
+    const expire = () => {
+      const failure = this.#startupFailure;
+      attempt.abort(
+        new OwnerUnreachableError(
+          failure ?? `no database owner was found or reached within ${String(ms)} ms`,
+        ),
+      );
+    };
+    // A spent budget ends the attempt now: a 0 ms timer would be cleared by the next startup's
+    // arm() when the next host-lock grant comes within microtasks (no broker).
+    if (this.#attemptBudget.remaining <= 0) expire();
+    else this.#attemptTimer = setTimeout(expire, this.#attemptBudget.remaining);
+  }
+
+  /**
+   * This context starts its own owner: the wall clock pauses until the page has connected to it,
+   * and meanwhile the owner must report progress at least every bound. Returns the progress
+   * listener to give the handle, and `failed`, which charges a failed startup's whole time to the
+   * wall budget (a startup that fails the same way each time must not be retried for minutes).
+   */
+  #awaitOwnStartup(): {
+    progressed: (phase: string) => void;
+    /** Charges the wall budget from `since` (default: the startup's start) until now. */
+    failed: (since?: number) => void;
+  } {
+    const attempt = this.#attempt;
+    const budget = this.#attemptBudget;
+    const startedAt = Date.now();
+    if (budget.armedAt !== null)
+      budget.remaining = Math.max(0, budget.remaining - (Date.now() - budget.armedAt));
+    budget.armedAt = null;
+    const ms = this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS;
+    let last = "starting the owner worker";
+    const arm = () => {
+      if (attempt === null || attempt.signal.aborted || this.#attempt !== attempt) return;
+      this.#clearAttemptTimer();
+      this.#attemptTimer = setTimeout(() => {
+        attempt.abort(
+          new OwnerUnreachableError(
+            `this page's database owner made no startup progress within ${String(ms)} ms (last: ${last})`,
+          ),
+        );
+      }, ms);
+    };
+    arm();
+    return {
+      progressed: (phase) => {
+        last = phase;
+        if (budget.armedAt === null) arm();
+      },
+      failed: (since = startedAt) => {
+        budget.remaining = Math.max(0, budget.remaining - (Date.now() - since));
+      },
+    };
+  }
 
   /**
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
@@ -428,8 +514,7 @@ export class OwnerConnector {
   close(): void {
     if (this.#status === "closed") return;
     this.#status = "closed";
-    if (this.#attemptTimer !== null) clearTimeout(this.#attemptTimer);
-    this.#attemptTimer = null;
+    this.#clearAttemptTimer();
     this.#attempt?.abort(new ClientClosedError());
     this.#announcements?.close();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
@@ -562,6 +647,7 @@ export class OwnerConnector {
       this.#activity();
       return true;
     } catch (error) {
+      this.#attachOwnerGone = watch.gone.aborted;
       done();
       this.#throwIfClosed();
       // The owner died or never answered: start again (a successor is elected).
@@ -644,13 +730,20 @@ export class OwnerConnector {
     starting.lock = lock;
     const channel = new MessageChannel();
     let handle: OwnerHandle;
+    // From here until ready or failure, startup is bounded by its progress (`ConnectorStatus`).
+    const own = this.#awaitOwnStartup();
     try {
       handle = start({
         database,
         build: this.#options.build ?? "",
         clientPort: channel.port2,
         brokerPort: this.#options.openBroker?.() ?? null,
-        settings: { ...this.#options.settings, protocol: this.#client.protocol },
+        // The no-progress bound, so the worker reports progress well inside it (native-worker.ts).
+        settings: {
+          ...this.#options.settings,
+          protocol: this.#client.protocol,
+          progressBoundMs: this.#options.brokerBoundMs ?? BROKER_REQUEST_BOUND_MS,
+        },
       });
     } catch (error) {
       channel.port1.close();
@@ -658,10 +751,24 @@ export class OwnerConnector {
       throw error; // start() releases the pending election and arms the waiting-SQL deadline.
     }
     starting.handle = handle;
+    // Only this startup's progress counts: a failed owner's late report must not renew the next.
+    handle.progress?.((phase) => {
+      if (this.#starting === starting) own.progressed(phase);
+    });
+    let readyAt: number;
     try {
       // Raced with close(): an owner that never reports ready must not keep start() pending.
       await this.#untilClosed(handle.ready);
-    } catch {
+      readyAt = Date.now();
+      // Ready: the clock stays paused while the page connects to it (#attach has its own
+      // bounds: the handshake timeout and the host-lock watch).
+      this.#clearAttemptTimer();
+    } catch (error) {
+      own.failed();
+      this.#startupFailure = `this page's database owner could not start: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      this.#resumeAttemptClock();
       // close()/lifecycle() already took responsibility for release if they retired this start.
       if (this.#starting === starting) {
         this.#starting = null;
@@ -682,7 +789,21 @@ export class OwnerConnector {
       lock.release();
       this.#ownerLeft(reason);
     });
-    return this.#attach(channel.port1);
+    const attached = await this.#attach(channel.port1);
+    if (!attached) {
+      // Ready, then gone before this page connected (a worker that dies on the first hello): the
+      // startup failed, and its whole time counts against the wall budget. A live owner that
+      // missed a handshake (timeout, steppingDown, staleGeneration) is charged its handshake's
+      // time only, as a failed hello in discovery is: the broker may hand this page the same
+      // owner, and an owner that is silent and then dies each time still ends at the bound.
+      if (this.#attachOwnerGone) {
+        own.failed();
+        this.#startupFailure =
+          "this page's database owner stopped before this page connected to it";
+      } else own.failed(readyAt);
+      this.#resumeAttemptClock();
+    }
+    return attached;
   }
 
   // ---- broker ----
@@ -1181,14 +1302,22 @@ export function workerOwner(
     });
     let finished = false;
     let stepping: Promise<void> | null = null;
+    const progressListeners: Array<(phase: string) => void> = [];
     worker.onmessage = (event: MessageEvent) => {
       const status = event.data as OwnerHostStatus;
       switch (status.t) {
         case "minnow:ready":
           resolveReady(status.ownerId);
           break;
+        case "minnow:progress":
+          for (const listener of progressListeners) listener(status.phase);
+          break;
         case "minnow:failed":
-          rejectReady(new Error("The owner worker could not start"));
+          rejectReady(
+            new Error(
+              `The owner worker could not start: ${status.error.name}: ${status.error.message}`,
+            ),
+          );
           break;
         case "minnow:stopped":
           if (finished) return;
@@ -1225,6 +1354,9 @@ export function workerOwner(
       stopped,
       lifecycle: (event) => {
         worker.postMessage({ t: "minnow:lifecycle", event, platform });
+      },
+      progress: (listener) => {
+        progressListeners.push(listener);
       },
       terminate,
       stepDown: (reason) => {

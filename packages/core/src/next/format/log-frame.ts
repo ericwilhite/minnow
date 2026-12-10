@@ -46,6 +46,7 @@ import {
   STORAGE_CANONICAL,
 } from "../durable-format.js";
 import { xxHash32 } from "../hash/xxhash32.js";
+import { reportProgress } from "../task.js";
 
 export const FRAME_MAGIC = DURABLE_FORMATS.logFrame.magic; // "MNLF"
 export const HEADER_MAGIC = DURABLE_FORMATS.logHeader.magic; // "MNLH"
@@ -435,6 +436,8 @@ export async function scanLogIncremental(
       const accepted = state.accept(await reader.read(state.offset, length));
       if (accepted === null) break;
       delivered += 1;
+      // Replay reads frame after frame without yielding: each frame is progress (task.ts).
+      reportProgress();
       await sink.part(accepted.frame);
       if (accepted.completes) {
         await sink.commit(accepted.frame.transaction, accepted.frame.lsn);

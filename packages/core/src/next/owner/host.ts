@@ -1,3 +1,4 @@
+import { onProgress } from "../task.js";
 import { followAbort } from "../signals.js";
 import { validateStoreName } from "../store-name.js";
 /**
@@ -76,6 +77,8 @@ export interface OwnerHostInit {
 /** Messages the host posts to its page. */
 export type OwnerHostStatus =
   | { readonly t: "minnow:ready"; readonly ownerId: string }
+  /** Startup reached `phase`: the page bounds startup by progress, not by its total time. */
+  | { readonly t: "minnow:progress"; readonly phase: string }
   | { readonly t: "minnow:failed"; readonly error: ReturnType<typeof toWireError> }
   | {
       readonly t: "minnow:stopped";
@@ -139,6 +142,12 @@ export interface OwnerHostDeps {
   readonly locks: WebLockManager;
   /** Posts a status message to the page (`self.postMessage` in the worker). */
   readonly post: (status: OwnerHostStatus) => void;
+  /**
+   * Reports startup progress: each phase as it begins, and while a phase runs, each report of
+   * forward progress (task.ts `onProgress`), named by the phase. Called often (per log frame);
+   * the worker throttles what it posts (native-worker.ts).
+   */
+  readonly progress?: (phase: string) => void;
   /** Bound for taking the fence (default `acquireFenced`'s). */
   readonly acquireTimeoutMs?: number;
   /** Registration retry interval and whole per-instance budget (default 1 s and 15 s). */
@@ -151,12 +160,41 @@ export async function startOwnerHost<F>(
   factory: OwnerEngineFactory<F>,
   deps: OwnerHostDeps,
 ): Promise<OwnerHost> {
+  // Refuse an invalid name before touching anything the caller passed (store-name.test.ts).
   validateStoreName(init.database);
+  const report = deps.progress;
+  if (report === undefined) return startHost(init, factory, deps);
+  // Startup is bounded by its progress (connector.ts `ConnectorStatus`): each phase as it
+  // begins, and within a phase every report of forward progress (task.ts `onProgress`: recovery's
+  // yields and log frames), so a long recovery keeps reporting while one that waits does not.
+  let phase = "acquiring storage";
+  const stop = onProgress(() => {
+    report(phase);
+  });
+  try {
+    return await startHost(init, factory, {
+      ...deps,
+      progress: (next) => {
+        phase = next;
+        report(next);
+      },
+    });
+  } finally {
+    stop();
+  }
+}
+
+async function startHost<F>(
+  init: OwnerHostInit,
+  factory: OwnerEngineFactory<F>,
+  deps: OwnerHostDeps,
+): Promise<OwnerHost> {
   const database = init.database;
   const protocol =
     typeof init.settings.protocol === "number" ? init.settings.protocol : PROTOCOL_VERSION;
   let acquired: Awaited<ReturnType<typeof acquireFenced<F>>>;
   let engine: OwnerEngine;
+  deps.progress?.("acquiring storage");
   try {
     acquired = await acquireFenced(
       webLocks(deps.locks),
@@ -216,6 +254,7 @@ export async function startOwnerHost<F>(
     deps.post({ t: "minnow:failed", error: toWireError(error) });
     throw error;
   };
+  deps.progress?.("opening the database");
   try {
     engine = await factory.open(fence, init.settings);
   } catch (error) {
@@ -227,6 +266,7 @@ export async function startOwnerHost<F>(
   // The host lock moves to the owner itself: the page held it only to serialize the election.
   // Held here, any death of the owner (terminate, crash, closed tab) frees it at once, so waiting
   // clients elect a successor (election.ts "Locks").
+  deps.progress?.("taking the host lock");
   try {
     hostLock = await webLocks(deps.locks).request(hostLockName(database), { steal: true });
   } catch (error) {
