@@ -118,6 +118,8 @@ import {
   equalJob,
   extractKeys,
   extractKeysJob,
+  extractRawFlatJob,
+  extractRawKeysSync,
   keyNulls,
   keyStepRows,
   levelHash,
@@ -1040,6 +1042,7 @@ class Level {
       if (shared.kind === "mark") shared.resetKeys();
       shared.profile.table = table.kind;
       if (yield* this.#buildMatchState(slice)) return true;
+      if (table.releaseOptionalCaches() && (yield* this.#buildMatchState(slice))) return true;
       if (!floating || table.kind !== "direct") return this.#dropTable();
       // Optional float heads fit on their own. Free them and any match state before trying words.
       direct = false;
@@ -1468,13 +1471,75 @@ class Prober {
           ? table.lookupVector(columnOf(keys, 0), resident.rows, count, shared.heads)
           : -1;
       if (direct < 0 && shared.layout.family !== "words") {
-        // Bytes keys: hashing, then lookups with resumable comparisons (review B7-p2c-2);
-        // this phase resumes here after each yield.
-        this.#job ??= this.#lookupJob(keys, resident.rows, count, table);
-        const step = this.#job.next();
-        if (step.done !== true) return step.value ?? this.#yieldStep();
-        this.#job = null;
-        if (step.value < 0) return shared.need(2 * shared.scratch.requiredBytes);
+        // Fast path: flat raw keys extract and probe synchronously without generator allocation,
+        // handing off to `#lookupJob` only on a long key (> LONG_KEY_BYTES) or a due slice yield.
+        if (this.#job === null && shared.layout.family === "raw") {
+          const key0 = columnOf(keys, 0);
+          if (key0.form === "flat") {
+            const ext = extractRawKeysSync(
+              key0,
+              resident.rows,
+              0,
+              count,
+              shared.scratch,
+              shared.work,
+              shared.slice,
+            );
+            if (ext === count) {
+              if (table === null) shared.heads.fill(0, 0, count);
+              else {
+                const lk = table.lookupRawSync(
+                  shared.scratch,
+                  0,
+                  count,
+                  shared.heads,
+                  shared.work,
+                  shared.slice,
+                );
+                if (lk !== count) {
+                  this.#job = table.lookupRawJobFrom(
+                    shared.scratch,
+                    count,
+                    shared.heads,
+                    shared.work,
+                    shared.slice,
+                    lk < 0 ? -lk - 1 : lk,
+                    lk < 0,
+                  );
+                  const step = this.#job.next();
+                  if (step.done !== true) return step.value ?? this.#yieldStep();
+                  this.#job = null;
+                }
+              }
+            } else {
+              this.#job = this.#lookupRawFlatJob(
+                key0,
+                resident.rows,
+                count,
+                table,
+                ext < 0 ? -ext - 1 : ext,
+                ext < 0,
+              );
+              const step = this.#job.next();
+              if (step.done !== true) return step.value ?? this.#yieldStep();
+              this.#job = null;
+            }
+          } else {
+            this.#job = this.#lookupJob(keys, resident.rows, count, table);
+            const step = this.#job.next();
+            if (step.done !== true) return step.value ?? this.#yieldStep();
+            this.#job = null;
+            if (step.value < 0) return shared.need(2 * shared.scratch.requiredBytes);
+          }
+        } else {
+          // Bytes keys: hashing, then lookups with resumable comparisons (review B7-p2c-2);
+          // this phase resumes here after each yield.
+          this.#job ??= this.#lookupJob(keys, resident.rows, count, table);
+          const step = this.#job.next();
+          if (step.done !== true) return step.value ?? this.#yieldStep();
+          this.#job = null;
+          if (step.value < 0) return shared.need(2 * shared.scratch.requiredBytes);
+        }
       } else if (direct < 0) {
         const hashed = table?.hashed ?? false;
         if (extractKeys(keys, resident.rows, 0, count, shared.scratch, hashed) < count)
@@ -1498,6 +1563,40 @@ class Prober {
     const unique = table?.unique ?? true;
     this.#phase = residual === null && (unique || kind === "semi" || kind === "anti") ? 2 : 3;
     return DONE;
+  }
+
+  /** Resumable flat raw-key extraction + lookup after synchronous progress stopped early. */
+  *#lookupRawFlatJob(
+    key: Vector,
+    rows: Uint16Array,
+    count: number,
+    table: JoinTable | null,
+    startAt: number,
+    yieldFirst: boolean,
+  ): SlicedJob<number> {
+    const shared = this.shared;
+    yield* extractRawFlatJob(
+      key,
+      rows,
+      0,
+      count,
+      shared.scratch,
+      shared.work,
+      shared.slice,
+      startAt,
+      yieldFirst,
+    );
+    if (table === null) shared.heads.fill(0, 0, count);
+    else
+      yield* table.lookupJob(
+        shared.scratch,
+        count,
+        shared.heads,
+        shared.work,
+        shared.slice,
+        this.#headMemo,
+      );
+    return count;
   }
 
   /** Bytes keys of the resident rows: hashed, then looked up (−1: the encoder needs room). */

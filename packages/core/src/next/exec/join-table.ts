@@ -30,6 +30,7 @@ import {
   bytesEqual,
   equalJob,
   shortKeyCompare,
+  shortKeyCompareView,
   LONG_KEY_BYTES,
   extractKeys,
   extractKeysJob,
@@ -43,7 +44,9 @@ import { Slice, runToEnd, type SlicedJob } from "./slices.js";
 const MAX_LOAD = 0.7;
 const DIRECT_LIMIT = 1 << 26;
 /** Tables larger than this get the touch pass (overlaps cache misses across a batch). */
-const TOUCH_BYTES = 1 << 20;
+const TOUCH_BYTES = 512 << 10;
+/** Retained metadata charge for each cached chunk DataView (governor.ts:29-31). */
+const RAW_VIEW_BYTES = 64;
 
 /** One store chunk's encoded keys, appended in key-byte steps (charged as it grows). */
 interface EncodedChunk {
@@ -78,6 +81,11 @@ export class JoinTable {
   // Bytes family: encoded keys per store chunk (enc), or the raw key column (raw).
   #encoded: EncodedChunk[] = [];
   #touch = false;
+  /** Raw bytes table whose every non-null build key has length <= LONG_KEY_BYTES (2-word slots). */
+  #shortOnly = false;
+  #resumeSlot = -1;
+  #resumeMatchedHead = 0;
+  #syncMatched = 0;
   readonly #slotScratch: Int32Array;
 
   private constructor(
@@ -170,13 +178,18 @@ export class JoinTable {
     const table = new JoinTable(kind, store, keyColumns, layout, level, charge, scratch.capacity);
     let capacity = 2;
     while (capacity * MAX_LOAD < Math.max(1, rows)) capacity *= 2;
-    // Bytes keys: head, hash, second hash (64 bits compared before any byte).
-    table.#stride = kind === "words" ? 1 + layout.width : 3;
+    const shortOnly =
+      kind === "bytes" &&
+      layout.family === "raw" &&
+      (yield* allShortRawJob(store, keyColumns[0] ?? 0, slice));
+    table.#shortOnly = shortOnly;
+    // Bytes keys: [head, hash] when all build keys <= LONG_KEY_BYTES, else [head, hash, hash2].
+    table.#stride = kind === "words" ? 1 + layout.width : shortOnly ? 2 : 3;
     if (!table.#allocate(capacity * table.#stride * 4)) return null;
     table.#slots = new Int32Array(capacity * table.#stride);
     table.#mask = capacity - 1;
     table.#shift = 32 - Math.log2(capacity);
-    table.#touch = capacity * table.#stride * 4 > TOUCH_BYTES;
+    table.#touch = capacity * table.#stride * 4 >= TOUCH_BYTES;
     if (!(yield* table.#insertAll(scratch, slice, work))) {
       table.close();
       return null;
@@ -385,7 +398,11 @@ export class JoinTable {
 
   #linkDuplicate(row: number, head: number): boolean {
     if (this.next === null) {
-      if (!this.#allocate(this.rows * 4)) return false;
+      if (
+        !this.#allocate(this.rows * 4) &&
+        (!this.#dropRawViews() || !this.#allocate(this.rows * 4))
+      )
+        return false;
       this.next = new Int32Array(this.rows);
     }
     this.next[row] = head;
@@ -454,9 +471,9 @@ export class JoinTable {
 
   /**
    * Bytes keys: inserts rows `base … base + count` (keys in `scratch` 0 …), comparing a key with
-   * every slot of equal hash. Short compares are bounded inline; long compares use
-   * `equalJob`. The chain position and the comparison's
-   * byte offset survive each yield, so a collision chain is bounded work per step.
+   * every slot of equal hash. Short raw keys run through `#insertRawSync` without generator
+   * overhead; long compares use `equalJob`. The chain position and the comparison's byte offset
+   * survive each yield, so a collision chain is bounded work per step.
    */
   *#insertBytesJob(
     scratch: KeyScratch,
@@ -465,6 +482,69 @@ export class JoinTable {
     work: KeyWork,
     slice: Slice,
   ): SlicedJob<boolean> {
+    if (this.#layout.family === "raw") {
+      let i = 0;
+      let startSlot = -1;
+      while (i < count) {
+        const res = this.#insertRawSync(scratch, base, count, i, startSlot, work, slice);
+        if (res === count) return true;
+        if (res === -1) return false;
+        if (res < -1) {
+          i = -res - 2;
+          startSlot = this.#resumeSlot;
+          const pendingHead = this.#resumeMatchedHead;
+          this.#resumeMatchedHead = 0;
+          yield;
+          if (pendingHead !== 0) {
+            const row = base + i;
+            const slot = this.#shortOnly ? startSlot << 1 : startSlot * 3;
+            if (!this.#linkDuplicate(row, pendingHead)) return false;
+            this.#slots[slot] = row + 1;
+            this.inserted++;
+            i++;
+            startSlot = -1;
+          }
+          continue;
+        }
+        // Row `res` has a long key (> LONG_KEY_BYTES): finish its chain with equalJob.
+        i = res;
+        let s = this.#resumeSlot;
+        const slots = this.#slots;
+        const mask = this.#mask;
+        const row = base + i;
+        const hash = scratch.hashes[i] ?? 0;
+        const hash2 = scratch.hashes2[i] ?? 0;
+        const mine = this.#buildBytes(row);
+        const ms = this.#keyStart;
+        const me = this.#keyEnd;
+        for (;;) {
+          const slot = s * 3;
+          const head = slots[slot] ?? 0;
+          if (head === 0) {
+            slots[slot] = row + 1;
+            slots[slot + 1] = hash;
+            slots[slot + 2] = hash2;
+            break;
+          }
+          if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
+            const theirs = this.#buildBytes(head - 1);
+            const ts = this.#keyStart;
+            const te = this.#keyEnd;
+            if (yield* equalJob(theirs, ts, te, mine, ms, me, work, slice)) {
+              if (!this.#linkDuplicate(row, head)) return false;
+              slots[slot] = row + 1;
+              break;
+            }
+          }
+          s = (s + 1) & mask;
+          if (work.spend(12, slice)) yield;
+        }
+        this.inserted++;
+        i++;
+        startSlot = -1;
+      }
+      return true;
+    }
     const strict = ~this.#layout.nullSafeMask;
     const slots = this.#slots;
     const mask = this.#mask;
@@ -514,6 +594,220 @@ export class JoinTable {
     return true;
   }
 
+  /**
+   * Synchronous raw-key insert from `startI` (and optional mid-chain `startSlot`).
+   * Returns `count` when finished, `-1` on allocation failure, `-(nextI + 2)` when a yield is
+   * due (`#resumeSlot` is the resume slot or `-1`), or `i` (`0 <= i < count`) on a long key.
+   */
+  #insertRawSync(
+    scratch: KeyScratch,
+    base: number,
+    count: number,
+    startI: number,
+    startSlot: number,
+    work: KeyWork,
+    slice: Slice,
+  ): number {
+    work.checkOwed();
+    this.#resumeMatchedHead = 0;
+    const store = this.#store;
+    const chunkShift = store.chunkShift;
+    const chunkMask = store.chunkMask;
+    const rawOffsets = this.#rawOffsets;
+    const rawBytes = this.#rawBytes;
+    const rawViews = this.#rawViews;
+    const strict = ~this.#layout.nullSafeMask;
+    const nulls = scratch.nulls;
+    const hashes = scratch.hashes;
+    const hashes2 = scratch.hashes2;
+    const slots = this.#slots;
+    const mask = this.#mask;
+    const shift = this.#shift;
+    const level = this.#level;
+    const shortOnly = this.#shortOnly;
+    const starts = this.#slotScratch;
+    const useTouch =
+      this.#touch && startI === 0 && startSlot < 0 && count >= 64 && count <= starts.length;
+    if (useTouch) {
+      if (level === 0) {
+        for (let i = 0; i < count; i++) starts[i] = (((hashes[i] ?? 0) << 4) >>> shift) & mask;
+      } else {
+        for (let i = 0; i < count; i++)
+          starts[i] = ((levelHash(hashes[i] ?? 0, level) << 4) >>> shift) & mask;
+      }
+      let sink = 0;
+      if (shortOnly) {
+        for (let i = 0; i < count; i++) sink ^= slots[(starts[i] ?? 0) << 1] ?? 0;
+      } else {
+        for (let i = 0; i < count; i++) sink ^= slots[(starts[i] ?? 0) * 3] ?? 0;
+      }
+      if (sink === 0x7fff_ffff) starts[0] = starts[0] ?? 0;
+    }
+    let spent = 0;
+    let budget = work.left;
+
+    for (let i = startI; i < count; i++) {
+      if (((nulls[i] ?? 0) & strict) !== 0) {
+        startSlot = -1;
+        continue;
+      }
+      const hash = hashes[i] ?? 0;
+      const hash2 = hashes2[i] ?? 0;
+      let s = useTouch
+        ? (starts[i] ?? 0)
+        : startSlot >= 0
+          ? startSlot
+          : (((level === 0 ? hash : levelHash(hash, level)) << 4) >>> shift) & mask;
+      startSlot = -1;
+      const row = base + i;
+      const mc = row >>> chunkShift;
+      const mSlot = row & chunkMask;
+      const mOff = rawOffsets[mc] ?? this.#cacheRaw(mc);
+      const mine = rawBytes[mc];
+      if (mine === undefined) continue;
+      const mineView = rawViews[mc] ?? null;
+      const ms = mOff[mSlot] ?? 0;
+      const me = mOff[mSlot + 1] ?? 0;
+      const mLen = me - ms;
+      if (mLen > LONG_KEY_BYTES) {
+        if (spent > 0) {
+          const due = work.spend(spent, slice);
+          if (due) {
+            this.#resumeSlot = s;
+            return -(i + 2);
+          }
+        }
+        this.#resumeSlot = s;
+        return i;
+      }
+
+      if (shortOnly) {
+        for (;;) {
+          const slot = s << 1;
+          const head = slots[slot] ?? 0;
+          if (head === 0) {
+            slots[slot] = row + 1;
+            slots[slot + 1] = hash;
+            break;
+          }
+          if ((slots[slot + 1] ?? 0) >>> 0 === hash) {
+            const bRow = head - 1;
+            const tc = bRow >>> chunkShift;
+            const tSlot = bRow & chunkMask;
+            const tOff = rawOffsets[tc] ?? this.#cacheRaw(tc);
+            const tBytes = rawBytes[tc];
+            if (tBytes !== undefined) {
+              const ts = tOff[tSlot] ?? 0;
+              const te = tOff[tSlot + 1] ?? 0;
+              if (te - ts === mLen) {
+                const tView = rawViews[tc] ?? null;
+                const compared =
+                  tView !== null && mineView !== null
+                    ? shortKeyCompareView(tView, tBytes, ts, mineView, mine, ms, mLen)
+                    : shortKeyCompare(tBytes, ts, mine, ms, mLen);
+                spent += compared < 0 ? -compared : compared;
+                if (compared >= 0) {
+                  if (spent >= budget) {
+                    const due = work.spend(spent, slice);
+                    spent = 0;
+                    budget = work.left;
+                    if (due) {
+                      this.#resumeSlot = s;
+                      this.#resumeMatchedHead = head;
+                      return -(i + 2);
+                    }
+                  }
+                  if (!this.#linkDuplicate(row, head)) {
+                    if (spent > 0) work.spend(spent, slice);
+                    return -1;
+                  }
+                  slots[slot] = row + 1;
+                  break;
+                }
+              }
+            }
+          }
+          s = (s + 1) & mask;
+          spent += 12;
+          if (spent >= budget) {
+            const due = work.spend(spent, slice);
+            spent = 0;
+            budget = work.left;
+            if (due) {
+              this.#resumeSlot = s;
+              return -(i + 2);
+            }
+          }
+        }
+      } else {
+        for (;;) {
+          const slot = s * 3;
+          const head = slots[slot] ?? 0;
+          if (head === 0) {
+            slots[slot] = row + 1;
+            slots[slot + 1] = hash;
+            slots[slot + 2] = hash2;
+            break;
+          }
+          if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
+            const bRow = head - 1;
+            const tc = bRow >>> chunkShift;
+            const tSlot = bRow & chunkMask;
+            const tOff = rawOffsets[tc] ?? this.#cacheRaw(tc);
+            const tBytes = rawBytes[tc];
+            if (tBytes !== undefined) {
+              const ts = tOff[tSlot] ?? 0;
+              const te = tOff[tSlot + 1] ?? 0;
+              if (te - ts === mLen) {
+                const tView = rawViews[tc] ?? null;
+                const compared =
+                  tView !== null && mineView !== null
+                    ? shortKeyCompareView(tView, tBytes, ts, mineView, mine, ms, mLen)
+                    : shortKeyCompare(tBytes, ts, mine, ms, mLen);
+                spent += compared < 0 ? -compared : compared;
+                if (compared >= 0) {
+                  if (spent >= budget) {
+                    const due = work.spend(spent, slice);
+                    spent = 0;
+                    budget = work.left;
+                    if (due) {
+                      this.#resumeSlot = s;
+                      this.#resumeMatchedHead = head;
+                      return -(i + 2);
+                    }
+                  }
+                  if (!this.#linkDuplicate(row, head)) {
+                    if (spent > 0) work.spend(spent, slice);
+                    return -1;
+                  }
+                  slots[slot] = row + 1;
+                  break;
+                }
+              }
+            }
+          }
+          s = (s + 1) & mask;
+          spent += 12;
+          if (spent >= budget) {
+            const due = work.spend(spent, slice);
+            spent = 0;
+            budget = work.left;
+            if (due) {
+              this.#resumeSlot = s;
+              return -(i + 2);
+            }
+          }
+        }
+      }
+      this.inserted++;
+    }
+    if (spent > 0 && work.spend(spent, slice)) {
+      this.#resumeSlot = -1;
+      return -(count + 2);
+    }
+    return count;
+  }
+
   /** Range of the last `#buildBytes` result (fields, so a comparison allocates nothing). */
   #keyStart = 0;
   #keyEnd = 0;
@@ -543,6 +837,9 @@ export class JoinTable {
   /** Raw key arrays per store chunk (the store is immutable once its table exists). */
   #rawOffsets: Int32Array[] = [];
   #rawBytes: Uint8Array[] = [];
+  #rawViews: Array<DataView | null> = [];
+  #rawViewBytes = 0;
+  #viewsDisabled = false;
   #cacheRaw(chunk: number): Int32Array {
     const data = this.#store.chunk(this.#keyColumns[0] ?? 0, chunk).data as {
       bytes: Uint8Array;
@@ -550,7 +847,34 @@ export class JoinTable {
     };
     this.#rawOffsets[chunk] = data.offsets;
     this.#rawBytes[chunk] = data.bytes;
+    if (this.#rawViews[chunk] === undefined) {
+      if (!this.#viewsDisabled && this.#allocate(RAW_VIEW_BYTES)) {
+        this.#rawViewBytes += RAW_VIEW_BYTES;
+        this.#rawViews[chunk] = new DataView(
+          data.bytes.buffer,
+          data.bytes.byteOffset,
+          data.bytes.byteLength,
+        );
+      } else {
+        this.#rawViews[chunk] = null;
+      }
+    }
     return data.offsets;
+  }
+  #dropRawViews(): boolean {
+    if (this.#rawViewBytes === 0) {
+      this.#viewsDisabled = true;
+      return false;
+    }
+    this.#release(this.#rawViewBytes);
+    this.#rawViewBytes = 0;
+    this.#viewsDisabled = true;
+    for (let c = 0; c < this.#rawViews.length; c++) this.#rawViews[c] = null;
+    return true;
+  }
+  /** Drops optional cached DataViews so mandatory match state can use their budget. */
+  releaseOptionalCaches(): boolean {
+    return this.#dropRawViews();
   }
 
   /**
@@ -768,23 +1092,421 @@ export class JoinTable {
         }
         const hash2 = scratch.hashes2[k] ?? 0;
         let s = starts[k] ?? 0;
-        for (;;) {
-          const slot = s * 3;
-          const h = slots[slot] ?? 0;
-          if (h === 0) break;
-          if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
-            const bytes = this.#buildBytes(h - 1);
-            if (bytesEqual(bytes, this.#keyStart, this.#keyEnd, probeBytes, start, end)) {
-              head = h;
-              break;
+        if (this.#shortOnly) {
+          const pLen = end - start;
+          for (;;) {
+            const slot = s << 1;
+            const h = slots[slot] ?? 0;
+            if (h === 0) break;
+            if (pLen <= LONG_KEY_BYTES && (slots[slot + 1] ?? 0) >>> 0 === hash) {
+              const bytes = this.#buildBytes(h - 1);
+              if (bytesEqual(bytes, this.#keyStart, this.#keyEnd, probeBytes, start, end)) {
+                head = h;
+                break;
+              }
             }
+            s = (s + 1) & mask;
           }
-          s = (s + 1) & mask;
+        } else {
+          for (;;) {
+            const slot = s * 3;
+            const h = slots[slot] ?? 0;
+            if (h === 0) break;
+            if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
+              const bytes = this.#buildBytes(h - 1);
+              if (bytesEqual(bytes, this.#keyStart, this.#keyEnd, probeBytes, start, end)) {
+                head = h;
+                break;
+              }
+            }
+            s = (s + 1) & mask;
+          }
         }
       }
       heads[k] = head;
       if (head !== 0) matched++;
       seen?.set(scratch.slots[k] ?? -1, head);
+    }
+    return matched;
+  }
+
+  /**
+   * Synchronous raw-key lookup for flat probe batches (no generator overhead, prefetch touch pass,
+   * word-wise key comparison, exact `KeyWork` accounting). Returns:
+   * - `count` when every row in `[startK, count)` finished without needing a yield;
+   * - `-(nextK + 1)` when a yield is required (`#resumeSlot` holds the mid-chain slot or `-1`);
+   * - `k` (`startK <= k < count`) on a long probe key (> `LONG_KEY_BYTES`) against a 3-word table.
+   * Match count for rows completed in this call is stored in `#syncMatched`.
+   */
+  lookupRawSync(
+    scratch: KeyScratch,
+    startK: number,
+    count: number,
+    heads: Int32Array,
+    work: KeyWork,
+    slice: Slice,
+    startSlot = -1,
+  ): number {
+    work.checkOwed();
+    this.#syncMatched = 0;
+    this.#resumeMatchedHead = 0;
+    if (startK >= count) return count;
+    const strict = ~this.#layout.nullSafeMask;
+    const nulls = scratch.nulls;
+    const hashes = scratch.hashes;
+    const hashes2 = scratch.hashes2;
+    const rowSlots = scratch.slots;
+    const probeData = scratch.rawData;
+    const probe = probeData?.bytes ?? JoinTable.#empty;
+    const probeOffsets = probeData?.offsets;
+    let probeView = scratch.cachedRawView(probe);
+    const slots = this.#slots;
+    const mask = this.#mask;
+    const shift = this.#shift;
+    const level = this.#level;
+    const shortOnly = this.#shortOnly;
+    const stride = this.#stride;
+    const store = this.#store;
+    const chunkShift = store.chunkShift;
+    const chunkMask = store.chunkMask;
+    const rawOffsets = this.#rawOffsets;
+    const rawBytes = this.#rawBytes;
+    const rawViews = this.#rawViews;
+    const starts = this.#slotScratch;
+    const useTouch =
+      this.#touch && startK === 0 && startSlot < 0 && count >= 64 && count <= starts.length;
+    if (useTouch && !shortOnly) {
+      if (level === 0) {
+        for (let k = 0; k < count; k++) starts[k] = (((hashes[k] ?? 0) << 4) >>> shift) & mask;
+      } else {
+        for (let k = 0; k < count; k++)
+          starts[k] = ((levelHash(hashes[k] ?? 0, level) << 4) >>> shift) & mask;
+      }
+      let sink = 0;
+      for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
+      if (sink === 0x7fff_ffff) heads[0] = 0;
+    }
+
+    let matched = 0;
+    let spent = 0;
+    let budget = work.left;
+
+    if (shortOnly) {
+      // Process in 64-row windows when touching so prefetched slots and key bytes stay in L1.
+      const windowSize = useTouch ? 64 : count - startK;
+      for (let wStart = startK; wStart < count; wStart += windowSize) {
+        const wEnd = Math.min(count, wStart + windowSize);
+        if (useTouch) {
+          if (level === 0) {
+            for (let k = wStart; k < wEnd; k++)
+              starts[k] = (((hashes[k] ?? 0) << 4) >>> shift) & mask;
+          } else {
+            for (let k = wStart; k < wEnd; k++)
+              starts[k] = ((levelHash(hashes[k] ?? 0, level) << 4) >>> shift) & mask;
+          }
+          // Stage 1a: touch hash slots across the window to overlap L2/L3 misses.
+          let sink = 0;
+          for (let k = wStart; k < wEnd; k++) sink ^= slots[(starts[k] ?? 0) << 1] ?? 0;
+          // Stage 1b: touch first-hit build key bytes across the window.
+          for (let k = wStart; k < wEnd; k++) {
+            const slot = (starts[k] ?? 0) << 1;
+            const h = slots[slot] ?? 0;
+            if (h !== 0 && (slots[slot + 1] ?? 0) >>> 0 === (hashes[k] ?? 0)) {
+              const bRow = h - 1;
+              const tc = bRow >>> chunkShift;
+              const tOff = rawOffsets[tc];
+              const tBytes = rawBytes[tc];
+              if (tOff !== undefined && tBytes !== undefined) {
+                const ts = tOff[bRow & chunkMask] ?? 0;
+                sink ^= tBytes[ts] ?? 0;
+              }
+            }
+          }
+          if (sink === 0x7fff_ffff) heads[wStart] = 0;
+        }
+        for (let k = wStart; k < wEnd; k++) {
+          let head = 0;
+          if (((nulls[k] ?? 0) & strict) === 0) {
+            const slotKey = rowSlots[k] ?? 0;
+            const pStart = probeOffsets === undefined ? 0 : (probeOffsets[slotKey] ?? 0);
+            const pEnd = probeOffsets === undefined ? 0 : (probeOffsets[slotKey + 1] ?? 0);
+            const pLen = pEnd - pStart;
+            const hash = hashes[k] ?? 0;
+            let s = useTouch
+              ? (starts[k] ?? 0)
+              : startSlot >= 0
+                ? startSlot
+                : (((level === 0 ? hash : levelHash(hash, level)) << 4) >>> shift) & mask;
+            startSlot = -1;
+            if (pLen <= LONG_KEY_BYTES) {
+              for (;;) {
+                const slot = s << 1;
+                const h = slots[slot] ?? 0;
+                if (h === 0) break;
+                if ((slots[slot + 1] ?? 0) >>> 0 === hash) {
+                  const bRow = h - 1;
+                  const tc = bRow >>> chunkShift;
+                  const tSlot = bRow & chunkMask;
+                  const tOff = rawOffsets[tc] ?? this.#cacheRaw(tc);
+                  const tBytes = rawBytes[tc];
+                  if (tBytes !== undefined) {
+                    const ts = tOff[tSlot] ?? 0;
+                    const te = tOff[tSlot + 1] ?? 0;
+                    if (te - ts === pLen) {
+                      const tView = rawViews[tc] ?? null;
+                      let compared: number;
+                      if (tView !== null && pLen >= 4) {
+                        probeView ??= scratch.rawViewOf(probe);
+                        compared = shortKeyCompareView(
+                          tView,
+                          tBytes,
+                          ts,
+                          probeView,
+                          probe,
+                          pStart,
+                          pLen,
+                        );
+                      } else {
+                        compared = shortKeyCompare(tBytes, ts, probe, pStart, pLen);
+                      }
+                      spent += compared < 0 ? -compared : compared;
+                      if (compared >= 0) {
+                        if (spent >= budget) {
+                          const due = work.spend(spent, slice);
+                          spent = 0;
+                          budget = work.left;
+                          if (due) {
+                            this.#syncMatched = matched;
+                            this.#resumeSlot = -1;
+                            this.#resumeMatchedHead = h;
+                            return -(k + 1);
+                          }
+                        }
+                        head = h;
+                        break;
+                      }
+                    }
+                  }
+                }
+                s = (s + 1) & mask;
+                spent += 12;
+                if (spent >= budget) {
+                  const due = work.spend(spent, slice);
+                  spent = 0;
+                  budget = work.left;
+                  if (due) {
+                    this.#syncMatched = matched;
+                    this.#resumeSlot = s;
+                    return -(k + 1);
+                  }
+                }
+              }
+            } else {
+              // Probe key > LONG_KEY_BYTES can never match a short-only table; walk to empty slot
+              // spending exact cursor work per rejected slot.
+              for (;;) {
+                const slot = s << 1;
+                if ((slots[slot] ?? 0) === 0) break;
+                s = (s + 1) & mask;
+                spent += 12;
+                if (spent >= budget) {
+                  const due = work.spend(spent, slice);
+                  spent = 0;
+                  budget = work.left;
+                  if (due) {
+                    this.#syncMatched = matched;
+                    this.#resumeSlot = s;
+                    return -(k + 1);
+                  }
+                }
+              }
+            }
+          }
+          heads[k] = head;
+          if (head !== 0) matched++;
+        }
+      }
+    } else {
+      for (let k = startK; k < count; k++) {
+        let head = 0;
+        if (((nulls[k] ?? 0) & strict) === 0) {
+          const slotKey = rowSlots[k] ?? 0;
+          const pStart = probeOffsets === undefined ? 0 : (probeOffsets[slotKey] ?? 0);
+          const pEnd = probeOffsets === undefined ? 0 : (probeOffsets[slotKey + 1] ?? 0);
+          const pLen = pEnd - pStart;
+          const hash = hashes[k] ?? 0;
+          const hash2 = hashes2[k] ?? 0;
+          let s = useTouch
+            ? (starts[k] ?? 0)
+            : startSlot >= 0
+              ? startSlot
+              : (((level === 0 ? hash : levelHash(hash, level)) << 4) >>> shift) & mask;
+          startSlot = -1;
+          if (pLen > LONG_KEY_BYTES) {
+            if (spent > 0) {
+              const due = work.spend(spent, slice);
+              if (due) {
+                this.#syncMatched = matched;
+                this.#resumeSlot = s;
+                return -(k + 1);
+              }
+            }
+            this.#syncMatched = matched;
+            this.#resumeSlot = s;
+            return k;
+          }
+          for (;;) {
+            const slot = s * 3;
+            const h = slots[slot] ?? 0;
+            if (h === 0) break;
+            if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
+              const bRow = h - 1;
+              const tc = bRow >>> chunkShift;
+              const tSlot = bRow & chunkMask;
+              const tOff = rawOffsets[tc] ?? this.#cacheRaw(tc);
+              const tBytes = rawBytes[tc];
+              if (tBytes !== undefined) {
+                const ts = tOff[tSlot] ?? 0;
+                const te = tOff[tSlot + 1] ?? 0;
+                if (te - ts === pLen) {
+                  const tView = rawViews[tc] ?? null;
+                  let compared: number;
+                  if (tView !== null && pLen >= 4) {
+                    probeView ??= scratch.rawViewOf(probe);
+                    compared = shortKeyCompareView(
+                      tView,
+                      tBytes,
+                      ts,
+                      probeView,
+                      probe,
+                      pStart,
+                      pLen,
+                    );
+                  } else {
+                    compared = shortKeyCompare(tBytes, ts, probe, pStart, pLen);
+                  }
+                  spent += compared < 0 ? -compared : compared;
+                  if (compared >= 0) {
+                    if (spent >= budget) {
+                      const due = work.spend(spent, slice);
+                      spent = 0;
+                      budget = work.left;
+                      if (due) {
+                        this.#syncMatched = matched;
+                        this.#resumeSlot = -1;
+                        this.#resumeMatchedHead = h;
+                        return -(k + 1);
+                      }
+                    }
+                    head = h;
+                    break;
+                  }
+                }
+              }
+            }
+            s = (s + 1) & mask;
+            spent += 12;
+            if (spent >= budget) {
+              const due = work.spend(spent, slice);
+              spent = 0;
+              budget = work.left;
+              if (due) {
+                this.#syncMatched = matched;
+                this.#resumeSlot = s;
+                return -(k + 1);
+              }
+            }
+          }
+        }
+        heads[k] = head;
+        if (head !== 0) matched++;
+      }
+    }
+    this.#syncMatched = matched;
+    if (spent > 0 && work.spend(spent, slice)) {
+      this.#resumeSlot = -1;
+      return -(count + 1);
+    }
+    return count;
+  }
+
+  /** Resumable raw-key lookup starting after synchronous progress (`startK`, `yieldFirst`). */
+  *lookupRawJobFrom(
+    scratch: KeyScratch,
+    count: number,
+    heads: Int32Array,
+    work: KeyWork,
+    slice: Slice,
+    startK: number,
+    yieldFirst: boolean,
+    initialMatched = this.#syncMatched,
+  ): SlicedJob<number> {
+    let matched = initialMatched;
+    let k = startK;
+    let startSlot = this.#resumeSlot;
+    let pendingHead = this.#resumeMatchedHead;
+    this.#resumeMatchedHead = 0;
+    if (yieldFirst) {
+      yield;
+      if (pendingHead !== 0) {
+        heads[k] = pendingHead;
+        matched++;
+        k++;
+        startSlot = -1;
+      }
+    }
+    const slots = this.#slots;
+    const mask = this.#mask;
+    const probeData = scratch.rawData;
+    const probe = probeData?.bytes ?? JoinTable.#empty;
+    const probeOffsets = probeData?.offsets;
+    while (k < count) {
+      const res = this.lookupRawSync(scratch, k, count, heads, work, slice, startSlot);
+      matched += this.#syncMatched;
+      if (res === count) return matched;
+      if (res < 0) {
+        k = -res - 1;
+        startSlot = this.#resumeSlot;
+        pendingHead = this.#resumeMatchedHead;
+        this.#resumeMatchedHead = 0;
+        yield;
+        if (pendingHead !== 0) {
+          heads[k] = pendingHead;
+          matched++;
+          k++;
+          startSlot = -1;
+        }
+        continue;
+      }
+      // Row `res` is a long probe key (> LONG_KEY_BYTES) on a 3-word table.
+      k = res;
+      let s = this.#resumeSlot;
+      const slotKey = scratch.slots[k] ?? 0;
+      const pStart = probeOffsets === undefined ? 0 : (probeOffsets[slotKey] ?? 0);
+      const pEnd = probeOffsets === undefined ? 0 : (probeOffsets[slotKey + 1] ?? 0);
+      const hash = scratch.hashes[k] ?? 0;
+      const hash2 = scratch.hashes2[k] ?? 0;
+      let head = 0;
+      for (;;) {
+        const slot = s * 3;
+        const h = slots[slot] ?? 0;
+        if (h === 0) break;
+        if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
+          const theirs = this.#buildBytes(h - 1);
+          if (
+            yield* equalJob(theirs, this.#keyStart, this.#keyEnd, probe, pStart, pEnd, work, slice)
+          ) {
+            head = h;
+            break;
+          }
+        }
+        s = (s + 1) & mask;
+        if (work.spend(12, slice)) yield;
+      }
+      heads[k] = head;
+      if (head !== 0) matched++;
+      k++;
+      startSlot = -1;
     }
     return matched;
   }
@@ -807,12 +1529,18 @@ export class JoinTable {
       if (work.spend(8 * count, slice)) yield;
       return matched;
     }
+    const raw = this.#layout.family === "raw";
+    if (raw && !scratch.rawShared) {
+      this.#resumeSlot = -1;
+      this.#resumeMatchedHead = 0;
+      return yield* this.lookupRawJobFrom(scratch, count, heads, work, slice, 0, false, 0);
+    }
     const strict = ~this.#layout.nullSafeMask;
     const slots = this.#slots;
     const mask = this.#mask;
     const shift = this.#shift;
     const level = this.#level;
-    const raw = this.#layout.family === "raw";
+    const shortOnly = this.#shortOnly;
     const shared = raw && scratch.rawShared ? memo : null;
     let matched = 0;
     for (let k = 0; k < count; k++) {
@@ -842,29 +1570,53 @@ export class JoinTable {
           end = encoded?.offsets[k + 1] ?? 0;
         }
         let s = ((levelHash(hash, level) << 4) >>> shift) & mask;
-        for (;;) {
-          const slot = s * 3;
-          const h = slots[slot] ?? 0;
-          if (h === 0) break;
-          if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
-            const theirs = this.#buildBytes(h - 1);
-            const ts = this.#keyStart;
-            const te = this.#keyEnd;
-            let same: boolean;
-            const length = te - ts;
-            if (length !== end - start) same = false;
-            else if (length <= LONG_KEY_BYTES) {
-              const compared = shortKeyCompare(theirs, ts, probe, start, length);
-              if (compared !== 0 && work.spend(Math.abs(compared), slice)) yield;
-              same = compared >= 0;
-            } else same = yield* equalJob(theirs, ts, te, probe, start, end, work, slice);
-            if (same) {
-              head = h;
-              break;
+        if (shortOnly) {
+          const pLen = end - start;
+          for (;;) {
+            const slot = s << 1;
+            const h = slots[slot] ?? 0;
+            if (h === 0) break;
+            if (pLen <= LONG_KEY_BYTES && (slots[slot + 1] ?? 0) >>> 0 === hash) {
+              const theirs = this.#buildBytes(h - 1);
+              const ts = this.#keyStart;
+              const te = this.#keyEnd;
+              if (te - ts === pLen) {
+                const compared = shortKeyCompare(theirs, ts, probe, start, pLen);
+                if (compared !== 0 && work.spend(Math.abs(compared), slice)) yield;
+                if (compared >= 0) {
+                  head = h;
+                  break;
+                }
+              }
             }
+            s = (s + 1) & mask;
+            if (work.spend(12, slice)) yield;
           }
-          s = (s + 1) & mask;
-          if (work.spend(12, slice)) yield;
+        } else {
+          for (;;) {
+            const slot = s * 3;
+            const h = slots[slot] ?? 0;
+            if (h === 0) break;
+            if ((slots[slot + 1] ?? 0) >>> 0 === hash && (slots[slot + 2] ?? 0) >>> 0 === hash2) {
+              const theirs = this.#buildBytes(h - 1);
+              const ts = this.#keyStart;
+              const te = this.#keyEnd;
+              let same: boolean;
+              const length = te - ts;
+              if (length !== end - start) same = false;
+              else if (length <= LONG_KEY_BYTES) {
+                const compared = shortKeyCompare(theirs, ts, probe, start, length);
+                if (compared !== 0 && work.spend(Math.abs(compared), slice)) yield;
+                same = compared >= 0;
+              } else same = yield* equalJob(theirs, ts, te, probe, start, end, work, slice);
+              if (same) {
+                head = h;
+                break;
+              }
+            }
+            s = (s + 1) & mask;
+            if (work.spend(12, slice)) yield;
+          }
         }
       }
       heads[k] = head;
@@ -880,6 +1632,11 @@ export class JoinTable {
     this.#slots = new Int32Array(0);
     this.#heads = new Int32Array(0);
     this.#encoded = [];
+    this.#rawOffsets = [];
+    this.#rawBytes = [];
+    this.#rawViews = [];
+    this.#rawViewBytes = 0;
+    this.#viewsDisabled = false;
     this.next = null;
   }
 }
@@ -900,6 +1657,28 @@ function directValues(
   if (data.layout === "bool" || data.layout === "i32") return data.values;
   if (data.layout === "int64" && data.values.repr === "safe") return data.values.values;
   return null;
+}
+
+/** Whether every non-null build key in `store`'s raw key column has length <= LONG_KEY_BYTES. */
+function* allShortRawJob(store: ColumnStore, column: number, slice: Slice): SlicedJob<boolean> {
+  for (let k = 0; k < store.chunkCount; k++) {
+    const vector = store.chunk(column, k);
+    const offsets = (vector.data as { offsets: Int32Array }).offsets;
+    const validity = vector.validity;
+    const len = vector.length;
+    if (validity === null) {
+      for (let i = 0; i < len; i++) {
+        if ((offsets[i + 1] ?? 0) - (offsets[i] ?? 0) > LONG_KEY_BYTES) return false;
+      }
+    } else {
+      for (let i = 0; i < len; i++) {
+        if (((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0) continue;
+        if ((offsets[i + 1] ?? 0) - (offsets[i] ?? 0) > LONG_KEY_BYTES) return false;
+      }
+    }
+    if (k + 1 < store.chunkCount && slice.due()) yield;
+  }
+  return true;
 }
 
 /** The key column vectors of store chunk k. */
