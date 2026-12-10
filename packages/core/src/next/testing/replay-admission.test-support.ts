@@ -27,7 +27,7 @@ import { orderedSlabBytes } from "../write/ordered-entries.js";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createReach, REPLAY_ADMISSION_REACH } from "../../testing/reach.js";
-import { seedsFor } from "../../testing/seeds.js";
+import { committedSeeds, seedsFor } from "../../testing/seeds.js";
 import { StorageCore } from "./storage-core.js";
 import {
   replaySites,
@@ -2643,8 +2643,17 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
   );
 }
 
-/** The campaign's seeds, drawn once: each seed's histories run in three parts (`replayAdmissionSeed`). */
-const SEEDS = seedsFor("next-replay-admission", [0x70, 0x71]);
+/**
+ * The seeds seed slot `slot`'s files run: each seed's histories run in three parts there
+ * (`replayAdmissionSeed`). A seed's slot is its place in the committed list, so `MINNOW_SEED`
+ * replays a committed seed in the files whose names its failure gave; any other seed replays in
+ * slot 1's files.
+ */
+export function slotSeeds(slot: 1 | 2): number[] {
+  const committed = committedSeeds("next-replay-admission", [0x70, 0x71]);
+  const slotOf = (seed: number) => (Math.max(0, committed.indexOf(seed)) % 2 === 0 ? 1 : 2);
+  return seedsFor("next-replay-admission", [0x70, 0x71]).filter((seed) => slotOf(seed) === slot);
+}
 /** How many test files the campaign is split across (replay-admission-generated-1..8.test.ts): three
  * per seed slot (the first and second halves of its 64 drawn histories, then its corners), then two
  * of pinned examples. */
@@ -2685,7 +2694,11 @@ export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach):
   const first = which === "draws-2" ? DRAWS / 2 : 0;
   const end = which === "corners" ? CORNERS.length : first + DRAWS / 2;
   const groupSize = 4;
-  for (const seed of SEEDS.filter((_, i) => i % 2 === slot - 1))
+  const seeds = slotSeeds(slot);
+  // Under `MINNOW_SEED` the other slot's files run nothing; say so rather than fail to collect.
+  if (seeds.length === 0)
+    it.skip(`seed slot ${String(slot)} runs no seed under MINNOW_SEED`, () => undefined);
+  for (const seed of seeds)
     for (let from = first; from < end; from += groupSize) {
       const to = Math.min(end, from + groupSize);
       it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which}, ${String(from + 1)}–${String(to)})`, async ({

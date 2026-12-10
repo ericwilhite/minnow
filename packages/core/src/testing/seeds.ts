@@ -58,5 +58,14 @@ function overrideSeed(): number | undefined {
 export function seedsFor(suite: string, defaults: readonly number[]): number[] {
   const override = overrideSeed();
   if (override !== undefined) return [override];
+  return committedSeeds(suite, defaults);
+}
+
+/**
+ * The seeds a suite runs without `MINNOW_SEED`, whatever this process was given. A campaign that
+ * splits its seeds across files by their place in this list uses it to replay a committed seed
+ * in the same files that ran it.
+ */
+export function committedSeeds(suite: string, defaults: readonly number[]): number[] {
   return [...new Set([...defaults, ...(registry.suites[suite] ?? [])])];
 }
