@@ -245,9 +245,13 @@ function refusal(error: unknown, name: string, column: number, row: number): unk
 }
 
 /** PostgreSQL checks a parameter's encoding before its type reads it (22021). */
-function encodingRefusal(name: string, c: number, r: number): ParameterBindError {
+function encodingRefusal(name: string, c: number, r: number, zero = true): ParameterBindError {
   return refusal(
-    new ParameterBindError('invalid byte sequence for encoding "UTF8": 0x00', c, "22021"),
+    new ParameterBindError(
+      `invalid byte sequence for encoding "UTF8"${zero ? ": 0x00" : ""}`,
+      c,
+      "22021",
+    ),
     name,
     c,
     r,
@@ -409,12 +413,27 @@ const textSize = (utf8: number, units: number): ValueSize => ({
   probes: false,
 });
 
-/** UTF-16 code units of valid UTF-8 `bytes[from, to)`: what decoding them would give. */
-function utf16Units(bytes: Uint8Array, from: number, to: number): number {
+/** Validate one slot and count its UTF-16 units without decoding or looking into the next slot. */
+function utf16Units(bytes: Uint8Array): number | "zero" | "malformed" {
   let units = 0;
-  for (let i = from; i < to; i++) {
-    const b = bytes[i] ?? 0;
-    if ((b & 0xc0) !== 0x80) units += b >= 0xf0 ? 2 : 1;
+  for (let i = 0; i < bytes.length;) {
+    const lead = bytes[i++] ?? 0;
+    if (lead === 0) return "zero";
+    if (lead < 0x80) {
+      units++;
+      continue;
+    }
+    const tail = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    if (lead < 0xc2 || lead > 0xf4 || i + tail > bytes.length) return "malformed";
+    const second = bytes[i++] ?? 0;
+    // Exclude overlong forms, surrogate code points and values past U+10FFFF.
+    const min = lead === 0xe0 ? 0xa0 : lead === 0xf0 ? 0x90 : 0x80;
+    const max = lead === 0xed ? 0x9f : lead === 0xf4 ? 0x8f : 0xbf;
+    if (second < min || second > max) return "malformed";
+    for (let j = 1; j < tail; j++) {
+      if (((bytes[i++] ?? 0) & 0xc0) !== 0x80) return "malformed";
+    }
+    units += tail === 3 ? 2 : 1;
   }
   return units;
 }
@@ -449,7 +468,7 @@ export function inputNeedsSizing(input: InputRows, types: readonly PhysicalType[
 /**
  * Sizes every row as exec/parameters.ts `prepareParameters` sizes a parameterized INSERT of that
  * row, row by row in slot order, before anything converts or runs: a missing value (22023), then
- * text with a zero byte (22021), then the cap (53200) refuse in that order. Returns the largest
+ * invalid text encoding (22021), then the cap (53200) refuse in that order. Returns the largest
  * row's sizes, which the execution reserves as SQL reserves that row's parameters. Yields between
  * slices and stops when `signal` aborts. `probe` funds a NUMERIC bigint's probe, null bounds it.
  */
@@ -470,7 +489,6 @@ export function sizeInput(
     const sample: ParameterValue = column.kind === "bool" ? true : column.kind === "i64" ? 0n : 0;
     return { valid: valueSize(type, sample, null), absent: valueSize(type, null, null) };
   });
-  const zeros = input.columns.map((column) => column.kind === "utf8" && column.bytes.includes(0));
   const fixedRow = fixedRowBytes(types);
   const payload = types.map(carriesPayload);
   function* rows(): SlicedJob<InputSize> {
@@ -490,6 +508,14 @@ export function sizeInput(
         const column = input.columns[c],
           type = types[c];
         if (column === undefined || type === undefined) continue;
+        const raw =
+          column.kind === "utf8" &&
+          (column.validity === null || ((column.validity[r >>> 5] ?? 0) & (1 << (r & 31))) !== 0)
+            ? column.bytes.subarray(column.offsets[r] ?? 0, column.offsets[r + 1] ?? 0)
+            : null;
+        const units = raw === null ? 0 : utf16Units(raw);
+        if (typeof units !== "number")
+          throw encodingRefusal(names[c] ?? "", c, r, units === "zero");
         let size: ValueSize;
         const fixed = typed[c];
         if (fixed !== null && fixed !== undefined) {
@@ -500,20 +526,11 @@ export function sizeInput(
             ((column.validity[r >>> 5] ?? 0) & (1 << (r & 31))) === 0;
           size = absent ? fixed.absent : fixed.valid;
           if (payload[c] === true && !absent) build += payloadBytes(valueAt(column, r));
-        } else if (
-          column.kind === "utf8" &&
-          (type.kind === "text" || type.kind === "enum") &&
-          (column.validity === null || ((column.validity[r >>> 5] ?? 0) & (1 << (r & 31))) !== 0)
-        ) {
-          const from = column.offsets[r] ?? 0,
-            to = column.offsets[r + 1] ?? 0;
-          if (zeros[c] === true && column.bytes.subarray(from, to).includes(0))
-            throw encodingRefusal(names[c] ?? "", c, r);
-          const units = utf16Units(column.bytes, from, to);
+        } else if (raw !== null && (type.kind === "text" || type.kind === "enum")) {
           if (bytes + units > capacity)
             throw new MemoryAdmissionError("parameters", bytes + units, capacity);
-          size = textSize(to - from, units);
-          build += to - from;
+          size = textSize(raw.length, units);
+          build += raw.length;
         } else {
           const value = valueAt(column, r);
           if (value === undefined) throw missingRefusal(names[c] ?? "", c, r);
