@@ -19,7 +19,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReach } from "../../../testing/reach.js";
+import { createReach, NUMERIC_128_BIT_BOUNDARY_REACH } from "../../../testing/reach.js";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
@@ -638,17 +638,10 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
       // recomputed with BigInt. Operands here fit in 128 bits after alignment but their exact
       // result may not, so a wrong overflow check returns a wrapped value PG never gives.
       const D = TYPES.numeric;
-      const reach = createReach("next-kernels-numeric-128-bit-boundary", [
-        "add past 2^127",
-        "add below -2^127",
-        "subtract past 2^127",
-        "subtract below -2^127",
-        "result exactly -2^127",
-        "result exactly 2^127 - 1",
-        "aligned operand past 2^126",
-        "operand -2^127",
-        "x - (-2^127) with x >= 0",
-      ] as const);
+      const reach = createReach(
+        "next-kernels-numeric-128-bit-boundary",
+        NUMERIC_128_BIT_BOUNDARY_REACH,
+      );
       const MAX = 2n ** 127n - 1n;
       const MIN = -(2n ** 127n);
       const magnitude = fc.oneof(
@@ -676,7 +669,8 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
               .tuple(magnitude, fc.boolean(), fc.integer({ min: 0, max: 6 }))
               .map(([m, low, s]) => {
                 const target = low ? MIN : MAX;
-                const a = low ? -m : m;
+                // a − (−2^127 + … ) needs a < 0 for b to fit: a = −m with m ≥ 1.
+                const a = low ? -(m === 0n ? 1n : m) : m;
                 const b = op === "add" ? target - a : a - target;
                 return [[a, s] as Value, [b, s] as Value] as const;
               }),
@@ -700,7 +694,7 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
           },
           // x − (−2^127): addTo cannot negate −2^127, so it answers this case separately.
           {
-            weight: 1,
+            weight: 3,
             arbitrary: fc
               .tuple(coefficient, fc.integer({ min: 0, max: 6 }))
               .map(([a, s]) => [[a, s] as Value, [MIN, s] as Value] as const),
@@ -709,8 +703,9 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
         );
       await fc.assert(
         fc.asyncProperty(
-          // One overflowing row sends its whole batch to BigInt, which hides a check that misses
-          // another row's overflow; short batches put a missed row on the limb path alone.
+          // The kernel leaves the limb path at a batch's first overflowing row and recomputes the
+          // batch with BigInt, so later rows never reach addTo. Each history judges its first
+          // rows one at a time, where the row is the addTo call and earns reach, then the batch.
           fc
             .constantFrom("add" as const, "sub" as const)
             .chain((op) =>
@@ -724,9 +719,21 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
             ),
           async ([op, rows]) => {
             reach.beginHistory();
-            const a = rows.map(([x]) => x);
-            const b = rows.map(([, y]) => y);
-            for (const [x, y] of rows) {
+            const batch = (part: typeof rows) =>
+              judge(
+                call(op, D, col(0, D), col(1, D)),
+                `c0 ${SYMBOLS[op]} c1`,
+                "numeric",
+                [
+                  ["numeric", part.map(([x]) => x)],
+                  ["numeric", part.map(([, y]) => y)],
+                ],
+                ["flat", "flat"],
+                0,
+              );
+            for (const single of rows.slice(0, 3)) {
+              await batch([single]);
+              const [x, y] = single;
               if (!Array.isArray(x) || !Array.isArray(y)) continue;
               const [xc, xs] = x as [bigint, number];
               const [yc, ys] = y as [bigint, number];
@@ -746,17 +753,7 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
               if (exact === MIN) reach.reach("result exactly -2^127");
               if (exact === MAX) reach.reach("result exactly 2^127 - 1");
             }
-            return judge(
-              call(op, D, col(0, D), col(1, D)),
-              `c0 ${SYMBOLS[op]} c1`,
-              "numeric",
-              [
-                ["numeric", a],
-                ["numeric", b],
-              ],
-              ["flat", "flat"],
-              0,
-            );
+            if (rows.length > 1) await batch(rows);
           },
         ),
         { seed, numRuns: 80 },
