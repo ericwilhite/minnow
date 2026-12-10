@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
+import type { TestSpecification, Vitest } from "vitest/node";
 import { assignParts, defaultWeight, parsePart } from "./test-parts.mjs";
-import { durations } from "./test-shards.ts";
+import DurationSequencer, { durations } from "./test-shards.ts";
 
 /** A small deterministic generator, so a failure names its case without a seed table. */
 function lcg(seed: number): () => number {
@@ -70,9 +71,8 @@ describe("test parts", () => {
     }
   });
 
-  it("keeps heavy files out of parts holding marked files while another part remains", () => {
+  it("keeps unsafe files out of every part holding a marked file", () => {
     // The replay campaigns' shape: a few marked files near a quarter of an hour, then everything.
-    const light = 30_000;
     let checked = 0;
     for (let seed = 1; seed <= 400; seed++) {
       const { keys, weights, count, random } = caseFor(seed);
@@ -80,14 +80,17 @@ describe("test parts", () => {
       marked.forEach((m, i) => {
         if (m) weights[i] = 600_000 + random() * 600_000;
       });
-      const parts = assignParts(keys, weights, count, [], { marked, light });
+      // Unsafe has nothing to do with weight: a light file can sit near its own limit.
+      const unsafe = keys.map(() => random() < 0.1);
+      const parts = assignParts(keys, weights, count, [], { marked, unsafe });
       const markedParts = new Set(parts.filter((_, i) => marked[i]));
-      parts.forEach((part, i) => {
-        if (!marked[i] && (weights[i] ?? 0) > light && markedParts.size < count) {
-          expect(markedParts.has(part), `seed ${String(seed)}: ${keys[i] ?? ""}`).toBe(false);
-          checked++;
-        }
-      });
+      if (count > 1)
+        parts.forEach((part, i) => {
+          if (!marked[i] && unsafe[i]) {
+            expect(markedParts.has(part), `seed ${String(seed)}: ${keys[i] ?? ""}`).toBe(false);
+            checked++;
+          }
+        });
       // Every file still in exactly one part, and the split the same in any order.
       expect(parts).toHaveLength(keys.length);
       const order = keys.map((_, i) => i).reverse();
@@ -96,11 +99,26 @@ describe("test parts", () => {
         order.map((i) => weights[i] ?? 0),
         count,
         [],
-        { marked: order.map((i) => marked[i] ?? false), light },
+        {
+          marked: order.map((i) => marked[i] ?? false),
+          unsafe: order.map((i) => unsafe[i] ?? false),
+        },
       );
       reversed.forEach((part, j) => expect(part).toBe(parts[order[j] ?? 0]));
     }
     expect(checked).toBeGreaterThan(1000);
+  });
+
+  it("keeps a clean part for unsafe work even when marked files would fill every part", () => {
+    // Greedy packing spreads 70/60/30/20/20 over all three parts unless one is held back, which
+    // left the unsafe 100 beside a marked 20 although [70+30], [60+20+20], [100] fits.
+    const keys = ["m70", "m60", "m30", "m20a", "m20b", "u100"];
+    const weights = [70, 60, 30, 20, 20, 100];
+    const marked = [true, true, true, true, true, false];
+    const unsafe = [false, false, false, false, false, true];
+    const parts = assignParts(keys, weights, 3, [], { marked, unsafe });
+    const unsafePart = parts[5];
+    expect(parts.slice(0, 5)).not.toContain(unsafePart);
   });
 
   it("stacks marked files into as few parts as an even share allows", () => {
@@ -109,9 +127,55 @@ describe("test parts", () => {
     const keys = Array.from({ length: 408 }, (_, i) => `f${String(i)}`);
     const weights = keys.map((_, i) => (i < 8 ? 1_200_000 : 20_000));
     const marked = keys.map((_, i) => i < 8);
-    const parts = assignParts(keys, weights, 7, [], { marked, light: 30_000 });
+    const parts = assignParts(keys, weights, 7, [], { marked, unsafe: keys.map(() => false) });
     const share = weights.reduce((a, b) => a + b, 0) / 7;
     expect(new Set(parts.slice(0, 8)).size).toBe(Math.ceil(8 / Math.floor(share / 1_200_000)));
+  });
+
+  it("runs every file once, with no file unproven beside a replay campaign, in CI's real split", async () => {
+    // The committed table drives the repository's own sequencer, as each CI part does.
+    const root = "/checkout";
+    const files = Object.keys(durations.coverage);
+    const campaign = (file: string) => /\/replay-admission-generated-\d+\.test\.ts$/u.test(file);
+    expect(files.filter(campaign).length).toBeGreaterThan(1);
+    for (const coverage of [true, false]) {
+      const peaks = coverage ? durations.peaks.coverage : durations.peaks.plain;
+      // Independent of safeBesideCampaigns: the whole file under half its shortest test limit.
+      const safe = (file: string) => {
+        const peak = peaks[file];
+        const limit = durations.limits[file];
+        return peak !== undefined && limit !== undefined && peak * 2 < limit;
+      };
+      const specs = files.map(
+        (file) =>
+          ({
+            moduleId: `${root}/${file}`,
+            project: { name: "unit", config: { maxWorkers: 4 } },
+          }) as unknown as TestSpecification,
+      );
+      const seen = new Map<string, number>();
+      for (let index = 1; index <= 7; index++) {
+        const ctx = {
+          config: {
+            root,
+            shard: { index, count: 7 },
+            coverage: { enabled: coverage },
+            maxWorkers: 4,
+          },
+        } as unknown as Vitest;
+        const mine = (await new DurationSequencer(ctx).shard(specs)).map((spec) =>
+          spec.moduleId.slice(root.length + 1),
+        );
+        for (const file of mine) seen.set(file, (seen.get(file) ?? 0) + 1);
+        if (mine.some(campaign))
+          expect(
+            mine.filter((file) => !campaign(file) && !safe(file)),
+            `coverage ${String(coverage)}, part ${String(index)}`,
+          ).toEqual([]);
+      }
+      expect([...seen.values()].every((n) => n === 1)).toBe(true);
+      expect(seen.size).toBe(files.length);
+    }
   });
 
   it("refuses duplicate keys and impossible part counts", () => {

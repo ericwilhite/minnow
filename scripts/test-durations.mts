@@ -12,6 +12,11 @@
  * takes its measurement; a file this refresh did not measure keeps its weight while it exists and
  * leaves the table once it is deleted. The weights only steer the split, never which files run, so
  * a stale table costs time, not coverage.
+ *
+ * The Vitest table also keeps what decides which files may run beside the replay campaigns
+ * (`safeBesideCampaigns` in scripts/test-shards.ts): each file's peak, its longest run measured,
+ * which rises to any new measurement at once and falls only halfway per refresh; and its limits,
+ * the shortest per-test timeout in each file with `CI` set, collected afresh by Vitest (minutes).
  */
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -55,6 +60,39 @@ function repositoryPath(path: string): string {
     if (at >= 0) return posix.slice(at + 1);
   }
   return relative(root, path).split("\\").join("/");
+}
+
+/** The committed peaks updated with a refresh's measurements: up at once, down halfway. */
+function settlePeaks(committed: Profile | undefined, measured: Profile): Profile {
+  const next: Profile = {};
+  for (const [file, peak] of Object.entries(committed ?? {}))
+    if (!(file in measured) && existsSync(join(root, file))) next[file] = peak;
+  for (const [file, weight] of Object.entries(measured)) {
+    const before = committed?.[file] ?? weight;
+    next[file] = Math.max(weight, Math.round((before + weight) / 2));
+  }
+  return sorted(next);
+}
+
+/** Each test file's shortest per-test limit as CI runs it, from Vitest's own collection. */
+async function collectLimits(): Promise<Profile> {
+  process.env.CI ??= "true";
+  const { createVitest } = await import("vitest/node");
+  const vitest = await createVitest("test", { root, watch: false, run: false }, {});
+  try {
+    const { testModules } = await vitest.collect();
+    const limits: Profile = {};
+    for (const module of testModules) {
+      let least = Infinity;
+      for (const test of module.children.allTests())
+        least = Math.min(least, test.options.timeout ?? Infinity);
+      const key = relative(root, module.moduleId).split("\\").join("/");
+      if (Number.isFinite(least)) limits[key] = Math.min(limits[key] ?? Infinity, least);
+    }
+    return sorted(limits);
+  } finally {
+    await vitest.close();
+  }
 }
 
 /** The committed profile updated with a refresh's measurements (see the header). */
@@ -114,8 +152,18 @@ for (const input of inputs) {
 }
 
 if (vitest.size > 0) {
-  const table = JSON.parse(readFileSync(vitestTable, "utf8")) as Record<string, Profile>;
-  for (const [profile, measured] of vitest) table[profile] = settle(table[profile], measured);
+  const table = JSON.parse(readFileSync(vitestTable, "utf8")) as {
+    peaks?: Record<string, Profile>;
+    limits?: Profile;
+  } & Record<string, Profile>;
+  const peaks = table.peaks ?? {};
+  for (const [profile, measured] of vitest) {
+    table[profile] = settle(table[profile], measured);
+    peaks[profile] = settlePeaks(peaks[profile], measured);
+  }
+  table.peaks = peaks;
+  console.log("collecting each file's per-test limits (a few minutes)");
+  table.limits = await collectLimits();
   writeFileSync(vitestTable, `${JSON.stringify(table, null, 2)}\n`);
   for (const [profile, measured] of vitest)
     console.log(`vitest ${profile}: ${String(Object.keys(measured).length)} files`);

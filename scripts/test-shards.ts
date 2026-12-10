@@ -32,11 +32,9 @@ const together = new Map<string, string>(
  * The replay-admission campaigns: each file replays crash tails for a quarter of an hour or more,
  * CPU-bound throughout. Beside them, other long tests slowed past their limits (the paged directory
  * and point-recipe cases in run 48353013074, two import-publication cases at 180 s in run
- * 48424074126), so their parts take only files measured at most `LIGHT` milliseconds.
+ * 48424074126), so their parts take only files `safeBesideCampaigns` admits.
  */
 const CAMPAIGN = /\/replay-admission-generated-\d+\.test\.ts$/u;
-/** At most half of the shortest per-test limit in use (60 s), so no file near its limit fits. */
-const LIGHT = 30_000;
 
 /** Milliseconds per repository-relative test file, measured under one way of running the suite. */
 export type DurationProfile = Readonly<Record<string, number>>;
@@ -46,9 +44,24 @@ export interface DurationTable {
   readonly coverage: DurationProfile;
   /** `vitest run` without coverage, as the oldest-Node parts and local runs use it. */
   readonly plain: DurationProfile;
+  /** Each file's longest measured run per profile, decaying only halfway per refresh. */
+  readonly peaks: { readonly coverage: DurationProfile; readonly plain: DurationProfile };
+  /** Each file's shortest per-test limit when `CI` is set, as Vitest collects it. */
+  readonly limits: DurationProfile;
 }
 
 export const durations: DurationTable = table;
+
+/**
+ * Whether a file may share a part with a replay campaign: its whole measured run, which bounds
+ * every test in it, stays under half of its shortest per-test limit. A file missing either figure
+ * is not known to be safe, so it is not.
+ */
+export function safeBesideCampaigns(file: string, coverage: boolean): boolean {
+  const peak = (coverage ? durations.peaks.coverage : durations.peaks.plain)[file];
+  const limit = durations.limits[file];
+  return peak !== undefined && limit !== undefined && peak < limit / 2;
+}
 
 export default class DurationSequencer extends BaseSequencer {
   private profile(): DurationProfile {
@@ -92,12 +105,19 @@ export default class DurationSequencer extends BaseSequencer {
     const campaign = new Set(
       unitOf.filter((_, i) => files[i] && CAMPAIGN.test(this.key(files[i]))),
     );
+    const coverage = this.ctx.config.coverage.enabled;
+    const unsafe = new Set(
+      unitOf.filter((_, i) => files[i] && !safeBesideCampaigns(this.key(files[i]), coverage)),
+    );
     const unitParts = assignParts(
       units,
       units.map((unit) => unitWeight.get(unit) ?? 0),
       count,
       [reserve],
-      { marked: units.map((unit) => campaign.has(unit)), light: LIGHT },
+      {
+        marked: units.map((unit) => campaign.has(unit)),
+        unsafe: units.map((unit) => unsafe.has(unit)),
+      },
     );
     const partOf = new Map(units.map((unit, i) => [unit, unitParts[i]]));
     const parts = unitOf.map((unit) => partOf.get(unit));
