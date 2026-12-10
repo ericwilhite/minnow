@@ -330,7 +330,13 @@ async function reopenAndCount(
           error: `${table}: count ${String(counted.value.count)}, expected ${String(count)}`,
         };
     }
-    await page.call("close", undefined, 60_000);
+    try {
+      await page.call("close", undefined, 60_000);
+    } catch (error) {
+      // A comparison arm that cannot close fails its own verification, not the run.
+      if (open.engine !== "sqlite" && open.engine !== "pglite") throw error;
+      return { ok: false, openMs, error: `close: ${String(error)}` };
+    }
     return { ok: true, openMs, count: expected, expected };
   } finally {
     await page.close();
@@ -416,9 +422,19 @@ async function ensureLoaded(
     const idle = loaded.ok
       ? await settleAfterLoad(ctx, page, engine, dataset.large ? 600_000 : 180_000)
       : null;
-    if (loaded.ok) await page.call("close", undefined, 300_000);
+    let closed: { ok: true } | { ok: false; failure: FailureRecord } = { ok: true };
+    if (loaded.ok) {
+      try {
+        await page.call("close", undefined, 300_000);
+      } catch (error) {
+        // A comparison arm's failed close is its own load failure; its cells record LoadFailed.
+        if (engine !== "sqlite" && engine !== "pglite") throw error;
+        closed = { ok: false, failure: thrownFailure("close", error) };
+      }
+    }
     const stored = diskBytes(ctx.browser.storeDirectory(engine)) - before;
-    if (!loaded.ok) {
+    const setupFailure = !loaded.ok ? loaded.failure : !closed.ok ? closed.failure : undefined;
+    if (setupFailure !== undefined) {
       record = {
         type: "load",
         run: ctx.run,
@@ -426,7 +442,7 @@ async function ensureLoaded(
         engine,
         cached: false,
         ok: false,
-        failure: loaded.failure,
+        failure: setupFailure,
         durability: durabilityOf(engine, opened.value.config),
         config: opened.value.config,
         peakRssMB: peak,
@@ -435,6 +451,7 @@ async function ensureLoaded(
       ctx.emit(record);
       return false;
     }
+    if (!loaded.ok) return false;
     const reopen = await reopenAndCount(ctx, open, dataset);
     record = {
       type: "load",

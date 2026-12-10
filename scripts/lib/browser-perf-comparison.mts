@@ -173,37 +173,59 @@ const duckdbTypePairs: ReadonlyArray<readonly [string | RegExp, string, Referenc
 // Values reach these after `sqliteMeasuredValue`.
 const sqliteNumericMatches: ReferenceValueCheck = (actual, reference) => {
   if (!decimalPattern.test(reference)) return false;
-  // An integral NUMERIC comes back as SQLite's int64, possibly as text past 2^53: exact.
-  if (typeof actual === "bigint" || (typeof actual === "string" && /^[+-]?\d+$/.test(actual)))
+  // An integral value is SQLite's int64 (a number, or text past 2^53): compare it exactly.
+  if (
+    typeof actual === "bigint" ||
+    (typeof actual === "string" && /^[+-]?\d+$/.test(actual)) ||
+    (typeof actual === "number" &&
+      Number.isSafeInteger(actual) &&
+      /^[+-]?\d+(?:\.0+)?$/.test(reference))
+  )
     return decimalMatches(String(actual), reference);
   if (typeof actual !== "number" || !Number.isFinite(actual)) return false;
+  // Zero is judged against PG's exact decimal, not its binary64 conversion, which can underflow.
+  if (/^[+-]?0+(?:\.0+)?$/.test(reference)) return actual === 0;
   const expected = Number(reference);
-  if (!Number.isFinite(expected)) return false;
-  if (expected === 0) return actual === 0;
+  if (!Number.isFinite(expected) || expected === 0) return false;
   // SQLite computes NUMERIC in binary64; allow summation-order error relative to the value.
   return Math.abs(actual - expected) <= 1e-9 * Math.abs(expected);
 };
 
-const sqliteValueChecks = new Map<string, ReferenceValueCheck>([
-  ["integer", integerMatches],
-  ["numeric", sqliteNumericMatches],
-  ["double precision", floatMatches],
-  ["date", dateMatches],
-  ["timestamp without time zone", timestampMatches],
-  ["timestamp with time zone", timestamptzMatches],
-  ["text", textMatches],
-  ["boolean", booleanMatches],
-]);
-
-const isoUtc = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z$/;
+const leadingDay = /^(\d{4})-(\d{2})-(\d{2})(?![\d])/;
+/** A real proleptic Gregorian day; `setUTCFullYear` keeps years below 100 as written. */
 const validDay = (y: string, m: string, d: string): boolean => {
-  const day = new Date(Date.UTC(Number(y), Number(m) - 1, Number(d)));
+  const day = new Date(0);
+  day.setUTCFullYear(Number(y), Number(m) - 1, Number(d));
   return (
     day.getUTCFullYear() === Number(y) &&
     day.getUTCMonth() === Number(m) - 1 &&
     day.getUTCDate() === Number(d)
   );
 };
+/** Refuses a measured calendar text naming a day that does not exist, before any parser can
+ * normalize it (February 30 into March 2). */
+const validCalendar =
+  (check: ReferenceValueCheck): ReferenceValueCheck =>
+  (actual, reference, limit) => {
+    if (typeof actual === "string") {
+      const day = leadingDay.exec(actual);
+      if (day !== null && !validDay(day[1] ?? "", day[2] ?? "", day[3] ?? "")) return false;
+    }
+    return check(actual, reference, limit);
+  };
+
+const sqliteValueChecks = new Map<string, ReferenceValueCheck>([
+  ["integer", integerMatches],
+  ["numeric", sqliteNumericMatches],
+  ["double precision", floatMatches],
+  ["date", validCalendar(dateMatches)],
+  ["timestamp without time zone", validCalendar(timestampMatches)],
+  ["timestamp with time zone", validCalendar(timestamptzMatches)],
+  ["text", textMatches],
+  ["boolean", booleanMatches],
+]);
+
+const isoUtc = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z$/;
 /** SQLite stores what the lane loaded: ISO-8601 UTC text for instants and 0/1 for booleans.
  * Instants keep their calendar fields and fraction; anything malformed passes through
  * unchanged, so the column's value law refuses it. */
