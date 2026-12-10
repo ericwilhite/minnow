@@ -61,6 +61,8 @@ export class JoinTable {
   /** Rows inserted (rows with a null `=` key are not). */
   inserted = 0;
   unique = true;
+  /** Direct table stores key multiplicity counts (inner joins with zero gathered build columns). */
+  multiplicity = false;
   /** next[row] = the next row with the same key, + 1 (0 = end). */
   next: Int32Array | null = null;
   retainedBytes = 0;
@@ -76,6 +78,7 @@ export class JoinTable {
   #stride = 1;
   // Direct addressing.
   #heads = new Int32Array(0);
+  #bits: Uint32Array | null = null;
   #min = 0;
   #range = 0;
   // Bytes family: encoded keys per store chunk (enc), or the raw key column (raw).
@@ -137,7 +140,11 @@ export class JoinTable {
     level: number,
     charge: ByteCharge,
     scratch: KeyScratch,
-    options: { readonly direct?: boolean } = {},
+    options: {
+      readonly direct?: boolean;
+      readonly existenceOnly?: boolean;
+      readonly countOnly?: boolean;
+    } = {},
   ): JoinTable | null {
     return runToEnd(
       JoinTable.buildJob(
@@ -165,13 +172,26 @@ export class JoinTable {
     charge: ByteCharge,
     scratch: KeyScratch,
     slice: Slice,
-    options: { readonly direct?: boolean } = {},
+    options: {
+      readonly direct?: boolean;
+      readonly existenceOnly?: boolean;
+      readonly countOnly?: boolean;
+    } = {},
     /** The key-byte budget (tests pass one to read the work per step). */
     work: KeyWork = new KeyWork(),
   ): SlicedJob<JoinTable | null> {
     const rows = store.rows;
     if (options.direct !== false && layout.directable && level === 0) {
-      const direct = yield* JoinTable.#tryDirect(store, keyColumns, layout, charge, scratch, slice);
+      const direct = yield* JoinTable.#tryDirect(
+        store,
+        keyColumns,
+        layout,
+        charge,
+        scratch,
+        slice,
+        options.existenceOnly === true,
+        options.countOnly === true,
+      );
       if (direct !== undefined) return direct;
     }
     const kind = layout.family === "words" ? "words" : "bytes";
@@ -205,10 +225,19 @@ export class JoinTable {
     charge: ByteCharge,
     scratch: KeyScratch,
     slice: Slice,
+    existenceOnly: boolean,
+    countOnly: boolean,
   ): SlicedJob<JoinTable | null | undefined> {
     const rows = store.rows;
     const wide = layout.parts[0] === "w2i";
     const floating = layout.parts[0] === "w2f";
+    const useBits = existenceOnly && !floating;
+    const useCounts = !useBits && countOnly && !floating;
+    const limit = floating
+      ? Math.min(DIRECT_LIMIT, Math.max(1024, 4 * rows))
+      : useBits
+        ? Math.min(DIRECT_LIMIT, Math.max(65_536, 64 * rows))
+        : Math.min(DIRECT_LIMIT, Math.max(16_384, 12 * rows));
     let min = Infinity;
     let max = -Infinity;
     // Certify the complete float build; do not use the integer scratch scan for floats.
@@ -230,8 +259,7 @@ export class JoinTable {
           if (value > max) max = value;
         }
         // The span can only grow. Do not certify more chunks of an already sparse float build.
-        if (floating && max - min + 1 > Math.min(DIRECT_LIMIT, Math.max(1024, 4 * rows)))
-          return undefined;
+        if (floating && max - min + 1 > limit) return undefined;
         if (slice.due()) yield;
       }
     else
@@ -256,28 +284,27 @@ export class JoinTable {
       }
     if (min === Infinity) min = max = 0;
     const range = max - min + 1;
-    if (!(range <= Math.max(1024, 4 * rows) && range <= DIRECT_LIMIT)) return undefined;
+    if (!(range <= limit)) return undefined;
     if (
       wide &&
       !(Math.abs(min) <= Number.MAX_SAFE_INTEGER && Math.abs(max) <= Number.MAX_SAFE_INTEGER)
     )
       return undefined;
-    const table = new JoinTable(
-      "direct",
-      store,
-      keyColumns,
-      layout,
-      0,
-      charge,
-      floating ? 0 : scratch.capacity,
-    );
-    if (!table.#allocate(range * 4)) return floating ? undefined : null;
-    table.#heads = new Int32Array(range);
+    const table = new JoinTable("direct", store, keyColumns, layout, 0, charge, 0);
+    if (useBits) {
+      const words = (range + 31) >>> 5;
+      if (!table.#allocate(words * 4)) return undefined;
+      table.#bits = new Uint32Array(words);
+    } else {
+      if (!table.#allocate(range * 4)) return undefined;
+      table.#heads = new Int32Array(range);
+      table.multiplicity = useCounts;
+    }
     table.#min = min;
     table.#range = range;
     if (!(yield* table.#insertAll(scratch, slice))) {
       table.close();
-      return floating ? undefined : null;
+      return undefined;
     }
     return table;
   }
@@ -289,31 +316,73 @@ export class JoinTable {
   ): SlicedJob<boolean> {
     const store = this.#store;
     const column = this.#keyColumns[0] ?? 0;
+    let startChunk = 0;
     if (this.kind === "direct" && store.tier(column) === 0 && !store.hasNulls(column)) {
+      const bits = this.#bits;
       const heads = this.#heads;
       const min = this.#min;
       const floating = this.#layout.parts[0] === "w2f";
-      for (let k = 0; k < store.chunkCount; k++) {
-        const vector = store.chunk(column, k);
-        const values = directValues(vector, floating);
-        if (values === null) break;
-        const base = k * store.chunkRows;
-        for (let i = 0; i < vector.length; i++) {
-          const index = (values[i] ?? 0) - min;
-          const head = heads[index] ?? 0;
-          if (head !== 0 && !this.#linkDuplicate(base + i, head)) return false;
-          heads[index] = base + i + 1;
+      if (bits !== null) {
+        for (let k = 0; k < store.chunkCount; k++) {
+          const vector = store.chunk(column, k);
+          const values = directValues(vector, floating);
+          if (values === null) break;
+          for (let i = 0; i < vector.length; i++) {
+            const index = (values[i] ?? 0) - min;
+            bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
+          }
+          this.inserted += vector.length;
+          startChunk = k + 1;
+          if (k === store.chunkCount - 1) return true;
+          if (slice.due()) yield;
         }
-        this.inserted += vector.length;
-        if (k === store.chunkCount - 1) return true;
-        if (slice.due()) yield;
+        if (store.chunkCount === 0) return true;
+      } else if (this.multiplicity) {
+        let dup = false;
+        for (let k = 0; k < store.chunkCount; k++) {
+          const vector = store.chunk(column, k);
+          const values = directValues(vector, floating);
+          if (values === null) break;
+          for (let i = 0; i < vector.length; i++) {
+            const index = (values[i] ?? 0) - min;
+            const prev = heads[index] ?? 0;
+            if (prev !== 0) dup = true;
+            heads[index] = prev + 1;
+          }
+          this.inserted += vector.length;
+          startChunk = k + 1;
+          if (k === store.chunkCount - 1) {
+            if (dup) this.unique = false;
+            return true;
+          }
+          if (slice.due()) yield;
+        }
+        if (dup) this.unique = false;
+        if (store.chunkCount === 0) return true;
+      } else {
+        for (let k = 0; k < store.chunkCount; k++) {
+          const vector = store.chunk(column, k);
+          const values = directValues(vector, floating);
+          if (values === null) break;
+          const base = k * store.chunkRows;
+          for (let i = 0; i < vector.length; i++) {
+            const index = (values[i] ?? 0) - min;
+            const head = heads[index] ?? 0;
+            if (head !== 0 && !this.#linkDuplicate(base + i, head)) return false;
+            heads[index] = base + i + 1;
+          }
+          this.inserted += vector.length;
+          startChunk = k + 1;
+          if (k === store.chunkCount - 1) return true;
+          if (slice.due()) yield;
+        }
+        if (store.chunkCount === 0) return true;
       }
-      if (store.chunkCount === 0) return true;
     }
     // Steps of at most KEY_STEP_BYTES of key work: each row's key is hashed (or encoded) once,
     // and an insert may compare it once with an equal key, so a step is half the budget in key
     // bytes (review B7-p2c-1 #3).
-    for (let k = 0; k < store.chunkCount; k++) {
+    for (let k = startChunk; k < store.chunkCount; k++) {
       const count = store.chunk(0, k).length;
       const keys = chunkKeys(store, this.#keyColumns, k);
       const bytesKeys = this.#layout.family !== "words";
@@ -415,14 +484,44 @@ export class JoinTable {
     const nulls = scratch.nulls;
     const words = scratch.words;
     if (this.kind === "direct") {
+      const bits = this.#bits;
       const heads = this.#heads;
       const wide = this.#layout.parts[0] === "w2i";
+      const min = this.#min;
+      if (bits !== null) {
+        for (let i = 0; i < count; i++) {
+          if (((nulls[i] ?? 0) & strict) !== 0) continue;
+          const value = wide
+            ? (words[i * 2 + 1] ?? 0) * 4_294_967_296 + ((words[i * 2] ?? 0) >>> 0)
+            : (words[i] ?? 0);
+          const index = value - min;
+          bits[index >>> 5] = (bits[index >>> 5] ?? 0) | (1 << (index & 31));
+          this.inserted++;
+        }
+        return true;
+      }
+      if (this.multiplicity) {
+        let dup = false;
+        for (let i = 0; i < count; i++) {
+          if (((nulls[i] ?? 0) & strict) !== 0) continue;
+          const value = wide
+            ? (words[i * 2 + 1] ?? 0) * 4_294_967_296 + ((words[i * 2] ?? 0) >>> 0)
+            : (words[i] ?? 0);
+          const index = value - min;
+          const prev = heads[index] ?? 0;
+          if (prev !== 0) dup = true;
+          heads[index] = prev + 1;
+          this.inserted++;
+        }
+        if (dup) this.unique = false;
+        return true;
+      }
       for (let i = 0; i < count; i++) {
         if (((nulls[i] ?? 0) & strict) !== 0) continue;
         const value = wide
           ? (words[i * 2 + 1] ?? 0) * 4_294_967_296 + ((words[i * 2] ?? 0) >>> 0)
           : (words[i] ?? 0);
-        const index = value - this.#min;
+        const index = value - min;
         const row = base + i;
         const head = heads[index] ?? 0;
         if (head !== 0 && !this.#linkDuplicate(row, head)) return false;
@@ -886,45 +985,102 @@ export class JoinTable {
    * `rows[0 … count)` read straight from the vector (no canonical words). Returns the match
    * count, or −1 when this shape does not apply (the caller extracts keys and calls `lookup`).
    */
-  lookupVector(vector: Vector, rows: Uint16Array, count: number, heads: Int32Array): number {
+  lookupVector(
+    vector: Vector,
+    rows: Uint16Array | null,
+    count: number,
+    heads: Int32Array,
+    countMatches = true,
+  ): number {
     if (this.kind !== "direct") return -1;
     const floating = this.#layout.parts[0] === "w2f";
     const values = directValues(vector, floating);
     if (values === null) return -1;
-    const table = this.#heads;
     const min = this.#min;
     const range = this.#range;
     const validity = vector.form === "flat" ? vector.validity : null;
-    let matched = 0;
-    if (floating) {
-      for (let k = 0; k < count; k++) {
-        const row = rows[k] ?? 0;
-        const index = floatIndex(values[row] ?? NaN, min);
-        let head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
-        if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) head = 0;
-        heads[k] = head;
-        if (head !== 0) matched++;
+    const bits = this.#bits;
+    if (bits !== null) {
+      if (floating) {
+        return lookupDirectFloatBits(
+          values as Float64Array,
+          validity,
+          rows,
+          count,
+          min,
+          range,
+          bits,
+          heads,
+        );
       }
-    } else if (values instanceof Int32Array) {
-      for (let k = 0; k < count; k++) {
-        const row = rows[k] ?? 0;
-        const index = (values[row] ?? 0) - min;
-        let head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
-        if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) head = 0;
-        heads[k] = head;
-        if (head !== 0) matched++;
+      if (values instanceof Int32Array) {
+        return lookupDirectI32Bits(
+          values,
+          validity,
+          rows,
+          count,
+          min,
+          range,
+          bits,
+          heads,
+          countMatches,
+        );
       }
-    } else {
-      for (let k = 0; k < count; k++) {
-        const row = rows[k] ?? 0;
-        const index = (values[row] ?? 0) - min;
-        let head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
-        if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) head = 0;
-        heads[k] = head;
-        if (head !== 0) matched++;
+      if (values instanceof Float64Array) {
+        return lookupDirectF64Bits(
+          values,
+          validity,
+          rows,
+          count,
+          min,
+          range,
+          bits,
+          heads,
+          countMatches,
+        );
       }
+      return lookupDirectU8Bits(values, validity, rows, count, min, range, bits, heads);
     }
-    return matched;
+    const table = this.#heads;
+    if (floating) {
+      return lookupDirectFloatHeads(
+        values as Float64Array,
+        validity,
+        rows,
+        count,
+        min,
+        range,
+        table,
+        heads,
+      );
+    }
+    if (values instanceof Int32Array) {
+      return lookupDirectI32Heads(
+        values,
+        validity,
+        rows,
+        count,
+        min,
+        range,
+        table,
+        heads,
+        countMatches,
+      );
+    }
+    if (values instanceof Float64Array) {
+      return lookupDirectF64Heads(
+        values,
+        validity,
+        rows,
+        count,
+        min,
+        range,
+        table,
+        heads,
+        countMatches,
+      );
+    }
+    return lookupDirectU8Heads(values, validity, rows, count, min, range, table, heads);
   }
 
   /** Whether `lookup` reads the scratch's hashes (a direct table does not). */
@@ -938,9 +1094,46 @@ export class JoinTable {
     const words = scratch.words;
     let matched = 0;
     if (this.kind === "direct") {
+      const bits = this.#bits;
       const table = this.#heads;
       const min = this.#min;
       const range = this.#range;
+      if (bits !== null) {
+        if (this.#layout.parts[0] === "w2f") {
+          const values = new Float64Array(words.buffer, words.byteOffset, count);
+          for (let k = 0; k < count; k++) {
+            const index = floatIndex(values[k] ?? NaN, min);
+            const head =
+              ((nulls[k] ?? 0) & strict) === 0 && index >= 0 && index < range
+                ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1
+                : 0;
+            heads[k] = head;
+            if (head !== 0) matched++;
+          }
+        } else if (this.#layout.parts[0] === "w1") {
+          for (let k = 0; k < count; k++) {
+            const index = (words[k] ?? 0) - min;
+            const head =
+              ((nulls[k] ?? 0) & strict) === 0 && index >= 0 && index < range
+                ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1
+                : 0;
+            heads[k] = head;
+            if (head !== 0) matched++;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const index =
+              (words[k * 2 + 1] ?? 0) * 4_294_967_296 + ((words[k * 2] ?? 0) >>> 0) - min;
+            const head =
+              ((nulls[k] ?? 0) & strict) === 0 && index >= 0 && index < range
+                ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1
+                : 0;
+            heads[k] = head;
+            if (head !== 0) matched++;
+          }
+        }
+        return matched;
+      }
       if (this.#layout.parts[0] === "w2f") {
         // Strict single-column double keys are two native f64 words, with no null-mask word.
         const values = new Float64Array(words.buffer, words.byteOffset, count);
@@ -1631,6 +1824,7 @@ export class JoinTable {
     this.retainedBytes = 0;
     this.#slots = new Int32Array(0);
     this.#heads = new Int32Array(0);
+    this.#bits = null;
     this.#encoded = [];
     this.#rawOffsets = [];
     this.#rawBytes = [];
@@ -1639,6 +1833,378 @@ export class JoinTable {
     this.#viewsDisabled = false;
     this.next = null;
   }
+}
+
+function lookupDirectI32Heads(
+  values: Int32Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  heads: Int32Array,
+  countMatches: boolean,
+): number {
+  if (!countMatches && validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        heads[k] = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        heads[k] = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+      }
+    }
+    return 0;
+  }
+  let matched = 0;
+  if (validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        const head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+        heads[k] = head;
+        if (head !== 0) matched++;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        const head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+        heads[k] = head;
+        if (head !== 0) matched++;
+      }
+    }
+  } else if (rows === null) {
+    for (let k = 0; k < count; k++) {
+      let head = 0;
+      if (((validity[k >>> 5] ?? 0) & (1 << (k & 31))) !== 0) {
+        const index = (values[k] ?? 0) - min;
+        if (index >= 0 && index < range) head = table[index] ?? 0;
+      }
+      heads[k] = head;
+      if (head !== 0) matched++;
+    }
+  } else {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      let head = 0;
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+        const index = (values[row] ?? 0) - min;
+        if (index >= 0 && index < range) head = table[index] ?? 0;
+      }
+      heads[k] = head;
+      if (head !== 0) matched++;
+    }
+  }
+  return matched;
+}
+
+function lookupDirectF64Heads(
+  values: Float64Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  heads: Int32Array,
+  countMatches: boolean,
+): number {
+  if (!countMatches && validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        heads[k] = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        heads[k] = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+      }
+    }
+    return 0;
+  }
+  let matched = 0;
+  if (validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        const head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+        heads[k] = head;
+        if (head !== 0) matched++;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        const head = index >= 0 && index < range ? (table[index] ?? 0) : 0;
+        heads[k] = head;
+        if (head !== 0) matched++;
+      }
+    }
+  } else if (rows === null) {
+    for (let k = 0; k < count; k++) {
+      let head = 0;
+      if (((validity[k >>> 5] ?? 0) & (1 << (k & 31))) !== 0) {
+        const index = (values[k] ?? 0) - min;
+        if (index >= 0 && index < range) head = table[index] ?? 0;
+      }
+      heads[k] = head;
+      if (head !== 0) matched++;
+    }
+  } else {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      let head = 0;
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+        const index = (values[row] ?? 0) - min;
+        if (index >= 0 && index < range) head = table[index] ?? 0;
+      }
+      heads[k] = head;
+      if (head !== 0) matched++;
+    }
+  }
+  return matched;
+}
+
+function lookupDirectU8Heads(
+  values: Uint8Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  heads: Int32Array,
+): number {
+  let matched = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let head = 0;
+    if (validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+      const index = (values[row] ?? 0) - min;
+      if (index >= 0 && index < range) head = table[index] ?? 0;
+    }
+    heads[k] = head;
+    if (head !== 0) matched++;
+  }
+  return matched;
+}
+
+function lookupDirectFloatHeads(
+  values: Float64Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  table: Int32Array,
+  heads: Int32Array,
+): number {
+  let matched = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let head = 0;
+    if (validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+      const index = floatIndex(values[row] ?? NaN, min);
+      if (index >= 0 && index < range) head = table[index] ?? 0;
+    }
+    heads[k] = head;
+    if (head !== 0) matched++;
+  }
+  return matched;
+}
+
+function lookupDirectI32Bits(
+  values: Int32Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  bits: Uint32Array,
+  heads: Int32Array,
+  countMatches: boolean,
+): number {
+  if (!countMatches && validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        heads[k] =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        heads[k] =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+      }
+    }
+    return 0;
+  }
+  let matched = 0;
+  if (validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        const head =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+        heads[k] = head;
+        matched += head;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        const head =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+        heads[k] = head;
+        matched += head;
+      }
+    }
+  } else if (rows === null) {
+    for (let k = 0; k < count; k++) {
+      let head = 0;
+      if (((validity[k >>> 5] ?? 0) & (1 << (k & 31))) !== 0) {
+        const index = (values[k] ?? 0) - min;
+        if (index >= 0 && index < range) head = ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1;
+      }
+      heads[k] = head;
+      matched += head;
+    }
+  } else {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      let head = 0;
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+        const index = (values[row] ?? 0) - min;
+        if (index >= 0 && index < range) head = ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1;
+      }
+      heads[k] = head;
+      matched += head;
+    }
+  }
+  return matched;
+}
+
+function lookupDirectF64Bits(
+  values: Float64Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  bits: Uint32Array,
+  heads: Int32Array,
+  countMatches: boolean,
+): number {
+  if (!countMatches && validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        heads[k] =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        heads[k] =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+      }
+    }
+    return 0;
+  }
+  let matched = 0;
+  if (validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const index = (values[k] ?? 0) - min;
+        const head =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+        heads[k] = head;
+        matched += head;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const index = (values[rows[k] ?? 0] ?? 0) - min;
+        const head =
+          index >= 0 && index < range ? ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1 : 0;
+        heads[k] = head;
+        matched += head;
+      }
+    }
+  } else if (rows === null) {
+    for (let k = 0; k < count; k++) {
+      let head = 0;
+      if (((validity[k >>> 5] ?? 0) & (1 << (k & 31))) !== 0) {
+        const index = (values[k] ?? 0) - min;
+        if (index >= 0 && index < range) head = ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1;
+      }
+      heads[k] = head;
+      matched += head;
+    }
+  } else {
+    for (let k = 0; k < count; k++) {
+      const row = rows[k] ?? 0;
+      let head = 0;
+      if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+        const index = (values[row] ?? 0) - min;
+        if (index >= 0 && index < range) head = ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1;
+      }
+      heads[k] = head;
+      matched += head;
+    }
+  }
+  return matched;
+}
+
+function lookupDirectU8Bits(
+  values: Uint8Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  bits: Uint32Array,
+  heads: Int32Array,
+): number {
+  let matched = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let head = 0;
+    if (validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+      const index = (values[row] ?? 0) - min;
+      if (index >= 0 && index < range) head = ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1;
+    }
+    heads[k] = head;
+    matched += head;
+  }
+  return matched;
+}
+
+function lookupDirectFloatBits(
+  values: Float64Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  min: number,
+  range: number,
+  bits: Uint32Array,
+  heads: Int32Array,
+): number {
+  let matched = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let head = 0;
+    if (validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+      const index = floatIndex(values[row] ?? NaN, min);
+      if (index >= 0 && index < range) head = ((bits[index >>> 5] ?? 0) >>> (index & 31)) & 1;
+    }
+    heads[k] = head;
+    matched += head;
+  }
+  return matched;
 }
 
 /** Check before subtracting: a fractional probe (e.g. −2⁻⁵⁴ with min = −2) can round to a slot. */
