@@ -542,10 +542,17 @@ merge without producing locators and returns the number skipped. A primary-index
 witness (stored entry count equals stored live-row count) proves that its runs contain distinct
 puts only; staged own-put runs have the same property. Full snapshot visibility, both range
 bounds, and strict separation from competing heads are also required before counts can replace
-the visibility merge. Such whole runs are skipped without reads. For a non-null single int32
-primary key, verified directory lengths give exact page counts (the current block format is
-2 + 15*n bytes), so partial-run skips read only their landing block. Other certified runs drain
-one block at a time; other inputs use ordinary version resolution. No stored-format change is
+the visibility merge. Such whole runs are skipped without reads. In an inline-key run
+(encoding 1) whose primary-key columns are all non-null and fixed-width (bool, int32, date,
+int64, time, timestamp, float, uuid, interval), every entry has one size `e` (u16 offset,
+key-length varint, key, row id, flag), so verified directory lengths give exact page counts
+(`2 + e*n` bytes per block). A skip reads only its landing block, including a later skip that leaves a partly
+consumed block. Keys wide enough for overflow encoding (2) are resolved entry by entry. A run
+bounded by staged visibility (a savepoint rollback leaves stored puts past the visible prefix)
+counts entry by entry instead. A unique index on a current-write-prefix view
+(`Statement.readOwn()`, the check view) never skips by counts: its statement's puts are not
+yet checked for uniqueness, and only the ordinary merge raises on a duplicate key. Other
+certified runs drain one block at a time; other inputs use ordinary version resolution. No stored-format change is
 needed. The admitted executor PK-order OFFSET route calls `skip` and fetches payloads only
 for surviving locators. Memtable order is maintained by writes: an ordered
 append prefix is implicit entry ids, and out-of-order entries use charged leaves; the first read does not collect keys or build a permutation. Run cursors read fences and

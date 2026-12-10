@@ -10,7 +10,7 @@ import { taskClock, yieldTask } from "../exec/pipeline.js";
 import { retryGuard } from "../memory/retry-guard.js";
 import type { RunRef } from "../format/manifest.js";
 import { HolderChainInvariantError, type Grant } from "../memory/governor.js";
-import { MAX_LSN } from "../access/snapshot.js";
+import { MAX_LSN, MAX_STATEMENTS, PENDING_BASE } from "../access/snapshot.js";
 import { MinimumBudget } from "../memory/working-set.js";
 import type { PlannedRange } from "./range-plan.js";
 import type { ByteBudget } from "../access/space.js";
@@ -29,9 +29,23 @@ import {
   type RetainedDeltaInput,
 } from "./range-input.js";
 import type { ViewIndex } from "./view.js";
+import type { PhysicalKind } from "../types.js";
 
 const EMPTY = new Uint8Array(0);
 const CLOSED = new Error("Index cursor closed");
+/** Equality-key payload bytes of the fixed-width kinds; every other kind varies per value. */
+const FIXED_PAYLOAD: Partial<Record<PhysicalKind, number>> = {
+  bool: 1,
+  int32: 4,
+  date: 4,
+  int64: 8,
+  time: 8,
+  timestamp: 8,
+  float64: 8,
+  float32: 8,
+  uuid: 16,
+  interval: 16,
+};
 export class StreamingRangeCursor implements IndexCursor {
   readonly #abort = ownedController();
   readonly #unwatch: () => void;
@@ -350,8 +364,30 @@ export class StreamingRangeCursor implements IndexCursor {
     }
     return true;
   }
+  #entryBytes = -1;
+  /** Bytes per run entry when every key has one width, else 0. A non-null equality component
+   * is a 0x01 header plus a fixed payload (keys/key-encoding.ts). An entry is a u16 offset,
+   * the varint key length, the key, six row-id bytes and one flag, so a verified directory's
+   * block length is 2 + entryBytes * n, including the u16 count.
+   */
+  #fixedEntryBytes(): number {
+    if (this.#entryBytes >= 0) return this.#entryBytes;
+    let key = 0;
+    for (const id of this.index.def.columnIds) {
+      const column = this.index.table.def.columns.find((c) => c.id === id);
+      const payload = column === undefined || column.nullable ? 0 : FIXED_PAYLOAD[column.type.kind];
+      if (payload === undefined || payload === 0) return (this.#entryBytes = 0);
+      key += 1 + payload;
+    }
+    return (this.#entryBytes = key === 0 ? 0 : 2 + (key < 128 ? 1 : 2) + key + 7);
+  }
   /** Skip-only work is outside next's hot visibility loop. -1 means ordinary resolution. */
   *#skipAhead(limit: number): Generator<Promise<unknown>, number, unknown> {
+    // A current-write-prefix view (Statement.readOwn, checks) sees the statement's own puts
+    // before Statement.end checks uniqueness, so a staged run may hold a duplicate key. Only
+    // the ordinary merge reports it; counts would step over it.
+    if (this.index.def.unique && this.index.table.snapshot.bound >= PENDING_BASE + MAX_STATEMENTS)
+      return -1;
     const head = need(this.#heap[0]);
     if (!(head instanceof RunRangeInput) || !head.pure || !this.#disjoint(head)) return -1;
     if (head.pending) {
@@ -362,20 +398,13 @@ export class StreamingRangeCursor implements IndexCursor {
         head.close();
         return head.ref.entryCount;
       }
-      // Non-null int32 equality keys are five bytes (keys/key-encoding.ts). Each entry has
-      // a u16 offset, one key-length byte, five key bytes, six row-id bytes and one flag.
-      // A verified directory's block length is therefore 2 + 15*n, including the u16 count.
-      const columns = this.index.def.columnIds;
-      const column =
-        columns.length === 1
-          ? this.index.table.def.columns.find((c) => c.id === columns[0])
-          : undefined;
-      if (column?.type.kind !== "int32" || column.nullable) return -1;
+      const entryBytes = this.#fixedEntryBytes();
+      if (entryBytes === 0) return -1;
       this.#pop();
       const opened = head.open();
       if (opened instanceof Promise) yield opened;
       if (this.#stopped()) return 0;
-      let skipped = head.skipPages(limit, 15);
+      let skipped = head.skipPages(limit, entryBytes);
       if (skipped instanceof Promise) skipped = (yield skipped) as number;
       if (this.#stopped()) return skipped;
       this.#previousLength = -1;
@@ -386,7 +415,7 @@ export class StreamingRangeCursor implements IndexCursor {
       if (ready) this.#push(head);
       return skipped;
     }
-    const skipped = head.skipBlock(limit);
+    let skipped = head.skipBlock(limit);
     if (skipped > 0) {
       const key = head.bytes(),
         start = head.keyStart(),
@@ -397,6 +426,16 @@ export class StreamingRangeCursor implements IndexCursor {
       this.#previousRow = head.rowId;
     }
     this.#pop();
+    // skipBlock stopped short only at the end of its block. Later whole blocks of an unbounded
+    // pure run count by their directory lengths, as an initial seek does.
+    const entryBytes = skipped < limit && head.limit === Infinity ? this.#fixedEntryBytes() : 0;
+    if (entryBytes > 0) {
+      let more = head.skipPages(limit - skipped, entryBytes);
+      if (more instanceof Promise) more = (yield more) as number;
+      if (this.#stopped()) return skipped + more;
+      if (more > 0) this.#previousLength = -1;
+      skipped += more;
+    }
     let ready = head.advance();
     if (ready instanceof Promise) ready = (yield ready) as boolean;
     if (!this.#stopped() && ready) this.#push(head);
