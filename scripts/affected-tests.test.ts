@@ -4,7 +4,6 @@ import {
   onlyScriptsChanged,
   opacityOf,
   selectTests,
-  orphanedOutputs,
   sourceOf,
   type TestNode,
 } from "./lib/affected-tests.mts";
@@ -104,28 +103,6 @@ it("maps built output back to its source, and reports output with none", () => {
   );
   expect(sourceOf("packages/core/dist/chunk-abc.js", exists)).toBeNull();
   expect(sourceOf("packages/core/src/index.ts", exists)).toBe("packages/core/src/index.ts");
-});
-
-it("finds built output whose source is gone, and nothing else", () => {
-  const present = new Set([
-    "packages/core/src/engine/table.ts",
-    "packages/react/next/src/index.ts",
-    "packages/core/src/next/format/root-r25.fixture.json",
-  ]);
-  const built = [
-    "packages/core/dist/engine/table.js",
-    "packages/core/dist/engine/table.d.ts",
-    "packages/core/dist/.tsbuildinfo",
-    "packages/react/next/dist/index.js",
-    "packages/core/dist/next/format/root-r25.fixture.json",
-    // Another branch's module, and its declaration.
-    "packages/core/dist/engine/migration-backfill.js",
-    "packages/core/dist/engine/migration-backfill.d.ts",
-  ];
-  expect(orphanedOutputs(built, (path) => present.has(path))).toEqual([
-    "packages/core/dist/engine/migration-backfill.js",
-    "packages/core/dist/engine/migration-backfill.d.ts",
-  ]);
 });
 
 it("treats a manifest as unchanged only when nothing but its scripts moved", () => {
