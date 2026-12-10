@@ -58,7 +58,8 @@ Facts about this repository that are easy to get wrong:
   via `core.hooksPath`) runs `npm run check` — including a full build — so a push takes minutes.
   It checks the **working tree**, not the pushed commits: with several sessions sharing this
   tree, a red gate may come from another session's in-flight edits, not yours. Escape hatch:
-  `git push --no-verify`, only when you know why the gate is red.
+  `git push --no-verify`, only when you know why the gate is red. To prove one change in minutes
+  first, run `npm run check:fast`: static checks plus only the unit tests the diff can affect.
 - **`scripts/` is type-checked by its own project, not `tsc -b`.** `scripts/tsconfig.json`
   (noEmit) covers `scripts/**` and the root vitest/playwright configs, and `npm run typecheck`
   runs it — plus `packages/core/browser` and `packages/core/browser-tests` — after the package
