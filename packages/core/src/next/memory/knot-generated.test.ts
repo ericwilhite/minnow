@@ -29,9 +29,9 @@
  */
 import fc from "fast-check";
 import { afterEach, expect, it } from "vitest";
-import { createReach, KNOT_REACH } from "../../testing/reach.js";
+import { createReach, KNOT_REACH, KNOT_RESPILL_REACH } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
-import { Governor, type Grant, type PinSet, type PinSpace } from "./governor.js";
+import { Governor, RESPILL_LIMIT, type Grant, type PinSet, type PinSpace } from "./governor.js";
 
 /** A pin by identity over shared regions (`identity` histories); its regions may change. */
 interface RegionPin extends PinSet {
@@ -521,6 +521,193 @@ for (const seed of seedsFor("next-knot-generated", [0x7b01, 0x7b02]))
         await run(h, reach);
       }),
       { seed, numRuns: 800 },
+    );
+    reach.assertReached();
+  }, 600_000);
+
+/*
+ * Spill answers after credit reaches the spill's grant (memory/README.md "Spill answers"). One
+ * statement waits for `demand` units beside a spillable grant it keeps (`held` units, `allocated`
+ * of them in use) and a finite blocker. The spill's callback answers now or after a turn, and
+ * does one thing with the grant's idle credit: returns it, keeps it, hands it to a finite peer,
+ * or moves it through a relay and back (recycled scratch). Then up to four units reach the grant,
+ * each freed by its operator or donated by a finite holder, while the first answer is pending or
+ * after it. Then the blocker releases.
+ *
+ * Laws (GOVERNOR-WAIT-POLICY point 5; the shadow is written from the callback's declared
+ * behaviour, not the governor's rule):
+ * - The statement ends: served, or refused with 53200. It never stays waiting.
+ * - Exact: a refusal is right only if the spill, asked once more, would still keep more than the
+ *   statement can wait beside: its allocated bytes if its callback gives idle credit away, else all
+ *   it holds. Four arrivals stay within `RESPILL_LIMIT`.
+ * - Bounded and yielding: at most 1 + `RESPILL_LIMIT` asks, each after the first in a later task.
+ */
+type Idle = "returns" | "keeps" | "hands" | "relays";
+interface Arrival {
+  readonly kind: "free" | "donate";
+  readonly pending: boolean;
+}
+
+for (const seed of seedsFor("next-knot-respill", [0x7b21, 0x7b22]))
+  it(`asks a spill again only for credit its answer did not see (${String(seed)})`, async () => {
+    const reach = createReach("knot respill", KNOT_RESPILL_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<Idle>("returns", "keeps", "hands", "relays"),
+        fc.boolean(),
+        fc.integer({ min: 4, max: 10 }),
+        fc.integer({ min: 0, max: 3 }),
+        fc.integer({ min: 1, max: 4 }),
+        fc.array(fc.record({ kind: fc.constantFrom("free", "donate"), pending: fc.boolean() }), {
+          maxLength: 4,
+        }),
+        fc.integer({ min: 0, max: 8 }),
+        async (idle, later, held, spare, blockerUnits, arrivals: Arrival[], over) => {
+          reach.beginHistory();
+          const g = new Governor(CAP);
+          const allocated = held - spare;
+          const donations = arrivals.filter((a) => a.kind === "donate").length;
+          const spill = await take(g, "spill", held * UNIT, true);
+          expect(spill.allocate(allocated * UNIT)).toBe(true);
+          const blocker = await take(g, "blocker", blockerUnits * UNIT);
+          const donor = await take(g, "donor", donations * UNIT);
+          const peer = await take(g, "peer", 0);
+          const relay = await take(g, "relay", 0);
+          let turns = 0,
+            ticking = true;
+          const tick = () => {
+            turns++;
+            if (ticking) setImmediate(tick);
+          };
+          setImmediate(tick);
+          const asks: number[] = [];
+          // Set in the callback (an object: a closure write does not widen a `let`'s type).
+          const peerGot = { credit: false };
+          let opened!: () => void;
+          const firstAnswer = new Promise<void>((resolve) => {
+            opened = resolve;
+          });
+          const pendingFirst = later || idle === "relays";
+          spill.onReclaimRequest(() => {
+            asks.push(turns);
+            // A failsafe far above the bound, so a mutant ends instead of starving the worker.
+            if (asks.length > 64) return;
+            const unused = spill.held - spill.allocated;
+            if (idle === "returns" && unused > 0) spill.release(unused);
+            if (idle === "hands" && unused > 0) {
+              expect(g.transferCredit(spill, peer, unused)).toBe(true);
+              peerGot.credit = true;
+            }
+            if (idle === "relays") {
+              if (unused > 0) expect(g.transferCredit(spill, relay, unused)).toBe(true);
+              const back = async () => {
+                if (asks.length === 1) await firstAnswer;
+                else await Promise.resolve();
+                if (relay.held > 0) expect(g.transferCredit(relay, spill, relay.held)).toBe(true);
+              };
+              return back();
+            }
+            if (asks.length === 1 && pendingFirst) return firstAnswer;
+            return undefined;
+          });
+          // It does not fit beside the spill and the blocker, and at most fits beside nothing.
+          const demand = Math.min(C, C - held - blockerUnits + 1 + over);
+          let outcome = "pending";
+          const waiting = g
+            .admitGroup({
+              label: "statement",
+              includesProgress: true,
+              grants: [{ label: "space", minimumBytes: demand * UNIT, spillable: false }],
+              holdings: () => ({ grants: [spill] }),
+            })
+            .then(
+              (grants) => {
+                for (const grant of grants) grant.close();
+                outcome = "served";
+              },
+              (error: unknown) => {
+                outcome = failure(error);
+              },
+            );
+          const arrive = (arrival: Arrival) => {
+            // Nothing more arrives once the statement has ended: the oracle reads the state it
+            // ended in.
+            if (outcome !== "pending") return;
+            if (arrival.kind === "free") {
+              if (spill.allocated < UNIT) return;
+              spill.free(UNIT);
+            } else expect(g.transferCredit(donor, spill, UNIT)).toBe(true);
+            reach.reach(
+              `a unit ${arrival.kind === "free" ? "freed" : "donated"} ${
+                arrival.pending && pendingFirst ? "while an answer was pending" : "after an answer"
+              }`,
+            );
+          };
+          // External events four loop turns apart: an ask they cause never shares a loop turn with
+          // a retry another one scheduled (a retry waits two), so asks in one turn are a spin.
+          const apart = async () => {
+            for (let i = 0; i < 4; i++) await turn();
+          };
+          const settle = async () => {
+            for (let i = 0; i < 4 * (RESPILL_LIMIT + 4) && outcome === "pending"; i++) await turn();
+          };
+          const context = () =>
+            JSON.stringify({ idle, later, held, spare, blockerUnits, arrivals, demand, asks });
+          try {
+            await turn();
+            expect(asks.length, context()).toBe(1);
+            for (const arrival of arrivals) if (arrival.pending && pendingFirst) arrive(arrival);
+            opened();
+            await settle();
+            for (const arrival of arrivals)
+              if (!(arrival.pending && pendingFirst)) {
+                arrive(arrival);
+                await apart();
+              }
+            // Every finite holder releases, each in its own task (the relay returns its unit by
+            // itself). A release is a drain call, which asks an answer given at once again.
+            for (const holder of [blocker, peer, donor]) {
+              holder.close();
+              await apart();
+            }
+            await settle();
+            expect(outcome, `${context()}: the statement ends`).not.toBe("pending");
+            // What the spill keeps if asked once more, the blocker gone (its relay returned).
+            const kept =
+              idle === "returns" || idle === "hands" ? spill.allocated : spill.held + relay.held;
+            if (outcome === "53200") {
+              expect(
+                demand * UNIT,
+                `${context()}: refused only beside what no ask returns`,
+              ).toBeGreaterThan(CAP - kept);
+              reach.reach(
+                idle === "relays"
+                  ? "recycled scratch refused within the bound"
+                  : "refused beside credit no ask returns",
+              );
+            } else {
+              expect(outcome, context()).toBe("served");
+              if (asks.length > 1) reach.reach("served after another ask");
+            }
+            if (peerGot.credit) reach.reach("idle credit handed to a finite holder");
+            expect(asks.length, context()).toBeLessThanOrEqual(1 + RESPILL_LIMIT);
+            for (let i = 1; i < asks.length; i++)
+              expect(asks[i], `${context()}: ask ${String(i + 1)} in a later task`).toBeGreaterThan(
+                asks[i - 1] ?? Infinity,
+              );
+          } finally {
+            opened();
+            ticking = false;
+            blocker.close();
+            await settle();
+            spill.close();
+            for (const grant of [donor, peer, relay]) grant.close();
+            await waiting;
+          }
+          expect(g.usedBytes).toBe(0);
+        },
+      ),
+      { seed, numRuns: 150 },
     );
     reach.assertReached();
   }, 600_000);

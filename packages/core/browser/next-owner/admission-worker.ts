@@ -13,6 +13,7 @@ const admitGroup = Governor.prototype.admitGroup;
 Governor.prototype.admitGroup = function (this: Governor, options: NativeGrantGroupOptions) {
   if (options.label === "complete grow write path metadata" && options.holdings !== undefined)
     self.postMessage({ t: "statement-metadata-admission" });
+  if (options.label === "write path memtable") self.postMessage({ t: "memtable-admission" });
   return admitGroup.call(this, options);
 };
 
@@ -23,6 +24,7 @@ installNativeOwnerWorker(
     const directory = await root.getDirectoryHandle(name, { create: true });
     return createOpfsBackend({ name, directory, locks: webLocks(navigator.locks) });
   },
-  { memoryLimitBytes: 40 << 20 },
+  // The page picks the cap (`?capMiB=`); 40 MiB by default.
+  { memoryLimitBytes: Number(new URL(self.location.href).searchParams.get("capMiB") ?? 40) << 20 },
   { locks: navigator.locks },
 );

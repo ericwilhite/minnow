@@ -19,7 +19,9 @@
  *    or minimum memory. Legacy isolated loans use the reserve and must repay without asking
  *    for another memory resource. A grant has at most one outstanding legacy loan.
  * 6. Evict unused caches before requesting spill; choose the oldest unused entry across caches.
- * 7. Cooperative spill callbacks are serialized per holder. A fresh compatibility read can
+ * 7. Cooperative spill callbacks are serialized per holder. A waiter asks a grant again only
+ *    once its last answer is stale, in a later task, at most RESPILL_LIMIT times (memory/README.md
+ *    "Spill answers"). A fresh compatibility read can
  *    wait/reclaim, with cancellation. Retained inputs must use the bounded read-step contract,
  *    rather than enter a hold-and-wait cycle through makeRoom.
  * 8. Close returns every holding, rejects queued requests, and leaves later calls inert. Abort
@@ -34,6 +36,7 @@ import { ownedOrNone } from "../signals.js";
 import { BATCH_TARGET_BYTES } from "../vector/vector.js";
 import { RETRY_GUARD_LIMIT, retryGuard } from "./retry-guard.js";
 import { MemoryAdmissionError } from "../memory-values.js";
+import { yieldTask } from "../task.js";
 
 export {
   MemoryAdmissionError,
@@ -913,6 +916,8 @@ interface LedgerContext {
   readonly open: (grant: Grant) => grant is GrantImpl;
   /** Idle credit any request may adopt (never kept). */
   readonly idle: (grant: GrantImpl) => boolean;
+  /** Whether a member counts a grant it names as kept (`Governor.#keptBy`). */
+  readonly kept: (member: Member, grant: GrantImpl) => boolean;
 }
 
 /** One member's part of the ledger: what it keeps, by identity. */
@@ -1016,14 +1021,9 @@ class KnotLedger {
   #counted(member: Member): readonly GrantImpl[] {
     const out = this.#scratch;
     out.length = 0;
-    const { open, idle } = this.ctx;
+    const { open, idle, kept } = this.ctx;
     for (const grant of member.holdings.grants) {
-      if (
-        open(grant) &&
-        !(member.unasked && grant.spillable) &&
-        !idle(grant) &&
-        !out.includes(grant)
-      )
+      if (open(grant) && kept(member, grant) && !idle(grant) && !out.includes(grant))
         out.push(grant);
     }
     const named = member.named;
@@ -1139,6 +1139,13 @@ export const SESSION_BYPASS_LIMIT = 2;
 export const WRITER_TURN_LIMIT = 2;
 
 /**
+ * Times a waiting request asks a spillable grant again once its last answer is stale
+ * (`Governor.#reaskStale`; memory/README.md "Spill answers"). Past it, the grant's answer is final
+ * for that request.
+ */
+export const RESPILL_LIMIT = 8;
+
+/**
  * The admission options under which `signal` ends only a wait (`AdmitOptions.endsWaitOnly`): to
  * spread into an admission (an import's reopen after its caller cancelled).
  */
@@ -1171,7 +1178,10 @@ interface Request {
   readonly resolve: (grant: GrantImpl) => void;
   readonly reject: (reason: unknown) => void;
   readonly detach: () => void;
-  readonly asked: Set<GrantImpl>;
+  /** The spillable grants it asked to reclaim (`SpillAsks`). */
+  readonly asked: Map<GrantImpl, SpillAsks>;
+  /** The grants its holdings named at the last knot check (`Governor.#timed`); null before. */
+  named: readonly Grant[] | null;
   readonly readRoom: number | null;
   readonly pending: Set<Promise<void>>;
   readonly includesProgress: boolean;
@@ -1198,6 +1208,18 @@ interface Request {
   passed: number;
   /** At the head of the admissions: writer turns completed while it waited (`WRITER_TURN_LIMIT`). */
   turns: number;
+}
+
+/** A waiting request's asks of one spillable grant (`Request.asked`). */
+interface SpillAsks {
+  /** Asks so far: at most 1 + `RESPILL_LIMIT`. */
+  asks: number;
+  /** `Governor.#task` at its last ask: the next ask waits for a later one. */
+  task: number;
+  /** The grant's ask (`GrantImpl.askSerial`) it last started or joined. */
+  serial: number;
+  /** `Governor.#task` of the owner's wake that set `task` to -1 (`Governor.#wake`). */
+  woke: number;
 }
 
 /** A growth observer (Governor.observeGrowth) tried to change grant or governor state. */
@@ -1252,6 +1274,18 @@ class GrantImpl implements Grant {
   closed = false;
   reclaim: ((bytes: number) => unknown) | null = null;
   reclaiming: Promise<void> | null = null;
+  /** Inside the synchronous call of its own reclaim callback. */
+  answering = false;
+  /**
+   * Counts credit that reached it (a free, a transfer, a child's return) outside its own reclaim
+   * callback's call: an answer given before does not cover it.
+   */
+  credit = 0;
+  /** Its asks so far; `askCredit` is `credit` when the latest began. */
+  askSerial = 0;
+  askCredit = 0;
+  /** Its latest completed answer: which ask, and the `credit` it covers (`Governor.#stale`). */
+  answered: { serial: number; credit: number } | null = null;
   constructor(
     readonly governor: Governor,
     readonly label: string,
@@ -1672,6 +1706,7 @@ export class Governor implements MemoryGovernor {
           continue;
         }
         const holdings = guarded.holdings;
+        request.named = holdings.grants;
         const named = this.#returnsOf(request, refuse);
         // Its `returns` threw: refused in the drain (`#returnsOf`); it left its queue.
         if (refuse && !queue.includes(request)) continue;
@@ -1762,24 +1797,9 @@ export class Governor implements MemoryGovernor {
     // one still queued does not fit now: it stays, and nothing below it is reached (#71 r4 E2:
     // judging the other jobs beside what is held now too decides nothing more).
     const unnamedJob = (job: Request) => returnsOf.get(job) === null && job.owner === undefined;
-    // What is held now, less the members' own spillable grants whose reclaim is not asked yet:
-    // that reclaim returns them (#71 r4 F1).
-    let ownSpillable = 0;
-    const spillableSeen = new Set<Grant>();
-    for (const member of live)
-      if (member.unasked)
-        for (const grant of member.holdings.grants)
-          if (
-            grant instanceof GrantImpl &&
-            grant.governor === this &&
-            !grant.closed &&
-            grant.spillable &&
-            !spillableSeen.has(grant)
-          ) {
-            spillableSeen.add(grant);
-            ownSpillable += grant.held;
-          }
-    const now = { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
+    // What is held now, less the members' own spillable grants whose reclaim is not asked yet, or
+    // whose answer may still return them (`#keptBy`; #71 r4 F1).
+    const now = this.#heldNow(live);
     // Of each grant, the most any served job returns (never the sum: two jobs naming one account
     // return it once).
     const credited = new Map<Grant, number>();
@@ -1871,7 +1891,7 @@ export class Governor implements MemoryGovernor {
       for (const grant of member.holdings.grants)
         if (
           open(grant) &&
-          !(member.unasked && grant.spillable) &&
+          this.#keptBy(member, grant) &&
           // Idle credit is not kept: the drain lets any request adopt it.
           !this.#idleCredit.has(grant)
         )
@@ -2293,7 +2313,11 @@ export class Governor implements MemoryGovernor {
           m.holdings.retainedInput?.() ?? 0,
           m.holdings.grants.length,
         );
-        for (const g of m.holdings.grants) grant(g);
+        for (const g of m.holdings.grants) {
+          grant(g);
+          // Whether it counts the grant as kept (`#keptBy`: its asks and the grant's answer).
+          out.push(g instanceof GrantImpl && this.#keptBy(m, g) ? 1 : 0);
+        }
         // What its own work names in `returns` (#71 r9).
         out.push(m.named?.length ?? 0);
         for (const g of m.named ?? []) grant(g);
@@ -2368,6 +2392,7 @@ export class Governor implements MemoryGovernor {
     open: (grant): grant is GrantImpl =>
       grant instanceof GrantImpl && grant.governor === this && !grant.closed,
     idle: (grant) => this.#idleCredit.has(grant),
+    kept: (member, grant) => this.#keptBy(member, grant),
   });
 
   /**
@@ -2533,23 +2558,26 @@ export class Governor implements MemoryGovernor {
     return rest.length < members.length ? rest : null;
   }
 
-  /** What is held now, less the members' own spillable grants whose reclaim is not asked yet. */
-  #heldNow(members: readonly Member[]): RoomState {
+  /**
+   * What is held now, less the members' own spillable grants whose reclaim is not asked yet, or
+   * whose answer may still return them (`#keptBy`).
+   */
+  #heldNow(members: Iterable<Member>): RoomState {
     let ownSpillable = 0;
     const seen = new Set<Grant>();
     for (const member of members)
-      if (member.unasked)
-        for (const grant of member.holdings.grants)
-          if (
-            grant instanceof GrantImpl &&
-            grant.governor === this &&
-            !grant.closed &&
-            grant.spillable &&
-            !seen.has(grant)
-          ) {
-            seen.add(grant);
-            ownSpillable += grant.held;
-          }
+      for (const grant of member.holdings.grants)
+        if (
+          grant instanceof GrantImpl &&
+          grant.governor === this &&
+          !grant.closed &&
+          grant.spillable &&
+          !this.#keptBy(member, grant) &&
+          !seen.has(grant)
+        ) {
+          seen.add(grant);
+          ownSpillable += grant.held;
+        }
     return { used: this.usedBytes - ownSpillable, loaned: this.#loaned, idle: 0 };
   }
 
@@ -2884,14 +2912,36 @@ export class Governor implements MemoryGovernor {
   /** Reclaim is serialized per holder; two readers must never spill the same store concurrently. */
   #ask(grant: GrantImpl, bytes: number): void | Promise<void> {
     if (grant.reclaiming !== null) return grant.reclaiming;
-    const work = grant.reclaim?.(bytes);
-    if (!(work instanceof Promise)) return;
+    const serial = ++grant.askSerial;
+    // The callback sees the grant as it is now: credit that reached it before is asked for.
+    const credit = (grant.askCredit = grant.credit);
+    const answer = () => {
+      grant.answered = { serial, credit };
+    };
+    grant.answering = true;
+    this.#answering++;
+    let work: unknown;
+    try {
+      work = grant.reclaim?.(bytes);
+    } finally {
+      grant.answering = false;
+      this.#answering--;
+    }
+    if (!(work instanceof Promise)) {
+      answer();
+      return;
+    }
+    // Every end of an answer is judged again (whoever asked: a waiter that asked before may now
+    // count what the grant still holds, or ask again).
     const pending = work.then(
       () => {
         grant.reclaiming = null;
+        answer();
+        this.#drain();
       },
       (error: unknown) => {
         grant.reclaiming = null;
+        this.#drain();
         throw error;
       },
     );
@@ -2978,10 +3028,43 @@ export class Governor implements MemoryGovernor {
     // A zero release is an owner's wake (`release(0)`, the writer's `notifyReclaimable`): its
     // reclaimers may return more now (a publication covered what they keep), so a queued
     // admission asks each of them once more. A read still asks one holder at a time.
-    if (bytes === 0)
-      for (const queue of [this.#holders, this.#session, this.#admissions])
-        for (const request of queue) if (request.readRoom === null) request.asked.clear();
+    if (bytes === 0) this.#wake();
     this.#drain();
+  }
+
+  /**
+   * An owner's wake (`release(0)`, an idle writer turn): every queued admission asks its
+   * reclaimers afresh, in a later task than its last ask of each. A read still asks one holder at
+   * a time.
+   */
+  #wake(): void {
+    let tick = false;
+    for (const queue of [this.#holders, this.#session, this.#admissions])
+      for (const request of queue) {
+        if (request.readRoom !== null) continue;
+        for (const [grant, asks] of request.asked) {
+          // A wake in a later task than the ask: the asks start afresh.
+          // A task of -1 is a same-task wake's mark: its own task is `woke` (review M8).
+          const last = asks.task === -1 ? asks.woke : asks.task;
+          if (this.#answering === 0 && last !== this.#task) {
+            request.asked.delete(grant);
+            continue;
+          }
+          // A wake its answer may have caused (inside a reclaim callback, or later in the task of
+          // the ask): that answer is stale, and the asks and their bound carry on (review M7:
+          // restarting them let an owner that wakes on every answer be asked forever).
+          asks.serial = -1;
+          if (this.#answering > 0 || this.#timed(request, grant)) tick = true;
+          // A waiter the governor does not drain for asks in the drain the owner's wake starts, as
+          // before (a drain at an arbitrary task asks the writer to reclaim between its own steps,
+          // the replay admission campaign's untyped refusal); within the bound.
+          else {
+            asks.task = -1;
+            asks.woke = this.#task;
+          }
+        }
+      }
+    if (tick) this.#armTick(true);
   }
 
   forget(grant: GrantImpl): void {
@@ -3003,6 +3086,13 @@ export class Governor implements MemoryGovernor {
   }
 
   /** Serves loans first (they may use the reserve), then admissions. Never reentrant. */
+  /** Reclaim callbacks running now (`#wake`). */
+  #answering = 0;
+  /** Advanced by a task the governor waits for (`#armTick`): a request asks a grant again only in
+   * a later task than its last ask. */
+  #task = 0;
+  #tickArmed = false;
+
   #drain(): void {
     if (this.#draining) {
       this.#again = true;
@@ -3062,7 +3152,12 @@ export class Governor implements MemoryGovernor {
         // A pass that served something goes round again first; the knot check (a few runs of the
         // safety order) runs only on a pass that served nothing (#77 review P2). A refused group
         // may have blocked the ones behind it: serve again then.
-      } while (this.#progress !== served || this.#breakKnots() || this.#releasedDuringDrain());
+      } while (
+        this.#progress !== served ||
+        this.#reaskStale() ||
+        this.#breakKnots() ||
+        this.#releasedDuringDrain()
+      );
     } finally {
       this.#draining = false;
     }
@@ -3210,6 +3305,8 @@ export class Governor implements MemoryGovernor {
     const head = this.#turnstileHead();
     if (head !== undefined) head.turns += 1;
     this.#writerIdle = idle;
+    // An idle writer's reclaim returns its rows: an owner's wake.
+    if (idle) this.#wake();
     this.#drain();
     this.#openTurnstile();
   }
@@ -3391,14 +3488,28 @@ export class Governor implements MemoryGovernor {
           if (
             !grant.spillable ||
             (grant === request.grant && request.readRoom === null) ||
+            // Asked again only once its answer is stale (`#reaskStale`).
             request.asked.has(grant)
           )
             continue;
-          if (request.readRoom !== null) request.asked.add(grant);
+          // Asked, whether it answers now or later: once that answer ends, and while it stays
+          // current, its holdings count (`#keptBy`).
+          const asks: SpillAsks = {
+            asks: 1,
+            task: this.#task,
+            serial: grant.askSerial + 1,
+            woke: -1,
+          };
+          request.asked.set(grant, asks);
+          // A later task: a timed waiter's next decision, else only the task's end (`#task`).
+          this.#armTick(this.#timed(request, grant));
           try {
+            const before = grant.askSerial;
             const work = this.#ask(grant, bytes());
+            // Joined a pending ask: its serial. A call of its own keeps the serial set above, so a
+            // wake inside that call (`#wake`: -1) is not overwritten (review M9).
+            if (grant.askSerial === before) asks.serial = before;
             if (work instanceof Promise) {
-              request.asked.add(grant);
               request.pending.add(work);
               void work.then(
                 () => {
@@ -3432,7 +3543,9 @@ export class Governor implements MemoryGovernor {
           if (
             request.readRoom !== null &&
             request.pending.size === 0 &&
-            (request.grant?.allocated ?? 0) > 0
+            (request.grant?.allocated ?? 0) > 0 &&
+            // A holder it asked may still return room: asked again, or answering someone else.
+            !this.#mayReturn(request)
           ) {
             this.#reject(queue, request, new ReadStepBoundaryError());
             continue;
@@ -3533,6 +3646,7 @@ export class Governor implements MemoryGovernor {
       | "reject"
       | "detach"
       | "asked"
+      | "named"
       | "readRoom"
       | "pending"
       | "includesProgress"
@@ -3575,7 +3689,8 @@ export class Governor implements MemoryGovernor {
         turns: 0,
         includesProgress: request.includesProgress ?? false,
         holdings: request.holdings ?? null,
-        asked: new Set(),
+        asked: new Map(),
+        named: null,
         pending: new Set(),
         readRoom,
         parts,
@@ -3944,6 +4059,7 @@ export class Governor implements MemoryGovernor {
     }
     target.settleGrowth();
     if (bytes > 0 && source !== target) {
+      this.#freshen(target);
       // Idle credit that moved changes what a head can be served from.
       if (this.#idleCredit.has(source) || this.#idleCredit.has(target)) this.#drain();
       // Bytes that moved into a grant a waiter keeps lower its bound (#71 r11 review P2).
@@ -3959,7 +4075,185 @@ export class Governor implements MemoryGovernor {
    * left waiting). Nothing queued, or no waiter's bound reads the grant: nothing to do.
    */
   creditMoved(target: Grant): void {
+    if (target instanceof GrantImpl) this.#freshen(target);
     this.#refuseDropped(target);
+  }
+
+  /**
+   * Credit reached `grant` (a free, a transfer, a child's return), outside its own reclaim
+   * callback's call: an answer given before does not cover it, so a waiter that asked it may ask
+   * again (`#reaskStale`, in a later task). Credit that moves in that call is the callback's own
+   * scratch: its answer saw it.
+   */
+  #freshen(grant: GrantImpl): void {
+    if (!grant.spillable || grant.answering || grant.closed) return;
+    grant.credit++;
+    if (this.#timedAsker(grant)) this.#armTick();
+  }
+
+  /** Whether a waiting request that asked `grant` waits for its next answer (`#timed`). */
+  #timedAsker(grant: GrantImpl): boolean {
+    for (const queue of [this.#loans, this.#reads, this.#holders, this.#session, this.#admissions])
+      for (const request of queue)
+        if (request.asked.has(grant) && this.#timed(request, grant)) return true;
+    return false;
+  }
+
+  /**
+   * Whether `request` asks `grant` again in a later task of its own (`#armTick`), rather than at
+   * the next drain something else starts: a read (it waits for that holder's room), and a
+   * statement whose holdings name the grant (the knot check counts the grant as returnable until
+   * then). Anything else (an admission keeping nothing) is asked again only at a drain a release,
+   * service or answer starts, as before: a drain at an arbitrary task would ask an owner to
+   * reclaim between the steps of its own work.
+   */
+  #timed(request: Request, grant: GrantImpl): boolean {
+    // Before the knot check read its holdings, any grant may be one; holdings that name no grant
+    // (pins only) name none for good.
+    return (
+      request.readRoom !== null ||
+      (request.holdings !== null && (request.named === null || request.named.includes(grant)))
+    );
+  }
+
+  /**
+   * Whether `grant`'s latest answer no longer covers it for a request whose last ask was `asks`:
+   * that request did not start or join it (another caller's answer, perhaps for fewer bytes),
+   * or credit reached the grant since it began. An owner whose reclaim returns more as its own
+   * state changes (an idle writer returns its rows) wakes the queue (`#wake`). No answer yet (a
+   * callback that threw): stale.
+   */
+  #stale(asks: SpillAsks, grant: GrantImpl): boolean {
+    const answer = grant.answered;
+    return answer?.serial !== asks.serial || answer.credit !== grant.credit;
+  }
+
+  /**
+   * Whether `member` counts what `grant` holds as kept (GOVERNOR-WAIT-POLICY point 5). A grant
+   * that is not spillable is kept. A spillable one is kept only once the member asked it, no ask
+   * of it is pending (whoever asked), and its latest answer still covers it, or the member has
+   * asked it `1 + RESPILL_LIMIT` times. Before that, its reclaim may still return it.
+   */
+  #keptBy(member: Member, grant: GrantImpl): boolean {
+    if (!grant.spillable) return true;
+    const request = member.request;
+    if (request === null) return !member.unasked;
+    const asks = request.asked.get(grant);
+    if (asks === undefined || grant.reclaiming !== null) return false;
+    // Not in the task of its ask: an owner's wake the answer caused (inside the callback, or in a
+    // microtask after it) may make it return more, and is seen first (the review's M3).
+    if (asks.task === this.#task) return false;
+    return asks.asks > RESPILL_LIMIT || !this.#stale(asks, grant);
+  }
+
+  /** Whether a holder `request` asked may still return room (`#keptBy`'s conditions). */
+  #mayReturn(request: Request): boolean {
+    for (const [grant, asks] of request.asked)
+      if (
+        !grant.closed &&
+        (grant.reclaiming !== null || (asks.asks <= RESPILL_LIMIT && this.#stale(asks, grant)))
+      ) {
+        if (grant.reclaiming === null) this.#armTick();
+        return true;
+      }
+    return false;
+  }
+
+  /**
+   * Advances `#task` in a later task, once however many ask for it, and then drains when any of
+   * them asked to (`drain`). Without
+   * a drain, a stale answer is asked again at the next drain something else starts (review M1:
+   * `#task` advanced only on a drain the governor scheduled, so such a request never asked again).
+   */
+  #armTick(drain = true): void {
+    if (drain) this.#tickDrains = true;
+    if (this.#tickArmed) return;
+    this.#tickArmed = true;
+    void yieldTask().then(() => {
+      const drains = this.#tickDrains;
+      this.#tickArmed = this.#tickDrains = false;
+      this.#task++;
+      if (drains) this.#drain();
+    });
+  }
+  #tickDrains = false;
+
+  /**
+   * Asks each grant whose answer is stale for a waiting request that asked it (`#stale`), once for
+   * all of them, when each last asked it in an earlier task and fewer than `1 + RESPILL_LIMIT`
+   * times; a request whose last ask was in this task waits for the next (`#armTick`). Its pending
+   * answer keeps them out of the knot check, and its failure is theirs, as in `#serve`. Whether it
+   * asked anything (the drain goes round again).
+   */
+  #reaskStale(): boolean {
+    const due = new Map<GrantImpl, Request[]>();
+    for (const queue of [this.#loans, this.#reads, this.#holders, this.#session, this.#admissions])
+      for (const request of queue)
+        for (const [grant, asks] of request.asked) {
+          if (
+            grant.closed ||
+            grant.reclaiming !== null ||
+            asks.asks > RESPILL_LIMIT ||
+            !this.#stale(asks, grant)
+          )
+            continue;
+          if (asks.task >= this.#task) {
+            this.#armTick(this.#timed(request, grant));
+            continue;
+          }
+          const requests = due.get(grant);
+          if (requests === undefined) due.set(grant, [request]);
+          else requests.push(request);
+        }
+    let asked = false;
+    for (const [grant, requests] of due) {
+      // An earlier callback in this loop may have closed it, asked it, or ended a request.
+      if (grant.closed || grant.reclaiming !== null) continue;
+      const askers: Array<{ request: Request; asks: SpillAsks }> = [];
+      let bytes = 0;
+      for (const request of requests) {
+        const asks = request.asked.get(grant);
+        if (asks === undefined || this.#queueOf(request) === null) continue;
+        asks.asks++;
+        asks.task = this.#task;
+        askers.push({ request, asks });
+        bytes = Math.max(bytes, request.bytes);
+      }
+      if (askers.length === 0) continue;
+      asked = true;
+      this.#armTick(askers.some(({ request }) => this.#timed(request, grant)));
+      const fail = (request: Request, error: unknown) => {
+        const queue = this.#queueOf(request);
+        if (queue !== null) this.#reject(queue, request, error);
+      };
+      // Not reclaiming: this ask calls the callback. Recorded before it, so a wake inside the call
+      // (`#wake`: -1) is not overwritten (review M9).
+      for (const { asks } of askers) asks.serial = grant.askSerial + 1;
+      let work: void | Promise<void>;
+      try {
+        work = this.#ask(grant, bytes);
+      } catch (error) {
+        for (const { request } of askers) fail(request, error);
+        continue;
+      }
+      if (work instanceof Promise) {
+        const pending = work;
+        for (const { request } of askers) {
+          request.pending.add(pending);
+          void pending.then(
+            () => {
+              request.pending.delete(pending);
+              this.#drain();
+            },
+            (error: unknown) => {
+              request.pending.delete(pending);
+              fail(request, error);
+            },
+          );
+        }
+      }
+    }
+    return asked;
   }
 
   /**
