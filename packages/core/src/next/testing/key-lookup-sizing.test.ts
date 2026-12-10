@@ -12,6 +12,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { LOOKUP_SIZING_LABEL } from "../exec/index-access.js";
 import { MetadataReader } from "../format/metadata-reader.js";
 import { Governor, type Grant } from "../memory/governor.js";
+import * as directory from "../page/directory.js";
 import { ViewIndex } from "../write/view.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -92,6 +93,7 @@ async function run(
     readers.set(key, (readers.get(key) ?? new Set()).add(this));
     return groupRoot.call(this, ref, budget);
   });
+  const parses = vi.spyOn(directory, "parseDirectory");
   try {
     const result = await core.execute(sql, params);
     if (result.kind !== "rows" || !("batches" in result)) throw new Error(`No rows: ${sql}`);
@@ -99,6 +101,7 @@ async function run(
     expect(canonical(oracleRows(result)).sort(byId), sql).toEqual(
       canonical(expected.rows).sort(byId),
     );
+    expect(parses.mock.calls.length, `${sql}: warm column directory parses`).toBe(0);
     return {
       roots: readers.size,
       sizedWhatItRead: [...readers.values()].every((set) => set.size >= 2),
@@ -107,6 +110,7 @@ async function run(
       )?.op,
     };
   } finally {
+    parses.mockRestore();
     roots.mockRestore();
   }
 }
