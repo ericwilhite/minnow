@@ -8041,6 +8041,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       const entries = new Int32Array(old.entryCount).fill(-1);
       const arena = old.keyArena();
       for (let at = 0; at < old.entryCount; at++) {
+        // A slice at a time, as across this method's writes: staging owns the memtable until it
+        // settles (`#stagingRuns`), and `next` is installed only once every part is written.
+        if ((at & 1023) === 1023 && taskClock.due()) await yieldTask();
         const rowId = old.rowId(at);
         if (!old.isTombstone(at) && rowId >= first && rowId < end) continue;
         const slot = old.keyOf(at);

@@ -525,11 +525,17 @@ export class KeyDelta implements OrderHost {
   pop(entry: number): void {
     if (entry !== this.entryCount - 1)
       throw new RangeError("Key delta entries are removed newest first");
-    this._ascendingEntryPrefix = Math.min(this._ascendingEntryPrefix, entry);
-    this._ordered?.remove(entry);
-    const keySlot = this._keyOf[entry] ?? 0;
-    this._head[keySlot] = this._next[entry] ?? -1;
-    this.entryCount = entry;
+    this.popFrom(entry);
+  }
+
+  /** Removes the newest entries, `from … entryCount − 1` (a statement's, undone). */
+  popFrom(from: number): void {
+    if (from < 0 || from > this.entryCount) throw new RangeError("Key delta entries out of range");
+    this._ascendingEntryPrefix = Math.min(this._ascendingEntryPrefix, from);
+    this._ordered?.removeFrom(from, this.entryCount);
+    for (let entry = this.entryCount - 1; entry >= from; entry--)
+      this._head[this._keyOf[entry] ?? 0] = this._next[entry] ?? -1;
+    this.entryCount = from;
   }
 
   restamp(entry: number, seq: number): void {

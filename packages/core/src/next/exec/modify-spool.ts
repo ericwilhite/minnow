@@ -8,7 +8,7 @@ import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PageWriter, SpillFiles } from "./spill-pages.js";
 import { RecursiveTape } from "./recursive-tape.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
-import { pushAndWait, type Operator, type Transfer } from "./pipeline.js";
+import { pushAndWait, taskClock, yieldTask, type Operator, type Transfer } from "./pipeline.js";
 
 export const modifySpoolBytes = (columns: number): number => 262144 + columns * 8192;
 /** The pool step one wide row takes in `#append`: its encoded page twice (the page and its
@@ -115,6 +115,9 @@ export class ModifySpool implements Operator {
       this.types,
       async (columns, length) => {
         await pushAndWait(sink, { columns, length, selection: null });
+        // A batch's writes (its index entries, its deletions) can take a slice or more, and a
+        // sink that is never blocked would carry every batch in one task.
+        if (taskClock.due()) await yieldTask();
         return true;
       },
       this.#readMultiplier === 1
