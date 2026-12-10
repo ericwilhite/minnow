@@ -2213,6 +2213,7 @@ export const ROW_WAIT_RECLAIM_REACH = [
   "refused typed",
   "read a written wide row back through SQL",
   "read back through SQL after a refusal",
+  "its metadata minimum waited beside its holdings",
 ] as const;
 
 /** A statement's snapshot by its kind, behind each prefix (snapshot-statement-kind-pglite). */

@@ -19,6 +19,15 @@
  *
  * The spin keeps timers from running, so a timeout cannot see it: the test counts the step's
  * admissions instead (a wait that makes progress needs a few, never hundreds).
+ *
+ * The property generates the table's rows and the second UPDATE's target too. Over three rows,
+ * the second UPDATE of every row waits for its metadata minimum beside what the statement holds
+ * (ADMIT_METADATA_MINIMUM_STALL): at 40 MiB, 1.5 MB rows, then 4 MiB, it waited forever. The
+ * writer counted that wait as work of its own, so it reported keeping nothing for the statement,
+ * the knot check assumed the writer's 14 MB would come back, and nothing ever refused it. The
+ * minimum runs that carry a statement's holdings are now the statement's (`#ownWorkIdle`).
+ * One connection and no other holder: a request not served at once is never served, so the
+ * policy's answer is 53200, and a history that fits is written.
  */
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
@@ -45,6 +54,8 @@ async function history(
   first: number,
   second: number,
   reach?: ReturnType<typeof createReach>,
+  rowCount = 2,
+  everyRow = false,
 ): Promise<void> {
   Governor.stallAfterMs = 5_000;
   const core = new StorageCore();
@@ -56,12 +67,33 @@ async function history(
   vi.spyOn(governor, "admitGroup").mockImplementation((options: NativeGrantGroupOptions) => {
     if (options.label === "write path memtable" && ++admissions > SPIN)
       return Promise.reject(new Error(`spin: ${String(admissions)} memtable admissions`));
-    return admitGroup(options);
+    const admitted = admitGroup(options);
+    // The statement's metadata minimum, carrying its holdings, not served at once: refused, or
+    // still queued a timer turn later.
+    if (options.label === "complete grow write path metadata" && options.holdings !== undefined) {
+      let later = false;
+      const timer = setTimeout(() => {
+        later = true;
+      }, 0);
+      void admitted.then(
+        () => {
+          clearTimeout(timer);
+          if (later) reach?.reach("its metadata minimum waited beside its holdings");
+        },
+        () => {
+          clearTimeout(timer);
+          reach?.reach("its metadata minimum waited beside its holdings");
+        },
+      );
+    }
+    return admitted;
   });
-  const context = `${String(capMiB)} MiB cap, ${String(first)}-byte rows, then ${String(second)}`;
+  const context = `${String(capMiB)} MiB cap, ${String(rowCount)} ${String(first)}-byte rows, then ${String(second)} to ${everyRow ? "every row" : "row 1"}`;
   try {
     await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
-    await core.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')");
+    await core.execute(
+      `INSERT INTO t VALUES ${Array.from({ length: rowCount }, (_, i) => `(${String(i + 1)}, 'x')`).join(", ")}`,
+    );
     let v1 = "x";
     const outcome = async (sql: string, value: string) => {
       const waits = core.harness.path.maintenance.rowWaits;
@@ -79,7 +111,10 @@ async function history(
       return false;
     };
     if (await outcome("UPDATE t SET v = $1", "a".repeat(first))) v1 = "a".repeat(first);
-    const lastWritten = await outcome("UPDATE t SET v = $1 WHERE id = 1", "b".repeat(second));
+    const lastWritten = await outcome(
+      everyRow ? "UPDATE t SET v = $1" : "UPDATE t SET v = $1 WHERE id = 1",
+      "b".repeat(second),
+    );
     if (lastWritten) v1 = "b".repeat(second);
     expect(admissions, `${context}: the waits make progress`).toBeLessThanOrEqual(SPIN);
     // Statement atomicity: what was written is there, and nothing of a refused statement.
@@ -125,15 +160,77 @@ for (const seed of seedsFor("next-row-wait-reclaim", [0x6201, 0x6202]))
     const reach = createReach("row wait reclaim", ROW_WAIT_RECLAIM_REACH);
     await fc.assert(
       fc.asyncProperty(
-        fc.constantFrom(32, 36, 40, 44, 48, 56),
-        fc.constantFrom(1_500_000, 2_000_000, 2_500_000),
-        fc.constantFrom(3 * MiB, 4 * MiB, 5 * MiB),
-        async (cap, first, second) => {
+        fc.oneof(
+          fc.tuple(
+            fc.constantFrom(32, 36, 40, 44, 48, 56),
+            fc.constantFrom(1_500_000, 2_000_000, 2_500_000),
+            fc.constantFrom(3 * MiB, 4 * MiB, 5 * MiB),
+            fc.constantFrom(2, 3, 4),
+            fc.boolean(),
+          ),
+          // Where a statement's metadata minimum waits beside its holdings: three rows, every
+          // one updated to about a tenth of the cap (a grid of the fix's histories met it only
+          // there, at 9–11 %; in 10 of 12 of these).
+          fc
+            .tuple(
+              fc.constantFrom(36, 40, 44),
+              fc.constantFrom(1_500_000, 2_000_000),
+              fc.constantFrom(0.09, 0.1, 0.11),
+            )
+            .map(
+              ([cap, first, share]) =>
+                [cap, first, Math.round(cap * MiB * share), 3, true] as [
+                  number,
+                  number,
+                  number,
+                  number,
+                  boolean,
+                ],
+            ),
+        ),
+        async ([cap, first, second, rowCount, everyRow]) => {
           reach.beginHistory();
-          await history(cap, first, second, reach);
+          await history(cap, first, second, reach, rowCount, everyRow);
         },
       ),
-      { seed, numRuns: 10, examples: [[40, 2_500_000, 4 * MiB]] },
+      {
+        seed,
+        // Nine generated histories after the examples, which count toward the runs, as before.
+        numRuns: 11,
+        // The history that spun, and one whose metadata minimum waited forever.
+        examples: [[[40, 2_500_000, 4 * MiB, 2, false]], [[40, 1_500_000, 4 * MiB, 3, true]]],
+      },
     );
     reach.assertReached();
   }, 600_000);
+
+// KNOT_OWN_GRANT_STALL (formerly KNOT_CACHE_HOLDINGS): the knot check discounts the statement's
+// own spillable result grant after its reclaim has already answered. Once the knot fix lands,
+// expect this history to write or refuse typed instead of checking the stall watchdog.
+it("isolates the known spillable-grant metadata stall at 28 MiB", async () => {
+  Governor.stallAfterMs = 5_000;
+  const core = new StorageCore();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(28 * MiB) });
+  await core.open();
+  try {
+    await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+    await core.execute("INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')");
+    await expect(
+      core.execute("UPDATE t SET v = $1", ["x".repeat(3_000_000)]),
+    ).rejects.toMatchObject({
+      name: "GovernorStallError",
+      code: "MINNOW_GOVERNOR_STALL",
+      waiter: { label: "complete grow write path metadata" },
+    });
+    const rows = await core.execute("SELECT id, v FROM t ORDER BY id");
+    if (!("batches" in rows)) throw new Error("Expected SELECT rows");
+    expect(oracleRows(rows)).toEqual([
+      { id: 1, v: "a" },
+      { id: 2, v: "b" },
+      { id: 3, v: "c" },
+      { id: 4, v: "d" },
+    ]);
+  } finally {
+    await core.close();
+  }
+}, 60_000);

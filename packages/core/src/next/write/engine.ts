@@ -3947,6 +3947,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   readonly #minimumRuns = new Set<Promise<void>>();
+  /**
+   * The minimum runs that wait only for a statement's own metadata growth, the one carrying its
+   * holdings (`#prepareMinimum`), or for a run that does: work of the statement's, never of the
+   * owner's (`#ownWorkIdle`). Each is in `#minimumRuns` too.
+   */
+  readonly #statementMinimums = new Set<Promise<void>>();
   #minimumState: WriteState | null = null;
   #minimumCatalog: Catalog | null = null;
   #minimumMetadata = 0;
@@ -3960,10 +3966,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     holdings?: () => WaitingHoldings,
   ): MaybePromise<void> {
     if (this.#minimumState !== this.#state || this.#minimumCatalog !== catalog) {
-      const refreshed = this.#recalculateMinimum(catalog, signal);
+      const refreshed = this.#recalculateMinimum(catalog, signal, holdings !== undefined);
       if (refreshed instanceof Promise)
         return this.#trackMinimum(
           refreshed.then(() => this.#prepareMinimum(catalog, signal, includesProgress, holdings)),
+          holdings !== undefined,
         );
     }
     const native = this.#nativeSteps.funding || this.#holder?.nativeCommands;
@@ -3999,10 +4006,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       }).finally(() => {
         listening.unsubscribe?.();
       });
+      // The flushes it waits for count as the owner's (`#flushing`).
       return this.#trackMinimum(
         (signal === undefined ? ended : waitCommandMaintenance(ended, signal)).then(() =>
           this.#prepareMinimum(catalog, signal, includesProgress, holdings),
         ),
+        holdings !== undefined,
       );
     }
     // A statement's step carries its statement's holdings: the governor refuses its growth
@@ -4010,12 +4019,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const metadata = native
       ? this.#credits.prepareNativeMinimum(headroom, signal, includesProgress)
       : this.#credits.prepareMetadata(headroom, signal, false, holdings);
-    if (metadata instanceof Promise)
+    if (metadata instanceof Promise) {
+      // Only a statement's metadata growth carries its holdings; a native step's is the owner's
+      // growth, and its step's credit is reclaimed when it ends.
+      const statement = !native && holdings !== undefined;
       return this.#trackMinimum(
         metadata.then(() => {
           if (native) this.#credits.reclaimNativeStep();
         }),
+        statement,
       );
+    }
     if (native) this.#credits.reclaimNativeStep();
     // A future background merge admits its own complete step after cold readers open.
     return undefined;
@@ -4103,7 +4117,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
     if (pins > 0) this.#chargeMetadata(-pins * pinBytes(STATE_PIN));
   }
 
-  #recalculateMinimum(catalog: Catalog, signal?: AbortSignal): MaybePromise<void> {
+  #recalculateMinimum(
+    catalog: Catalog,
+    signal?: AbortSignal,
+    /** For a statement's step (`#statementMinimums`). */
+    statement = false,
+  ): MaybePromise<void> {
     const state = this.#state;
     const readers = this.#minimumReaders;
     // Calculation may yield; reuse the state's existing pin so publication cannot release
@@ -4112,7 +4131,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const install = (minimum: WriteStepMinimum): MaybePromise<void> => {
       pin.release();
       if (state !== this.#state || readers !== this.#minimumReaders)
-        return this.#recalculateMinimum(catalog, signal);
+        return this.#recalculateMinimum(catalog, signal, statement);
       this.#minimumMetadata = minimum.metadata;
       this.#minimumState = state;
       this.#minimumCatalog = catalog;
@@ -4146,15 +4165,18 @@ export class WritePathImpl implements WritePath, EngineHooks {
           pin.release();
           throw error;
         }),
+        statement,
       );
     return install(minimum);
   }
 
-  #trackMinimum(run: Promise<void>): Promise<void> {
+  #trackMinimum(run: Promise<void>, statement = false): Promise<void> {
     this.#minimumRuns.add(run);
+    if (statement) this.#statementMinimums.add(run);
     void run
       .finally(() => {
         this.#minimumRuns.delete(run);
+        this.#statementMinimums.delete(run);
         this.#nativeProgress();
         this.#credits.notifyReclaimable();
       })
@@ -5596,7 +5618,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * The writer runs no work of its own that could free or move its credit before a statement
    * holding the turn ends: no flush, merge, commit encoding, log append, metadata step, run
    * reader load or recovery. Such work may move idle credit between the writer's accounts and
-   * release it, or retire the metadata step it prepaid.
+   * release it, or retire the metadata step it prepaid. A statement's own metadata minimum
+   * waiting beside its holdings is the statement's (`#statementMinimums`), not such work.
    *
    * Work queued behind the turn does not count: it runs only once the statement ends, so it frees
    * nothing for it (review #51). A recycle or other maintenance counts only once it holds the
@@ -5614,7 +5637,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#commitEncoding === 0 &&
       !this.#appender.hasPendingWork &&
       this.#commitRuns.size === 0 &&
-      this.#minimumRuns.size === 0 &&
+      this.#minimumRuns.size === this.#statementMinimums.size &&
       this.#flushing.size === 0 &&
       !this.#flushScheduled &&
       !this.#flushLoop &&
