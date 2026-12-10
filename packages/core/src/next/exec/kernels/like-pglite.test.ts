@@ -10,52 +10,54 @@ import type { ScalarExpr } from "../../ir/ir.js";
 import type { Batch, Vector } from "../../vector/vector.js";
 
 /**
- * Characters grouped by UTF-8 width, each group with case pairs under C.UTF-8 simple mapping
- * (ſ, İ, K and Ω lower to other letters), so a substitution can keep the byte width and still
- * change the code point: a decoder that drops bits of one width sees two different characters as
- * equal only when the generator ever compares two distinct characters of that width.
+ * The alphabet, with case pairs in every UTF-8 width. Under C.UTF-8 simple case mapping İ lowers
+ * to i, the Kelvin sign to k, the Ohm sign to ω, Ａ to ａ and 𐐀 to 𐐨; ſ stays itself. Widths are
+ * measured, never hand-grouped, so a same-width substitution keeps the byte width.
  */
-const WIDTHS = [
-  ["a", "A", "b", "S", "i", "k", "\n", "%", "_", "\\", "!"],
-  ["Ä", "ä", "Σ", "σ", "ς", "ſ", "İ"],
-  ["汉", "K", "Ω", "ẞ"],
-  ["😀", "😁", "𐐀", "𐐨", "𝔸"],
-] as const;
-const CHARS: readonly string[] = WIDTHS.flat();
+// Code points, one per character: every character here is a single scalar.
+const CHARS: readonly string[] = Array.from(
+  "aAbSik\n%_\\!" + "ÄäΣσςſİ" + "汉\u212a\u2126ẞＡａ" + "😀😁𐐀𐐨𝔸",
+);
+const utf8 = new TextEncoder();
+const widthOf = (c: string) => utf8.encode(c).length;
+/** ESCAPE arguments: valid, empty (no escape), wildcards, and invalid (two characters). */
+const ESCAPES = [null, "", "\\", "!", "汉", "😀", "%", "_", "xx"] as const;
+/** ESCAPEs that make a literal escape character (null is the default backslash). */
+const LITERAL_ESCAPES = [null, "\\", "!", "汉", "😀"] as const;
+/** Characters that are never a wildcard nor any generated escape: always matched literally. */
+const LITERALS = CHARS.filter((c) => !["%", "_", "\\", "!", "汉", "😀"].includes(c));
+const SUPPLEMENTARY = LITERALS.filter((c) => widthOf(c) === 4);
 type Edit = "keep" | "any" | "run" | "escape" | "substitute" | "drop";
+type LikeCase = readonly [
+  input: string,
+  pattern: string,
+  escape: string | null,
+  shapes: readonly string[],
+];
+const word = (from: readonly string[], minLength: number, maxLength: number) =>
+  fc.array(fc.constantFrom(...from), { minLength, maxLength }).map((a) => a.join(""));
+
+/** Text and pattern drawn independently: mostly mismatches and early wildcard paths. */
+const independent = fc
+  .tuple(word(CHARS, 0, 12), word(CHARS, 0, 9), fc.constantFrom(...ESCAPES))
+  .map(([input, pattern, escape]): LikeCase => [input, pattern, escape, []]);
 
 /**
- * One LIKE case: text, pattern, ESCAPE argument and the shapes it was built to enter. Drawn
- * independently, a pattern almost never matches its text's prefix, so the matcher's paths after
- * a matched prefix (an escape ending the pattern, `%` followed by more `_` than text remains,
- * distinct characters of one width) went unjudged. Three in four patterns are therefore derived
- * from the text: each character kept, wildcarded, escaped, replaced by another of its width or
- * dropped, the last 0–3 characters cut, and a tail appended (`%` and 1–3 `_`, or the escape).
+ * A pattern derived from its text, so the matcher runs past a matched prefix: each character kept,
+ * wildcarded, escaped, replaced by another of its UTF-8 width or dropped, the last 0–3 cut, and a
+ * tail appended (`%` and 1–3 `_`, or the escape).
  */
-const likeCase = fc
+const derived = fc
   .tuple(
     fc.array(fc.constantFrom(...CHARS), { maxLength: 12 }),
-    fc.constantFrom(null, "", "\\", "!", "汉", "😀", "%", "_", "xx"),
-    fc.option(
-      fc.array(
-        fc.tuple(
-          fc.constantFrom<Edit>(
-            "keep",
-            "keep",
-            "keep",
-            "any",
-            "run",
-            "escape",
-            "substitute",
-            "drop",
-          ),
-          fc.nat(),
-        ),
-        { maxLength: 12 },
+    fc.constantFrom(...ESCAPES),
+    fc.array(
+      fc.tuple(
+        fc.constantFrom<Edit>("keep", "keep", "keep", "any", "run", "escape", "substitute", "drop"),
+        fc.nat(),
       ),
-      { freq: 4, nil: null },
+      { maxLength: 12 },
     ),
-    fc.array(fc.constantFrom(...CHARS), { maxLength: 9 }),
     fc.nat(3),
     fc.oneof(
       { arbitrary: fc.constantFrom("", "%", "_", "__"), weight: 2 },
@@ -63,42 +65,97 @@ const likeCase = fc
       { arbitrary: fc.integer({ min: 1, max: 3 }).map((n) => `%${"_".repeat(n)}`), weight: 1 },
     ),
   )
-  .map(([text, escape, edits, independent, cut, tail]) => {
-    const input = text.join("");
-    if (edits === null) return [input, independent.join(""), escape, []] as const;
+  .map(([text, escape, edits, cut, tail]): LikeCase => {
     // The escape character the pattern is written in: none for "" and for an invalid ESCAPE.
     const esc =
       escape === null
         ? "\\"
         : escape.length === ((escape.codePointAt(0) ?? 0) > 0xffff ? 2 : 1)
           ? escape
-          : null;
-    const shapes = new Set(["derived pattern"]);
-    const kept = text.slice(0, Math.max(0, text.length - cut));
+          : "";
     let pattern = "";
-    kept.forEach((c, i) => {
+    text.slice(0, Math.max(0, text.length - cut)).forEach((c, i) => {
       const [edit, n] = edits[i] ?? ["keep", 0];
       if (edit === "keep") pattern += c;
       else if (edit === "any") pattern += "_";
       else if (edit === "run") pattern += "%";
-      else if (edit === "escape") pattern += (esc ?? "") + c;
+      else if (edit === "escape") pattern += esc + c;
       else if (edit === "substitute") {
-        const others = (WIDTHS.find((group) => group.some((o) => o === c)) ?? []).filter(
-          (o) => o !== c,
-        );
+        const others = CHARS.filter((o) => o !== c && widthOf(o) === widthOf(c));
         pattern += others[n % others.length] ?? c;
-        if ((c.codePointAt(0) ?? 0) > 0xffff) shapes.add("supplementary substitution");
       }
     });
-    const remaining = text.length - kept.length;
-    if (tail === "escape") {
-      pattern += esc ?? "";
-      if (esc !== null && remaining > 0) shapes.add("trailing escape after prefix");
-    } else pattern += tail;
-    const underscores = /^%(_+)$/u.exec(tail)?.[1]?.length ?? 0;
-    if (remaining > 0 && remaining < underscores) shapes.add("underscores past text end");
-    return [input, pattern, escape, [...shapes]] as const;
+    pattern += tail === "escape" ? esc : tail;
+    return [text.join(""), pattern, escape, ["derived pattern"]];
   });
+
+/** Short (often empty) text against a literal prefix and `%`: PG answers false unless it matches. */
+const prefixPercent = fc
+  .tuple(
+    fc.oneof(fc.constant(""), word(CHARS, 1, 3)),
+    word(LITERALS, 1, 3),
+    fc.constantFrom("%", "%%"),
+    fc.constantFrom(...LITERAL_ESCAPES),
+  )
+  .map(([input, prefix, tail, escape]): LikeCase => [
+    input,
+    prefix + tail,
+    escape,
+    input === "" ? ["empty text before percent"] : [],
+  ]);
+
+/**
+ * Witnesses built to reach one matcher path each, with a literal prefix (no wildcard, no escape
+ * character) the text shares, so the path is reached after that prefix is consumed.
+ */
+const witnesses = fc.oneof(
+  // A literal escape ends the pattern after a nonempty matched prefix: PG raises 22025.
+  fc
+    .tuple(word(LITERALS, 1, 4), word(CHARS, 0, 4), fc.constantFrom(...LITERAL_ESCAPES))
+    .map(([prefix, rest, escape]): LikeCase => [
+      prefix + rest,
+      prefix + (escape ?? "\\"),
+      escape,
+      ["trailing escape after prefix"],
+    ]),
+  // `%` then more `_` than the text has left: the `_` scan meets the end of the text.
+  fc
+    .tuple(
+      word(LITERALS, 0, 3),
+      // At least one character after the prefix, so the scan starts inside the text.
+      fc.array(fc.constantFrom(...CHARS), { minLength: 1, maxLength: 3 }),
+      fc.integer({ min: 1, max: 3 }),
+      fc.constantFrom(...LITERAL_ESCAPES),
+    )
+    .map(([prefix, rest, extra, escape]): LikeCase => [
+      prefix + rest.join(""),
+      `${prefix}%${"_".repeat(rest.length + extra)}`,
+      escape,
+      ["underscores past text end"],
+    ]),
+  // Two distinct 4-byte characters at the same place after the prefix.
+  fc
+    .tuple(
+      word(LITERALS, 0, 3),
+      fc.constantFrom(...SUPPLEMENTARY),
+      fc.constantFrom(...SUPPLEMENTARY),
+      fc.constantFrom(...LITERAL_ESCAPES),
+    )
+    .filter(([, x, y]) => x !== y)
+    .map(([prefix, x, y, escape]): LikeCase => [
+      prefix + x,
+      prefix + y,
+      escape,
+      ["supplementary substitution"],
+    ]),
+);
+
+const likeCase = fc.oneof(
+  { arbitrary: independent, weight: 3 },
+  { arbitrary: derived, weight: 2 },
+  { arbitrary: prefixPercent, weight: 1 },
+  { arbitrary: witnesses, weight: 2 },
+);
 
 it.each(seedsFor("next-like", [0xb781, 0xb782]))(
   "PG LIKE/ILIKE wildcards, escape, Unicode and strict NULLs seed%i",
@@ -164,19 +221,25 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
               expect(error).toBeUndefined();
               expect(actual).toEqual(Array(form === "selected" ? 1 : 2).fill(q.rows[0]?.x));
               reach.reach("values");
-              // A shape counts only where the matcher judged it: a value for the wildcard and
-              // substitution shapes, 22025 for the escape that ends the pattern.
-              if (shapes.includes("derived pattern") && q.rows[0]?.x === !negated)
+              // A witness counts only where PostgreSQL gave the answer its path owes: no match
+              // (under ILIKE, folded case pairs match and are not counted), or 22025.
+              const answer = q.rows[0]?.x;
+              if (shapes.includes("derived pattern") && answer === !negated)
                 reach.reach("derived match");
-              if (shapes.includes("underscores past text end"))
-                reach.reach("underscores past text end");
-              if (shapes.includes("supplementary substitution"))
-                reach.reach("supplementary substitution");
+              for (const shape of [
+                "underscores past text end",
+                "supplementary substitution",
+                "empty text before percent",
+              ] as const)
+                if (answer === negated && shapes.includes(shape)) reach.reach(shape);
             } catch (e) {
               if (!(e && typeof e === "object" && "code" in e)) throw e;
               expect(error).toMatchObject({ sqlState: (e as { code: string }).code });
               reach.reach("escape error");
-              if (shapes.includes("trailing escape after prefix") && escape !== "xx")
+              if (
+                (e as { code: string }).code === "22025" &&
+                shapes.includes("trailing escape after prefix")
+              )
                 reach.reach("trailing escape after prefix");
             }
             if (shapes.includes("derived pattern")) reach.reach("derived pattern");
@@ -204,6 +267,7 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
             [["a%", "a汉%", "汉", []], "like", false, "flat"],
             [["a\\", "a\\", "", []], "like", false, "flat"],
             [["a", "%_\\", null, []], "like", false, "flat"],
+            [["", "a%", null, ["empty text before percent"]], "like", false, "flat"],
           ],
         },
       );

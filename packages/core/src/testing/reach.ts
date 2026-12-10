@@ -5415,6 +5415,7 @@ export const LIKE_REACH = [
   "trailing escape after prefix",
   "underscores past text end",
   "supplementary substitution",
+  "empty text before percent",
 ] as const;
 
 /** Compound set/join progress with a separate grant retaining all shared headroom. */
