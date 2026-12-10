@@ -19,7 +19,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createReach } from "../../../testing/reach.js";
+import { createReach, NUMERIC_128_BIT_BOUNDARY_REACH } from "../../../testing/reach.js";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { ScalarExpr } from "../../ir/ir.js";
 import type { PhysicalType } from "../../types.js";
@@ -625,6 +625,138 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
           },
         ),
         { seed, numRuns: 60 },
+      );
+      reach.assertReached();
+    },
+    120_000,
+  );
+
+  it.each(SEEDS)(
+    "numeric add and subtract across the 128-bit limb boundary (seed %i)",
+    async (seed) => {
+      // limbs.ts addTo reports a sum or difference past 128 bits as overflow, and the batch is
+      // recomputed with BigInt. Operands here fit in 128 bits after alignment but their exact
+      // result may not, so a wrong overflow check returns a wrapped value PG never gives.
+      const D = TYPES.numeric;
+      const reach = createReach(
+        "next-kernels-numeric-128-bit-boundary",
+        NUMERIC_128_BIT_BOUNDARY_REACH,
+      );
+      const MAX = 2n ** 127n - 1n;
+      const MIN = -(2n ** 127n);
+      const magnitude = fc.oneof(
+        fc.bigInt({ min: 2n ** 125n, max: MAX }),
+        fc.bigInt({ min: 0n, max: 2n ** 20n }).map((d) => MAX - d),
+        fc.bigInt({ min: -(2n ** 20n), max: 2n ** 20n }).map((d) => 2n ** 126n + d),
+        fc.bigInt({ min: 0n, max: 2n ** 20n }),
+      );
+      const coefficient = fc.oneof(
+        {
+          weight: 8,
+          arbitrary: fc.tuple(magnitude, fc.boolean()).map(([m, neg]) => (neg ? -m : m)),
+        },
+        { weight: 1, arbitrary: fc.constantFrom(MIN, MAX, -MAX, 2n ** 126n, -(2n ** 126n)) },
+      );
+      // Most rows keep both scales equal; the rest put one operand at scale 0 and divide its
+      // coefficient by 10^d first, so alignment brings it back near 2^127 before the addition.
+      // The exact boundaries come from derived rows: the second operand is chosen so this batch's
+      // operation lands on 2^127 − 1 or −2^127.
+      const row = (op: "add" | "sub") =>
+        fc.oneof(
+          {
+            weight: 1,
+            arbitrary: fc
+              .tuple(magnitude, fc.boolean(), fc.integer({ min: 0, max: 6 }))
+              .map(([m, low, s]) => {
+                const target = low ? MIN : MAX;
+                // a − (−2^127 + … ) needs a < 0 for b to fit: a = −m with m ≥ 1.
+                const a = low ? -(m === 0n ? 1n : m) : m;
+                const b = op === "add" ? target - a : a - target;
+                return [[a, s] as Value, [b, s] as Value] as const;
+              }),
+          },
+          {
+            weight: 3,
+            arbitrary: fc
+              .tuple(coefficient, coefficient, fc.integer({ min: 0, max: 6 }))
+              .map(([a, b, s]) => [[a, s] as Value, [b, s] as Value] as const),
+          },
+          {
+            weight: 1,
+            arbitrary: fc
+              .tuple(coefficient, coefficient, fc.integer({ min: 1, max: 6 }), fc.boolean())
+              .map(([a, b, d, left]) => {
+                const shrunk = a / 10n ** BigInt(d);
+                const narrow: Value = [shrunk, 0];
+                const wide: Value = [b, d];
+                return left ? ([narrow, wide] as const) : ([wide, narrow] as const);
+              }),
+          },
+          // x − (−2^127): addTo cannot negate −2^127, so it answers this case separately.
+          {
+            weight: 3,
+            arbitrary: fc
+              .tuple(coefficient, fc.integer({ min: 0, max: 6 }))
+              .map(([a, s]) => [[a, s] as Value, [MIN, s] as Value] as const),
+          },
+          { weight: 1, arbitrary: fc.constant([null, [1n, 0]] as const) },
+        );
+      await fc.assert(
+        fc.asyncProperty(
+          // The kernel leaves the limb path at a batch's first overflowing row and recomputes the
+          // batch with BigInt, so later rows never reach addTo. Each history judges its first
+          // rows one at a time, where the row is the addTo call and earns reach, then the batch.
+          fc
+            .constantFrom("add" as const, "sub" as const)
+            .chain((op) =>
+              fc.tuple(
+                fc.constant(op),
+                fc.oneof(
+                  { weight: 2, arbitrary: fc.array(row(op), { minLength: 1, maxLength: 3 }) },
+                  { weight: 1, arbitrary: fc.array(row(op), { minLength: 40, maxLength: 40 }) },
+                ),
+              ),
+            ),
+          async ([op, rows]) => {
+            reach.beginHistory();
+            const batch = (part: typeof rows) =>
+              judge(
+                call(op, D, col(0, D), col(1, D)),
+                `c0 ${SYMBOLS[op]} c1`,
+                "numeric",
+                [
+                  ["numeric", part.map(([x]) => x)],
+                  ["numeric", part.map(([, y]) => y)],
+                ],
+                ["flat", "flat"],
+                0,
+              );
+            for (const single of rows.slice(0, 3)) {
+              await batch([single]);
+              const [x, y] = single;
+              if (!Array.isArray(x) || !Array.isArray(y)) continue;
+              const [xc, xs] = x as [bigint, number];
+              const [yc, ys] = y as [bigint, number];
+              const scale = Math.max(xs, ys);
+              const xa = xc * 10n ** BigInt(scale - xs);
+              const ya = yc * 10n ** BigInt(scale - ys);
+              if (xa > MAX || xa < MIN || ya > MAX || ya < MIN) continue;
+              if (xc === MIN || yc === MIN) reach.reach("operand -2^127");
+              if (op === "sub" && ya === MIN && xa >= 0n) reach.reach("x - (-2^127) with x >= 0");
+              const aligned = xs < ys ? xa : ya;
+              if (xs !== ys && (aligned >= 2n ** 126n || aligned <= -(2n ** 126n)))
+                reach.reach("aligned operand past 2^126");
+              const exact = op === "add" ? xa + ya : xa - ya;
+              const name = op === "add" ? "add" : "subtract";
+              if (exact > MAX) reach.reach(`${name} past 2^127`);
+              if (exact < MIN) reach.reach(`${name} below -2^127`);
+              if (exact === MIN) reach.reach("result exactly -2^127");
+              if (exact === MAX) reach.reach("result exactly 2^127 - 1");
+            }
+            if (rows.length > 1) await batch(rows);
+          },
+        ),
+        { seed, numRuns: 80 },
       );
       reach.assertReached();
     },

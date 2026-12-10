@@ -2729,6 +2729,22 @@ export const ORDERED_SET_MEMORY_REACH = [
   "zero leak",
 ] as const;
 
+/**
+ * Scalar NUMERIC + and − whose operands fit 128 bits after alignment, judged by PG. Credited only
+ * for a single-row batch, where that row is the kernel's addTo call.
+ */
+export const NUMERIC_128_BIT_BOUNDARY_REACH = [
+  "add past 2^127",
+  "add below -2^127",
+  "subtract past 2^127",
+  "subtract below -2^127",
+  "result exactly -2^127",
+  "result exactly 2^127 - 1",
+  "aligned operand past 2^126",
+  "operand -2^127",
+  "x - (-2^127) with x >= 0",
+] as const;
+
 /** PostgreSQL numeric_round across storage tiers, vector forms, scales and precision limits. */
 export const NUMERIC_ROUND_REACH = [
   "safe precision boundary",
