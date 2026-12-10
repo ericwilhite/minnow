@@ -64,9 +64,9 @@ export async function open(
     locks: navigator.locks,
     openBroker: options.broker
       ? () =>
-          new SharedWorker(new URL("./broker-worker.ts", import.meta.url), {
+          new SharedWorker(new URL("./multitab-broker-worker.ts", import.meta.url), {
             type: "module",
-            name: "minnow-next-broker",
+            name: "minnow-next-multitab-broker",
           }).port
       : null,
     context: () => ({

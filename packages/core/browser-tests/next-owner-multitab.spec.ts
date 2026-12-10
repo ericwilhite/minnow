@@ -53,7 +53,7 @@ async function seeded(page: Page, name: string, broker: boolean) {
 
 test.describe.configure({ timeout: 120_000 });
 
-test("F1 without a broker (the cutover lane's wiring) a second tab cannot reach the owner", async ({
+test("F1 without a broker a second tab is refused promptly, naming the missing broker", async ({
   page,
   context,
 }) => {
@@ -62,10 +62,13 @@ test("F1 without a broker (the cutover lane's wiring) a second tab cannot reach 
   const b = await tab(await context.newPage());
   const opened = await call(b, "open", name, { store, broker: false });
   record("F1-no-broker-second-tab", { opened, status: await call(b, "status").catch(String) });
-  // Today: B queues for the host lock that A's owner holds and gives up at the 15 s bound.
+  // B can never reach A's owner: it waits only as long as a stepping-down owner would take
+  // (NO_BROKER_HOST_WAIT_MS, 6 s), not the 15 s discovery bound, and says why.
   expect(opened.ok).toBe(false);
   expect(opened.error).toBe("OwnerUnreachableError");
-  expect(opened.ms).toBeGreaterThan(14_000);
+  expect(opened.message).toMatch(/no broker/u);
+  expect(opened.ms).toBeGreaterThan(5_500);
+  expect(opened.ms).toBeLessThan(9_000);
 });
 
 test("F2 with the broker a second tab reads and writes through the owner tab", async ({

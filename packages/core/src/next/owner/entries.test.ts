@@ -45,6 +45,24 @@ for (const store of ["memory", "indexeddb", "opfs", "auto"])
       expect(bundled.outputFiles[0]?.text).not.toMatch(/self\.onmessage\s*=/u);
     });
 
+it("bundles the broker without the engine, a store or an installed handler", async () => {
+  const bundled = await build({
+    entryPoints: [fileURLToPath(new URL("./entries/broker.ts", import.meta.url))],
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    write: false,
+    metafile: true,
+  });
+  const output = Object.values(bundled.metafile.outputs)[0];
+  expect(output?.exports).toContain("installNativeBroker");
+  const used = Object.entries(output?.inputs ?? {})
+    .filter(([, info]) => info.bytesInOutput > 0)
+    .map(([path]) => path);
+  expect(used.filter((path) => /\/engine\/|\/next\/(?!owner\/)/u.test(path))).toEqual([]);
+  expect(bundled.outputFiles[0]?.text).not.toMatch(/self\.onconnect\s*=/u);
+});
+
 it("bundles the worker connector without execution or a storage backend", async () => {
   const bundled = await build({
     entryPoints: [fileURLToPath(new URL("./entries/client.ts", import.meta.url))],

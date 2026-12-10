@@ -50,8 +50,11 @@
  * - The broker script has no imports and its own `BROKER_PROTOCOL`, so builds that share it share
  *   one SharedWorker (same script URL). The owner tab's own client skips the broker: it talks to
  *   its owner worker over a MessageChannel it creates.
- * - Without SharedWorker (old Chrome Android) a context can host but cannot reach another host:
- *   `OwnerUnreachableError`. An app may supply its own `Broker` (a service worker works, same
+ * - Without a broker (`openBroker: null`, or no SharedWorker on old Chrome Android) a context can
+ *   host but cannot reach another host. It waits for a held host lock at most
+ *   `NO_BROKER_HOST_WAIT_MS` (a stepping-down owner lets go within it), then fails with
+ *   `OwnerUnreachableError` naming the missing broker. The broker entry is
+ *   `owner/entries/broker.ts`. An app may supply its own `Broker` (a service worker works, same
  *   round trip, probe table 3).
  *
  * ## Step-down (`lifecycleAction`)
@@ -112,6 +115,14 @@ export const BROKER_PROTOCOL = 1;
  * another 500 ms for owner work/session close and scheduling margin; never cut release short.
  */
 export const STEP_DOWN_BOUND_MS = 3_000;
+/**
+ * How long a context with no broker waits for a host lock that another context holds before it
+ * fails with `OwnerUnreachableError`. Without a broker a context reaches only an owner it starts
+ * itself, so the wait helps only while a holder steps down, which takes at most
+ * `STEP_DOWN_BOUND_MS` by design; twice that leaves scheduling margin. It bounds the wait for the
+ * lock alone, never this context's own owner startup after the grant.
+ */
+export const NO_BROKER_HOST_WAIT_MS = 2 * STEP_DOWN_BOUND_MS;
 /** Maximum wait for owner tasks and engine close before proceeding to lease release. */
 export const STEP_DOWN_DRAIN_MS = 500;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */

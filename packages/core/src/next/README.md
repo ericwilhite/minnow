@@ -3471,6 +3471,12 @@ not require a home cache directory.
 - One owner per database holds the store's fence: a dedicated owner worker started by a page, or
   a dedicated worker hosting in place. Every other context is a thin client over a MessagePort
   brokered by a SharedWorker; the owner tab's own client uses a direct channel.
+- The broker ships as `owner/entries/broker.ts` (`installNativeBroker`, for the app's SharedWorker
+  module). A context with no broker (`openBroker: null`) reaches only an owner it starts itself:
+  it waits for a host lock someone else holds at most `NO_BROKER_HOST_WAIT_MS` (6 s, twice the
+  step-down bound, so a stepping-down owner still hands over), then fails with
+  `OwnerUnreachableError` naming the missing broker. The bound covers only that wait, never its
+  own owner's startup after the grant.
 - Startup: fence → store session → extent space → write path (one log scan and replay) → spill
   sweep → ready.
 - Election is the host lock `minnow:<db>:host`, requested only by an eligible context that
