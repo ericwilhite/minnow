@@ -423,6 +423,8 @@ export class ProtocolClient {
   #lastMessageAt = 0;
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
+  /** Set by `ownerSilent`; cleared by any owner message or a new connection. */
+  #silent: string | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
   /**
    * Whether requests may go on the current connection: its welcome came and the requests made
@@ -550,6 +552,7 @@ export class ProtocolClient {
     // A newer connection replaced this one meanwhile: its own continuation drains.
     if (generation !== this.#generation) return welcome;
     this.#unreachable = null;
+    this.#silent = null;
     // Requests made while connecting were never sent: they go now, in issue order, as a
     // reconnect's would, and only then does a new request go at once.
     for (const live of this.#live) live.generation = this.#generation;
@@ -595,6 +598,7 @@ export class ProtocolClient {
     for (const session of this.#lostCauses.keys()) this.#sessions.set(session, "idle");
     this.#session0.transaction = "idle";
     this.#unreachable = null;
+    this.#silent = null;
     this.#restartLives();
     this.#resendPending();
     return welcome;
@@ -669,41 +673,14 @@ export class ProtocolClient {
         (pending.kind === "begin" || pending.kind === "unknown")
       )
         this.#addCause(pending.session, pending.seq);
-      if (pending.sent && pending.mutation) {
-        if (!pending.abandoned) {
-          pending.abandoned = true;
-          pending.frames.length = 0; // Buffered frames already returned their owner credit.
-          pending.columns = null;
-          pending.dictionaries = new StreamDictionaries();
-          // Formatted, with its cause: a kept rejection otherwise keeps this client (#84 round 9
-          // review, P3: 24 of 24 closed clients reachable while their callers kept the errors).
-          const error = formatted(
-            new OutcomeUnknownError("unresponsive", { cause: formatted(cause) }),
-          );
-          if (pending.cursor !== null) {
-            if (pending.cursor instanceof ExportQueue) {
-              const window =
-                "result" in pending.body
-                  ? pending.body.result.windowBytes
-                  : DEFAULT_RESULT_WINDOW_BYTES;
-              this.#discardExport(
-                pending.cursor,
-                pending.seq,
-                window,
-                pending.sentOn === this.#generation,
-              );
-              pending.cursor.rejectColumns(error);
-            } else {
-              this.#releaseFrames(pending, pending.cursor.frames);
-              pending.cursor.frames.length = 0;
-            }
-            pending.cursor.error = error;
-            pending.cursor.wake?.();
-          }
-          pending.reject(error);
-          queueMicrotask(() => this.onActivity?.());
-        }
-      } else
+      // Formatted, with its cause: a kept rejection otherwise keeps this client (#84 round 9
+      // review, P3: 24 of 24 closed clients reachable while their callers kept the errors).
+      if (pending.sent && pending.mutation)
+        this.#abandon(
+          pending,
+          formatted(new OutcomeUnknownError("unresponsive", { cause: formatted(cause) })),
+        );
+      else
         this.#fail(
           pending,
           new OwnerUnreachableError(detail, {
@@ -713,6 +690,87 @@ export class ProtocolClient {
           }),
         );
     }
+  }
+
+  /**
+   * The owner, still connected, sent nothing for `OWNER_SILENT_FAIL_MS` (connector.ts "Losing the
+   * owner"). Every waiting caller fails now; the connection, its probes and its reconnect logic
+   * stay. A request never sent fails with effect `none`. A sent one is abandoned, not dropped: it
+   * keeps its wire identity, so a thawed owner's late frames are released and its terminal reply
+   * settles it, and a reconnect resends it for the ledger to answer. A sent classified mutation
+   * fails with `OutcomeUnknownError`; any other sent request with `OwnerUnreachableError`, effect
+   * `none` for a read proven outside any transaction (`changesNothing`), else `unknown`. A
+   * session whose transaction the request may have changed (a BEGIN, unknown text, or any
+   * statement while its transaction is open) is lost until the owner confirms a ROLLBACK: its
+   * caller cannot know what to commit. Until the owner speaks again or a new connection opens,
+   * new requests fail at once with effect `none`, and each sends a `ping` so a thawed owner's
+   * answer ends the silence.
+   */
+  ownerSilent(detail: string, cause: Error): void {
+    if (this.#closed || !this.connected) return;
+    this.#silent = detail;
+    for (const pending of [...this.#pending.values()].sort((a, b) => a.seq - b.seq)) {
+      if (pending.abandoned) continue;
+      if (!pending.sent) {
+        this.#fail(pending, new OwnerUnreachableError(detail, { sequence: pending.seq }));
+        continue;
+      }
+      const session = pending.session;
+      if (
+        session !== null &&
+        (pending.kind === "begin" ||
+          pending.kind === "unknown" ||
+          (session === 0 ? this.#session0.transaction : this.#sessions.get(session)) !== "idle")
+      )
+        this.#addCause(session, pending.seq);
+      const read = changesNothing(pending);
+      this.#abandon(
+        pending,
+        formatted(
+          pending.mutation
+            ? new OutcomeUnknownError("unresponsive", { cause: formatted(cause) })
+            : new OwnerUnreachableError(detail, {
+                sequence: pending.seq,
+                effect: read ? "none" : "unknown",
+                read,
+              }),
+        ),
+      );
+    }
+  }
+
+  /** Whether the owner is known silent (`ownerSilent`) and has not spoken since. */
+  get silent(): boolean {
+    return this.#silent !== null;
+  }
+
+  /** Fails a sent request's caller with `error` but keeps its wire identity until its reply. */
+  #abandon(pending: Pending, error: Error): void {
+    if (pending.abandoned) return;
+    pending.abandoned = true;
+    pending.frames.length = 0; // Buffered frames already returned their owner credit.
+    pending.columns = null;
+    pending.dictionaries = new StreamDictionaries();
+    if (pending.cursor !== null) {
+      if (pending.cursor instanceof ExportQueue) {
+        const window =
+          "result" in pending.body ? pending.body.result.windowBytes : DEFAULT_RESULT_WINDOW_BYTES;
+        this.#discardExport(
+          pending.cursor,
+          pending.seq,
+          window,
+          pending.sentOn === this.#generation,
+        );
+        pending.cursor.rejectColumns(error);
+      } else {
+        this.#releaseFrames(pending, pending.cursor.frames);
+        pending.cursor.frames.length = 0;
+      }
+      pending.cursor.error = error;
+      pending.cursor.wake?.();
+    }
+    pending.reject(error);
+    queueMicrotask(() => this.onActivity?.());
   }
 
   /** Whether the client gave up (`giveUp`) and has not connected since. */
@@ -1469,6 +1527,17 @@ export class ProtocolClient {
       this.onActivity?.();
       return refused;
     }
+    if (this.#silent !== null) {
+      // The owner is known silent: never sent, so nothing takes effect. A ping lets a thawed
+      // owner end the silence even when nothing else is in flight to hear it.
+      const refused = this.#refuse(
+        new OwnerUnreachableError(this.#silent, { effect: "none" }),
+        cursor,
+      );
+      this.ping();
+      this.onActivity?.();
+      return refused;
+    }
     const session = "session" in body ? (body.session ?? null) : null;
     // A queryOnly statement is never control or a write, whatever its text says: the owner refuses
     // it before execution unless it plans as a query.
@@ -1812,6 +1881,11 @@ export class ProtocolClient {
   #receive(message: OwnerMessage): void {
     this.#lastHeardAt = this.#now();
     this.#lastMessageAt = this.#lastHeardAt;
+    if (this.#silent !== null) {
+      // The owner spoke: the silence is over, and the connector arms its deadline again.
+      this.#silent = null;
+      queueMicrotask(() => this.onActivity?.());
+    }
     switch (message.t) {
       case "welcome": {
         if (

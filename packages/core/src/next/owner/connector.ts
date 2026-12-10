@@ -37,13 +37,17 @@ import { validateStoreName } from "../store-name.js";
  *   new generation would end the old one and roll its transactions back.
  * - Backstop (a missed announcement, a hung port): with requests in flight and nothing heard for
  *   `SILENCE_DEADLINE_MS`, the connector probes the connection (`ping`, answered by `alive` at
- *   once). Answered: alive and only slow (throttled, or a WebKit owner running a long statement
- *   sends no `alive` of its own); the count restarts. Unanswered: it compares the host lock's
+ *   once). Answered: alive and only slow (throttled); the count restarts. Unanswered: it compares the host lock's
  *   holder with its owner's (`Welcome.lockHolder`). Another or none: reconnect and resend. Hidden:
  *   rediscover (the same owner resumes). The same: wait. Each unanswered probe doubles the next
  *   deadline (× 1, 2, 4), and after `SILENT_PROBES_LIMIT` of them the connection is dead
  *   whatever the lock or the broker says (a live owner is not a live connection): a new
  *   generation, resolved through the ledger. Any message from the owner resets the count.
+ * - Callers do not wait for that: after `OWNER_SILENT_FAIL_MS` (12 s) with requests in flight and
+ *   nothing heard, every waiting caller fails (client.ts `ownerSilent`) and new requests fail at
+ *   once until the owner speaks again or a new connection opens. Only callers: the connection,
+ *   the probes and the reconnect above go on unchanged, and nothing takes the fence or the host
+ *   lock, so a thawed owner resumes and a dead one is replaced as before.
  *
  * ## Liveness
  * The client's liveness lock is held while it has requests in flight or pins (open transactions,
@@ -90,6 +94,7 @@ import type { OwnerHostCommand, OwnerHostInit, OwnerHostStatus } from "./host.js
 import {
   ALIVE_INTERVAL_MS,
   DEFAULT_UNRESPONSIVE_AFTER_MS,
+  OWNER_SILENT_FAIL_MS,
   SILENCE_DEADLINE_MS,
   SILENT_PROBES_LIMIT,
   type StepDown,
@@ -142,6 +147,8 @@ export interface ConnectorOptions {
   readonly handshakeTimeoutMs?: number;
   /** The silence deadline (default protocol.ts `SILENCE_DEADLINE_MS`; shorter in tests). */
   readonly silenceDeadlineMs?: number;
+  /** Silence before waiting callers fail (default protocol.ts `OWNER_SILENT_FAIL_MS`). */
+  readonly silentFailMs?: number;
   /** Listen for owner announcements (default true; tests turn it off to reach the backstop). */
   readonly announcements?: boolean;
   /** One broker request attempt's timeout (default election.ts `BROKER_REQUEST_TIMEOUT_MS`). */
@@ -228,6 +235,7 @@ export class OwnerConnector {
   #registered: Array<() => void> = [];
   #hosting: { readonly handle: OwnerHandle; readonly lock: HeldLock } | null = null;
   #silenceTimer: ReturnType<typeof setTimeout> | null = null;
+  #silentFailTimer: ReturnType<typeof setTimeout> | null = null;
   /** The unresponsive deadline, armed when connecting first gives up, until a connection. */
   #unresponsiveTimer: ReturnType<typeof setTimeout> | null = null;
   /**
@@ -519,6 +527,7 @@ export class OwnerConnector {
     this.#announcements?.close();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
     this.#silenceTimer = null;
+    this.#disarmSilentFail();
     this.#disarmUnresponsive();
     const starting = this.#starting;
     this.#starting = null;
@@ -1024,6 +1033,7 @@ export class OwnerConnector {
     this.#watch?.stop();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
     this.#silenceTimer = null;
+    this.#disarmSilentFail();
     this.#disarmUnresponsive();
     // A reload prompt is not completion of queued SQL. Preserve sent/never-sent effects even
     // when no compatible connection can ever be made by this client version.
@@ -1087,9 +1097,43 @@ export class OwnerConnector {
       if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
       this.#silenceTimer = null;
       this.#silence.probeAt = null;
+      this.#disarmSilentFail();
       return;
     }
     if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - Date.now());
+    if (this.#silentFailTimer === null && !this.#client.silent) this.#armSilentFail();
+  }
+
+  /** Fails waiting callers once the owner has been silent `silentFailMs` (see "Losing the owner"). */
+  #armSilentFail(): void {
+    const bound = this.#options.silentFailMs ?? OWNER_SILENT_FAIL_MS;
+    this.#silentFailTimer = setTimeout(
+      () => {
+        this.#silentFailTimer = null;
+        if (
+          this.#status !== "connected" ||
+          this.#client.silent ||
+          (this.#client.pendingCount === 0 && this.#client.liveCount === 0)
+        )
+          return;
+        const silentFor = Date.now() - this.#client.lastHeardAt;
+        if (silentFor < bound) {
+          this.#armSilentFail();
+          return;
+        }
+        this.#client.ownerSilent(
+          `it sent nothing for ${String(silentFor)} ms; it may be hung or frozen, ` +
+            "and no other tab can take over while it holds the database",
+          new OwnerUnresponsiveError(bound),
+        );
+      },
+      Math.max(0, this.#client.lastHeardAt + bound - Date.now()),
+    );
+  }
+
+  #disarmSilentFail(): void {
+    if (this.#silentFailTimer !== null) clearTimeout(this.#silentFailTimer);
+    this.#silentFailTimer = null;
   }
 
   #silenceDeadlineMs(): number {

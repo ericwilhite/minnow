@@ -34,8 +34,11 @@
  *   did commit). A duplicate statement of a transaction that is still open, whose RETURNING rows
  *   were lost, fails with `StatementWithoutResultError` (it takes effect only if the transaction
  *   commits).
- * - A frozen owner fails reads with `OwnerUnresponsiveError` after `unresponsiveAfterMs`, and
- *   writes in flight with `OutcomeUnknownError { reason: "unresponsive" }`: they may still commit.
+ * - A connected owner that sends nothing for 12 s (protocol.ts `OWNER_SILENT_FAIL_MS`; a busy one
+ *   sends `alive` every second) fails every waiting call: writes in flight with
+ *   `OutcomeUnknownError { reason: "unresponsive" }` (they may still commit), others with
+ *   `OwnerUnreachableError`. New calls fail at once until it speaks again. An owner that cannot be
+ *   reached at all fails them after `unresponsiveAfterMs` the same way.
  */
 import type { SnapshotApi } from "./snapshot-api.js";
 import type { PhysicalType } from "../types.js";

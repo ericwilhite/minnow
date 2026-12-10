@@ -22,6 +22,7 @@ import { Broker } from "../owner/broker.js";
 import { ProtocolClient } from "../owner/client.js";
 import { composeEngine } from "../owner/compose.js";
 import { OwnerConnector, type OwnerHandle, type StartOwner } from "../owner/connector.js";
+import { OwnerUnreachableError } from "../owner/errors.js";
 import {
   LIVENESS_IDLE_RELEASE_MS,
   hostLockName,
@@ -31,6 +32,7 @@ import {
 import { startOwnerHost, type OwnerEngineFactory, type OwnerHost } from "../owner/host.js";
 import {
   ALIVE_INTERVAL_MS,
+  OWNER_SILENT_FAIL_MS,
   PROTOCOL_VERSION,
   SILENCE_DEADLINE_MS,
   SILENT_PROBES_LIMIT,
@@ -235,6 +237,7 @@ function tab(
     readonly mobile?: boolean;
     readonly onSuperseded?: () => void;
     readonly silenceDeadlineMs?: number;
+    readonly silentFailMs?: number;
     readonly handshakeTimeoutMs?: number;
     readonly announcements?: boolean;
     readonly brokerTimeoutMs?: number;
@@ -280,6 +283,7 @@ function tab(
     ...(options.silenceDeadlineMs === undefined
       ? {}
       : { silenceDeadlineMs: options.silenceDeadlineMs }),
+    ...(options.silentFailMs === undefined ? {} : { silentFailMs: options.silentFailMs }),
     ...(options.handshakeTimeoutMs === undefined
       ? {}
       : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
@@ -3168,4 +3172,103 @@ describe("P2: acknowledged registration survives independent loss", () => {
     },
     90_000,
   );
+});
+
+/**
+ * Law (multi-tab plan item 3): a still-connected owner silent for `OWNER_SILENT_FAIL_MS` fails
+ * every waiting caller and refuses new requests at once, without ending the connection or taking
+ * the owner's place; a busy owner that keeps sending `alive` is never mistaken for it. Silence is
+ * modelled by an owner that sends `alive` only once a minute and answers nothing while it spins;
+ * no ping goes out during it (the probe deadline is far away).
+ */
+describe("item 3: a silent owner's callers fail at the bound; the connection stays", () => {
+  async function silentOwner(bound = 300) {
+    const w = world();
+    const a = tab(w, { settings: { aliveIntervalMs: 60_000 } });
+    await a.connector.start();
+    await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT, name TEXT)");
+    await a.client.query("INSERT INTO t VALUES ($1, $2, $3)", [1, 0, "x"]);
+    const b = tab(w, { silentFailMs: bound, silenceDeadlineMs: 30_000 });
+    await b.connector.start();
+    return { w, a, b, generation: b.client.generation };
+  }
+  const outcome = (promise: Promise<unknown>) => {
+    const started = Date.now();
+    return promise.then(
+      () => ({ ok: true as const, ms: Date.now() - started, error: null }),
+      (error: unknown) => ({ ok: false as const, ms: Date.now() - started, error }),
+    );
+  };
+
+  it("pins the bound well above the measured alive gap and below 0.20's frozen-leader wait + 2 s", () => {
+    expect(OWNER_SILENT_FAIL_MS).toBe(12_000);
+    expect(OWNER_SILENT_FAIL_MS).toBeGreaterThan(4 * SILENCE_DEADLINE_MS);
+  });
+
+  it("fails a waiting read at the bound, refuses new requests fast, and recovers when the owner speaks", async () => {
+    const { b, generation } = await silentOwner();
+    const busy = outcome(b.client.query("SELECT spin($1)", [1_200]));
+    const failed = await busy;
+    expect(failed.ok).toBe(false);
+    expect(failed.ms).toBeGreaterThanOrEqual(250);
+    expect(failed.ms).toBeLessThan(900);
+    expect(failed.error).toBeInstanceOf(OwnerUnreachableError);
+    expect(failed.error).toMatchObject({ effect: "unknown" });
+    expect((failed.error as Error).message).toMatch(/sent nothing for \d+ ms/u);
+    // While silent: refused at once, never sent.
+    const fast = await outcome(b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]));
+    expect(fast.ok).toBe(false);
+    expect(fast.ms).toBeLessThan(50);
+    expect(fast.error).toMatchObject({ effect: "none" });
+    // The spin ends; its late reply settles the abandoned request on the same connection.
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    expect(b.client.generation).toBe(generation);
+    await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1]);
+    // The refused write never ran: exactly one increment.
+    expect(await value(b.client)).toBe(1);
+  });
+
+  it("a busy owner that keeps sending alive is never failed, however long its statement", async () => {
+    const w = world();
+    const a = tab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.connector.start();
+    const b = tab(w, { silentFailMs: 300, silenceDeadlineMs: 30_000 });
+    await b.connector.start();
+    const spin = await outcome(b.client.query("SELECT spin($1)", [1_200]));
+    expect(spin.ok, String(spin.error)).toBe(true);
+    expect(b.client.silent).toBe(false);
+  });
+
+  it("loses a transaction whose statement failed at the bound: it cannot be committed", async () => {
+    const { b, generation } = await silentOwner();
+    await b.client.query("BEGIN", [], { session: 1 });
+    await b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { session: 1 });
+    const failed = await outcome(b.client.query("SELECT spin($1)", [1_200], { session: 1 }));
+    expect(failed.error).toMatchObject({ effect: "unknown" });
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    expect(b.client.generation).toBe(generation);
+    expect([...b.client.lostSessions]).toEqual([1]);
+    // Its caller never learned what the transaction holds: COMMIT is refused, ROLLBACK ends it.
+    const commit = await outcome(b.client.query("COMMIT", [], { session: 1 }));
+    expect(commit.error).toMatchObject({ name: "SessionLostError" });
+    await b.client.query("ROLLBACK", [], { session: 1 });
+    expect(b.client.lostSessions.size).toBe(0);
+    expect(await value(b.client)).toBe(0);
+  });
+
+  it("an autocommit write waiting at the bound is outcome-unknown and still runs exactly once", async () => {
+    const { b, generation } = await silentOwner();
+    const spin = outcome(b.client.query("SELECT spin($1)", [1_200]));
+    const write = outcome(
+      b.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], { mutation: true }),
+    );
+    const [, written] = await Promise.all([spin, write]);
+    expect(written.ok).toBe(false);
+    expect(written.ms).toBeLessThan(900);
+    expect(written.error).toMatchObject({ name: "OutcomeUnknownError" });
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    expect(b.client.generation).toBe(generation);
+    // Its wire sequence was kept: the late answer settled it, and nothing ran it again.
+    expect(await value(b.client)).toBe(1);
+  });
 });

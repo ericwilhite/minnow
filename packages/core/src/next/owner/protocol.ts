@@ -251,11 +251,20 @@ export const ALIVE_INTERVAL_MS = 1_000;
  * client reconnects and resends (see "Liveness" for hidden holders, the backoff and
  * `SILENT_PROBES_LIMIT`). 2.5 × `ALIVE_INTERVAL_MS`: above the worst gap measured between `alive`
  * messages in Chromium and Firefox (1.04 s; headless Playwright, visible tabs: hidden tabs could
- * not be produced there). WebKit's owner sends no `alive` of its own while it runs a long
- * statement, so the probe, not the value, keeps a slow owner's clients connected: a false alarm
- * costs one message, never a reconnect.
+ * not be produced there), and in WebKit (1.05 s over a 15.5 s scan, OPFS and IndexedDB; the
+ * multi-tab lane's F10). A false alarm costs one message, never a reconnect.
  */
 export const SILENCE_DEADLINE_MS = 2_500;
+/**
+ * A client with requests in flight that has heard nothing from its still-connected owner for this
+ * long fails every waiting caller (client.ts `ownerSilent`) and refuses new requests at once until
+ * the owner speaks again; the connection, its probes and its reconnect stay (connector.ts
+ * "Losing the owner"). Far above the worst measured gap between `alive` messages (1.05 s in
+ * Chromium, Firefox and WebKit, also during a long statement), so a busy owner never reaches it;
+ * close to 0.20's 10 s for a frozen OPFS leader. Nobody takes over: a hung owner still holds the
+ * fence.
+ */
+export const OWNER_SILENT_FAIL_MS = 12_000;
 /**
  * Unanswered `ping`s after which a client treats its connection as dead, even when its owner still
  * holds the host lock or is the one rediscovery returns: a broker's answer, or a held lock, shows

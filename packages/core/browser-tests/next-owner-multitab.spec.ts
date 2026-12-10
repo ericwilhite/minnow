@@ -185,27 +185,45 @@ test("F7 a frozen owner tab stalls the other tab", async ({ page, context, brows
   expect(read.ok).toBe(true);
 });
 
-test("F9 a hung owner worker stalls the other tab; its read then fails with no effect", async ({
+test("F9 a hung owner worker fails the other tab's calls within 12 s, then serves it again", async ({
   page,
   context,
 }) => {
+  test.setTimeout(180_000);
   const name = dbName("hung");
   const a = await seeded(page, name, true);
   const b = await tab(await context.newPage());
   await call(b, "open", name, { store, broker: true });
   await call(b, "query", "SELECT 1");
   await call(b, "hangOwner", 40_000);
+  const hungAt = Date.now();
   await b.waitForTimeout(100);
   const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
   const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
-  record("F9-owner-hung", { read, write, status: await call(b, "status") });
+  // Nobody takes over while the hung owner holds the host and fence locks. Once it thaws (40 s),
+  // the other tab is served again: retry the write until it commits.
+  const after: unknown[] = [];
+  let committed: Awaited<ReturnType<typeof call<"execute">>> | null = null;
+  while (committed === null && Date.now() - hungAt < 130_000) {
+    const attempt = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+    after.push({ at: Date.now() - hungAt, ok: attempt.ok, error: attempt.error });
+    if (attempt.ok) committed = attempt;
+    else await b.waitForTimeout(1_000);
+  }
+  const final = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  record("F9-owner-hung", { read, write, after, final, status: await call(b, "status") });
   void a;
-  // No tab can take over while the hung owner holds the host and fence locks, so the read waits
-  // (about 45 s today; bounding it is separate work). It then fails knowing it changed nothing:
-  // query() cannot change the database.
-  expect(read.ms).toBeGreaterThan(20_000);
+  // The read fails at the silence bound (12 s), knowing it changed nothing.
+  expect(read.ms).toBeGreaterThan(11_000);
+  expect(read.ms).toBeLessThan(15_000);
   expect(read).toMatchObject({ ok: false, error: "OwnerUnreachableError", effect: "none" });
   expect(read.message).toMatch(/read outside any transaction and changed nothing/u);
+  // While the owner is known silent, a new call fails at once and never runs.
+  expect(write).toMatchObject({ ok: false, effect: "none" });
+  expect(write.ms).toBeLessThan(1_000);
+  // After the thaw a write commits, exactly once in total.
+  expect(committed?.ok).toBe(true);
+  expect(final.rows).toEqual([{ n: 1 }]);
 });
 
 test("F10 a healthy owner running a long query keeps answering well inside 12 s", async ({
