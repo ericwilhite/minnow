@@ -1,4 +1,8 @@
 import { ownedController, ownedOrNone } from "../signals.js";
+import { ParseBudgetError } from "../format/manifest-codec.js";
+import { MemoryAdmissionError } from "../memory-values.js";
+import { PageBudgetError } from "../page/reader.js";
+import { ReadDeniedError } from "../storage/extents.js";
 import type { NativeInputTargets } from "./native-target-guard.js";
 import type { NativeParameterBinding } from "./native-parameters.js";
 import { ModifySpool, modifySpoolBytes, wideRowStepBytes } from "./modify-spool.js";
@@ -2224,7 +2228,7 @@ export class QueryExecution implements Execution {
     const error =
       raw instanceof WindowError
         ? new ExecutionError(raw.message, "MINNOW_WINDOW_ERROR", raw.code, { cause: raw })
-        : raw;
+        : escapedBudgetRefusal(raw);
     if (!this.#controller.signal.aborted) this.#controller.abort(error);
     // No preparation credit outlives the execution.
     this.#preparation?.close();
@@ -2245,6 +2249,29 @@ export class QueryExecution implements Execution {
       reject();
     }
   }
+}
+
+/**
+ * A reader's budget refusal (`PageBudgetError`, `ParseBudgetError`, `ReadDeniedError`) is a
+ * signal its own caller may retry on (owner/prefix-images.ts does). One that reaches the
+ * statement was not retried: the statement is refused memory, typed (53200), with the refusal as
+ * its `cause` — never the untyped internal error.
+ */
+function escapedBudgetRefusal(error: unknown): unknown {
+  if (!(
+    error instanceof PageBudgetError ||
+    error instanceof ParseBudgetError ||
+    error instanceof ReadDeniedError
+  ))
+    return error;
+  const typed = new MemoryAdmissionError(
+    "statement read",
+    error.bytes,
+    0,
+    "needs more memory than the statement's admitted budget holds",
+  );
+  Object.defineProperty(typed, "cause", { value: error, configurable: true, writable: true });
+  return typed;
 }
 
 /** A known native helper can bound its complete step from its actual columns. */

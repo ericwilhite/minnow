@@ -2,6 +2,7 @@
 import type { ChunkOutput, MemoryOutputNeed } from "../access/snapshot.js";
 import type { ByteBudget } from "../access/space.js";
 import { OBJECT_OVERHEAD_BYTES } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { PhysicalType } from "../types.js";
 import { allocateData, type VectorData } from "../vector/vector.js";
 
@@ -48,7 +49,14 @@ export class MemoryOutputs {
     const bytes =
       OBJECT_OVERHEAD_BYTES +
       needs.reduce((sum, need) => sum + need.bytes + 24 * OBJECT_OVERHEAD_BYTES + 8, 0);
-    if (!this.budget.allocate(bytes)) throw new RangeError("Admitted memory output did not fit");
+    // The statement's budget cannot hold the row it must read: a memory refusal (53200).
+    if (!this.budget.allocate(bytes))
+      throw new MemoryAdmissionError(
+        "memory read output",
+        bytes,
+        0,
+        "needs more memory than the statement's admitted budget holds",
+      );
     try {
       const out = needs.map((need, i): ChunkOutput => {
         const type = this.types[i];

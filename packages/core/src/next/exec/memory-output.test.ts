@@ -121,7 +121,9 @@ it.each(seedsFor("next-native-memory-outputs", [0xc431, 0xc432]))(
             reach.reach("reused");
             const large = need(type, rows * 2, payload * 2 + 1);
             allowed = false;
-            expect(() => outputs.prepare([large])).toThrow("Admitted memory output did not fit");
+            expect(() => outputs.prepare([large])).toThrow(
+              expect.objectContaining({ sqlState: "53200", code: "MINNOW_MEMORY_ADMISSION" }),
+            );
             expect(used).toBe(charged);
             expect(outputs.prepare([first])).toBe(a);
             reach.reach("refused-before-growth");
