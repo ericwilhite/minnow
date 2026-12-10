@@ -3487,6 +3487,8 @@ export const DIRECTORY_APPEND_REACH = [
   "multi-group flush",
   "mixed mutations",
   "bounded tail after mutation",
+  "carry over earlier deletion",
+  "amortized mixed encoding",
   "singleton append",
   "geometric tail",
   "changed page",

@@ -40,6 +40,25 @@ function canonical(counts: readonly number[]): void {
   }
 }
 const reach = createReach("next-directory-append", DIRECTORY_APPEND_REACH);
+/** Counts group references encoded into directory pages ("MGP1") from here on. */
+function countEncodedGroups(h: Harness): { groups: number } {
+  const encoded = { groups: 0 };
+  const begin = h.space.beginWrite.bind(h.space);
+  h.space.beginWrite = (...args) => {
+    const w = begin(...args),
+      write = w.write.bind(w);
+    w.write = async (parts) => {
+      for (const bytes of parts)
+        if (bytes[0] === 77 && bytes[1] === 71 && bytes[2] === 80 && bytes[3] === 49)
+          encoded.groups += decodeGroupPage(bytes, FREE).value.length;
+      return write(parts);
+    };
+    return w;
+  };
+  return encoded;
+}
+/** The header's O(N log GROUPS_PER_PAGE) bound for N flushed groups, as N·(2 + ⌈log2 N⌉). */
+const encodingBound = (groups: number) => groups * (2 + Math.ceil(Math.log2(groups)));
 for (const seed of seedsFor("next-directory-append", [27951, 27952, 27953, 27954]))
   it(`singleton flushes amortize directory encoding (${String(seed)})`, async () => {
     await fc.assert(
@@ -61,19 +80,7 @@ for (const seed of seedsFor("next-directory-append", [27951, 27952, 27953, 27954
                   })
                 ).id ?? 0;
             });
-            let encoded = 0;
-            const begin = h.space.beginWrite.bind(h.space);
-            h.space.beginWrite = (...args) => {
-              const w = begin(...args),
-                write = w.write.bind(w);
-              w.write = async (parts) => {
-                for (const bytes of parts)
-                  if (bytes[0] === 77 && bytes[1] === 71 && bytes[2] === 80 && bytes[3] === 49)
-                    encoded += decodeGroupPage(bytes, FREE).value.length;
-                return write(parts);
-              };
-              return w;
-            };
+            const encoded = countEncodedGroups(h);
             for (let k = 0; k <= count; k++) {
               await autocommit(path, (s) =>
                 s
@@ -97,9 +104,9 @@ for (const seed of seedsFor("next-directory-append", [27951, 27952, 27953, 27954
               lease.release();
             }
             expect(
-              encoded,
+              encoded.groups,
               "append must not repeatedly encode the growing prefix",
-            ).toBeLessThanOrEqual(count * (2 + Math.ceil(Math.log2(count))));
+            ).toBeLessThanOrEqual(encodingBound(count));
             expect(
               pageCount,
               "partial-page reuse must stay bounded by a geometric tail",
@@ -162,6 +169,12 @@ async function locateKey(statement: Statement, table: number, id: number): Promi
     keys.close();
   }
 }
+/** Where main's one-group flushes carried a page holding a deletion, by `base` (the #139 gate's
+ * trace of main): every mixed history reaches all four, so no one shape stands in for the rest. */
+const CARRY_BOUNDARIES: Record<number, readonly number[]> = {
+  16: [32, 64, 96, 112],
+  32: [64, 128, 192, 256],
+};
 for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]))
   it(`mixed edits cannot accumulate a linear partial tail (${String(seed)})`, async () => {
     await fc.assert(
@@ -187,6 +200,11 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
                   })
                 ).id ?? 0;
             });
+            const encoded = countEncodedGroups(h);
+            // Published group counts at which a lone flush carried a page holding a deletion.
+            const carries = new Set<number>();
+            const published = () =>
+              path.state().root.tables.find((x) => x.tableId === t)?.groupCount ?? 0;
             const append = async (groups: number) => {
               const ids = Array.from({ length: groups * width }, (_, k) => nextGroup * width + k);
               await autocommit(path, (s) => s.table(t).insert(batch(ints(ids)), null));
@@ -194,7 +212,7 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
               nextGroup += groups;
               await path.quiesce();
             };
-            const bounded = async (expectedGroups: number) => {
+            const bounded = async (expectedGroups: number, before?: number) => {
               const table = need(path.state().root.tables.find((x) => x.tableId === t));
               expect(table.groupCount, "published groups at the edit boundary").toBe(
                 expectedGroups,
@@ -207,6 +225,16 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
                   pages.length,
                   "mixed mutations must not accumulate a linear partial tail",
                 ).toBeLessThanOrEqual(1 + Math.ceil(Math.log2(Math.max(1, table.groupCount))));
+                // One group was published by this flush alone, and the page it landed in also
+                // holds earlier groups and an earlier deletion: a carry over the deletion.
+                const last = need(pages.at(-1));
+                if (
+                  before !== undefined &&
+                  table.groupCount === before + 1 &&
+                  last.groupCount > 1 &&
+                  last.liveRowCount < last.rowCount
+                )
+                  carries.add(table.groupCount);
               } finally {
                 lease.release();
               }
@@ -220,11 +248,12 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
               // Check it at once, since the next batch would rewrite a wrong carry.
               else
                 for (const end = nextGroup + groups - 2; nextGroup < end;) {
-                  const k = nextGroup % base;
+                  const k = nextGroup % base,
+                    before = published();
                   await append(
                     k === 0 || k === base - 1 ? 1 : Math.min(end - nextGroup, base - 1 - k),
                   );
-                  if (k === 0) await bounded(nextGroup - 1);
+                  if (k === 0) await bounded(nextGroup - 1, before);
                 }
               // Leave the last group live until the log recycle after the delete.
               await append(1);
@@ -241,6 +270,16 @@ for (const seed of seedsFor("next-directory-mixed", [27961, 27962, 27963, 27964]
               reach.reach("mixed mutations");
               reach.reach("bounded tail after mutation");
             }
+            expect(
+              encoded.groups,
+              "mixed edits must not repeatedly encode the directory from an earlier deletion",
+            ).toBeLessThanOrEqual(encodingBound(nextGroup));
+            reach.reach("amortized mixed encoding");
+            expect(
+              [...carries],
+              "a lone flush carries a page holding a deletion at each of main's boundaries",
+            ).toEqual(CARRY_BOUNDARIES[base]);
+            reach.reach("carry over earlier deletion");
             path = await h.reopen();
             const view = path.pin();
             try {
