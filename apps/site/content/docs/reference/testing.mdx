@@ -193,10 +193,10 @@ and writes the list and why each file runs to the run's summary. It also builds 
 Up to eight Linux jobs run the selected files against that build, without coverage, split by
 measured duration (about eight minutes of test time per part), and stop together when one fails.
 Each job refuses the build unless it comes from the same commit and every built file matches the
-hash the selection job recorded. Another job runs the version check, Prettier and ESLint on the changed
-files, the whole typecheck, the site build, the API contract, the fast SQLLogicTest profile, and
-the heap plateau. The `Affected tests and checks` check requires all of them and fails unless the
-parts together ran every selected file exactly once.
+hash the selection job recorded. Another job runs the version check, Prettier and ESLint on the
+changed files, the whole typecheck, the site build, the API contract, the fast SQLLogicTest
+profile, and the heap plateau. The `Affected tests and checks` check requires all of them and
+fails unless the parts together ran every selected file exactly once.
 
 A pull request does not run, and leaves to the whole gate on `main`: unaffected unit test files,
 the coverage floors, lint's type-aware rules on unchanged files, the oldest-Node suite, the

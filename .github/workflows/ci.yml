@@ -92,9 +92,11 @@ jobs:
           path: selection.json
           retention-days: 7
       # The parts test this build rather than each rebuilding it (about a minute each). The
-      # manifest names the commit it was built from and every file's hash; a part refuses a build
-      # that is missing, from another commit, or not exactly these files.
+      # manifest names the commit it was built from and the hash of every file the tests read
+      # (packages/*/dist and the playground types); a part refuses a build that is missing, from
+      # another commit, or not exactly these files. bash: pipefail, so a missing path fails.
       - name: Record the build
+        shell: bash
         run: |
           find packages/*/dist apps/site/public/playground-types.json -type f -print0 \
             | sort -z | xargs -0 sha256sum > build.sha256
@@ -111,7 +113,7 @@ jobs:
           if-no-files-found: error
           # dist/ holds each project's .tsbuildinfo; the manifest lists them too.
           include-hidden-files: true
-          retention-days: 1
+          retention-days: 7
 
   affected-static:
     name: Affected checks (format, types, lint, build, API, SQLLogicTest, heap)
@@ -162,6 +164,7 @@ jobs:
         with:
           name: affected-build
       - name: Require this commit's build
+        shell: bash
         run: |
           test -s build.commit && test -s build.sha256 || { echo "::error::The build manifest is missing"; exit 1; }
           if [ "$(cat build.commit)" != "$GITHUB_SHA" ]; then
