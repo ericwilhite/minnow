@@ -263,9 +263,10 @@ export interface Grant {
   /** Rule 5. */
   borrow(bytes: number, signal?: AbortSignal): Promise<Loan>;
   /**
-   * Grows the outstanding loan by `bytes` from progress this grant already holds for its steps
-   * (an admitted progress lane): never waits and never takes from another holder or the shared
-   * reserve. False when there is no loan, or no such room. Optional: plain grants have none.
+   * Grows the outstanding loan by `bytes`, now or not at all: never waits and never takes from
+   * another holder. A grant with an admitted progress lane grows within that lane; a plain grant
+   * grows from the shared reserve, only while nothing is queued and within the reserve. The loan
+   * stays one loan, repaid whole. False when there is no loan, or no such room.
    */
   extendLoan?(bytes: number): boolean;
   /** Rule 7. */
@@ -1254,6 +1255,8 @@ class GrantImpl implements Grant {
   allocated = 0;
   /** Bytes lent from the reserve. */
   loan = 0;
+  /** Bytes `extendLoan` added to the outstanding loan (repaid with it). */
+  loanGrown = 0;
   loanPending = false;
   closed = false;
   reclaim: ((bytes: number) => unknown) | null = null;
@@ -1361,14 +1364,16 @@ class GrantImpl implements Grant {
           bytes,
           repay: () => {
             if (repaid || this.closed) return;
-            if (bytes > this.held - this.allocated)
+            const total = bytes + this.loanGrown;
+            if (total > this.held - this.allocated)
               throw new RangeError(`${this.label} must free its loaned bytes before repaying`);
             repaid = true;
             this.loan = 0;
-            this.governor.repaid(bytes);
+            this.loanGrown = 0;
+            this.governor.repaid(total);
             // Loan bytes came from the governor: they never join a parent credit.
-            this.held -= bytes;
-            this.governor.give(bytes);
+            this.held -= total;
+            this.governor.give(total);
           },
         };
       },
@@ -1377,6 +1382,12 @@ class GrantImpl implements Grant {
         throw error;
       },
     );
+  }
+
+  extendLoan(bytes: number): boolean {
+    this.governor.assertMutable();
+    if (this.closed || this.loan === 0 || this.loanPending) return false;
+    return this.governor.extendLoan(this, bytes);
   }
 
   onReclaimRequest(callback: (bytes: number) => unknown): void {
@@ -1397,6 +1408,7 @@ class GrantImpl implements Grant {
     this.allocated = 0;
     if (loan > 0) this.governor.repaid(loan);
     this.loan = 0;
+    this.loanGrown = 0;
     // Loan bytes return to the governor; the rest to an open parent credit.
     if (loan > 0) this.governor.give(loan);
     this.#giveBack(held - loan);
@@ -2868,6 +2880,32 @@ export class Governor implements MemoryGovernor {
   /** Bytes out on loans (for invariant checks). */
   get loanedBytes(): number {
     return this.#loaned;
+  }
+
+  /**
+   * Grows `grant`'s outstanding loan by `bytes` from the reserve, now or not at all: never waits,
+   * never ahead of a queued request, never past the reserve. The loan stays one loan; its repay
+   * returns the grown bytes too.
+   */
+  extendLoan(grant: GrantImpl, bytes: number): boolean {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new RangeError("Bad loan extension");
+    if (
+      this.#loans.length > 0 ||
+      this.#reads.length > 0 ||
+      this.#holders.length > 0 ||
+      this.#session.length > 0 ||
+      this.#admissions.length > 0 ||
+      grant.loan + bytes > this.reserveBytes
+    )
+      return false;
+    if (!this.#room(bytes, true)) return false;
+    this.#take(bytes);
+    this.#loaned += bytes;
+    grant.held += bytes;
+    grant.loan += bytes;
+    grant.loanGrown += bytes;
+    this.#observeGrant(grant.label, "loan", bytes);
+    return true;
   }
 
   grow(grant: GrantImpl, bytes: number): boolean {

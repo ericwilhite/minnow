@@ -117,6 +117,45 @@ describe("memory governor: admission and progress", () => {
     loan.repay();
     expect(grant.held).toBe(MiB);
   });
+
+  it("grows a loan in place within the reserve, never past it or a queue, and repays it whole", async () => {
+    const governor = new Governor(16 * MiB);
+    const grant = await governor.admit({ label: "g", minimumBytes: MiB, spillable: true });
+    expect(grant.extendLoan?.(1024)).toBe(false); // no loan to grow
+    const loan = await grant.borrow(MiB);
+    expect(grant.extendLoan?.(MiB / 2)).toBe(true);
+    expect(grant.loaned).toBe(MiB + MiB / 2);
+    expect(governor.loanedBytes).toBe(MiB + MiB / 2);
+    expect(grant.extendLoan?.(governor.reserveBytes)).toBe(false); // past the reserve
+    // A queued request goes first: the loan cannot grow ahead of it.
+    const other = await governor.admit({ label: "o", minimumBytes: MiB, spillable: true });
+    const rest =
+      governor.capBytes - governor.reserveBytes - governor.usedBytes + governor.loanedBytes;
+    const holder = await governor.admit({ label: "h", minimumBytes: rest, spillable: false });
+    let served = false;
+    const queued = other.borrow(governor.reserveBytes - governor.loanedBytes + 1).then((l) => {
+      served = true;
+      return l;
+    });
+    await Promise.resolve();
+    expect(served).toBe(false);
+    expect(grant.extendLoan?.(1024)).toBe(false);
+    expect(grant.allocate(MiB + MiB / 2 + MiB)).toBe(true);
+    expect(() => {
+      loan.repay();
+    }).toThrow(RangeError); // its bytes are still allocated
+    grant.free(MiB + MiB / 2 + MiB);
+    loan.repay();
+    expect(grant.loaned).toBe(0);
+    expect(grant.held).toBe(MiB);
+    // The repaid bytes, grown ones included, served the queued loan: only it is lent now.
+    const next = await queued;
+    expect(governor.loanedBytes).toBe(next.bytes);
+    next.repay();
+    expect(governor.loanedBytes).toBe(0);
+    for (const g of [grant, other, holder]) g.close();
+    expect(governor.usedBytes).toBe(0);
+  });
 });
 
 describe("synchronous admission (ruling R14, ported from rebuild/exec 3ad7c99)", () => {

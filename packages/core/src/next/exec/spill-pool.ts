@@ -68,9 +68,10 @@ export class Pool implements ByteCharge {
     /** Shared emit workspace charges only the part outside its prepaid envelope. */
     readonly splitOverflow = false,
     /**
-     * A step may grow its one loan within the progress the grant already holds (`extendLoan`).
-     * Only for an owner whose whole row step lives in this pool: a modification's conflict row
-     * beside its RETURNING copy. Elsewhere a second request inside a step stays an error.
+     * A step may grow its one loan (`Grant.extendLoan`). Only for an owner whose whole row step
+     * lives in this pool: a modification's conflict row beside its RETURNING copy, a JSON
+     * aggregate's captured group key beside its values. Elsewhere a second request inside a step
+     * stays an error.
      */
     readonly growsStep = false,
   ) {

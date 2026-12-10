@@ -165,8 +165,10 @@ export class ReservedGrant implements Grant {
     return this.extra.borrow(bytes, signal);
   }
   extendLoan(bytes: number): boolean {
-    if (this.#closed || this.#closing || this.#loan === null || this.progress === null)
-      return false;
+    if (this.#closed || this.#closing) return false;
+    // Without a progress lane, loans are the growth account's, from the shared reserve.
+    if (this.progress === null) return this.extra.extendLoan?.(bytes) ?? false;
+    if (this.#loan === null) return false;
     if (!this.progress.extend(bytes)) return false;
     this.#loanExtra += bytes;
     this.#loanGrown += bytes;

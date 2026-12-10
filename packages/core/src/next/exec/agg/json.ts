@@ -176,7 +176,9 @@ export class JsonAggregateOperator implements Operator, JsonAggregateHost {
   ) {
     this.#grants = new SortGrants(shared.grant, shared.loans);
     this.#ownGrant = this.#grants.fork(ownMinimum(rel), 0);
-    this.pool = new Pool(new Charge(this.#ownGrant), ownMinimum(rel));
+    // A group's captured key row stays in the step while its values are written and read:
+    // that step may grow its one loan (`Pool` growsStep).
+    this.pool = new Pool(new Charge(this.#ownGrant), ownMinimum(rel), false, true);
     this.#semanticStep = new SemanticStep(this.pool, this.#ownGrant, this.#controller.signal);
     this.#files = new SpillFiles(shared.spill, shared.queryId, {
       allocate: () => false,

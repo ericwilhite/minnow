@@ -647,10 +647,12 @@ producer. Allocation never waits: data-dependent state spills or runs at its min
 Breakers and the result sink borrow from their own `StepLoans` credit, including unused
 fixed space, rather than queueing for the owner's shared reserve. A local loan must be
 freed and repaid before the next local loan. A step that finds more to hold may grow its
-outstanding loan within the same `StepLoans` capacity (`extendLoan`): it never waits and never
-takes from another holder or the shared reserve. Only a modification's pool asks for this (an
-upsert's conflict row beside its RETURNING copy); every other pool's second request inside a
-step stays an error. The read lease's ownership conversion is
+outstanding loan (`extendLoan`), now or not at all: within the same `StepLoans` capacity, or,
+for a grant without a progress lane, from the shared reserve while nothing is queued and within
+the reserve. It never waits and never takes from another holder, and the loan is repaid whole.
+Only a modification's pool (an upsert's conflict row beside its RETURNING copy) and a JSON
+aggregate's pool (a captured group key beside its values) ask for this; every other pool's
+second request inside a step stays an error. The read lease's ownership conversion is
 separate: its destination is charged before its I/O allocation is freed. `transferCredit`
 is never used on a live lease or loan-backed charge. There is no owner-level restart or
 spill service that can rescue a cycle involving pinned inputs.
