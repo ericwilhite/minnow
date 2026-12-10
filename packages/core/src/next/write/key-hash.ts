@@ -743,18 +743,20 @@ export class KeyDelta implements OrderHost {
     keep: KeepEntry | null = null,
     check: (() => void) | null = null,
     workspace: Charge = this._charge,
+    pause: () => Promise<void> = yieldTask,
   ): MaybePromise<void> {
     const work = this.#sortedWork(bound, visit, keep, check, workspace);
     const resume = (): MaybePromise<void> => {
       const next = work.next();
-      return next.done
-        ? undefined
-        : next.value.then(resume, (error: unknown) => {
-            // A consumer drain may reject. Close the suspended generator so its workspace and
-            // retained traversal ownership settle before the publication owner retries.
-            work.return(undefined);
-            throw error;
-          });
+      if (next.done) return undefined;
+      // A task turn is the caller's (`pause`: the idle fold yields at background priority).
+      const wait = next.value === TURN ? pause() : next.value;
+      return wait.then(resume, (error: unknown) => {
+        // A consumer drain may reject. Close the suspended generator so its workspace and
+        // retained traversal ownership settle before the publication owner retries.
+        work.return(undefined);
+        throw error;
+      });
     };
     return resume();
   }
@@ -765,7 +767,7 @@ export class KeyDelta implements OrderHost {
     keep: KeepEntry | null,
     check: (() => void) | null,
     workspace: Charge,
-  ): Generator<Promise<void>, void, unknown> {
+  ): Generator<Promise<void> | typeof TURN, void, unknown> {
     if (this._releaseRequested) throw new RangeError("A released key delta cannot be traversed");
     this._activeTraversals++;
     let workspaceBytes = 0;
@@ -1060,11 +1062,16 @@ function emitEntries(
   }
 }
 
+/** A task turn a traversal asks its caller for (`forEachSorted`'s `pause`), not an I/O wait. */
+const TURN = Symbol("task turn");
+
 /** A checkpoint never starts a clock; nested traversals spend the same worker task budget. */
-function* checkpoint(check: (() => void) | null): Generator<Promise<void>, void, unknown> {
+function* checkpoint(
+  check: (() => void) | null,
+): Generator<Promise<void> | typeof TURN, void, unknown> {
   check?.();
   if (taskClock.due()) {
-    yield yieldTask();
+    yield TURN;
     check?.();
   }
 }
@@ -1075,7 +1082,7 @@ function* sortIndices(
   count: number,
   compare: (a: number, b: number) => number,
   check: (() => void) | null,
-): Generator<Promise<void>, void, unknown> {
+): Generator<Promise<void> | typeof TURN, void, unknown> {
   let operations = 0;
   for (let start = count >>> 1, end = count; end > 1;) {
     if (start > 0) start--;

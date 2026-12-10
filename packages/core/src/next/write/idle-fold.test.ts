@@ -9,6 +9,7 @@
 import { describe, expect, it } from "vitest";
 import { SimDisk } from "../storage/sim-disk.js";
 import type { WritePathImpl } from "./engine.js";
+import type { BackgroundHost } from "../task.js";
 import { probe, sweep, verify, type Outcome } from "./crash-sweep.test-support.js";
 import {
   autocommit,
@@ -354,6 +355,72 @@ describe("idle fold (F8)", () => {
     expect(worst).toBeLessThan(50);
     await harness.close();
   });
+
+  it("encodes a fold behind foreground work, through background-priority turns", async () => {
+    let posted = 0;
+    const foldHost: BackgroundHost = {
+      setTimeout: (callback, ms) => setTimeout(callback, ms),
+      now: () => performance.now(),
+      postBackground: (callback) => {
+        posted++;
+        setImmediate(callback);
+      },
+    };
+    const harness = new Harness("strict", "memory", undefined, undefined, {
+      foldRows: 1024,
+      foldHost,
+    });
+    const path = await harness.open();
+    const t = await table(path);
+    for (let from = 0; from < 50_000; from += 10_000) await insert(path, t, from, 10_000);
+    // The writes themselves (no fold has frozen them) never take a background turn.
+    expect(posted).toBe(0);
+    await until(() => residentRows(path, t) === 0);
+    expect(posted).toBeGreaterThan(0);
+    expect(await ids(path, t)).toEqual(range(0, 50_000));
+    await harness.close();
+  });
+
+  for (const [waiter, wait] of [
+    [
+      "quiesce",
+      (path: WritePathImpl, harness: Harness) => path.quiesce().then(() => harness.close()),
+    ],
+    ["close", (_: WritePathImpl, harness: Harness) => harness.close()],
+  ] as const)
+    it(`${waiter} waiting on a fold finishes though background turns never come (escalation)`, async () => {
+      // A foreground that never lets background tasks run, and no aging timer: only escalation
+      // can resume the fold's pause the waiter finds pending.
+      let posted = 0;
+      const foldHost: BackgroundHost = {
+        setTimeout: () => 0,
+        now: () => performance.now(),
+        postBackground: () => {
+          posted++;
+        },
+      };
+      const harness = new Harness("strict", "sim", undefined, undefined, {
+        foldRows: 1024,
+        foldHost,
+      });
+      const path = await harness.open();
+      const t = await table(path);
+      for (let from = 0; from < 50_000; from += 10_000) await insert(path, t, from, 10_000);
+      await until(() => posted > 0);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        wait(path, harness),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            reject(new Error(`${waiter} still waits on a starved fold`));
+          }, 3000);
+        }),
+      ]).finally(() => clearTimeout(timer));
+      expect(harness.governor.usedBytes).toBe(0);
+      const reopened = await harness.open();
+      expect(await ids(reopened, t)).toEqual(range(0, 50_000));
+      await harness.close();
+    });
 
   it("close before the fold publishes cancels it: nothing publishes, every row reopens", async () => {
     let resume!: () => void;

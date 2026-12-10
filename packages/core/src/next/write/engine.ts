@@ -118,6 +118,8 @@ export type EngineInput = OpenWritePathInput & {
     readonly idleGarbageBytes?: number;
     /** The idle fold's row floor (F8; default `FOLD_ROWS`). */
     readonly foldRows?: number;
+    /** Tests: the host the idle fold's flush yields through (default `backgroundHost`). */
+    readonly foldHost?: BackgroundHost;
     /**
      * Tests: called at each step of a staging publication, for part `part` (the memtable's index
      * among those it stages in its table; −1 for the directory); a throw fails there.
@@ -314,7 +316,14 @@ import {
   type MergePlan,
   type MergePolicy,
 } from "./merge.js";
-import { beginTask, taskClock, yieldTask } from "../task.js";
+import {
+  backgroundHost,
+  beginTask,
+  createBackgroundYield,
+  taskClock,
+  yieldTask,
+  type BackgroundHost,
+} from "../task.js";
 import { residentChanged } from "./resident-epoch.js";
 import { VERIFY_CACHED_BYTES } from "../storage/verify-cached.js";
 import { GroupDirectory } from "./groups.js";
@@ -1166,6 +1175,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#logRecycleBytes = input.tuning?.logRecycleBytes ?? LOG_RECYCLE_BYTES;
     this.#idleGarbageBytes = input.tuning?.idleGarbageBytes ?? IDLE_GARBAGE_BYTES;
     this.#foldRows = input.tuning?.foldRows ?? FOLD_ROWS;
+    this.#foldHost = input.tuning?.foldHost ?? backgroundHost;
     this.#extentDeltas = input.extentDeltas ?? null;
     this.#afterDeltaPrepared = input.tuning?.afterDeltaPrepared ?? null;
     this.#publicationSwitch = input.tuning?.publicationSwitch ?? null;
@@ -6296,6 +6306,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   /** Waits until everything appended is durable and no flush can run (tests, benchmarks, close). */
   async quiesce(): Promise<void> {
+    // A fold flush it waits for yields at normal priority from here (F8, `#foldUrgent`).
+    this.#quiescing++;
+    this.#foldYield?.escalate();
+    try {
+      await this.#quiesceNow();
+    } finally {
+      this.#quiescing--;
+    }
+  }
+
+  async #quiesceNow(): Promise<void> {
     for (;;) {
       await this.#recycling;
       await this.#stagingDrops;
@@ -6478,6 +6499,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
   async #closeNow(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    // A fold flush stops at its next slice: that slice is not left waiting at background.
+    this.#foldYield?.escalate();
     this.#unregisterLifetime?.();
     this.#unregisterLifetime = null;
     this.#nativeSteps.cancel(new WritePathClosedError());
@@ -6819,6 +6842,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               // waits for the next idle check, which looks for foreground work again.
               if (this.#frozenBytes() + memtable.bytes > FOLD_FROZEN_BYTES) continue;
               this.maintenance.idleFolds += 1;
+              this.#foldFrozen.add(memtable);
             }
             memtable.state = "frozen";
             state.view = { ...state.view };
@@ -6943,6 +6967,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const writer = this.#space.beginWrite(`flush t${String(state.tableId)}`, {
       ownershipBudget: this.#metadataBudget,
     });
+    // Only the idle fold's own memtables encode behind foreground work (F8); a flush another
+    // flush, relief or recycle needs yields as before. Everything from the lock on is ordinary.
+    const pause = set.every((memtable) => this.#foldFrozen.has(memtable))
+      ? this.#foldPause
+      : yieldTask;
     this.#metadataWriters++;
     const outputs: RunSummary[] = [];
     const retired: ExtentRef[] = [];
@@ -7016,6 +7045,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.#metadataBudget,
               writer,
               outputs,
+              pause,
             );
             if (run.length === 0) continue;
             runs.set(index.id, run);
@@ -7068,6 +7098,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
               this.#metadataBudget,
               writer,
               outputs,
+              pause,
             );
             if (run.length === 0) continue;
             runs.set(index.id, run);
@@ -7081,7 +7112,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
           this.maintenance.stagedFolds += 1;
           continue;
         }
-        const groupRoot = await this.#writeGroup(writer, memtable);
+        const groupRoot = await this.#writeGroup(writer, memtable, pause);
         const rootBlob = need((await writer.write([encodeGroupRoot(groupRoot)])).blobs[0]);
         const deleted = memtable.deletedUnder(through, memtable.rowCount);
         let deletions: BlobRef | null = null;
@@ -7108,6 +7139,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
             this.#metadataBudget,
             writer,
             outputs,
+            pause,
           );
           if (run.length === 0) continue;
           runs.set(index.id, run);
@@ -8326,6 +8358,62 @@ export class WritePathImpl implements WritePath, EngineHooks {
     (this.#foldTimer as { unref?: () => void }).unref?.();
   }
 
+  readonly #foldHost: BackgroundHost;
+  /** Memtables the idle fold froze: a flush of only these yields behind foreground work. */
+  readonly #foldFrozen = new WeakSet<Memtable>();
+  #foldYield: ReturnType<typeof createBackgroundYield> | null = null;
+  /** The task clock's epoch when the fold last resumed: a later one means other tasks ran. */
+  #foldEpoch = -1;
+  #quiescing = 0;
+
+  /**
+   * The idle fold's flush pause, before its publication lock (F8 ruling 1, engine review). It
+   * yields at background priority (`createBackgroundYield`), so foreground requests run first,
+   * aging to one ordinary slice per `TIMER_TURN_MS`. It yields at normal priority whenever
+   * something may wait on the flush (`#foldUrgent`), and escalates a waiting pause when owner
+   * growth queues meanwhile. Nothing in it waits for the database to go idle.
+   */
+  readonly #foldPause = (): Promise<void> => {
+    this.#foldYield ??= createBackgroundYield(this.#foldHost, {
+      normal: yieldTask,
+      urgent: () => this.#foldUrgent(),
+      // Without background priority: foreground is running or queued (a reader, a writer, or
+      // tasks that began since the fold's last turn, such as the server's dispatch).
+      busy: () =>
+        this.shared.readers.count > 0 ||
+        this.#holder !== null ||
+        this.#queue.length > 0 ||
+        taskClock.epoch !== this.#foldEpoch,
+    });
+    const folding = this.#foldYield;
+    const unsubscribe = this.#credits.onQueuedGrowth(() => {
+      folding.escalate();
+    });
+    return folding.pause().finally(() => {
+      unsubscribe();
+      this.#foldEpoch = taskClock.epoch;
+    });
+  };
+
+  /**
+   * Whether something may wait on a fold flush: close or a failure, quiesce, a log recycle, a
+   * statement minimum or owner growth waiting for memory, writers queued for the slot, or
+   * memtables past their cap (relief waits for flushes).
+   */
+  #foldUrgent(): boolean {
+    const queued = this.#credits.queuedGrowth;
+    return (
+      this.#closed ||
+      this.failure !== null ||
+      this.#quiescing > 0 ||
+      this.#recycling !== null ||
+      this.#minimumRuns.size > 0 ||
+      queued.ordinary + queued.progress > 0 ||
+      this.#queue.length > 0 ||
+      this.#memtableBytes() > this.#memtableCap
+    );
+  }
+
   #hasFoldable(): boolean {
     for (const state of this.#tables.values()) if (this.#foldable(state) !== null) return true;
     return false;
@@ -9129,12 +9217,16 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
   }
 
-  async #writeGroup(writer: ExtentWriter, memtable: Memtable): Promise<GroupRoot> {
+  async #writeGroup(
+    writer: ExtentWriter,
+    memtable: Memtable,
+    pause: () => Promise<void> = yieldTask,
+  ): Promise<GroupRoot> {
     const dimensions = nativeGroupOptions(memtable);
     let next = dimensions.next();
     while (!next.done) {
       this.#check();
-      if (taskClock.due()) await yieldTask();
+      if (taskClock.due()) await pause();
       next = dimensions.next();
     }
     const group = new GroupWriter({
@@ -9144,6 +9236,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // Page working buffers are metadata work, not a reclaimable row estimate.
       // Their owner aborts the provisional writer before #metadataAsync can wait.
       charge: this.#metadataBudget,
+      ...(pause === yieldTask ? {} : { yieldTask: pause }),
     });
     const chunks = Math.ceil(memtable.rowCount / MEMORY_CHUNK_ROWS);
     for (let chunk = 0; chunk < chunks; chunk++) {
@@ -9959,6 +10052,7 @@ async function encodeDelta(
   workspace: ByteBudget,
   writer: ExtentWriter,
   outputs: RunSummary[],
+  pause: () => Promise<void> = yieldTask,
 ): Promise<RunRef[]> {
   const builder = new RunBuilder(
     false,
@@ -9977,7 +10071,7 @@ async function encodeDelta(
     visit.singles = (data, from, to, maximum, predicate) =>
       builder.addSingleBatch(data, from, to, maximum, predicate);
     visit.flush = () => sink.drain();
-    await delta.forEachSorted(bound, visit, keep, check, workspace);
+    await delta.forEachSorted(bound, visit, keep, check, workspace, pause);
     return await sink.finish();
   } finally {
     builder.close();

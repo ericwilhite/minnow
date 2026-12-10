@@ -223,6 +223,23 @@ export function createBackgroundYield(
   };
 }
 
+/** The global scope, with `scheduler.postTask` background priority where the platform has it. */
+const postTask = (
+  globalThis as {
+    scheduler?: { postTask?: (callback: () => void, options: { priority: string }) => unknown };
+  }
+).scheduler;
+export const backgroundHost: BackgroundHost = {
+  ...globalHost,
+  ...(typeof postTask?.postTask === "function"
+    ? {
+        postBackground: (callback: () => void) => {
+          void Promise.resolve(postTask.postTask?.(callback, { priority: "background" }));
+        },
+      }
+    : {}),
+};
+
 /** Optional cancellation and explicit clock/scheduler injection; defaults are worker-wide. */
 export interface TaskWork {
   readonly signal?: AbortSignal;
