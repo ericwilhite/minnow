@@ -2932,6 +2932,10 @@ check the column type and data extent. Non-retaining scans may borrow existing e
 promoting them or keeping misses, even when windowed reads are unavailable. The tests also close an owner with a live directory lease
 and check that its final release returns the remaining credit.
 
+The source-sizing tests also check mixed text chunks. When sizing one value, the reader
+validates each dictionary-encoded page and uses the widest dictionary entry. Plain pages
+in the same chunk still contribute their own widths.
+
 `next/page/directory-cache.test.ts` checks full blob identities, valid checksums on invalid
 sketch bodies, hit bounds, refused cache charges, eviction and late releases. The native
 `next/testing/directory-cache-native.test.ts` compares generated query histories with PGlite,

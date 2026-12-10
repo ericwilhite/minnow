@@ -680,6 +680,9 @@ export function boundSource(
                   raw = Math.max(encoded, budget.allocated - beforePage);
                   if (
                     !page.largeRegion &&
+                    // The widest dictionary entry already bounds every validated code on this
+                    // page. A batch sum or a plain page in the same chunk still needs its widths.
+                    !(single && (page.encoding & ~PageEncoding.gzip) === PageEncoding.dictionary) &&
                     ["text", "bytes", "json", "array", "enum"].includes(type.kind)
                   ) {
                     if (single) {
