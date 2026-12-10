@@ -5457,6 +5457,30 @@ export const LIKE_REACH = [
   "underscores past text end",
   "supplementary substitution",
   "empty text before percent",
+  "E0 lead substitution",
+  "same-width substitution",
+  "escape ends percent run",
+  "percent retry over 4-byte text",
+  "exhausted text before trailing percent",
+  "retry at pattern end",
+  "garbage before text",
+  "percent after underscores",
+  "U+FFFF escape",
+] as const;
+
+/** Star-proof eligibility of a LIKE pattern, judged by whether PostgreSQL can raise for it. */
+export const LIKE_SAFE_REACH = [
+  "safe",
+  "unsafe",
+  "raises in PG",
+  "literal",
+  "null literal",
+  "column",
+  "similar",
+  "unsupported collation",
+  "pad changes escape pairing",
+  "U+FFFF escape accepted",
+  "escaped multibyte before dangling escape",
 ] as const;
 
 /** Compound set/join progress with a separate grant retaining all shared headroom. */
