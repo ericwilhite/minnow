@@ -5479,6 +5479,8 @@ export const LIKE_SAFE_REACH = [
   "similar",
   "unsupported collation",
   "pad changes escape pairing",
+  "U+FFFF escape accepted",
+  "escaped multibyte before dangling escape",
 ] as const;
 
 /** Compound set/join progress with a separate grant retaining all shared headroom. */

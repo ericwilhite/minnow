@@ -332,6 +332,8 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
               // A witness counts only where PostgreSQL gave the answer its path owes: no match
               // (under ILIKE, folded case pairs match and are not counted), or 22025.
               const answer = q.rows[0]?.x;
+              // A NULL operand skips escape validation, so only a Boolean answer exercised it.
+              if (escape === "\uffff" && typeof answer === "boolean") reach.reach("U+FFFF escape");
               if (shapes.includes("derived pattern") && answer === !negated)
                 reach.reach("derived match");
               for (const shape of [
@@ -376,7 +378,6 @@ it.each(seedsFor("next-like", [0xb781, 0xb782]))(
             if (input.includes("😀")) reach.reach("unicode scalar");
             if (escape === "") reach.reach("no escape");
             if (escape === "汉") reach.reach("unicode escape");
-            if (escape === "\uffff") reach.reach("U+FFFF escape");
           },
         ),
         {
@@ -421,6 +422,21 @@ function danglingEscape(pattern: string, escape: string): boolean {
   return false;
 }
 
+/** The character escaped immediately before a dangling escape, if the pattern ends that way. */
+function escapedBeforeDangling(pattern: string, escape: string): string | undefined {
+  const points = Array.from(pattern);
+  let last: string | undefined;
+  for (let i = 0; i < points.length; i++) {
+    if (escape === "" || points[i] !== escape) {
+      last = undefined;
+      continue;
+    }
+    if (++i === points.length) return last;
+    last = points[i];
+  }
+  return undefined;
+}
+
 function walkingText(pattern: string, escape: string): string {
   const points = Array.from(pattern);
   let text = "";
@@ -455,7 +471,8 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
         fc.asyncProperty(
           // Escape runs at the pattern's start: a scan from the wrong offset pairs them wrongly
           // with an escape in the bytes before it ('\\' alone raises; '\\\\' is safe).
-          // Escaped multibyte characters before a dangling escape ('\\ä\\' raises).
+          // Escaped multibyte characters before a dangling escape ('\\ä\\' raises); the tail
+          // puts an escaped 2- or 4-byte scalar immediately before it.
           // And escape-only runs, whose pairing a pad escape flips ('\\' raises; '\\\\' is safe).
           fc.oneof(
             { arbitrary: likeCase, weight: 2 },
@@ -472,9 +489,10 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
                   maxLength: 4,
                 }),
                 fc.boolean(),
+                fc.constantFrom("", "\\ä", "\\😀"),
               )
-              .map(([parts, dangling]): LikeCase => {
-                const p = parts.join("") + (dangling ? "\\" : "");
+              .map(([parts, dangling, tail]): LikeCase => {
+                const p = parts.join("") + (dangling ? `${tail}\\` : "");
                 return [p, p, null, []];
               }),
           ),
@@ -536,11 +554,19 @@ it.each(seedsFor("next-like-safe", [0xb783, 0xb784]))(
                   expect(
                     evaluate(expr, { length: 1, columns: [texts([text])], selection: null }),
                   ).toEqual([q.rows[0]?.x]);
+                  if (escape === "\uffff") reach.reach("U+FFFF escape accepted");
                 } catch (e) {
                   if (!(e && typeof e === "object" && "code" in e)) throw e;
                   expect((e as { code: string }).code).toBe("22025");
                   owed = false;
                   reach.reach("raises in PG");
+                  const before = escapedBeforeDangling(
+                    pattern,
+                    Array.from(esc).length === 1 ? esc : "",
+                  );
+                  const width = before === undefined ? 0 : utf8.encode(before).length;
+                  if (width === 2 || width === 4)
+                    reach.reach("escaped multibyte before dangling escape");
                 }
                 const escChar = Array.from(esc).length === 1 ? esc : "";
                 if (
