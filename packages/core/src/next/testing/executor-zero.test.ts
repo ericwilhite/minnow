@@ -86,7 +86,8 @@ it("still validates capabilities under a sorted zero limit", () => {
       root: {
         id: 2,
         op: "sort",
-        input: { id: 1, op: "input", output: [] },
+        // An operator the executor refuses on its own (`input` was one until batch writes).
+        input: { id: 1, op: "workTableScan", workTable: 0, output: [] },
         keys: [],
         limit: { kind: "const", value: 0 },
         offset: null,
