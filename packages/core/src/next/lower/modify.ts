@@ -1115,6 +1115,10 @@ export function lowerBatchWrite(
         ? [{ def, value: { expr: column(width + position, def), nullable: true, big: false } }]
         : [],
     );
+    // Only key columns: the update would reassign the conflict key, which the SQL route refuses
+    // (`SET id = EXCLUDED.id`). PostgreSQL accepts it; both routes may follow it later.
+    if (supplied.length === 0)
+      throw new PlanningError("ON CONFLICT DO UPDATE cannot reassign the conflict key", "42601");
     onConflict = {
       arbiters: [primary.id],
       indexId: primary.id,
