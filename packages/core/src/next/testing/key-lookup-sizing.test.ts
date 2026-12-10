@@ -10,9 +10,12 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { createReach, KEY_LOOKUP_SIZING_REACH } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { LOOKUP_SIZING_LABEL } from "../exec/index-access.js";
+import { directChunkReads } from "../exec/scan.js";
 import { MetadataReader } from "../format/metadata-reader.js";
 import { Governor, type Grant } from "../memory/governor.js";
 import * as directory from "../page/directory.js";
+import { LARGE_VALUE_BYTES } from "../page/large-value.js";
+import { ChunkReader } from "../page/reader.js";
 import { ViewIndex } from "../write/view.js";
 import { oracleRows } from "./differential-adapter.js";
 import { StorageCore } from "./storage-core.js";
@@ -70,14 +73,10 @@ function groupsOf(ids: Iterable<number>): number {
 }
 
 /**
- * Runs `sql` on both engines (rows sorted by id for comparison); returns the distinct group
- * roots the next/ query touched, whether each was read by both sizing and fetch readers, and the
- * root operator. (The fetch may read a root more than once; the law counts groups.)
+ * Compares both engines' rows (including order when requested) and counts group roots and
+ * execution column-reader opens. Sizing may read a root in a different reader than the fetch.
  */
-async function run(
-  sql: string,
-  params: readonly number[] = [],
-): Promise<{ roots: number; sizedWhatItRead: boolean; op: string | undefined }> {
+async function run(sql: string, params: readonly number[] = []) {
   const pgSql = sql.replaceAll(/\$(\d)/gu, (_, n: string) => String(params[Number(n) - 1]));
   const expected = await pg.query<Record<string, unknown>>(pgSql);
   await core.execute(sql, params); // warm the shared metadata caches
@@ -94,15 +93,21 @@ async function run(
     return groupRoot.call(this, ref, budget);
   });
   const parses = vi.spyOn(directory, "parseDirectory");
+  const opens = vi.spyOn(directChunkReads, "open");
   try {
     const result = await core.execute(sql, params);
     if (result.kind !== "rows" || !("batches" in result)) throw new Error(`No rows: ${sql}`);
     const byId = (a: unknown[], b: unknown[]) => Number(a[0]) - Number(b[0]);
-    expect(canonical(oracleRows(result)).sort(byId), sql).toEqual(
-      canonical(expected.rows).sort(byId),
-    );
+    const rows = canonical(oracleRows(result)),
+      want = canonical(expected.rows);
+    if (!sql.includes("ORDER BY")) {
+      rows.sort(byId);
+      want.sort(byId);
+    }
+    expect(rows, sql).toEqual(want);
     expect(parses.mock.calls.length, `${sql}: warm column directory parses`).toBe(0);
     return {
+      opens: opens.mock.calls.length,
       roots: readers.size,
       sizedWhatItRead: [...readers.values()].every((set) => set.size >= 2),
       op: core.lastProfile?.operators.find(
@@ -110,6 +115,7 @@ async function run(
       )?.op,
     };
   } finally {
+    opens.mockRestore();
     parses.mockRestore();
     roots.mockRestore();
   }
@@ -165,8 +171,11 @@ for (const seed of seedsFor("next-key-lookup-sizing", [0x10c51, 0x10c52]))
             sql += " ORDER BY id";
             reach.reach("ordered by the key");
           }
-          const { roots, sizedWhatItRead, op } = await run(sql, params);
+          const { roots, sizedWhatItRead, op, opens } = await run(sql, params);
           expect(op, sql).toBe(shape.startsWith("range") ? "indexRange" : "keyLookup");
+          // These ranges fit one cursor batch; ids are consecutive within each stored group.
+          if (shape === "range")
+            expect(opens, `${sql}: column reader opens`).toBeLessThanOrEqual(3 * groupsOf(ids));
           const matched = ids.filter((id) => id >= 1 && id <= ROWS).length;
           if (shape === "range over the bound" || matched > 2048) {
             // Over the locator bound: the whole source is sized (more groups than it fetches), never
@@ -376,3 +385,37 @@ it("never waits for memory while holding the lookup's segment list (FIFO repro)"
     prepare.mockRestore();
   }
 }, 30_000);
+
+it("releases the out-of-line row before reading its inline neighbour on the same page", async () => {
+  const wide = "x".repeat(LARGE_VALUE_BYTES + 1);
+  await core.execute("CREATE TABLE pair(id INT PRIMARY KEY, v TEXT)");
+  await core.writeBatch("insertBatch", "pair", [
+    { id: 1, v: wide },
+    { id: 2, v: "tail" },
+  ]);
+  await core.harness.path.recycleLog();
+  await core.harness.path.quiesce();
+  await core.reopen();
+  let checked = false;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- wrapper preserves the reader
+  const load = ChunkReader.prototype.loadValues;
+  const spy = vi.spyOn(ChunkReader.prototype, "loadValues").mockImplementation(function (
+    this: ChunkReader,
+    from,
+    to,
+  ) {
+    if (from === 1 && this.pagesInRange(0, 2)[1] === 1 && this.largeValueBytes(0, 1) > 0) {
+      checked = true;
+      expect(this.isValueLoaded(0), "prior row still leased").toBe(false);
+    }
+    return load.call(this, from, to);
+  });
+  try {
+    const result = await core.execute("SELECT v FROM pair WHERE id BETWEEN 1 AND 2 ORDER BY id");
+    if (!("batches" in result)) throw new Error("rows");
+    expect(oracleRows(result)).toEqual([{ v: wide }, { v: "tail" }]);
+    expect(checked, "stored wide-to-inline transition").toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+});

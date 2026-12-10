@@ -3006,6 +3006,9 @@ sketch bodies, hit bounds, refused cache charges, eviction and late releases. Th
 including updated roots and portable restore. Their seeds replay through `MINNOW_SEED` like
 other generated suites. `next/testing/key-lookup-sizing.test.ts` checks that point and range
 lookups return PGlite's rows without reparsing warm column directories for each match.
+For consecutive physical rows in one cursor batch, the range fetch opens each stored column
+once per run. It still reads one row at a time under the same memory limit. Gaps, a different
+group, or the end of the batch end the run.
 The late-fetch generator also checks both wide-sort and ordered-index
 payload paths. It primes entries with a retaining scan and compares complete rows with PGlite
 before requiring non-retaining fetches to reuse them without parsing. The existing

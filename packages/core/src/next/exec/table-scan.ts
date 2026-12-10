@@ -229,6 +229,12 @@ export interface TableScanOptions {
   readonly budget: ByteBudget;
   /** Catalog column ids, in output order. */
   readonly columns: readonly number[];
+  /** Index fetch only: consecutive physical locators in one stored group, read one row per step. */
+  readonly locatorRun?: {
+    readonly group: GroupSegment;
+    readonly from: number;
+    readonly to: number;
+  };
   /** Over the output columns; null: every live row. */
   readonly filter: ScalarExpr | null;
   readonly emitLocator: boolean;
@@ -639,7 +645,13 @@ export class TableScan implements BatchSource {
         this.abort();
         return null;
       }
-      const segment: Segment | undefined = this.#options.table.segments[this.#segment];
+      const run = this.#options.locatorRun;
+      const segment: Segment | undefined =
+        run === undefined
+          ? this.#options.table.segments[this.#segment]
+          : this.#segment === 0
+            ? run.group
+            : undefined;
       if (segment === undefined) {
         // The end: the last batch's borrow has ended, so everything goes back now.
         this.#release();
@@ -672,9 +684,10 @@ export class TableScan implements BatchSource {
     const group = this.#group;
     if (group !== null) for (const column of group.columns) column.pages?.releaseValues();
     this.#memory.settle();
-    if (this.#loan !== null) {
-      // The oversized buffers go back first, so the loan's bytes are free to repay.
+    // A locator run is funded for one row. Its output must not overlap the next row's page reads.
+    if (this.#loan !== null || this.#options.locatorRun !== undefined)
       for (const target of this.#targets) target.shrink();
+    if (this.#loan !== null) {
       try {
         this.#repay();
       } catch {
@@ -802,7 +815,10 @@ export class TableScan implements BatchSource {
   // ── Group segments ──
 
   *#open(segment: GroupSegment): Step<OpenGroup | null> {
-    yield* this.#wait(prepareGroup(segment, this.#options.columns), () => segment.releaseRoot?.());
+    const run = this.#options.locatorRun;
+    yield* this.#wait(run ? segment.root() : prepareGroup(segment, this.#options.columns), () =>
+      segment.releaseRoot?.(),
+    );
     const links: IoLink[] = [];
     if (this.#injected) this.#groupLinks.set(segment, links);
     /** The signal and task an open takes: the owned ones, or a target of its own. */
@@ -898,7 +914,8 @@ export class TableScan implements BatchSource {
         else this.stats.decodedPredicates += 1;
         pushed.push(compiled);
       }
-      const deletions = yield* this.#wait(segment.deletions());
+      // The pinned index already selected every physical row in the run.
+      const deletions = run ? null : yield* this.#wait(segment.deletions());
       this.stats.groupsRead += 1;
       return {
         owned:
@@ -920,12 +937,14 @@ export class TableScan implements BatchSource {
               )
             : 0,
         windowEnd: 0,
-        releasedThrough: columns.map(() => 0),
+        releasedThrough: columns.map(({ pages }) =>
+          run && pages ? pages.pagesInRange(run.from, run.from + 1)[0] : 0,
+        ),
         segment,
         columns,
         pushed,
         deletions,
-        from: 0,
+        from: run?.from ?? 0,
         pendingCount: 0,
         pendingFrom: 0,
         pendingTo: 0,
@@ -974,13 +993,14 @@ export class TableScan implements BatchSource {
         yield* this.#pace();
         continue;
       }
-      if (group.from >= segment.rowCount) return null;
+      const end = this.#options.locatorRun?.to ?? segment.rowCount;
+      if (group.from >= end) return null;
       const from = group.from;
       // Vectorize predicates independently of LIMIT selectivity. Bound survivors below,
       // rather than repeatedly opening one-row intervals for a sparse predicate.
       const rangeRows =
         this.#options.filter === null && group.deletions === null ? this.#rowsNeeded() : BATCH_ROWS;
-      const to = Math.min(from + rangeRows, segment.rowCount);
+      const to = Math.min(from + rangeRows, end);
       group.from = to;
       this.#releaseBefore(group, from);
       yield* this.#prefetch(group, from);
