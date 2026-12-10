@@ -7,7 +7,11 @@ import type { ReadBound } from "../../page/read-bounds.js";
 import type { PhysicalType } from "../../types.js";
 import { admitWorkingSet } from "../../memory/working-set.js";
 import { readTable } from "../read-table.js";
-import type { ChunkReads } from "../scan.js";
+import type { ChunkPages, ChunkReads } from "../scan.js";
+import { ColumnTarget } from "../column-target.js";
+import { PageBudgetError } from "../../page/reader.js";
+import { ReadDeniedError } from "../../access/space.js";
+import { BATCH_ROWS, type FlatVector } from "../../vector/vector.js";
 import { Slice, runSliced, type SlicedJob } from "../slices.js";
 import { readValue } from "../../page/read-bounds.js";
 import type { MaybePromise } from "../../access/key-index.js";
@@ -179,19 +183,41 @@ export function probeDictionaryGroups(
               }),
             );
             try {
-              if (!pages.isDictionaryRange(0, pages.rowCount)) {
-                if (!allowScan) return null;
-                scanFlat = true;
-                break segments;
+              const activeProbe = probe;
+              // Plain windows add values, not codebook entries (agg/hash-bound.ts sizes from those).
+              const offer = (values: FlatVector, codebook: boolean) =>
+                key
+                  ? activeProbe.offerDomain(index, values, nullable, codebook)
+                  : activeProbe.offerPayload(index, values, codebook);
+              // The writer turns a chunk plain partway under memory pressure. Its plain rows
+              // join the codebook, read a bounded window at a time; only a refusal of this
+              // probe's own read bound keeps the whole-table answer.
+              const plain = !pages.isDictionaryRange(0, pages.rowCount);
+              if (plain) {
+                const type = table.columns.find((c) => c.id === column)?.type;
+                if (!type) throw new Error("Missing dictionary planning column type");
+                const offered = yield* offerPlainRows(
+                  pages,
+                  type,
+                  budget,
+                  read.batchRows ?? BATCH_ROWS,
+                  (values) => offer(values, false),
+                  slice,
+                  check,
+                );
+                if (offered === null) {
+                  if (!allowScan) return null;
+                  scanFlat = true;
+                  break segments;
+                }
+                if (!offered) return null;
               }
               const dictionary = yield* readValue(pages.loadDictionary());
-              if (dictionary === null) return null;
-              if (
-                key
-                  ? !probe.offerDomain(index, dictionary, nullable)
-                  : !probe.offerPayload(index, dictionary)
-              )
-                return null;
+              // A completed read is not a slice boundary: cancellation is checked before offering.
+              check();
+              if (dictionary === null) {
+                if (!plain) return null;
+              } else if (!offer(dictionary, true)) return null;
             } finally {
               pages.close();
             }
@@ -209,6 +235,69 @@ export function probeDictionaryGroups(
       probe?.close();
       for (const part of parts) part.close();
     }
+  }
+}
+
+/**
+ * Offers the values of a chunk's plain pages, one window of at most `windowRows` rows (the read
+ * bound's batch rows) at a time; a window that also covers dictionary pages decodes those rows
+ * flat, the same values. False when the probe refuses a value; null when the probe's read bound
+ * refuses a window (page bytes or out-of-line values), so the caller keeps its fallback.
+ * Cancellation and corruption propagate: `check` runs after every read and before every offer.
+ * A page stays loaded until a window no longer covers it, so a one-row window reads each page
+ * once; out-of-line values are released after every window.
+ */
+function* offerPlainRows(
+  pages: ChunkPages,
+  type: PhysicalType,
+  budget: Grant,
+  windowRows: number,
+  offer: (values: FlatVector) => boolean,
+  slice: Slice,
+  check: () => void,
+): SlicedJob<boolean | null> {
+  const target = new ColumnTarget(type, windowRows, {
+    take: (bytes) => {
+      if (!budget.allocate(bytes)) throw new PageBudgetError(bytes);
+    },
+    give: (bytes) => {
+      budget.free(bytes);
+    },
+  });
+  let held: number[] = [];
+  try {
+    for (let from = 0; from < pages.rowCount; from += windowRows) {
+      check();
+      const to = Math.min(pages.rowCount, from + windowRows);
+      if (pages.isDictionaryRange(from, to)) continue;
+      const [first, end] = pages.pagesInRange(from, to);
+      const window = Array.from({ length: end - first }, (_, k) => first + k);
+      const done = held.filter((page) => page < first);
+      if (done.length > 0) pages.release(done);
+      held = window;
+      try {
+        yield* readValue(pages.load(window));
+        check();
+        yield* readValue(pages.loadValues(from, to));
+        check();
+        const values = target.decode(pages, { from, to });
+        if (values.form !== "flat") throw new Error("A plain window decoded as codes");
+        if (!offer(values)) return false;
+      } finally {
+        pages.releaseValues();
+      }
+      if (slice.due()) {
+        yield;
+        check();
+      }
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof PageBudgetError || error instanceof ReadDeniedError) return null;
+    throw error;
+  } finally {
+    if (held.length > 0) pages.release(held);
+    target.shrink();
   }
 }
 

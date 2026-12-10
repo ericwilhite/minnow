@@ -11,6 +11,8 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  *   whose dictionary form (codes plus its new entries) would be larger than plain, or that would
  *   overflow the dictionary's bounds or its memory grant, is written plain, and the dictionary
  *   takes no more entries: later pages are plain too. The dictionary page is written at the end.
+ *   Dictionary growth first takes free governor credit (never waiting), so the grant only turns
+ *   a column plain under real memory pressure; readers handle such a mixed chunk per batch.
  * - `gzip` is for maintenance compaction only (ruling R15.5), never a memtable flush: varlen and
  *   uuid pages ≥ 16 KiB are offered to gzip and kept at ≥ 2× (gzip.ts); after two misses in a row
  *   a column stops trying for the rest of the group. Readers keep gzip pages inflated in the
@@ -36,8 +38,8 @@ import { pauseIfDue, type TaskWork } from "../task.js";
  * inline pages (≤ `inlineBytes`). Shared by all columns: the encoder scratch (one page) and the
  * code/limb scratch. The group dictionary of a text or uuid column is charged separately and
  * bounded (`dictionaryEntries`, `dictionaryBytes`); `workingBytes` and `peakWorkingBytes`
- * report the rest. With a `charge` (a grant), a refused dictionary growth falls back to plain
- * pages. With a plain charge, another refusal is a `RangeError`; a working-budget wrapper
+ * report the rest. With a `charge` (a grant), dictionary growth uses prepaid surplus, then free
+ * governor credit; a refusal of both falls back to plain pages. With a plain charge, another refusal is a `RangeError`; a working-budget wrapper
  * may instead throw its owner's admission request. The caller must abort provisional state
  * before handling that request asynchronously.
  *
@@ -185,12 +187,14 @@ class Charged {
     };
     this.dictionaries = {
       allocate: (bytes) => {
-        if (!this.allocate(bytes, true)) {
+        // Prepaid surplus, then free governor credit (never waiting): the same rows keep the
+        // same encoding wherever this grant's surplus sat at the flush. Only a refusal under
+        // real pressure reclaims optional summaries and then goes plain.
+        if (!this.allocate(bytes, true, true, true)) {
           // A1 must not change a formerly fitting dictionary into plain pages.
           const freed = this.reclaimOptional?.() ?? 0;
-          if (freed === 0 || !this.allocate(bytes, true)) return false;
+          if (freed === 0 || !this.allocate(bytes, true, false, true)) return false;
         }
-        this.#dictionaryBytes += bytes;
         return true;
       },
       free: (bytes) => {
@@ -209,16 +213,18 @@ class Charged {
   get peakWorking(): number {
     return this.#peakWorking;
   }
-  allocate(bytes: number, optional = false): boolean {
+  /** `dictionary`: counted as dictionary bytes before the working peak is taken. */
+  allocate(bytes: number, optional = false, grow = false, dictionary = false): boolean {
     if (bytes <= 0) return true;
     if (this.charge !== null) {
       const admitted = optional
-        ? (this.charge.tryAllocate?.(bytes, Math.max(0, this.minimum - this.working)) ??
+        ? (this.charge.tryAllocate?.(bytes, Math.max(0, this.minimum - this.working), grow) ??
           this.charge.allocate(bytes))
         : this.charge.allocate(bytes);
       if (!admitted) return false;
     }
     this.#charged += bytes;
+    if (dictionary) this.#dictionaryBytes += bytes;
     this.#peakWorking = Math.max(this.#peakWorking, this.#charged - this.#dictionaryBytes);
     return true;
   }
@@ -1594,9 +1600,10 @@ export function groupWriterMinimum(options: Omit<GroupWriterOptions, "writer" | 
   );
 }
 
-/** Best-effort dictionary credit is obtained before the emit step, never by an
- * optional allocation inside it. A group shares at most a 1 MiB spare window;
- * an owner can return unused spare and select the existing plain fallback.
+/** Best-effort dictionary credit prepaid before the emit step. A group prepays at most a
+ * 1 MiB spare window; that is a prepayment ceiling, not a growth ceiling: inside the step a
+ * dictionary may still take free governor credit synchronously (never waiting or reclaiming),
+ * and only a refusal of both selects the existing plain fallback.
  */
 function groupDictionaryHeadroom(options: Omit<GroupWriterOptions, "writer" | "charge">): number {
   const rows = options.maxRows ?? MAX_GROUP_ROWS;

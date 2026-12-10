@@ -86,13 +86,16 @@ export class MetadataBudget implements ByteBudget {
       this.grant.tryGrow(optional - this.grant.held);
   }
 
-  tryAllocate(bytes: number, reserve = 0): boolean {
-    // Optional layouts use prepaid surplus only. They must not grow/reclaim an
-    // owner merely to beat their bounded plain/disk fallback, or steal the
-    // mandatory buffers that the rest of this same step has not allocated yet.
+  tryAllocate(bytes: number, reserve = 0, grow = false): boolean {
+    // Optional layouts use prepaid surplus. They must not reclaim an owner or wait merely to
+    // beat their bounded plain/disk fallback, or steal the mandatory buffers that the rest of
+    // this same step has not allocated yet. `grow` (a group dictionary) may also take the
+    // shortfall from free governor credit, never waiting: without it the stored encoding of the
+    // same rows would follow wherever this grant's surplus happened to sit at the flush.
     const wanted = this.grant.allocated + bytes + reserve;
-    const accepted =
-      wanted <= this.capBytes && wanted <= this.grant.held && this.grant.allocate(bytes);
+    if (wanted > this.capBytes) return false;
+    if (grow && wanted > this.grant.held) this.grant.tryGrow(wanted - this.grant.held);
+    const accepted = wanted <= this.grant.held && this.grant.allocate(bytes);
     if (accepted && bytes) this.changed?.();
     return accepted;
   }

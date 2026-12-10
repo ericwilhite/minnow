@@ -93,7 +93,13 @@ export class GroupPartitionProbe {
   /** Exact codebooks may conservatively include unused/deleted entries. No row-code scan.
    * A nullable chunk contributes the SQL NULL class even when no dictionary entry is NULL.
    */
-  offerDomain(column: number, dictionary: FlatVector | null, nullable: boolean): boolean {
+  offerDomain(
+    column: number,
+    dictionary: FlatVector | null,
+    nullable: boolean,
+    /** False for plain values offered beside a codebook: they are not codebook entries. */
+    codebook = true,
+  ): boolean {
     if (this.#closed || this.#sealed) throw new Error("Group probe is not accepting domains");
     if (this.#limited) return false;
     const table = this.#tables[column],
@@ -106,10 +112,11 @@ export class GroupPartitionProbe {
           this.#limited = true;
           return false;
         }
-        this.#dictionaryEntries[column] = Math.max(
-          this.#dictionaryEntries[column] ?? 0,
-          dictionary.length,
-        );
+        if (codebook)
+          this.#dictionaryEntries[column] = Math.max(
+            this.#dictionaryEntries[column] ?? 0,
+            dictionary.length,
+          );
         this.#one[0] = dictionary;
         table.assign(this.#one, dictionary.length, null, ids);
       }
@@ -127,7 +134,7 @@ export class GroupPartitionProbe {
       this.#one.length = 0;
     }
   }
-  offerPayload(column: number, dictionary: FlatVector): boolean {
+  offerPayload(column: number, dictionary: FlatVector, codebook = true): boolean {
     if (this.#closed || this.#sealed)
       throw new Error("Group probe is not accepting payload bounds");
     if (this.#limited) return false;
@@ -143,10 +150,11 @@ export class GroupPartitionProbe {
     if (dictionary.data.layout !== "varlen")
       throw new TypeError("Group probe payload must be bytes");
     const offsets = dictionary.data.offsets;
-    this.#dictionaryEntries[this.types.length + column] = Math.max(
-      this.#dictionaryEntries[this.types.length + column] ?? 0,
-      dictionary.length,
-    );
+    if (codebook)
+      this.#dictionaryEntries[this.types.length + column] = Math.max(
+        this.#dictionaryEntries[this.types.length + column] ?? 0,
+        dictionary.length,
+      );
     for (let row = 0; row < dictionary.length; row++)
       this.#payloadBytes[column] = Math.max(
         this.#payloadBytes[column] ?? 0,

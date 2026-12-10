@@ -18,15 +18,22 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
         fc.integer({ min: 64, max: 4096 }),
         fc.integer({ min: 1, max: 8 }),
         fc.integer({ min: 8, max: 32 }),
-        fc.constantFrom("plenty", "blocked", "reclaimed"),
-        async (rows, distinct, width, mode) => {
-          const pressure = mode !== "plenty";
+        fc.constantFrom("plenty", "blocked", "reclaimed", "shared"),
+        // "paired": five-byte keys, each twice in a row, so the dictionary resizes many times.
+        fc.constantFrom("cycle", "paired"),
+        async (rows, distinct, width, mode, shape) => {
+          // "shared": other resident metadata took the grant's prepaid surplus, the governor is free.
+          const pressure = mode === "blocked" || mode === "reclaimed";
           reach.beginHistory();
           const encoder = new TextEncoder();
           const values = Array.from({ length: rows }, (_, i) =>
             i % 11 === 0
               ? null
-              : encoder.encode(`é🚀:${String(i % distinct)}:${"x".repeat(width)}`),
+              : encoder.encode(
+                  shape === "paired"
+                    ? String(10000 + Math.floor(i / 2))
+                    : `é🚀:${String(i % distinct)}:${"x".repeat(width)}`,
+                ),
           );
           const options = {
             columns: [
@@ -52,15 +59,35 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
             space = new MemoryExtentSpace(),
             writer = space.beginWrite("dictionary preflight");
           let competitor: Grant | undefined,
+            shared = 0,
+            optionalGrowth = false,
+            grown = 0,
+            dictionaryPeak: number | null = null,
             retained: Uint8Array | undefined,
             group: GroupWriter | undefined,
             emitting = false,
             firstAllocation = true,
             closing: Promise<void> | undefined;
           const optional = budget.tryAllocate.bind(budget);
-          budget.tryAllocate = (bytes, reserve?: number) => {
+          // A dictionary charge (the only caller that passes `grow`) never moves the working
+          // peak: checked at the next charge and at the end, after the writer has counted it.
+          const samePeak = () => {
+            if (dictionaryPeak !== null && group)
+              expect(group.peakWorkingBytes, "a dictionary charge counted as working").toBe(
+                dictionaryPeak,
+              );
+            dictionaryPeak = null;
+          };
+          budget.tryAllocate = (bytes, reserve?: number, grow?: boolean) => {
+            samePeak();
             const required = reserve ?? 0;
-            const accepted = optional(bytes, required);
+            optionalGrowth = grow === true;
+            let accepted: boolean;
+            try {
+              accepted = optional(bytes, required, grow);
+            } finally {
+              optionalGrowth = false;
+            }
             if (accepted) {
               const remaining = grant.held - grant.allocated;
               // Cleanup aid for the reserve-stealing mutant: no new dictionary array
@@ -71,16 +98,25 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
                 "optional allocation consumed required future workspace",
               ).toBeGreaterThanOrEqual(required);
               reach.reach("required future workspace retained");
+              if (grow === true && group) dictionaryPeak = group.peakWorkingBytes;
             }
             return accepted;
           };
-          const grow = grant.tryGrow.bind(grant);
-          grant.tryGrow = (bytes) => {
-            expect(emitting, "emit never requests new dictionary credit").toBe(false);
-            return grow(bytes);
+          // Every growth of this grant reaches the governor here, required allocations'
+          // private growth included. Required emit work stays inside the preflighted minimum;
+          // only an optional dictionary growth may take free credit, and it never waits.
+          const grow = governor.grow.bind(governor);
+          governor.grow = (target, bytes) => {
+            const grew = grow(target, bytes);
+            if (target === grant && emitting) {
+              expect(optionalGrowth, "emit grows only for optional dictionaries").toBe(true);
+              if (grew) grown += bytes;
+            }
+            return grew;
           };
           const allocate = grant.allocate.bind(grant);
           grant.allocate = (bytes) => {
+            samePeak();
             if (firstAllocation) {
               firstAllocation = false;
               expect(grant.held).toBeGreaterThanOrEqual(required);
@@ -101,6 +137,8 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
               await writer.abort();
               if (retained) expect(retained.at(-1)).toBe(67);
               retained = undefined;
+              if (shared) budget.free(shared);
+              shared = 0;
               competitor?.free(competitor.allocated);
               competitor?.close();
               competitor = undefined;
@@ -136,14 +174,23 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
               reach.reach("unused optional prepayment reclaimed");
               reach.reach("competing live allocation");
             }
+            if (mode === "shared") {
+              shared = grant.held - required;
+              expect(shared).toBeGreaterThan(0);
+              expect(budget.allocate(shared)).toBe(true);
+              reach.reach("surplus taken, governor free");
+            }
             const prepaid = grant.held;
             emitting = true;
             await group.append([vectorOf(TEXT, values)], rows);
             const output = await group.finish();
             emitting = false;
-            expect(grant.held).toBe(prepaid);
+            samePeak();
+            expect(grant.held, "held grows only by observed optional growth").toBe(prepaid + grown);
+            if (grown > 0) reach.reach("optional emit growth observed");
+            if (shape === "paired") reach.reach("dictionary resized while emitting");
             expect(group.peakWorkingBytes).toBeLessThanOrEqual(required);
-            reach.reach("no emit growth or minimum increase");
+            reach.reach("no required emit growth or minimum increase");
             const chunk = output.columns[0];
             if (!chunk) throw new Error("Missing dictionary output");
             if (pressure) {
@@ -171,12 +218,17 @@ for (const seed of seedsFor("next-write-dictionary-preflight", [47239, 47240]))
         seed,
         numRuns: 14,
         examples: [
-          [89, 8, 8, "plenty"],
-          [89, 8, 8, "blocked"],
-          [89, 8, 8, "reclaimed"],
-          [4096, 4, 32, "plenty"],
-          [4096, 4, 32, "blocked"],
-          [4096, 4, 32, "reclaimed"],
+          [89, 8, 8, "plenty", "cycle"],
+          [89, 8, 8, "blocked", "cycle"],
+          [89, 8, 8, "reclaimed", "cycle"],
+          [4096, 4, 32, "plenty", "cycle"],
+          [4096, 4, 32, "blocked", "cycle"],
+          [4096, 4, 32, "reclaimed", "cycle"],
+          [89, 8, 8, "shared", "cycle"],
+          [4096, 4, 32, "shared", "cycle"],
+          // 32,768 entries resized up through the funded growth (review of #145, P2).
+          [65536, 1, 8, "plenty", "paired"],
+          [65536, 1, 8, "shared", "paired"],
         ],
         endOnFailure: true,
       },

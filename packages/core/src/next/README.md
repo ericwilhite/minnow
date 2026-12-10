@@ -285,7 +285,12 @@ validity, sketches, directory entries, inline pages, encoder/resize overlap and 
 serialization. Native immutable chunks cache their actual row/value bounds; large values
 contribute pointer bytes to the page, with a separate bounded part/prefix allowance. Small
 TEXT inputs no longer allocate a full raw target for every column. Optional dictionaries
-leave the mandatory remainder prepaid and fall back to plain pages. Directory/sketch bytes
+leave the mandatory remainder prepaid. Their growth takes prepaid surplus, then free governor
+credit without waiting or reclaiming, so the same rows get the same encoding whenever credit is
+free (within the dictionary bounds and cost rule); only a refusal of both turns the rest of the
+chunk plain. A columnar sort interns such a plain stretch into its
+dictionary, and a grouping or percentile probe offers its rows beside the chunk's codebook
+(`testing/writer-dictionary-flip.test.ts`). Directory/sketch bytes
 are charged before serialization and dropped after append; packed tails retain descriptors.
 A complete group or step forecast above the cap raises SQLSTATE `53200` before allocation or
 queueing. Generated `write/group-minimum.test.ts` and `write/group-value-bounds.test.ts`
@@ -5294,11 +5299,15 @@ selects the same disk inventory used for larger sources. Other errors propagate.
 The disk route admits its smaller working window before copying or consuming entries.
 
 A group constructor may also prepay at most 1 MiB of optional dictionary headroom from
-currently free credit. It never waits for that spare or includes it in the required minimum.
-Dictionary allocations keep the remaining mandatory workspace reserved; they do not grow
-or reclaim while emitting. If spare credit is unavailable, or its owner returns unused spare,
-the existing plain encoding remains the bounded fallback. Plentiful-memory stored inputs retain dictionary
-pages for certified grouping/percentile routes.
+currently free credit: a prepayment ceiling, not a growth ceiling. It never waits for that
+spare or includes it in the required minimum. Dictionary allocations keep the remaining
+mandatory workspace reserved. While emitting, a dictionary that outgrows the prepaid spare may
+take free governor credit synchronously (`Grant.tryGrow`: it respects queued requests and
+ordinary capacity and may evict unused caches, but never waits, reclaims or borrows the
+reserve); required buffers never grow there. Only a refusal of both turns the rest of the chunk
+plain, so the same rows keep the same encoding whenever credit is free, within the writer's
+dictionary bounds and cost rule. Plentiful-memory stored inputs retain dictionary pages for
+certified grouping/percentile routes.
 
 An idle transaction can retain the writer slot while a recycler queues behind it. That queued
 recycler owns no active step: fitting readers can reclaim the dormant writer forecasts before
