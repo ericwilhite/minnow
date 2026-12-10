@@ -410,7 +410,54 @@ async function ensureLoaded(
     );
   }
   writeCacheEntry(ctx.cacheFile, key, undefined);
-  ctx.log(`${engine} ${dataset.id}: loading…`);
+  const record = await measureLoad(ctx, engine, dataset, open);
+  if (!record.ok) return false;
+  writeCacheEntry(ctx.cacheFile, key, {
+    generatorVersion: GENERATOR_VERSION,
+    engineVersion: ctx.versions[engine],
+    loadedAt: now(),
+  });
+  // The 1.0 rebuild also loads through SQL INSERT statements, the route an application writing
+  // SQL takes, into a store of its own that nothing reads afterwards. Its record is reported
+  // beside the batch load's; it does not decide whether the dataset loaded.
+  if (engine === "minnow" && ctx.browser.options.minnowVariant !== "legacy") {
+    const sqlOpen: OpenRequest = { engine, db: `${db}-sql-load`, loadRoute: "sql" };
+    await measureLoad(ctx, engine, dataset, sqlOpen);
+    await discardStore(ctx, sqlOpen);
+  }
+  return true;
+}
+
+/** Load route of a 1.0 open, read back from its config, as the load table shows it. */
+const loadRouteOf = (config: Record<string, unknown> | undefined): string =>
+  config?.loadRoute === "sql"
+    ? ", SQL INSERT load"
+    : config?.loadRoute === "batch"
+      ? ", batch insert load"
+      : "";
+
+/** Deletes a store the lane will not read again, so its pages leave the profile. */
+async function discardStore(ctx: LaneContext, open: OpenRequest): Promise<void> {
+  const page = await ctx.browser.openPage();
+  try {
+    await page.call("open", { ...open, fresh: true, durability: "strict" }, 600_000);
+    await page.call("close", undefined, 60_000);
+  } catch (error) {
+    ctx.log(`could not discard ${open.db}: ${String(error)}`);
+  } finally {
+    await page.close();
+  }
+}
+
+/** Loads `dataset` into a fresh store, reopens and counts it, and emits the load record. */
+async function measureLoad(
+  ctx: LaneContext,
+  engine: EngineId,
+  dataset: AnalyticsDataset,
+  open: OpenRequest,
+): Promise<LoadRecord> {
+  const label = `${engine} ${dataset.id}${open.loadRoute === "sql" ? " (SQL INSERT route)" : ""}`;
+  ctx.log(`${label}: loading…`);
   const page = await ctx.browser.openPage();
   const p = probe(page);
   let record: LoadRecord;
@@ -420,7 +467,7 @@ async function ensureLoaded(
       "open",
     );
     if (!opened.ok) {
-      ctx.emit({
+      record = {
         type: "load",
         run: ctx.run,
         dataset: dataset.id,
@@ -430,9 +477,11 @@ async function ensureLoaded(
         failure: opened.failure,
         durability: "strict",
         at: now(),
-      });
-      return false;
+      };
+      ctx.emit(record);
+      return record;
     }
+    const durability = durabilityOf(engine, opened.value.config) + loadRouteOf(opened.value.config);
     const before = diskBytes(ctx.browser.storeDirectory(engine));
     p.resetPeak();
     const cpu0 = p.cpu();
@@ -462,8 +511,8 @@ async function ensureLoaded(
       }
     }
     const stored = diskBytes(ctx.browser.storeDirectory(engine)) - before;
-    const setupFailure = !loaded.ok ? loaded.failure : !closed.ok ? closed.failure : undefined;
-    if (setupFailure !== undefined) {
+    const setup = closed.ok ? loaded : closed;
+    if (!setup.ok) {
       record = {
         type: "load",
         run: ctx.run,
@@ -471,16 +520,15 @@ async function ensureLoaded(
         engine,
         cached: false,
         ok: false,
-        failure: setupFailure,
-        durability: durabilityOf(engine, opened.value.config),
+        failure: setup.failure,
+        durability,
         config: opened.value.config,
         peakRssMB: peak,
         at: now(),
       };
       ctx.emit(record);
-      return false;
+      return record;
     }
-    if (!loaded.ok) return false;
     const reopen = await reopenAndCount(ctx, open, dataset);
     record = {
       type: "load",
@@ -499,9 +547,9 @@ async function ensureLoaded(
               stage: "reopen",
             },
           }),
-      durability: durabilityOf(engine, opened.value.config),
+      durability,
       config: opened.value.config,
-      load: loaded.value,
+      load: setup.value,
       peakRssMB: peak,
       cpuMs: delta(cpu0, cpu1),
       storedBytes: stored,
@@ -511,16 +559,10 @@ async function ensureLoaded(
     };
     ctx.emit(record);
     ctx.log(
-      `${engine} ${dataset.id}: loaded in ${(loaded.value.totalMs / 1000).toFixed(1)} s (engine ${(loaded.value.engineMs / 1000).toFixed(1)} s), ` +
+      `${label}: loaded in ${(setup.value.totalMs / 1000).toFixed(1)} s (engine ${(setup.value.engineMs / 1000).toFixed(1)} s), ` +
         `${String(Math.round(stored / 1048576))} MB on disk, reopen ${reopen.ok ? `ok in ${String(reopen.openMs)} ms` : `FAILED: ${String(reopen.error)}`}`,
     );
-    if (!reopen.ok) return false;
-    writeCacheEntry(ctx.cacheFile, key, {
-      generatorVersion: GENERATOR_VERSION,
-      engineVersion: ctx.versions[engine],
-      loadedAt: now(),
-    });
-    return true;
+    return record;
   } finally {
     await page.close();
   }
