@@ -5437,6 +5437,12 @@ export const LIKE_REACH = [
   "unicode scalar",
   "no escape",
   "unicode escape",
+  "derived pattern",
+  "derived match",
+  "trailing escape after prefix",
+  "underscores past text end",
+  "supplementary substitution",
+  "empty text before percent",
 ] as const;
 
 /** Compound set/join progress with a separate grant retaining all shared headroom. */
