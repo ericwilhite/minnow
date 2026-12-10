@@ -6,8 +6,8 @@
  * adversarial review of #154, must now give PostgreSQL's exact result. Real `HashJoin`,
  * `PartitionStream`, `Pool` and `Governor`; a bystander grant holds the rest of the cap.
  */
-import { describe, expect, it } from "vitest";
-import { Governor } from "../memory/governor.js";
+import { describe, expect, it, vi } from "vitest";
+import { Governor, MemoryAdmissionError } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { SpillPageRef } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
@@ -15,8 +15,8 @@ import type { Batch, FlatVector, Vector } from "../vector/vector.js";
 import { ArraySource } from "./join-fixtures.js";
 import { HashJoin, hashJoinMinimumBytes, type HashJoinSpec, type VectorPredicate } from "./join.js";
 import { Slice, runSliced, type SlicedJob } from "./slices.js";
-import { SpilledRun } from "./spill-pages.js";
-import { Charge, Pool, type SpillIo } from "./spill-pool.js";
+import { PageWriter, SpillFiles, SpilledRun } from "./spill-pages.js";
+import { Charge, Pool, SpillIo } from "./spill-pool.js";
 import { PartitionStream, type StreamHost } from "./window-stream.js";
 import { drive, type Operator, type PushResult } from "./pipeline.js";
 
@@ -323,6 +323,330 @@ describe("a retry holds the step it made room for", () => {
     expect(caught).toBeNull();
     expect(borrows).toBe(1);
     expect(repays).toBe(1);
+    expect(governor.usedBytes).toBe(0);
+  });
+});
+
+/** Counts output rows and the first byte of text column `col` in each. */
+function textSink(col: number, out: number[]): Operator {
+  return {
+    push(b: Batch): PushResult {
+      const v = b.columns[col] as FlatVector;
+      const data = v.data as { bytes: Uint8Array; offsets: Int32Array };
+      const n = b.selection ? b.selection.count : b.length;
+      for (let k = 0; k < n; k++) {
+        const row = b.selection ? (b.selection.rows[k] ?? 0) : k;
+        out.push(data.bytes[data.offsets[row] ?? 0] ?? -1);
+      }
+      return "ready";
+    },
+    ready: () => Promise.resolve(),
+    finish: () => undefined,
+    abort: () => undefined,
+  };
+}
+
+/** Holds every byte of the cap above the reserve, so each further step is a progress loan. */
+async function holdHeadroom(governor: Governor) {
+  const hold = governor.capBytes - governor.reserveBytes - governor.usedBytes;
+  const bystander = await governor.admit({
+    label: "bystander",
+    minimumBytes: hold,
+    spillable: false,
+  });
+  expect(bystander.allocate(hold)).toBe(true);
+  return bystander;
+}
+
+describe("a held step does not ask for a second loan (review round 3 of #154)", () => {
+  it("a chunk replay pairs its one 1.4 MiB build row borrowed: all 6 pairs", async () => {
+    const spec: HashJoinSpec = {
+      kind: "inner",
+      buildTypes: [DECIMAL, TEXT, TEXT],
+      probeTypes: [DECIMAL, TEXT, TEXT],
+      buildKeys: [0, 1],
+      probeKeys: [0, 1],
+      nullSafe: [false, false],
+      correlated: 0,
+      residual: trueResidual,
+      publishes: [],
+    };
+    const governor = new Governor(24 * MiB);
+    const grant = await governor.admit({
+      label: "join",
+      minimumBytes: hashJoinMinimumBytes(spec),
+      spillable: true,
+    });
+    const join = new HashJoin(spec, { grant, spill: new MemorySpillService(), queryId: 1 });
+    const bystander = await holdHeadroom(governor);
+    const fills: number[] = [];
+    try {
+      await drive(
+        new ArraySource(
+          [65, 66, 67].map((fill) => ({
+            length: 1,
+            columns: [decimals([1n]), texts(1, 1, 107), texts(1, 1400 * 1024, fill)],
+            selection: null,
+          })),
+        ),
+        join.build,
+      );
+      await drive(
+        new ArraySource([
+          {
+            length: 2,
+            columns: [decimals([1n, 1n]), texts(2, 1, 107), texts(2, 16, 80)],
+            selection: null,
+          },
+        ]),
+        join.probe(textSink(5, fills)),
+      );
+    } finally {
+      await join.closed;
+      grant.close();
+      bystander.close();
+    }
+    expect(fills.sort()).toEqual([65, 65, 66, 66, 67, 67]);
+    expect(governor.usedBytes).toBe(0);
+  });
+
+  it("a build overflow's 1,000 wide keys retry pinned and doubling: all 1,000 match", async () => {
+    const spec: HashJoinSpec = {
+      kind: "inner",
+      buildTypes: [DECIMAL, TEXT],
+      probeTypes: [DECIMAL, TEXT],
+      buildKeys: [0, 1],
+      probeKeys: [0, 1],
+      nullSafe: [false, false],
+      correlated: 0,
+      residual: null,
+      publishes: [],
+    };
+    const governor = new Governor(96 * MiB);
+    const grant = await governor.admit({
+      label: "join",
+      minimumBytes: hashJoinMinimumBytes(spec),
+      spillable: true,
+    });
+    const join = new HashJoin(spec, { grant, spill: new MemorySpillService(), queryId: 1 });
+    let bystander: Awaited<ReturnType<typeof holdHeadroom>> | null = null;
+    const fills: number[] = [];
+    const wide = 1n << 16_000n;
+    const n = 1000;
+    // A pair batch that keeps asking for room it then spends elsewhere never yields to a timer:
+    // count the room requests, so that livelock fails here by name.
+    const need = Object.getOwnPropertyDescriptor(Pool.prototype, "need")?.value as Pool["need"];
+    let needs = 0;
+    const spy = vi.spyOn(Pool.prototype, "need").mockImplementation(function (this: Pool, ...a) {
+      if (++needs > 100_000) throw new Error("pair batch livelock");
+      return need.apply(this, a);
+    });
+    try {
+      const first = join.build.push({
+        length: n,
+        columns: [decimals(Array<bigint>(n).fill(wide)), texts(n, 6 * 1024, 120)],
+        selection: null,
+      });
+      if (first === "blocked") await join.build.ready();
+      bystander = await holdHeadroom(governor);
+      const second = join.build.push({
+        length: 1,
+        columns: [decimals([1n]), texts(1, 2 * MiB, 65)],
+        selection: null,
+      });
+      if (second === "blocked") await join.build.ready();
+      await join.build.finish();
+      await drive(
+        new ArraySource([
+          { length: 1, columns: [decimals([wide]), texts(1, 6 * 1024, 120)], selection: null },
+        ]),
+        join.probe(textSink(3, fills)),
+      );
+    } finally {
+      spy.mockRestore();
+      await join.closed;
+      grant.close();
+      bystander?.close();
+    }
+    expect(fills).toEqual(Array<number>(n).fill(120));
+    expect(governor.usedBytes).toBe(0);
+  });
+
+  it("a misaligned page's wide decimal decodes in a second room request without a label", async () => {
+    const governor = new Governor(8 * MiB);
+    const grant = await governor.admit({
+      label: "decode",
+      minimumBytes: 64 * 1024,
+      spillable: true,
+    });
+    const bystander = await holdHeadroom(governor);
+    const pool = new Pool(grant, 64 * 1024);
+    expect(pool.allocate(64 * 1024 - 100)).toBe(true);
+    const free = { allocate: () => true, free: () => undefined };
+    const writer = new PageWriter(free, 16 * 1024);
+    const io = new SpillIo(
+      pool,
+      new SpillFiles(new MemorySpillService(), 1, free),
+      writer,
+      { grant, queryId: 1 },
+      () => undefined,
+    );
+    const value = 1n << 200_000n;
+    const encoded = writer.encode(
+      { queryId: 1, run: 0, partition: 0, sequence: 0 },
+      [decimals([value]) as FlatVector],
+      1,
+    );
+    if (encoded === null) throw new Error("The page was not encoded");
+    const shifted = new Uint8Array(encoded.length + 1);
+    shifted.set(encoded, 1);
+    const page = { bytes: shifted.subarray(1), charged: 0 };
+    let decoded: bigint | undefined;
+    try {
+      const out = await io.decode(page, [DECIMAL]);
+      const data = out.columns[0]?.data as { coefficients: { repr: string; values: bigint[] } };
+      decoded = data.coefficients.values[0];
+      pool.free(page.charged);
+    } finally {
+      pool.free(64 * 1024 - 100);
+      pool.close();
+      grant.close();
+      bystander.close();
+    }
+    expect(decoded).toBe(value);
+    expect(governor.usedBytes).toBe(0);
+  });
+
+  it("probe keys grown inside a loan give their offsets back: 1 true, 2,048 false", async () => {
+    const spec: HashJoinSpec = {
+      kind: "mark",
+      buildTypes: [DECIMAL, DECIMAL, TEXT, TEXT, DECIMAL],
+      probeTypes: [DECIMAL, DECIMAL, TEXT, TEXT],
+      buildKeys: [0, 1, 2],
+      probeKeys: [0, 1, 2],
+      nullSafe: [false, false, false],
+      correlated: 0,
+      residual: trueResidual,
+      publishes: [],
+    };
+    const governor = new Governor(24 * MiB);
+    const grant = await governor.admit({
+      label: "join",
+      minimumBytes: hashJoinMinimumBytes(spec),
+      spillable: true,
+    });
+    const join = new HashJoin(spec, { grant, spill: new MemorySpillService(), queryId: 1 });
+    let bystander: Awaited<ReturnType<typeof holdHeadroom>> | null = null;
+    const marks: Array<boolean | null> = [];
+    const n = 2048;
+    try {
+      await drive(
+        new ArraySource([
+          {
+            length: 1,
+            columns: [
+              decimals([1n]),
+              decimals([1n]),
+              texts(1, 1, 109),
+              texts(1, 2980 * 1024, 66),
+              decimals([1n << 120_000n]),
+            ],
+            selection: null,
+          },
+          {
+            length: 1,
+            columns: [
+              decimals([3n]),
+              decimals([3n]),
+              texts(1, 1, 107),
+              texts(1, 1, 66),
+              decimals([0n]),
+            ],
+            selection: null,
+          },
+        ]),
+        join.build,
+      );
+      const probe = join.probe(markSink(4, marks));
+      const warm = probe.push({
+        length: 1,
+        columns: [decimals([1n]), decimals([1n]), texts(1, 1, 109), texts(1, 1, 65)],
+        selection: null,
+      });
+      if (warm === "blocked") await probe.ready();
+      bystander = await holdHeadroom(governor);
+      const rest = probe.push({
+        length: n,
+        columns: [
+          decimals(Array<bigint>(n).fill(99n)),
+          decimals(Array<bigint>(n).fill(99n)),
+          texts(n, 1, 120),
+          texts(n, 1, 65),
+        ],
+        selection: null,
+      });
+      if (rest === "blocked") await probe.ready();
+      await probe.finish();
+    } finally {
+      await join.closed;
+      grant.close();
+      bystander?.close();
+    }
+    expect(marks).toEqual([true, ...Array<boolean>(n).fill(false)]);
+    expect(governor.usedBytes).toBe(0);
+  });
+
+  it("an abort while a loan is granted reports the abort", async () => {
+    const spec: HashJoinSpec = {
+      kind: "inner",
+      buildTypes: [TEXT, TEXT],
+      probeTypes: [TEXT, TEXT],
+      buildKeys: [0],
+      probeKeys: [0],
+      nullSafe: [false],
+      correlated: 0,
+      residual: trueResidual,
+      publishes: [],
+    };
+    const governor = new Governor(32 * MiB);
+    const grant = await governor.admit({
+      label: "join",
+      minimumBytes: hashJoinMinimumBytes(spec),
+      spillable: true,
+    });
+    const join = new HashJoin(spec, { grant, spill: new MemorySpillService(), queryId: 1 });
+    const borrow = grant.borrow.bind(grant);
+    grant.borrow = async (bytes, signal) => {
+      const loan = await borrow(bytes, signal);
+      join.abort(new Error("user abort"));
+      return loan;
+    };
+    let bystander: Awaited<ReturnType<typeof holdHeadroom>> | null = null;
+    let caught: unknown = null;
+    try {
+      await drive(
+        new ArraySource([
+          { length: 1, columns: [texts(1, 1, 97), texts(1, 1, 66)], selection: null },
+          { length: 1, columns: [texts(1, 1, 98), texts(1, 1, 66)], selection: null },
+        ]),
+        join.build,
+      );
+      bystander = await holdHeadroom(governor);
+      await drive(
+        new ArraySource([
+          { length: 2, columns: [texts(2, 1, 97), texts(2, 3000 * 1024, 65)], selection: null },
+        ]),
+        join.probe(textSink(1, [])),
+      );
+    } catch (e) {
+      caught = e;
+    } finally {
+      await join.closed;
+      grant.close();
+      bystander?.close();
+    }
+    expect((caught as Error).message).toBe("user abort");
+    expect(caught).not.toBeInstanceOf(MemoryAdmissionError);
     expect(governor.usedBytes).toBe(0);
   });
 });

@@ -609,8 +609,8 @@ class Shared {
    * Return that loan before asking the staging/output step for another resource. */
   resetKeys(): void {
     if (!this.pool.owes) return;
-    this.scratch.encoded?.writer.reset();
-    this.scratch.encodedParts?.writer.reset();
+    this.scratch.encoded?.shrink();
+    this.scratch.encodedParts?.shrink();
     this.pool.settle();
   }
 
@@ -1131,8 +1131,8 @@ class Level {
     if (groups === null) return false;
     this.groups = groups;
     if (shared.pool.owes) {
-      scratch.encoded?.writer.reset();
-      scratch.encodedParts?.writer.reset();
+      scratch.encoded?.shrink();
+      scratch.encodedParts?.shrink();
     }
     return true;
   }
@@ -1234,9 +1234,24 @@ async function extractAll(
     return isPromise(done) ? await done : done;
   };
   if ((await extract()) === count) return;
-  // The batch's keys are one bounded step (≤ 2,048 keys): room for what the encoder asked.
-  await shared.need(2 * scratch.requiredBytes);
-  if ((await extract()) !== count) throw new RangeError("Join keys could not be encoded");
+  // The batch's keys are one bounded step (≤ 2,048 keys). Each try gives its spent bytes back,
+  // then asks for at least twice the last room, pinned until the keys are out (a buffer the
+  // encoder replaces must not repay the loan mid-batch): the keys, or the typed refusal.
+  let need = 0;
+  for (;;) {
+    const required = scratch.requiredBytes;
+    scratch.encoded?.shrink();
+    scratch.encodedParts?.shrink();
+    shared.pool.settle();
+    need = Math.max(2 * required, 2 * need);
+    await shared.io.needOrRefuse(need, "hash join keys");
+    const release = shared.pool.pinStep();
+    try {
+      if ((await extract()) === count) return;
+    } finally {
+      release();
+    }
+  }
 }
 
 /**
@@ -1256,6 +1271,8 @@ class Prober {
   #chain = 0;
   /** Pairs carried into the next pair batch (a byte-bounded output took fewer). */
   #carry = 0;
+  /** The last pair batch made room for exactly one pair: the next takes only that pair. */
+  #onePair = false;
   #groupsLooked = false;
   #candidate = 0;
   #candidateCursor = 0;
@@ -1286,8 +1303,8 @@ class Prober {
     this.#keyPin?.();
     this.#keyPin = null;
     const required = shared.scratch.requiredBytes;
-    shared.scratch.encoded?.writer.reset();
-    shared.scratch.encodedParts?.writer.reset();
+    shared.scratch.encoded?.shrink();
+    shared.scratch.encodedParts?.shrink();
     shared.pool.settle();
     this.#keyNeed = Math.max(2 * required, 2 * this.#keyNeed);
     return shared.io.needOrRefuse(this.#keyNeed, "hash join probe keys").then(() => {
@@ -1309,6 +1326,8 @@ class Prober {
     this.#memoBytes = 0;
     this.#hashMemo = null;
     this.#headMemo = null;
+    // A dropped job's `finally` releases what it pinned (the mark candidates' step).
+    this.#job?.return(undefined as never);
     this.#job = null;
   }
 
@@ -1341,6 +1360,7 @@ class Prober {
     this.#pk = 0;
     this.#chain = 0;
     this.#carry = 0;
+    this.#onePair = false;
     this.#groupsLooked = false;
     this.#candidate = 0;
     this.#candidateCursor = 0;
@@ -1674,11 +1694,20 @@ class Prober {
     // One physical probe row already has the required dense layout; keep its page borrowed
     // through emission instead of holding a second copy of an oversized value.
     const borrowProbe = n === 1 && batch.length === 1 && shared.pairProbe[0] === 0;
-    let taken = borrowProbe ? 1 : probeOut.append(batch.columns, shared.pairProbe, 0, n);
-    const borrowBuild = taken === 1 && level.store.rows === 1 && shared.pairBuild[0] === 0;
-    const built = borrowBuild
+    // After room for one pair, more probe rows first would spend the build row's room again.
+    const want = this.#onePair ? 1 : n;
+    this.#onePair = false;
+    let taken = borrowProbe ? 1 : probeOut.append(batch.columns, shared.pairProbe, 0, want);
+    let borrowBuild = taken === 1 && level.store.rows === 1 && shared.pairBuild[0] === 0;
+    let built = borrowBuild
       ? 1
       : buildOut.appendFrom(level.store, shared.gatherColumns, shared.pairBuild, 0, taken);
+    if (built === 0 && taken > 0 && level.store.rows === 1) {
+      // The level's one build row has no room for a copy (a chunk replay holds its step):
+      // pair it borrowed, one probe row at a time, instead of asking for a second loan.
+      borrowBuild = true;
+      built = 1;
+    }
     if (built < taken) {
       probeOut.truncate(built);
       taken = built;
@@ -1686,6 +1715,7 @@ class Prober {
     if (taken === 0) {
       // One output pair is one bounded step: room for exactly that row on both sides.
       this.#carry = n;
+      this.#onePair = true;
       return shared.need(
         (borrowProbe ? 0 : probeOut.appendNeed(batch.columns, shared.pairProbe[0] ?? 0)) +
           buildOut.appendFromNeed(level.store, shared.gatherColumns, shared.pairBuild[0] ?? 0),
@@ -1798,10 +1828,10 @@ class Prober {
           }
           if (done >= resident.count) break;
           // Routing and lookup are done: the batch's encoded probe keys are spent.
-          shared.scratch.encoded?.writer.reset();
-          shared.scratch.encodedParts?.writer.reset();
-          scratch.encoded?.writer.reset();
-          scratch.encodedParts?.writer.reset();
+          shared.scratch.encoded?.shrink();
+          shared.scratch.encodedParts?.shrink();
+          scratch.encoded?.shrink();
+          scratch.encodedParts?.shrink();
           shared.pool.settle();
           // The spent keys' bytes may be enough: try once before borrowing.
           if (!retried) {
@@ -1813,8 +1843,8 @@ class Prober {
         }
         yield* level.groups.lookupJob(level.groupScratch, resident.count, groupHeads, work, slice);
         if (shared.pool.owes) {
-          level.groupScratch.encoded?.writer.reset();
-          level.groupScratch.encodedParts?.writer.reset();
+          level.groupScratch.encoded?.shrink();
+          level.groupScratch.encodedParts?.shrink();
         }
       } else
         groupHeads.fill(
@@ -2073,8 +2103,8 @@ function* compatKeysJob(
   while (!(need === 0 ? extract() : shared.pool.withStep(extract))) {
     const required = scratch.probe.requiredBytes + scratch.build.requiredBytes;
     // Lookups are done when tests run: the routed batch's encoded keys are spent.
-    shared.scratch.encoded?.writer.reset();
-    shared.scratch.encodedParts?.writer.reset();
+    shared.scratch.encoded?.shrink();
+    shared.scratch.encodedParts?.shrink();
     scratch.probe.encoded?.writer.reset();
     scratch.build.encoded?.writer.reset();
     shared.pool.settle();
@@ -2443,6 +2473,7 @@ export class HashJoin {
           const keys = this.spec.probeKeys.map((c) => columnOf(columns, c));
           await extractAll(shared, keys, null, 0, rows, shared.scratch);
           const counts = level.groupByPartition(null, 0, rows, false);
+          shared.resetKeys();
           for (let p = 0; p < parts.fanout; p++) {
             const start = counts[p] ?? 0,
               count = (counts[p + 1] ?? 0) - start;

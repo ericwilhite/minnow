@@ -493,8 +493,20 @@ export class KeyBatch {
     return true;
   }
 
+  /**
+   * Gives every grown buffer back: the writer to its initial buffer, the offsets to their
+   * minimum. A loaned step calls this, so offsets grown inside it cannot keep its loan out.
+   */
+  shrink(): void {
+    this.writer.reset();
+    if (this.offsets.length <= 65) return;
+    this.#charge.free(4 * this.offsets.length);
+    if (!this.#charge.allocate(4 * 65)) throw new RangeError("A key batch's minimum must be held");
+    this.offsets = new Int32Array(65);
+  }
+
   /** Bytes kept between batches: the key writer shrinks back to its initial buffer on reset;
-   * the offsets never shrink. */
+   * the offsets shrink only with `shrink`. */
   get residentBytes(): number {
     return this.#initialBytes + this.offsets.byteLength;
   }

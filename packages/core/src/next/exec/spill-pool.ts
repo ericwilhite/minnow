@@ -303,7 +303,7 @@ export class SpillIo {
 
   /** Room in the pool for one bounded step of `bytes` (see `Pool`). */
   need(bytes: number): Promise<void> {
-    return this.pool.need(bytes, this.context.grant, this.context.signal);
+    return this.#aborting(this.pool.need(bytes, this.context.grant, this.context.signal));
   }
 
   /**
@@ -311,7 +311,19 @@ export class SpillIo {
    * statement is refused typed (53200) as `label`, not with the pool's invariant error.
    */
   needOrRefuse(bytes: number, label: string): Promise<void> {
-    return this.pool.need(bytes, this.context.grant, this.context.signal, false, label);
+    return this.#aborting(
+      this.pool.need(bytes, this.context.grant, this.context.signal, false, label),
+    );
+  }
+
+  /** An abort while a loan was granted closes the pool under it: report the abort instead. */
+  async #aborting(room: Promise<void>): Promise<void> {
+    try {
+      await room;
+    } catch (error) {
+      this.checkAborted();
+      throw error;
+    }
   }
 
   /** Resets an output or staging store, shrinking its arenas while the pool holds a step. */
@@ -381,33 +393,28 @@ export class SpillIo {
   async decode(
     page: { bytes: Uint8Array; charged: number },
     types: readonly PhysicalType[],
-    refuse?: string,
+    refuse = "spill page decode",
   ): Promise<DecodedPage> {
     this.#checkOpen();
     let decoded = decodePage(page.bytes, types, this.pool);
     if ("needed" in decoded) {
-      await (refuse === undefined
-        ? this.need(decoded.needed)
-        : this.needOrRefuse(decoded.needed, refuse));
+      await this.needOrRefuse(decoded.needed, refuse);
       this.#checkOpen();
       decoded = decodePage(page.bytes, types, this.pool);
-      if ("needed" in decoded && refuse !== undefined) {
+      if ("needed" in decoded) {
         // A misaligned page asks for its aligned copy first and its BigInts only once copied:
         // room for both together within the same step, or the typed refusal.
         await this.needOrRefuse(decoded.needed, refuse);
         this.#checkOpen();
         decoded = decodePage(page.bytes, types, this.pool);
       }
-      if ("needed" in decoded) {
-        if (refuse !== undefined)
-          throw new MemoryAdmissionError(
-            refuse,
-            decoded.needed,
-            0,
-            "needs more memory than one progress step admits",
-          );
-        throw new RangeError("A spill page could not be decoded");
-      }
+      if ("needed" in decoded)
+        throw new MemoryAdmissionError(
+          refuse,
+          decoded.needed,
+          0,
+          "needs more memory than one progress step admits",
+        );
     }
     if (decoded.alignedBytes !== undefined) {
       // Decoder views now own the aligned copy. Drop the original before giving its charge
