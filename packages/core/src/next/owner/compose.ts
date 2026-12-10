@@ -1327,6 +1327,9 @@ class ComposedSession implements EngineSession {
           acknowledge: () => {
             execution.acknowledgeCommit();
           },
+          ...(execution.holdings === undefined
+            ? {}
+            : { holdings: execution.holdings.bind(execution) }),
           abort: (reason: unknown) => {
             execution.cancel(reason);
           },
@@ -1416,6 +1419,8 @@ class ComposedSession implements EngineSession {
       readonly abort: (reason: unknown) => void;
       /** The statement's execution has given back its resources (`Run.cleaned`). */
       readonly settled?: () => Promise<void>;
+      /** What the statement keeps until delivery: its commit waits beside it, never on it. */
+      readonly holdings?: () => StatementHoldings;
     },
     context: RunContext,
   ): Run {
@@ -1448,6 +1453,7 @@ class ComposedSession implements EngineSession {
                 returning: columns.length > 0,
                 command: executed.command,
               },
+          started.holdings,
         );
         if (writePath.durability === "strict") await receipt.durable;
         started.acknowledge();

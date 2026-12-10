@@ -1758,6 +1758,8 @@ export class QueryExecution implements Execution {
   #restartEpoch = -1;
   #atomic: { readonly result: DeferredGrant; readonly window: number } | null = null;
   #committed = false;
+  /** The view it executes over (`holdings` before its runtime exists). */
+  #view: Snapshot | undefined;
   #draining = false;
   #async = false;
   #settling = false;
@@ -1829,14 +1831,10 @@ export class QueryExecution implements Execution {
     // spool drains after the producing runtime closes). A nested execution's registration is
     // restored to its outer's when it settles.
     const statement = request.statement;
+    this.#view = view;
     if (statement !== null) {
       const outer = statement.waitHoldings ?? null;
-      const own = (): StatementHoldings => {
-        const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(view) };
-        return this.#result === null
-          ? holdings
-          : { ...holdings, grants: [...holdings.grants, this.#result] };
-      };
+      const own = () => this.holdings();
       const outerSignal = statement.waitSignal ?? null;
       statement.waitHoldings = own;
       statement.waitSignal = this.#controller.signal;
@@ -1913,6 +1911,15 @@ export class QueryExecution implements Execution {
   acknowledgeCommit(): void {
     this.#committed = true;
     this.#drainReturning();
+  }
+
+  /** Its runtime's holdings and its result grant: what its statement's write steps, and then its
+   * commit, wait beside. The RETURNING spool's grant stays among the runtime's until delivery. */
+  holdings(): StatementHoldings {
+    const holdings = this.#runtime?.waitingHoldings() ?? { grants: [], ...pinsOf(this.#view) };
+    return this.#result === null
+      ? holdings
+      : { ...holdings, grants: [...holdings.grants, this.#result] };
   }
 
   cancel(reason?: unknown): void {

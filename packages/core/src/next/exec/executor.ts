@@ -129,7 +129,7 @@ import type { Statement } from "../access/modify.js";
 import type { SequenceAccess } from "../access/write-path.js";
 import type { ExecutorCosts } from "../ir/costs.js";
 import type { OutputColumn, PhysicalPlan } from "../ir/ir.js";
-import type { Grant, LentHoldings, MemoryGovernor } from "../memory/governor.js";
+import type { Grant, LentHoldings, MemoryGovernor, StatementHoldings } from "../memory/governor.js";
 import type { SpillService } from "../spill/contract.js";
 import type { FlatVector } from "../vector/vector.js";
 import type { MaybePromise } from "../access/key-index.js";
@@ -267,6 +267,10 @@ export interface Execution {
   readonly executed: Promise<ExecutionSummary>;
   /** Completion 2 (`returning: "atCommit"`): lets the RETURNING spool flow. Idempotent. */
   acknowledgeCommit(): void;
+  /** What a DML statement keeps held from `executed` until `delivered` (its result grant, its
+   * RETURNING spool's): its commit's memory waits carry it (`WriteTransaction.commit`). Optional
+   * on injected test executors. */
+  holdings?(): StatementHoldings;
   /** Completion 3. */
   readonly delivered: Promise<void>;
   /** Lazy native resource fence: drains deferred launch and program work (including sizing)

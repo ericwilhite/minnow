@@ -338,8 +338,9 @@ export class WriteCredits {
     return this.#mergeFloor !== 0 || this.#mergeActive !== null;
   }
 
-  /** Commit encoding and visibility installation use one atomic prepayment. */
-  prepareCommit(signal?: AbortSignal): MaybePromise<void> {
+  /** Commit encoding and visibility installation use one atomic prepayment. With `holdings`, an
+   * autocommit statement's commit: its growth waits beside them, as a statement's step does. */
+  prepareCommit(signal?: AbortSignal, holdings?: () => WaitingHoldings): MaybePromise<void> {
     if (this.commits.held >= this.minimum.commits) {
       // The consumer has resumed. Encoding/append starts synchronously after
       // this return; its live allocations and the owner's working floor take over.
@@ -357,6 +358,8 @@ export class WriteCredits {
       this.metadata.allocated + this.#metadataHeadroom,
       false,
       "commit",
+      false,
+      holdings,
     );
   }
 
