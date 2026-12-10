@@ -44,7 +44,7 @@ import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import type { Slice, SlicedJob } from "./slices.js";
 import type { SpilledRun } from "./spill-pages.js";
 import type { Charge, Pool, SpillIo } from "./spill-pool.js";
-import { WindowOwner, WindowPage } from "./window-owner.js";
+import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import {
   WINDOW_STEP_ROWS,
   floatRangeContains,
@@ -405,8 +405,13 @@ export class PartitionStream {
     this.#prev.close();
     this.#changed?.release();
     this.#changed = null;
+    // Both lend their chunk as batch columns.
+    emptyWideChunks(this.#out);
     this.#out.close();
-    for (const gather of this.#gathers) gather?.close();
+    for (const gather of this.#gathers) {
+      if (gather !== null) emptyWideChunks(gather);
+      gather?.close();
+    }
   }
 
   *run(run: SpilledRun): SlicedJob<void> {
@@ -1152,6 +1157,7 @@ export class PartitionStream {
         }
         const gather = this.#gathers[f];
         if (gather !== null && gather !== undefined) {
+          if (gather.rows > outRows) gather.truncate(outRows);
           const vector = gather.vectors()[0];
           if (vector !== undefined) columns.push(vector);
           continue;

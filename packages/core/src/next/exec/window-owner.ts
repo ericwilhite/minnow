@@ -1,7 +1,22 @@
 import type { PhysicalType } from "../types.js";
 import type { FlatVector } from "../vector/vector.js";
+import type { ColumnStore } from "./column-store.js";
 import type { SpilledRun } from "./spill-pages.js";
 import type { SpillIo } from "./spill-pool.js";
+
+/**
+ * Empties the wide NUMERIC coefficient arrays of a store whose chunks the window lent out as
+ * batch columns. They are plain arrays, which cannot be detached: call this once no borrow
+ * remains, before the store drops or closes its chunks.
+ */
+export function emptyWideChunks(store: ColumnStore): void {
+  for (let k = 0; k < store.chunkCount; k++)
+    for (let c = 0; c < store.types.length; c++) {
+      const data = store.chunk(c, k).data;
+      if (data.layout === "decimal" && data.coefficients.repr === "wide")
+        data.coefficients.values.length = 0;
+    }
+}
 
 /** A window allocation whose payload stays charged until it is cleared and detached. */
 export class WindowOwner<T extends object | bigint> {
@@ -128,6 +143,10 @@ export class WindowPage extends WindowOwner<{
       owner.addCharge(held.charged - ref.length);
       owner.rows = rows;
       data.columns = columns;
+      // Decoded wide NUMERIC coefficients are plain arrays: releasing the page empties them.
+      for (const column of columns)
+        if (column.data.layout === "decimal" && column.data.coefficients.repr === "wide")
+          owner.ownArray(column.data.coefficients.values);
       return owner;
     } catch (error) {
       owner.release();

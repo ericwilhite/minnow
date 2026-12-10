@@ -15,6 +15,7 @@ import { Governor, type Grant } from "../memory/governor.js";
 import { bigintBytes } from "../memory-values.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
+import type { Batch } from "../vector/vector.js";
 import {
   ANYNUM,
   ArraySource,
@@ -29,17 +30,20 @@ import {
   type Row,
   type Value,
 } from "./join-fixtures.js";
+import { ColumnStore } from "./column-store.js";
 import { drive, type Operator } from "./pipeline.js";
 import type { SortColumn } from "./sort-keys.js";
 import type { Frame, FrameBound, Peers } from "./window-frames.js";
 import { WindowOwner } from "./window-owner.js";
 import { GroupedRows } from "./window-sort.js";
+import { SortOperator } from "./sort.js";
 import { streamable } from "./window-stream.js";
 import {
   STREAM_ROWS,
   validateWindowSpec,
   WindowOperator,
   windowMinimumBytes,
+  windowRetainingMinimumBytes,
   type WindowFunctionSpec,
   type WindowSpec,
 } from "./window.js";
@@ -1155,6 +1159,30 @@ describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 
 });
 
 describe("window: wide NUMERIC results end with their borrow", () => {
+  /** Rows (i, value) with plain-array coefficients, past what `batchesOf` encodes. */
+  const wideBatch = (first: number, values: readonly bigint[]): Batch => ({
+    length: values.length,
+    selection: null,
+    columns: [
+      vectorOf(
+        INT,
+        values.map((_, i) => first + i),
+      ),
+      {
+        form: "flat",
+        type: ANYNUM,
+        length: values.length,
+        validity: null,
+        data: {
+          layout: "decimal",
+          scale: 0,
+          scales: null,
+          specials: null,
+          coefficients: { repr: "wide", values: values.slice() },
+        },
+      },
+    ],
+  });
   // 128 values of 10^37 sum past int128, so the running SUM emits wide bigint coefficients. A
   // downstream operator that keeps the vector must not keep them past the window's close.
   for (const streamed of [false, true])
@@ -1201,6 +1229,154 @@ describe("window: wide NUMERIC results end with their borrow", () => {
       expect(kept.map((values) => values.length)).toEqual(kept.map(() => 0));
       expect(governor.usedBytes).toBe(0);
     });
+
+  // failed: a resident partition whose downstream fails after taking its first batch.
+  for (const route of ["resident", "spilled", "streamed", "failed"] as const)
+    it(`${route} input rows`, async () => {
+      const spilled = route === "spilled";
+      // The partition's input rows reach the sink as the held store's own chunks and, once
+      // spilled (the held store refuses one append), as decoded spill pages. Their 10^40
+      // coefficients, and first_value's gathered copies, are plain arrays.
+      const governor = new Governor(64 << 20);
+      const spec: WindowSpec = {
+        types: [INT, ANYNUM],
+        partitionBy: [],
+        orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+        functions: [
+          { fn: "sum", arg: 1, frame: null, type: ANYNUM },
+          { fn: "first_value", arg: 1, frame: null, type: ANYNUM },
+          // A lazy default sends the last row from a segment copy (not streamable).
+          ...(route === "streamed"
+            ? []
+            : [
+                {
+                  fn: "lead" as const,
+                  arg: 1,
+                  amount: 1,
+                  frame: null,
+                  type: ANYNUM,
+                  defaultValue: (batch: Batch) => {
+                    const value = batch.columns[1];
+                    if (value === undefined) throw new RangeError("No default column");
+                    return value;
+                  },
+                },
+              ]),
+        ],
+        sortPath: "sort",
+        ...(route === "streamed" ? { streamRows: 1 } : {}),
+      };
+      const grant = await governor.admit({
+        label: "wide numeric input",
+        minimumBytes: windowMinimumBytes(spec.types, spec.functions.length),
+        spillable: true,
+      });
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const append = ColumnStore.prototype.append;
+      let refused = !spilled;
+      const appending = vi.spyOn(ColumnStore.prototype, "append").mockImplementation(function (
+        this: ColumnStore,
+        ...args
+      ) {
+        if (!refused && this.types.length === 2 && this.rows >= 2048) {
+          refused = true;
+          return 0;
+        }
+        return append.apply(this, args);
+      });
+      const kept: Array<{ column: number; values: bigint[] }> = [];
+      const sink: Operator = {
+        push: (batch) => {
+          batch.columns.forEach((vector, column) => {
+            if (
+              vector.form === "flat" &&
+              vector.data.layout === "decimal" &&
+              vector.data.coefficients.repr === "wide"
+            )
+              kept.push({ column, values: vector.data.coefficients.values });
+          });
+          return route === "failed" ? "blocked" : "ready";
+        },
+        ready: () =>
+          route === "failed" ? Promise.reject(new Error("downstream failed")) : Promise.resolve(),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const window = new WindowOperator(
+        spec,
+        { grant, spill: new MemorySpillService(), queryId: 1 },
+        sink,
+      );
+      try {
+        const batches = [0, 2048].map((first) =>
+          wideBatch(first, Array<bigint>(first === 0 ? 2048 : 100).fill(10n ** 40n)),
+        );
+        const driving = drive(new ArraySource(batches), window);
+        if (route === "failed") await expect(driving).rejects.toThrow("downstream failed");
+        else await driving;
+        await window.closed.catch(() => undefined);
+      } finally {
+        appending.mockRestore();
+      }
+      expect(window.profile.spilledPartitions).toBe(
+        route === "spilled" || route === "streamed" ? 1 : 0,
+      );
+      expect(window.profile.streamedPartitions).toBe(route === "streamed" ? 1 : 0);
+      for (const column of route === "spilled" || route === "resident" ? [1, 2, 3, 4] : [1, 2, 3])
+        expect(
+          kept.some((entry) => entry.column === column),
+          `column ${String(column)} lent wide coefficients`,
+        ).toBe(true);
+      expect(
+        kept.filter((entry) => entry.values.length > 0).map((entry) => entry.column),
+        "columns whose coefficients outlive the close",
+      ).toEqual([]);
+      expect(governor.usedBytes).toBe(0);
+    });
+
+  it("an overflowing streamed SUM sends whole columns", async () => {
+    // streamRows 1: the second row's SUM overflows NUMERIC after first_value gathered it. The
+    // batch sent before the error must cut every column to its rows.
+    const governor = new Governor(64 << 20);
+    const spec: WindowSpec = {
+      types: [INT, ANYNUM],
+      partitionBy: [],
+      orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+      functions: [
+        { fn: "first_value", arg: 0, frame: null, type: INT },
+        { fn: "sum", arg: 1, frame: null, type: ANYNUM },
+      ],
+      streamRows: 1,
+    };
+    const grant = await governor.admit({
+      label: "numeric overflow",
+      minimumBytes: windowMinimumBytes(spec.types, spec.functions.length),
+      spillable: true,
+    });
+    const lengths: number[][] = [];
+    const sink: Operator = {
+      push: (batch) => {
+        lengths.push([batch.length, ...batch.columns.map((column) => column.length)]);
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const window = new WindowOperator(
+      spec,
+      { grant, spill: new MemorySpillService(), queryId: 1 },
+      sink,
+    );
+    const huge = 9n * 10n ** 131071n;
+    await expect(drive(new ArraySource([wideBatch(0, [huge, huge])]), window)).rejects.toThrow(
+      /overflows numeric/u,
+    );
+    await window.closed;
+    expect(window.profile.streamedPartitions).toBe(1);
+    expect(lengths).toEqual([[1, 1, 1, 1, 1]]);
+    expect(governor.usedBytes).toBe(0);
+  });
 });
 
 describe("window: streamed partitions against the oracle", () => {
@@ -1544,6 +1720,464 @@ describe("window: R23 slices and the abort signal", () => {
         sorted.mockRestore();
       }
       expect(pushes).toBe(reading ? 0 : 1);
+    },
+  );
+
+  // Adversarial review of #108: no abort or error path may refund or detach a buffer that the
+  // grouped fallback, the sort or the grouped job still uses.
+  it.each(
+    // A checkpointable fallback needs room for its ordinal sort, which this grant gave away.
+    [
+      ["finish", false],
+      ["push", false],
+      ["direct", false],
+      ["direct", true],
+    ] as const,
+  )(
+    "an abort from inside a spill keeps the grant open until it settles (%s, checkpointable %s)",
+    async (route, checkpointable) => {
+      // A full grant that cannot grow refuses the grouped sort's arrays (finish, push) or makes
+      // the sort spill a pushed batch (direct); the first spill file creation aborts the window
+      // and is held open.
+      const types = [INT, ANYNUM];
+      const governor = new Governor(64 << 20);
+      const grant = await governor.admit({
+        label: "window",
+        minimumBytes: (checkpointable ? windowRetainingMinimumBytes : windowMinimumBytes)(types),
+        spillable: false,
+      });
+      const spill = new MemorySpillService();
+      const op = new WindowOperator(
+        {
+          types,
+          partitionBy: [],
+          orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+          functions: [{ fn: "sum", arg: 1, frame: null, type: ANYNUM }],
+          checkpointable,
+          ...(route === "direct" ? { sortPath: "sort" as const } : {}),
+        },
+        { grant, spill, queryId: 1 },
+        new CollectSink(),
+      );
+      const [batch] = batchesOf(
+        types,
+        Array.from({ length: 2048 }, (_, i): Row => [i, BigInt(i)]),
+      );
+      if (batch === undefined) throw new RangeError("No batch");
+      if (route !== "direct") expect(op.push(batch)).toBe("ready");
+      grant.release(grant.held - grant.allocated);
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      const create = spill.create.bind(spill);
+      const reason = new Error("cancelled in spill create");
+      spill.create = async (...args) => {
+        op.abort(reason);
+        enter();
+        await blocked;
+        return create(...args);
+      };
+      const work = Promise.resolve().then(async () => {
+        if (route === "finish") return op.finish();
+        for (let i = 0; i < 64; i++) if (op.push(batch) === "blocked") return op.ready();
+      });
+      try {
+        await Promise.race([
+          entered,
+          work.then(() => {
+            throw new Error("the fallback never spilled");
+          }),
+        ]);
+        expect(governor.isOpen(grant), "the grant stays open while the fallback runs").toBe(true);
+      } finally {
+        release();
+        await work.catch(() => undefined);
+        await op.closed.catch(() => undefined);
+      }
+      expect(governor.isOpen(grant)).toBe(false);
+      expect(governor.usedBytes).toBe(0);
+    },
+  );
+  it.each(
+    (["finish", "push"] as const).flatMap((route) =>
+      [false, true].flatMap((checkpointable) =>
+        (["after", "inside"] as const).map((when) => [route, checkpointable, when] as const),
+      ),
+    ),
+  )(
+    "abort during the grouped fallback frees nothing still in use (%s, checkpointable %s, abort %s the sort push)",
+    async (route, checkpointable, when) => {
+      const events: string[] = [];
+      let release!: () => void;
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const pushed = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let onSortPush: () => void = () => undefined;
+      let releases = 0;
+      let batches = 0;
+      let ordinals: ArrayBufferLike | undefined;
+      const push = vi.spyOn(SortOperator.prototype, "push").mockImplementationOnce((batch) => {
+        const last = batch.columns.at(-1);
+        if (checkpointable && last?.form === "flat" && last.data.layout === "int64")
+          ordinals = last.data.values.values.buffer;
+        onSortPush();
+        entered();
+        return "blocked";
+      });
+      const sortReady = vi
+        .spyOn(SortOperator.prototype, "ready")
+        .mockImplementationOnce(() => ready);
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const close = GroupedRows.prototype.close;
+      const closing = vi.spyOn(GroupedRows.prototype, "close").mockImplementation(function (
+        this: GroupedRows,
+      ) {
+        events.push("grouped closed");
+        close.call(this);
+      });
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const add = GroupedRows.prototype.add;
+      let adds = 0;
+      const adding = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+        this: GroupedRows,
+        batch,
+      ) {
+        return route === "push" && ++adds === 3 ? false : add.call(this, batch);
+      });
+      const sorting = vi
+        .spyOn(GroupedRows.prototype, "sortJob")
+        // eslint-disable-next-line require-yield -- The refused sort yields nothing.
+        .mockImplementation(function* () {
+          return null;
+        });
+      const { op, grant, governor } = await operator(
+        { ...spec(), sortPath: "grouped", checkpointable },
+        new CollectSink(),
+      );
+      const closeGrant = grant.close.bind(grant);
+      vi.spyOn(grant, "close").mockImplementation(() => {
+        events.push(
+          `grant closed${ordinals === undefined ? "" : ` ${String(ordinals.byteLength)}`}`,
+        );
+        closeGrant();
+      });
+      const reason = new Error("cancel during fallback");
+      if (when === "inside") onSortPush = () => op.abort(reason);
+      let finishing: Promise<void> = Promise.resolve();
+      try {
+        for (const batch of batchesOf(TYPES, generateRows(mulberry32(11), 6000, 3)))
+          if (
+            op.push(batch, ++batches === 3 ? { release: () => releases++ } : undefined) ===
+            "blocked"
+          ) {
+            if (route === "push") {
+              finishing = op.ready();
+              break;
+            }
+            await op.ready();
+          }
+        if (route === "finish") finishing = Promise.resolve().then(() => op.finish());
+        void finishing.catch(() => undefined);
+        await pushed;
+        if (when === "after") op.abort(reason);
+        const closed = op.closed;
+        void closed.catch(() => undefined);
+        for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(events, "nothing is freed while the fallback's push is pending").toEqual([]);
+        if (checkpointable) expect(ordinals?.byteLength).toBe(8 * 2048);
+        release();
+        await finishing.catch(() => undefined);
+        await closed.catch(() => undefined);
+        expect(events[0], "the fallback's rows close before the grant").toBe("grouped closed");
+        expect(events.at(-1)).toBe(checkpointable ? "grant closed 0" : "grant closed");
+        // The batch whose refusal started the fallback never reached the sort.
+        if (route === "push") expect(releases, "the refused batch's credit returns once").toBe(1);
+        expect(governor.usedBytes).toBe(0);
+      } finally {
+        // A failed case must not leave its fallback running into the next one.
+        release();
+        await finishing.catch(() => undefined);
+        await op.closed.catch(() => undefined);
+        push.mockRestore();
+        sortReady.mockRestore();
+        closing.mockRestore();
+        adding.mockRestore();
+        sorting.mockRestore();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "abort after a restore keeps the ordinals a blocked sort still borrows (finish after abort %s)",
+    async (finishing) => {
+      // A restored operator numbers each batch with explicit ordinals. 1,024 rows of 1 KiB text
+      // block the sort between parts of the batch, so it still borrows the batch (and ordinals)
+      // when the abort arrives.
+      const types = [INT, ANYNUM, TEXT];
+      const restored: WindowSpec = {
+        types,
+        partitionBy: [],
+        orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+        functions: [{ fn: "sum", arg: 1, frame: null, type: ANYNUM }],
+        sortPath: "grouped",
+        checkpointable: true,
+      };
+      const minimum = windowRetainingMinimumBytes(types, 1);
+      const governor = new Governor(64 << 20);
+      const spill = new MemorySpillService();
+      const first = new WindowOperator(
+        restored,
+        {
+          grant: await governor.admit({ label: "first", minimumBytes: minimum, spillable: true }),
+          spill,
+          queryId: 1,
+        },
+        new CollectSink(),
+      );
+      for (const batch of batchesOf(
+        types,
+        Array.from({ length: 10 }, (_, i): Row => [i, 1n, ""]),
+      ))
+        first.push(batch);
+      const saved = await first.checkpoint();
+      first.abort(new Error("handoff"));
+      await first.closed;
+
+      let armed = false;
+      let ordinals: ArrayBufferLike | undefined;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const sortPush = SortOperator.prototype.push;
+      const pushing = vi.spyOn(SortOperator.prototype, "push").mockImplementation(function (
+        this: SortOperator,
+        batch,
+        transfer,
+      ) {
+        const last = batch.columns.at(-1);
+        if (armed && last?.form === "flat" && last.data.layout === "int64")
+          ordinals = last.data.values.values.buffer;
+        return sortPush.call(this, batch, transfer);
+      });
+      const op = new WindowOperator(
+        restored,
+        {
+          grant: await governor.admit({
+            label: "second",
+            minimumBytes: minimum + (8 << 20),
+            spillable: true,
+          }),
+          spill,
+          queryId: 2,
+        },
+        new CollectSink(),
+      );
+      try {
+        await op.restore(saved);
+        armed = true;
+        const rows = Array.from({ length: 1024 }, (_, i): Row => [i, BigInt(i), "q".repeat(1024)]);
+        let releases = 0;
+        let ordinalBytesAtRelease: number | undefined;
+        const [batch] = batchesOf(types, rows);
+        if (batch === undefined) throw new RangeError("No batch");
+        expect(
+          op.push(batch, {
+            release: () => {
+              releases++;
+              ordinalBytesAtRelease = ordinals?.byteLength;
+            },
+          }),
+        ).toBe("blocked");
+        const ready = op.ready().catch(() => undefined);
+        const bytes = ordinals?.byteLength;
+        expect(bytes).toBeGreaterThan(0);
+        const reason = new Error("cancel during spill");
+        op.abort(reason);
+        if (finishing) {
+          expect(() => op.finish()).toThrow(reason);
+          expect(ordinals?.byteLength, "finish after abort keeps the borrowed ordinals").toBe(
+            bytes,
+          );
+        }
+        await op.closed;
+        expect(releases, "closed waits for the sort to return the batch").toBe(1);
+        await ready;
+        expect(ordinalBytesAtRelease, "the ordinals stay until then").toBe(8 * 2048);
+        expect(ordinals?.byteLength).toBe(0);
+        expect(governor.usedBytes).toBe(0);
+      } finally {
+        pushing.mockRestore();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "an abort between the fallback and its deferred push returns the refused batch's credit (checkpointable %s)",
+    async (checkpointable) => {
+      // The fallback finishes; an abort from another microtask lands before the refused batch
+      // reaches the sort, which then throws without taking the batch.
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const add = GroupedRows.prototype.add;
+      let adds = 0;
+      const adding = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+        this: GroupedRows,
+        batch,
+      ) {
+        return ++adds === 3 ? false : add.call(this, batch);
+      });
+      const { op, governor } = await operator(
+        { ...spec(), sortPath: "grouped", checkpointable },
+        new CollectSink(),
+      );
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const close = GroupedRows.prototype.close;
+      const closing = vi.spyOn(GroupedRows.prototype, "close").mockImplementation(function (
+        this: GroupedRows,
+      ) {
+        queueMicrotask(() => {
+          op.abort(new Error("cancel"));
+        });
+        close.call(this);
+      });
+      let releases = 0;
+      let batches = 0;
+      try {
+        for (const batch of batchesOf(TYPES, generateRows(mulberry32(19), 6000, 3)))
+          if (
+            op.push(batch, ++batches === 3 ? { release: () => releases++ } : undefined) ===
+            "blocked"
+          ) {
+            await op.ready().catch(() => undefined);
+            break;
+          }
+        await op.closed.catch(() => undefined);
+        expect(batches).toBe(3);
+        expect(releases, "the refused batch's credit returns once").toBe(1);
+        expect(governor.usedBytes).toBe(0);
+      } finally {
+        adding.mockRestore();
+        closing.mockRestore();
+      }
+    },
+  );
+
+  it.each(["finish", "push"] as const)(
+    "an abort before the queued fallback starts moves no rows (%s)",
+    async (route) => {
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const add = GroupedRows.prototype.add;
+      let adds = 0;
+      const adding = vi.spyOn(GroupedRows.prototype, "add").mockImplementation(function (
+        this: GroupedRows,
+        batch,
+      ) {
+        return route === "push" && ++adds === 3 ? false : add.call(this, batch);
+      });
+      const sorting = vi
+        .spyOn(GroupedRows.prototype, "sortJob")
+        // eslint-disable-next-line require-yield -- The refused sort yields nothing.
+        .mockImplementation(function* () {
+          return null;
+        });
+      const pushing = vi.spyOn(SortOperator.prototype, "push");
+      const { op, governor } = await operator(
+        { ...spec(), sortPath: "grouped" },
+        new CollectSink(),
+      );
+      const reason = new Error("cancelled");
+      let work: Promise<void> | undefined;
+      try {
+        for (const batch of batchesOf(TYPES, generateRows(mulberry32(17), 6000, 3)))
+          if (op.push(batch) === "blocked") {
+            work = op.ready();
+            break;
+          }
+        if (route === "finish") work = Promise.resolve(op.finish());
+        op.abort(reason);
+        await work?.catch(() => undefined);
+        await op.closed.catch(() => undefined);
+        expect(work).toBeDefined();
+        expect(pushing).not.toHaveBeenCalled();
+        expect(governor.usedBytes).toBe(0);
+      } finally {
+        adding.mockRestore();
+        sorting.mockRestore();
+        pushing.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ["ready rejects", false],
+    ["ready rejects", true],
+    ["push throws", false],
+    ["push throws", true],
+    ["finish after abort", true],
+  ] as const)(
+    "a grouped job that fails closes its rows before the grant (%s, checkpointable %s)",
+    async (mode, checkpointable) => {
+      const events: string[] = [];
+      let flags: ArrayBufferLike | undefined;
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const sort = GroupedRows.prototype.sortJob;
+      const sorting = vi.spyOn(GroupedRows.prototype, "sortJob").mockImplementation(function* (
+        this: GroupedRows,
+        slice,
+      ) {
+        const order = yield* sort.call(this, slice);
+        flags = order?.breaks.buffer;
+        return order;
+      });
+      // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward the receiver.
+      const close = GroupedRows.prototype.close;
+      const closing = vi.spyOn(GroupedRows.prototype, "close").mockImplementation(function (
+        this: GroupedRows,
+      ) {
+        events.push("grouped closed");
+        close.call(this);
+      });
+      const failure = new Error("downstream failed");
+      const sink: Operator = {
+        push: () => {
+          if (mode === "push throws") throw failure;
+          return "blocked";
+        },
+        ready: () => Promise.reject(failure),
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const { op, grant, governor } = await operator(
+        { ...spec(), sortPath: "grouped", checkpointable },
+        sink,
+      );
+      const closeGrant = grant.close.bind(grant);
+      vi.spyOn(grant, "close").mockImplementation(() => {
+        events.push(`grant closed ${String(flags?.byteLength ?? 0)}`);
+        closeGrant();
+      });
+      try {
+        await pushAll(op, generateRows(mulberry32(13), 6000, 3));
+        if (mode === "finish after abort") op.abort(new Error("cancelled"));
+        await Promise.resolve()
+          .then(() => op.finish())
+          .catch(() => undefined);
+        await op.closed.catch(() => undefined);
+        expect(events.indexOf("grouped closed"), "rows close before the grant").toBe(0);
+        expect(events.filter((event) => event.startsWith("grant closed"))).toEqual([
+          "grant closed 0",
+        ]);
+        expect(governor.usedBytes).toBe(0);
+      } finally {
+        sorting.mockRestore();
+        closing.mockRestore();
+      }
     },
   );
 });

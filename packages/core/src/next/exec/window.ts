@@ -51,7 +51,7 @@ import {
 } from "./pipeline.js";
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import { PartitionStream, streamable, type StreamHost } from "./window-stream.js";
-import { WindowOwner, WindowPage } from "./window-owner.js";
+import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
 import { GroupedRows, groupedSortable } from "./window-sort.js";
 import {
   GroupTopKOperator,
@@ -316,6 +316,8 @@ export class WindowOperator implements Operator {
   #grouped: GroupedRows | null = null;
   #pending: Promise<void> | null = null;
   #inputWork: Promise<void> | null = null;
+  /** A synchronous sort push is running (an abort it causes must wait for its readiness). */
+  #pushing = false;
   #started = false;
   #finishing = false;
   #checkpointed = false;
@@ -493,6 +495,8 @@ export class WindowOperator implements Operator {
     this.#grouped = null;
     this.#evaluator.profile.groupedFallbacks++;
     try {
+      // Queued behind its fence: an abort may have landed before it started.
+      this.#evaluator.checkAborted();
       if (this.spec.checkpointable) await this.#enableOrdinals();
       const store = grouped.store;
       for (let k = store.chunkCount - 1; k >= 0; k--) {
@@ -552,23 +556,42 @@ export class WindowOperator implements Operator {
           transfer?.release();
           return "ready";
         }
-        this.#pending = this.#fallback().then(() => {
-          if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
-            return this.#sort.ready();
-        });
-        const work = this.#pending;
-        this.#inputWork = work;
-        void work.then(
-          () => {
-            if (this.#inputWork === work) this.#inputWork = null;
-          },
-          () => {
-            if (this.#inputWork === work) this.#inputWork = null;
-          },
+        // The fence is published before the fallback starts: an abort it causes waits for it.
+        this.#pending = this.#track(
+          Promise.resolve()
+            .then(() => this.#fallback())
+            .then(
+              () => {
+                // An abort since the fallback's last check: the sort would throw without
+                // taking the batch, so its credit returns here.
+                try {
+                  this.#evaluator.checkAborted();
+                } catch (error) {
+                  transfer?.release();
+                  throw error;
+                }
+                if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+                  return this.#sort.ready();
+              },
+              (error: unknown) => {
+                // Not handed to the sort: the batch's producer credit returns here.
+                transfer?.release();
+                throw error;
+              },
+            ),
         );
         return "blocked";
       }
-      return this.#sort.push(this.#withOrdinals(batch, start), transfer);
+      // A blocked sort still borrows the batch (and its ordinals) until it is ready.
+      this.#pushing = true;
+      let result: PushResult;
+      try {
+        result = this.#sort.push(this.#withOrdinals(batch, start), transfer);
+      } finally {
+        this.#pushing = false;
+      }
+      if (result === "blocked") this.#pending = this.#track(this.#sort.ready());
+      return result;
     } catch (error) {
       this.abort(error);
       throw error;
@@ -587,9 +610,11 @@ export class WindowOperator implements Operator {
   finish(): MaybePromise<void> {
     if (this.#checkpointed || this.#phaseWork) throw new TypeError("Window input is checkpointed");
     this.#finishing = true;
-    this.#dropOrdinals();
     let result: MaybePromise<void>;
     try {
+      // After an abort, only the abort may drop the ordinals (once the sort has closed).
+      this.#evaluator.checkAborted();
+      this.#dropOrdinals();
       this.#start();
       const grouped = this.#grouped;
       if (grouped !== null) {
@@ -603,7 +628,7 @@ export class WindowOperator implements Operator {
             return;
           }
           // The grant refused the sort's arrays: the sort operator sorts instead.
-          return this.#fallback().then(() => {
+          return this.#track(Promise.resolve().then(() => this.#fallback())).then(() => {
             this.#dropOrdinals();
             return this.#sort.finish();
           });
@@ -717,6 +742,15 @@ export class WindowOperator implements Operator {
     );
     return work;
   }
+  /** Input work the sort or a grouped fallback still borrows; abort waits for it. */
+  #track(work: Promise<void>): Promise<void> {
+    this.#inputWork = work;
+    const clear = () => {
+      if (this.#inputWork === work) this.#inputWork = null;
+    };
+    void work.then(clear, clear);
+    return work;
+  }
   #dropOrdinals(): void {
     this.#ordinals?.release();
     this.#ordinals = null;
@@ -728,7 +762,8 @@ export class WindowOperator implements Operator {
       const work = this.#phaseWork;
       this.#aborting = (async () => {
         await Promise.allSettled([work, this.#inputWork]);
-        this.#dropOrdinals();
+        // A fallback may hand on to a tracked sort readiness: drain to the last.
+        if (this.#inputWork) await this.#drainInput();
         // The evaluator may still borrow the grouped break buffer: close its owner only once
         // the evaluator has settled, as the non-checkpointable path does.
         const grouped = this.#grouped;
@@ -740,6 +775,8 @@ export class WindowOperator implements Operator {
         } catch (error) {
           errors.push(error);
         }
+        // The sort may borrow the ordinals until it closes (a spill of a pushed batch).
+        this.#dropOrdinals();
         this.#evaluator.abort(reason, grouped === null ? undefined : () => grouped.close());
         try {
           await this.#evaluator.closed;
@@ -751,19 +788,33 @@ export class WindowOperator implements Operator {
       void this.#aborting.catch(() => undefined);
       return;
     }
-    if (this.#phaseWork) {
-      this.#aborting ??= this.#phaseWork
-        .catch(() => undefined)
-        .then(() => {
-          this.abort(reason);
-          return Promise.all([this.#sort.closed, this.#evaluator.closed]).then(() => undefined);
-        });
+    if (this.#aborting) return;
+    // Input work owns its rows and borrowed batch until it settles (it stops at the signal).
+    if (this.#inputWork || this.#pushing) {
+      this.#aborting = (async () => {
+        await Promise.resolve();
+        await this.#drainInput();
+        await (this.#retire(reason) ??
+          Promise.all([this.#sort.closed, this.#evaluator.closed]).then(() => undefined));
+      })();
+      void this.#aborting.catch(() => undefined);
       return;
     }
+    const retired = this.#retire(reason);
+    if (retired !== null) {
+      this.#aborting = retired;
+      void retired.catch(() => undefined);
+    }
+  }
+  async #drainInput(): Promise<void> {
+    while (this.#inputWork) await this.#inputWork.catch(() => undefined);
+  }
+  /** The non-checkpointable retirement, once no input work remains. */
+  #retire(reason: unknown): Promise<void> | null {
     this.#dropOrdinals();
     this.#sort.abort(reason);
-    if (this.#boundedRanking) {
-      this.#aborting ??= (async () => {
+    if (this.#boundedRanking)
+      return (async () => {
         try {
           await this.#sort.closed;
         } finally {
@@ -771,12 +822,10 @@ export class WindowOperator implements Operator {
           await this.#evaluator.closed;
         }
       })();
-      void this.#aborting.catch(() => undefined);
-      return;
-    }
     const grouped = this.#grouped;
     this.#grouped = null;
     this.#evaluator.abort(reason, grouped === null ? undefined : () => grouped.close());
+    return null;
   }
 }
 
@@ -1069,7 +1118,7 @@ class Evaluator implements Operator {
       this.checkAborted();
       result = this.#sliced(this.#groupedJob(rows, onSorted));
     } catch (error) {
-      this.abort(error);
+      this.abort(error, () => rows.close());
       throw error;
     }
     const done = async (sorted: boolean): Promise<boolean> => {
@@ -1081,8 +1130,9 @@ class Evaluator implements Operator {
       await this.downstream.finish();
       return true;
     };
+    // The job may still borrow the rows' break buffer: they close before the grant does.
     const fail = (error: unknown): never => {
-      this.abort(error);
+      this.abort(error, () => rows.close());
       throw error;
     };
     if (isPromise(result)) return result.then(done, fail);
@@ -2261,7 +2311,9 @@ class Evaluator implements Operator {
   *#reset(): SlicedJob<void> {
     this.#dropDecimalResults();
     this.#dropWideResults();
-    // Multi-chunk stores: truncate frees every chunk (reset is for one-chunk stores).
+    // Multi-chunk stores: truncate frees every chunk (reset is for one-chunk stores). The
+    // held chunks were lent as the input columns.
+    emptyWideChunks(this.#held);
     this.#held.truncate(0);
     this.#args.truncate(0);
     for (const source of this.#sources) source?.truncate(0);
@@ -2310,10 +2362,15 @@ class Evaluator implements Operator {
     if (this.#closed) return;
     this.#closed = true;
     this.profile.peakHeldBytes = Math.max(this.profile.peakHeldBytes, this.charge.peak);
+    // Lent as batch columns: the held rows, value functions' gathers and default segments.
+    emptyWideChunks(this.#held);
     this.#held.close();
     this.#args.close();
     for (const source of this.#sources) source?.close();
-    for (const output of this.#outputs.value ?? []) output.gather?.close();
+    for (const output of this.#outputs.value ?? []) {
+      if (output.gather !== null) emptyWideChunks(output.gather);
+      output.gather?.close();
+    }
     this.#outputs.release();
     this.#block?.close();
     this.#block = null;
@@ -2335,6 +2392,7 @@ class Evaluator implements Operator {
     this.#changes.release();
     this.#loan?.repay();
     this.#loan = null;
+    if (this.#defaultBatch !== null) emptyWideChunks(this.#defaultBatch);
     this.#defaultBatch?.close();
     this.#defaultBatch = null;
     this.pages.close();

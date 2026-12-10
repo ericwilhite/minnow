@@ -416,3 +416,48 @@ for (const seed of seedsFor("next-window-decimal-sql", [0xb7d0, 0xb7d1]))
         await core.close();
       }
     }, 60000);
+
+it("sums across the int128 edge like PostgreSQL on both native routes", async () => {
+  // The window adds in BigInt and picks each result batch's tier (int128 or wide) from its
+  // largest value, so one wide row hides an edge miss in the others: each input is 1-3 rows.
+  // They make totals of exactly ±2^127 and 2^127 - 1, a running total that crosses, a
+  // one-row-back frame whose removal comes back under, and a frame where only one row's total
+  // overflows.
+  const e = 2n ** 127n;
+  const inputs = [
+    [e - 1n],
+    [-e],
+    [e / 2n, e / 2n - 1n],
+    [-e / 2n, -e / 2n],
+    [e / 2n, e / 2n],
+    [-e / 2n, -e / 2n - 1n],
+    [e / 2n, e / 2n, -e],
+    [-e, -1n, 1n],
+    [e / 2n + 5n, e / 2n + 7n, -e],
+  ];
+  const frames = [
+    "ORDER BY i",
+    "ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW",
+    "ORDER BY i ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING",
+  ];
+  const calls = frames.flatMap((frame, f) =>
+    ["sum", "avg"].map((fn) => `${fn}(x) OVER (${frame}) AS ${fn}_${String(f)}`),
+  );
+  const core = await new StorageCore().open();
+  try {
+    for (const xs of inputs) {
+      const rows = xs.map((x, i) => `(${String(i)},'${String(x)}'::numeric)`).join(",");
+      const sql = `SELECT i, ${calls.join(", ")} FROM (VALUES ${rows}) t(i,x) ORDER BY i`;
+      const expected = await pg.query(sql);
+      for (const path of ["resident", "streamed"] as const) {
+        route.operators.length = 0;
+        route.threshold = path === "streamed" ? 1 : 10000;
+        const result = await core.execute(sql);
+        if (!("batches" in result)) throw new Error("Expected SELECT rows");
+        expect(oracleRows(result), `${path}: ${sql}`).toEqual(expected.rows);
+      }
+    }
+  } finally {
+    await core.close();
+  }
+});
