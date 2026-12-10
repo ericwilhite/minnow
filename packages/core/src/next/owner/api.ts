@@ -243,7 +243,8 @@ export interface PreparedStatement {
   close(): void;
 }
 
-/** Rows to write: objects, or columns of equal length. */
+/** Rows to write, as objects or columns of equal length. Insert and upsert admit input memory
+ * row by row. The entire call is atomic: a refusal, even on the last row, writes zero rows. */
 export type WriteInput = ReadonlyArray<Readonly<Record<string, Param>>> | ColumnarInput;
 
 /**

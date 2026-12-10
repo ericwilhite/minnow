@@ -1,7 +1,10 @@
 /**
  * The `minnow` engine as the 1.0 rebuild: the cutover's client entry (`owner/entries/client`)
  * electing and starting `next-worker.ts` in this page, with real Web Locks and no broker. The
- * same SQL as every other engine; loads are parameterized multi-row INSERTs (`insertColumns`).
+ * same SQL as every other engine. A load (`insertColumns`) goes through the client's batch
+ * `insert`, as 0.20's goes through `insertBatch`; an open with `loadRoute: "sql"`
+ * loads through parameterized multi-row INSERTs instead, the route an application writing SQL
+ * takes. The open's config names the route (`loadRoute`).
  */
 import {
   connectNativeWorkerClient,
@@ -22,7 +25,7 @@ import type { ResultView } from "./canonical.ts";
 
 type NextStore = "opfs" | "indexeddb";
 
-/** Parameters per load statement: next/ takes at most 4,096 parameters and 16,384 tokens. */
+/** Parameters per SQL load statement: next/ takes at most 4,096 parameters and 16,384 tokens. */
 const INSERT_PARAMETERS = 4_000;
 
 /** Variants share one browser profile locally: their stores must never meet (the backend choice
@@ -78,6 +81,7 @@ export async function openNext(
   if (cap === null) throw new Error("next/ has no unbounded memory setting");
   const memoryLimitBytes = cap ?? NEXT_MEMORY_LIMIT_BYTES;
   const durability = request.durability ?? "strict";
+  const loadRoute = request.loadRoute ?? "batch";
   const workers: Worker[] = [];
   const ownerErrors: string[] = [];
   const db: MinnowDatabaseClient = connectNativeWorkerClient({
@@ -116,6 +120,7 @@ export async function openNext(
       durability,
       memoryLimitBytes,
       memoryLimitProvisional: cap === undefined,
+      loadRoute,
       ownerErrors,
     },
     async exec(sql) {
@@ -134,9 +139,13 @@ export async function openNext(
       return (await db.query(sql, params)).rowCount;
     },
     async insertColumns(table, columns) {
-      // The client's batch `insert` is not wired in the native owner yet ("IR request 3"), so a
-      // load is what an application can do today: parameterized multi-row INSERTs, one
-      // transaction per batch. Every statement of a batch but the last has the same text.
+      // One autocommit batch write per load batch, as 0.20's lane calls `insertBatch`.
+      if (loadRoute === "batch") {
+        await db.insert(table, { columns: columns as Record<string, Param[]> });
+        return;
+      }
+      // The SQL route: parameterized multi-row INSERTs, one transaction per batch. Every
+      // statement of a batch but the last has the same text.
       const names = Object.keys(columns);
       const count = columns[names[0] ?? ""]?.length ?? 0;
       const perStatement = Math.max(1, Math.floor(INSERT_PARAMETERS / names.length));

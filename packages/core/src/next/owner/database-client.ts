@@ -213,7 +213,8 @@ class ClientSql implements SqlExecutor {
     options: InsertOptions,
   ): Promise<Result> {
     this.check();
-    options.signal?.throwIfAborted();
+    // The transaction's signal too, before the rows are read, as every other call checks it.
+    this.signal(options.signal)?.throwIfAborted();
     return this.request(
       {
         t: "write",

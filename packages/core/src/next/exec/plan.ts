@@ -1,3 +1,4 @@
+import { inputRecipe } from "./input-relation.js";
 import { MODIFY_TARGET_SET_BYTES } from "./modify-target-set.js";
 import { NativeTargetGuard } from "./native-target-guard.js";
 import { statementRuleReach } from "./statement-reach.js";
@@ -167,7 +168,7 @@ import { bindCall } from "./kernels/bindings.js";
 import { OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { ReservedGrant } from "./admission.js";
 import { LimitOperator } from "./limit.js";
-import { nullParameter, integerParameterBytes } from "./parameters.js";
+import { checkParameterType, nullParameter, integerParameterBytes } from "./parameters.js";
 import { drive, isPromise, type BatchSource, type Operator } from "./pipeline.js";
 import type { ScanPageConsumer } from "./page-consumer.js";
 import { hasResidualFilter } from "./pushdown.js";
@@ -1624,6 +1625,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             },
           );
       }
+      case "input":
+        // Ordinary INSERT checks parameter types at prepare. Native trigger commands size the
+        // parameters first and check their values when binding.
+        if (!inputOnly) for (const column of rel.output) checkParameterType(column.type);
+        return inputRecipe(rel, fixed, instantiate, counted);
       case "values": {
         const setup = (context: CompileContext) =>
           rel.rows.map((row) => row.map((expr) => compileExpr(expr, context)));

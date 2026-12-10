@@ -71,7 +71,7 @@ import { compileTableRules } from "../exec/rules.js";
 import { ResultChannel, type ResultFrame, type ResultStream } from "../exec/result.js";
 import type { ChunkReads } from "../exec/scan.js";
 import type { ExecutorCosts } from "../ir/costs.js";
-import type { OutputColumn, PhysicalPlan } from "../ir/ir.js";
+import type { OutputColumn, PhysicalPlan, Rel } from "../ir/ir.js";
 import {
   bindParameterized,
   type ParameterizedPlan,
@@ -118,7 +118,20 @@ import type {
   LoweredStatement,
   StatementPlanner,
   PlannerContext,
+  WriteShape,
 } from "./planner.js";
+import {
+  checkInputRows,
+  inputNeedsSizing,
+  inputRefusal,
+  inputRelation,
+  inputStarted,
+  sizeInput,
+  type InputRows,
+} from "../exec/input-relation.js";
+import { admitWorkingSet } from "../memory/working-set.js";
+import { UnsupportedPlanError } from "../errors.js";
+import { PlanningError } from "../lower/errors.js";
 import type { TransactionState, WireColumnMeta, WireValue } from "./protocol.js";
 
 export interface ComposeOptions {
@@ -451,6 +464,11 @@ class ComposedEngine implements CatalogOwnerEngine {
     return toPlanned(this.#options.planner.lower(text, this.#context(catalog)));
   }
 
+  /** A batch write's plan (`Lowerer.lowerWrite`), with the statistics statements plan with. */
+  lowerWrite(shape: WriteShape, catalog: CatalogView): PlannedStatement {
+    return toPlanned(this.#options.planner.lowerWrite(shape, this.#context(catalog)));
+  }
+
   #drifted(statement: LoweredStatement): boolean {
     return (
       "basis" in statement &&
@@ -688,6 +706,7 @@ class ComposedEngine implements CatalogOwnerEngine {
   }
 }
 
+/** The plan's `input` relation (a batch write's rows), or null. */
 function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
   if (lowered.kind !== "transactionControl") return null;
   if (lowered.action === "begin" || lowered.action === "commit" || lowered.action === "rollback")
@@ -927,6 +946,7 @@ class ComposedSession implements EngineSession {
           readonly rowRules?: StatementRules;
         },
     returning: "atExecuted" | "atCommit",
+    input?: InputRows,
   ): Execution {
     const prepared = this.#engine.prepare(plan);
     const options = this.#engine.options;
@@ -944,6 +964,7 @@ class ComposedSession implements EngineSession {
       resultFrameRows: context.frameRows,
       ...(context.outputBuffers ? { outputBuffers: context.outputBuffers } : {}),
       returning,
+      ...(input === undefined ? {} : { input }),
       ...target,
     });
   }
@@ -1233,7 +1254,12 @@ class ComposedSession implements EngineSession {
     };
   }
 
-  #modify(lowered: LoweredModify, params: readonly WireValue[], context: RunContext): Run {
+  #modify(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    input?: InputRows,
+  ): Run {
     const root = lowered.plan.root;
     if (root.op === "modify" && nativeTriggerFiringEnabled()) {
       const reach = statementRuleReach(
@@ -1242,7 +1268,7 @@ class ComposedSession implements EngineSession {
         root,
       );
       if (reach.triggers || reach.unsupportedReferentialActions)
-        return this.#nativeModify(lowered, params, context);
+        return this.#nativeModify(lowered, params, context, input);
     }
     if (this.#state === "open" && this.#tx !== null) {
       const tx = this.#tx;
@@ -1266,6 +1292,7 @@ class ComposedSession implements EngineSession {
           context,
           { snapshot: null, statement, rowRules },
           "atExecuted",
+          input,
         );
       } catch (error) {
         statement.rollback();
@@ -1311,6 +1338,7 @@ class ComposedSession implements EngineSession {
             context,
             { snapshot: null, statement, rowRules },
             "atCommit",
+            input,
           );
         } catch (error) {
           statement.rollback();
@@ -1338,8 +1366,42 @@ class ComposedSession implements EngineSession {
   }
 
   /** Same SQL/session/commit boundary as ordinary modifications; no public guard override. */
-  #nativeModify(lowered: LoweredModify, params: readonly WireValue[], context: RunContext): Run {
+  #nativeModify(
+    lowered: LoweredModify,
+    params: readonly WireValue[],
+    context: RunContext,
+    input?: InputRows,
+  ): Run {
     const execute = async (tx: WriteTransaction) => {
+      // A parameterized INSERT sizes its values (presence, encoding) before the trigger path
+      // prepares, and may refuse, its statement; it converts them only afterwards. A plan the
+      // native command refuses outright (native-command.ts `checkPlan`: a conflict action,
+      // RETURNING, volatile input) is refused before sizing, so it is not sized here either.
+      const plan = lowered.plan,
+        root = plan.root;
+      const sized =
+        input !== undefined &&
+        root.op === "modify" &&
+        root.onConflict === null &&
+        root.returning === null &&
+        plan.columns.length === 0 &&
+        !plan.volatile &&
+        !plan.ftsQueries?.length &&
+        plan.initPlans.length === 0;
+      const source = sized ? inputRelation(root) : null;
+      if (source !== null && input !== undefined) {
+        const types = source.output.map((column) => column.type);
+        // A NUMERIC bigint beyond int64 is probed with scratch only the execution admits; its
+        // cap is checked there (exec/run.ts), still before anything runs.
+        await sizeInput(
+          input,
+          types,
+          source.output.map((column) => column.name),
+          inputNeedsSizing(input, types) ? Infinity : this.#engine.options.governor.capBytes,
+          null,
+          context.signal,
+        );
+      }
       const options = this.#engine.options,
         queryId = this.#engine.nextQueryId();
       const result = await executeNativeCommand({
@@ -1363,6 +1425,7 @@ class ComposedSession implements EngineSession {
           sequences: this.#sequenceAccess,
           sequenceSession: this.sequences,
           returning: "atExecuted",
+          ...(input === undefined ? {} : { input }),
         },
       });
       return {
@@ -1674,6 +1737,12 @@ class ComposedSession implements EngineSession {
     };
   }
 
+  /**
+   * A client batch write (`insert`/`upsert`): the planner's `lowerWrite` plan over an `input`
+   * relation of the client's columns (exec/input-relation.ts), run as a SQL INSERT runs: the same
+   * session guard and snapshot, statement, rules and triggers, autocommit boundary, and failure
+   * of an open transaction.
+   */
   write(
     input: {
       readonly table: string;
@@ -1686,13 +1755,115 @@ class ComposedSession implements EngineSession {
     },
     context: RunContext,
   ): Run {
-    void input;
-    void context;
-    return failedRun(
-      new TypeError(
-        "Batch writes need the planner's lowerWrite and the executor's input relation (IR request 3); not wired yet",
-      ),
+    const owner = this.#state === "open" ? this.#transaction : null;
+    // An aborted or timed-out transaction refuses the statement before analysing it, as it
+    // refuses SQL (`#guard`).
+    if (this.#state === "failed") return failedRun(new InFailedTransactionError());
+    if (this.#state === "timedOut")
+      return failedRun(
+        new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0),
+      );
+    let planned: PlannedStatement;
+    const rows: InputRows = { rows: input.rowCount, columns: input.columns };
+    try {
+      if (input.returning !== null)
+        throw new UnsupportedPlanError("RETURNING on a batch write", { construct: "batchWrite" });
+      if (input.ignoreConflicts)
+        throw new UnsupportedPlanError("ignoreConflicts on a batch write", {
+          construct: "batchWrite",
+        });
+      const seen = new Set<string>();
+      for (const name of input.names) {
+        if (seen.has(name))
+          throw new PlanningError(`column "${name}" specified more than once`, "42701");
+        seen.add(name);
+      }
+      checkInputRows(rows, input.names.length);
+      planned = this.#engine.lowerWrite(
+        { table: input.table, op: input.op, names: input.names },
+        this.#catalog(),
+      );
+    } catch (error) {
+      // An INSERT that fails analysis has taken the transaction's snapshot (`statementFailed`),
+      // which fixes its isolation level and access mode. Any error inside an open transaction
+      // then aborts it, a refused statement too (PostgreSQL).
+      if (this.#state === "open") {
+        this.#takeSnapshot();
+        this.#state = "failed";
+      }
+      return failedRun(error);
+    }
+    const run = ((): Run => {
+      const refused = this.#guard(planned);
+      if (refused !== null) return failedRun(refused);
+      const lowered = planned.lowered;
+      if (lowered.kind !== "modify")
+        return failedRun(new TypeError("A batch write lowers to modify"));
+      if (this.#state === "open") this.#hasWrites = true;
+      return this.#modify(lowered, [], context, rows);
+    })();
+    const root = planned.lowered.kind === "modify" ? planned.lowered.plan.root : null;
+    const done = this.#abortOnFailure(
+      run.done.catch((error: unknown) => this.#batchRefusal(error, rows, root, run, context)),
+      owner,
     );
+    done.catch(() => undefined);
+    return {
+      results: run.results,
+      done,
+      get cleaned() {
+        return run.cleaned;
+      },
+      commits: run.commits,
+      get reachedCommit() {
+        return run.reachedCommit;
+      },
+    };
+  }
+
+  /**
+   * What a failed batch write reports. A parameterized INSERT converts every value before any row
+   * runs, so a value it refuses outranks whatever failed here first: a constraint an earlier batch
+   * broke, a trigger's error, or the order the batch converted its columns in. A failed statement
+   * writes nothing, so checking every value once it has failed, in INSERT's row-major order, gives
+   * the outcome of converting them all up front without converting each one twice when the batch
+   * succeeds. The check runs in one row's parameter room, admitted once the execution has given
+   * its memory back. Cancellation (no SQLSTATE, or 57014) is never replaced.
+   */
+  async #batchRefusal(
+    error: unknown,
+    rows: InputRows,
+    root: Rel | null,
+    run: Run,
+    context: RunContext,
+  ): Promise<never> {
+    const state = (error as { sqlState?: unknown } | null)?.sqlState;
+    const source = root === null ? null : inputRelation(root);
+    if (
+      typeof state !== "string" ||
+      state === "57014" ||
+      context.signal.aborted ||
+      source === null ||
+      !inputStarted(rows)
+    )
+      throw error;
+    const types = source.output.map((column) => column.type),
+      names = source.output.map((column) => column.name);
+    await run.cleaned;
+    const size = await sizeInput(rows, types, names, Infinity, null, context.signal);
+    const label = "batch-write/refusal-check";
+    const [grant] = await admitWorkingSet(this.#engine.options.governor, {
+      label,
+      signal: context.signal,
+      grants: [{ label, minimumBytes: size.bytes, spillable: false }],
+    });
+    if (grant === undefined) throw error;
+    try {
+      const refusal = await inputRefusal(rows, types, names, grant, 0, rows.rows, context.signal);
+      throw refusal ?? error;
+    } finally {
+      grant.close();
+    }
   }
 
   async begin(readOnly: boolean, signal: AbortSignal): Promise<void> {

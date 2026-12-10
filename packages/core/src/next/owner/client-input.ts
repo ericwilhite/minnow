@@ -21,12 +21,9 @@ export function writeColumns(input: WriteInput): {
       rowCount: rows.length,
       columns: names.map((name) => ({
         kind: "values",
-        values: rows.map((row) => {
-          const value = row[name];
-          if (value === undefined)
-            throw new TypeError("An input cell cannot be undefined; use null or omit its column");
-          return value;
-        }),
+        // An undefined cell reaches the owner, which refuses it as INSERT refuses an undefined
+        // parameter (22023), aborting an open transaction.
+        values: rows.map((row) => row[name] as Param),
       })),
     };
   }

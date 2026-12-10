@@ -352,6 +352,7 @@ export function prepareParameters(
                   slot,
                   "22P02",
                 );
+              if (type.kind === "text") checkTextWidth(type, value, slot);
               const length = utf8Sizes[slot];
               if (length === null || length === undefined)
                 throw new Error("UTF-8 parameter lacks its measured extent");
@@ -428,6 +429,26 @@ export function bindParameters(
   return binding instanceof Promise ? binding.then((b) => b.bind(charge)) : binding.bind(charge);
 }
 
+/** A bounded text assignment counts Unicode code points, including an unmatched surrogate as
+ * one replacement character when encoded. The native string-parameter path accepts this type. */
+function checkTextWidth(
+  type: Extract<PhysicalType, { kind: "text" }>,
+  value: string,
+  slot: number,
+): void {
+  const width = type.maxLength;
+  if (width === undefined || value.length <= width) return;
+  let offset = 0;
+  for (let chars = 0; chars < width && offset < value.length; chars++)
+    offset += (value.codePointAt(offset) ?? 0) > 0xffff ? 2 : 1;
+  if (offset < value.length)
+    throw new ParameterBindError(
+      `value too long for type ${type.fixed ? "character" : "character varying"}(${String(width)})`,
+      slot,
+      "22001",
+    );
+}
+
 /** Temporary input cells also require a charge; their caller frees it after copying the cell. */
 export function bindParameter(
   type: PhysicalType,
@@ -437,7 +458,12 @@ export function bindParameter(
 ): FlatVector {
   checkEncoding(value, slot);
   const size = runToEnd(sizeOf(type, value, new Slice(Infinity), charge));
-  return materialize(type, value, slot, prepaid(charge, size.bytes + size.scratch));
+  const pool = prepaid(charge, size.bytes + size.scratch);
+  if (type.kind === "text" && type.maxLength !== undefined && typeof value === "string") {
+    checkTextWidth(type, value, slot);
+    return text(value, type);
+  }
+  return materialize(type, value, slot, pool);
 }
 const TEXT: PhysicalType = { kind: "text" };
 const NUMERIC: PhysicalType = { kind: "decimal", precision: null, scale: null };

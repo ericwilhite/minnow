@@ -34,6 +34,8 @@ export interface OpenRequest {
     readonly autoCompact?: boolean;
     readonly autoCollect?: boolean;
   };
+  /** How a 1.0 (next/) load writes its rows: the client's batch `insert` (default) or SQL INSERTs. */
+  readonly loadRoute?: "batch" | "sql";
   /** Minnow worker connections to open in this page; one leads, the rest follow. */
   readonly connections?: number;
   readonly duckdbMemoryLimitBytes?: number;
