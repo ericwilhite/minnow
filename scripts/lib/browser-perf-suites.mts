@@ -69,6 +69,8 @@ export interface ReopenCheck {
   readonly count?: number;
   readonly expected?: number;
   readonly error?: string;
+  /** The copy counted correctly but the engine failed to close it (comparison arms only). */
+  readonly closeFailed?: true;
 }
 
 export interface CellRecord {
@@ -298,6 +300,11 @@ const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefi
   return `sqlite journal_mode=${String(config?.journal_mode)} synchronous=${String(config?.synchronous)} locking_mode=${String(config?.locking_mode)}`;
 };
 
+/** SQLite and PGlite beside a rebuild variant: their setup failures fail only their own cells.
+ * The 0.x lane's SQLite arm keeps its original fatal behaviour. */
+const comparisonArm = (ctx: LaneContext, engine: EngineId): boolean =>
+  ctx.browser.options.minnowVariant !== "legacy" && (engine === "sqlite" || engine === "pglite");
+
 /** Opens the database in a fresh page and checks every table against the manifest. */
 async function reopenAndCount(
   ctx: LaneContext,
@@ -334,8 +341,8 @@ async function reopenAndCount(
       await page.call("close", undefined, 60_000);
     } catch (error) {
       // A comparison arm that cannot close fails its own verification, not the run.
-      if (open.engine !== "sqlite" && open.engine !== "pglite") throw error;
-      return { ok: false, openMs, error: `close: ${String(error)}` };
+      if (!comparisonArm(ctx, open.engine)) throw error;
+      return { ok: false, openMs, error: `close: ${String(error)}`, closeFailed: true };
     }
     return { ok: true, openMs, count: expected, expected };
   } finally {
@@ -375,6 +382,28 @@ async function ensureLoaded(
         at: now(),
       });
       return true;
+    }
+    // A close failure is the engine's own fault, not a stale copy: record it, do not reload.
+    if (check.closeFailed === true) {
+      ctx.log(`${engine} ${dataset.id}: cached copy did not close (${String(check.error)})`);
+      ctx.emit({
+        type: "load",
+        run: ctx.run,
+        dataset: dataset.id,
+        engine,
+        cached: true,
+        ok: false,
+        failure: {
+          class: "error",
+          name: "CloseFailed",
+          message: check.error ?? "close failed",
+          stage: "close",
+        },
+        durability: "cached",
+        reopen: check,
+        at: now(),
+      });
+      return false;
     }
     ctx.log(
       `${engine} ${dataset.id}: cached copy failed verification (${String(check.error)}); reloading`,
@@ -428,7 +457,7 @@ async function ensureLoaded(
         await page.call("close", undefined, 300_000);
       } catch (error) {
         // A comparison arm's failed close is its own load failure; its cells record LoadFailed.
-        if (engine !== "sqlite" && engine !== "pglite") throw error;
+        if (!comparisonArm(ctx, engine)) throw error;
         closed = { ok: false, failure: thrownFailure("close", error) };
       }
     }

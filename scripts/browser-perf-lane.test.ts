@@ -113,6 +113,7 @@ describe("PostgreSQL reference value contracts", () => {
     expect(numeric?.(10000000001, "10000000000.00")).toBe(false);
     expect(numeric?.(10000000000, "10000000000.00")).toBe(true);
     expect(numeric?.(0, "0." + "0".repeat(399) + "1")).toBe(false);
+    expect(numeric?.(4.940656e-324, "0." + "0".repeat(323) + "3")).toBe(false);
   });
 
   it("keeps SQLite instants' fractions and refuses invalid or non-midnight dates", () => {

@@ -187,6 +187,9 @@ const sqliteNumericMatches: ReferenceValueCheck = (actual, reference) => {
   if (/^[+-]?0+(?:\.0+)?$/.test(reference)) return actual === 0;
   const expected = Number(reference);
   if (!Number.isFinite(expected) || expected === 0) return false;
+  // Below the smallest normal double the reference rounds to a subnormal with too few bits for a
+  // relative bound: refuse rather than accept a value 65% away.
+  if (Math.abs(expected) < 2.2250738585072014e-308) return false;
   // SQLite computes NUMERIC in binary64; allow summation-order error relative to the value.
   return Math.abs(actual - expected) <= 1e-9 * Math.abs(expected);
 };
