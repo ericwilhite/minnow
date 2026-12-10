@@ -594,6 +594,7 @@ export class OwnerConnector {
           answer.port.postMessage({ t: "bye" });
           answer.port.close();
           this.#status = "connected";
+          this.#lostToSilence = false;
           this.#disarmUnresponsive();
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
           // is not an answer (B5-p2d review 2, D2).
@@ -656,6 +657,7 @@ export class OwnerConnector {
         probeAt: null,
       };
       this.#status = "connected";
+      this.#lostToSilence = false;
       this.#activity();
       return true;
     } catch (error) {
@@ -1128,6 +1130,9 @@ export class OwnerConnector {
         if (
           this.#status === "closed" ||
           this.#status === "superseded" ||
+          // Left for another reason (a step-down, a replacement, this context starting its own
+          // owner): the attempt's own bounds apply, not the silence bound.
+          (this.#status !== "connected" && !this.#lostToSilence) ||
           this.#client.silent ||
           (this.#client.pendingCount === 0 && this.#client.liveCount === 0)
         )
@@ -1168,6 +1173,8 @@ export class OwnerConnector {
   }
 
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The connection was given up after an unanswered probe; cleared by the next connection. */
+  #lostToSilence = false;
 
   #disarmSilentFail(): void {
     if (this.#silentFailTimer !== null) clearTimeout(this.#silentFailTimer);
@@ -1235,6 +1242,7 @@ export class OwnerConnector {
     if (state.rounds >= SILENT_PROBES_LIMIT) {
       // Dead, whoever holds the lock: a new generation, never a resume.
       this.#fresh = true;
+      this.#lostToSilence = true;
       this.#ownerLeft("closing");
       return;
     }
@@ -1249,6 +1257,8 @@ export class OwnerConnector {
       return;
     }
     // Another holder, none, or hidden: rediscover (the same owner resumes, with the backoff).
+    // The ping went unanswered, so the waiting callers keep the silence bound meanwhile.
+    this.#lostToSilence = true;
     this.#ownerLeft("closing");
   }
 

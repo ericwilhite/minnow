@@ -423,6 +423,8 @@ export class ProtocolClient {
   #lastMessageAt = 0;
   /** Why the client gave up on reaching an owner (`giveUp`), until the next connection. */
   #unreachable: string | null = null;
+  /** Live subscriptions the silence refused or abandoned, restarted when the owner speaks. */
+  readonly #liveStalled = new Set<ClientLiveState>();
   /** Set by `ownerSilent`; cleared by any owner message or a new connection. */
   #silent: string | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
@@ -900,6 +902,8 @@ export class ProtocolClient {
     };
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- parameter getters can close the client during structuredClone.
     if (this.#closed) throw new ClientClosedError();
+    // Nothing was in flight: silence counts from now, not from an idle stretch before.
+    if (this.#pending.size === 0 && this.#live.size === 0) this.#lastHeardAt = this.#now();
     this.#live.add(state);
     this.#startLive(state);
     this.onActivity?.();
@@ -949,8 +953,11 @@ export class ProtocolClient {
       return;
     const request = this.#request({ t: "subscribe", text: state.sql, params: state.params });
     state.seq = request.seq;
-    this.#liveBySeq.set(state.seq, state);
+    // A refused subscription (seq -1) has no wire identity to map.
+    if (request.seq >= 0) this.#liveBySeq.set(state.seq, state);
     void request.promise.catch((error: unknown) => {
+      // Refused or abandoned while the owner was silent: start again once it speaks.
+      if (this.#silent !== null && state.token === token) this.#liveStalled.add(state);
       if (
         !state.closed &&
         state.token === token &&
@@ -961,6 +968,7 @@ export class ProtocolClient {
     });
   }
   #restartLives(): void {
+    this.#liveStalled.clear();
     for (const state of this.#live) {
       this.#retireLive(state);
       this.#startLive(state);
@@ -1530,7 +1538,11 @@ export class ProtocolClient {
       this.onActivity?.();
       return refused;
     }
-    if (this.#silent !== null && body.t !== "rollback") {
+    if (
+      this.#silent !== null &&
+      body.t !== "rollback" &&
+      (readOnly(body) ? "other" : this.#kindOf(body)) !== "rollback"
+    ) {
       // The owner is known silent: never sent, so nothing takes effect. A ping lets a thawed
       // owner end the silence even when nothing else is in flight to hear it.
       const refused = this.#refuse(
@@ -1896,7 +1908,16 @@ export class ProtocolClient {
     if (this.#silent !== null) {
       // The owner spoke: the silence is over, and the connector arms its deadline again.
       this.#silent = null;
-      queueMicrotask(() => this.onActivity?.());
+      queueMicrotask(() => {
+        const stalled = [...this.#liveStalled];
+        this.#liveStalled.clear();
+        for (const state of stalled)
+          if (!state.closed && this.#live.has(state)) {
+            this.#retireLive(state);
+            this.#startLive(state);
+          }
+        this.onActivity?.();
+      });
     }
     switch (message.t) {
       case "welcome": {

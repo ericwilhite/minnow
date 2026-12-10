@@ -3631,15 +3631,18 @@ not require a home cache directory.
   bound), so a client whose own timers ran late (a stalled main thread, a clamped background tab,
   a sleeping machine) hears replies already queued for it before it fails anything. Silence
   counts while live subscriptions are open too, not from the next request. The deadline holds
-  after a probe gives up on the connection. Every waiting caller then fails
+  after a probe gives up on the connection unanswered, but not after a step-down or replacement,
+  where the connection attempt's own bounds apply (this context may be starting its own owner).
+  A new live subscription starts the clock like a first request. Every waiting caller then fails
   (`ProtocolClient.ownerSilent`), with the effect rule above, a cursor's columns included. A sent request is
   abandoned, not dropped: it keeps its sequence, so the owner's late frames are released, its
   terminal reply settles it, and a reconnect resends it for the ledger to answer. A session whose
   transaction the request may have changed (a BEGIN, unknown text, or any statement while its
   transaction is open) is lost until a confirmed ROLLBACK, so its caller cannot commit work it
   could not see finish. New requests fail at once with `none` and send a `ping`, until any
-  message from the owner or a new connection ends the silence. A ROLLBACK is the exception: it is
-  sent, so a thawed owner ends the transaction and frees its writer slot, but its caller does not
+  message from the owner or a new connection ends the silence; live subscriptions it refused or
+  abandoned then start again on the same connection. A ROLLBACK (typed, or SQL `ROLLBACK`) is the
+  exception: it is sent, so a thawed owner ends the transaction and frees its writer slot, but its caller does not
   wait (a callback transaction ends at the bound). While live subscriptions or a known silence
   wait on an owner that became unreachable, the connector tries again every
   `UNREACHABLE_RETRY_MS` (1 s), so a thawed owner's live queries resume. The bound covers

@@ -3940,4 +3940,206 @@ describe("item 3 adversarial findings: the silence bound holds across APIs and c
       nowSpy.mockRestore();
     }
   });
+  it("R2-U1: idle tab opening liveQuery after >silentFailMs fails a healthy owner in ~grace instead of silentFailMs", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 1_000 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+    const b = nativeTab(w, { silentFailMs: 2_000, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+    await b.db.query("SELECT n FROM t");
+
+    await sleep(2_200);
+    w.hang = true;
+    const thawTimer = setTimeout(() => {
+      w.hang = false;
+    }, 700);
+    cleanups.push(() => clearTimeout(thawTimer));
+
+    const errors: Array<{ ms: number; error: string }> = [];
+    const results: unknown[] = [];
+    const started = Date.now();
+    const live = b.client.subscribeLive("SELECT n FROM t", [], {
+      onResult: (r) => {
+        results.push(r.rows());
+      },
+      onError: (e) => {
+        errors.push({ ms: Date.now() - started, error: String(e) });
+      },
+    });
+    cleanups.push(() => live.close());
+    await until(() => results.length > 0 || errors.length > 0, 5_000);
+    expect(errors, JSON.stringify(errors)).toEqual([]);
+    expect(results.length).toBeGreaterThan(0);
+  }, 15_000);
+
+  it("R2-U2: clean owner step-down + slow own-owner recovery reporting progress fails at silentFailMs", async () => {
+    const w = nativeWorld();
+    const baseStart = nativeOwner(w);
+    let firstOwner = true;
+    const startSlowRecoveryOwner: StartOwner = (init) => {
+      if (firstOwner) {
+        firstOwner = false;
+        return baseStart(init);
+      }
+      const listeners: Array<(phase: string) => void> = [];
+      let real: OwnerHandle | null = null;
+      const started = (async () => {
+        for (let i = 0; i < 12; i++) {
+          for (const listener of listeners) listener(`recovering ${String(i)}`);
+          await sleep(100);
+        }
+        real = baseStart(init);
+        return real;
+      })();
+      return {
+        ready: started.then((h) => h.ready),
+        stopped: started.then((h) => h.stopped),
+        progress: (listener) => {
+          listeners.push(listener);
+        },
+        lifecycle: (e) => {
+          real?.lifecycle(e);
+        },
+        terminate: () => {
+          void started.then((h) => h.terminate());
+        },
+        stepDown: async (reason) => {
+          const h = await started;
+          await h.stepDown?.(reason);
+        },
+      };
+    };
+
+    const makeTab = () => {
+      const locks = w.registry.context();
+      const client = new ProtocolClient();
+      const connector = new OwnerConnector({
+        database: "db",
+        client,
+        locks,
+        openBroker: () => {
+          const { port1, port2 } = new MessageChannel();
+          w.broker.accept(port1, port2);
+          cleanups.push(() => {
+            port1.close();
+            port2.close();
+          });
+          return port2;
+        },
+        startOwner: startSlowRecoveryOwner,
+        context: (): HostContext => ({
+          kind: "page",
+          visible: true,
+          platform: { mobile: false },
+          superseded: false,
+        }),
+        settings: { aliveIntervalMs: 50 },
+        retryMs: 50,
+        silentFailMs: 600,
+        silenceDeadlineMs: 5_000,
+        brokerBoundMs: 5_000,
+      });
+      cleanups.push(() => connector.close());
+      return { client, connector };
+    };
+
+    const a = makeTab();
+    await a.connector.start();
+    await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.client.query("INSERT INTO t VALUES (1, 0)");
+    const b = makeTab();
+    await b.connector.start();
+
+    const req = timed(b.client.query("SELECT n FROM t"));
+    a.connector.close();
+    const res = await req;
+    expect(
+      res.ok,
+      `failed during own-owner recovery: ${String(res.error)} (${String(res.ms)}ms)`,
+    ).toBe(true);
+  }, 15_000);
+
+  it("R2-U3: manual BEGIN/UPDATE/ROLLBACK via db.execute('ROLLBACK') while silent leaks write tx for idle timeout", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50, transactionIdleTimeoutMs: 4_000 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+
+    await b.db.execute("BEGIN");
+    await b.db.execute("UPDATE t SET n = 1 WHERE id = 1");
+    w.hang = true;
+    const failed = await timed(b.db.query("SELECT n FROM t"));
+    expect(failed.ok).toBe(false);
+    expect(failed.error).toBeInstanceOf(OwnerUnreachableError);
+
+    const rb = await timed(b.db.execute("ROLLBACK"));
+    w.hang = false;
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    const writeA = await timed(a.db.execute("UPDATE t SET n = 2 WHERE id = 1"));
+    expect(writeA.ms, `rb=${String(rb.error)}, writeA=${String(writeA.ms)}ms`).toBeLessThan(1_000);
+  }, 15_000);
+
+  it("R2-U4: liveQuery opened while silent (short hang, no reconnect) stays dead forever after thaw", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 0)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+
+    w.hang = true;
+    const q = await timed(b.db.query("SELECT n FROM t"));
+    expect(q.ok).toBe(false);
+    expect(b.client.silent).toBe(true);
+
+    const seen: unknown[] = [];
+    const live = b.client.subscribeLive("SELECT n FROM t", [], {
+      onResult: (r) => {
+        seen.push(r.rows());
+      },
+      onError: () => undefined,
+    });
+    cleanups.push(() => live.close());
+
+    w.hang = false;
+    await until(() => !b.client.silent, 3_000);
+    await a.db.execute("UPDATE t SET n = 99 WHERE id = 1");
+    await sleep(500);
+    expect(seen.at(-1)).toEqual([[99]]);
+  }, 15_000);
+
+  it("R2-U5: liveQuery whose initial subscribe was abandoned by ownerSilent never delivers initial snapshot on thaw", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.db.execute("INSERT INTO t VALUES (1, 42)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+
+    w.hang = true;
+    const seen: unknown[] = [];
+    const errs: unknown[] = [];
+    const live = b.client.subscribeLive("SELECT n FROM t", [], {
+      onResult: (r) => {
+        seen.push(r.rows());
+      },
+      onError: (e) => {
+        errs.push(e);
+      },
+    });
+    cleanups.push(() => live.close());
+
+    await until(() => b.client.silent && errs.length > 0, 3_000);
+    w.hang = false;
+    await until(() => !b.client.silent && b.client.pendingCount === 0, 3_000);
+    await sleep(500);
+    expect(seen.at(-1)).toEqual([[42]]);
+  }, 15_000);
 });
