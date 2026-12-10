@@ -1,0 +1,220 @@
+import { expect, type Page } from "@playwright/test";
+import { test } from "./fixtures.js";
+
+/**
+ * Several tabs over the 1.0 rebuild's real native owner (not the stand-ins), through the internal
+ * cutover entries: where a non-owner tab's reads and writes are refused, queued or stalled, and
+ * what the owner tab's close, reload, freeze or hang costs the others. Each test logs what it
+ * measured (`MULTITAB <scenario> <json>`) and pins the behaviour it expects, so a change that
+ * adds a denial or a stall fails here. `MINNOW_MULTITAB_STORE=indexeddb` runs the IndexedDB
+ * adapter (OPFS by default).
+ */
+type Run = typeof import("../browser/next-owner/multitab-run.js");
+const RUN = "/packages/core/browser/next-owner/multitab-run.ts";
+
+async function tab(page: Page): Promise<Page> {
+  await page.goto("/packages/core/browser/next-owner/blank.html");
+  return page;
+}
+
+function call<K extends keyof Run>(
+  page: Page,
+  name: K,
+  ...args: Parameters<Run[K]>
+): Promise<Awaited<ReturnType<Run[K]>>> {
+  return page.evaluate(
+    async ({ url, name, args }) => {
+      const run = (await import(url)) as Record<string, (...values: unknown[]) => unknown>;
+      return run[name]?.(...args);
+    },
+    { url: RUN, name, args: [...args] as unknown[] },
+  ) as Promise<Awaited<ReturnType<Run[K]>>>;
+}
+
+const record = (scenario: string, data: Record<string, unknown>) => {
+  console.log(`MULTITAB ${scenario} ${JSON.stringify(data)}`);
+};
+
+const dbName = (label: string) =>
+  `${label}-${String(Date.now())}-${String(Math.random()).slice(2, 7)}`;
+const store = (process.env.MINNOW_MULTITAB_STORE ?? "opfs") as "opfs" | "indexeddb";
+
+async function seeded(page: Page, name: string, broker: boolean) {
+  const a = await tab(page);
+  await call(a, "wipe", name);
+  const opened = await call(a, "open", name, { store, broker });
+  expect(opened, JSON.stringify(opened)).toMatchObject({ ok: true, hosting: true });
+  expect(await call(a, "execute", "CREATE TABLE t (id INT PRIMARY KEY, n INT)")).toMatchObject({
+    ok: true,
+  });
+  expect(await call(a, "execute", "INSERT INTO t VALUES (1, 0)")).toMatchObject({ ok: true });
+  return a;
+}
+
+test.describe.configure({ timeout: 120_000 });
+
+test("F1 without a broker (the cutover lane's wiring) a second tab cannot reach the owner", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("nobroker");
+  await seeded(page, name, false);
+  const b = await tab(await context.newPage());
+  const opened = await call(b, "open", name, { store, broker: false });
+  record("F1-no-broker-second-tab", { opened, status: await call(b, "status").catch(String) });
+  // Today: B queues for the host lock that A's owner holds and gives up at the 15 s bound.
+  expect(opened.ok).toBe(false);
+  expect(opened.error).toBe("OwnerUnreachableError");
+  expect(opened.ms).toBeGreaterThan(14_000);
+});
+
+test("F2 with the broker a second tab reads and writes through the owner tab", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("broker");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  const opened = await call(b, "open", name, { store, broker: true });
+  const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  const seenByA = await call(a, "query", "SELECT n FROM t WHERE id = 1");
+  record("F2-broker-routing", { opened, write, read, seenByA });
+  expect(opened).toMatchObject({ ok: true, hosting: false });
+  expect(read.rows).toEqual([{ n: 1 }]);
+  expect(seenByA.rows).toEqual([{ n: 1 }]);
+});
+
+test("F3 a write transaction in one tab: the other tab's reads run, its writes queue", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("writer-slot");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  // A takes the writer slot and keeps it.
+  expect(
+    await call(a, "holdTransaction", "tx", ["UPDATE t SET n = 10 WHERE id = 1"]),
+  ).toMatchObject({ ok: true });
+  const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  const readOnlyTx = await call(b, "holdTransaction", "ro", ["SELECT n FROM t"], {
+    readOnly: true,
+  });
+  await call(b, "release", "ro");
+  const roDone = await call(b, "settle", "ro");
+  await call(b, "send", "w", "INSERT INTO t VALUES (2, 0)");
+  await b.waitForTimeout(1_500);
+  const writeDoneWhileHeld = await call(b, "settled", "w");
+  await call(a, "release", "tx");
+  const txOutcome = await call(a, "settle", "tx");
+  const write = await call(b, "settle", "w");
+  record("F3-writer-slot", { read, readOnlyTx, roDone, writeDoneWhileHeld, txOutcome, write });
+  expect(read).toMatchObject({ ok: true, rows: [{ n: 0 }] });
+  expect(read.ms).toBeLessThan(500);
+  expect(roDone.ok).toBe(true);
+  expect(writeDoneWhileHeld).toBe(false);
+  expect(write.ok).toBe(true);
+  expect(write.ms).toBeGreaterThan(1_400);
+});
+
+test("F4 owner tab closes: the other tab's next read and write wait for a new owner", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("close");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await call(b, "query", "SELECT 1");
+  await a.close();
+  const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  record("F4-owner-closed", { read, write, status: await call(b, "status") });
+  expect(read).toMatchObject({ ok: true, rows: [{ n: 0 }] });
+  expect(write.ok).toBe(true);
+});
+
+test("F5 owner tab closes with the other tab's write in flight", async ({ page, context }) => {
+  const name = dbName("close-inflight");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await call(a, "holdTransaction", "tx", ["UPDATE t SET n = 5 WHERE id = 1"]);
+  await call(b, "send", "w", "UPDATE t SET n = n + 1 WHERE id = 1");
+  await b.waitForTimeout(300);
+  await a.close();
+  const write = await call(b, "settle", "w");
+  const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  record("F5-owner-closed-inflight", { write, read, status: await call(b, "status") });
+  expect(write.ok).toBe(true);
+  expect(read.rows).toEqual([{ n: 1 }]);
+});
+
+test("F6 owner tab reloads and opens again", async ({ page, context }) => {
+  const name = dbName("reload");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await a.reload();
+  const reopened = await call(a, "open", name, { store, broker: true });
+  const readA = await call(a, "query", "SELECT n FROM t WHERE id = 1");
+  const readB = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  record("F6-owner-reload", { reopened, readA, readB, statusB: await call(b, "status") });
+  expect(readA.ok && readB.ok).toBe(true);
+});
+
+test("F7 a frozen owner tab stalls the other tab", async ({ page, context, browserName }) => {
+  test.skip(browserName !== "chromium", "CDP lifecycle freeze is Chromium-only");
+  const name = dbName("freeze");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  // Freeze without the freeze event: what a tab discarded or frozen abruptly looks like to others
+  // (the worker keeps running; only the page stops). Then freeze with it.
+  const cdp = await context.newCDPSession(a);
+  await cdp.send("Page.enable");
+  await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+  const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  record("F7-owner-frozen", { read, write, status: await call(b, "status") });
+  await cdp.send("Page.setWebLifecycleState", { state: "active" });
+  expect(read.ok).toBe(true);
+});
+
+test("F9 a hung owner worker (locks held, nothing answered) stalls every other tab", async ({
+  page,
+  context,
+}) => {
+  const name = dbName("hung");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await call(b, "open", name, { store, broker: true });
+  await call(b, "query", "SELECT 1");
+  await call(b, "hangOwner", 40_000);
+  await b.waitForTimeout(100);
+  const read = await call(b, "query", "SELECT n FROM t WHERE id = 1");
+  const write = await call(b, "execute", "UPDATE t SET n = n + 1 WHERE id = 1");
+  record("F9-owner-hung", { read, write, status: await call(b, "status") });
+  void a;
+  // Today: the read waits for the owner to answer again; no tab can take over while it holds the
+  // host and fence locks.
+  expect(read.ms).toBeGreaterThan(20_000);
+});
+
+test("F8 a closed owner's next open in the same page (OPFS_OWNER_OPEN_UNREACHABLE shape)", async ({
+  page,
+}) => {
+  const name = dbName("reopen");
+  const broker = process.env.MINNOW_MULTITAB_BROKER !== "0";
+  const a = await seeded(page, name, broker);
+  const results: unknown[] = [];
+  for (let i = 0; i < 5; i++) {
+    const closed = await call(a, "close");
+    const opened = await call(a, "open", name, { store, broker });
+    const read = await call(a, "query", "SELECT count(*) AS c FROM t");
+    results.push({ closed, opened, read });
+    expect(opened.ok, JSON.stringify(opened)).toBe(true);
+  }
+  record("F8-close-reopen", { broker, results });
+});
