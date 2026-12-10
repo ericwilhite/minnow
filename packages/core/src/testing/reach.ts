@@ -786,9 +786,11 @@ export const COLUMNAR_SORT_REACH = [
   "fallback replay",
   "fallback reclaim fence",
   "external spill",
+  "eligible direct input spills",
   "arrival refusal",
   "sort scratch refusal",
   "abort fence",
+  "direct abort fence",
   "resolved readiness preserves deadline",
 ] as const;
 
@@ -4466,6 +4468,18 @@ export const SORT_COMPRESSION_REACH = [
   "word boundary",
   "asc",
   "desc",
+  "rank cap stays packed",
+  "first excess tuple goes direct",
+  "fifth digit stays packed",
+  "direct stable peers",
+  "direct nulls first",
+  "direct nulls last",
+  "direct descending",
+  "direct opposed digits",
+  "direct nullable descending nulls first",
+  "direct nullable descending nulls last",
+  "late suffix inversion stays packed",
+  "direct words are not copied",
 ] as const;
 
 /** Native buffers change accounts exactly once, including failed adoption and frame credit. */

@@ -271,34 +271,36 @@ for (const seed of seedsFor("next-sort-columnar", [0x12c0, 0x6a31])) {
 }
 
 for (const seed of seedsFor("next-sort-columnar", [0x12c0, 0x6a31]))
-  it(`budget refusal really spills through the fallback (${String(seed)})`, async () => {
-    const random = mulberry32(seed),
-      types = [INT, DBL, TEXT],
-      n = 70003;
-    const data: Row[] = Array.from({ length: n }, (_, id) => [
-      id,
-      Math.floor(random() * 1000) / 7,
-      "p",
-    ]);
-    const { governor, spill, context } = await setup(types, 4 << 20),
-      sink = new CollectSink();
-    const op = new SortOperator(full(types), context, sink);
-    await drive(new ArraySource(batchesOf(types, data)), op);
-    await op.closed;
-    expect(sink.rows.map((row) => row[0])).toEqual(
-      data
-        .slice()
-        .sort((a, b) => Number(a[1]) - Number(b[1]) || Number(a[0]) - Number(b[0]))
-        .map((row) => row[0]),
-    );
-    expect(op.profile.columnarRows).toBe(0);
-    expect(op.profile.spilledBytes).toBeGreaterThan(0);
-    expect(governor.peakBytes).toBeLessThanOrEqual(4 << 20);
-    expect(governor.usedBytes).toBe(0);
-    expect(spill.bytesInUse).toBe(0);
-    reach.beginHistory();
-    reach.reach("external spill");
-  }, 60000);
+  for (const direct of [false, true])
+    it(`budget refusal really spills through the fallback (${String(seed)}, direct=${String(direct)})`, async () => {
+      const random = mulberry32(seed),
+        types = [INT, DBL, TEXT],
+        n = 70003;
+      const data: Row[] = Array.from({ length: n }, (_, id) => [
+        id,
+        (direct ? (id * 7919 + seed) % n : Math.floor(random() * 1000)) / 7,
+        "p",
+      ]);
+      const { governor, spill, context } = await setup(types, 4 << 20),
+        sink = new CollectSink();
+      const op = new SortOperator(full(types), context, sink);
+      await drive(new ArraySource(batchesOf(types, data)), op);
+      await op.closed;
+      expect(sink.rows.map((row) => row[0])).toEqual(
+        data
+          .slice()
+          .sort((a, b) => Number(a[1]) - Number(b[1]) || Number(a[0]) - Number(b[0]))
+          .map((row) => row[0]),
+      );
+      expect(op.profile.columnarRows).toBe(0);
+      expect(op.profile.spilledBytes).toBeGreaterThan(0);
+      expect(governor.peakBytes).toBeLessThanOrEqual(4 << 20);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+      reach.beginHistory();
+      reach.reach("external spill");
+      if (direct) reach.reach("eligible direct input spills");
+    }, 60000);
 
 it("reclamation replays every row before using the general sorter", async () => {
   const types = [INT, DBL],
@@ -325,52 +327,58 @@ it("reclamation replays every row before using the general sorter", async () => 
   reach.reach("fallback replay");
 });
 
-it("abort holds output, payload and grant until outstanding downstream readiness settles", async () => {
-  const types = [INT, DBL],
-    { governor, context } = await setup(types);
-  let release!: () => void, entered!: () => void;
-  const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    }),
-    blocked = new Promise<void>((resolve) => {
-      entered = resolve;
+for (const direct of [false, true])
+  it(`abort holds payload and grant until downstream readiness settles (direct=${String(direct)})`, async () => {
+    const types = [INT, DBL],
+      { governor, context } = await setup(types);
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+      blocked = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+    const sink: Operator = {
+      push: () => {
+        entered();
+        return "blocked";
+      },
+      ready: () => gate,
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const op = new SortOperator(full(types), context, sink);
+    const rows: Row[] = direct
+      ? Array.from({ length: 65536 }, (_, id) => [id, ((id * 7919) % 65536) / 7])
+      : [
+          [2, 3],
+          [1, 1],
+        ];
+    for (const batch of batchesOf(types, rows)) if (op.push(batch) === "blocked") await op.ready();
+    const finishing = op.finish();
+    await blocked;
+    const selected = op.profile.directDigits;
+    const reason = new Error("cancel held gather");
+    const allocated = context.grant.allocated;
+    let closed = false;
+    void op.closed.then(() => {
+      closed = true;
     });
-  const sink: Operator = {
-    push: () => {
-      entered();
-      return "blocked";
-    },
-    ready: () => gate,
-    finish: () => undefined,
-    abort: () => undefined,
-  };
-  const op = new SortOperator(full(types), context, sink);
-  for (const batch of batchesOf(types, [
-    [2, 3],
-    [1, 1],
-  ]))
-    if (op.push(batch) === "blocked") await op.ready();
-  const finishing = op.finish();
-  await blocked;
-  const reason = new Error("cancel held gather");
-  const allocated = context.grant.allocated;
-  let closed = false;
-  void op.closed.then(() => {
-    closed = true;
+    op.abort(reason);
+    // A full task, not one microtask: the fence must hold until the gate opens.
+    await new Promise((resolve) => setImmediate(resolve));
+    const held = { closed, allocated: context.grant.allocated, used: governor.usedBytes };
+    release();
+    await expect(finishing).rejects.toBe(reason);
+    await op.closed;
+    expect(selected).toBe(direct ? 4 : undefined);
+    expect(held.closed).toBe(false);
+    expect(held.allocated).toBe(allocated);
+    expect(held.used).toBeGreaterThan(0);
+    expect(governor.usedBytes).toBe(0);
+    reach.beginHistory();
+    reach.reach(direct ? "direct abort fence" : "abort fence");
   });
-  op.abort(reason);
-  await Promise.resolve();
-  const held = { closed, allocated: context.grant.allocated, used: governor.usedBytes };
-  release();
-  await expect(finishing).rejects.toBe(reason);
-  await op.closed;
-  expect(held.closed).toBe(false);
-  expect(held.allocated).toBe(allocated);
-  expect(held.used).toBeGreaterThan(0);
-  expect(governor.usedBytes).toBe(0);
-  reach.beginHistory();
-  reach.reach("abort fence");
-});
 
 it("the external fallback also keeps borrowed output charged after abort", async () => {
   const types = [INT, DBL],

@@ -188,6 +188,8 @@ export interface SortProfile {
   readonly rankedKeys?: number;
   readonly orderedSuffixKeys?: number;
   readonly rankRefusals?: number;
+  /** Varying digits in a normalized prefix selected instead of packing. */
+  readonly directDigits?: number;
   readonly radixPasses?: number;
   mode: "keys" | "ranks" | "compare";
   rowsIn: number;
