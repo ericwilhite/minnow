@@ -12,6 +12,11 @@ import { StorageCore } from "./storage-core.js";
 import { OutputArena } from "../exec/kernels/vectors.js";
 import { packLocator } from "../vector/locator.js";
 import { Governor } from "../memory/governor.js";
+import { openNativeOwner } from "../owner/native-boot.js";
+import { ProtocolClient } from "../owner/client.js";
+import { decodeResult } from "../owner/result.js";
+import { MemoryBackend } from "../storage/memory-store.js";
+import { WritePathImpl } from "../write/engine.js";
 
 /** A query governor the sparse case’s direct plan fits and its general plan does not. */
 const CAPPED_QUERY_BYTES = 7 * 1024 * 1024;
@@ -273,5 +278,44 @@ it("keeps a sparse domain's direct plan when the general plan does not fit the q
     push.mockRestore();
     await pg.close();
     await core.close();
+  }
+});
+
+it("keeps the direct plan where the native owner's admission bound refuses the general plan", async () => {
+  // Review of PR #159: four UNION ALL copies of the sparse top-10 over 64 folded keys five apart.
+  // At 27 MiB the general plans fit the nominal cap but not what admission can grant beside the
+  // owner's lifetime holdings (`servableNow`); main answered with direct plans there.
+  const paths: WritePathImpl[] = [];
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Called on the captured path below.
+  const maintain = WritePathImpl.prototype.startInitialMaintenance;
+  const start = vi
+    .spyOn(WritePathImpl.prototype, "startInitialMaintenance")
+    .mockImplementation(function (this: WritePathImpl) {
+      paths.push(this);
+      maintain.call(this);
+    });
+  const owner = await openNativeOwner({ backend: new MemoryBackend(), memoryLimitBytes: 27 << 20 }),
+    client = new ProtocolClient(),
+    channel = new MessageChannel();
+  start.mockRestore();
+  owner.accept(channel.port2);
+  await client.connect(channel.port1);
+  try {
+    await client.query("CREATE TABLE t(id INTEGER PRIMARY KEY,g INTEGER,v DOUBLE PRECISION)");
+    await client.query(
+      `INSERT INTO t VALUES ${Array.from({ length: 64 }, (_, id) => `(${String(id)},${String(id * 5)},1)`).join(",")}`,
+    );
+    const [path] = paths;
+    if (path === undefined) throw new Error("write path");
+    await path.recycleLog();
+    await path.quiesce();
+    const q = "SELECT g,COUNT(*) AS n,SUM(v) AS s FROM t GROUP BY g ORDER BY n DESC,g ASC LIMIT 10";
+    const sql = Array.from({ length: 4 }, () => `SELECT * FROM (${q}) a`).join(" UNION ALL ");
+    const tuples = decodeResult(await client.query(sql)).tuples();
+    const top = Array.from({ length: 10 }, (_, k) => [k * 5, 1, 1]);
+    expect(tuples).toEqual([...top, ...top, ...top, ...top]);
+  } finally {
+    client.close();
+    await owner.close();
   }
 });

@@ -4123,13 +4123,20 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               };
               if (directDomainPays(span, certificate.rows)) strategy = direct;
               else {
-                // A sparse domain prefers the ordinary aggregate, but only when the query's
-                // complete minimum admits it: otherwise the smaller direct state still answers.
+                // A sparse domain prefers the ordinary aggregate, but only when admission can
+                // grant the query's complete minimum (`servableNow`: the cap less lifetime
+                // holdings, as for the optional recipe below); otherwise the smaller direct state
+                // still answers.
                 entry.minimum = strategy.minimum;
                 entry.loanSlots = strategy.loans;
                 if (
                   direct.minimum < strategy.minimum &&
-                  runtime.minimumBytes(entries) > runtime.sizingBytes
+                  runtime.minimumBytes(entries) >
+                    Math.min(
+                      runtime.sizingBytes,
+                      runtime.request.governor.servableNow?.(runtime.waitingHoldings(), true) ??
+                        Infinity,
+                    )
                 )
                   strategy = direct;
               }
