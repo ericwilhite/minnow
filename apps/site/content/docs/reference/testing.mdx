@@ -70,6 +70,20 @@ files and 15 CPU-minutes. Setting `MINNOW_PGLITE_SNAPSHOT` to a path makes every
 PGlite snapshot run too, since that path can lead anywhere. A change to the lockfile, a manifest beyond its
 `scripts`, compiler or test configuration, or test setup runs every file.
 
+`packages/core/src/testing/reach.ts` is the exception to "imports a changed file". Nearly every
+test imports it, and most changes only add or edit one of its constants. When a change to it
+touches only top-level constants, it affects just the tests whose graph names a touched constant (a
+constant built from a touched one counts as touched). A test also counts when its graph mentions the
+module in any way other than a named import or re-export, such as `import * as`, `import()`,
+`vi.importActual`, `vi.mock` or a `?raw` query, or uses `import.meta.glob`. If none of those loads
+the module, the importer with the smallest graph runs, so a constant that throws while the module
+loads still fails. Narrowing also needs the file, before and after, to hold only constants, types
+and functions, with constants built from literals, spreads, arrow functions, operators, `String`,
+`Array.from` and `map`, `flatMap` or `filter`, the forms it uses today. Anything else affects every
+test that imports it: a change to `createReach`, any other kind of statement, a function that reads
+a touched constant, a moved statement, or a touched constant whose value comes from a call or reads
+one that does.
+
 It is not the merge gate. Lint checks only the changed files (the whole repository when the lint
 configuration or a global input changed), the coverage floors are not judged, and the browser,
 oldest-Node, and event-loop latency suites do not run. CI's whole gate runs all of them on every
