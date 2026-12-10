@@ -31,21 +31,18 @@ export async function abortAndSettle(stop: AbortController, reason: Error): Prom
   for (let i = 0; i < 8; i++) await turn();
 }
 
-const archives = new Map<string, Uint8Array>();
-/** A snapshot of `t(v)` holding `row`, with `extraTables` more tables (a large root). */
-export async function archive(row: number, extraTables = 0): Promise<Uint8Array> {
-  const key = `${String(row)}/${String(extraTables)}`;
-  const known = archives.get(key);
+const archives = new Map<number, Uint8Array>();
+/** A snapshot of `t(v)` holding `row`. */
+export async function archive(row: number): Promise<Uint8Array> {
+  const known = archives.get(row);
   if (known !== undefined) return known;
   const source = await snapshotOwner("OPFS", "source");
   try {
     const client = await source.current.connect();
     await client.query("CREATE TABLE t(v INT)");
     await client.query("INSERT INTO t VALUES ($1)", [row]);
-    for (let i = 0; i < extraTables; i++)
-      await client.query(`CREATE TABLE extra_${String(i)}(id INT)`);
     const bytes = await client.exportSnapshot();
-    archives.set(key, bytes);
+    archives.set(row, bytes);
     return bytes;
   } finally {
     await source.close();

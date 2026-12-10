@@ -19,6 +19,7 @@
  * load reports the check among what it keeps (a load one byte above its bound is refused at once).
  */
 import { expect, it } from "vitest";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import type { AdmitOptions, Grant, NativeGrantGroupOptions } from "../memory/governor.js";
 import { decodeRootSlot } from "../storage/root-slot.js";
 import {
@@ -404,39 +405,48 @@ for (const store of STORES)
       capture: boolean;
       armed: boolean;
       publishes: number;
-      reads: Array<{ raw: number; beside: number }>;
+      reads: number;
       physical?: Uint8Array;
       filler?: Grant;
-    } = { capture: false, armed: false, publishes: 0, reads: [] };
-    let capBytes = 0;
+    } = { capture: false, armed: false, publishes: 0, reads: 0 };
     wrapSessions(backend, (session, key) => {
       if (key === "publish" && seen.armed)
         return async (root: Uint8Array) => {
           seen.publishes++;
           await session.publish(root);
         };
-      if (key === "readRootSlot" && seen.capture)
-        return async (slot: 0 | 1) => {
-          const raw = (await session.readRootSlot?.(slot)) ?? null;
-          seen.reads.push({
-            raw: raw?.length ?? 0,
-            beside: capBytes - (seen.physical?.length ?? 0),
-          });
-          return raw;
+      // Observe calls even if the owner obtained the reader before cancellation.
+      if (key === "readRootSlot") {
+        const read = session.readRootSlot?.bind(session);
+        if (read !== undefined)
+          return (slot: 0 | 1) => {
+            if (seen.capture) seen.reads++;
+            return read(slot);
+          };
+      }
+      // These access the backing slots without calling readRootSlot on the proxy.
+      if (key === "readRoot" || key === "readPreviousRoot")
+        return () => {
+          if (seen.capture) seen.reads++;
+          return session[key]();
         };
       return undefined;
     });
-    // A large old root (1,153 tables): the slot the deciding read would load.
+    // Put the old row in a published snapshot. The size does not matter: a pre-publish
+    // cancellation must not read either slot at all to decide the outcome.
     const first = await openOwner(backend, 64);
-    await first.client.importSnapshot(await archive(-1, 1152));
+    await first.client.importSnapshot(await archive(-1));
     await first.close();
     const target = await openOwner(backend, 64);
     const bytes = await archive(1);
     const g = target.g;
-    capBytes = g.capBytes;
     const admit = g.admit.bind(g);
     g.admit = async (options: AdmitOptions) => {
-      if (options.label === "snapshot publication check") await abortAndSettle(stop, reason);
+      if (options.label === "snapshot publication check") {
+        // The outcome can be decided before startup tries to reopen the old database.
+        seen.capture = true;
+        await abortAndSettle(stop, reason);
+      }
       if (options.label === "native owner startup") {
         const [filler] = await g.admitGroup({
           label: "other",
@@ -447,7 +457,6 @@ for (const store of STORES)
         expect(filler.allocate(filler.held)).toBe(true);
         seen.filler = filler;
         seen.physical = new Uint8Array(filler.held).fill(1);
-        seen.capture = true;
       }
       return admit(options);
     };
@@ -465,7 +474,7 @@ for (const store of STORES)
     expect(await freshRows(backend, 64)).toEqual([[-1]]);
     expect(seen.publishes).toBe(0);
     expect(result).toBe(reason);
-    for (const read of seen.reads) expect(read.raw).toBeLessThanOrEqual(read.beside);
+    expect(seen.reads, "slot reads after a pre-publish cancellation").toBe(0);
   }, 180_000);
 
 // P2 (lead ruling 2026-11-30, torn slot): the slot an interrupted publish tore has no decoded root
@@ -504,10 +513,11 @@ for (const store of STORES)
     wrapSessions(backend, (io, key) => {
       if (key === "readRootSlot")
         return async (slot: 0 | 1) => {
-          // A torn slot beside an intact current root (storage/contract.ts: permitted).
+          // The older slot is torn, and the publish tears it again (root-slot.ts: a torn write
+          // damages only the slot being written).
           const raw =
-            seen.armed && slot === (seen.published ? 1 - torn : torn)
-              ? new Uint8Array(512 * 1024).fill(0x5a)
+            seen.armed && slot === torn
+              ? new Uint8Array(ROOT_SLOT_MAX_BYTES).fill(0x5a)
               : ((await io.readRootSlot?.(slot)) ?? null);
           if (seen.armed)
             reads.push({
@@ -517,10 +527,9 @@ for (const store of STORES)
           return raw;
         };
       if (key === "publish" && seen.armed)
-        return async (root: Uint8Array) => {
-          await io.publish(root);
+        return () => {
           seen.published = true;
-          throw new Error("the publish reply was lost");
+          return Promise.reject(new Error("the publish tore its slot and its reply was lost"));
         };
       return undefined;
     });
@@ -556,13 +565,13 @@ for (const store of STORES)
     seen.unregister?.();
     seen.filler?.close();
     await target.close();
-    expect(await freshRows(backend, 64)).toEqual([[1]]);
+    expect(await freshRows(backend, 64)).toEqual([[-1]]);
     if (result === "ok") throw new Error("the reopen fit");
-    expect(result.sqlState).toBe("53200");
-    expect(result.message).toMatch(/published/);
+    expect(result.name).toBe("ImportNotPublishedError");
+    expect(result.sqlState).toBe("58030");
     // The baseline read and the deciding read, each slot.
     expect(reads.length).toBeGreaterThanOrEqual(4);
-    expect(reads.some((read) => read.raw === 512 * 1024)).toBe(true);
+    expect(reads.filter((read) => read.raw === ROOT_SLOT_MAX_BYTES)).toHaveLength(2);
     for (const read of reads) expect(read.raw).toBeLessThanOrEqual(read.held);
     // Held only for the reads: released after the baseline, and before the reopen.
     expect(lifetime).toEqual({ atLoad: 0, atReopen: 0 });
