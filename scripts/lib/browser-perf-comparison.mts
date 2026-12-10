@@ -169,23 +169,103 @@ const duckdbTypePairs: ReadonlyArray<readonly [string | RegExp, string, Referenc
   ["boolean", "boolean", booleanMatches],
 ];
 
+// SQLite has no result types, so a column is judged by the value law of PostgreSQL's type.
+// Values reach these after `sqliteMeasuredValue`.
+const sqliteNumericMatches: ReferenceValueCheck = (actual, reference) => {
+  if (!decimalPattern.test(reference)) return false;
+  // An integral value is SQLite's int64 (a number, or text past 2^53): compare it exactly.
+  if (
+    typeof actual === "bigint" ||
+    (typeof actual === "string" && /^[+-]?\d+$/.test(actual)) ||
+    (typeof actual === "number" &&
+      Number.isSafeInteger(actual) &&
+      /^[+-]?\d+(?:\.0+)?$/.test(reference))
+  )
+    return decimalMatches(String(actual), reference);
+  if (typeof actual !== "number" || !Number.isFinite(actual)) return false;
+  // Zero is judged against PG's exact decimal, not its binary64 conversion, which can underflow.
+  if (/^[+-]?0+(?:\.0+)?$/.test(reference)) return actual === 0;
+  const expected = Number(reference);
+  if (!Number.isFinite(expected) || expected === 0) return false;
+  // Below the smallest normal double the reference rounds to a subnormal with too few bits for a
+  // relative bound: refuse rather than accept a value 65% away.
+  if (Math.abs(expected) < 2.2250738585072014e-308) return false;
+  // SQLite computes NUMERIC in binary64; allow summation-order error relative to the value.
+  return Math.abs(actual - expected) <= 1e-9 * Math.abs(expected);
+};
+
+const leadingDay = /^(\d{4})-(\d{2})-(\d{2})(?![\d])/;
+/** A real proleptic Gregorian day; `setUTCFullYear` keeps years below 100 as written. */
+const validDay = (y: string, m: string, d: string): boolean => {
+  const day = new Date(0);
+  day.setUTCFullYear(Number(y), Number(m) - 1, Number(d));
+  return (
+    day.getUTCFullYear() === Number(y) &&
+    day.getUTCMonth() === Number(m) - 1 &&
+    day.getUTCDate() === Number(d)
+  );
+};
+/** Refuses a measured calendar text naming a day that does not exist, before any parser can
+ * normalize it (February 30 into March 2). */
+const validCalendar =
+  (check: ReferenceValueCheck): ReferenceValueCheck =>
+  (actual, reference, limit) => {
+    if (typeof actual === "string") {
+      const day = leadingDay.exec(actual);
+      if (day !== null && !validDay(day[1] ?? "", day[2] ?? "", day[3] ?? "")) return false;
+    }
+    return check(actual, reference, limit);
+  };
+
+const sqliteValueChecks = new Map<string, ReferenceValueCheck>([
+  ["integer", integerMatches],
+  ["numeric", sqliteNumericMatches],
+  ["double precision", floatMatches],
+  ["date", validCalendar(dateMatches)],
+  ["timestamp without time zone", validCalendar(timestampMatches)],
+  ["timestamp with time zone", validCalendar(timestamptzMatches)],
+  ["text", textMatches],
+  ["boolean", booleanMatches],
+]);
+
+const isoUtc = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2}(?:\.\d+)?)Z$/;
+/** SQLite stores what the lane loaded: ISO-8601 UTC text for instants and 0/1 for booleans.
+ * Instants keep their calendar fields and fraction; anything malformed passes through
+ * unchanged, so the column's value law refuses it. */
+export function sqliteMeasuredValue(value: unknown, pgType: string): unknown {
+  const type = referenceType(pgType);
+  if (type === "boolean" && (value === 0 || value === 1)) return value === 1;
+  if (typeof value !== "string") return value;
+  const iso = isoUtc.exec(value);
+  if (iso === null) return value;
+  const [, y = "", m = "", d = "", time = ""] = iso;
+  if (!validDay(y, m, d)) return value;
+  if (type === "date") return /^00:00:00(?:\.0+)?$/.test(time) ? `${y}-${m}-${d}` : value;
+  if (type === "timestamp without time zone") return `${y}-${m}-${d}T${time}`;
+  return value;
+}
+
 /** Bind a measured column to PG's type once, then check each raw value without lossy coercion.
  * A float8 limit can only come from the PG reference's metadata, never the measured value. */
 export function referenceValueCheck(
-  engine: "minnow" | "duckdb",
+  engine: "minnow" | "duckdb" | "pglite" | "sqlite",
   actualType: string,
   pgType: string,
 ): ((actual: unknown, reference: string | null, floatLimit?: number) => boolean) | undefined {
   const type = referenceType(pgType);
   const check =
-    engine === "minnow"
-      ? actualType === pgType
-        ? minnowValueChecks.get(type)
-        : undefined
-      : duckdbTypePairs.find(
-          ([duck, pg]) =>
-            pg === type && (typeof duck === "string" ? duck === actualType : duck.test(actualType)),
-        )?.[2];
+    engine === "sqlite"
+      ? sqliteValueChecks.get(type)
+      : // PGlite is PostgreSQL: like Minnow, it must return the reference's exact type.
+        engine === "minnow" || engine === "pglite"
+        ? actualType === pgType
+          ? minnowValueChecks.get(type)
+          : undefined
+        : duckdbTypePairs.find(
+            ([duck, pg]) =>
+              pg === type &&
+              (typeof duck === "string" ? duck === actualType : duck.test(actualType)),
+          )?.[2];
   if (check === undefined) return undefined;
   return (actual, reference, limit) => {
     if (reference === null || actual === null) return reference === actual;

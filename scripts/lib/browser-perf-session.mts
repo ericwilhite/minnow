@@ -75,6 +75,7 @@ export async function buildPage(outDirectory: string): Promise<void> {
       // The 1.0 rebuild's owner worker, bundled from source: next/ has no package export yet.
       "next-worker": path.join(pageSources, "next-worker.ts"),
       "sqlite-worker": path.join(pageSources, "sqlite-worker.ts"),
+      "pglite-worker": path.join(pageSources, "pglite-worker.ts"),
     },
     outdir: outDirectory,
     bundle: true,
@@ -102,6 +103,7 @@ export async function startServer(buildDirectory: string, port: number): Promise
   const roots: Record<string, string> = {
     "/vendor/duckdb/": path.join(packageDirectory("@duckdb/duckdb-wasm"), "dist"),
     "/vendor/sqlite/": path.join(packageDirectory("@sqlite.org/sqlite-wasm"), "dist"),
+    "/vendor/pglite/": path.join(packageDirectory("@electric-sql/pglite"), "dist"),
   };
   const server = http.createServer((request, response) => {
     const url = decodeURIComponent((request.url ?? "/").split("?")[0] ?? "/");
@@ -241,9 +243,10 @@ export class LaneBrowser {
     return path.join(this.profileDirectory, "Default", "File System");
   }
 
-  /** Where `engine` keeps its data in the profile: next-idb's in IndexedDB, the others in OPFS. */
+  /** Where `engine` keeps its data in the profile: next-idb's and PGlite's in IndexedDB, the
+   * others in OPFS. */
   storeDirectory(engine: EngineId): string {
-    return engine === "minnow" && this.options.minnowVariant === "next-idb"
+    return (engine === "minnow" && this.options.minnowVariant === "next-idb") || engine === "pglite"
       ? path.join(this.profileDirectory, "Default", "IndexedDB")
       : this.opfsDirectory;
   }

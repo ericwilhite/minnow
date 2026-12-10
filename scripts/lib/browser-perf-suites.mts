@@ -69,6 +69,8 @@ export interface ReopenCheck {
   readonly count?: number;
   readonly expected?: number;
   readonly error?: string;
+  /** The copy counted correctly but the engine failed to close it (comparison arms only). */
+  readonly closeFailed?: true;
 }
 
 export interface CellRecord {
@@ -294,8 +296,14 @@ function cacheKey(ctx: LaneContext, engine: EngineId, dataset: AnalyticsDataset)
 const durabilityOf = (engine: EngineId, config: Record<string, unknown> | undefined): string => {
   if (engine === "minnow") return `minnow ${String(config?.durability ?? "strict")}`;
   if (engine === "duckdb") return "duckdb: CHECKPOINT at end of load (opfs://)";
+  if (engine === "pglite") return "pglite idb:// default durability during load";
   return `sqlite journal_mode=${String(config?.journal_mode)} synchronous=${String(config?.synchronous)} locking_mode=${String(config?.locking_mode)}`;
 };
+
+/** SQLite and PGlite beside a rebuild variant: their setup failures fail only their own cells.
+ * The 0.x lane's SQLite arm keeps its original fatal behaviour. */
+const comparisonArm = (ctx: LaneContext, engine: EngineId): boolean =>
+  ctx.browser.options.minnowVariant !== "legacy" && (engine === "sqlite" || engine === "pglite");
 
 /** Opens the database in a fresh page and checks every table against the manifest. */
 async function reopenAndCount(
@@ -329,7 +337,13 @@ async function reopenAndCount(
           error: `${table}: count ${String(counted.value.count)}, expected ${String(count)}`,
         };
     }
-    await page.call("close", undefined, 60_000);
+    try {
+      await page.call("close", undefined, 60_000);
+    } catch (error) {
+      // A comparison arm that cannot close fails its own verification, not the run.
+      if (!comparisonArm(ctx, open.engine)) throw error;
+      return { ok: false, openMs, error: `close: ${String(error)}`, closeFailed: true };
+    }
     return { ok: true, openMs, count: expected, expected };
   } finally {
     await page.close();
@@ -368,6 +382,28 @@ async function ensureLoaded(
         at: now(),
       });
       return true;
+    }
+    // A close failure is the engine's own fault, not a stale copy: record it, do not reload.
+    if (check.closeFailed === true) {
+      ctx.log(`${engine} ${dataset.id}: cached copy did not close (${String(check.error)})`);
+      ctx.emit({
+        type: "load",
+        run: ctx.run,
+        dataset: dataset.id,
+        engine,
+        cached: true,
+        ok: false,
+        failure: {
+          class: "error",
+          name: "CloseFailed",
+          message: check.error ?? "close failed",
+          stage: "close",
+        },
+        durability: "cached",
+        reopen: check,
+        at: now(),
+      });
+      return false;
     }
     ctx.log(
       `${engine} ${dataset.id}: cached copy failed verification (${String(check.error)}); reloading`,
@@ -415,9 +451,19 @@ async function ensureLoaded(
     const idle = loaded.ok
       ? await settleAfterLoad(ctx, page, engine, dataset.large ? 600_000 : 180_000)
       : null;
-    if (loaded.ok) await page.call("close", undefined, 300_000);
+    let closed: { ok: true } | { ok: false; failure: FailureRecord } = { ok: true };
+    if (loaded.ok) {
+      try {
+        await page.call("close", undefined, 300_000);
+      } catch (error) {
+        // A comparison arm's failed close is its own load failure; its cells record LoadFailed.
+        if (!comparisonArm(ctx, engine)) throw error;
+        closed = { ok: false, failure: thrownFailure("close", error) };
+      }
+    }
     const stored = diskBytes(ctx.browser.storeDirectory(engine)) - before;
-    if (!loaded.ok) {
+    const setupFailure = !loaded.ok ? loaded.failure : !closed.ok ? closed.failure : undefined;
+    if (setupFailure !== undefined) {
       record = {
         type: "load",
         run: ctx.run,
@@ -425,7 +471,7 @@ async function ensureLoaded(
         engine,
         cached: false,
         ok: false,
-        failure: loaded.failure,
+        failure: setupFailure,
         durability: durabilityOf(engine, opened.value.config),
         config: opened.value.config,
         peakRssMB: peak,
@@ -434,6 +480,7 @@ async function ensureLoaded(
       ctx.emit(record);
       return false;
     }
+    if (!loaded.ok) return false;
     const reopen = await reopenAndCount(ctx, open, dataset);
     record = {
       type: "load",
@@ -625,7 +672,7 @@ async function legacyAnalyticsCell(
 
 async function referenceAnalyticsCell(
   ctx: LaneContext,
-  engine: "minnow" | "duckdb",
+  engine: "minnow" | "duckdb" | "pglite" | "sqlite",
   cell: AnalyticsCell,
   db: ReturnType<typeof openReferenceStore>,
 ): Promise<CellRecord> {
@@ -694,7 +741,10 @@ async function referenceAnalyticsCell(
       const chunks = async function* () {
         for (let n = 0; n < answer.rows;) {
           const reply = await page.call("takeMeasuredRows", undefined, ctx.timeoutMs);
-          if (!reply.ok) throw new Error(reply.failure.message);
+          if (!reply.ok)
+            throw reply.failure.name === "WrongResult"
+              ? new WrongResult(reply.failure.message)
+              : new Error(reply.failure.message);
           if (reply.rows.length === 0 || reply.rows.length > Math.min(512, answer.rows - n))
             throw new Error("invalid measured result chunk");
           n += reply.rows.length;
@@ -730,7 +780,13 @@ async function referenceAnalyticsCell(
     const [coldMs, ...samples] = times;
     const warmCpu = cpu.slice(1);
     const peakRssMB = p.peak();
-    await page.call("close", undefined, 60_000);
+    try {
+      await page.call("close", undefined, 60_000);
+    } catch (error) {
+      // A comparison arm that cannot close cleanly fails its own cell, not the run.
+      if (engine !== "pglite" && engine !== "sqlite") throw error;
+      return fail(thrownFailure("close", error));
+    }
     return {
       ...base,
       ok: true,
@@ -763,10 +819,37 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
       : openReferenceStore(process.env.MINNOW_BROWSER_PERF_REFERENCE ?? "", dataset.id);
     try {
       for (const engine of plan.engines(dataset)) {
-        if (db !== undefined && engine === "sqlite")
-          throw new Error("SQLite is not qualified as a rebuild analytics competitor");
+        // A rebuild comparison arm has no memory cap to hold it to: a capped cell is not its
+        // workload. Record those cells as unsupported, and load the arm only if others remain.
+        const arm = db !== undefined && (engine === "sqlite" || engine === "pglite");
+        for (const cell of cells.filter((c) => arm && c.budget !== undefined)) {
+          const record: CellRecord = {
+            type: "cell",
+            run: ctx.run,
+            attempt: ctx.attempt,
+            suite: "analytics",
+            cell: cell.id,
+            engine,
+            unit: "ms",
+            ok: false,
+            failure: {
+              class: "unsupported",
+              name: "Unsupported",
+              message: `${engine} has no execution memory cap`,
+              stage: "open",
+            },
+            rssAfterOpenMB: null,
+            peakRssMB: null,
+            cpuMs: null,
+            at: now(),
+          };
+          ctx.emit(record);
+          records.push(record);
+        }
+        const runnable = cells.filter((c) => !arm || c.budget === undefined);
+        if (runnable.length === 0) continue;
         let loaded = await ensureLoaded(ctx, engine, dataset);
-        for (const cell of cells) {
+        for (const cell of runnable) {
           if (!loaded) {
             const record: CellRecord = {
               type: "cell",
@@ -793,7 +876,7 @@ export async function runAnalytics(ctx: LaneContext, plan: AnalyticsPlan): Promi
             continue;
           }
           let record =
-            db === undefined || engine === "sqlite"
+            db === undefined
               ? await legacyAnalyticsCell(ctx, engine, cell)
               : await referenceAnalyticsCell(ctx, engine, cell, db);
           if (!record.ok && engine === "minnow") {

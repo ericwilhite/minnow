@@ -20,6 +20,7 @@ export const MIN_WARM = 5;
 const OPTIONS = new Set(["suite", "minnow", "scale", "only", "warm", "timeout-ms", "out"]);
 const FLAGS = new Set([
   "with-sqlite",
+  "with-competitors",
   "reload",
   "update",
   "measure-margin",
@@ -81,6 +82,8 @@ export function laneOptions(argv: readonly string[]): LaneOptions {
     throw new Error(`--minnow=${minnowVariant} runs only --suite=analytics for now`);
   if (minnowVariant !== "legacy" && flag("with-sqlite"))
     throw new Error("--with-sqlite is available only with --minnow=legacy");
+  if (minnowVariant === "legacy" && flag("with-competitors"))
+    throw new Error("--with-competitors is available only with --minnow=next-opfs or next-idb");
   const update = flag("update");
   if (flag("provisional") && flag("final"))
     throw new Error("--provisional and --final cannot be used together");

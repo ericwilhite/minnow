@@ -4,7 +4,11 @@ import type { AnalyticsCell } from "../browser-perf/catalogue.ts";
 import { WrongResult } from "../browser-perf/page/canonical.ts";
 import { wideSpec, wideValue } from "../browser-perf/page/wide-data.ts";
 import type { MeasuredSample, MeasuredValue } from "../browser-perf/protocol.ts";
-import { knownMismatchValueCheck, referenceValueCheck } from "./browser-perf-comparison.mts";
+import {
+  knownMismatchValueCheck,
+  referenceValueCheck,
+  sqliteMeasuredValue,
+} from "./browser-perf-comparison.mts";
 import {
   compareFloatEndpoints,
   compareOrder,
@@ -38,9 +42,9 @@ export class UnexpectedReferencePass extends WrongResult {
 export async function checkReferenceSample(
   db: DatabaseSync,
   cell: AnalyticsCell,
-  engine: "minnow" | "duckdb",
+  engine: "minnow" | "duckdb" | "pglite" | "sqlite",
   sample: MeasuredSample,
-  chunks: AsyncIterable<ReadonlyArray<readonly MeasuredValue[]>>,
+  measured: AsyncIterable<ReadonlyArray<readonly MeasuredValue[]>>,
 ): Promise<string> {
   const query = cell.query.id;
   const entry = db.prepare("SELECT metadata FROM queries WHERE id = ?").get(query);
@@ -54,10 +58,13 @@ export async function checkReferenceSample(
   const reproduced = new Map<string, string>();
   const checks = meta.fields.map((field, c) => {
     const actual = sample.fields[c];
+    // PGlite reports each measured column's OID; it must be the reference's own type.
     const check =
-      actual?.name === field.name && referenceValueCheck(engine, actual.type, field.type);
+      actual?.name === field.name &&
+      (engine !== "pglite" || actual.oid === field.oid) &&
+      referenceValueCheck(engine, actual.type, field.type);
     if (!check) {
-      const message = `${cell.id}/${field.name}: PG type ${field.type}, measured ${actual?.name ?? "?"}:${actual?.type ?? "?"}`;
+      const message = `${cell.id}/${field.name}: PG type ${field.type} (oid ${String(field.oid)}), measured ${actual?.name ?? "?"}:${actual?.type ?? "?"} (oid ${String(actual?.oid ?? "?")})`;
       if (
         known !== undefined &&
         field.type === "numeric" &&
@@ -85,6 +92,18 @@ export async function checkReferenceSample(
       known.issue,
     );
   }
+  const chunks =
+    engine === "sqlite"
+      ? (async function* () {
+          for await (const batch of measured)
+            yield batch.map((row) =>
+              row.map(
+                (value, c) =>
+                  sqliteMeasuredValue(value, meta.fields[c]?.type ?? "") as MeasuredValue,
+              ),
+            );
+        })()
+      : measured;
   const digest = createHash("sha256").update(JSON.stringify(sample.fields));
   let count = 0;
   if (meta.subset !== undefined) {

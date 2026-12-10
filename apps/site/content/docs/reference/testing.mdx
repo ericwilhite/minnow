@@ -1631,6 +1631,7 @@ npm run benchmark:browser -- --suite=analytics --minnow=next-opfs    # the 1.0 r
 | `--scale=default\|large\|<ids>`        | Analytics datasets: `default` is W1M, W500 and S1; `large` is W5M and S5                                                                                                                                                           |
 | `--only=<cells>`                       | Comma-separated cell ids (`W1M/scan_proj3_agg`), query ids (`scan_proj3_agg`), or point cells; a query id selects that query on every dataset of the scale. A list that names nothing, or a name that selects no cell, is an error |
 | `--with-sqlite`                        | Adds SQLite-Wasm to legacy analytics on W1M, S1, W50K and S01. Rebuild variants reject this flag before starting a browser.                                                                                                        |
+| `--with-competitors`                   | Adds SQLite-Wasm and PGlite to rebuild analytics on W50K and S01: timed comparison arms whose answers are checked against PostgreSQL, excluded from baseline verdicts. The legacy variant rejects this flag.                       |
 | `--warm=<n>`                           | Warm runs per cell; at least 5 for a baseline update                                                                                                                                                                               |
 | `--timeout-ms=<ms>`                    | Per-run deadline in the page; the engine's worker is terminated when it passes                                                                                                                                                     |
 | `--reload`                             | Loads every dataset again instead of reusing the cached copy                                                                                                                                                                       |
@@ -1668,6 +1669,20 @@ Rebuild peak renderer RSS includes retention and verification. The frozen 0.x wo
 original cold digest, warm timings and post-close peak RSS measurement; it does not replay the
 query for verification. Peak renderer RSS is unavailable if the process cannot be identified,
 reset or read, or if Linux no longer reports its high-water mark.
+
+With `--with-competitors`, the rebuild lane also runs SQLite-Wasm on the OPFS SAH-pool VFS and
+PGlite on IndexedDB (`idb://`, loaded with COPY), each in its own worker, over the same data and
+queries. Their timings appear only as "also measured"; they never enter a baseline verdict, and a
+failure, crash or deadline on either fails only its own cell. SQLite's export steps its statement in
+batches of 4,096 rows. PGlite's export runs as one query and returns its rows in batches of 4,096,
+so its time includes building the whole result: a run of cursor FETCHes races PGlite 0.5.5's
+relaxed IndexedDB flush. Every answer is checked against PostgreSQL like
+DuckDB's. PGlite must return PostgreSQL's exact result types, and each measured column's type OID
+must equal the reference's. SQLite has no result types, so each value is judged by the PostgreSQL
+column's value law: instants by their calendar fields and fraction, dates only at midnight,
+integral NUMERIC values exactly, and other NUMERIC values within a relative 10⁻⁹ of the reference
+(zero exactly), because SQLite computes NUMERIC in binary64. Neither engine has an execution memory
+cap, so the capped spill cells are recorded as unsupported for both and do not load the arm.
 
 Every cold and warm rebuild analytics reply is checked independently against PostgreSQL 18.
 Minnow must match column names, SQL types, modifiers, decimal scale and values. DuckDB is a

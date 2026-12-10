@@ -460,8 +460,9 @@ interface SqliteCall {
   call(op: string, args?: Record<string, unknown>): Promise<unknown>;
 }
 
-async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
-  const worker = new Worker("/sqlite-worker.js", { type: "module" });
+/** A dedicated engine worker answering `{ id, op, ...args }` requests one reply each. */
+function rpcWorker(url: string): { worker: Worker; call: SqliteCall["call"] } {
+  const worker = new Worker(url, { type: "module" });
   watchWorker(worker);
   let sequence = 0;
   const pending = new Map<
@@ -494,7 +495,21 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
       pending.set(id, { resolve, reject });
       worker.postMessage({ id, op, ...args });
     });
+  return { worker, call };
+}
+
+async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
+  const { worker, call } = rpcWorker("/sqlite-worker.js");
   const pragmas: SqlitePragmaSet = request.sqlitePragmas ?? "default";
+  const sqliteQuery = async (sql: string): Promise<ResultView> => {
+    const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
+    return {
+      names: result.columns,
+      rows: result.rows.length,
+      columns: result.columns.length,
+      get: (row, column) => result.rows[row]?.[column],
+    };
+  };
   const config = (await call("open", {
     file: `/${request.db}.sqlite3`,
     pragmas,
@@ -508,17 +523,34 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
     async exec(sql) {
       await call("exec", { sql });
     },
-    async query(sql) {
-      const result = (await call("query", { sql })) as { columns: string[]; rows: unknown[][] };
-      return {
-        names: result.columns,
-        rows: result.rows.length,
-        columns: result.columns.length,
-        get: (row, column) => result.rows[row]?.[column],
-      };
-    },
+    query: sqliteQuery,
     async exportAll(sql) {
       return (await call("stream", { sql })) as { rows: number; check: string };
+    },
+    /** Steps a statement in bounded batches, as a cursor drain. */
+    async *exportViews(sql) {
+      await call("cursor", { sql });
+      for (;;) {
+        const batch = (await call("next")) as {
+          columns: string[];
+          rows: unknown[][];
+          done: boolean;
+        };
+        yield {
+          names: batch.columns,
+          rows: batch.rows.length,
+          columns: batch.columns.length,
+          get: (row, column) => batch.rows[row]?.[column],
+        };
+        if (batch.done) return;
+      }
+    },
+    /** SQLite has no result types; the checker judges each column by PostgreSQL's type. */
+    async describe(sql) {
+      const result = (await call("query", { sql: `SELECT * FROM (${sql}) LIMIT 0` })) as {
+        columns: string[];
+      };
+      return result.columns.map(() => "sqlite");
     },
     async write(sql, params) {
       await call("run", { sql, params });
@@ -542,6 +574,92 @@ async function openSqlite(request: OpenRequest): Promise<Engine & SqliteCall> {
       worker.terminate();
     },
   };
+}
+
+// ------------------------------------------------------------------------------------------------
+// PGlite on IndexedDB, in its own worker so a deadline can terminate it.
+
+interface PgliteBatch {
+  readonly fields: ReadonlyArray<{ readonly name: string; readonly dataTypeID: number }>;
+  readonly rows: unknown[][];
+  readonly done?: boolean;
+}
+
+function pgliteView(result: PgliteBatch): ResultView {
+  return {
+    names: result.fields.map((field) => field.name),
+    rows: result.rows.length,
+    columns: result.fields.length,
+    oid: (column) => result.fields[column]?.dataTypeID,
+    get: (row, column) => result.rows[row]?.[column],
+  };
+}
+
+async function openPglite(request: OpenRequest): Promise<Engine & SqliteCall> {
+  const { worker, call } = rpcWorker("/pglite-worker.js");
+  const config = (await call("open", {
+    db: request.db,
+    fresh: request.fresh === true,
+  })) as Record<string, unknown>;
+  const query = async (sql: string) => pgliteView((await call("query", { sql })) as PgliteBatch);
+  return {
+    kind: "pglite",
+    connections: 1,
+    config,
+    call,
+    async exec(sql) {
+      await call("exec", { sql });
+    },
+    query,
+    /** A server-side cursor fetched in bounded batches. */
+    async *exportViews(sql) {
+      await call("cursor", { sql });
+      for (;;) {
+        const batch = (await call("next")) as PgliteBatch;
+        yield pgliteView(batch);
+        if (batch.done === true) return;
+      }
+    },
+    /** PostgreSQL's own result types, with typmods, from a temp view of the query. */
+    async describe(sql) {
+      return (await call("describe", { sql })) as string[];
+    },
+    async write(sql) {
+      await call("exec", { sql });
+    },
+    async read(sql) {
+      return (await query(sql)).rows;
+    },
+    async close() {
+      try {
+        await call("close");
+      } finally {
+        worker.terminate();
+      }
+    },
+    kill() {
+      worker.terminate();
+    },
+  };
+}
+
+type CopyValue = WideValue | Date | undefined;
+function csvValue(value: CopyValue): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return `"${value.replaceAll('"', '""')}"`;
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+/** Loads columns of values with COPY, as the PostgreSQL reference does. */
+async function pgliteCopy(name: string, columns: ReadonlyArray<readonly CopyValue[]>) {
+  const rows = columns[0]?.length ?? 0;
+  for (let start = 0; start < rows; start += 4096) {
+    const end = Math.min(rows, start + 4096);
+    const lines: string[] = [];
+    for (let r = start; r < end; r++) lines.push(columns.map((c) => csvValue(c[r])).join(","));
+    await workerCall("PGlite").call("copy", { table: name, csv: `${lines.join("\n")}\n` });
+  }
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -601,7 +719,8 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
   const spec = wideSpec(input.columns);
   const timings = { genMs: 0, convertMs: 0, engineMs: 0 };
   const started = performance.now();
-  const typeOf = (column: WideColumn): string => column[target.kind];
+  const typeOf = (column: WideColumn): string =>
+    column[target.kind === "pglite" ? "minnow" : target.kind];
   await target.exec(
     `CREATE TABLE events_wide (${spec.map((c) => `${c.name} ${typeOf(c)}`).join(", ")})`,
   );
@@ -633,6 +752,16 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
       );
       await target.exec("DROP TABLE stg");
       timings.engineMs += performance.now() - t0;
+    } else if (target.kind === "pglite") {
+      t0 = performance.now();
+      const arrays: CopyValue[][] = spec.map(({ name }) => {
+        const values = columns[name] ?? [];
+        return name === "ts" ? values.map((ms) => new Date(Number(ms))) : values;
+      });
+      timings.convertMs += performance.now() - t0;
+      t0 = performance.now();
+      await pgliteCopy("events_wide", arrays);
+      timings.engineMs += performance.now() - t0;
     } else {
       t0 = performance.now();
       const arrays = spec.map((column) => {
@@ -659,6 +788,8 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
         "k VARCHAR PRIMARY KEY, label VARCHAR NOT NULL, tier VARCHAR NOT NULL, weight DOUBLE NOT NULL, active BOOLEAN NOT NULL",
       sqlite:
         "k TEXT PRIMARY KEY, label TEXT NOT NULL, tier TEXT NOT NULL, weight REAL NOT NULL, active INTEGER NOT NULL",
+      pglite:
+        "k TEXT PRIMARY KEY, label TEXT NOT NULL, tier TEXT NOT NULL, weight DOUBLE PRECISION NOT NULL, active BOOLEAN NOT NULL",
     }[target.kind];
     await target.exec(`CREATE TABLE ${dimension.name} (${ddl})`);
     const values = dimension.rows
@@ -670,6 +801,7 @@ async function loadWide(input: { columns: 200 | 500; rows: number }): Promise<Lo
     await target.exec(`INSERT INTO ${dimension.name} VALUES ${values}`);
   }
   if (target.kind === "duckdb") await target.exec("CHECKPOINT");
+  if (target.kind === "pglite") await target.exec("ANALYZE");
   timings.engineMs += performance.now() - t0;
   return { ...timings, totalMs: performance.now() - started, rows: { events_wide: input.rows } };
 }
@@ -699,7 +831,10 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
       );
     } else {
       const columns = entity.columns.map((column, j) => {
-        const type = types[j]?.[target.kind === "duckdb" ? "duckdb" : "sqlite"] ?? "TEXT";
+        const type =
+          (target.kind === "pglite"
+            ? types[j]?.next
+            : types[j]?.[target.kind === "duckdb" ? "duckdb" : "sqlite"]) ?? "TEXT";
         return `${column.name} ${type}${column.name === entity.primaryKey ? " PRIMARY KEY" : ""}`;
       });
       await target.exec(`CREATE TABLE ${entity.name} (${columns.join(", ")})`);
@@ -743,6 +878,13 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
         await target.exec(`INSERT INTO ${entity.name} SELECT ${select} FROM stg`);
         await target.exec("DROP TABLE stg");
         timings.engineMs += performance.now() - t0;
+      } else if (target.kind === "pglite") {
+        t0 = performance.now();
+        await pgliteCopy(
+          entity.name,
+          entity.columns.map((column) => (columns[column.name] ?? []) as CopyValue[]),
+        );
+        timings.engineMs += performance.now() - t0;
       } else {
         t0 = performance.now();
         const arrays = entity.columns.map((column) => {
@@ -762,6 +904,7 @@ async function loadStar(input: { scale: number }): Promise<LoadResult> {
     console.log(`load ${target.kind} ${entity.name} ${String(rows)} rows`);
   }
   if (target.kind === "duckdb") await target.exec("CHECKPOINT");
+  if (target.kind === "pglite") await target.exec("ANALYZE");
   return { ...timings, totalMs: performance.now() - started, rows: rowsByTable };
 }
 
@@ -783,8 +926,11 @@ function minnowLoader(target: Engine): Required<Pick<Engine, "insertColumns" | "
   return { insertColumns, createTable };
 }
 function sqliteCall(): SqliteCall {
+  return workerCall("SQLite");
+}
+function workerCall(name: string): SqliteCall {
   const target = engine() as Partial<SqliteCall>;
-  if (target.call === undefined) throw new Error("SQLite is not open");
+  if (target.call === undefined) throw new Error(`${name} is not open`);
   return target as SqliteCall;
 }
 
@@ -1063,6 +1209,8 @@ async function open(request: OpenRequest): Promise<PageResult<OpenResult>> {
       current = await openMinnow(request);
     } else if (request.engine === "duckdb") {
       current = await openDuckdb(request);
+    } else if (request.engine === "pglite") {
+      current = await openPglite(request);
     } else {
       current = await openSqlite(request);
     }
@@ -1133,7 +1281,7 @@ async function startMeasuredSample(input: {
   stream?: true;
 }): Promise<Omit<MeasuredSample, "fields">> {
   const target = engine();
-  if (MINNOW_VARIANT === "legacy" || target.kind === "sqlite")
+  if (MINNOW_VARIANT === "legacy")
     throw new WrongResult("PostgreSQL reference samples require a rebuild analytics engine");
   if (pendingSample !== undefined) throw new WrongResult("previous measured sample not drained");
   const stream = input.stream ? target.exportViews?.(input.sql) : undefined;
@@ -1176,7 +1324,8 @@ async function describeMeasuredSample(): Promise<Pick<MeasuredSample, "fields">>
   const fields = names.map((name, i) => {
     const type = logical?.[i] ?? view.sqlType?.(i);
     if (type === undefined) throw new WrongResult(`missing SQL result type for ${name}`);
-    return { name, type };
+    const oid = view.oid?.(i);
+    return oid === undefined ? { name, type } : { name, type, oid };
   });
   if (
     views.some(
@@ -1184,7 +1333,10 @@ async function describeMeasuredSample(): Promise<Pick<MeasuredSample, "fields">>
         batch.columns !== view.columns ||
         batch.names.length !== names.length ||
         batch.names.some(
-          (name, i) => name !== names[i] || batch.sqlType?.(i) !== view.sqlType?.(i),
+          (name, i) =>
+            name !== names[i] ||
+            batch.sqlType?.(i) !== view.sqlType?.(i) ||
+            batch.oid?.(i) !== view.oid?.(i),
         ),
     )
   )

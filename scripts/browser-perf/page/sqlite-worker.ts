@@ -29,6 +29,8 @@ let sqlite3: Sqlite3Static | undefined;
 let pool: SAHPoolUtil | undefined;
 let database: Database | undefined;
 const statements = new Map<string, PreparedStatement>();
+let cursor: PreparedStatement | undefined;
+const CURSOR_ROWS = 4096;
 
 const PRAGMAS: Record<SqlitePragmaSet, string[]> = {
   default: [],
@@ -149,6 +151,31 @@ const operations: Record<string, (request: Request) => unknown> = {
       prepared.finalize();
     }
   },
+  /** Prepares a statement for `next`, which steps it in bounded batches. */
+  cursor(request) {
+    cursor?.finalize();
+    cursor = db().prepare(request.sql as string);
+    return true;
+  },
+  next() {
+    const prepared = cursor;
+    if (prepared === undefined) throw new Error("no open SQLite cursor");
+    const columns = prepared.getColumnNames();
+    const rows: SqlValue[][] = [];
+    let done = false;
+    while (rows.length < CURSOR_ROWS) {
+      if (!prepared.step()) {
+        done = true;
+        break;
+      }
+      rows.push(prepared.get([]));
+    }
+    if (done) {
+      prepared.finalize();
+      cursor = undefined;
+    }
+    return { columns, rows, done };
+  },
   /** Inserts columns of values in one transaction through a cached prepared statement. */
   insertColumns(request) {
     const table = request.table as string;
@@ -173,6 +200,8 @@ const operations: Record<string, (request: Request) => unknown> = {
     );
   },
   close() {
+    cursor?.finalize();
+    cursor = undefined;
     for (const prepared of statements.values()) prepared.finalize();
     statements.clear();
     database?.close();
