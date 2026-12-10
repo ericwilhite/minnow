@@ -23,10 +23,13 @@ on:
   # without opening a pull request. Release publishing follows only push runs on main.
   workflow_dispatch:
 
-# A newer push to the same branch makes the older run irrelevant.
+# On a pull request or other branch, a newer push makes the older run irrelevant, so it is
+# cancelled. On main every run finishes: cancelling there meant a run of merges left main with no
+# completed gate at all. GitHub keeps one run in progress and one pending per group, and a newer
+# push replaces the pending one, so the tip of main is always checked after the current run.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
