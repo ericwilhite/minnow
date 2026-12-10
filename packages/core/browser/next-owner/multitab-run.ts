@@ -228,7 +228,10 @@ export function recordPortMessages(): void {
 }
 
 /** Runs `sql` and reports its time and the longest gap between port messages meanwhile. */
-export async function silenceDuring(sql: string): Promise<Outcome & { maxGapMs: number }> {
+export async function silenceDuring(
+  sql: string,
+): Promise<Outcome & { maxGapMs: number; startedAt: number; endedAt: number }> {
+  const startedAt = Date.now();
   const start = performance.now();
   heard.length = 0;
   const outcome = await query(sql);
@@ -236,28 +239,49 @@ export async function silenceDuring(sql: string): Promise<Outcome & { maxGapMs: 
   let maxGapMs = 0;
   for (let i = 1; i < times.length; i++)
     maxGapMs = Math.max(maxGapMs, (times[i] ?? 0) - (times[i - 1] ?? 0));
-  return { ...outcome, maxGapMs: Math.round(maxGapMs) };
+  return { ...outcome, maxGapMs: Math.round(maxGapMs), startedAt, endedAt: Date.now() };
 }
 
-/** Sends `SELECT 1` every `everyMs` until `stop()`; returns the slowest answer. */
-let probing: { stop: boolean; worst: number; count: number } | null = null;
+/** One `SELECT 1 AS one` probe, in epoch milliseconds so another page can compare. `end` null: unsettled. */
+export interface Probe {
+  start: number;
+  end: number | null;
+  ok: boolean;
+  error?: string;
+}
+
+/** Sends `SELECT 1 AS one` every `everyMs` until `stopProbes`. */
+let probing: { stop: boolean; probes: Probe[]; inFlight: Promise<unknown> | null } | null = null;
 export function startProbes(everyMs: number): void {
-  const state = { stop: false, worst: 0, count: 0 };
+  const state: NonNullable<typeof probing> = { stop: false, probes: [], inFlight: null };
   probing = state;
   void (async () => {
     while (!state.stop) {
-      const outcome = await query("SELECT 1");
-      state.worst = Math.max(state.worst, outcome.ms);
-      state.count++;
+      const probe: Probe = { start: Date.now(), end: null, ok: false };
+      state.probes.push(probe);
+      const running = query("SELECT 1 AS one");
+      state.inFlight = running;
+      const outcome = await running;
+      probe.end = Date.now();
+      probe.ok = outcome.ok && JSON.stringify(outcome.rows) === JSON.stringify([{ one: 1 }]);
+      if (!probe.ok)
+        probe.error = outcome.ok ? JSON.stringify(outcome.rows) : (outcome.error ?? "error");
       await new Promise((resolve) => setTimeout(resolve, everyMs));
     }
   })();
 }
-export function stopProbes(): { worstMs: number; count: number } {
+/**
+ * Stops probing and waits up to `deadlineMs` for the probe still in flight; one that has not
+ * settled by then is returned unsettled (`end` null), never dropped.
+ */
+export async function stopProbes(deadlineMs: number): Promise<Probe[]> {
   const state = probing;
-  if (state === null) return { worstMs: -1, count: 0 };
+  if (state === null) throw new Error("startProbes was not called");
   state.stop = true;
-  return { worstMs: state.worst, count: state.count };
+  probing = null;
+  if (state.inFlight !== null)
+    await Promise.race([state.inFlight, new Promise((resolve) => setTimeout(resolve, deadlineMs))]);
+  return state.probes.map((probe) => ({ ...probe }));
 }
 
 export function hangOwner(ms: number): void {

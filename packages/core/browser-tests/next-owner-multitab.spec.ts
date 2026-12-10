@@ -221,23 +221,45 @@ test("F10 a healthy owner running a long query keeps answering well inside 12 s"
     run.recordPortMessages();
   }, RUN);
   await call(b, "open", name, { store, broker: true });
+  // The first shape must outlast item 3's 12 s bound; a faster engine gets a longer series.
+  const long = (rows: number) =>
+    `SELECT count(*) AS c FROM generate_series(1, ${String(rows)}) AS g(i) WHERE i % 7 = 3`;
   const shapes = [
-    "SELECT count(*) AS c FROM generate_series(1, 120000000) AS g(i) WHERE i % 7 = 3",
+    long(120_000_000),
     "SELECT sum(x) AS s FROM (SELECT i % 1000 AS k, sum(i) AS x FROM generate_series(1, 8000000) AS g(i) GROUP BY i % 1000) AS q",
     "SELECT max(i) AS m FROM (SELECT i FROM generate_series(1, 3000000) AS g(i) ORDER BY i % 9973, i DESC) AS q",
   ];
   const results: unknown[] = [];
-  for (const sql of shapes) {
+  const measure = async (sql: string) => {
     await call(a, "startProbes", 200);
-    const long = await call(b, "silenceDuring", sql);
-    const probes = await call(a, "stopProbes");
-    results.push({ sql: sql.slice(0, 60), long, probes });
-    expect(long.ok, JSON.stringify(long)).toBe(true);
-    if (sql.includes("120000000")) expect(long.ms).toBeGreaterThan(12_000);
-    // The waiting client hears its owner (`alive`, frames) and another tab's read is answered
-    // far inside item 3's 12 s bound: a busy owner is never mistaken for a hung one.
-    expect(long.maxGapMs).toBeLessThan(3_000);
-    expect(probes.worstMs).toBeLessThan(3_000);
+    const statement = await call(b, "silenceDuring", sql);
+    // A probe still in flight counts: it is waited for up to the bound, never dropped.
+    const probes = await call(a, "stopProbes", 3_000);
+    results.push({ sql: sql.slice(0, 70), statement, probes: probes.length });
+    return { statement, probes };
+  };
+  for (const [index, shape] of shapes.entries()) {
+    let { statement, probes } = await measure(shape);
+    if (index === 0 && statement.ok && statement.ms <= 12_000)
+      ({ statement, probes } = await measure(
+        long(Math.ceil((120_000_000 * 16_000) / Math.max(statement.ms, 1))),
+      ));
+    expect(statement.ok, JSON.stringify(statement)).toBe(true);
+    if (index === 0) expect(statement.ms).toBeGreaterThan(12_000);
+    // The waiting client hears its owner (`alive`, frames) and another tab's reads are answered
+    // throughout, far inside item 3's 12 s bound: a busy owner is never mistaken for a hung one.
+    expect(statement.maxGapMs).toBeLessThan(3_000);
+    const failed = probes.filter((probe) => !probe.ok);
+    expect(failed, JSON.stringify(failed.slice(0, 3))).toEqual([]);
+    const overlapping = probes.filter(
+      (probe) =>
+        probe.end !== null && probe.start < statement.endedAt && probe.end > statement.startedAt,
+    );
+    // At least one answered read per second of the statement (probes go every 200 ms).
+    expect(overlapping.length).toBeGreaterThanOrEqual(
+      Math.max(1, Math.floor(statement.ms / 1_000)),
+    );
+    for (const probe of probes) expect((probe.end ?? Infinity) - probe.start).toBeLessThan(3_000);
   }
   record("F10-busy-owner", { results });
 });
