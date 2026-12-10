@@ -426,6 +426,15 @@ export class ProtocolClient {
   #unreachable: string | null = null;
   /** Live subscriptions the silence refused or abandoned, restarted when the owner speaks. */
   readonly #liveStalled = new Set<ClientLiveState>();
+  /**
+   * Sessions the silence lost (`ownerSilent`): a thawed owner may still open or change their
+   * transaction, which would hold the writer slot every other tab waits on until its idle
+   * timeout. Each gets a ROLLBACK of the client's own once the owner speaks (`#rollBackLost`),
+   * until a ROLLBACK after its loss is confirmed.
+   */
+  readonly #silenceLost = new Set<number>();
+  /** The client's own ROLLBACKs (`#rollBackLost`): they never discharge the caller's loss. */
+  readonly #ownRollbacks = new Set<number>();
   /** Set by `ownerSilent`; cleared by any owner message or a new connection. */
   #silent: string | null = null;
   #welcome: { resolve: (welcome: Welcome) => void; reject: (error: Error) => void } | null = null;
@@ -724,8 +733,10 @@ export class ProtocolClient {
         (pending.kind === "begin" ||
           pending.kind === "unknown" ||
           (session === 0 ? this.#session0.transaction : this.#sessions.get(session)) !== "idle")
-      )
+      ) {
         this.#addCause(session, pending.seq);
+        this.#silenceLost.add(session);
+      }
       const read = changesNothing(pending);
       this.#abandon(
         pending,
@@ -739,6 +750,34 @@ export class ProtocolClient {
               }),
         ),
       );
+    }
+  }
+
+  /**
+   * The owner answers again: each session the silence lost gets a ROLLBACK, unless one issued
+   * after its loss is already on its way. The owner runs a session's requests in order, so it
+   * ends whatever an abandoned BEGIN or write there opened, and a COMMIT ahead of it still
+   * commits. The caller's session stays lost until the caller ends it.
+   */
+  #rollBackLost(): void {
+    for (const session of this.#silenceLost) {
+      const causes = this.#lostCauses.get(session);
+      if (causes === undefined) {
+        this.#silenceLost.delete(session);
+        continue;
+      }
+      const last = Math.max(...causes);
+      let queued = false;
+      for (const pending of this.#pending.values())
+        if (pending.session === session && pending.kind === "rollback" && pending.seq > last)
+          queued = true;
+      if (queued) continue;
+      const { seq, promise, retired } = this.#request({ t: "rollback", session });
+      promise.catch(() => undefined);
+      if (seq < 0) continue;
+      // Until its wire identity retires: a silence abandons it, and its late reply is still ours.
+      this.#ownRollbacks.add(seq);
+      void retired.then(() => this.#ownRollbacks.delete(seq));
     }
   }
 
@@ -1179,9 +1218,11 @@ export class ProtocolClient {
       throw new TypeError("Only a callback session may retire");
     // An abandoned request (`ownerSilent`) keeps its wire identity until the owner answers it;
     // its caller already failed, so it does not hold the session open.
+    // Nor does the client's own ROLLBACK of a session the silence lost (`#rollBackLost`).
     for (const pending of this.#pending.values())
-      if (pending.session === session && !pending.abandoned)
+      if (pending.session === session && !pending.abandoned && !this.#ownRollbacks.has(pending.seq))
         throw new TypeError("A callback session still has pending requests");
+    this.#silenceLost.delete(session);
     // Its abandoned requests stay in flight; a giveUp or resend must not make it lost again.
     for (const pending of this.#pending.values())
       if (pending.session === session) pending.session = null;
@@ -1786,13 +1827,24 @@ export class ProtocolClient {
   }
 
   #acceptSummary(pending: Pending, summary: StatementSummary): void {
-    // Only an authoritative terminal boundary discharges earlier lost-session causes.
+    // Only an authoritative terminal boundary discharges earlier lost-session causes; the
+    // client's own ROLLBACK ends the owner's transaction but leaves the caller's session lost,
+    // so its next statement is refused rather than run outside the transaction it meant.
     if (
       pending.session !== null &&
       (pending.kind === "commit" || pending.kind === "rollback") &&
-      summary.transaction === "idle"
+      summary.transaction === "idle" &&
+      !this.#ownRollbacks.has(pending.seq)
     )
       this.#discharge(pending.session, pending.seq);
+    // The owner ended what the silence left open, or the caller ended its lost session.
+    if (
+      pending.session !== null &&
+      (this.#ownRollbacks.has(pending.seq)
+        ? summary.transaction === "idle"
+        : !this.#isLost(pending.session))
+    )
+      this.#silenceLost.delete(pending.session);
     if (pending.session === 0) this.#session0.transaction = summary.transaction;
     if (pending.session !== null) {
       if (
@@ -1913,6 +1965,7 @@ export class ProtocolClient {
       // The owner spoke: the silence is over, and the connector arms its deadline again.
       this.#silent = null;
       queueMicrotask(() => {
+        this.#rollBackLost();
         const stalled = [...this.#liveStalled];
         this.#liveStalled.clear();
         for (const state of stalled)

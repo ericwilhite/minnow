@@ -3294,6 +3294,36 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
     expect(await value(b.client)).toBe(1);
   });
 
+  it("ends a lost session's transaction once the owner thaws, without the caller's ROLLBACK", async () => {
+    const { w, a, b, generation } = await silentOwner();
+    w.freeze(1_200);
+    // A raw BEGIN and write, both sent into the silence: the thawed owner opens the transaction
+    // and takes the writer slot.
+    const begin = outcome(b.client.query("BEGIN"));
+    const write = outcome(b.client.query("UPDATE t SET n = 5 WHERE id = $1", [1]));
+    expect((await begin).error).toMatchObject({ effect: "unknown" });
+    expect((await write).error).toMatchObject({ effect: "unknown" });
+    expect([...b.client.lostSessions]).toEqual([0]);
+    await until(() => !b.client.silent, 3_000);
+    // Another tab's write commits promptly; the owner's idle timeout is 30 s.
+    const other = await outcome(
+      a.client.query("UPDATE t SET n = n + 1 WHERE id = $1", [1], {
+        signal: AbortSignal.timeout(2_000),
+      }),
+    );
+    expect(other.ok, String(other.error)).toBe(true);
+    expect(other.ms).toBeLessThan(1_000);
+    expect(await value(a.client)).toBe(1);
+    // The caller's session stays lost until it ends it: its next statement is refused, unsent.
+    const next = await outcome(b.client.query("UPDATE t SET n = 9 WHERE id = $1", [1]));
+    expect(next.error).toBeInstanceOf(SessionLostError);
+    expect(next.error).toMatchObject({ effect: "none" });
+    await b.client.query("ROLLBACK");
+    expect([...b.client.lostSessions]).toEqual([]);
+    expect(await value(b.client)).toBe(1);
+    expect(b.client.generation).toBe(generation);
+  });
+
   it("a callback session retired during the silence stays retired through giveUp and a reconnect", async () => {
     const retire = async (b: Tab) => {
       const begin = await outcome(b.client.query("BEGIN", [], { session: 1 }));
@@ -3309,7 +3339,7 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
     gaveUp.b.client.giveUp("test");
     expect([...gaveUp.b.client.lostSessions]).toEqual([]);
     gaveUp.w.freeze(0);
-    // The unresponsive deadline reconnects to the thawed owner and resends the abandoned BEGIN.
+    // The silence probes reconnect to the thawed owner and resend the abandoned BEGIN.
     const w = world();
     const a = tab(w, { settings: { aliveIntervalMs: 50 } });
     await a.connector.start();
@@ -3403,7 +3433,7 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
       { minLength: 1, maxLength: 5 },
     ),
   });
-  const SEEDS = seedsFor("next-owner-silence", [0x5113]);
+  const SEEDS = seedsFor("next-owner-silence", [0x5113, 202]);
   const effectOf = (error: unknown): "none" | "unknown" => {
     if (error instanceof OutcomeUnknownError) return "unknown";
     if (error instanceof OwnerUnreachableError || error instanceof SessionLostError)
@@ -3481,11 +3511,6 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
                 const after = await step(b.client.query("COMMIT", [], { session }));
                 expect(after).toMatchObject({ ok: false, effect: "none" });
                 expect((after as { error: unknown }).error).toBeInstanceOf(SessionLostError);
-                // Ends it as `transaction()` does: the thawed owner may have run the BEGIN, and
-                // its open transaction holds the writer slot every later write waits for.
-                expect(await step(b.client.query("ROLLBACK", [], { session }))).toMatchObject({
-                  ok: true,
-                });
                 return { kind, id, session, last: done, commit: false, lost };
               }
               if (!done.ok || sql === end)
