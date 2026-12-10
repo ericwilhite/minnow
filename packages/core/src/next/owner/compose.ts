@@ -129,7 +129,6 @@ import {
   sizeInput,
   type InputRows,
 } from "../exec/input-relation.js";
-import { checkParameterType } from "../exec/parameters.js";
 import { admitWorkingSet } from "../memory/working-set.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { PlanningError } from "../lower/errors.js";
@@ -1850,14 +1849,6 @@ class ComposedSession implements EngineSession {
       throw error;
     const types = source.output.map((column) => column.type),
       names = source.output.map((column) => column.name);
-    const unsupported = types.map((type): Error | null => {
-      try {
-        checkParameterType(type);
-        return null;
-      } catch (refused) {
-        return refused as Error;
-      }
-    });
     await run.cleaned;
     const size = await sizeInput(rows, types, names, Infinity, null, context.signal);
     const label = "batch-write/refusal-check";
@@ -1868,16 +1859,7 @@ class ComposedSession implements EngineSession {
     });
     if (grant === undefined) throw error;
     try {
-      const refusal = await inputRefusal(
-        rows,
-        types,
-        unsupported,
-        names,
-        grant,
-        0,
-        rows.rows,
-        context.signal,
-      );
+      const refusal = await inputRefusal(rows, types, names, grant, 0, rows.rows, context.signal);
       throw refusal ?? error;
     } finally {
       grant.close();
