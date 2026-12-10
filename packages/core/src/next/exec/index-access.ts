@@ -339,13 +339,17 @@ class IndexFetch implements Operator {
   get closed() {
     return this.#pending.catch(() => undefined);
   }
+  #checkPin(): void {
+    if (this.runtime.view.released) throw new SnapshotReleasedError();
+  }
   async #read(batch: Batch): Promise<void> {
     const input = batch.columns[0];
     if (input?.form !== "flat" || input.data.layout !== "f64")
       throw new TypeError("Index locator layout");
     this.#table ??= await this.runtime.table(this.rel.tableId, this.grant);
     const directories = directoryCacheFor(this.runtime.view.pages);
-    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
+    const count = batch.selection?.count ?? batch.length;
+    for (let k = 0; k < count; k++) {
       this.runtime.signal.throwIfAborted();
       if (this.stopped()) return;
       const row = batch.selection?.rows[k] ?? k,
@@ -353,20 +357,36 @@ class IndexFetch implements Operator {
       if (this.unique && locator === this.#last) continue;
       if (this.seen && (await this.seen.testAndSet(this.rel.tableId, locator))) continue;
       this.runtime.signal.throwIfAborted();
-      if (this.runtime.view.released) throw new SnapshotReleasedError();
-      this.#last = locator;
+      this.#checkPin();
       const source = this.#table.segments[locatorSegment(locator)];
-      if (!source || locatorPosition(locator) >= source.rowCount)
+      const position = locatorPosition(locator);
+      if (!source || position >= source.rowCount)
         throw new RangeError("Index locator outside snapshot");
-      const segment = selectedSegment(source, 0, new Uint16Array([locatorPosition(locator)]));
+      // Look only at the borrowed locator vector. Never read a row ahead of downstream demand,
+      // cross a group, bridge a gap, or bypass the spillable duplicate check.
+      let length = 1;
+      if (source.kind === "group" && this.seen === null)
+        while (
+          k + length < count &&
+          position + length < source.rowCount &&
+          input.data.values[batch.selection?.rows[k + length] ?? k + length] === locator + length
+        )
+          length++;
       const scan = new TableScan({
-        table: {
-          tableId: this.#table.tableId,
-          schemaVersion: this.#table.schemaVersion,
-          columns: this.#table.columns,
-          segments: [segment],
-          liveRowCount: 1,
-        },
+        ...(source.kind === "group" && length > 1
+          ? {
+              table: this.#table,
+              locatorRun: { group: source, from: position, to: position + length },
+            }
+          : {
+              table: {
+                tableId: this.#table.tableId,
+                schemaVersion: this.#table.schemaVersion,
+                columns: this.#table.columns,
+                segments: [selectedSegment(source, 0, new Uint16Array([position]))],
+                liveRowCount: 1,
+              },
+            }),
         columns: this.rel.columns,
         filter: null,
         emitLocator: false,
@@ -382,28 +402,37 @@ class IndexFetch implements Operator {
       });
       this.#scan = scan;
       try {
-        let item = await scan.next();
-        // A selected memory position can lie after several byte-bounded prefixes.
-        // Empty prefixes still made physical progress; only source end omits a row.
-        while (item && (item.batch.selection?.count ?? item.batch.length) === 0) {
-          item.transfer?.release();
-          item = await scan.next();
-        }
-        if (!item || (item.batch.selection?.count ?? item.batch.length) !== 1)
-          throw new RangeError("Index omitted physical row");
-        try {
-          let output = item.batch;
-          if (this.rel.emitLocator) {
-            const data = this.#locator.data;
-            if (data.layout !== "f64") throw new TypeError("Index locator output layout");
-            data.values[output.selection?.rows[0] ?? 0] = locator;
-            this.#locator.length = output.length;
-            output = { ...output, columns: [...output.columns, this.#locator] };
+        for (let n = 0; n < length; n++) {
+          if (n > 0) {
+            this.runtime.signal.throwIfAborted();
+            if (this.stopped()) return;
+            this.#checkPin();
           }
-          await pushAndWait(this.sink, output);
-        } finally {
-          item.transfer?.release();
+          this.#last = locator + n;
+          let item = await scan.next();
+          // A selected memory position can lie after several byte-bounded prefixes.
+          // Empty prefixes still made physical progress; only source end omits a row.
+          while (item && (item.batch.selection?.count ?? item.batch.length) === 0) {
+            item.transfer?.release();
+            item = await scan.next();
+          }
+          if (!item || (item.batch.selection?.count ?? item.batch.length) !== 1)
+            throw new RangeError("Index omitted physical row");
+          try {
+            let output = item.batch;
+            if (this.rel.emitLocator) {
+              const data = this.#locator.data;
+              if (data.layout !== "f64") throw new TypeError("Index locator output layout");
+              data.values[output.selection?.rows[0] ?? 0] = this.#last;
+              this.#locator.length = output.length;
+              output = { ...output, columns: [...output.columns, this.#locator] };
+            }
+            await pushAndWait(this.sink, output);
+          } finally {
+            item.transfer?.release();
+          }
         }
+        k += length - 1;
       } finally {
         scan.abort();
         this.#scan = null;
