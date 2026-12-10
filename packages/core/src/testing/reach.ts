@@ -13005,6 +13005,46 @@ export const DIRECTORY_CACHE_LATE_REACH = [
 ] as const;
 
 /**
+ * Late-sort sizing reads the current projection at both memory caps and page loads, for the
+ * Top-N itself and for a sort or a repeating join above it.
+ */
+export const LATE_SORT_RESULT_REACH = [
+  "wide narrow wide",
+  "narrow wide narrow",
+  "order by f",
+  "order by g",
+  "higher cap",
+  "lower cap",
+  "precharged pages",
+  "no extra pages",
+  "fewer projected columns",
+  "more projected columns",
+  "top-n",
+  "outer sort",
+  "join repeat",
+  "late recipe",
+] as const;
+
+/**
+ * A consumer over late Top-N is served wherever its ordinary recipe is, and at every cap above
+ * one that serves it, with both the late recipe and its generic fallback run.
+ */
+export const LATE_SORT_CAP_REACH = [
+  "in range",
+  "out of range",
+  "ascending",
+  "descending",
+  "outer sort",
+  "join repeat",
+  "insert outer sort",
+  "insert join repeat",
+  "refused below",
+  "served at every cap",
+  "late recipe",
+  "generic recipe",
+] as const;
+
+/**
  * What still fails a flush fails the write path typed (next/testing/flush-failure-typed.test.ts):
  * an invariant wrapped, a store's own error kept, and the held rows replayed at reopen.
  */

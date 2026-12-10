@@ -2,7 +2,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
-import { createReach } from "../../testing/reach.js";
+import { createReach, LATE_SORT_CAP_REACH, LATE_SORT_RESULT_REACH } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ExecuteRequest, Execution, PreparedPlan } from "../exec/executor.js";
@@ -10,6 +10,7 @@ import type { Snapshot } from "../access/snapshot.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 import { createExecutor } from "../exec/create.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 
 const MiB = 1024 * 1024;
 function request(core: StorageCore, snapshot: Snapshot, governor: Governor): ExecuteRequest {
@@ -58,6 +59,458 @@ async function rows(execution: Execution, prepared: PreparedPlan) {
   await execution.delivered;
   return result;
 }
+
+async function withTopNRows(
+  cap: number,
+  width: number,
+  count: number,
+  firstPayload: boolean,
+  check: (core: StorageCore, input: ReadonlyArray<Record<string, unknown>>) => Promise<void>,
+  options: {
+    /** A second sort key column, `g`. */
+    generated?: boolean;
+    /** Tables an INSERT … SELECT writes: `u` shaped like `t`, and `v (x, p, q)`. */
+    targets?: boolean;
+    /** Run every statement on the ordinary recipe (late sort off). */
+    ordinary?: boolean;
+  } = {},
+): Promise<void> {
+  const { generated = false, targets = false, ordinary = false } = options;
+  const core = new StorageCore(128),
+    governor = new Governor(cap);
+  (core.harness as { governor: Governor }).governor = governor;
+  if (ordinary) (core as { executor: unknown }).executor = createExecutor({ lateSort: false });
+  await core.open();
+  try {
+    const payload = Array.from({ length: width }, (_, i) => `c${String(i)}`);
+    const textBytes = firstPayload ? 1_100_000 : 0;
+    const columns = firstPayload
+      ? [
+          "h TEXT",
+          "c0 TEXT",
+          "id INT PRIMARY KEY",
+          "f INT",
+          ...payload.slice(1).map((c) => `${c} INT`),
+        ]
+      : ["id INT PRIMARY KEY", "f INT", "h TEXT", ...payload.map((c) => `${c} TEXT`)];
+    if (generated) columns.push("g INT");
+    const input = Array.from({ length: count }, (_, id) => ({
+      id,
+      f: (id * 31) % 19,
+      ...(generated ? { g: (id * 29) % 23 } : {}),
+      h: id === 0 && textBytes > 0 ? "h".repeat(textBytes) : `h${String(id)}`,
+      ...Object.fromEntries(
+        payload.map((name, i) => [
+          name,
+          firstPayload && i !== 0
+            ? i * 1000 + id
+            : id === 0 && i === 0 && textBytes > 0
+              ? "c".repeat(textBytes)
+              : `${String(i)}/${String(id)}`,
+        ]),
+      ),
+    }));
+    await core.execute(`CREATE TABLE t (${columns.join(",")})`);
+    if (targets) {
+      await core.execute(`CREATE TABLE u (${columns.join(",")})`);
+      await core.execute("CREATE TABLE v (x INT, p TEXT, q TEXT)");
+    }
+    await core.writeBatch("insertBatch", "t", input);
+    await core.harness.path.recycleLog();
+    await core.harness.path.quiesce();
+    await check(core, input);
+  } finally {
+    await core.close();
+  }
+  expect(governor.usedBytes).toBe(0);
+}
+
+async function query(core: StorageCore, sql: string) {
+  const result = await core.execute(sql);
+  if (!("batches" in result)) throw new Error("Expected rows");
+  return oracleRows(result);
+}
+
+function topN(core: StorageCore, projection: string, order: string) {
+  return query(core, `SELECT ${projection} FROM t ${order}`);
+}
+
+/** Peak credit per grant label (without its query prefix) while `run` executes. */
+async function credit(
+  run: () => Promise<void>,
+): Promise<((label: string) => number) & { labels: readonly string[] }> {
+  const held = new Map<string, number>(),
+    peak = new Map<string, number>();
+  Governor.observeHoldings = (grant, delta) => {
+    const label = grant.label.replace(/^query#\d+\//, "");
+    const now = (held.get(label) ?? 0) + delta;
+    held.set(label, now);
+    peak.set(label, Math.max(peak.get(label) ?? 0, now));
+  };
+  try {
+    await run();
+  } finally {
+    Governor.observeHoldings = null;
+  }
+  return Object.assign((label: string) => peak.get(label) ?? 0, { labels: [...peak.keys()] });
+}
+
+/**
+ * Whether `sql` ran the late recipe, from the grants it took: late sort numbers its key sort,
+ * restore sort and fetch above every operator of the lowered plan; the ordinary recipe takes
+ * grants only for plan operators.
+ */
+function ranLate(core: StorageCore, sql: string, labels: readonly string[]): boolean {
+  const lowered = core.lowerer.lower(sql, core.context());
+  if (lowered.kind !== "query" && lowered.kind !== "modify") throw new Error("Expected a plan");
+  let top = -1;
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object" || ArrayBuffer.isView(node)) return;
+    const { op, id } = node as { op?: unknown; id?: unknown };
+    if (typeof op === "string" && typeof id === "number") top = Math.max(top, id);
+    for (const value of Object.values(node)) visit(value);
+  };
+  visit(lowered.plan.root);
+  return labels.some((label) => Number(/^[a-zA-Z]+#(\d+)\//.exec(label)?.[1] ?? -1) > top);
+}
+
+function expectedTopN(
+  input: ReadonlyArray<Record<string, unknown>>,
+  descending: boolean,
+  limit: number,
+  key = "f",
+) {
+  return [...input]
+    .sort(
+      (a, b) =>
+        (descending ? -1 : 1) * (Number(a[key]) - Number(b[key])) || Number(a.id) - Number(b.id),
+    )
+    .slice(0, limit);
+}
+
+it("returns the same wide Top-N before and after a narrow Top-N on one database", async () => {
+  // At this cap the cold late-fetch minimum fits. The narrow query leaves enough
+  // resident storage to make the next wide query take the result-sizing retry.
+  await withTopNRows(47_080_000, 180, 129, false, async (core, input) => {
+    const order = "ORDER BY f DESC,id LIMIT 7",
+      expected = expectedTopN(input, true, 7);
+    await expect(topN(core, "*", order), "before narrow Top-N").resolves.toEqual(expected);
+    expect(await topN(core, "id,f,h", order)).toEqual(
+      expected.map(({ id, f, h }) => ({ id, f, h })),
+    );
+    await expect(topN(core, "*", order), "after narrow Top-N").resolves.toEqual(expected);
+  });
+});
+
+it.each(
+  seedsFor("next-executor-late-sort-result-order", [0xd109, 0xd10a]).flatMap((seed) =>
+    (["in range", "out of range"] as const).map((layout) => ({ seed, layout })),
+  ),
+)(
+  "sizes the current Top-N projection with $layout payload ordinals (seed $seed)",
+  async ({ seed, layout }) => {
+    const firstPayload = layout === "in range";
+    const reach = createReach(`late sort result sizing (${layout})`, LATE_SORT_RESULT_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 175, max: 185 }),
+        fc.integer({ min: 128, max: 144 }),
+        fc.integer({ min: 4, max: 12 }),
+        fc.constantFrom("f", "g"),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom("top-n", "outer sort", "join repeat"),
+        async (width, count, limit, key, wideFirst, higherCap, precharge, consumer) => {
+          reach.beginHistory();
+          // An outer consumer adds its own fixed buffers above the late fetch.
+          const base = consumer !== "top-n" ? 128 : firstPayload ? 62 : 39;
+          const cap = (base + (higherCap ? 3 : 0)) * MiB;
+          await withTopNRows(
+            cap,
+            width,
+            count,
+            firstPayload,
+            async (core, input) => {
+              // Descending order selects small rows. The declared envelope must still cover
+              // the large row because admission cannot assume the sort's winners in advance.
+              const order = `ORDER BY ${key} DESC,id LIMIT ${String(limit)}`;
+              const expected = expectedTopN(input, true, limit, key);
+              const narrow = async (alias: boolean) => {
+                if (alias)
+                  expect(await topN(core, "h AS payload,id AS chosen", order)).toEqual(
+                    expected.map(({ id, h }) => ({ payload: h, chosen: id })),
+                  );
+                else
+                  expect(await topN(core, `id,${key},h`, order)).toEqual(
+                    expected.map((row) => ({ id: row.id, [key]: row[key], h: row.h })),
+                  );
+              };
+              let lateRuns = 0;
+              const wide = async () => {
+                const governor = core.harness.governor;
+                let cached = 0;
+                const evict = () => {
+                  const bytes = cached;
+                  cached = 0;
+                  if (bytes > 0) cache.release(bytes);
+                  return bytes;
+                };
+                const cache = governor.registerCache({
+                  get evictableBytes() {
+                    return cached;
+                  },
+                  evict,
+                });
+                const sub = `(SELECT * FROM t ${order}) s`;
+                const first = input[0];
+                const utf8 = (value: unknown) => new TextEncoder().encode(String(value)).byteLength;
+                try {
+                  if (precharge) {
+                    // Model evictable one-MiB pages already charged before query sizing.
+                    expect(cache.charge(4 * MiB)).toBe(true);
+                    cached = 4 * MiB;
+                  }
+                  if (consumer === "top-n") {
+                    const peak = await credit(async () => {
+                      expect(await topN(core, "*", order)).toEqual(expected);
+                    });
+                    if (ranLate(core, `SELECT * FROM t ${order}`, peak.labels)) lateRuns++;
+                    if (firstPayload)
+                      expect(
+                        peak("result/minimum") + peak("result/progress"),
+                        "result credit must cover both UTF-8 payloads",
+                      ).toBeGreaterThanOrEqual(utf8(first?.h) + utf8(first?.c0));
+                  } else if (consumer === "join repeat") {
+                    const sql = `SELECT s.id AS x,s.c0 AS p,s.c0 AS q FROM ${sub} JOIN t u ON s.id=u.id ORDER BY 1`;
+                    const peak = await credit(async () => {
+                      expect(await query(core, sql)).toEqual(
+                        expected
+                          .map((row) => ({ x: row.id, p: row.c0, q: row.c0 }))
+                          .sort((a, b) => Number(a.x) - Number(b.x)),
+                      );
+                    });
+                    if (ranLate(core, sql, peak.labels)) lateRuns++;
+                    if (firstPayload)
+                      expect(
+                        peak("result/minimum") + peak("result/progress"),
+                        "result credit must cover the payload twice",
+                      ).toBeGreaterThanOrEqual(2 * utf8(first?.c0));
+                  } else {
+                    // Memory rule 2: the outer sort holds the same fetched rows over either
+                    // recipe, so it is charged at least as over the ordinary recipe.
+                    const sql = `SELECT * FROM ${sub} ORDER BY c0,id`;
+                    const sorted = [...expected].sort(
+                      (a, b) =>
+                        (String(a.c0) < String(b.c0) ? -1 : String(a.c0) > String(b.c0) ? 1 : 0) ||
+                        Number(a.id) - Number(b.id),
+                    );
+                    const prepared = core.prepare(sql);
+                    const root = prepared.plan.root;
+                    expect(root.op).toBe("sort");
+                    const lane = (peak: (label: string) => number) =>
+                      peak(`sort#${String(root.id)}/minimum`) +
+                      peak(`sort#${String(root.id)}/progress`);
+                    const late = await credit(async () => {
+                      expect(await query(core, sql)).toEqual(sorted);
+                    });
+                    const control = createExecutor({ lateSort: false }).prepare(prepared.plan);
+                    const snapshot = core.harness.path.pin();
+                    const ordinary = await credit(async () => {
+                      try {
+                        expect(
+                          await rows(control.execute(request(core, snapshot, governor)), control),
+                        ).toEqual(sorted);
+                      } finally {
+                        snapshot.release();
+                      }
+                    });
+                    if (ranLate(core, sql, late.labels)) lateRuns++;
+                    expect(lane(ordinary)).toBeGreaterThan(0);
+                    expect(lane(late), "outer sort credit over late fetch").toBeGreaterThanOrEqual(
+                      lane(ordinary),
+                    );
+                  }
+                } finally {
+                  evict();
+                  cache.unregister();
+                }
+              };
+              if (wideFirst) {
+                await wide();
+                await narrow(true);
+                await wide();
+                reach.reach("wide narrow wide");
+              } else {
+                await narrow(false);
+                await wide();
+                await narrow(true);
+                reach.reach("narrow wide narrow");
+              }
+              if (lateRuns > 0) reach.reach("late recipe");
+              reach.reach(key === "f" ? "order by f" : "order by g");
+              reach.reach(higherCap ? "higher cap" : "lower cap");
+              reach.reach(precharge ? "precharged pages" : "no extra pages");
+              reach.reach(width < 180 ? "fewer projected columns" : "more projected columns");
+              reach.reach(consumer);
+            },
+            { generated: true },
+          );
+        },
+      ),
+      { seed, numRuns: 10, includeErrorInReport: true },
+    );
+    reach.assertReached();
+  },
+  60000,
+);
+
+type Consumer = "outer sort" | "join repeat" | "insert outer sort" | "insert join repeat";
+
+/**
+ * Runs a consumer over a late Top-N on a fresh database at `cap` and checks what it serves.
+ * `ordinary` runs the same statement with late sort off. `late` reports the recipe that ran.
+ */
+async function consumerAtCap(
+  cap: number,
+  shape: { width: number; count: number; limit: number; inRange: boolean; descending: boolean },
+  consumer: Consumer,
+  ordinary = false,
+): Promise<{ served: boolean; late: boolean }> {
+  const outcome = { served: false, late: false };
+  await withTopNRows(
+    cap,
+    shape.width,
+    shape.count,
+    shape.inRange,
+    async (core, input) => {
+      const direction = shape.descending ? "DESC" : "ASC";
+      const sub = `(SELECT * FROM t ORDER BY f ${direction},id LIMIT ${String(shape.limit)}) s`;
+      const top = expectedTopN(input, shape.descending, shape.limit);
+      const byId = [...top].sort((a, b) => Number(a.id) - Number(b.id));
+      const repeated = byId.map((row) => ({ x: row.id, p: row.c0, q: row.c0 }));
+      const sql = {
+        "outer sort": `SELECT * FROM ${sub} ORDER BY c0,id`,
+        "join repeat": `SELECT s.id AS x,s.c0 AS p,s.c0 AS q FROM ${sub} JOIN t w ON s.id=w.id ORDER BY 1`,
+        // A modification runs in its writer turn; its spool's row step sits beside the window.
+        "insert outer sort": `INSERT INTO u SELECT * FROM ${sub} ORDER BY c0,id`,
+        "insert join repeat": `INSERT INTO v SELECT s.id,s.c0,s.c0 FROM ${sub} JOIN t w ON s.id=w.id ORDER BY 1`,
+      }[consumer];
+      try {
+        const peak = await credit(async () => {
+          if (consumer === "outer sort")
+            expect(await query(core, sql)).toEqual(
+              [...top].sort(
+                (a, b) =>
+                  (String(a.c0) < String(b.c0) ? -1 : String(a.c0) > String(b.c0) ? 1 : 0) ||
+                  Number(a.id) - Number(b.id),
+              ),
+            );
+          else if (consumer === "join repeat") expect(await query(core, sql)).toEqual(repeated);
+          else await core.execute(sql);
+        });
+        outcome.served = true;
+        outcome.late = ranLate(core, sql, peak.labels);
+      } catch (error) {
+        if (!(error instanceof MemoryAdmissionError)) throw error;
+        return;
+      }
+      if (consumer === "insert outer sort")
+        expect(await query(core, "SELECT id,c0,h FROM u ORDER BY id")).toEqual(
+          byId.map(({ id, c0, h }) => ({ id, c0, h })),
+        );
+      if (consumer === "insert join repeat")
+        expect(await query(core, "SELECT x,p,q FROM v ORDER BY x")).toEqual(repeated);
+    },
+    { generated: true, targets: consumer.startsWith("insert"), ordinary },
+  );
+  return outcome;
+}
+
+it("keeps the late recipe over an outer sort only where admission can grant it", async () => {
+  // Late fetch needs about 82.0 MB here. At 80 MiB that is under the nominal cap but above what
+  // admission can grant once the owner's lifetime holdings are counted, so the ordinary recipe
+  // (about 69.8 MB) serves it. At 88 MiB admission can grant about 89.2 MB with the progress
+  // class (77.6 MB without it), so the late recipe runs.
+  const shape = { width: 180, count: 136, limit: 7, inRange: true, descending: true };
+  for (const [mib, late] of [
+    [72, false],
+    [80, false],
+    [88, true],
+    [96, true],
+  ] as const)
+    expect(await consumerAtCap(mib * MiB, shape, "outer sort"), `${String(mib)} MiB`).toEqual({
+      served: true,
+      late,
+    });
+});
+
+it("serves an INSERT … SELECT over late Top-N where its ordinary recipe is served", async () => {
+  // The spool's row step (about 8.9 MB here) is admitted beside the result window. Counting the
+  // larger of the two instead left the late recipe 2.9 MB short of its reservation at 105–107 MiB.
+  const shape = { width: 180, count: 136, limit: 7, inRange: true, descending: true };
+  expect(await consumerAtCap(106 * MiB, shape, "insert outer sort", true)).toEqual({
+    served: true,
+    late: false,
+  });
+  expect((await consumerAtCap(106 * MiB, shape, "insert outer sort")).served).toBe(true);
+});
+
+it.each(seedsFor("next-executor-late-sort-cap-monotone", [0xd10b, 0xd10c]))(
+  "serves a consumer over late Top-N wherever its ordinary recipe is served (seed %i)",
+  async (seed) => {
+    const reach = createReach("late sort cap ladder", LATE_SORT_CAP_REACH);
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 175, max: 185 }),
+        fc.integer({ min: 128, max: 144 }),
+        fc.integer({ min: 4, max: 12 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.constantFrom<Consumer>(
+          "outer sort",
+          "join repeat",
+          "insert outer sort",
+          "insert join repeat",
+        ),
+        fc.integer({ min: 0, max: 7 }),
+        async (width, count, limit, inRange, descending, consumer, offset) => {
+          reach.beginHistory();
+          const shape = { width, count, limit, inRange, descending };
+          // Each cap starts from a fresh database: the same memory state at every cap and for
+          // both recipes. Late sort is optional (memory/README.md, optional working sets): the
+          // statement must be served wherever the ordinary recipe is.
+          const caps = Array.from({ length: 9 }, (_, k) => 64 + offset + 8 * k);
+          const served: number[] = [];
+          for (const mib of caps) {
+            const run = await consumerAtCap(mib * MiB, shape, consumer);
+            if (run.served) {
+              served.push(mib);
+              reach.reach(run.late ? "late recipe" : "generic recipe");
+            } else
+              expect(
+                (await consumerAtCap(mib * MiB, shape, consumer, true)).served,
+                `${String(mib)} MiB: refused where the ordinary recipe is served`,
+              ).toBe(false);
+          }
+          const largest = caps.at(-1) ?? 0;
+          expect(served.at(-1), "served at the largest cap").toBe(largest);
+          const first = served[0] ?? largest;
+          expect(served, "served at every cap above the first that serves").toEqual(
+            caps.filter((mib) => mib >= first),
+          );
+          reach.reach(inRange ? "in range" : "out of range");
+          reach.reach(descending ? "descending" : "ascending");
+          reach.reach(consumer);
+          reach.reach(first > 64 + offset ? "refused below" : "served at every cap");
+        },
+      ),
+      { seed, numRuns: 8, includeErrorInReport: true },
+    );
+    reach.assertReached();
+  },
+  300000,
+);
 
 it.each(seedsFor("next-executor-late-sort-small-cap", [0xd105, 0xd106]))(
   "keeps the generic sort when helper minimums exceed the cap (seed %i)",
