@@ -231,6 +231,18 @@ function lex(sql: string): Token[] | null {
 }
 
 /**
+ * Kinds of recently classified texts. An application repeats a few statement texts (a bulk
+ * load sends one INSERT text thousands of times), and lexing a long text is linear, so each
+ * repeat is a lookup instead. The kind is a function of the text alone. Bounded by entries and
+ * by the code units of the texts it holds; a text longer than `KIND_CACHE_TEXT` is not kept.
+ */
+const kinds = new Map<string, StatementKind>();
+let kindChars = 0;
+const KIND_CACHE_ENTRIES = 64;
+const KIND_CACHE_CHARS = 1 << 20;
+const KIND_CACHE_TEXT = 1 << 18;
+
+/**
  * What SQL `text` does to its session's transaction, classified as the front end routes it
  * (engine/query.ts `compileStatement`, `parseTransactionStatement`): BEGIN, START [TRANSACTION]
  * → `begin`; COMMIT, END → `commit`; ROLLBACK, ABORT → `rollback`; ROLLBACK [WORK |
@@ -240,6 +252,27 @@ function lex(sql: string): Token[] | null {
  * end itself. Prepared statements take their kind from the owner instead (`Prepared`).
  */
 export function classifyStatementText(text: string): StatementKind {
+  const cached = kinds.get(text);
+  if (cached !== undefined) {
+    // Most recently used last, so eviction drops the stalest text.
+    kinds.delete(text);
+    kinds.set(text, cached);
+    return cached;
+  }
+  const kind = classify(text);
+  if (text.length <= KIND_CACHE_TEXT) {
+    kinds.set(text, kind);
+    kindChars += text.length;
+    for (const [old] of kinds) {
+      if (kinds.size <= KIND_CACHE_ENTRIES && kindChars <= KIND_CACHE_CHARS) break;
+      kinds.delete(old);
+      kindChars -= old.length;
+    }
+  }
+  return kind;
+}
+
+function classify(text: string): StatementKind {
   const normalized = text.trim().replace(/;$/u, "").trim();
   const tokens = lex(normalized);
   if (tokens === null) return "unknown";

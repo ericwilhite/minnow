@@ -9,7 +9,13 @@ import { int64At } from "../vector/int64.js";
 import { int128At } from "../vector/int128.js";
 import { decodeUtf8 } from "../vector/varlen.js";
 import { ParameterBindError, UnsupportedPlanError } from "./errors.js";
-import { bindParameter as bindChargedParameter, checkParameterType } from "./parameters.js";
+import type { PhysicalPlan } from "../ir/ir.js";
+import type { FlatVector } from "../vector/vector.js";
+import {
+  bindParameter as bindChargedParameter,
+  bindParameters,
+  checkParameterType,
+} from "./parameters.js";
 
 import { Governor, type Grant } from "../memory/governor.js";
 import type { ParameterValue } from "./executor.js";
@@ -435,3 +441,140 @@ it("refuses unavailable parameter families during preparation", () => {
   );
   expect(() => checkParameterType({ kind: "text", maxLength: 3 })).toThrow(UnsupportedPlanError);
 });
+
+/**
+ * A statement's NUMERIC slots bind as columns (one cast per declared type, `bindParameters`).
+ * Law: every slot's vector, and the refusal (its slot, code and message), are what binding each
+ * slot alone in slot order gives (`bindParameter`, the per-value path).
+ */
+const DECIMAL_TYPES: readonly PhysicalType[] = [
+  { kind: "decimal", precision: null, scale: null },
+  { kind: "decimal", precision: 12, scale: 2 },
+  { kind: "decimal", precision: 5, scale: -2 },
+  { kind: "decimal", precision: 3, scale: 1 },
+];
+const columnSlot = fc.oneof(
+  {
+    weight: 8,
+    arbitrary: fc.record({
+      type: fc.constantFrom(...DECIMAL_TYPES),
+      value: fc.oneof(
+        {
+          weight: 6,
+          arbitrary: fc
+            .tuple(
+              fc.bigInt({ min: -(10n ** 20n), max: 10n ** 20n }),
+              fc.integer({ min: 0, max: 6 }),
+              fc.boolean(),
+            )
+            .map(([c, scale, notation]): ParameterValue => {
+              const sign = c < 0n ? "-" : "";
+              const digits = (c < 0n ? -c : c).toString().padStart(scale + 1, "0");
+              return notation
+                ? `${String(c)}e-${String(scale)}`
+                : `${sign}${scale === 0 ? digits : `${digits.slice(0, -scale)}.${digits.slice(-scale)}`}`;
+            }),
+        },
+        fc.constantFrom<ParameterValue>(
+          "NaN",
+          "Infinity",
+          "-Infinity",
+          " 12.5 ",
+          "abc",
+          "1e131072",
+        ),
+        fc.double().map((n): ParameterValue => n),
+        fc.integer().map((n): ParameterValue => n),
+        fc.bigInt({ min: -(1n << 70n), max: 1n << 70n }).map((n): ParameterValue => n),
+        fc.constantFrom<ParameterValue>(null, true),
+      ),
+    }),
+  },
+  fc.record({
+    type: fc.constant<PhysicalType>({ kind: "int32", bits: 32 }),
+    value: fc.constantFrom<ParameterValue>(7, null, "x"),
+  }),
+  fc.record({
+    type: fc.constant<PhysicalType>({ kind: "text" }),
+    value: fc.constantFrom<ParameterValue>("t", null, 3),
+  }),
+);
+
+for (const seed of seedsFor("next-exec-bind-decimal-columns", [0xc01, 0xc02]))
+  it(`binds NUMERIC slots by column exactly as one slot at a time (${String(seed)})`, async () => {
+    const reach = createReach(`bind decimal columns ${String(seed)}`, [
+      "accepted",
+      "refused in a column",
+      "refused before a column refusal",
+      "special",
+      "wide",
+      "null in a column",
+    ] as const);
+    await fc.assert(
+      fc.asyncProperty(fc.array(columnSlot, { minLength: 2, maxLength: 40 }), async (slots) => {
+        reach.beginHistory();
+        const types = slots.map((slot) => slot.type);
+        const values = slots.map((slot) => slot.value);
+        let expected: FlatVector[] | ParameterBindError;
+        try {
+          expected = slots.map((slot, index) => bindParameter(slot.type, slot.value, index));
+        } catch (error) {
+          if (!(error instanceof ParameterBindError)) throw error;
+          expected = error;
+        }
+        const plan: PhysicalPlan = {
+          root: { id: 1, op: "values", rows: [], output: [] },
+          columns: [],
+          parameters: types,
+          placeholderCount: types.length,
+          clockSlot: null,
+          initPlans: [],
+          catalogVersion: 0,
+          volatile: false,
+        };
+        const grant = new Governor(64 << 20).tryAdmit({
+          label: "test/columns",
+          minimumBytes: 0,
+          spillable: true,
+        });
+        if (grant === null) throw new Error("parameter admission failed");
+        cellGrants.push(grant);
+        let actual: unknown[] | ParameterBindError;
+        try {
+          actual = [...(await bindParameters(plan, values, grant)).slots];
+        } catch (error) {
+          if (!(error instanceof ParameterBindError)) throw error;
+          actual = error;
+        }
+        if (expected instanceof ParameterBindError) {
+          expect(actual).toBeInstanceOf(ParameterBindError);
+          const refused = actual as ParameterBindError;
+          expect([refused.slot, refused.sqlState, refused.message]).toEqual([
+            expected.slot,
+            expected.sqlState,
+            expected.message,
+          ]);
+          const slot = expected.slot ?? -1;
+          const decimal = (index: number) => types[index]?.kind === "decimal";
+          if (decimal(slot)) reach.reach("refused in a column");
+          else if (slots.some((_, index) => index > slot && decimal(index)))
+            reach.reach("refused before a column refusal");
+          return;
+        }
+        expect(actual).toEqual(expected);
+        reach.reach("accepted");
+        for (const [index, vector] of expected.entries()) {
+          if (types[index]?.kind !== "decimal") continue;
+          const data = vector.data;
+          if (data.layout !== "decimal") {
+            if (values[index] !== null) throw new Error("decimal expected");
+            reach.reach("null in a column");
+          } else if (values[index] === null) reach.reach("null in a column");
+          else if (data.specials !== null) reach.reach("special");
+          else if (data.coefficients.repr === "wide") reach.reach("wide");
+        }
+      }),
+      { seed, numRuns: 300 },
+    );
+    reach.assertReached();
+  });

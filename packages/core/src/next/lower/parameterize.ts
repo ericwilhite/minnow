@@ -279,6 +279,46 @@ function scan(text: string): Token[] | null {
  * when nothing is liftable.
  */
 export function parameterize(text: string): ParameterizedText | null {
+  // Only a literal after an `=` operator is lifted, so text without `=` lifts nothing (a
+  // multi-row INSERT … VALUES of placeholders, the SQL load route's statement).
+  if (!text.includes("=")) return null;
+  const cached = recent.get(text);
+  if (cached !== undefined) {
+    // Most recently used last, so eviction drops the stalest text.
+    recent.delete(text);
+    recent.set(text, cached);
+    return cached.result;
+  }
+  const result = rewrite(text);
+  const chars = text.length + (result === null ? 0 : result.key.length + result.text.length);
+  if (chars <= RECENT_TEXT_CHARS) {
+    recent.set(text, { result, chars });
+    recentChars += chars;
+    for (const [old, entry] of recent) {
+      if (recent.size <= RECENT_ENTRIES && recentChars <= RECENT_CHARS) break;
+      recent.delete(old);
+      recentChars -= entry.chars;
+    }
+  }
+  return result;
+}
+
+/**
+ * Results for recently parameterized texts: an application repeats a few statement texts, and
+ * each repeat would scan the whole text again. The result is a function of the text alone and
+ * is frozen, so callers share it. Small bounds, by entries and by the code units of the texts,
+ * keys and rewritten texts held, since this memory is outside the governed plan cache.
+ */
+const recent = new Map<
+  string,
+  { readonly result: ParameterizedText | null; readonly chars: number }
+>();
+let recentChars = 0;
+const RECENT_ENTRIES = 32;
+const RECENT_CHARS = 1 << 18;
+const RECENT_TEXT_CHARS = 1 << 16;
+
+function rewrite(text: string): ParameterizedText | null {
   // Text holding NUL is the tokenizer's to refuse (0A000), never a lifted literal's to bind.
   if (text.includes(NUL)) return null;
   const tokens = scan(text);
@@ -378,14 +418,14 @@ export function parameterize(text: string): ParameterizedText | null {
     cursor = literal.end;
   }
   rewritten += text.slice(cursor);
-  return {
+  return Object.freeze({
     key: `${rewritten}\u0000${classes}`,
     text: rewritten,
     placeholders,
-    values: lifted.map((literal) => literal.value),
-    types: lifted.map((literal) => literal.type),
-    literals: lifted.map((literal) => literal.spelling),
-  };
+    values: Object.freeze(lifted.map((literal) => literal.value)),
+    types: Object.freeze(lifted.map((literal) => literal.type)),
+    literals: Object.freeze(lifted.map((literal) => literal.spelling)),
+  });
 }
 
 /**

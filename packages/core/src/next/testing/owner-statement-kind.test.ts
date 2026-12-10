@@ -161,6 +161,8 @@ describe("classifyStatementText against the front end", () => {
       fc.property(text, ({ text: sql, multi }) => {
         reach.beginHistory();
         const kind = classifyStatementText(sql);
+        // A repeat is answered from the cache of recent texts: the same kind.
+        expect(classifyStatementText(sql), sql).toBe(kind);
         if (multi) {
           reach.reach("multi-statement");
           expect(kind, sql).toBe("unknown");
@@ -204,5 +206,50 @@ describe("classifyStatementText against the front end", () => {
       ["/* unterminated BEGIN", "unknown"],
     ];
     for (const [sql, kind] of cases) expect(classifyStatementText(sql), sql).toBe(kind);
+  });
+
+  // The kind of a repeated text comes from a cache of recent texts (sequence.ts). Pairs that
+  // differ only where a quote, dollar quote or comment decides whether a `;` or keyword counts,
+  // classified cold, again, in the other order, and after enough other texts to evict them.
+  it("gives a repeated text its own kind, near texts that differ only by quoting", () => {
+    const long = `SELECT ${"x, ".repeat(400)}`;
+    const cases: ReadonlyArray<readonly [string, StatementKind]> = [
+      ["SELECT $a$;$a$", "other"],
+      ["SELECT $a$;$b$", "unknown"],
+      ["SELECT $a$ $b$; $a$", "other"],
+      ["SELECT $$;$$", "other"],
+      ["SELECT $$;$", "unknown"],
+      ["SELECT $1", "other"],
+      ["SELECT $1; BEGIN", "unknown"],
+      ["SELECT 'it''s; fine'", "other"],
+      ["SELECT 'it'; s'", "unknown"],
+      ["SELECT E'a\\'; BEGIN'", "other"],
+      ["SELECT 'a\\'; BEGIN'", "unknown"],
+      ['"BEGIN"', "begin"],
+      ['"BEGIN"""', "other"],
+      ['"COMMIT', "unknown"],
+      ["BEGIN;", "begin"],
+      ["BEGIN;;", "unknown"],
+      ["COMMIT -- ; BEGIN", "commit"],
+      ["COMMIT /* ; */", "commit"],
+      ["COMMIT /* ; ", "unknown"],
+      [`${long}'x; y'`, "other"],
+      [`${long}'x'; y'`, "unknown"],
+      [`${long}$q$;$q$`, "other"],
+      [`${long}$q$;$Q$`, "unknown"],
+    ];
+    const check = (order: typeof cases) => {
+      for (const [sql, kind] of order) expect(classifyStatementText(sql), sql).toBe(kind);
+    };
+    check(cases);
+    check(cases);
+    check([...cases].reverse());
+    for (let i = 0; i < 500; i++) classifyStatementText(`SELECT ${String(i)}; COMMIT`);
+    check([...cases].reverse());
+    // Longer than the cache keeps: still classified.
+    const huge = `SELECT '${"y".repeat(300_000)}'`;
+    expect(classifyStatementText(huge)).toBe("other");
+    expect(classifyStatementText(`${huge}; BEGIN`)).toBe("unknown");
+    expect(classifyStatementText(huge)).toBe("other");
   });
 });
