@@ -55,8 +55,8 @@ export class ParameterBindError extends ExecutionError {
     message: string,
     /** The 0-based placeholder index ($1 is 0), or null for a count mismatch. */
     readonly slot: number | null,
-    /** Integer bound overflow uses PostgreSQL's range SQLSTATE; a zero byte its encoding one. */
-    state: "22023" | "22003" | "22P02" | "22021" = "22023",
+    /** Use the PostgreSQL data exception when binding can identify one. */
+    state: "22023" | "22003" | "22007" | "22P02" | "22021" = "22023",
   ) {
     super(message, "MINNOW_PARAMETER_BIND", slot === null ? "08P01" : state);
     this.name = "ParameterBindError";
