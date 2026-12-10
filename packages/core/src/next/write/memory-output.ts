@@ -191,6 +191,308 @@ export function memoryRowLayout(source: FlatVector, row: number): MemoryOutputLa
   };
 }
 
+function setInt128Safe(limbs: Uint32Array, index: number, value: number): void {
+  const hi = Math.floor(value / 4_294_967_296);
+  const lo = (value - hi * 4_294_967_296) >>> 0;
+  const sign = hi < 0 ? 0xffff_ffff : 0;
+  const base = index * 4;
+  limbs[base] = lo;
+  limbs[base + 1] = hi >>> 0;
+  limbs[base + 2] = sign;
+  limbs[base + 3] = sign;
+}
+
+function setValidRange(validity: Uint32Array, start: number, count: number): void {
+  const end = start + count;
+  const firstWord = start >>> 5;
+  const lastWord = (end - 1) >>> 5;
+  const firstBit = start & 31;
+  const lastBits = end & 31;
+  const endMask = lastBits === 0 ? 0xffff_ffff : (1 << lastBits) - 1;
+  if (firstWord === lastWord) {
+    const startMask = 0xffff_ffff << firstBit;
+    validity[firstWord] = ((validity[firstWord] ?? 0) | (startMask & endMask)) >>> 0;
+    return;
+  }
+  validity[firstWord] = ((validity[firstWord] ?? 0) | (0xffff_ffff << firstBit)) >>> 0;
+  for (let w = firstWord + 1; w < lastWord; w++) validity[w] = 0xffff_ffff;
+  validity[lastWord] = ((validity[lastWord] ?? 0) | endMask) >>> 0;
+}
+
+function copyValidRange(
+  src: Uint32Array,
+  srcStart: number,
+  dst: Uint32Array,
+  dstStart: number,
+  count: number,
+): void {
+  if ((srcStart & 31) === 0 && (dstStart & 31) === 0) {
+    const fullWords = count >>> 5;
+    const sw = srcStart >>> 5;
+    const dw = dstStart >>> 5;
+    for (let w = 0; w < fullWords; w++) dst[dw + w] = src[sw + w] ?? 0;
+    const rem = count & 31;
+    if (rem > 0) {
+      const mask = (1 << rem) - 1;
+      dst[dw + fullWords] =
+        (((dst[dw + fullWords] ?? 0) & ~mask) | ((src[sw + fullWords] ?? 0) & mask)) >>> 0;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const sIdx = srcStart + k;
+    const dIdx = dstStart + k;
+    const valid = (((src[sIdx >>> 5] ?? 0) >>> (sIdx & 31)) & 1) !== 0;
+    const word = dIdx >>> 5;
+    const mask = 1 << (dIdx & 31);
+    dst[word] = valid ? (dst[word] ?? 0) | mask : (dst[word] ?? 0) & ~mask;
+  }
+}
+
+/**
+ * Copies a contiguous resident run `[srcStart, srcStart + count)` into `[dstStart, dstStart + count)`
+ * using bulk typed-array operations when the target layout, capacity, and varlen byte budget accept
+ * the entire run. Returns the updated varlen byte total, or `-1` without mutating `target`/`codes`
+ * when any row requires the row-by-row acceptance/fallback path.
+ */
+export function copyMemoryRun(
+  source: FlatVector,
+  srcStart: number,
+  target: FlatVector,
+  codes: Int32Array,
+  dstStart: number,
+  count: number,
+  currentBytes: number,
+  maxBytes: number,
+): number {
+  if (count <= 0) return currentBytes;
+  const s = source.data;
+  const t = target.data;
+  if (s.layout !== t.layout || codes.length < dstStart + count) return -1;
+  const dstEnd = dstStart + count;
+  const srcEnd = srcStart + count;
+  if (target.validity === null) {
+    if (source.validity !== null) return -1;
+  } else if (target.validity.length * 32 < dstEnd) {
+    return -1;
+  }
+  let nextBytes = currentBytes;
+  switch (s.layout) {
+    case "bool":
+    case "i32": {
+      if (t.layout !== s.layout || t.values.length < dstEnd || s.values.length < srcEnd) return -1;
+      t.values.set(s.values.subarray(srcStart, srcEnd), dstStart);
+      break;
+    }
+    case "f32":
+    case "f64": {
+      if (t.layout !== s.layout || t.values.length < dstEnd || s.values.length < srcEnd) return -1;
+      const width = s.values.BYTES_PER_ELEMENT;
+      new Uint8Array(t.values.buffer, t.values.byteOffset + dstStart * width, count * width).set(
+        new Uint8Array(s.values.buffer, s.values.byteOffset + srcStart * width, count * width),
+      );
+      break;
+    }
+    case "fixed16": {
+      if (t.layout !== "fixed16" || t.bytes.length < dstEnd * 16 || s.bytes.length < srcEnd * 16)
+        return -1;
+      t.bytes.set(s.bytes.subarray(srcStart * 16, srcEnd * 16), dstStart * 16);
+      break;
+    }
+    case "int64": {
+      if (
+        t.layout !== "int64" ||
+        t.values.values.length < dstEnd ||
+        s.values.values.length < srcEnd
+      )
+        return -1;
+      if (s.values.repr === "safe" && t.values.repr === "safe") {
+        t.values.values.set(s.values.values.subarray(srcStart, srcEnd), dstStart);
+      } else if (s.values.repr === "int64" && t.values.repr === "int64") {
+        t.values.values.set(s.values.values.subarray(srcStart, srcEnd), dstStart);
+      } else if (s.values.repr === "safe" && t.values.repr === "int64") {
+        const sv = s.values.values;
+        const tv = t.values.values;
+        const sValid = source.validity;
+        if (sValid === null) {
+          for (let k = 0; k < count; k++) tv[dstStart + k] = BigInt(sv[srcStart + k] ?? 0);
+        } else {
+          for (let k = 0; k < count; k++) {
+            const idx = srcStart + k;
+            if ((((sValid[idx >>> 5] ?? 0) >>> (idx & 31)) & 1) !== 0) {
+              tv[dstStart + k] = BigInt(sv[idx] ?? 0);
+            }
+          }
+        }
+      } else {
+        return -1;
+      }
+      break;
+    }
+    case "interval": {
+      if (
+        t.layout !== "interval" ||
+        t.months.length < dstEnd ||
+        t.days.length < dstEnd ||
+        t.micros.values.length < dstEnd ||
+        s.months.length < srcEnd ||
+        s.days.length < srcEnd ||
+        s.micros.values.length < srcEnd
+      )
+        return -1;
+      if (s.micros.repr === "safe" && t.micros.repr === "safe") {
+        t.months.set(s.months.subarray(srcStart, srcEnd), dstStart);
+        t.days.set(s.days.subarray(srcStart, srcEnd), dstStart);
+        t.micros.values.set(s.micros.values.subarray(srcStart, srcEnd), dstStart);
+      } else if (s.micros.repr === "int64" && t.micros.repr === "int64") {
+        t.months.set(s.months.subarray(srcStart, srcEnd), dstStart);
+        t.days.set(s.days.subarray(srcStart, srcEnd), dstStart);
+        t.micros.values.set(s.micros.values.subarray(srcStart, srcEnd), dstStart);
+      } else if (s.micros.repr === "safe" && t.micros.repr === "int64") {
+        t.months.set(s.months.subarray(srcStart, srcEnd), dstStart);
+        t.days.set(s.days.subarray(srcStart, srcEnd), dstStart);
+        const sv = s.micros.values;
+        const tv = t.micros.values;
+        const sValid = source.validity;
+        if (sValid === null) {
+          for (let k = 0; k < count; k++) tv[dstStart + k] = BigInt(sv[srcStart + k] ?? 0);
+        } else {
+          for (let k = 0; k < count; k++) {
+            const idx = srcStart + k;
+            if ((((sValid[idx >>> 5] ?? 0) >>> (idx & 31)) & 1) !== 0) {
+              tv[dstStart + k] = BigInt(sv[idx] ?? 0);
+            }
+          }
+        }
+      } else {
+        return -1;
+      }
+      break;
+    }
+    case "decimal": {
+      if (t.layout !== "decimal") return -1;
+      if (t.scale === null) {
+        if (t.scales === null || t.scales.length < dstEnd) return -1;
+      } else if (s.scale !== t.scale) {
+        return -1;
+      }
+      if (t.specials === null) {
+        if (s.specials !== null) return -1;
+      } else if (t.specials.length < dstEnd) {
+        return -1;
+      }
+      const sc = s.coefficients;
+      const tc = t.coefficients;
+      const sValid = source.validity;
+      if (sc.repr === "int128" && tc.repr === "int128") {
+        if (tc.limbs.length < dstEnd * 4 || sc.limbs.length < srcEnd * 4) return -1;
+        tc.limbs.set(sc.limbs.subarray(srcStart * 4, srcEnd * 4), dstStart * 4);
+      } else if (sc.repr === "safe" && tc.repr === "int128") {
+        if (tc.limbs.length < dstEnd * 4 || sc.values.length < srcEnd) return -1;
+        const sv = sc.values;
+        const limbs = tc.limbs;
+        if (sValid === null) {
+          for (let k = 0; k < count; k++) setInt128Safe(limbs, dstStart + k, sv[srcStart + k] ?? 0);
+        } else {
+          for (let k = 0; k < count; k++) {
+            const idx = srcStart + k;
+            if ((((sValid[idx >>> 5] ?? 0) >>> (idx & 31)) & 1) !== 0) {
+              setInt128Safe(limbs, dstStart + k, sv[idx] ?? 0);
+            }
+          }
+        }
+      } else if (sc.repr === "int64" && tc.repr === "int128") {
+        if (tc.limbs.length < dstEnd * 4 || sc.values.length < srcEnd) return -1;
+        const sv = sc.values;
+        const limbs = tc.limbs;
+        if (sValid === null) {
+          for (let k = 0; k < count; k++) setInt128(limbs, dstStart + k, sv[srcStart + k] ?? 0n);
+        } else {
+          for (let k = 0; k < count; k++) {
+            const idx = srcStart + k;
+            if ((((sValid[idx >>> 5] ?? 0) >>> (idx & 31)) & 1) !== 0) {
+              setInt128(limbs, dstStart + k, sv[idx] ?? 0n);
+            }
+          }
+        }
+      } else if (sc.repr === "safe" && tc.repr === "safe") {
+        if (tc.values.length < dstEnd || sc.values.length < srcEnd) return -1;
+        tc.values.set(sc.values.subarray(srcStart, srcEnd), dstStart);
+      } else if (sc.repr === "int64" && tc.repr === "int64") {
+        if (tc.values.length < dstEnd || sc.values.length < srcEnd) return -1;
+        tc.values.set(sc.values.subarray(srcStart, srcEnd), dstStart);
+      } else {
+        return -1;
+      }
+      if (t.scales !== null) {
+        if (s.scale !== null) t.scales.fill(s.scale, dstStart, dstEnd);
+        else if (s.scales !== null) t.scales.set(s.scales.subarray(srcStart, srcEnd), dstStart);
+        else t.scales.fill(0, dstStart, dstEnd);
+      }
+      if (t.specials !== null) {
+        if (s.specials === null) t.specials.fill(0, dstStart, dstEnd);
+        else t.specials.set(s.specials.subarray(srcStart, srcEnd), dstStart);
+      }
+      break;
+    }
+    case "varlen": {
+      if (t.layout !== "varlen" || t.offsets.length <= dstEnd || s.offsets.length <= srcEnd)
+        return -1;
+      const sOff = s.offsets;
+      const tOff = t.offsets;
+      const sBase = sOff[srcStart] ?? 0;
+      const sEndByte = sOff[srcEnd] ?? sBase;
+      const maxSpan = sEndByte - sBase;
+      const tBase = dstStart === 0 ? 0 : (tOff[dstStart] ?? 0);
+      if (
+        maxSpan < 0 ||
+        currentBytes + maxSpan > t.bytes.length ||
+        tBase + maxSpan > t.bytes.length
+      )
+        return -1;
+      // Only break out for the cooperative byte-run bound when a multi-row run crosses it;
+      // a single oversized row or a prefix crossing `maxBytes` falls back to row-by-row.
+      if (currentBytes + maxSpan > maxBytes) return -1;
+      if (dstStart === 0) tOff[0] = 0;
+      if (source.validity === null) {
+        if (maxSpan > 0) t.bytes.set(s.bytes.subarray(sBase, sEndByte), tBase);
+        const delta = tBase - sBase;
+        for (let k = 1; k <= count; k++) tOff[dstStart + k] = (sOff[srcStart + k] ?? 0) + delta;
+        nextBytes = currentBytes + maxSpan;
+      } else {
+        const sValid = source.validity;
+        const sBytes = s.bytes;
+        const tBytes = t.bytes;
+        let outPos = tBase;
+        let copiedBytes = 0;
+        for (let k = 0; k < count; k++) {
+          const idx = srcStart + k;
+          if ((((sValid[idx >>> 5] ?? 0) >>> (idx & 31)) & 1) !== 0) {
+            const a = sOff[idx] ?? 0;
+            const b = sOff[idx + 1] ?? a;
+            const len = b - a;
+            if (len > 0) {
+              tBytes.set(sBytes.subarray(a, b), outPos);
+              outPos += len;
+              copiedBytes += len;
+            }
+          }
+          tOff[dstStart + k + 1] = outPos;
+        }
+        nextBytes = currentBytes + copiedBytes;
+      }
+      break;
+    }
+  }
+  if (target.validity !== null) {
+    if (source.validity === null) setValidRange(target.validity, dstStart, count);
+    else copyValidRange(source.validity, srcStart, target.validity, dstStart, count);
+  }
+  for (let k = dstStart; k < dstEnd; k++) codes[k] = k;
+  target.length = dstEnd;
+  return nextBytes;
+}
+
 /** Copies only a row that acceptsMemoryRow already admitted. All storage belongs to the caller. */
 export function copyMemoryRow(
   source: FlatVector,

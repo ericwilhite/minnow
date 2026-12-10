@@ -65,6 +65,7 @@ import {
   largeLength,
   largePointer,
   materializeScaledFloat,
+  maxVarlenRowBytesOf,
   parseDictionary,
   parsePage,
   scaledFloatLaneBytes,
@@ -2079,6 +2080,16 @@ export class ChunkReader {
     memo.bytesTo = to;
     memo.bytes = total;
     return total;
+  }
+
+  /** Largest single-row varlen byte length over `[from, to)` of already-loaded `page`. */
+  maxVarlenRowBytes(page: number, from: number, to: number): number {
+    const entry = this.directory.pages[page];
+    if (entry === undefined) return 0;
+    const start = Math.max(from, entry.firstRow) - entry.firstRow;
+    const stop = Math.min(to, entry.firstRow + entry.rowCount) - entry.firstRow;
+    if (start >= stop) return 0;
+    return maxVarlenRowBytesOf(this.#view(page), this.#dictionary, start, stop);
   }
 
   /** Bytes a varlen target needs for the selected rows (pages must be loaded). */

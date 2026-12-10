@@ -192,6 +192,8 @@ export interface TableScanOptions {
   /** Non-retaining sources borrow hits without admitting directory misses, even
    * when coalesced windows are disabled or refused. */
   readonly directoryOnce?: boolean;
+  /** Open stored chunk readers with `once: true` (one-pass payload reads without cache admission). */
+  readonly pageOnce?: boolean;
   /** Fresh detachable outputs for terminal unfiltered groups without locators/deletions/missing columns.
    * true flattens dictionaries to UTF-8; "dictionary" preserves codes and retains dictionary charges.
    * At most four batches / four target MiB (plus one oversized row) may be retained.
@@ -302,7 +304,12 @@ interface OpenGroup {
   readonly segment: GroupSegment;
   readonly columns: readonly GroupColumn[];
   readonly pushed: readonly PushedColumn[];
+  /** Pushed conjunct indices deferred to the budgeted decode path (out-of-line ordering). */
+  readonly deferred: readonly number[];
   readonly deletions: DeletionVector | null;
+  /** Exact sorted physical positions for a private late-fetch view (`Picks`). */
+  readonly pickedRows: Uint16Array | null;
+  pickedAt: number;
   /** Next range start. */
   from: number;
   /** Positions (in the scan's `#pending`) still to emit from the current range. */
@@ -385,6 +392,13 @@ class ScanMemory implements TargetMemory, ByteBudget {
     if (this.reserve > 0) this.budget.free(this.reserve);
     this.reserve = 0;
   }
+}
+
+function hasLargeRegion(pages: ChunkPages): boolean {
+  if (pages.pageEntry === undefined) return false;
+  const [first, stop] = pages.pagesInRange(0, pages.rowCount);
+  for (let p = first; p < stop; p++) if (pages.pageEntry(p).largeRegion !== undefined) return true;
+  return false;
 }
 
 /** The scan's fixed scratch: position lists, selections and (with `emitLocator`) locators. */
@@ -487,7 +501,7 @@ export class TableScan implements BatchSource {
     const split =
       options.pushdown === false
         ? { pushed: [], residual: options.filter }
-        : splitFilter(options.filter, this.#types);
+        : splitFilter(options.filter, this.#types, options.context.params.slots);
     this.#pushed = split.pushed;
     this.#fallbacks = split.pushed.map(
       (pushed) => new CompiledFallback(pushed, at(this.#types, pushed.column), context),
@@ -858,7 +872,9 @@ export class TableScan implements BatchSource {
               : { directories: this.#options.directories }),
             ...(windowBytes > 0 || this.#options.directoryOnce === true
               ? { once: true, ...(task ? { task } : {}) }
-              : {}),
+              : this.#options.pageOnce === true
+                ? { once: true }
+                : {}),
           }),
           (late) => {
             late.close();
@@ -869,6 +885,7 @@ export class TableScan implements BatchSource {
       }
       // Prune: a pushed conjunct the chunk's statistics rule out skips the group unread.
       const pushed: PushedColumn[] = [];
+      const deferred: number[] = [];
       for (let p = 0; p < this.#pushed.length; p++) {
         const predicate = at(this.#pushed, p);
         const column = at(columns, predicate.column);
@@ -910,17 +927,29 @@ export class TableScan implements BatchSource {
           this.#endSegment(segment);
           return null;
         }
+        if (compiled.needsLargeValues === true && hasLargeRegion(column.pages)) {
+          this.stats.decodedPredicates += 1;
+          pushed.push(ALWAYS);
+          deferred.push(p);
+          continue;
+        }
         if (compiled.encoded) this.stats.encodedPredicates += 1;
         else this.stats.decodedPredicates += 1;
         pushed.push(compiled);
       }
       // The pinned index already selected every physical row in the run.
       const deletions = run ? null : yield* this.#wait(segment.deletions());
+      const pickedCandidate =
+        deletions !== null && "pickedRows" in deletions
+          ? (deletions as { pickedRows?: unknown }).pickedRows
+          : undefined;
+      const pickedRows = pickedCandidate instanceof Uint16Array ? pickedCandidate : null;
       this.stats.groupsRead += 1;
       return {
         owned:
           this.#transferOutputs !== false &&
           deletions === null &&
+          deferred.length === 0 &&
           columns.every((c) => c.pages !== null),
         retained: 0,
         retired: false,
@@ -943,7 +972,10 @@ export class TableScan implements BatchSource {
         segment,
         columns,
         pushed,
+        deferred,
         deletions,
+        pickedRows,
+        pickedAt: 0,
         from: run?.from ?? 0,
         pendingCount: 0,
         pendingFrom: 0,
@@ -993,6 +1025,56 @@ export class TableScan implements BatchSource {
         yield* this.#pace();
         continue;
       }
+      if (group.pickedRows !== null && this.#options.filter === null) {
+        const picked = group.pickedRows;
+        if (group.pickedAt >= picked.length) return null;
+        const wanted = this.#rowsNeeded();
+        const startAt = group.pickedAt;
+        const count = Math.min(BATCH_ROWS, wanted, picked.length - startAt);
+        const from = picked[startAt] ?? 0;
+        let to = (picked[startAt + count - 1] ?? from) + 1;
+        this.#pending.set(picked.subarray(startAt, startAt + count));
+        group.pickedAt = startAt + count;
+        group.pendingCount = count;
+        group.pendingFrom = from;
+        group.pendingTo = to;
+        group.fresh = true;
+        this.#releaseBefore(group, from);
+        try {
+          const item = yield* this.#emitPositions(group, from, to);
+          if (item !== null) return item;
+        } catch (error) {
+          // Tight budget refused loading pages across multiple windows at once: release partial
+          // page loads and fall back to one BATCH_ROWS window starting at `from`.
+          if (
+            !(
+              error instanceof Error &&
+              "code" in error &&
+              (error.code === "MINNOW_PAGE_BUDGET" || error.code === "MINNOW_READ_DENIED")
+            ) ||
+            to - from <= BATCH_ROWS
+          )
+            throw error;
+          for (const column of group.columns) column.pages?.release();
+          group.releasedThrough.fill(0);
+          const limit = from + BATCH_ROWS;
+          let windowCount = 1;
+          while (windowCount < count && (picked[startAt + windowCount] ?? limit) < limit)
+            windowCount++;
+          to = (picked[startAt + windowCount - 1] ?? from) + 1;
+          this.#pending.set(picked.subarray(startAt, startAt + windowCount));
+          group.pickedAt = startAt + windowCount;
+          group.pendingCount = windowCount;
+          group.pendingFrom = from;
+          group.pendingTo = to;
+          group.fresh = true;
+          const item = yield* this.#emitPositions(group, from, to);
+          if (item !== null) return item;
+        }
+        this.#endBorrow();
+        yield* this.#pace();
+        continue;
+      }
       const end = this.#options.locatorRun?.to ?? segment.rowCount;
       if (group.from >= end) return null;
       const from = group.from;
@@ -1000,7 +1082,25 @@ export class TableScan implements BatchSource {
       // rather than repeatedly opening one-row intervals for a sparse predicate.
       const rangeRows =
         this.#options.filter === null && group.deletions === null ? this.#rowsNeeded() : BATCH_ROWS;
-      const to = Math.min(from + rangeRows, end);
+      let to = Math.min(from + rangeRows, end);
+      if (this.#options.locatorRun !== undefined && to - from > 1) {
+        // Selected-row sizing funds at most one data page per column. Stay within the single page
+        // containing `from` across every column so multi-row locator batches never load a second
+        // page per column.
+        for (const column of group.columns) {
+          const pages = column.pages;
+          if (pages === null) continue;
+          if (pages.pageEntry === undefined) {
+            to = from + 1;
+            break;
+          }
+          const [page] = pages.pagesInRange(from, from + 1);
+          const entry = pages.pageEntry(page);
+          const pageEnd = entry.firstRow + entry.rowCount;
+          if (pageEnd < to) to = pageEnd;
+        }
+        if (to <= from) to = from + 1;
+      }
       group.from = to;
       this.#releaseBefore(group, from);
       yield* this.#prefetch(group, from);
@@ -1039,6 +1139,8 @@ export class TableScan implements BatchSource {
         if (item !== null) return item;
         // Rejected by the residual: its working set ends here (no borrow will end it).
         this.#endBorrow();
+      } else {
+        for (const column of group.columns) column.pages?.releaseValues();
       }
       yield* this.#pace();
     }
@@ -1134,6 +1236,32 @@ export class TableScan implements BatchSource {
   /** Loads the pages of every output column that `spec` touches (sizing and decoding read them). */
   *#loadPages(group: OpenGroup, spec: DecodeSpec): Step<void> {
     if (group.windowRows > 0 && "from" in spec && spec.to <= group.windowEnd) return;
+    if (
+      this.#options.reads.loadTogether !== undefined &&
+      group.columns.length > 1 &&
+      !("from" in spec)
+    ) {
+      const loads: Array<{ reader: ChunkPages; pages: number[] }> = [];
+      for (const column of group.columns) {
+        const pages = column.pages;
+        if (pages === null) continue;
+        const needed = pages.pagesForRows(spec.rows, 0, spec.count);
+        const missing: number[] = [];
+        for (const p of needed) {
+          if (!pages.isLoaded(p)) missing.push(p);
+        }
+        if (missing.length > 0) {
+          this.stats.pagesRead += missing.length;
+          loads.push({ reader: pages, pages: missing });
+        }
+      }
+      if (loads.length > 0) {
+        yield* this.#wait(this.#options.reads.loadTogether(loads), () => {
+          if (group.retired && group.retained > 0) for (const load of loads) load.reader.release();
+        });
+      }
+      return;
+    }
     for (const column of group.columns) {
       const pages = column.pages;
       if (pages === null) continue;
@@ -1371,7 +1499,13 @@ export class TableScan implements BatchSource {
     denseTo?: number,
   ): boolean {
     const consumer = this.#options.pageConsumer;
-    if (!consumer || this.#residual !== null || this.#options.emitLocator || group.owned)
+    if (
+      !consumer ||
+      this.#residual !== null ||
+      group.deferred.length > 0 ||
+      this.#options.emitLocator ||
+      group.owned
+    )
       return false;
     // Optional acceleration never raises the complete minimum: refusal keeps the ordinary
     // route before any transition. This credit covers one transient borrowed metadata view.
@@ -1438,7 +1572,7 @@ export class TableScan implements BatchSource {
     const fresh = group.fresh;
     group.fresh = false;
     const wanted = this.#rowsNeeded();
-    let dense = fresh && count >= span * DENSE_SELECTION && count <= wanted;
+    let dense = fresh && span <= BATCH_ROWS && count >= span * DENSE_SELECTION && count <= wanted;
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
@@ -1458,6 +1592,13 @@ export class TableScan implements BatchSource {
       }
       group.pendingCount = 0;
       let batch: Batch = { length: span, columns, selection };
+      if (group.deferred.length > 0) {
+        const kept = this.#applyDeferred(group, columns, span, batch.selection);
+        if (kept !== null) {
+          if (kept.count === 0) return null;
+          batch = { ...batch, selection: kept.count === span ? null : kept };
+        }
+      }
       if (this.#residual !== null) {
         const rows = this.#residual.select(batch);
         this.stats.residualBatches += 1;
@@ -1467,7 +1608,8 @@ export class TableScan implements BatchSource {
       this.stats.denseBatches += 1;
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
-    let take = this.#residual === null ? Math.min(count, wanted) : count;
+    const hasFilter = this.#residual !== null || group.deferred.length > 0;
+    let take = !hasFilter ? Math.min(count, wanted) : count;
     yield* this.#loadPages(group, specForRows(positions, take));
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
     // grant (halving until it holds the prefix's working set, or one row under a loan).
@@ -1485,16 +1627,29 @@ export class TableScan implements BatchSource {
     survivors.set(positions.subarray(0, take));
     let kept = take;
     let consumed = take;
-    if (this.#residual !== null) {
-      // Residual columns first, for the candidates; the rest only for the survivors.
-      const first = all.filter((c) => this.#residualColumns.has(c));
+    if (hasFilter) {
+      // Deferred + residual columns first, for the candidates; the rest only for the survivors.
+      const first = all.filter(
+        (c) =>
+          this.#residualColumns.has(c) ||
+          group.deferred.some((p) => at(this.#pushed, p).column === c),
+      );
       const probe: Vector[] = all.map(() => this.#placeholder);
       yield* this.#decode(group, specForRows(survivors, take), first, probe);
-      const rows = this.#residual.select({ length: take, columns: probe, selection: null });
-      this.stats.residualBatches += 1;
-      kept = Math.min(rows.count, wanted);
-      if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
-      for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
+      let rows: Selection | null =
+        group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
+      if (this.#residual !== null && (rows === null || rows.count > 0)) {
+        rows = this.#residual.select({ length: take, columns: probe, selection: rows });
+        this.stats.residualBatches += 1;
+      }
+      if (rows !== null) {
+        kept = Math.min(rows.count, wanted);
+        if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
+        for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
+      } else {
+        kept = Math.min(take, wanted);
+        consumed = kept;
+      }
     }
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
@@ -1525,7 +1680,7 @@ export class TableScan implements BatchSource {
     const fresh = group.fresh;
     group.fresh = false;
     const wanted = this.#rowsNeeded();
-    let dense = fresh && count >= span * DENSE_SELECTION && count <= wanted;
+    let dense = fresh && span <= BATCH_ROWS && count >= span * DENSE_SELECTION && count <= wanted;
     if (dense) {
       // Sizing reads page headers: the range's pages first (no values yet).
       yield* this.#loadPages(group, { from, to });
@@ -1550,6 +1705,13 @@ export class TableScan implements BatchSource {
       }
       group.pendingCount = 0;
       let batch: Batch = { length: span, columns, selection };
+      if (group.deferred.length > 0) {
+        const kept = this.#applyDeferred(group, columns, span, batch.selection);
+        if (kept !== null) {
+          if (kept.count === 0) return null;
+          batch = { ...batch, selection: kept.count === span ? null : kept };
+        }
+      }
       if (this.#residual !== null) {
         const rows = this.#residual.select(batch);
         this.stats.residualBatches += 1;
@@ -1559,7 +1721,8 @@ export class TableScan implements BatchSource {
       this.stats.denseBatches += 1;
       return { batch: this.#withLocators(batch, group, (k) => from + k) };
     }
-    let take = this.#residual === null ? Math.min(count, wanted) : count;
+    const hasFilter = this.#residual !== null || group.deferred.length > 0;
+    let take = !hasFilter ? Math.min(count, wanted) : count;
     yield* this.#loadPages(group, specForRows(positions, take));
     // Gather: a prefix of the positions that fits the byte target (at least one row), then the
     // grant (halving until it holds the prefix's working set, or one row under a loan).
@@ -1577,16 +1740,29 @@ export class TableScan implements BatchSource {
     survivors.set(positions.subarray(0, take));
     let kept = take;
     let consumed = take;
-    if (this.#residual !== null) {
-      // Residual columns first, for the candidates; the rest only for the survivors.
-      const first = all.filter((c) => this.#residualColumns.has(c));
+    if (hasFilter) {
+      // Deferred + residual columns first, for the candidates; the rest only for the survivors.
+      const first = all.filter(
+        (c) =>
+          this.#residualColumns.has(c) ||
+          group.deferred.some((p) => at(this.#pushed, p).column === c),
+      );
       const probe: Vector[] = all.map(() => this.#placeholder);
       yield* this.#decode(group, specForRows(survivors, take), first, probe);
-      const rows = this.#residual.select({ length: take, columns: probe, selection: null });
-      this.stats.residualBatches += 1;
-      kept = Math.min(rows.count, wanted);
-      if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
-      for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
+      let rows: Selection | null =
+        group.deferred.length > 0 ? this.#applyDeferred(group, probe, take, null) : null;
+      if (this.#residual !== null && (rows === null || rows.count > 0)) {
+        rows = this.#residual.select({ length: take, columns: probe, selection: rows });
+        this.stats.residualBatches += 1;
+      }
+      if (rows !== null) {
+        kept = Math.min(rows.count, wanted);
+        if (rows.count > kept) consumed = (rows.rows[kept - 1] ?? 0) + 1;
+        for (let k = 0; k < kept; k++) survivors[k] = survivors[rows.rows[k] ?? 0] ?? 0;
+      } else {
+        kept = Math.min(take, wanted);
+        consumed = kept;
+      }
     }
     // Consume the taken positions; keep the rest for the next batch.
     positions.copyWithin(0, consumed, count);
@@ -1606,6 +1782,47 @@ export class TableScan implements BatchSource {
         (k) => survivors[k] ?? 0,
       ),
     };
+  }
+
+  #applyDeferred(
+    group: OpenGroup,
+    columns: readonly Vector[],
+    length: number,
+    initial: Selection | null,
+  ): Selection | null {
+    let current = initial;
+    const out = this.#selection;
+    for (const p of group.deferred) {
+      const hits = at(this.#fallbacks, p).evaluate(at(columns, at(this.#pushed, p).column), length);
+      if (current === null) {
+        if (hits.count === length) continue;
+        out.rows.set(hits.rows.subarray(0, hits.count));
+        out.count = hits.count;
+        current = out;
+      } else {
+        const a = current.rows;
+        const an = current.count;
+        const b = hits.rows;
+        const bn = hits.count;
+        let i = 0,
+          j = 0,
+          w = 0;
+        while (i < an && j < bn) {
+          const av = a[i] ?? 0;
+          const bv = b[j] ?? 0;
+          if (av === bv) {
+            out.rows[w++] = av;
+            i++;
+            j++;
+          } else if (av < bv) i++;
+          else j++;
+        }
+        out.count = w;
+        current = out;
+      }
+      if (current.count === 0) return current;
+    }
+    return current;
   }
 
   #withLocators(batch: Batch, group: OpenGroup, position: (slot: number) => number): Batch {

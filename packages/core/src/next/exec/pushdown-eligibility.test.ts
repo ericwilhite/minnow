@@ -10,6 +10,7 @@ import type { ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import { allocateFlat, type FlatVector } from "../vector/vector.js";
 import { hasResidualFilter, splitFilter } from "./pushdown.js";
+import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import {
   BOOL,
   DATE,
@@ -264,3 +265,68 @@ it.each(seedsFor("next-pushdown-page-eligibility", [0xb4ff, 0xb500]))(
     reach.assertReached();
   },
 );
+
+it("pushes bound parameter predicates and bare boolean columns in sync with hasResidualFilter", () => {
+  const param0: ScalarExpr = { op: "param", slot: 0, type: I32 };
+  const param1: ScalarExpr = { op: "param", slot: 1, type: I32 };
+  const compareExpr = cmp("=", col(0, I32), param0);
+  const flippedExpr = cmp("<", param0, col(0, I32));
+  const inExpr: ScalarExpr = {
+    op: "inList",
+    arg: col(0, I32),
+    list: [param0, param1],
+    negated: false,
+    collation: null,
+    type: BOOL,
+  };
+  const seven = numbers(I32, [7]);
+  const nullI32: FlatVector = { ...numbers(I32, [0]), validity: new Uint32Array([0]) };
+  const wrongKind = numbers(DATE, [7]);
+
+  // Bound non-null parameter pushes down with flipped operator preserved.
+  expect(hasResidualFilter(compareExpr, [I32], [seven])).toBe(false);
+  expect(splitFilter(compareExpr, [I32], [seven]).pushed[0]?.predicate).toEqual({
+    op: "=",
+    value: 7,
+  });
+  expect(hasResidualFilter(flippedExpr, [I32], [seven])).toBe(false);
+  expect(splitFilter(flippedExpr, [I32], [seven]).pushed[0]?.predicate).toEqual({
+    op: ">",
+    value: 7,
+  });
+
+  // NULL or mismatched-kind parameters remain residual.
+  expect(hasResidualFilter(compareExpr, [I32], [nullI32])).toBe(true);
+  expect(splitFilter(compareExpr, [I32], [nullI32]).residual).not.toBeNull();
+  expect(hasResidualFilter(compareExpr, [I32], [wrongKind])).toBe(true);
+  expect(splitFilter(compareExpr, [I32], [wrongKind]).residual).not.toBeNull();
+
+  // IN list with bound parameters drops NULL entries and pushes the rest.
+  expect(hasResidualFilter(inExpr, [I32], [nullI32, seven])).toBe(false);
+  expect(splitFilter(inExpr, [I32], [nullI32, seven]).pushed[0]?.predicate).toEqual({
+    op: "in",
+    values: [7],
+  });
+
+  // Static allowParams check admits typed parameter comparisons for EncodedTableScan.
+  expect(hasResidualFilter(compareExpr, [I32], undefined, false)).toBe(true);
+  expect(hasResidualFilter(compareExpr, [I32], undefined, true)).toBe(false);
+
+  // Bare boolean columns push down as `= true`; non-boolean columns stay residual.
+  const boolCol = col(0, BOOL);
+  expect(hasResidualFilter(boolCol, [BOOL])).toBe(false);
+  expect(splitFilter(boolCol, [BOOL]).pushed[0]?.predicate).toEqual({ op: "=", value: true });
+  expect(hasResidualFilter(col(0, I32), [I32])).toBe(true);
+  expect(splitFilter(col(0, I32), [I32]).residual).not.toBeNull();
+
+  // Text/bytes constants larger than LARGE_VALUE_BYTES stay residual (no unbudgeted copy and
+  // preserves page/select.ts's inline-constant length invariant on out-of-line rows).
+  const textParam: ScalarExpr = { op: "param", slot: 0, type: TEXT };
+  const textCompare = cmp("=", col(0, TEXT), textParam);
+  const inlineMax = texts(["a".repeat(LARGE_VALUE_BYTES)]);
+  const oversized = texts(["a".repeat(LARGE_VALUE_BYTES + 1)]);
+  expect(hasResidualFilter(textCompare, [TEXT], [inlineMax])).toBe(false);
+  expect(splitFilter(textCompare, [TEXT], [inlineMax]).residual).toBeNull();
+  expect(hasResidualFilter(textCompare, [TEXT], [oversized])).toBe(true);
+  expect(splitFilter(textCompare, [TEXT], [oversized]).residual).not.toBeNull();
+});

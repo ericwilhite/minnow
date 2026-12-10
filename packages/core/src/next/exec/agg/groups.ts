@@ -956,11 +956,11 @@ export class ByteArena {
   bytes: Uint8Array;
   starts: Int32Array;
   /** `bytes` as a DataView: keys copy and compare four bytes at a time, at any offset. */
-  #view: DataView;
+  view: DataView;
   constructor(readonly memory: Charged) {
     this.bytes = memory.make(Uint8Array, 0);
     this.starts = memory.make(Int32Array, 1025);
-    this.#view = new DataView(this.bytes.buffer);
+    this.view = new DataView(this.bytes.buffer);
   }
   /**
    * Appends `source[start … end)` as id `id`'s bytes. With `view` (a DataView over exactly
@@ -981,14 +981,14 @@ export class ByteArena {
       next.set(this.bytes.subarray(0, at));
       this.memory.give(this.bytes.byteLength);
       this.bytes = next;
-      this.#view = new DataView(next.buffer);
+      this.view = new DataView(next.buffer);
     }
     const bytes = this.bytes;
     if (length > 64) bytes.set(source.subarray(start, end), at);
     else if (view === undefined)
       for (let b = 0; b < length; b++) bytes[at + b] = source[start + b] ?? 0;
     else {
-      const into = this.#view;
+      const into = this.view;
       const from = start;
       let b = 0;
       for (; b + 4 <= length; b += 4) into.setUint32(at + b, view.getUint32(from + b));
@@ -1004,7 +1004,7 @@ export class ByteArena {
     const bytes = this.bytes;
     let b = 0;
     if (view !== undefined) {
-      const mine = this.#view;
+      const mine = this.view;
       const from = start;
       for (; b + 4 <= length; b += 4)
         if (mine.getUint32(at + b) !== view.getUint32(from + b)) return false;
@@ -1129,12 +1129,13 @@ class ByteKeys implements KeyColumn {
     return id;
   }
   /**
-   * Flat non-NULL input: `#intern` per row with the batch's view made once. Storage grows on
-   * each new key exactly as the per-row route grows it, so batch peaks match it.
+   * Flat varlen input: inlines open-addressed probe with hoisted slot/arena views using exact
+   * `xxHash32View`. Storage grows on each new key exactly as `#intern`, so batch peaks match it.
    */
   #flat(
     source: Uint8Array,
     offsets: Int32Array,
+    validity: Uint32Array | null,
     length: number,
     selection: Selection | null,
     ids: Int32Array,
@@ -1143,9 +1144,82 @@ class ByteKeys implements KeyColumn {
     if (count === 0) return;
     const view = this.#viewOf(source);
     const rows = selection === null ? IDENTITY : selection.rows;
+    const slots = this.#slots;
+    const arena = this.#arena;
+    const idColumns = this.#idColumns;
+    let slotIds = slots.ids;
+    let slotHashes = slots.hashes;
+    let mask = slots.mask;
+    let starts = arena.starts;
+    let arenaBytes = arena.bytes;
+    let arenaView = arena.view;
     for (let k = 0; k < count; k++) {
       const row = rows[k] ?? 0;
-      ids[row] = this.#intern(source, view, offsets[row] ?? 0, offsets[row + 1] ?? 0);
+      if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) {
+        ids[row] = this.#null();
+        starts = arena.starts;
+        arenaBytes = arena.bytes;
+        arenaView = arena.view;
+        continue;
+      }
+      const start = offsets[row] ?? 0;
+      const end = offsets[row + 1] ?? 0;
+      const len = end - start;
+      const h = xxHash32View(view, 0, start, end) | 0;
+      let s = h & mask;
+      let found = -1;
+      for (;;) {
+        const entry = slotIds[s] ?? 0;
+        if (entry === 0) break;
+        if (slotHashes[s] === h) {
+          const id = entry - 1;
+          const aStart = starts[id] ?? 0;
+          if ((starts[id + 1] ?? 0) - aStart === len) {
+            let b = 0;
+            let eq = true;
+            for (; b + 4 <= len; b += 4) {
+              if (arenaView.getUint32(aStart + b) !== view.getUint32(start + b)) {
+                eq = false;
+                break;
+              }
+            }
+            if (eq) {
+              for (; b < len; b++) {
+                if (arenaBytes[aStart + b] !== source[start + b]) {
+                  eq = false;
+                  break;
+                }
+              }
+              if (eq) {
+                found = id;
+                break;
+              }
+            }
+          }
+        }
+        s = (s + 1) & mask;
+      }
+      if (found >= 0) {
+        ids[row] = found;
+        continue;
+      }
+      const id = this.count++;
+      idColumns.ensure(id);
+      idColumns.hashes[id] = h;
+      idColumns.outside[id] = 0;
+      arena.append(id, source, start, end, view);
+      starts = arena.starts;
+      arenaBytes = arena.bytes;
+      arenaView = arena.view;
+      slotIds[s] = id + 1;
+      slotHashes[s] = h;
+      if (slots.full(this.count)) {
+        slots.grow(idColumns.hashes, this.count, idColumns.outside);
+        slotIds = slots.ids;
+        slotHashes = slots.hashes;
+        mask = slots.mask;
+      }
+      ids[row] = id;
     }
   }
   #slotId(data: VectorData, slot: number): number {
@@ -1228,8 +1302,8 @@ class ByteKeys implements KeyColumn {
       return;
     }
     const data = flatOf(key).data;
-    if (key.form === "flat" && data.layout === "varlen" && key.validity === null) {
-      this.#flat(data.bytes, data.offsets, length, selection, ids);
+    if (key.form === "flat" && data.layout === "varlen") {
+      this.#flat(data.bytes, data.offsets, key.validity, length, selection, ids);
       return;
     }
     const constant = key.form === "constant";
@@ -1339,28 +1413,45 @@ class EncodedKeys implements KeyColumn {
       const result = encodeKeyBatch("equality", columns, { length, selection }, this.#batch, from);
       if (!result.done && result.encoded === 0)
         throw new RangeError("A group key's encoding was refused by its grant");
+      const writerBytes = this.#batch.writer.bytes;
+      const writerOffsets = this.#batch.offsets;
+      const view = new DataView(writerBytes.buffer, writerBytes.byteOffset, writerBytes.byteLength);
       for (let k = 0; k < result.encoded; k++) {
         const row = rows[from + k] ?? 0;
-        ids[row] = this.#id(this.#batch.key(k), key, row);
+        ids[row] = this.#id(
+          writerBytes,
+          view,
+          writerOffsets[k] ?? 0,
+          writerOffsets[k + 1] ?? 0,
+          key,
+          row,
+        );
       }
       from += result.encoded;
     }
   }
-  #id(bytes: Uint8Array, key: Vector, row: number): number {
-    const h = xxHash32(bytes) | 0;
+  #id(
+    bytes: Uint8Array,
+    view: DataView,
+    start: number,
+    end: number,
+    key: Vector,
+    row: number,
+  ): number {
+    const h = xxHash32View(view, 0, start, end) | 0;
     const slots = this.#slots;
     let s = h & slots.mask;
     for (;;) {
       const entry = slots.ids[s] ?? 0;
       if (entry === 0) break;
-      if (slots.hashes[s] === h && this.#arena.equals(entry - 1, bytes, 0, bytes.length))
+      if (slots.hashes[s] === h && this.#arena.equals(entry - 1, bytes, start, end, view))
         return entry - 1;
       s = (s + 1) & slots.mask;
     }
     const id = this.count++;
     this.#idColumns.ensure(id);
     this.#idColumns.hashes[id] = h;
-    this.#arena.append(id, bytes, 0, bytes.length);
+    this.#arena.append(id, bytes, start, end, view);
     this.#values.append(key, row);
     slots.ids[s] = id + 1;
     slots.hashes[s] = h;

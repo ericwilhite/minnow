@@ -1160,6 +1160,70 @@ export function varlenBytesOf(
   return total;
 }
 
+/** Largest single-row varlen byte length over `[from, to)` of a loaded page. */
+export function maxVarlenRowBytesOf(
+  view: PageView,
+  dictionary: PageDictionary | null,
+  from: number,
+  to: number,
+): number {
+  if (view.allNull || view.tag !== ValueTag.varlen || from >= to) return 0;
+  if (view.kind === PageEncoding.constant) return view.aux;
+  if (view.kind === PageEncoding.plain && view.large === null) {
+    const offsets = view.unsigned;
+    if (offsets === null) return 0;
+    let max = 0;
+    let prev = offsets[from] ?? 0;
+    for (let row = from; row < to; row++) {
+      const next = offsets[row + 1] ?? prev;
+      const len = next - prev;
+      if (len > max) max = len;
+      prev = next;
+    }
+    return max;
+  }
+  if (view.kind === PageEncoding.dictionary) {
+    const entries = dictionary?.offsets ?? null;
+    if (entries === null) return 0;
+    const codes = view.unsigned;
+    const validity = view.validity;
+    if (codes === null) {
+      if (validity === null || countBitsRange(validity, from, to) > 0) {
+        return (entries[view.aux + 1] ?? 0) - (entries[view.aux] ?? 0);
+      }
+      return 0;
+    }
+    let max = 0;
+    if (validity === null) {
+      for (let row = from; row < to; row++) {
+        const code = codes[row] ?? 0;
+        const len = (entries[code + 1] ?? 0) - (entries[code] ?? 0);
+        if (len > max) max = len;
+      }
+    } else {
+      for (let row = from; row < to; row++) {
+        if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+        const code = codes[row] ?? 0;
+        const len = (entries[code + 1] ?? 0) - (entries[code] ?? 0);
+        if (len > max) max = len;
+      }
+    }
+    return max;
+  }
+  let max = 0;
+  const offsets = view.unsigned;
+  for (let row = from; row < to; row++) {
+    const len =
+      view.large !== null && isBit(view.large, row)
+        ? largeLength(view, row)
+        : offsets === null
+          ? 0
+          : (offsets[row + 1] ?? 0) - (offsets[row] ?? 0);
+    if (len > max) max = len;
+  }
+  return max;
+}
+
 function decodeVarlen(
   view: PageView,
   dictionary: PageDictionary | null,

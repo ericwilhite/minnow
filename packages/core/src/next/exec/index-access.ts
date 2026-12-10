@@ -326,6 +326,8 @@ class IndexFetch implements Operator {
     readonly unique: boolean,
     readonly seen: ModifyTargetSet | null,
     readonly stopped: () => boolean,
+    readonly canStop: boolean,
+    readonly rowsNeeded?: () => number,
   ) {
     this.#locator = context.arena.flat({ kind: "locator", tableId: rel.tableId }).vector;
   }
@@ -372,8 +374,9 @@ class IndexFetch implements Operator {
           input.data.values[batch.selection?.rows[k + length] ?? k + length] === locator + length
         )
           length++;
+      let remaining = length;
       const scan = new TableScan({
-        ...(source.kind === "group" && length > 1
+        ...(source.kind === "group"
           ? {
               table: this.#table,
               locatorRun: { group: source, from: position, to: position + length },
@@ -397,18 +400,27 @@ class IndexFetch implements Operator {
         context: this.context,
         targetBytes: indexFetchTarget(this.runtime.governor.capBytes),
         boundedMemory: true,
-        rowsNeeded: () => 1,
+        rowsNeeded:
+          source.kind === "group"
+            ? () =>
+                this.rowsNeeded !== undefined
+                  ? Math.min(remaining, this.rowsNeeded())
+                  : this.canStop
+                    ? 1
+                    : remaining
+            : () => 1,
         loans: { borrow: (bytes) => this.grant.borrow(bytes, this.runtime.signal) },
       });
       this.#scan = scan;
       try {
-        for (let n = 0; n < length; n++) {
+        for (let n = 0; n < length;) {
           if (n > 0) {
             this.runtime.signal.throwIfAborted();
             if (this.stopped()) return;
             this.#checkPin();
           }
-          this.#last = locator + n;
+          if (this.rowsNeeded?.() === 0) return;
+          remaining = length - n;
           let item = await scan.next();
           // A selected memory position can lie after several byte-bounded prefixes.
           // Empty prefixes still made physical progress; only source end omits a row.
@@ -416,14 +428,18 @@ class IndexFetch implements Operator {
             item.transfer?.release();
             item = await scan.next();
           }
-          if (!item || (item.batch.selection?.count ?? item.batch.length) !== 1)
+          const got = item ? (item.batch.selection?.count ?? item.batch.length) : 0;
+          if (!item || got < 1 || got > remaining)
             throw new RangeError("Index omitted physical row");
+          this.#last = locator + n + got - 1;
           try {
             let output = item.batch;
             if (this.rel.emitLocator) {
               const data = this.#locator.data;
               if (data.layout !== "f64") throw new TypeError("Index locator output layout");
-              data.values[output.selection?.rows[0] ?? 0] = this.#last;
+              const selRows = output.selection?.rows ?? null;
+              for (let i = 0; i < got; i++)
+                data.values[selRows === null ? i : (selRows[i] ?? 0)] = locator + n + i;
               this.#locator.length = output.length;
               output = { ...output, columns: [...output.columns, this.#locator] };
             }
@@ -431,6 +447,7 @@ class IndexFetch implements Operator {
           } finally {
             item.transfer?.release();
           }
+          n += got;
         }
         k += length - 1;
       } finally {
@@ -462,6 +479,8 @@ export async function runIndexAccess(
   sortIdentity: OperatorIdentity | null,
   sortMinimum: number,
   stopped: () => boolean,
+  canStop = true,
+  rowsNeeded?: () => number,
 ): Promise<void> {
   const grant = await runtime.admit(`${rel.op}#${String(rel.id)}`, minimum, true, rel);
   const arena = new OutputArena(grant, BATCH_ROWS);
@@ -510,6 +529,8 @@ export async function runIndexAccess(
     rel.op === "keyLookup",
     seen,
     stopped,
+    canStop,
+    rowsNeeded,
   );
   runtime.onAbort((reason) => fetch.abort(reason));
   runtime.dispose(() => fetch.close());

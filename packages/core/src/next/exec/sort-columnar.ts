@@ -51,15 +51,15 @@ interface GeneralSort extends Operator {
 // At most sixteen active chunk handoffs: closure/Map entries, output descriptors and views.
 const META_BYTES = 16 * 1024;
 const MAX_INPUT_BYTES = 256 * 1024;
-const SMALL_SORT = 65_536;
+const SMALL_SORT = 2_048;
+const COLUMNAR_WINDOW_MIN = 4_096;
 
 function payloadType(type: PhysicalType): boolean {
   return numericWordCount(type) > 0 || type.kind === "text" || type.kind === "bytes";
 }
 export function columnarNumericSort(spec: SortSpec): boolean {
   return (
-    spec.limit === null &&
-    spec.offset === 0 &&
+    (spec.limit === null || spec.offset + spec.limit >= COLUMNAR_WINDOW_MIN) &&
     !spec.withTies &&
     spec.keys.length > 0 &&
     spec.keys.length <= 4 &&
@@ -516,6 +516,10 @@ export class ColumnarSortOperator implements Operator {
 
   *#order(): SlicedJob<boolean> {
     const n = this.#store.rows;
+    if (this.spec.offset >= n || this.spec.limit === 0) {
+      this.#ids = new Int32Array(0);
+      return true;
+    }
     let words = 0;
     const groups: number[] = [];
     for (const key of this.spec.keys) {
@@ -609,8 +613,11 @@ export class ColumnarSortOperator implements Operator {
     if (ids === null) throw new TypeError("Missing sort permutation");
     const shift = this.#store.chunkShift,
       mask = this.#store.chunkMask;
-    for (let at = 0; at < ids.length;) {
-      let n = Math.min(BATCH_ROWS, ids.length - at),
+    const startAt = Math.min(ids.length, this.spec.offset);
+    const stopAt =
+      this.spec.limit === null ? ids.length : Math.min(ids.length, startAt + this.spec.limit);
+    for (let at = startAt; at < stopAt;) {
+      let n = Math.min(BATCH_ROWS, stopAt - at),
         sizes: number[],
         bytes: number;
       for (;;) {

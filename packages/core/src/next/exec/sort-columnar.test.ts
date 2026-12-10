@@ -6,6 +6,7 @@ import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
+import type { Batch } from "../vector/vector.js";
 import type { Operator } from "./pipeline.js";
 import { drive, TaskClock } from "./pipeline.js";
 import {
@@ -19,6 +20,8 @@ import {
   type Row,
 } from "./join-fixtures.js";
 import { SortOperator, sortMinimumBytes, type SortSpec } from "./sort.js";
+import { columnarNumericSort } from "./sort-columnar.js";
+import type { SortColumn } from "./sort-keys.js";
 
 const reach = createReach("next-sort-columnar", COLUMNAR_SORT_REACH);
 let pg: PGlite;
@@ -674,4 +677,84 @@ it("governor-requested fallback reclaim keeps its buffer charged through cancell
   expect(governor.usedBytes).toBe(0);
   reach.beginHistory();
   reach.reach("fallback reclaim fence");
+});
+
+it("columnarNumericSort handles deep OFFSET/LIMIT windows and empty windows", async () => {
+  const types: PhysicalType[] = [DBL, BIG];
+  const keys: SortColumn[] = [
+    { column: 0, direction: "asc", nulls: "last", collation: null },
+    { column: 1, direction: "asc", nulls: "last", collation: null },
+  ];
+  expect(columnarNumericSort({ types, keys, limit: 100, offset: 4500, withTies: false })).toBe(
+    true,
+  );
+  expect(columnarNumericSort({ types, keys, limit: 100, offset: 0, withTies: false })).toBe(false);
+
+  const count = 5000;
+  const rows: Array<[number, number]> = Array.from({ length: count }, (_, i) => [
+    ((i * 7919) % 1000) / 10,
+    i,
+  ]);
+  const sorted = [...rows].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+
+  for (const { offset, limit } of [
+    { offset: 4500, limit: 100 },
+    { offset: 4950, limit: 200 },
+    { offset: 5000, limit: 100 },
+    { offset: 4500, limit: 0 },
+  ]) {
+    const governor = new Governor(64 * 1024 * 1024);
+    const grant = await governor.admit({
+      label: "deep-offset",
+      minimumBytes: sortMinimumBytes(types),
+      spillable: true,
+    });
+    const spill = new MemorySpillService();
+    const sink = new CollectSink();
+    const op = new SortOperator(
+      { types, keys, limit, offset, withTies: false },
+      { grant, spill, queryId: 1, columnar: true },
+      sink,
+    );
+    try {
+      for (let at = 0; at < count; at += 1024) {
+        const take = Math.min(1024, count - at);
+        const f = new Float64Array(take);
+        const id = new Float64Array(take);
+        for (let k = 0; k < take; k++) {
+          const row = rows[at + k];
+          if (row === undefined) throw new RangeError("row out of range");
+          f[k] = row[0];
+          id[k] = row[1];
+        }
+        const batch: Batch = {
+          length: take,
+          selection: null,
+          columns: [
+            {
+              form: "flat",
+              type: DBL,
+              length: take,
+              validity: null,
+              data: { layout: "f64", values: f },
+            },
+            {
+              form: "flat",
+              type: BIG,
+              length: take,
+              validity: null,
+              data: { layout: "int64", values: { repr: "safe", values: id } },
+            },
+          ],
+        };
+        if (op.push(batch) === "blocked") await op.ready();
+      }
+      await op.finish();
+    } finally {
+      await op.closed;
+    }
+    const expected = sorted.slice(offset, offset + limit);
+    expect(sink.rows.map((r) => [Number(r[0]), Number(r[1])])).toEqual(expected);
+    expect(governor.usedBytes).toBe(0);
+  }
 });

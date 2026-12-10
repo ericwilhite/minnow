@@ -52,14 +52,19 @@ export class ResultDictionaries {
     return entry.id;
   }
 
-  plan(types: readonly PhysicalType[], columns: readonly Vector[]): DictionaryPlan {
+  plan(types: readonly PhysicalType[], columns: readonly Vector[], rows?: number): DictionaryPlan {
     const fresh = new Map<FlatVector, Entry>();
     const ids = columns.map((vector) => {
       if (vector.form !== "dictionary" || vector.type.kind !== "text") return null;
-      const id = this.admit(vector.dictionary);
+      const dict = vector.dictionary;
+      if (!this.#ids.has(dict) && !this.#pending.has(dict)) {
+        const active = rows ?? vector.length;
+        if (active <= 1 || active * 2 < dict.length) return null;
+      }
+      const id = this.admit(dict);
       if (id === null) return null;
-      const entry = this.#pending.get(vector.dictionary);
-      if (entry !== undefined) fresh.set(vector.dictionary, entry);
+      const entry = this.#pending.get(dict);
+      if (entry !== undefined) fresh.set(dict, entry);
       return id;
     });
     return {
@@ -94,7 +99,14 @@ export class ResultDictionaries {
         data = source.data;
       if (data.layout !== "varlen") throw new Error("Text dictionary changed layout");
       const base = data.offsets[0] ?? 0;
-      const offsets = Int32Array.from(data.offsets.subarray(0, source.length + 1), (n) => n - base);
+      const count = source.length + 1;
+      let offsets: Int32Array;
+      if (base === 0) {
+        offsets = data.offsets.slice(0, count);
+      } else {
+        offsets = new Int32Array(count);
+        for (let i = 0; i < count; i++) offsets[i] = (data.offsets[i] ?? 0) - base;
+      }
       frame.dictionaries.push({
         id,
         from: 0,

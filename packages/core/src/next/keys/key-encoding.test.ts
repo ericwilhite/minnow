@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { xxHash32 } from "../hash/xxhash32.js";
@@ -11,6 +11,7 @@ import { VarlenBuilder } from "../vector/varlen.js";
 import { newDictionaryId, type FlatVector, type Vector } from "../vector/vector.js";
 import {
   KeyBatch,
+  KeyWriter,
   UnindexableTypeError,
   encodeEqualityKey,
   encodeKeyBatch,
@@ -719,4 +720,79 @@ it("builds no buffer before its charge refuses it", () => {
     globalThis.Uint8Array = original;
   }
   expect(events).toEqual(["denied 256"]);
+});
+
+it("KeyWriter.escaped matches byte-for-byte across short, long, zero-containing and growing inputs", () => {
+  const reference = (src: Uint8Array): Uint8Array => {
+    const out: number[] = [];
+    for (const b of src) {
+      out.push(b);
+      if (b === 0) out.push(0xff);
+    }
+    out.push(0x00, 0x01);
+    return Uint8Array.from(out);
+  };
+  const samples = [
+    new Uint8Array(0),
+    new Uint8Array([0]),
+    new Uint8Array([1, 2, 3]),
+    new Uint8Array([0, 1, 2, 0, 3, 0]),
+    Uint8Array.from({ length: 23 }, (_, i) => (i % 250) + 1),
+    Uint8Array.from({ length: 24 }, (_, i) => (i % 250) + 1),
+    Uint8Array.from({ length: 64 }, (_, i) =>
+      i === 0 || i === 31 || i === 63 ? 0 : (i % 200) + 1,
+    ),
+    Uint8Array.from({ length: 128 }, (_, i) => (i % 250) + 1),
+  ];
+  // Exercise initial buffer growth (starting at 0 bytes) and reuse in one writer.
+  const writer = new KeyWriter(4, unlimited);
+  for (const sample of samples) {
+    writer.reset();
+    writer.escaped(sample, 0, sample.length);
+    expect(hex(writer.view())).toBe(hex(reference(sample)));
+  }
+  // Sub-slice with zero outside [start, end) must take the zero-free fast path cleanly,
+  // and must bound its zero scan to [start, end) rather than scanning the rest of a shared arena.
+  const padded = new Uint8Array(65_536);
+  padded.fill(0x41, 4, 65_536);
+  padded[0] = 0;
+  let maxScanned = 0;
+  const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as Uint8Array;
+  const originalIncludes = Object.getOwnPropertyDescriptor(typedArrayProto, "includes")?.value as (
+    this: Uint8Array,
+    search: number,
+    from?: number,
+  ) => boolean;
+  const originalIndexOf = Object.getOwnPropertyDescriptor(typedArrayProto, "indexOf")?.value as (
+    this: Uint8Array,
+    search: number,
+    from?: number,
+  ) => number;
+  const spyIncludes = vi.spyOn(Uint8Array.prototype, "includes").mockImplementation(function (
+    this: Uint8Array,
+    search: number,
+    from?: number,
+  ) {
+    maxScanned = Math.max(maxScanned, this.length);
+    return originalIncludes.call(this, search, from);
+  });
+  const spyIndexOf = vi.spyOn(Uint8Array.prototype, "indexOf").mockImplementation(function (
+    this: Uint8Array,
+    search: number,
+    from?: number,
+  ) {
+    maxScanned = Math.max(maxScanned, this.length);
+    return originalIndexOf.call(this, search, from);
+  });
+  try {
+    writer.reset();
+    writer.escaped(padded, 4, 36);
+  } finally {
+    spyIncludes.mockRestore();
+    spyIndexOf.mockRestore();
+  }
+  expect(maxScanned).toBeGreaterThan(0);
+  expect(maxScanned).toBeLessThanOrEqual(32);
+  expect(hex(writer.view())).toBe(hex(reference(padded.subarray(4, 36))));
+  writer.close();
 });

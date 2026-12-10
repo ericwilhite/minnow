@@ -14,7 +14,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { BlobRef } from "../storage/extents.js";
-import { BlobCache } from "./blob-cache.js";
+import { BlobCache, fullBlobKey } from "./blob-cache.js";
 
 const SEEDS = seedsFor("next-blob-cache-policy", [3, 0xc0de]);
 const HISTORIES_PER_SEED = 60;
@@ -129,4 +129,54 @@ describe.each(SEEDS)("one-pass pins leave the blob cache's order alone (seed %i)
       expect([a.memory.used, a.cache.evictableBytes]).toEqual([0, 0]);
     }
   });
+});
+
+it("distinguishes distinct fullBlobKey entries sharing one physical address", () => {
+  const memory = { used: 0 };
+  const cache = new BlobCache<string>(
+    () => ({
+      charge: (bytes: number) => ((memory.used += bytes), true),
+      release: (bytes: number) => void (memory.used -= bytes),
+    }),
+    fullBlobKey,
+  );
+  const first: BlobRef = {
+    extent: { offset: 8192, length: 4096 },
+    offset: 128,
+    length: 64,
+    checksum: 111,
+  };
+  const sameAddressDiffChecksum: BlobRef = {
+    extent: { offset: 8192, length: 4096 },
+    offset: 128,
+    length: 64,
+    checksum: 222,
+  };
+  const sameAddressDiffExtent: BlobRef = {
+    extent: { offset: 4096, length: 8192 },
+    offset: 4224,
+    length: 64,
+    checksum: 111,
+  };
+  cache.admit(first, "first", 10);
+  cache.admit(sameAddressDiffChecksum, "diff-checksum", 20);
+  cache.admit(sameAddressDiffExtent, "diff-extent", 30);
+
+  expect(cache.pin(first)?.value).toBe("first");
+  expect(cache.pin(sameAddressDiffChecksum)?.value).toBe("diff-checksum");
+  expect(cache.pin(sameAddressDiffExtent)?.value).toBe("diff-extent");
+
+  // Unpin both pins per entry and evict cleanly back to zero.
+  for (const ref of [first, sameAddressDiffChecksum, sameAddressDiffExtent]) {
+    cache.unpin(ref);
+    cache.unpin(ref);
+  }
+  expect(cache.evictableBytes).toBe(60);
+  expect(memory.used).toBe(60);
+  cache.evict(10);
+  expect(cache.pin(first)).toBeNull();
+  expect(cache.pin(sameAddressDiffChecksum)?.value).toBe("diff-checksum");
+  cache.unpin(sameAddressDiffChecksum);
+  cache.clear();
+  expect([memory.used, cache.evictableBytes, cache.entryCount]).toEqual([0, 0, 0]);
 });

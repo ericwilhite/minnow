@@ -549,19 +549,32 @@ export function boundSource(
                     : [...source.columns, source.domainColumn],
                 ),
           );
+          const rootCols = root.value.columns;
+          let colMap: Map<number, (typeof rootCols)[number]> | null = null;
+          const findChunk = (columnId: number, hintIndex: number) => {
+            const direct = rootCols[hintIndex];
+            if (direct?.columnId === columnId) return direct;
+            if (colMap === null) {
+              colMap = new Map();
+              for (const col of rootCols) colMap.set(col.columnId, col);
+            }
+            return colMap.get(columnId);
+          };
           if (source.domainColumn !== undefined && segment.liveRowCount !== 0)
-            certificate.stored(
-              segment.rowCount,
-              root.value.columns.find((column) => column.columnId === source.domainColumn),
-            );
-          const stored = root.value.columns
-            .filter((column) => source.columns.includes(column.columnId))
-            .reduce((sum, column) => sum + column.data.length, 0);
+            certificate.stored(segment.rowCount, findChunk(source.domainColumn, 0));
+          let stored = 0;
+          for (let c = 0; c < source.columns.length; c++) {
+            const colId = source.columns[c];
+            if (colId === undefined) continue;
+            const ch = findChunk(colId, c);
+            if (ch !== undefined) stored += ch.data.length;
+          }
           // Named selected rows (a lookup's locators): only their pages and their values are read.
           const picked =
             source.selectedRow === true && source.locators !== undefined
               ? positionsIn(source.locators, index)
               : null;
+          const pickedRows = picked !== null && picked.length > 0 ? Uint32Array.from(picked) : null;
           const span = source.selectedRow
             ? Math.max(1, rows)
             : windowBytes === 0
@@ -580,31 +593,32 @@ export function boundSource(
           let directories = parseCharge(segment.group.root.length),
             dictionaries = 0,
             largestOpen = segment.group.root.length;
+          // Encoded reads and parsed holders stay within this admitted sizing attempt.
+          // On release, only the owner cache may fund idle retention.
+          const pages: SpaceReader = {
+            ...(view.pages.dataLength === undefined ? {} : { dataLength: view.pages.dataLength }),
+            peek: () => null,
+            parsed: (ref) => view.pages.parsed?.(ref) ?? null,
+            attach: (ref, parsed, bytes, of) =>
+              view.pages.attach?.(ref, parsed, bytes, of) ?? false,
+            read: (refs, options) =>
+              view.pages.read(refs, {
+                ...options,
+                ...retention,
+                once: false,
+                reuseBuffers: false,
+                signal,
+              }),
+          };
           try {
             for (let c = 0; c < source.columns.length; c++) {
               const column = source.columns[c],
                 type = source.types[c];
               if (column === undefined || type === undefined)
                 throw new TypeError("read bound column");
-              const chunk = root.value.columns.find((candidate) => candidate.columnId === column);
+              const chunk = findChunk(column, c);
               if (!chunk) continue;
               const before = budget.allocated;
-              // Encoded reads and parsed holders stay within this admitted sizing
-              // attempt. On release, only the owner cache may fund idle retention.
-              const pages: SpaceReader = {
-                ...(view.pages.dataLength === undefined
-                  ? {}
-                  : { dataLength: view.pages.dataLength }),
-                peek: () => null,
-                read: (refs, options) =>
-                  view.pages.read(refs, {
-                    ...options,
-                    ...retention,
-                    once: false,
-                    reuseBuffers: false,
-                    signal,
-                  }),
-              };
               const reader = yield* readValue(
                 ChunkReader.open(pages, chunk, {
                   budget,
@@ -653,16 +667,26 @@ export function boundSource(
               let selectedHeld = 0,
                 selectedEncoded = 0,
                 selectedValues = 0;
-              for (const [index, page] of reader.directory.pages.entries()) {
+              const dirPages = reader.directory.pages;
+              const isVarlenKind =
+                type.kind === "text" ||
+                type.kind === "bytes" ||
+                type.kind === "json" ||
+                type.kind === "array" ||
+                type.kind === "enum";
+              const singleVarlen = single && isVarlenKind;
+              const pickedIndices = pickedRows !== null ? reader.pagesForRows(pickedRows) : null;
+              const pageCount =
+                picked !== null
+                  ? pickedIndices === null
+                    ? 0
+                    : pickedIndices.length
+                  : dirPages.length;
+              for (let pi = 0; pi < pageCount; pi++) {
+                const pageIndex = pickedIndices !== null ? (pickedIndices[pi] ?? pi) : pi;
+                const page = dirPages[pageIndex];
+                if (page === undefined) break;
                 if (page.firstRow >= rows) break;
-                if (
-                  picked !== null &&
-                  !picked.some(
-                    (position) =>
-                      position >= page.firstRow && position < page.firstRow + page.rowCount,
-                  )
-                )
-                  continue;
                 const encoded = page.length;
                 let raw = encoded;
                 const lane =
@@ -672,36 +696,23 @@ export function boundSource(
                 const first = Math.floor(page.firstRow / span),
                   last = Math.floor((Math.min(rows, page.firstRow + page.rowCount) - 1) / span);
                 io = Math.max(io, Math.min(MAX_READ_BYTES, encoded));
-                const singleVarlen =
-                  single && ["text", "bytes", "json", "array", "enum"].includes(type.kind);
                 if (page.largeRegion || page.encoding & PageEncoding.gzip || singleVarlen) {
                   const beforePage = budget.allocated;
-                  yield* readValue(reader.load([index]));
+                  yield* readValue(reader.load([pageIndex]));
                   raw = Math.max(encoded, budget.allocated - beforePage);
-                  if (
-                    !page.largeRegion &&
-                    ["text", "bytes", "json", "array", "enum"].includes(type.kind)
-                  ) {
+                  if (!page.largeRegion && isVarlenKind) {
+                    const stop = Math.min(rows, page.firstRow + page.rowCount);
                     if (single) {
-                      for (
-                        let row = page.firstRow;
-                        row < Math.min(rows, page.firstRow + page.rowCount);
-                        row++
-                      ) {
-                        valueBytes = Math.max(valueBytes, reader.varlenBytes(row, row + 1));
-                        if ((row & 1023) === 0) {
-                          const pause = pauseIfDue(task);
-                          if (pause) yield pause;
-                        }
+                      // Every code on a validated dictionary page indexes the already-measured
+                      // dictionary, so only non-dictionary pages need per-row width inspection.
+                      if (dictionary === null || (page.encoding & PageEncoding.dictionary) === 0) {
+                        valueBytes = Math.max(
+                          valueBytes,
+                          reader.maxVarlenRowBytes(pageIndex, page.firstRow, stop),
+                        );
                       }
                     } else
-                      valueBytes = Math.max(
-                        valueBytes,
-                        reader.varlenBytes(
-                          page.firstRow,
-                          Math.min(rows, page.firstRow + page.rowCount),
-                        ),
-                      );
+                      valueBytes = Math.max(valueBytes, reader.varlenBytes(page.firstRow, stop));
                   }
                 }
                 if (!page.largeRegion && !singleVarlen) valueBytes = Math.max(valueBytes, raw);
@@ -745,8 +756,8 @@ export function boundSource(
                     io = Math.max(io, Math.min(MAX_READ_BYTES, large));
                   }
                 }
-                reader.release([index]);
-                if ((index & 63) === 0) {
+                reader.release([pageIndex]);
+                if ((pi & 63) === 0) {
                   const pause = pauseIfDue(task);
                   if (pause) yield pause;
                 }
