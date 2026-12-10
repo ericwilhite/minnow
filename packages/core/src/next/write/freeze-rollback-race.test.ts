@@ -144,12 +144,15 @@ for (const seed of seedsFor("next-write-freeze-rollback-race", [0xb3c5]))
                 if (s.secondary) {
                   const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
                   try {
-                    encodeKeyBatch(
-                      "equality",
-                      [{ vector: ints([7]), direction: "asc", nulls: "first" }],
-                      { length: 1, selection: null },
-                      keys,
-                    );
+                    if (
+                      !encodeKeyBatch(
+                        "equality",
+                        [{ vector: ints([7]), direction: "asc", nulls: "first" }],
+                        { length: 1, selection: null },
+                        keys,
+                      ).done
+                    )
+                      throw new Error("A key batch was not encoded whole");
                     const out = {
                       probes: new Int32Array(64),
                       locators: new Float64Array(64),

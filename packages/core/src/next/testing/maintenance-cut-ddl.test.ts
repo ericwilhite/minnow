@@ -360,12 +360,15 @@ async function probes(
   });
   const keys = new KeyBatch(grant);
   try {
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(values), direction: "asc", nulls: "first" }],
-      { length: values.length, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(values), direction: "asc", nulls: "first" }],
+        { length: values.length, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const output = {
       probes: new Int32Array(values.length),
       locators: new Float64Array(values.length),

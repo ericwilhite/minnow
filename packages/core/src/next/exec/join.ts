@@ -89,7 +89,6 @@ import { joinKeyPageBytes } from "./join-key-size.js";
  */
 import type { JoinKind } from "../ir/ir.js";
 import type { Grant } from "../memory/governor.js";
-import { MemoryAdmissionError } from "../memory-values.js";
 import type { SpillService } from "../spill/contract.js";
 import type { PhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -1271,10 +1270,41 @@ class Prober {
   #headMemo: Map<number, number> | null = null;
   #memoBytes = 0;
 
+  /** The last room asked for the batch's probe keys (0: none yet), and the pin holding it. */
+  #keyNeed = 0;
+  #keyPin: (() => void) | null = null;
+
   constructor(readonly shared: Shared) {}
+
+  /**
+   * The batch's probe keys did not fit: their spent bytes go back, then room for one step, at
+   * least twice the last, pinned until the keys are extracted (a buffer the encoder replaces must
+   * not repay the loan mid-batch). The steps double, so retries end in the keys or a refusal.
+   */
+  #needKeys(): Promise<void> {
+    const shared = this.shared;
+    this.#keyPin?.();
+    this.#keyPin = null;
+    const required = shared.scratch.requiredBytes;
+    shared.scratch.encoded?.writer.reset();
+    shared.scratch.encodedParts?.writer.reset();
+    shared.pool.settle();
+    this.#keyNeed = Math.max(2 * required, 2 * this.#keyNeed);
+    return shared.io.needOrRefuse(this.#keyNeed, "hash join probe keys").then(() => {
+      this.#keyPin = shared.pool.pinStep();
+    });
+  }
+
+  /** The batch's keys are extracted: their step may be repaid once its buffers shrink. */
+  #keysDone(): void {
+    this.#keyPin?.();
+    this.#keyPin = null;
+    this.#keyNeed = 0;
+  }
 
   /** Frees the batch's dictionary memo. */
   release(): void {
+    this.#keysDone();
     if (this.#memoBytes > 0) this.shared.charge.free(this.#memoBytes);
     this.#memoBytes = 0;
     this.#hashMemo = null;
@@ -1411,8 +1441,9 @@ class Prober {
       } else done = extractKeys(keys, ids, 0, active, shared.scratch);
       if (done < active) {
         this.#phase = 0;
-        return shared.need(2 * shared.scratch.requiredBytes);
+        return this.#needKeys();
       }
+      this.#keysDone();
       this.#routeHashed = true;
     }
     const counts = level.groupByPartition(ids, 0, active, false);
@@ -1475,15 +1506,16 @@ class Prober {
         const step = this.#job.next();
         if (step.done !== true) return step.value ?? this.#yieldStep();
         this.#job = null;
-        if (step.value < 0) return shared.need(2 * shared.scratch.requiredBytes);
+        if (step.value < 0) return this.#needKeys();
       } else if (direct < 0) {
         const hashed = table?.hashed ?? false;
         if (extractKeys(keys, resident.rows, 0, count, shared.scratch, hashed) < count)
-          return shared.need(2 * shared.scratch.requiredBytes);
+          return this.#needKeys();
         if (table === null) shared.heads.fill(0, 0, count);
         else table.lookup(shared.scratch, count, shared.heads);
       }
     }
+    this.#keysDone();
     shared.resetKeys();
     shared.profile.probeRows += count;
     const kind = shared.kind;
@@ -1743,16 +1775,42 @@ class Prober {
         const keys = shared.spec.probeKeys
           .slice(0, correlated)
           .map((c) => columnOf(batch.columns, c));
-        const done = yield* extractKeysJob(
-          keys,
-          resident.rows,
-          0,
-          resident.count,
-          level.groupScratch,
-          work,
-          slice,
-        );
-        if (done < resident.count) throw new RangeError("A mark join's group keys did not fit");
+        const scratch = level.groupScratch;
+        let need = 0;
+        let retried = false;
+        for (;;) {
+          // After a refusal: one step, at least twice the last, pinned while the encoder
+          // replaces its buffers (a freed buffer must not repay the loan mid-key).
+          const release = need === 0 ? null : shared.pool.pinStep();
+          let done: number;
+          try {
+            done = yield* extractKeysJob(
+              keys,
+              resident.rows,
+              0,
+              resident.count,
+              scratch,
+              work,
+              slice,
+            );
+          } finally {
+            release?.();
+          }
+          if (done >= resident.count) break;
+          // Routing and lookup are done: the batch's encoded probe keys are spent.
+          shared.scratch.encoded?.writer.reset();
+          shared.scratch.encodedParts?.writer.reset();
+          scratch.encoded?.writer.reset();
+          scratch.encodedParts?.writer.reset();
+          shared.pool.settle();
+          // The spent keys' bytes may be enough: try once before borrowing.
+          if (!retried) {
+            retried = true;
+            continue;
+          }
+          need = Math.max(2 * scratch.requiredBytes, 2 * need);
+          yield shared.io.needOrRefuse(need, "hash join mark groups");
+        }
         yield* level.groups.lookupJob(level.groupScratch, resident.count, groupHeads, work, slice);
         if (shared.pool.owes) {
           level.groupScratch.encoded?.writer.reset();
@@ -1957,64 +2015,77 @@ function* compatibleJob(
     for (let i = shared.correlated; i < probeKeys.length; i++) {
       const scratch = shared.compat[i];
       if (scratch === undefined) continue;
-      yield* compatKeyJob(
+      yield* compatKeysJob(
         shared,
+        scratch,
         columnOf(batch.columns, probeKeys[i] ?? 0),
         row,
-        scratch,
-        scratch.probe,
-      );
-      const column = shared.spec.buildKeys[i] ?? 0;
-      yield* compatKeyJob(
-        shared,
-        store.chunk(column, buildRow >>> store.chunkShift),
+        store.chunk(shared.spec.buildKeys[i] ?? 0, buildRow >>> store.chunkShift),
         buildRow & store.chunkMask,
-        scratch,
-        scratch.build,
       );
-      if ((scratch.probe.nulls[0] ?? 0) !== 0 || (scratch.build.nulls[0] ?? 0) !== 0) continue;
-      if (!(yield* sameKeyJob(scratch.probe, scratch.build, shared.work, shared.slice)))
-        return false;
+      const same =
+        (scratch.probe.nulls[0] ?? 0) !== 0 ||
+        (scratch.build.nulls[0] ?? 0) !== 0 ||
+        (yield* sameKeyJob(scratch.probe, scratch.build, shared.work, shared.slice));
+      // A key that borrowed gives its buffers back before the next key asks for room.
+      dropCompat(shared);
+      if (!same) return false;
     }
     return true;
   } finally {
-    // A test that borrowed gives its key buffers back, so the loan is repaid before the next step.
-    if (shared.pool.owes) {
-      for (const scratch of shared.compat) {
-        scratch?.probe.encoded?.writer.reset();
-        scratch?.build.encoded?.writer.reset();
-      }
-      shared.pool.settle();
-    }
+    dropCompat(shared);
   }
 }
 
-/**
- * One tested key of one row into `out`. An encoder refused memory returns no key (comparing two
- * empty keys would call different keys equal): the routed batch's spent key bytes go back to the
- * pool first, then one bounded step makes room; a key that still does not fit is refused (53200).
- */
-function* compatKeyJob(
-  shared: Shared,
-  vector: Vector,
-  row: number,
-  scratch: CompatScratch,
-  out: KeyScratch,
-): SlicedJob<void> {
-  scratch.ids[0] = row;
-  if (extractKeys([vector], scratch.ids, 0, 1, out, false) === 1) return;
-  // Lookups are done when tests run: the routed batch's encoded keys are spent.
-  shared.scratch.encoded?.writer.reset();
-  shared.scratch.encodedParts?.writer.reset();
+/** Shrinks the mark test's key buffers while the pool holds a step, so its loan is repaid. */
+function dropCompat(shared: Shared): void {
+  if (!shared.pool.owes) return;
+  for (const scratch of shared.compat) {
+    scratch?.probe.encoded?.writer.reset();
+    scratch?.build.encoded?.writer.reset();
+  }
   shared.pool.settle();
-  yield shared.io.needOrRefuse(2 * out.requiredBytes, "hash join mark test");
-  if (extractKeys([vector], scratch.ids, 0, 1, out, false) === 1) return;
-  throw new MemoryAdmissionError(
-    "hash join mark test",
-    out.requiredBytes,
-    0,
-    "needs more memory than one progress step admits",
-  );
+}
+
+/**
+ * One tested key of a probe row and a build row into `scratch`. An encoder refused memory
+ * returns no key (comparing two empty keys would call different keys equal): the routed batch's
+ * spent key bytes and this pair's go back to the pool, then room for one step, at least twice
+ * the last, and both keys again inside it (`withStep`: a buffer the encoder replaces must not
+ * repay the loan mid-key). The steps double, so this ends in the keys or the governor's refusal.
+ */
+function* compatKeysJob(
+  shared: Shared,
+  scratch: CompatScratch,
+  probe: Vector,
+  probeRow: number,
+  build: Vector,
+  buildRow: number,
+): SlicedJob<void> {
+  const extract = (): boolean => {
+    scratch.ids[0] = probeRow;
+    if (extractKeys([probe], scratch.ids, 0, 1, scratch.probe, false) < 1) return false;
+    scratch.ids[0] = buildRow;
+    return extractKeys([build], scratch.ids, 0, 1, scratch.build, false) === 1;
+  };
+  let need = 0;
+  let retried = false;
+  while (!(need === 0 ? extract() : shared.pool.withStep(extract))) {
+    const required = scratch.probe.requiredBytes + scratch.build.requiredBytes;
+    // Lookups are done when tests run: the routed batch's encoded keys are spent.
+    shared.scratch.encoded?.writer.reset();
+    shared.scratch.encodedParts?.writer.reset();
+    scratch.probe.encoded?.writer.reset();
+    scratch.build.encoded?.writer.reset();
+    shared.pool.settle();
+    // The spent keys' bytes may be enough: try once before borrowing.
+    if (!retried) {
+      retried = true;
+      continue;
+    }
+    need = Math.max(2 * required, 2 * need);
+    yield shared.io.needOrRefuse(need, "hash join mark test");
+  }
 }
 
 function* sameKeyJob(

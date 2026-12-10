@@ -76,12 +76,15 @@ for (const seed of seedsFor("ddl-index-schema", [47397, 47398]))
               const keys = new KeyBatch(UNCHARGED);
               const view = c.harness.path.pin();
               try {
-                encodeKeyBatch(
-                  "equality",
-                  [{ vector: texts(["old"]), direction: "asc", nulls: "first" }],
-                  { length: 1, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [{ vector: texts(["old"]), direction: "asc", nulls: "first" }],
+                    { length: 1, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 const out = { probes: new Int32Array(2), locators: new Float64Array(2), count: 0 };
                 await view.index(aux.id, index.id).probe(keys, out);
                 expect(out.count).toBe(1);

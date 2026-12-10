@@ -28,7 +28,10 @@ it("a store in main's development layout is refused, typed, and not changed", as
   h.disk.epoch = image.epoch;
   for (const [name, contents] of image.files) {
     const file = h.disk.open(name, true);
-    file.write(bytes(contents), { at: 0 });
+    {
+      const written = bytes(contents);
+      if (file.write(written, { at: 0 }) !== written.length) throw new Error("Short test write");
+    }
     file.flush();
     file.close();
   }

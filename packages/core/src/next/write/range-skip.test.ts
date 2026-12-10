@@ -46,12 +46,15 @@ async function locate(
   type: PhysicalType = INT,
 ): Promise<number[]> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(ids, type), direction: "asc", nulls: "first" }],
-    { length: ids.length, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(ids, type), direction: "asc", nulls: "first" }],
+      { length: ids.length, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = {
     probes: new Int32Array(ids.length),
     locators: new Float64Array(ids.length),

@@ -188,13 +188,13 @@ for (const seed of seedsFor("next-hash-prepared-charge", [0xb4e3, 0xb4e4]))
         });
         const workspace = new HashWorkspace(grant, 4 * size);
         try {
-          workspace.allocate(size);
+          if (!workspace.allocate(size)) throw new Error("The test allocation was refused");
           expect(await workspace.prepare(3 * size)).toBe(true);
           expect(workspace.used).toBe(size);
           expect(grant.allocated).toBe(3 * size);
           expect(() => workspace.free(size + 1)).toThrow(RangeError);
           chargeReach.reach("reserved credit is not a live buffer");
-          workspace.allocate(size);
+          if (!workspace.allocate(size)) throw new Error("The test allocation was refused");
           expect(workspace.used).toBe(2 * size);
           expect(grant.allocated).toBe(3 * size);
           workspace.free(size);

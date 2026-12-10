@@ -43,12 +43,15 @@ const FREE = { allocate: () => true, free: () => undefined };
 /** The locator of each of `ids` in `view` (through the primary key). */
 async function locate(view: Snapshot, t: number, ids: readonly number[]): Promise<number[]> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-    { length: ids.length, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+      { length: ids.length, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = {
     probes: new Int32Array(ids.length + 1),
     locators: new Float64Array(ids.length + 1),

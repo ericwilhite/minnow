@@ -139,18 +139,21 @@ for (const seed of seedsFor("next-write-row-plan", [0xb312, 0x91])) {
               try {
                 const actual = await rowsOf(view, table);
                 expect(actual).toEqual(expected);
-                encodeKeyBatch(
-                  "equality",
-                  [
-                    {
-                      vector: ints([-1, ...selected.map((i) => need(ids[i]))]),
-                      direction: "asc",
-                      nulls: "first",
-                    },
-                  ],
-                  { length: selected.length + 1, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [
+                      {
+                        vector: ints([-1, ...selected.map((i) => need(ids[i]))]),
+                        direction: "asc",
+                        nulls: "first",
+                      },
+                    ],
+                    { length: selected.length + 1, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 const out = {
                   probes: new Int32Array(selected.length + 1),
                   locators: new Float64Array(selected.length + 1),
@@ -168,12 +171,15 @@ for (const seed of seedsFor("next-write-row-plan", [0xb312, 0x91])) {
                   ),
                 ];
                 const distinct = [...new Set(probeValues)];
-                encodeKeyBatch(
-                  "equality",
-                  [{ vector: texts(distinct), direction: "asc", nulls: "first" }],
-                  { length: distinct.length, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [{ vector: texts(distinct), direction: "asc", nulls: "first" }],
+                    { length: distinct.length, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 out.count = 0;
                 const secondary = need(
                   p.catalog.table(table)?.indexes.find((index) => index.name === "by_v"),

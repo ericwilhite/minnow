@@ -19,7 +19,14 @@ import {
   vectorOf,
   type Value,
 } from "./join-fixtures.js";
-import { ColumnStore, TIER_INT128, TIER_INT64, TIER_SAFE, nullConstant } from "./column-store.js";
+import {
+  ColumnStore,
+  TIER_INT128,
+  TIER_INT64,
+  TIER_SAFE,
+  TIER_WIDE,
+  nullConstant,
+} from "./column-store.js";
 
 const SEEDS = seedsFor("next-column-store", [0x570e, 99]);
 // A NULL constant column (all NULL, or a join's unread column) is written as one bitmap range.
@@ -61,6 +68,8 @@ describe("column store", () => {
       for (let b = 0; b < 30; b++) {
         const n = 1 + Math.floor(random() * 90);
         const wide = random() < 0.2;
+        // A few batches carry 2^1024 coefficients: later narrow rows go into a wide column.
+        const huge = b > 3 && random() < 0.15;
         const columns: Value[][] = [
           Array.from({ length: n }, () =>
             random() < 0.1 ? null : Math.floor(random() * 1000) - 500,
@@ -79,7 +88,11 @@ describe("column store", () => {
           Array.from({ length: n }, () => (random() < 0.1 ? null : random() < 0.5)),
           Array.from({ length: n }, () => (random() < 0.1 ? null : Math.floor(random() * 1e6))),
           Array.from({ length: n }, () =>
-            random() < 0.1 ? null : BigInt(Math.floor(random() * 1e6)) * (b > 20 ? 10n ** 25n : 1n),
+            random() < 0.1
+              ? null
+              : huge
+                ? 2n ** 1024n + BigInt(b)
+                : BigInt(Math.floor(random() * 1e6)) * (b > 20 ? 10n ** 25n : 1n),
           ),
         ];
         const options = {
@@ -113,6 +126,13 @@ describe("column store", () => {
           storeReach.reach("one row fits its need");
           if (chunks > 0 && types.some((_, c) => store.tier(c) > (tiers[c] ?? 0)))
             storeReach.reach("one row's need covers a tier widening");
+          if (
+            tiers[6] === TIER_WIDE &&
+            !huge &&
+            vectors[6]?.form === "flat" &&
+            columns[6]?.[0] != null
+          )
+            storeReach.reach("one narrow row's need into a wide column");
           first = 1;
         }
         const appended = take
@@ -316,6 +336,50 @@ describe("column store", () => {
     expect(storeValues(target, 0)).toEqual(values);
     target.close();
     source.close();
+    expect(ledger.held).toBe(0);
+  });
+
+  it("gives back exactly a dropped wide coefficient's bytes on truncate and reset", () => {
+    const huge = 2n ** 1024n;
+    const one = (value: bigint): Vector => ({
+      form: "flat",
+      type: ANYNUM,
+      length: 1,
+      validity: null,
+      data: {
+        layout: "decimal",
+        scale: null,
+        scales: new Uint16Array(1),
+        coefficients: { repr: "wide", values: [value] },
+        specials: null,
+      },
+    });
+    const coefficients = (store: ColumnStore) =>
+      (store.chunk(0, 0).data as { coefficients: { values: bigint[] } }).coefficients.values;
+    const ledger = new Ledger();
+    // Truncation, including a partial last chunk: every cycle returns to the same charge.
+    const chunked = new ColumnStore([ANYNUM], ledger, { chunkRows: 4 });
+    expect(chunked.append([one(3n)], null, 0, 1)).toBe(1);
+    expect(chunked.append([one(huge)], null, 0, 1)).toBe(1);
+    chunked.truncate(1);
+    const base = ledger.held;
+    expect(coefficients(chunked)[1]).toBe(0n);
+    for (let cycle = 0; cycle < 10; cycle++) {
+      expect(chunked.append([one(huge)], null, 0, 1)).toBe(1);
+      expect(ledger.held).toBeGreaterThan(base);
+      chunked.truncate(1);
+      expect(ledger.held, `cycle ${String(cycle)}`).toBe(base);
+    }
+    chunked.truncate(0);
+    expect(ledger.held).toBe(chunked.retainedBytes);
+    chunked.close();
+    // A single-chunk reset clears the slots it frees, so the charge matches what is reachable.
+    const single = new ColumnStore([ANYNUM], ledger, { targetBytes: 1 << 20 });
+    expect(single.append([one(huge)], null, 0, 1)).toBe(1);
+    single.reset(true);
+    expect(coefficients(single)[0]).toBe(0n);
+    expect(ledger.held).toBe(single.retainedBytes);
+    single.close();
     expect(ledger.held).toBe(0);
   });
 

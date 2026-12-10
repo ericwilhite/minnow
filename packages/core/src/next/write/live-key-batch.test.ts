@@ -997,12 +997,15 @@ it("keeps no grown key writer after a re-key", async () => {
     const out = { probes: new Int32Array(1), locators: new Float64Array(1), count: 0 };
     const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
     try {
-      encodeKeyBatch(
-        "equality",
-        [{ vector: texts([key]), direction: "asc", nulls: "first" }],
-        { length: 1, selection: null },
-        keys,
-      );
+      if (
+        !encodeKeyBatch(
+          "equality",
+          [{ vector: texts([key]), direction: "asc", nulls: "first" }],
+          { length: 1, selection: null },
+          keys,
+        ).done
+      )
+        throw new Error("A key batch was not encoded whole");
       await view.index(table, path.catalog.table(table)?.primaryKey ?? 0).probe(keys, out);
     } finally {
       keys.close();

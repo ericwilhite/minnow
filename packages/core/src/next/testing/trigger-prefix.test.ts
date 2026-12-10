@@ -60,12 +60,15 @@ for (const seed of seedsFor("next-trigger-prefix", [0xb7c2, 0xb7c3]))
               const charge = grant;
               const keys = new KeyBatch(grant);
               try {
-                encodeKeyBatch(
-                  "equality",
-                  [{ vector: ints([1]), direction: "asc", nulls: "first" }],
-                  { length: 1, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [{ vector: ints([1]), direction: "asc", nulls: "first" }],
+                    { length: 1, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 const locate = async (view: Snapshot) => {
                   const out = {
                     probes: new Int32Array(1),

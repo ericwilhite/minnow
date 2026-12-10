@@ -273,7 +273,10 @@ export class ByteSet {
     return h >>> 0;
   }
 
-  /** The id of the value, inserting it; −1 when the charge refused. */
+  /**
+   * The id of the value, inserting it; −1 when the charge refused.
+   * @mustUse
+   */
   add(bytes: Uint8Array, start: number, end: number): number {
     const h = this.#hash(bytes, start, end);
     const mask = this.#slots.length - 1;

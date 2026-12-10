@@ -262,7 +262,11 @@ for (const seed of seedsFor("scratch-checksum-grammar", [891, 892, 893, 894]))
           }
           // Change exactly one byte in scratch, preserving magic/owner/count/links and all
           // range integer/alignment checks. Only checksum verification can refuse this page.
-          metadata.write(frame.subarray(at, at + 1), { at: 4096 + at });
+          {
+            const written = frame.subarray(at, at + 1);
+            if (metadata.write(written, { at: 4096 + at }) !== written.length)
+              throw new Error("Short test write");
+          }
           await expect(a.close()).rejects.toThrow("Malformed scratch allocator metadata");
           expect(releases).toBe(0);
           await expect(service.create(3, refused)).rejects.toThrow(

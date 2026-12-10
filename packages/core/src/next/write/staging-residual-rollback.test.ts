@@ -37,12 +37,15 @@ const reach = createReach(
 async function probe(view: Snapshot, table: number, index: number, ids: readonly number[]) {
   const keys = new KeyBatch(FREE);
   try {
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-      { length: ids.length, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+        { length: ids.length, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = {
       probes: new Int32Array(ids.length + 1),
       locators: new Float64Array(ids.length + 1),

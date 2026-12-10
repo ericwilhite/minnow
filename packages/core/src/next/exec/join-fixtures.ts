@@ -103,15 +103,19 @@ export function vectorOf(
           specials: null,
         };
       else {
-        const limbs = new Uint32Array(n * 4);
-        values.forEach((v, i) => {
-          setInt128(limbs, i, BigInt(v ?? 0));
-        });
+        const coefficients = values.map((v) => BigInt(v ?? 0));
+        // Past 128 bits a column holds its coefficients as BigInts (the wide representation).
+        const wide = coefficients.some((v) => v >= 2n ** 127n || v < -(2n ** 127n));
+        const limbs = new Uint32Array(wide ? 0 : n * 4);
+        if (!wide)
+          coefficients.forEach((v, i) => {
+            setInt128(limbs, i, v);
+          });
         data = {
           layout: "decimal",
           scale: null,
           scales: Uint16Array.from(values, (_, i) => i % 3),
-          coefficients: { repr: "int128", limbs },
+          coefficients: wide ? { repr: "wide", values: coefficients } : { repr: "int128", limbs },
           specials: null,
         };
       }

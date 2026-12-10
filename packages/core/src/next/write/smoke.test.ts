@@ -35,12 +35,15 @@ describe("write path smoke", () => {
       [3, null],
     ]);
     const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints([2, 9]), direction: "asc", nulls: "first" }],
-      { length: 2, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints([2, 9]), direction: "asc", nulls: "first" }],
+        { length: 2, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const def = path.catalog.table(tableId);
     const out = { probes: new Int32Array(4), locators: new Float64Array(4), count: 0 };
     const result = await view.index(tableId, def?.primaryKey ?? 0).probe(keys, out);

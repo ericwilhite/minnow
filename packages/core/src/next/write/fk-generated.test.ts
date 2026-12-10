@@ -92,12 +92,15 @@ function fk(parent: number, onDelete: Action, columns: number[], name: string) {
 /** Locators of `keys` in the statement's own view. */
 async function locate(statement: Statement, table: number, keys: number[]): Promise<number[]> {
   const encoded = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(keys), direction: "asc", nulls: "first" }],
-    { length: keys.length, selection: null },
-    encoded,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+      { length: keys.length, selection: null },
+      encoded,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = {
     probes: new Int32Array(keys.length),
     locators: new Float64Array(keys.length),

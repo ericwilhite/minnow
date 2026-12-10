@@ -88,12 +88,15 @@ it.each(["create", "drop"] as const)(
         const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
         const view = path.pin();
         try {
-          encodeKeyBatch(
-            "equality",
-            [{ vector: ints([1, 2, 3]), direction: "asc", nulls: "first" }],
-            { length: 3, selection: null },
-            keys,
-          );
+          if (
+            !encodeKeyBatch(
+              "equality",
+              [{ vector: ints([1, 2, 3]), direction: "asc", nulls: "first" }],
+              { length: 3, selection: null },
+              keys,
+            ).done
+          )
+            throw new Error("A key batch was not encoded whole");
           const out = { probes: new Int32Array(3), locators: new Float64Array(3), count: 0 };
           await view.index(table, index).probe(keys, out);
           expect(out.count).toBe(3);

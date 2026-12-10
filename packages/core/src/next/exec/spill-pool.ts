@@ -391,7 +391,23 @@ export class SpillIo {
         : this.needOrRefuse(decoded.needed, refuse));
       this.#checkOpen();
       decoded = decodePage(page.bytes, types, this.pool);
-      if ("needed" in decoded) throw new RangeError("A spill page could not be decoded");
+      if ("needed" in decoded && refuse !== undefined) {
+        // A misaligned page asks for its aligned copy first and its BigInts only once copied:
+        // room for both together within the same step, or the typed refusal.
+        await this.needOrRefuse(decoded.needed, refuse);
+        this.#checkOpen();
+        decoded = decodePage(page.bytes, types, this.pool);
+      }
+      if ("needed" in decoded) {
+        if (refuse !== undefined)
+          throw new MemoryAdmissionError(
+            refuse,
+            decoded.needed,
+            0,
+            "needs more memory than one progress step admits",
+          );
+        throw new RangeError("A spill page could not be decoded");
+      }
     }
     if (decoded.alignedBytes !== undefined) {
       // Decoder views now own the aligned copy. Drop the original before giving its charge
@@ -405,11 +421,17 @@ export class SpillIo {
     return decoded;
   }
 
-  /** Encodes and appends one staging chunk as a page of `run`. */
+  /** `need`, or `needOrRefuse` as `refuse` when the caller names one. */
+  #room(bytes: number, refuse: string | undefined): Promise<void> {
+    return refuse === undefined ? this.need(bytes) : this.needOrRefuse(bytes, refuse);
+  }
+
+  /** Encodes and appends one staging chunk as a page of `run` (`refuse`: see `stage`). */
   async flush(
     staging: ColumnStore,
     run: SpilledRun,
     header: { run: number; partition: number },
+    refuse?: string,
   ): Promise<void> {
     if (staging.rows === 0) return;
     this.onFlush?.(staging);
@@ -425,7 +447,7 @@ export class SpillIo {
     };
     let page = this.pages.encode(pageHeader, columns, staging.rows);
     if (page === null) {
-      await this.need(this.pages.growthFor(columns, staging.rows));
+      await this.#room(this.pages.growthFor(columns, staging.rows), refuse);
       page = this.pages.encode(pageHeader, columns, staging.rows);
       if (page === null) throw new RangeError("A spill page could not be encoded");
     }
@@ -435,7 +457,11 @@ export class SpillIo {
     this.reset(staging);
   }
 
-  /** Appends rows to a staging store, flushing it as it fills; one oversized row at a time. */
+  /**
+   * Appends rows to a staging store, flushing it as it fills; one oversized row at a time.
+   * `refuse` names a caller whose steps can collide with another loan it holds: a second loan
+   * is refused typed (53200) as `refuse`, not with the pool's invariant error.
+   */
   async stage(
     staging: ColumnStore,
     run: SpilledRun,
@@ -444,6 +470,7 @@ export class SpillIo {
     ids: ArrayLike<number> | null,
     from: number,
     count: number,
+    refuse?: string,
   ): Promise<void> {
     let done = 0;
     while (done < count) {
@@ -455,11 +482,11 @@ export class SpillIo {
         this.onFlush === null &&
         staging.appendNeed(vectors, row) > Math.max(staging.targetBytes, 64 * 1024)
       ) {
-        await this.flush(staging, run, header);
+        await this.flush(staging, run, header, refuse);
         // The input's payload is already owned. One loan funds the borrowed-row
         // views and page replacement together; no staging arena is copied first.
         const metadata = staging.types.length * SORT_ROW_VIEW_BYTES;
-        await this.need(staging.appendNeed(vectors, row) + metadata + 64 * 1024);
+        await this.#room(staging.appendNeed(vectors, row) + metadata + 64 * 1024, refuse);
         const release = this.pool.pinStep();
         try {
           if (!this.pool.allocate(metadata)) throw new RangeError("Spill row views not admitted");
@@ -495,12 +522,12 @@ export class SpillIo {
         staging.rows === 1 &&
         PageWriter.encodedBytes(staging.vectors(), 1) > staging.targetBytes
       ) {
-        await this.flush(staging, run, header);
+        await this.flush(staging, run, header, refuse);
         continue;
       }
       if (done >= count) break;
       if (staging.rows > 0) {
-        await this.flush(staging, run, header);
+        await this.flush(staging, run, header, refuse);
         continue;
       }
       // Not even one row fits an empty staging chunk: room for exactly that row, which then
@@ -513,11 +540,11 @@ export class SpillIo {
       // until both the row and page have left, even across internal arena frees.
       const release = this.pool.pinStep();
       try {
-        await this.need(staging.retainedBytes + 2 * rowBytes + 64 * 1024);
+        await this.#room(staging.retainedBytes + 2 * rowBytes + 64 * 1024, refuse);
         const one = staging.append(vectors, ids, from + done, 1);
         if (one === 0) throw new RangeError("A spill staging row could not be allocated");
         done += one;
-        await this.flush(staging, run, header);
+        await this.flush(staging, run, header, refuse);
       } finally {
         release();
       }

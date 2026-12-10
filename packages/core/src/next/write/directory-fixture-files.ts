@@ -55,7 +55,10 @@ export function simulatedImage(
   disk.epoch = image.epoch;
   for (const [name, b64] of Object.entries(image.files)) {
     const f = disk.open(name, false);
-    f.write(Uint8Array.from(Buffer.from(b64, "base64")), { at: 0 });
+    {
+      const written = Uint8Array.from(Buffer.from(b64, "base64"));
+      if (f.write(written, { at: 0 }) !== written.length) throw new Error("Short test write");
+    }
     f.flush();
     f.close();
   }

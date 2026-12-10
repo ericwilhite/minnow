@@ -21,7 +21,8 @@ for (const seed of seedsFor("sim-disk-append", [27921, 27922, 27923, 27924]))
       const prefix: number[] = [];
       for (let at = 0; at < 256; at++) {
         const bytes = bytesOf(1 + Math.floor(random() * 2048), at);
-        writer.write(bytes, { at: prefix.length });
+        if (writer.write(bytes, { at: prefix.length }) !== bytes.length)
+          throw new Error("Short test write");
         prefix.push(...bytes);
         const current = growing.files.get("growth")?.current;
         if (current === undefined) throw new Error("missing image");

@@ -41,12 +41,15 @@ const ALL = { lower: null, upper: null };
 const FREE = { allocate: () => true, free: () => undefined };
 function key(n: number): Uint8Array {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints([n]), direction: "asc", nulls: "first" }],
-    { length: 1, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints([n]), direction: "asc", nulls: "first" }],
+      { length: 1, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const result = keys.key(0).slice();
   keys.close();
   return result;

@@ -150,7 +150,7 @@ it.each(seedsFor("next-hash-private-headroom", [0xb4d5, 0xb4d6]))(
           spillable: false,
         });
         try {
-          workspace.allocate(size);
+          if (!workspace.allocate(size)) throw new Error("The test allocation was refused");
           expect(grant.held).toBeGreaterThanOrEqual(3 * size);
           expect(() => workspace.allocate(1)).toThrow(HashHeadroomError);
           reach.reach("private excluded");

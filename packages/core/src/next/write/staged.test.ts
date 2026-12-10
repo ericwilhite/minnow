@@ -55,12 +55,15 @@ async function insertIn(
 /** Row ids the primary key holds for `ids` in `view` (one per found key). */
 async function probe(view: Snapshot, t: number, ids: readonly number[]): Promise<number> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-    { length: ids.length, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+      { length: ids.length, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = {
     probes: new Int32Array(ids.length + 1),
     locators: new Float64Array(ids.length + 1),
@@ -274,12 +277,15 @@ describe("staged large transactions", () => {
     const located: number[] = [];
     for (const id of [5, 42]) {
       const keys = new KeyBatch(FREE);
-      encodeKeyBatch(
-        "equality",
-        [{ vector: ints([id]), direction: "asc", nulls: "first" }],
-        { length: 1, selection: null },
-        keys,
-      );
+      if (
+        !encodeKeyBatch(
+          "equality",
+          [{ vector: ints([id]), direction: "asc", nulls: "first" }],
+          { length: 1, selection: null },
+          keys,
+        ).done
+      )
+        throw new Error("A key batch was not encoded whole");
       const out = { probes: new Int32Array(2), locators: new Float64Array(2), count: 0 };
       await view.index(t, need(view.catalog.table(t)?.primaryKey)).probe(keys, out);
       keys.close();

@@ -55,7 +55,8 @@ for (const seed of seedsFor("scratch-metadata", [881, 882, 883, 884]))
         },
         async write(page: number, bytes: Uint8Array) {
           expect(control.allocated).toBe(SCRATCH_CONTROL_BYTES);
-          metadata.write(bytes, { at: page * 4096 });
+          if (metadata.write(bytes, { at: page * 4096 }) !== bytes.length)
+            throw new Error("Short test write");
         },
         async reset() {
           metadata.truncate(0);
@@ -157,7 +158,8 @@ it("streams release descriptors without retaining an extent-sized array", async 
         if (meta.read(target, { at: page * 4096 }) !== target.length) throw Error("short metadata");
       },
       async write(page: number, bytes: Uint8Array) {
-        meta.write(bytes, { at: page * 4096 });
+        if (meta.write(bytes, { at: page * 4096 }) !== bytes.length)
+          throw new Error("Short test write");
       },
       async reset() {
         meta.truncate(0);
@@ -327,7 +329,10 @@ it("refuses damaged ownership pages without returning their extents for reuse", 
     b = await service.create(2, refused);
   await a.append(new Uint8Array(4096));
   await b.append(new Uint8Array(4096)); // evicts a's ownership page to scratch
-  meta.write(new Uint8Array([0xff]), { at: 40 });
+  {
+    const written = new Uint8Array([0xff]);
+    if (meta.write(written, { at: 40 }) !== written.length) throw new Error("Short test write");
+  }
   await expect(a.close()).rejects.toThrow("Malformed scratch allocator metadata");
   await expect(service.create(3, refused)).rejects.toThrow("Malformed scratch allocator metadata");
   await service.close();

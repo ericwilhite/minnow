@@ -74,12 +74,15 @@ async function locate(
   try {
     const def = path.catalog.table(tableId);
     const batchKeys = new KeyBatch(FREE);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
-      { length: keys.length, selection: null },
-      batchKeys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+        { length: keys.length, selection: null },
+        batchKeys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = {
       probes: new Int32Array(keys.length),
       locators: new Float64Array(keys.length),
@@ -108,12 +111,15 @@ describe("modify", () => {
       const view = s.view;
       const def = path.catalog.table(t);
       const keys = new KeyBatch(FREE);
-      encodeKeyBatch(
-        "equality",
-        [{ vector: ints([2]), direction: "asc", nulls: "first" }],
-        { length: 1, selection: null },
-        keys,
-      );
+      if (
+        !encodeKeyBatch(
+          "equality",
+          [{ vector: ints([2]), direction: "asc", nulls: "first" }],
+          { length: 1, selection: null },
+          keys,
+        ).done
+      )
+        throw new Error("A key batch was not encoded whole");
       const out = { probes: new Int32Array(1), locators: new Float64Array(1), count: 0 };
       await view.index(t, def?.primaryKey ?? 0).probe(keys, out);
       const nameId = def?.columns[1]?.id ?? 0;
@@ -634,12 +640,15 @@ describe("sequences and catalog", () => {
     const probe = async (target: WritePathImpl) => {
       const view = target.pin();
       const keys = new KeyBatch(FREE);
-      encodeKeyBatch(
-        "equality",
-        [{ vector: ints([5]), direction: "asc", nulls: "first" }],
-        { length: 1, selection: null },
-        keys,
-      );
+      if (
+        !encodeKeyBatch(
+          "equality",
+          [{ vector: ints([5]), direction: "asc", nulls: "first" }],
+          { length: 1, selection: null },
+          keys,
+        ).done
+      )
+        throw new Error("A key batch was not encoded whole");
       const out = { probes: new Int32Array(4), locators: new Float64Array(4), count: 0 };
       await view.index(t, indexId).probe(keys, out);
       view.release();
@@ -672,12 +681,15 @@ describe("index reads", () => {
     );
     const view = path.pin();
     const keys = new KeyBatch(FREE);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints([5, 6]), direction: "asc", nulls: "first" }],
-      { length: 2, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints([5, 6]), direction: "asc", nulls: "first" }],
+        { length: 2, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = { probes: new Int32Array(2), locators: new Float64Array(2), count: 0 };
     const reader = view.index(t, indexId);
     const seen: Array<[number, number]> = [];
@@ -714,12 +726,15 @@ describe("snapshot isolation of deletes", () => {
     await autocommit(path, (s) => s.table(t).delete(batch(locators([two ?? 0], t)), null));
     expect(await rowsOf(before, t)).toEqual([[1], [2]]);
     const keys = new KeyBatch(FREE);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints([2]), direction: "asc", nulls: "first" }],
-      { length: 1, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints([2]), direction: "asc", nulls: "first" }],
+        { length: 1, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = { probes: new Int32Array(1), locators: new Float64Array(1), count: 0 };
     await before.index(t, path.catalog.table(t)?.primaryKey ?? 0).probe(keys, out);
     expect(out.count).toBe(1);

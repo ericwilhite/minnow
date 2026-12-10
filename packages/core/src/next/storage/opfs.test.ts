@@ -282,7 +282,11 @@ describe("review B1-p2b: acquisition cleanup and the epoch counter", () => {
   it("2: refuses an exhausted counter and a malformed one in a used store; a short read is no reset", async () => {
     const exhausted = new SimDisk();
     const epochFile = exhausted.open("epoch", true);
-    epochFile.write(encodeEpochSlot(Number.MAX_SAFE_INTEGER), { at: 0 });
+    {
+      const written = encodeEpochSlot(Number.MAX_SAFE_INTEGER);
+      if (epochFile.write(written, { at: 0 }) !== written.length)
+        throw new Error("Short test write");
+    }
     epochFile.close();
     await expect(backendOver(exhausted).acquire({ timeoutMs: 200 })).rejects.toThrow(/exhausted/u);
 
@@ -290,10 +294,16 @@ describe("review B1-p2b: acquisition cleanup and the epoch counter", () => {
     const used = await backendOver(malformed).acquire();
     await used.release();
     const garbage = malformed.open("data", true);
-    garbage.write(new Uint8Array([1]), { at: 0 });
+    {
+      const written = new Uint8Array([1]);
+      if (garbage.write(written, { at: 0 }) !== written.length) throw new Error("Short test write");
+    }
     garbage.close();
     const file = malformed.open("epoch", true);
-    file.write(new Uint8Array(EPOCH_SLOT_BYTES + 16).fill(0x5a), { at: 0 });
+    {
+      const written = new Uint8Array(EPOCH_SLOT_BYTES + 16).fill(0x5a);
+      if (file.write(written, { at: 0 }) !== written.length) throw new Error("Short test write");
+    }
     file.close();
     await expect(backendOver(malformed).acquire({ timeoutMs: 200 })).rejects.toThrow(
       StoreCorruptionError,

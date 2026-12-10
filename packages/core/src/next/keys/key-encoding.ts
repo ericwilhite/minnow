@@ -600,6 +600,7 @@ function writeSlot(writer: KeyWriter, flat: FlatVector, index: number, sort: boo
  * Encodes the key of every active row of `batch`, from active index `from` on, into `out`
  * (sort or equality mode), reusing its buffers. Columns are read straight from flat, constant and
  * dictionary vectors. Bounded and charged: see `KeyBatchResult`.
+ * @mustUse
  */
 export function encodeKeyBatch(
   mode: "sort" | "equality",

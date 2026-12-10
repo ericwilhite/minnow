@@ -114,6 +114,8 @@ async function mark(capBytes: number): Promise<boolean | null | undefined> {
 
 it("a mark test whose wide key needs memory stays false, never NULL", async () => {
   expect(await mark(64 * MiB)).toBe(false);
-  // At 8.5 MiB the routing and lookup fit, but the mark test's key encoder is refused memory.
+  // At 8.25 and 8.5 MiB the routing and lookup fit, but the mark test's key encoder is refused
+  // memory; at 8.25 MiB the unchecked count made the mark NULL.
+  expect(await mark(8.25 * MiB)).toBe(false);
   expect(await mark(8.5 * MiB)).toBe(false);
 }, 60_000);

@@ -62,12 +62,15 @@ async function load(path: WritePathImpl, t: number, from: number, to: number): P
 
 async function probe(view: Snapshot, t: number, index: number, keys: number[]): Promise<number[]> {
   const encoded = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(keys), direction: "asc", nulls: "first" }],
-    { length: keys.length, selection: null },
-    encoded,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+      { length: keys.length, selection: null },
+      encoded,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(16), locators: new Float64Array(16), count: 0 };
   await view.index(t, index).probe(encoded, out);
   encoded.close();

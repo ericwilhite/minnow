@@ -65,12 +65,15 @@ async function checkIndex(view: Snapshot, table: number, index: number, values: 
   const keys = new KeyBatch(FREE);
   const cursor = view.index(table, index).range({ lower: null, upper: null }, "asc");
   try {
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(values), direction: "asc", nulls: "first" }],
-      { length: values.length, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(values), direction: "asc", nulls: "first" }],
+        { length: values.length, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = {
       probes: new Int32Array(values.length + 1),
       locators: new Float64Array(values.length + 1),
@@ -288,12 +291,15 @@ async function scenario(backend: Backend, plan: Plan) {
         }
         const keys = new KeyBatch(FREE);
         try {
-          encodeKeyBatch(
-            "equality",
-            [{ vector: ints(event.values), direction: "asc", nulls: "first" }],
-            { length: event.values.length, selection: null },
-            keys,
-          );
+          if (
+            !encodeKeyBatch(
+              "equality",
+              [{ vector: ints(event.values), direction: "asc", nulls: "first" }],
+              { length: event.values.length, selection: null },
+              keys,
+            ).done
+          )
+            throw new Error("A key batch was not encoded whole");
           expect(
             found.sort((a, b) => a.row - b.row),
             "historical backfill has the original keys and row IDs",

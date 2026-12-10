@@ -19,12 +19,15 @@ for (const backend of ["memory", "sim"] as const)
   it(`keeps only the live key 9 after delete, reopen and staged rollback (${backend})`, async () => {
     const h = new Harness("strict", backend, 4);
     const keys = new KeyBatch(FREE);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints([9]), direction: "asc", nulls: "first" }],
-      { length: 1, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints([9]), direction: "asc", nulls: "first" }],
+        { length: 1, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     let p = await h.open(),
       table = 0;
     try {

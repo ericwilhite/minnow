@@ -320,12 +320,15 @@ for (const seed of seedsFor("next-snapshot-native-indexes", [0xb28b, 0xb28c]))
                     [2, ints(wanted.map((n) => -n))],
                     [3, texts([`${wide ? "x".repeat(3000) : "k"}0`])],
                   ] as const) {
-                    encodeKeyBatch(
-                      "equality",
-                      [{ vector, direction: "asc", nulls: "first" }],
-                      { length: vector.length, selection: null },
-                      keys,
-                    );
+                    if (
+                      !encodeKeyBatch(
+                        "equality",
+                        [{ vector, direction: "asc", nulls: "first" }],
+                        { length: vector.length, selection: null },
+                        keys,
+                      ).done
+                    )
+                      throw new Error("A key batch was not encoded whole");
                     const hits = {
                       probes: new Int32Array(values.length),
                       locators: new Float64Array(values.length),

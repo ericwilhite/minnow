@@ -874,7 +874,11 @@ export class ColumnStore {
       if (column === undefined) continue;
       const source = sources[c];
       const one: Rows = { ids: [row], from: 0, count: 1 };
-      const tier = source === undefined ? column.tier : this.#tierNeedVector(column, source, one);
+      // The column never narrows: a narrow row into a wide column is stored wide.
+      const tier =
+        source === undefined
+          ? column.tier
+          : Math.max(column.tier, this.#tierNeedVector(column, source, one));
       bytes += this.#tierGrowth(column, tier, newChunk);
       if (source !== undefined) bytes += this.#wideBytesVector(column, source, one, tier);
       if (column.layout !== "varlen" || source === undefined) continue;
@@ -923,12 +927,44 @@ export class ColumnStore {
     return fresh + wider * (column.chunks.length + (newChunk ? 1 : 0)) + held;
   }
 
+  /**
+   * Clears the wide coefficients of slots `from … to` of chunk `k` of `column` and returns the
+   * bytes their BigInts were charged (`#chargeWide`, `#upgrade`), so a dropped row frees exactly
+   * its payload and no retained array keeps it alive.
+   */
+  #dropWide(column: Column, k: number, from: number, to: number): number {
+    if (column.layout !== "decimal" || column.tier !== TIER_WIDE) return 0;
+    const data = column.chunks[k]?.data as Decimal | undefined;
+    if (data?.coefficients.repr !== "wide") return 0;
+    const values = data.coefficients.values;
+    let bytes = 0;
+    for (let i = from; i < to; i++) {
+      bytes += bigintBytes(values[i] ?? 0n);
+      values[i] = 0n;
+    }
+    return bytes;
+  }
+
+  /** Gives back `bytes` of dropped wide coefficients. */
+  #freeWide(bytes: number): void {
+    const freed = Math.min(bytes, this.#wideBytes);
+    if (freed === 0) return;
+    this.#free(freed);
+    this.#wideBytes -= freed;
+  }
+
   /** Drops rows past `rows`, freeing whole chunks beyond it. */
   truncate(rows: number): void {
     if (this.#draining) throw new TypeError("Cannot truncate after a terminal chunk transfer");
     if (rows < 0 || rows > this.rows) throw new RangeError("Truncate outside the store");
     const keep = Math.ceil(rows / this.chunkRows);
+    let wide = 0;
     for (const column of this.#columns) {
+      for (let k = Math.max(0, keep - 1); k < column.chunks.length; k++) {
+        const start = k === keep - 1 ? rows - k * this.chunkRows : 0;
+        const end = Math.max(0, Math.min(this.chunkRows, this.rows - k * this.chunkRows));
+        wide += this.#dropWide(column, k, start, end);
+      }
       while (column.chunks.length > keep) {
         const k = column.chunks.length - 1;
         const chunk = column.chunks.pop();
@@ -943,6 +979,7 @@ export class ColumnStore {
         this.#free(bytes);
       }
     }
+    this.#freeWide(wide);
     this.rows = rows;
     const last = keep - 1;
     if (last >= 0) {
@@ -962,6 +999,7 @@ export class ColumnStore {
    */
   reset(shrink = false): void {
     if (this.#draining) throw new TypeError("Cannot reset after a terminal chunk transfer");
+    for (const column of this.#columns) this.#dropWide(column, 0, 0, this.rows);
     this.rows = 0;
     for (const column of this.#columns) {
       const bitmap = column.bitmaps[0];

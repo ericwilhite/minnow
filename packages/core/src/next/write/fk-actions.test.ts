@@ -51,12 +51,15 @@ function fk(parent: number | "self", onDelete: "restrict" | "cascade" | "setNull
 async function locate(path: WritePathImpl, table: number, keys: number[]): Promise<number[]> {
   const view = path.pin();
   const encoded = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(keys), direction: "asc", nulls: "first" }],
-    { length: keys.length, selection: null },
-    encoded,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+      { length: keys.length, selection: null },
+      encoded,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = {
     probes: new Int32Array(keys.length),
     locators: new Float64Array(keys.length),

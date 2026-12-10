@@ -152,12 +152,15 @@ for (const seed of seedsFor("next-row-rules-fk", [0xb7b2, 0xb7b3]))
                   throw new Error("missing PK");
                 const encoded = new KeyBatch(grant);
                 try {
-                  encodeKeyBatch(
-                    "equality",
-                    [{ vector: ints([1]), direction: "asc", nulls: "first" }],
-                    { length: 1, selection: null },
-                    encoded,
-                  );
+                  if (
+                    !encodeKeyBatch(
+                      "equality",
+                      [{ vector: ints([1]), direction: "asc", nulls: "first" }],
+                      { length: 1, selection: null },
+                      encoded,
+                    ).done
+                  )
+                    throw new Error("A key batch was not encoded whole");
                   const out = {
                     probes: new Int32Array(1),
                     locators: new Float64Array(1),

@@ -55,12 +55,15 @@ it.each(seedsFor("next-trigger-prefix-targets", [0xb5cc]))(
             const pin = statement.readOwn(),
               keys = new KeyBatch({ allocate: () => true, free: () => undefined });
             try {
-              encodeKeyBatch(
-                "equality",
-                [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-                { length: n, selection: null },
-                keys,
-              );
+              if (
+                !encodeKeyBatch(
+                  "equality",
+                  [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+                  { length: n, selection: null },
+                  keys,
+                ).done
+              )
+                throw new Error("A key batch was not encoded whole");
               const out = { probes: new Int32Array(n), locators: new Float64Array(n), count: 0 };
               await pin.index(table.id, table.primaryKey).probe(keys, out);
               expect(out.count).toBe(n);

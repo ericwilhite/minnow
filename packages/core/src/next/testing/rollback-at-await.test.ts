@@ -134,12 +134,15 @@ interface Model {
 async function locate(view: Snapshot, table: number, keys: readonly number[]): Promise<number[]> {
   const encoded = new KeyBatch(FREE);
   try {
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
-      { length: keys.length, selection: null },
-      encoded,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+        { length: keys.length, selection: null },
+        encoded,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = {
       probes: new Int32Array(keys.length + 1),
       locators: new Float64Array(keys.length + 1),

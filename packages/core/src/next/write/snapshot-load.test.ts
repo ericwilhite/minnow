@@ -1758,7 +1758,11 @@ for (const seed of seedsFor("next-snapshot-source-stability", [0xb283, 0xb284]))
                 if (offset === 0) starts++;
                 if (spool !== undefined && starts === 2 && offset === 0) {
                   const changed = (first[bitByte] ?? 0) ^ 1;
-                  file.write(new Uint8Array([changed]), { at: 4096 + bitByte });
+                  {
+                    const written = new Uint8Array([changed]);
+                    if (file.write(written, { at: 4096 + bitByte }) !== written.length)
+                      throw new Error("Short test write");
+                  }
                 }
                 const changing = starts > 1 && mode !== "stable retry";
                 if (changing && mode === "truncated") throw new Error("source truncated");

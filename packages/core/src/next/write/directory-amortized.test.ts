@@ -146,12 +146,15 @@ for (const seed of seedsFor("next-directory-append", [27951, 27952, 27953, 27954
 async function locateKey(statement: Statement, table: number, id: number): Promise<number> {
   const keys = new KeyBatch(FREE);
   try {
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints([id]), direction: "asc", nulls: "first" }],
-      { length: 1, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints([id]), direction: "asc", nulls: "first" }],
+        { length: 1, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const output = { probes: new Int32Array(2), locators: new Float64Array(2), count: 0 };
     await statement.view
       .index(table, statement.view.catalog.table(table)?.primaryKey ?? 0)

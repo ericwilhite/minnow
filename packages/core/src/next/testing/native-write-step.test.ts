@@ -100,12 +100,15 @@ for (const seed of seedsFor("next-native-write-owner-step", [0xb70f, 0xb710]))
                 spillable: false,
               });
               keys = new KeyBatch(keysGrant);
-              encodeKeyBatch(
-                "equality",
-                [{ vector: texts(["v0"]), direction: "asc", nulls: "first" }],
-                { length: 1, selection: null },
-                keys,
-              );
+              if (
+                !encodeKeyBatch(
+                  "equality",
+                  [{ vector: texts(["v0"]), direction: "asc", nulls: "first" }],
+                  { length: 1, selection: null },
+                  keys,
+                ).done
+              )
+                throw new Error("A key batch was not encoded whole");
               expect(keysGrant.allocate(16)).toBe(true);
             }
             tx = await core.harness.path.begin();

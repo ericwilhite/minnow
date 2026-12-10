@@ -9,11 +9,33 @@ import ts from "typescript";
 
 const create = ESLintUtils.RuleCreator(() => "https://github.com/ericwilhite/minnow");
 
+const tagged = (declaration) =>
+  ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === "mustUse");
+
+/**
+ * Whether `declaration` or a member it implements or overrides carries `@mustUse`: a concrete
+ * `Pool.allocate` inherits the tag of `ByteCharge.allocate`.
+ */
+function taggedOrInherited(checker, declaration, seen = new Set()) {
+  if (declaration === undefined || seen.has(declaration)) return false;
+  seen.add(declaration);
+  if (tagged(declaration)) return true;
+  const owner = declaration.parent;
+  const name = declaration.name?.getText?.();
+  if (name === undefined || owner === undefined) return false;
+  if (!ts.isClassLike(owner) && !ts.isInterfaceDeclaration(owner)) return false;
+  for (const clause of owner.heritageClauses ?? [])
+    for (const base of clause.types) {
+      const member = checker.getTypeAtLocation(base).getProperty(name);
+      for (const inherited of member?.getDeclarations() ?? [])
+        if (taggedOrInherited(checker, inherited, seen)) return true;
+    }
+  return false;
+}
+
 function mustUse(checker, call) {
   const signature = checker.getResolvedSignature(call);
-  const declaration = signature?.getDeclaration();
-  if (declaration === undefined) return false;
-  return ts.getJSDocTags(declaration).some((tag) => tag.tagName.text === "mustUse");
+  return taggedOrInherited(checker, signature?.getDeclaration());
 }
 
 function isFunction(node) {
@@ -59,7 +81,8 @@ export const mustUseRule = create({
           if (node.operator === "void") check(node.argument);
           return;
         case "SequenceExpression":
-          for (const part of node.expressions) check(part);
+          // Every operand but the last is discarded on its own (see SequenceExpression below).
+          check(node.expressions[node.expressions.length - 1]);
           return;
         case "AwaitExpression":
         case "ChainExpression":
@@ -94,8 +117,17 @@ export const mustUseRule = create({
       // receiver's value unless an onFulfilled callback takes it as a parameter.
       if (["then", "catch", "finally"].includes(name) && callee.type === "MemberExpression") {
         const [onFulfilled] = node.arguments;
+        // A named handler (`.then(checkCount)`) takes the value; so does a callback with a
+        // parameter, unless it only hands that parameter on (`.then((n) => n)`).
+        const forwards = (fn) =>
+          fn.params[0]?.type === "Identifier" &&
+          returnsOf(fn).some((v) => v.type === "Identifier" && v.name === fn.params[0].name);
         const consumed =
-          name === "then" && isFunction(onFulfilled) && onFulfilled.params.length > 0;
+          name === "then" &&
+          onFulfilled !== undefined &&
+          (isFunction(onFulfilled)
+            ? onFulfilled.params.length > 0 && !forwards(onFulfilled)
+            : onFulfilled.type !== "Literal" && onFulfilled.type !== "SpreadElement");
         if (!consumed) check(callee.object);
         for (const argument of node.arguments)
           if (isFunction(argument)) for (const value of returnsOf(argument)) check(value);
@@ -115,6 +147,10 @@ export const mustUseRule = create({
     };
     return {
       ExpressionStatement: (node) => check(node.expression),
+      // `(store.append(1), 0)`: the leading operands are discarded however the result is used.
+      SequenceExpression: (node) => {
+        for (const part of node.expressions.slice(0, -1)) check(part);
+      },
       ArrowFunctionExpression: voidCallback,
       FunctionExpression: voidCallback,
     };

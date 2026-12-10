@@ -34,10 +34,18 @@ for (const seed of seedsFor("next-closed-disk-fixture", [0xb2fb, 0xb2fc]))
             const d = new SimDisk({ ...options, seed: s });
             d.epoch = 7;
             const f = d.open("data", false);
-            f.write(initial, { at: 0 });
+            if (f.write(initial, { at: 0 }) !== initial.length) throw new Error("Short test write");
             f.flush();
-            f.write(new Uint8Array(4).fill(byte), { at: 2 });
-            f.write(new Uint8Array([byte, byte]), { at: f.getSize() });
+            {
+              const written = new Uint8Array(4).fill(byte);
+              if (f.write(written, { at: 2 }) !== written.length)
+                throw new Error("Short test write");
+            }
+            {
+              const written = new Uint8Array([byte, byte]);
+              if (f.write(written, { at: f.getSize() }) !== written.length)
+                throw new Error("Short test write");
+            }
             d.open("empty", false).close();
             return { d, f };
           };
@@ -69,14 +77,22 @@ for (const seed of seedsFor("next-closed-disk-fixture", [0xb2fb, 0xb2fc]))
             const change = (disk: SimDisk, observe: boolean) => {
               const h = disk.open("data", false),
                 length = h.getSize();
-              h.write(new Uint8Array([branch + 1, 99]), { at: length });
+              {
+                const written = new Uint8Array([branch + 1, 99]);
+                if (h.write(written, { at: length }) !== written.length)
+                  throw new Error("Short test write");
+              }
               if (observe) {
                 for (const v of views) expect(v.bytes).toEqual(v.expected);
                 const bytes = state(disk).current;
                 views.push({ bytes, expected: bytes.slice() });
               }
               reach.reach("isolated append");
-              h.write(new Uint8Array([42]), { at: 0 });
+              {
+                const written = new Uint8Array([42]);
+                if (h.write(written, { at: 0 }) !== written.length)
+                  throw new Error("Short test write");
+              }
               reach.reach("isolated overwrite");
               h.truncate(length + 1);
               reach.reach("isolated truncate");
@@ -114,13 +130,22 @@ for (const seed of seedsFor("next-closed-disk-fingerprint", [0xb2fd, 0xb2fe]))
           const options = { flush: "honest" as "honest" | "lying" },
             source = new SimDisk(options),
             handle = source.open("data", false);
-          handle.write(initial, { at: 0 });
+          if (handle.write(initial, { at: 0 }) !== initial.length)
+            throw new Error("Short test write");
           handle.flush();
           options.flush = "lying";
-          handle.write(new Uint8Array([17]), { at: 1 });
+          {
+            const written = new Uint8Array([17]);
+            if (handle.write(written, { at: 1 }) !== written.length)
+              throw new Error("Short test write");
+          }
           handle.truncate(initial.length + 1);
           handle.flush();
-          handle.write(new Uint8Array([23]), { at: 0 });
+          {
+            const written = new Uint8Array([23]);
+            if (handle.write(written, { at: 0 }) !== written.length)
+              throw new Error("Short test write");
+          }
           handle.truncate(initial.length + 2);
           handle.close();
           const fork = closedDiskFixture(source),

@@ -82,6 +82,7 @@ export class SemanticStep {
       } catch (error) {
         this.release(owner);
         // A cancelled admission may have reserved room without consuming it yet.
+        // eslint-disable-next-line minnow/must-use -- a zero-byte allocation only marks the step consumed
         this.pool.allocate(0);
         this.pool.settle();
         throw error;

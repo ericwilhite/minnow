@@ -1815,6 +1815,7 @@ export const COLUMN_STORE_REACH = [
   "selected null constant",
   "one row fits its need",
   "one row's need covers a tier widening",
+  "one narrow row's need into a wide column",
 ] as const;
 
 /** Join output demand over every expression shape and placement (join-demand-expressions). */

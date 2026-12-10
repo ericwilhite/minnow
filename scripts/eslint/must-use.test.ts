@@ -20,6 +20,14 @@ declare class Store {
   free(n: number): number;
 }
 declare const store: Store;
+interface Charge {
+  /** @mustUse */
+  allocate(n: number): boolean;
+}
+declare class Pool implements Charge {
+  allocate(n: number): boolean;
+}
+declare function checkCount(n: number): void;
 declare const maybe: Store | undefined;
 declare const other: Store;
 declare const flag: boolean;
@@ -46,6 +54,10 @@ export async function cases(): Promise<number> {
   [1, 2].forEach(() => { return store.append(1); }); // flag
   void Promise.resolve().then(() => { return store.append(1); }); // flag
   void store.appendAsync(1).then(() => undefined); // flag
+  void store.appendAsync(1).then((n) => n); // flag
+  const x = (maybe?.append(1), 0); // flag
+  new Pool().allocate(1); // flag
+  void store.appendAsync(1).then(checkCount); // ok
   void store.appendAsync(1).then((n) => { if (n !== 1) throw new Error("short"); }); // ok
   const blocks = [1, 2].map(() => { return store.append(1); }); // ok
   store.free(1); // ok
@@ -54,7 +66,7 @@ export async function cases(): Promise<number> {
   const taken = await store.appendAsync(1); // ok
   const counts = [1, 2].map(() => store.append(1)); // ok
   const later = Promise.resolve().then(() => store.append(1)); // ok
-  return kept + taken + counts.length + blocks.length + (flag ? store.append(1) : 0) + (await later); // ok
+  return x + kept + taken + counts.length + blocks.length + (flag ? store.append(1) : 0) + (await later); // ok
 }
 `;
 
@@ -93,7 +105,7 @@ it("flags each discarded @mustUse result and accepts each used one", async () =>
   const flagged = [...new Set(result?.messages.map((m) => m.line))].sort((a, b) => a - b);
   const lines = FIXTURE.split("\n");
   const expected = lines.flatMap((line, i) => (line.endsWith("// flag") ? [i + 1] : []));
-  expect(expected.length).toBe(15);
+  expect(expected.length).toBe(18);
   expect(flagged.map((line) => lines[line - 1]?.trim())).toEqual(
     expected.map((line) => lines[line - 1]?.trim()),
   );

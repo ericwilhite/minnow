@@ -115,12 +115,15 @@ describe("DROP INDEX published by another publication", () => {
     for (const run of runs) expect(live.has(run.entries.extent.offset)).toBe(false);
     // The old snapshot's catalog still has the index; its pinned root still reaches the runs.
     const keys = new KeyBatch(FREE);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints([1, 2, 3, 4, 5]), direction: "asc", nulls: "first" }],
-      { length: 5, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints([1, 2, 3, 4, 5]), direction: "asc", nulls: "first" }],
+        { length: 5, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = { probes: new Int32Array(16), locators: new Float64Array(16), count: 0 };
     await old.index(t, indexId).probe(keys, out);
     keys.close();

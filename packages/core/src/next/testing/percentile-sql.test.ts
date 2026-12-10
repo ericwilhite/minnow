@@ -39,12 +39,15 @@ async function deleteThirds(core: StorageCore, rows: number): Promise<void> {
         throw new Error("Fixture locator layouts");
       ids.length = count;
       for (let i = 0; i < count; i++) ids.data.values[i] = 3 * i;
-      encodeKeyBatch(
-        "equality",
-        [{ vector: ids, direction: "asc", nulls: "first" }],
-        { length: count, selection: null },
-        keys,
-      );
+      if (
+        !encodeKeyBatch(
+          "equality",
+          [{ vector: ids, direction: "asc", nulls: "first" }],
+          { length: count, selection: null },
+          keys,
+        ).done
+      )
+        throw new Error("A key batch was not encoded whole");
       const matches = { probes: probes.data.values, locators: locators.data.values, count: 0 };
       expect(await statement.view.index(table.id, index).probe(keys, matches)).toEqual({
         done: true,

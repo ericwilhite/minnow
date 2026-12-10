@@ -83,12 +83,15 @@ for (const seed of seedsFor("next-trigger-prefix-lifecycle", [0xb7cc, 0xb7cd]))
                 `INSERT INTO t VALUES ${ids.map((n) => `(${String(n)},${String(n * 10)})`).join(",")}`,
               );
               await started; // a real committed flush is paused before publication
-              encodeKeyBatch(
-                "equality",
-                [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-                { length: count, selection: null },
-                keys,
-              );
+              if (
+                !encodeKeyBatch(
+                  "equality",
+                  [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+                  { length: count, selection: null },
+                  keys,
+                ).done
+              )
+                throw new Error("A key batch was not encoded whole");
               tx = await h.path.begin();
               const root = tx.statement({
                 rules: () => ({ check: () => null, generate: () => undefined }),

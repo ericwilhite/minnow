@@ -161,12 +161,15 @@ for (const seed of seedsFor("next-write-partial-delta-rollback", [0xb3d0]))
               for (const def of defs) {
                 const keys = new KeyBatch(FREE),
                   input = def.role === "primary" ? [0, ...ids] : [0, ...values];
-                encodeKeyBatch(
-                  "equality",
-                  [{ vector: ints(input), direction: "asc", nulls: "first" }],
-                  { length: input.length, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [{ vector: ints(input), direction: "asc", nulls: "first" }],
+                    { length: input.length, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 const out = {
                   probes: new Int32Array(input.length + 1),
                   locators: new Float64Array(input.length + 1),
@@ -197,12 +200,15 @@ for (const seed of seedsFor("next-write-partial-delta-rollback", [0xb3d0]))
               for (const def of defs) {
                 const keys = new KeyBatch(FREE),
                   input = s.remove ? [0] : def.role === "primary" ? [0, ...ids] : [0, ...values];
-                encodeKeyBatch(
-                  "equality",
-                  [{ vector: ints(input), direction: "asc", nulls: "first" }],
-                  { length: input.length, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [{ vector: ints(input), direction: "asc", nulls: "first" }],
+                    { length: input.length, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 const out = {
                   probes: new Int32Array(input.length + 1),
                   locators: new Float64Array(input.length + 1),

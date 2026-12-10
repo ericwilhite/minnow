@@ -108,15 +108,18 @@ function memoryIndex(def: IndexDef): IndexReader {
   const byKey = new Map<string, number[]>();
   const probeKeys = new KeyBatch(keyCharge);
   const column = SEGMENT.get(def.columnIds[0] ?? 0) ?? [];
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(column), direction: "asc", nulls: "last" }],
-    {
-      length: column.length,
-      selection: null,
-    },
-    probeKeys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(column), direction: "asc", nulls: "last" }],
+      {
+        length: column.length,
+        selection: null,
+      },
+      probeKeys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   column.forEach((_, position) => {
     const key = hex(probeKeys.key(position));
     byKey.set(key, [...(byKey.get(key) ?? []), packLocator(0, position)]);
@@ -259,15 +262,18 @@ async function pointRead(
   id: number,
 ): Promise<number | null> {
   const keys = new KeyBatch(keyCharge); // reused across executions of the prepared plan
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints([id]), direction: "asc", nulls: "last" }],
-    {
-      length: 1,
-      selection: null,
-    },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints([id]), direction: "asc", nulls: "last" }],
+      {
+        length: 1,
+        selection: null,
+      },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out: ProbeOutput = { probes: new Int32Array(1), locators: new Float64Array(1), count: 0 };
   await settle(view.index(TABLE, PRIMARY).probe(keys, out)); // unique, capacity ≥ keys: one call
   if (out.count === 0) return null;
@@ -293,15 +299,18 @@ async function pointRead(
 
 async function joinProbe(view: Snapshot, probeCustomers: readonly number[]): Promise<number[][]> {
   const keys = new KeyBatch(keyCharge);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(probeCustomers), direction: "asc", nulls: "last" }],
-    {
-      length: probeCustomers.length,
-      selection: null,
-    },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(probeCustomers), direction: "asc", nulls: "last" }],
+      {
+        length: probeCustomers.length,
+        selection: null,
+      },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out: ProbeOutput = { probes: new Int32Array(3), locators: new Float64Array(3), count: 0 };
   const pairs: number[][] = [];
   const reader = view.index(TABLE, BY_CUSTOMER);

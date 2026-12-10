@@ -80,12 +80,15 @@ const reach = createReach("next-write-staged", REACH);
 /** Locators of `ids` in `view` (each id present exactly once). */
 async function locate(view: Snapshot, t: number, ids: readonly number[]): Promise<number[]> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-    { length: ids.length, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+      { length: ids.length, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = {
     probes: new Int32Array(ids.length + 1),
     locators: new Float64Array(ids.length + 1),
@@ -136,12 +139,15 @@ async function check(path: WritePathImpl, t: number, model: Map<number, number>,
     }
     const keys = new KeyBatch(FREE);
     const absent = Array.from({ length: 20 }, (_, k) => 5000 + k);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(absent), direction: "asc", nulls: "first" }],
-      { length: absent.length, selection: null },
-      keys,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(absent), direction: "asc", nulls: "first" }],
+        { length: absent.length, selection: null },
+        keys,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = { probes: new Int32Array(32), locators: new Float64Array(32), count: 0 };
     await view.index(t, need(view.catalog.table(t)?.primaryKey)).probe(keys, out);
     keys.close();

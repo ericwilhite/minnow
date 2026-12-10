@@ -93,12 +93,15 @@ it("a dropped table's cold index reader changes the bytes kept by an old view", 
       const keys = new KeyBatch({ allocate: () => true, free: () => undefined });
       const out = { probes: new Int32Array(4), locators: new Float64Array(4), count: 0 };
       try {
-        encodeKeyBatch(
-          "equality",
-          [{ vector: ints([2]), direction: "asc", nulls: "first" }],
-          { length: 1, selection: null },
-          keys,
-        );
+        if (
+          !encodeKeyBatch(
+            "equality",
+            [{ vector: ints([2]), direction: "asc", nulls: "first" }],
+            { length: 1, selection: null },
+            keys,
+          ).done
+        )
+          throw new Error("A key batch was not encoded whole");
         await view.index(table.id, key).probe(keys, out);
       } finally {
         keys.close();

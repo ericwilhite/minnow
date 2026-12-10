@@ -203,12 +203,15 @@ const reach = createReach("next-write-extent-deltas", REACH);
 
 async function locate(statement: Statement, table: number, id: number): Promise<number> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints([id]), direction: "asc", nulls: "first" }],
-    { length: 1, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints([id]), direction: "asc", nulls: "first" }],
+      { length: 1, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(2), locators: new Float64Array(2), count: 0 };
   await statement.view
     .index(table, statement.view.catalog.table(table)?.primaryKey ?? 0)

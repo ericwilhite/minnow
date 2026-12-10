@@ -1236,14 +1236,23 @@ class Evaluator implements Operator {
       varlenBytes: 4096,
     }));
     block.truncate(0);
-    for (;;) {
-      const taken = block.appendFrom(store, this.#heldColumns, ids, at, count);
-      if (taken > 0) {
-        this.#blockRows = taken;
-        return block;
-      }
-      yield this.io.need(block.appendFromNeed(store, this.#heldColumns, ids[at] ?? 0));
+    let taken = block.appendFrom(store, this.#heldColumns, ids, at, count);
+    if (taken === 0) {
+      // Not even one row fits: room for exactly that row once, then it or a typed refusal.
+      const need = block.appendFromNeed(store, this.#heldColumns, ids[at] ?? 0);
+      yield this.io.needOrRefuse(need, "window block row");
+      // One step: an arena that grows frees its old buffer, which must not repay the loan.
+      taken = this.pool.withStep(() => block.appendFrom(store, this.#heldColumns, ids, at, 1));
+      if (taken === 0)
+        throw new MemoryAdmissionError(
+          "window block row",
+          need,
+          0,
+          "needs more memory than one progress step admits",
+        );
     }
+    this.#blockRows = taken;
+    return block;
   }
 
   /** A streaming partition's rows from a store: staged to its run a block at a time. */
@@ -1444,7 +1453,7 @@ class Evaluator implements Operator {
     const staged = (this.#staged ??= this.#staging());
     const run = (this.#run ??= new SpilledRun());
     const header = { run: 0, partition: this.profile.partitions };
-    yield this.io.stage(staged, run, header, columns, null, from, count);
+    yield this.io.stage(staged, run, header, columns, null, from, count, "window spill");
     this.#rows += count;
   }
 
@@ -1485,9 +1494,9 @@ class Evaluator implements Operator {
       for (let k = 0; k < held.chunkCount; k++) {
         const vectors = this.spec.types.map((_, c) => held.chunk(c, k));
         const rows = Math.min(held.chunkRows, held.rows - k * held.chunkRows);
-        await this.io.stage(staging, run, header, vectors, null, 0, rows);
+        await this.io.stage(staging, run, header, vectors, null, 0, rows, "window spill");
       }
-      await this.io.flush(staging, run, header);
+      await this.io.flush(staging, run, header, "window spill");
     } finally {
       staging.close();
     }
@@ -1500,8 +1509,8 @@ class Evaluator implements Operator {
     const staging = this.#staging();
     const header = { run: 0, partition: this.profile.partitions };
     try {
-      await this.io.stage(staging, run, header, columns, null, row, 1);
-      await this.io.flush(staging, run, header);
+      await this.io.stage(staging, run, header, columns, null, row, 1, "window spill");
+      await this.io.flush(staging, run, header, "window spill");
     } finally {
       staging.close();
     }
@@ -1587,7 +1596,12 @@ class Evaluator implements Operator {
     const run = (this.#run ??= new SpilledRun());
     const staged = this.#staged;
     if (staged !== null) {
-      yield this.io.flush(staged, run, { run: 0, partition: this.profile.partitions });
+      yield this.io.flush(
+        staged,
+        run,
+        { run: 0, partition: this.profile.partitions },
+        "window spill",
+      );
       staged.close();
       this.#staged = null;
     }
@@ -1973,8 +1987,20 @@ class Evaluator implements Operator {
           segment.reset(true);
           let done = from;
           while (done < end) {
-            const taken = segment.append(held, null, done, end - done);
-            if (taken === 0) yield this.io.need(segment.appendNeed(held, done));
+            let taken = segment.append(held, null, done, end - done);
+            if (taken === 0) {
+              // One row, room for it once, then that row or a typed refusal.
+              const need = segment.appendNeed(held, done);
+              yield this.io.needOrRefuse(need, "window default segment");
+              taken = this.pool.withStep(() => segment.append(held, null, done, 1));
+              if (taken === 0)
+                throw new MemoryAdmissionError(
+                  "window default segment",
+                  need,
+                  0,
+                  "needs more memory than one progress step admits",
+                );
+            }
             done += taken;
           }
           yield* this.#push(segment.vectors(), scratch, at + from, end - from, n);
@@ -2042,10 +2068,13 @@ class Evaluator implements Operator {
                 ? output.gather.appendNeed([fallback], taken)
                 : output.gather.appendFromNeed(source, [0], output.ids[taken] ?? 0);
             yield this.io.needOrRefuse(need, "window value gather");
-            const retried =
-              useDefault && fallback !== null
-                ? output.gather.append([fallback], null, taken, end - taken)
-                : output.gather.appendFrom(source, [0], output.ids, taken, end - taken);
+            const gather = output.gather;
+            const value = fallback;
+            const retried = this.pool.withStep(() =>
+              useDefault && value !== null
+                ? gather.append([value], null, taken, end - taken)
+                : gather.appendFrom(source, [0], output.ids, taken, end - taken),
+            );
             if (retried === 0)
               throw new MemoryAdmissionError(
                 "window value gather",

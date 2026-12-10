@@ -117,12 +117,15 @@ const HOT = "h".repeat(1000);
 async function holders(path: WritePathImpl, t: number, index: number): Promise<number> {
   const view = path.pin();
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: texts([HOT]), direction: "asc", nulls: "first" }],
-    { length: 1, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: texts([HOT]), direction: "asc", nulls: "first" }],
+      { length: 1, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(8192), locators: new Float64Array(8192), count: 0 };
   const result = await view.index(t, index).probe(keys, out);
   keys.close();
@@ -239,12 +242,15 @@ it("independent merges of one popular key climb levels (review B3-p2b-2 B4, the 
   expect(Math.max(...runs.map((run) => run.level))).toBeGreaterThanOrEqual(4);
   const view = path.pin();
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: texts(["hot"]), direction: "asc", nulls: "first" }],
-    { length: 1, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: texts(["hot"]), direction: "asc", nulls: "first" }],
+      { length: 1, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(256), locators: new Float64Array(256), count: 0 };
   await view.index(t, index.id).probe(keys, out);
   keys.close();

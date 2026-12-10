@@ -1148,7 +1148,9 @@ export class PartitionStream {
           if (taken === 0) {
             const need = this.#out.appendNeed(page.columns, row);
             yield this.host.io.needOrRefuse(need, "window stream output");
-            taken = this.#out.append(page.columns, null, row, 1);
+            // One step: a column whose arena grows frees its old buffer, which must not repay
+            // the loan before the later columns are written.
+            taken = this.host.pool.withStep(() => this.#out.append(page.columns, null, row, 1));
             if (taken === 0)
               throw new MemoryAdmissionError(
                 "window stream output",
@@ -1509,7 +1511,7 @@ export class PartitionStream {
   *#fill(append: () => number, need: () => number): SlicedJob<void> {
     if (append() !== 0) return;
     yield this.host.io.needOrRefuse(need(), "window stream value");
-    if (append() === 0)
+    if (this.host.pool.withStep(append) === 0)
       throw new MemoryAdmissionError(
         "window stream value",
         need(),

@@ -51,12 +51,15 @@ export async function probe(
   const view = path.pin();
   try {
     const encoded = new KeyBatch(FREE);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
-      { length: keys.length, selection: null },
-      encoded,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+        { length: keys.length, selection: null },
+        encoded,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     const out = { probes: new Int32Array(4096), locators: new Float64Array(4096), count: 0 };
     await view.index(t, indexId).probe(encoded, out);
     encoded.close();
@@ -224,12 +227,15 @@ async function probeIn(
 ): Promise<number[]> {
   const view = statement.view;
   const encoded = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(ids), direction: "asc", nulls: "first" }],
-    { length: ids.length, selection: null },
-    encoded,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(ids), direction: "asc", nulls: "first" }],
+      { length: ids.length, selection: null },
+      encoded,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(64), locators: new Float64Array(64), count: 0 };
   await view.index(t, view.catalog.table(t)?.primaryKey ?? 0).probe(encoded, out);
   encoded.close();

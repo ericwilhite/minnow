@@ -212,16 +212,19 @@ for (const seed of seedsFor("next-catalog-key-limit-policy", [0xb512]))
           } else {
             const keys = new KeyBatch(UNCHARGED);
             try {
-              encodeKeyBatch(
-                "equality",
-                index.columnIds.map((id) => ({
-                  vector: need(columns[table.columns.findIndex((c) => c.id === id)]),
-                  direction: "asc",
-                  nulls: "first",
-                })),
-                { length: 1, selection: null },
-                keys,
-              );
+              if (
+                !encodeKeyBatch(
+                  "equality",
+                  index.columnIds.map((id) => ({
+                    vector: need(columns[table.columns.findIndex((c) => c.id === id)]),
+                    direction: "asc",
+                    nulls: "first",
+                  })),
+                  { length: 1, selection: null },
+                  keys,
+                ).done
+              )
+                throw new Error("A key batch was not encoded whole");
               expect(keys.key(0).length).toBeLessThanOrEqual(indexMaximumKeyBytes(index, table));
             } finally {
               keys.close();
@@ -340,12 +343,15 @@ for (const seed of seedsFor("next-catalog-long-key-sql", [0xb513]))
                   const pinned = core.harness.path.pin(),
                     keys = new KeyBatch(UNCHARGED);
                   try {
-                    encodeKeyBatch(
-                      "equality",
-                      [{ vector: texts([value]), direction: "asc", nulls: "first" }],
-                      { length: 1, selection: null },
-                      keys,
-                    );
+                    if (
+                      !encodeKeyBatch(
+                        "equality",
+                        [{ vector: texts([value]), direction: "asc", nulls: "first" }],
+                        { length: 1, selection: null },
+                        keys,
+                      ).done
+                    )
+                      throw new Error("A key batch was not encoded whole");
                     const found: number[] = [];
                     await pinned.index(def.id, index.id).resolve(keys.key(0), found);
                     expect(found).toHaveLength(1);
@@ -381,12 +387,15 @@ for (const seed of seedsFor("next-catalog-long-key-sql", [0xb513]))
                 );
               const keys = new KeyBatch(UNCHARGED);
               try {
-                encodeKeyBatch(
-                  "equality",
-                  [{ vector: texts(["a"]), direction: "asc", nulls: "first" }],
-                  { length: 1, selection: null },
-                  keys,
-                );
+                if (
+                  !encodeKeyBatch(
+                    "equality",
+                    [{ vector: texts(["a"]), direction: "asc", nulls: "first" }],
+                    { length: 1, selection: null },
+                    keys,
+                  ).done
+                )
+                  throw new Error("A key batch was not encoded whole");
                 const found: number[] = [];
                 await old.index(def.id, key.id).resolve(keys.key(0), found);
                 expect(found).toHaveLength(1);

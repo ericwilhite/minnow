@@ -530,11 +530,13 @@ describe("batched key encoding", () => {
           rows[row]?.map((value, c) =>
             (forms[c] ?? "flat") === "constant" ? (rows[0]?.[c] ?? null) : value,
           ) ?? [];
-        encodeKeyBatch("sort", keyColumns, { length, selection }, out);
+        if (!encodeKeyBatch("sort", keyColumns, { length, selection }, out).done)
+          throw new Error("A key batch was not encoded whole");
         active.forEach((row, k) => {
           expect(hex(out.key(k))).toBe(hex(sortKey(columns, effective(row))));
         });
-        encodeKeyBatch("equality", keyColumns, { length, selection }, out);
+        if (!encodeKeyBatch("equality", keyColumns, { length, selection }, out).done)
+          throw new Error("A key batch was not encoded whole");
         active.forEach((row, k) => {
           expect(hex(out.key(k))).toBe(hex(equalityKey(columns, effective(row))));
         });
@@ -551,11 +553,13 @@ describe("batched key encoding", () => {
       false,
     );
     const columns = [{ vector, direction: "asc" as const, nulls: "last" as const }];
-    encodeKeyBatch("sort", columns, { length: 64, selection: null }, out);
+    if (!encodeKeyBatch("sort", columns, { length: 64, selection: null }, out).done)
+      throw new Error("A key batch was not encoded whole");
     const buffer = out.writer.bytes;
     const offsets = out.offsets;
     for (let round = 0; round < 10; round++)
-      encodeKeyBatch("sort", columns, { length: 64, selection: null }, out);
+      if (!encodeKeyBatch("sort", columns, { length: 64, selection: null }, out).done)
+        throw new Error("A key batch was not encoded whole");
     expect(out.writer.bytes).toBe(buffer);
     expect(out.offsets).toBe(offsets);
   });
@@ -642,7 +646,8 @@ describe("batched key memory (review A1-3 finding 4)", () => {
     );
     const vector = textVector(values);
     const whole = new KeyBatch(unlimited, Infinity);
-    encodeKeyBatch("sort", column(vector), { length: 50, selection: null }, whole);
+    if (!encodeKeyBatch("sort", column(vector), { length: 50, selection: null }, whole).done)
+      throw new Error("A key batch was not encoded whole");
     const expected = Array.from({ length: 50 }, (_, k) => hex(whole.key(k)));
     const governor = new Governor(16 * MiB);
     const grant = await governor.admit({

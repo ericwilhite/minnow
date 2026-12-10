@@ -779,12 +779,15 @@ for (const seed of seedsFor("next-native-child-capture", [0xb61d, 0xb61e]))
                 const pin = f.statement.readOwn(),
                   keys = new KeyBatch(f.grant, 4096, 4096);
                 try {
-                  encodeKeyBatch(
-                    "equality",
-                    [{ vector: ints([key]), direction: "asc", nulls: "first" }],
-                    { length: 1, selection: null },
-                    keys,
-                  );
+                  if (
+                    !encodeKeyBatch(
+                      "equality",
+                      [{ vector: ints([key]), direction: "asc", nulls: "first" }],
+                      { length: 1, selection: null },
+                      keys,
+                    ).done
+                  )
+                    throw new Error("A key batch was not encoded whole");
                   const support = child.indexes.find((index) => index.id === fk.supportIndexId);
                   if (!support) throw new Error("Missing support index");
                   const rows = await new ViewIndex(

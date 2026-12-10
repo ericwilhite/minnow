@@ -90,18 +90,21 @@ async function check(
     const primary = index.id === def?.primaryKey;
     const keys = new KeyBatch(FREE);
     try {
-      encodeKeyBatch(
-        "equality",
-        [
-          {
-            vector: ints(tested.map((k) => (primary ? k : k * 10))),
-            direction: "asc",
-            nulls: "first",
-          },
-        ],
-        { length: tested.length, selection: null },
-        keys,
-      );
+      if (
+        !encodeKeyBatch(
+          "equality",
+          [
+            {
+              vector: ints(tested.map((k) => (primary ? k : k * 10))),
+              direction: "asc",
+              nulls: "first",
+            },
+          ],
+          { length: tested.length, selection: null },
+          keys,
+        ).done
+      )
+        throw new Error("A key batch was not encoded whole");
       const out = { probes: new Int32Array(1024), locators: new Float64Array(1024), count: 0 };
       await view.index(t, index.id).probe(keys, out);
       const found = Array.from(out.probes.subarray(0, out.count), (probe) => tested[probe] ?? -1);

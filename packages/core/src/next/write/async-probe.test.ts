@@ -119,12 +119,15 @@ for (const seed of seedsFor("next-write-async-probe", [0xb3c6]))
                   keys = new KeyBatch({ allocate: () => true, free: () => undefined });
                 try {
                   const query = [0, 1, 0, 2, 99];
-                  encodeKeyBatch(
-                    "equality",
-                    [{ vector: ints(query), direction: "asc", nulls: "first" }],
-                    { length: query.length, selection: null },
-                    keys,
-                  );
+                  if (
+                    !encodeKeyBatch(
+                      "equality",
+                      [{ vector: ints(query), direction: "asc", nulls: "first" }],
+                      { length: query.length, selection: null },
+                      keys,
+                    ).done
+                  )
+                    throw new Error("A key batch was not encoded whole");
                   const expected = query.flatMap((key, probe) =>
                     ids
                       .filter((id) => values[id] === key && (beforeDelete || id !== 0))

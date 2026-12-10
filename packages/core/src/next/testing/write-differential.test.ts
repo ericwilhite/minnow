@@ -222,12 +222,15 @@ async function locate(
   key: number,
 ): Promise<number | null> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints([key]), direction: "asc", nulls: "first" }],
-    { length: 1, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints([key]), direction: "asc", nulls: "first" }],
+      { length: 1, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(4), locators: new Float64Array(4), count: 0 };
   await view.index(table, index).probe(keys, out);
   keys.close();
@@ -241,12 +244,15 @@ async function probeAll(
   values: readonly number[],
 ): Promise<number> {
   const keys = new KeyBatch(FREE);
-  encodeKeyBatch(
-    "equality",
-    [{ vector: ints(values), direction: "asc", nulls: "first" }],
-    { length: values.length, selection: null },
-    keys,
-  );
+  if (
+    !encodeKeyBatch(
+      "equality",
+      [{ vector: ints(values), direction: "asc", nulls: "first" }],
+      { length: values.length, selection: null },
+      keys,
+    ).done
+  )
+    throw new Error("A key batch was not encoded whole");
   const out = { probes: new Int32Array(4096), locators: new Float64Array(4096), count: 0 };
   const result = await view.index(table, index).probe(keys, out);
   keys.close();

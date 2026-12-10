@@ -47,13 +47,16 @@ function key(value: string): Uint8Array {
   const batch = new KeyBatch(FREE);
   try {
     const v = texts([value]);
-    encodeKeyBatch(
-      "equality",
-      [{ vector: v, direction: "asc", nulls: "first" }],
-      { length: 1, selection: null },
-      batch,
-      0,
-    );
+    if (
+      !encodeKeyBatch(
+        "equality",
+        [{ vector: v, direction: "asc", nulls: "first" }],
+        { length: 1, selection: null },
+        batch,
+        0,
+      ).done
+    )
+      throw new Error("A key batch was not encoded whole");
     return batch.key(0).slice();
   } finally {
     batch.close();
