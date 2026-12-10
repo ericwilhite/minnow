@@ -1,5 +1,5 @@
-/** Accepted UPDATE images only. A bounded optional accelerator: capture refusal requests reset,
- * never fails a legal write. These bytes are owner-session state, never WAL or stored format.
+/** A bounded optional accelerator: declining a capture requests a live query reset. Accepted
+ * effects stay charged until the transaction ends. They are owner-session state, never stored.
  */
 import { stringBytes } from "../memory/governor.js";
 import type { RekeyEffect } from "../access/changes.js";
@@ -9,9 +9,25 @@ import type { ByteBudget } from "../storage/extents.js";
 import { encodeKeyBatch, type KeyBatch } from "../keys/key-encoding.js";
 import { ByteWriter } from "./bytes.js";
 import { encodeColumn, sourceSlot } from "./columns.js";
+import { keyInputBytes, keyValueBytes } from "./step-charge.js";
 
 const KEY_BYTES = 2048;
 export const LIVE_REKEY_TRANSACTION_BYTES = 128 * 1024;
+
+/** What `captureRekey` takes from its budget for one row of `table`: 0 when it has no primary key
+ * (nothing is captured) or names a column it lacks (the capture resets). */
+export function rekeyBytes(table: TableDef): number {
+  const index = table.indexes.find((candidate) => candidate.id === table.primaryKey);
+  if (index === undefined) return 0;
+  let bytes = 8192 + stringBytes(table.name);
+  for (const id of index.columnIds) {
+    const column = table.columns.find((candidate) => candidate.id === id);
+    if (column === undefined) return 0;
+    bytes += 2 * KEY_BYTES + 1024 + stringBytes(column.name);
+  }
+  return bytes;
+}
+
 export function captureRekey(
   table: TableDef,
   old: readonly Vector[],
@@ -25,11 +41,21 @@ export function captureRekey(
 ): RekeyEffect | "reset" | null {
   const index = table.indexes.find((candidate) => candidate.id === table.primaryKey);
   if (index === undefined) return null;
-  let bytes = 8192 + stringBytes(table.name);
-  for (const id of index.columnIds) {
-    const column = table.columns.find((candidate) => candidate.id === id);
-    if (column === undefined) return "reset";
-    bytes += 2 * KEY_BYTES + 1024 + stringBytes(column.name);
+  const bytes = rekeyBytes(table);
+  if (bytes === 0) return "reset";
+  // A key that might not fit the live key batch's first buffer is past `KEY_BYTES` too, so it is
+  // refused before it is encoded (each encode resets the writer to that buffer first): the capture
+  // never grows the writer outside its separate capture reservation (LIVE_KEY_WRITER_UNSTEPPED).
+  // The bound is the key's encoded length, exact but for a decimal (`keyValueBytes`).
+  const plan = { rows: Uint16Array.of(row), from: 0, count: 1 };
+  for (const vectors of [old, next]) {
+    let bound = 0;
+    for (const id of index.columnIds) {
+      const vector = vectors[table.columns.findIndex((column) => column.id === id)];
+      if (vector === undefined) return "reset";
+      bound += 1 + keyValueBytes(vector.type) + keyInputBytes(vector, plan);
+    }
+    if (bound > keys.writer.initialBytes) return "reset";
   }
   let charged = false;
   try {

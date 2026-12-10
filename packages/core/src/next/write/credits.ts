@@ -638,6 +638,19 @@ export class WriteCredits {
     };
   }
 
+  /** Raises a prepared row step's floor (`protectRows`) by `bytes` when the row account holds
+   * them or grows by them at once; false, unchanged, otherwise or with no prepared step. */
+  extendRowStep(bytes: number): boolean {
+    this.#check();
+    if (this.#rowStep === 0) return false;
+    const idle = this.rows.held - this.rows.allocated - this.rows.loaned;
+    const need = this.#rowFloor - this.rows.allocated - this.rows.loaned + bytes;
+    if (idle < need && !this.rows.tryGrow(need - idle)) return false;
+    this.#rowFloor += bytes;
+    this.#changed?.();
+    return true;
+  }
+
   /**
    * Keeps the row credit a write step waits beside (`WritePathImpl.#waitForRows`): `bytes`
    * beyond the account's live allocations and loans stay while it waits, as a prepared step's

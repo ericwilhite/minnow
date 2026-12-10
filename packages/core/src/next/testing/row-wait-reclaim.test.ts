@@ -187,6 +187,21 @@ for (const seed of seedsFor("next-row-wait-reclaim", [0x6201, 0x6202]))
                   boolean,
                 ],
             ),
+          // Funding the old-version tombstones changes where an UPDATE first needs to wait.
+          // Four 2.5 MB rows at these caps get to the row wait after metadata admission.
+          fc
+            .tuple(
+              fc.constantFrom<readonly [number, number]>(
+                [32, 5],
+                [36, 5],
+                [36, 6],
+                [40, 6],
+                [40, 7],
+                [44, 7],
+              ),
+              fc.boolean(),
+            )
+            .map(([[cap, width], all]) => [cap, 2_500_000, width * MiB, 4, all] as const),
         ),
         async ([cap, first, second, rowCount, everyRow]) => {
           reach.beginHistory();
