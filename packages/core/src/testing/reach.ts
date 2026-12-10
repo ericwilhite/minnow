@@ -4446,7 +4446,13 @@ export const SORT_DICTIONARY_REACH = [
   "appended dictionary prefix",
   "raw octets",
   "codebook bound",
-  "mixed encoding fallback",
+  "mixed encoding interned",
+  "dictionary after plain stretch",
+  "selected plain rows",
+  "plain stretch past codebook bound",
+  "constant batch interned",
+  "exact codebook bound",
+  "direct route over mixed payload",
   "borrow-only receiver",
 ] as const;
 
@@ -13588,7 +13594,7 @@ export const WRITE_GROUP_MINIMUM_REACH = [
 
 export const WRITE_GROUP_FITTING_REACH = [
   "actual short-value buffers",
-  "no emit-step growth",
+  "no required emit-step growth",
   "serialized tails charged before append",
   "shared buffers dropped before refund",
   "exact stored rows",
@@ -13836,11 +13842,34 @@ export const WRITE_DICTIONARY_PREFLIGHT_REACH = [
   "unused optional prepayment reclaimed",
   "preflight precedes every group buffer",
   "competing live allocation",
-  "no emit growth or minimum increase",
+  "no required emit growth or minimum increase",
   "bounded plain fallback",
   "plentiful dictionary retained",
+  "surplus taken, governor free",
+  "optional emit growth observed",
+  "dictionary resized while emitting",
   "exact NULL and UTF8 rows",
   "zero final charge",
+] as const;
+
+export const WRITER_DICTIONARY_FLIP_REACH = [
+  "surplus refused, governor free",
+  "same encoding across writes",
+  "governor refused mid-chunk",
+  "mixed chunk",
+  "columnar sort over mixed chunk",
+  "grouping certificate over mixed chunk",
+  "percentile certificate over mixed chunk",
+  "PG exact",
+  "request arrives after growth",
+  "growth refused while queued",
+  "queued request admitted",
+  "grown credit given back",
+  "large plain values",
+  "codebook entries exact",
+  "abort inside plain windows",
+  "one-row windows read each page once",
+  "abort on codebook read",
 ] as const;
 
 export const WRITE_LOAN_NOTIFICATION_REACH = [

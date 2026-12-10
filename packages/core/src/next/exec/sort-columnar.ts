@@ -262,7 +262,8 @@ export class ColumnarSortOperator implements Operator {
     }
     const count = this.#dictionaries.filter((d) => d !== null).length;
     if (!count) return { batch, bytes: 0 };
-    const bytes = count * (128 + batch.length * 4);
+    // Codes, plus an all-NULL validity a NULL constant batch may need.
+    const bytes = count * (128 + batch.length * 4 + 4 * Math.ceil(batch.length / 32));
     if (!this.#charge.allocate(bytes)) return null;
     let published = false;
     try {
@@ -271,17 +272,33 @@ export class ColumnarSortOperator implements Operator {
         const dictionary = this.#dictionaries[c];
         if (!dictionary) continue;
         const source = batch.columns[c];
-        if (source?.form !== "dictionary") return null;
-        const translation = yield* dictionary.translate(source.dictionary, this.#slice);
-        if (translation === null) return null;
         const codes = new Int32Array(batch.length);
-        for (let row = 0; row < batch.length; row++)
-          codes[row] = translation[source.codes[row] ?? 0] ?? 0;
+        let validity = source === undefined || source.form === "constant" ? null : source.validity;
+        if (source?.form === "dictionary") {
+          const translation = yield* dictionary.translate(source.dictionary, this.#slice);
+          if (translation === null) return null;
+          for (let row = 0; row < batch.length; row++)
+            codes[row] = translation[source.codes[row] ?? 0] ?? 0;
+        } else if (source?.form === "flat") {
+          // A plain stretch of the same column (page/writer.ts turns a chunk plain under memory
+          // pressure): its rows join this dictionary, so the batch keeps the columnar route.
+          if (!(yield* dictionary.encode(source, batch.selection, codes, this.#slice))) return null;
+        } else if (source?.form === "constant") {
+          // A group written before the column existed reads its default as one constant.
+          const value = source.value;
+          if (value.validity !== null && ((value.validity[0] ?? 0) & 1) === 0)
+            validity = new Uint32Array(Math.ceil(batch.length / 32));
+          else {
+            const one = new Int32Array(1);
+            if (!(yield* dictionary.encode(value, null, one, this.#slice))) return null;
+            codes.fill(one[0] ?? 0);
+          }
+        } else return null;
         columns[c] = {
           form: "flat",
           type: { kind: "int32", bits: 32 },
           length: source.length,
-          validity: source.validity,
+          validity,
           data: { layout: "i32", values: codes },
         };
         if (this.#slice.due()) yield;

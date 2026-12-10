@@ -48,8 +48,9 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
  * allocation out of the grant's held bytes, growing a spillable grant for any shortfall.
  */
 export interface ByteCharge {
-  /** Optional encoding optimizations may decline without requesting async admission. */
-  tryAllocate?(bytes: number, reserve?: number): boolean;
+  /** Optional encoding optimizations may decline without requesting async admission. With
+   * `grow`, a shortfall may first be taken from free governor credit (never waiting). */
+  tryAllocate?(bytes: number, reserve?: number, grow?: boolean): boolean;
   /** Fund the required step before any buffer. Optional headroom is best effort,
    * synchronous and never part of a minimum or an asynchronous admission. */
   preflightAllocation?(bytes: number, optionalBytes?: number): void;

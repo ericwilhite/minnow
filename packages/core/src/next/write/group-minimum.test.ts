@@ -145,11 +145,23 @@ for (const seed of seedsFor("next-write-group-fitting", [47205, 47206]))
           const minimum = groupWriterMinimum(options);
           expect(minimum).toBeLessThan(governor.capBytes);
           let emitting = false,
+            optionalGrowth = false,
             lateGrowth = 0;
-          const grow = grant.tryGrow.bind(grant);
-          grant.tryGrow = (bytes) => {
-            if (emitting) lateGrowth++;
-            return grow(bytes);
+          // Every growth of this grant, required allocations' private growth included.
+          const grow = governor.grow.bind(governor);
+          governor.grow = (target, bytes) => {
+            // Only an optional dictionary may take free governor credit while emitting.
+            if (target === grant && emitting && !optionalGrowth) lateGrowth++;
+            return grow(target, bytes);
+          };
+          const optional = budget.tryAllocate.bind(budget);
+          budget.tryAllocate = (bytes, reserve?: number, growOptional?: boolean) => {
+            optionalGrowth = growOptional === true;
+            try {
+              return optional(bytes, reserve, growOptional);
+            } finally {
+              optionalGrowth = false;
+            }
           };
           const group = new GroupWriter(options);
           const releases: number[] = [];
@@ -173,7 +185,7 @@ for (const seed of seedsFor("next-write-group-fitting", [47205, 47206]))
             expect(lateGrowth).toBe(0);
             expect(chargedTails).toBe(width);
             reach.reach("serialized tails charged before append");
-            reach.reach("no emit-step growth");
+            reach.reach("no required emit-step growth");
             expect(releases).toEqual([0]);
             reach.reach("shared buffers dropped before refund");
             for (const chunk of written.columns) {

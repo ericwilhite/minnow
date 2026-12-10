@@ -1,6 +1,11 @@
 /** Owned byte-exact union of genuinely encoded text dictionaries, never per-row strings. */
 import type { PhysicalType } from "../types.js";
-import { newDictionaryId, type DictionaryVector, type FlatVector } from "../vector/vector.js";
+import {
+  newDictionaryId,
+  type DictionaryVector,
+  type FlatVector,
+  type Selection,
+} from "../vector/vector.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { Slice, SlicedJob } from "./slices.js";
 
@@ -44,7 +49,40 @@ export class SortDictionary {
     if (!this.charge.allocate(bytes)) return null;
     this.#charged += bytes;
     const codes = new Int32Array(source.length);
-    for (let entry = 0; entry < source.length; entry++) {
+    if (!(yield* this.#intern(source, null, codes, slice))) return null;
+    this.#cache.set(source, codes);
+    // Old translation native arrays may still be collected later; keep their conservative
+    // charge until close instead of pretending WeakMap collection is a memory free event.
+    return codes;
+  }
+  /**
+   * A plain stretch of a dictionary column (a writer that went plain partway through a chunk):
+   * each selected valid row is interned into `codes`, which the caller owns and charged. NULL
+   * and unselected rows are left as they are; the row validity still marks them. Not cached: a
+   * flat batch is never seen again. False at the dictionary's bound, as for `translate`.
+   */
+  *encode(
+    source: FlatVector,
+    selection: Selection | null,
+    codes: Int32Array,
+    slice: Slice,
+  ): SlicedJob<boolean> {
+    if (source.data.layout !== "varlen") return false;
+    return yield* this.#intern(source, selection, codes, slice);
+  }
+  *#intern(
+    source: FlatVector,
+    selection: Selection | null,
+    codes: Int32Array,
+    slice: Slice,
+  ): SlicedJob<boolean> {
+    const data = source.data,
+      validity = source.validity;
+    if (data.layout !== "varlen") return false;
+    const count = selection === null ? source.length : selection.count;
+    for (let i = 0; i < count; i++) {
+      const entry = selection === null ? i : (selection.rows[i] ?? 0);
+      if (validity !== null && ((validity[entry >>> 5] ?? 0) & (1 << (entry & 31))) === 0) continue;
       const from = data.offsets[entry] ?? 0,
         to = data.offsets[entry + 1] ?? 0;
       let hash = 2166136261;
@@ -57,12 +95,11 @@ export class SortDictionary {
       for (;;) {
         code = this.#slots[slot] ?? -1;
         if (code < 0) {
-          if (this.#size === LIMIT) return null;
-          const length = to - from,
-            needed = this.#used + length;
+          if (this.#size === LIMIT) return false;
+          const needed = this.#used + (to - from);
           if (needed > this.#bytes.length) {
             const capacity = Math.max(needed, this.#bytes.length * 2);
-            if (!this.charge.allocate(capacity)) return null;
+            if (!this.charge.allocate(capacity)) return false;
             this.#charged += capacity;
             const next = new Uint8Array(capacity);
             next.set(this.#bytes);
@@ -90,12 +127,9 @@ export class SortDictionary {
         if (slice.tick()) yield;
       }
       codes[entry] = code;
-      if ((entry & 127) === 127 && slice.due()) yield;
+      if ((i & 127) === 127 && slice.due()) yield;
     }
-    this.#cache.set(source, codes);
-    // Old translation native arrays may still be collected later; keep their conservative
-    // charge until close instead of pretending WeakMap collection is a memory free event.
-    return codes;
+    return true;
   }
   vector(): FlatVector {
     this.#vector ??= {
