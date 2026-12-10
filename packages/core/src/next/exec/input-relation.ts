@@ -72,6 +72,7 @@ export function checkInputRows(input: InputRows, width: number): void {
   if (input.columns.length !== width)
     throw new TypeError("Batch columns do not match the named columns");
   for (const column of input.columns) {
+    checkShape(column);
     const length =
       column.kind === "utf8"
         ? column.offsets.length - 1
@@ -85,7 +86,54 @@ export function checkInputRows(input: InputRows, width: number): void {
       column.validity.length < Math.ceil(input.rows / 32)
     )
       throw new TypeError("Input validity is too short");
+    if (column.kind === "utf8") checkText(column, input.rows);
   }
+}
+
+const ARRAYS = {
+  bool: Uint8Array,
+  i32: Int32Array,
+  f64: Float64Array,
+  i64: BigInt64Array,
+} as const;
+
+/** An array the owner owns: not one in shared memory, which another thread could change. */
+const owned = (view: ArrayBufferView): boolean => view.buffer instanceof ArrayBuffer;
+
+/**
+ * Throws `TypeError` unless `column` is a shape the client encodes (owner/client-input.ts): a
+ * raw client's wire request could carry any array, and the owner reads it without copying.
+ */
+function checkShape(column: InputColumn): void {
+  if (column.kind === "values") {
+    if (!Array.isArray(column.values)) throw new TypeError("Input values must be an array");
+    return;
+  }
+  const typed =
+    column.kind === "utf8"
+      ? column.bytes instanceof Uint8Array &&
+        column.offsets instanceof Int32Array &&
+        owned(column.bytes) &&
+        owned(column.offsets)
+      : column.kind in ARRAYS &&
+        column.values instanceof ARRAYS[column.kind] &&
+        owned(column.values);
+  if (
+    !typed ||
+    (column.validity !== null &&
+      !(column.validity instanceof Uint32Array && owned(column.validity)))
+  )
+    throw new TypeError("Input column is malformed");
+}
+
+/** Throws `TypeError` unless `column`'s offsets ascend within its bytes. */
+function checkText(column: Extract<InputColumn, { kind: "utf8" }>, rows: number): void {
+  const { bytes, offsets } = column;
+  if ((offsets[0] ?? 0) < 0 || (offsets[rows] ?? 0) > bytes.length)
+    throw new TypeError("Input text offsets are out of range");
+  for (let r = 0; r < rows; r++)
+    if ((offsets[r + 1] ?? 0) < (offsets[r] ?? 0))
+      throw new TypeError("Input text offsets do not ascend");
 }
 
 // A leading U+FEFF is a character of the value, as in a string parameter: never a byte order mark.

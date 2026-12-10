@@ -758,3 +758,64 @@ it("every type no parameter can take refuses a batch as it refuses a parameter",
     await owner.close();
   }
 });
+
+it("a raw client's malformed columns refuse with a TypeError and write nothing", async () => {
+  const owner = await publicOwner();
+  const db = new RawClient(owner.client, { ready: Promise.resolve() });
+  const text = (offsets: ArrayLike<number>, bytes: Uint8Array = new TextEncoder().encode("abcd")) =>
+    ({ kind: "utf8", bytes, offsets, validity: null }) as unknown as WireInputColumn;
+  const shared = new Uint8Array(new SharedArrayBuffer(4));
+  shared.set(new TextEncoder().encode("abcd"));
+  // Each column has two rows. Without these checks a decode clamps or empties the slot, so a
+  // descending, out-of-range or fractional offset would store a string the client never sent.
+  const cases: ReadonlyArray<readonly [string, WireInputColumn]> = [
+    ["descending offsets", text(Int32Array.of(0, 3, 2))],
+    ["negative first offset", text(Int32Array.of(-1, 1, 2))],
+    ["offset past the bytes", text(Int32Array.of(0, 2, 9))],
+    ["fractional offsets", text(Float64Array.of(0, 1.5, 4))],
+    ["NaN offset", text(Float64Array.of(0, Number.NaN, 4))],
+    ["plain-array offsets", text([0, 2, 4])],
+    ["shared bytes", text(Int32Array.of(0, 2, 4), shared)],
+    [
+      "i32 values in a Float64Array",
+      {
+        kind: "i32",
+        values: Float64Array.of(1.5, 2),
+        validity: null,
+      } as unknown as WireInputColumn,
+    ],
+    [
+      "validity in an Int32Array",
+      {
+        kind: "i32",
+        values: Int32Array.of(1, 2),
+        validity: Int32Array.of(3),
+      } as unknown as WireInputColumn,
+    ],
+    [
+      "bool values in shared memory",
+      {
+        kind: "bool",
+        values: new Uint8Array(new SharedArrayBuffer(2)),
+        validity: null,
+      } as unknown as WireInputColumn,
+    ],
+    [
+      "an unknown kind",
+      { kind: "u8", values: Uint8Array.of(1, 2), validity: null } as unknown as WireInputColumn,
+    ],
+  ];
+  try {
+    await db.execute("CREATE TABLE raw_shape (s TEXT, n INT, b BOOL)");
+    const outcomes: Record<string, unknown> = {};
+    for (const [label, column] of cases) {
+      const name = column.kind === "utf8" ? "s" : column.kind === "bool" ? "b" : "n";
+      const out = await rawOutcome(db.raw("raw_shape", [name], [column], 2));
+      outcomes[label] = "error" in out ? out.error : out;
+    }
+    expect(outcomes).toEqual(Object.fromEntries(cases.map(([label]) => [label, "TypeError"])));
+    expect((await db.query("SELECT count(*) FROM raw_shape")).tuples()).toEqual([[0]]);
+  } finally {
+    await owner.close();
+  }
+});
