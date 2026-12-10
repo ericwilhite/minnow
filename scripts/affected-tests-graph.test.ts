@@ -5,7 +5,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, expect, it } from "vitest";
+import { afterAll, expect, it, vi } from "vitest";
 import { createVitest } from "vitest/node";
 import { selectTests, testNodes } from "./lib/affected-tests.mts";
 
@@ -41,6 +41,11 @@ const files: Record<string, string> = {
   "resolved.test.ts":
     'import { it } from "vitest";\n' +
     'it("resolves", () => void require.resolve("./input.json"));\n',
+  // Reads the run's PGlite snapshot, whose path MINNOW_PGLITE_SNAPSHOT may override.
+  "scripts/pglite-snapshot.client.ts": "export const snapshot = () => null;\n",
+  "snapshot.test.ts":
+    'import { it } from "vitest";\nimport { snapshot } from "./scripts/pglite-snapshot.client.ts";\n' +
+    'it("snapshot", () => void snapshot);\n',
   // Sees its input through an import edge only.
   "plain.test.ts":
     'import { it } from "vitest";\nimport { value } from "./one.ts";\nit("x", () => void value);\n',
@@ -57,6 +62,8 @@ it("selects consumers whose inputs no import edge shows", async () => {
     {},
   );
   try {
+    // This suite's own global setup names its snapshot; the baseline has no override.
+    vi.stubEnv("MINNOW_PGLITE_SNAPSHOT", "");
     const nodes = await testNodes(vitest);
     const opaque = Object.fromEntries(nodes.map((n) => [n.file, n.opaque]));
     expect(opaque["bare-read.test.ts"]).toMatch(/reads files/u);
@@ -73,7 +80,20 @@ it("selects consumers whose inputs no import edge shows", async () => {
       "resolved.test.ts",
     ]);
     expect(selectTests(nodes, ["one.ts"]).files).toContain("plain.test.ts");
+    expect(opaque["snapshot.test.ts"]).toBeNull();
+    // An explicit snapshot path can lead anywhere, through links too; `off` is no path.
+    for (const [value, selected] of [
+      ["fixtures/initdb.tar", true],
+      ["off", false],
+    ] as const) {
+      vi.stubEnv("MINNOW_PGLITE_SNAPSHOT", value);
+      const overridden = await testNodes(vitest);
+      expect(selectTests(overridden, ["docs/new.mdx"]).files.includes("snapshot.test.ts")).toBe(
+        selected,
+      );
+    }
   } finally {
+    vi.unstubAllEnvs();
     await vitest.close();
   }
 }, 60_000);
