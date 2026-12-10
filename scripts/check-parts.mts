@@ -4,7 +4,7 @@
  *
  *   vite-node scripts/check-parts.mts vitest <dir of vitest JSON reports> [vitest args...]
  *   vite-node scripts/check-parts.mts plan <selection.json> <dir of vitest JSON reports>
- *   vite-node scripts/check-parts.mts playwright <browser> <dir of Playwright JSON reports>
+ *   vite-node scripts/check-parts.mts playwright <browser> <dir of Playwright JSON reports> [parts]
  *
  * The parts choose their files by measured duration (scripts/test-parts.mjs); every part must
  * compute the same assignment, so anything that differs between them (an environment variable
@@ -123,9 +123,34 @@ function playwrightTests(
   return out;
 }
 
-function checkPlaywright(browser: string, dir: string): string[] {
-  const env = { ...process.env };
-  delete env.MINNOW_BROWSER_PART;
+/**
+ * `parts` limits the expected list to what those parts were assigned (`1/3 3/3`), for a run where
+ * some parts never got a runner; empty means the whole unsplit run.
+ */
+function checkPlaywright(browser: string, dir: string, parts: readonly string[] = []): string[] {
+  const listFor = (part: string | undefined) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, MINNOW_BROWSER: browser };
+    if (part === undefined) delete env.MINNOW_BROWSER_PART;
+    else env.MINNOW_BROWSER_PART = part;
+    return listPlaywright(browser, env);
+  };
+  const expected = parts.length === 0 ? listFor(undefined) : parts.flatMap((part) => listFor(part));
+  const ran = reports(dir)
+    .filter((path) => path.endsWith(".json"))
+    .flatMap((path) =>
+      playwrightTests(
+        JSON.parse(readFileSync(path, "utf8")) as { config: { rootDir: string }; suites: Suite[] },
+        browser,
+      ),
+    );
+  console.log(
+    `playwright ${browser}${parts.length === 0 ? "" : ` (parts ${parts.join(", ")})`}: ` +
+      `${String(expected.length)} tests listed, ${String(ran.length)} run`,
+  );
+  return compare(`${browser} test`, expected, ran);
+}
+
+function listPlaywright(browser: string, env: NodeJS.ProcessEnv): string[] {
   const listing = JSON.parse(
     execFileSync(
       "npx",
@@ -142,19 +167,7 @@ function checkPlaywright(browser: string, dir: string): string[] {
       { cwd: root, encoding: "utf8", env, maxBuffer: 64 << 20 },
     ),
   ) as { config: { rootDir: string }; suites: Suite[] };
-  const expected = playwrightTests(listing, browser);
-  const ran = reports(dir)
-    .filter((path) => path.endsWith(".json"))
-    .flatMap((path) =>
-      playwrightTests(
-        JSON.parse(readFileSync(path, "utf8")) as { config: { rootDir: string }; suites: Suite[] },
-        browser,
-      ),
-    );
-  console.log(
-    `playwright ${browser}: ${String(expected.length)} tests listed, ${String(ran.length)} run`,
-  );
-  return compare(`${browser} test`, expected, ran);
+  return playwrightTests(listing, browser);
 }
 
 const [mode, ...rest] = process.argv.slice(2);
@@ -163,7 +176,7 @@ if (mode === "vitest" && rest[0] !== undefined) problems = checkVitest(rest[0], 
 else if (mode === "plan" && rest[0] !== undefined && rest[1] !== undefined)
   problems = checkPlan(rest[0], rest[1]);
 else if (mode === "playwright" && rest[0] !== undefined && rest[1] !== undefined)
-  problems = checkPlaywright(rest[0], rest[1]);
+  problems = checkPlaywright(rest[0], rest[1], rest.slice(2));
 else {
   console.error(
     "usage: check-parts.mts vitest <reports> [vitest args] | plan <selection.json> <reports> | playwright <browser> <reports>",

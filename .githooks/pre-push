@@ -3,7 +3,8 @@
 #
 # `npm run check:fast`: the version check, Prettier and ESLint on the files changed since the
 # merge base with origin/main, the whole typecheck, and only the unit tests those changes can
-# affect. It is the same selection a pull request's CI lane runs, and fits an 8 GiB machine in
+# affect, selected as a pull request's CI lane selects them. A branch stacked on another branch
+# compares with origin/main unless MINNOW_FAST_BASE names its base. It fits an 8 GiB machine in
 # minutes. The whole gate (coverage floors, every unit test, oldest Node, browsers) runs in CI on
 # every push to main; `MINNOW_PRE_PUSH=full git push` runs `npm run check` here instead.
 # `git push --no-verify` skips the hook.

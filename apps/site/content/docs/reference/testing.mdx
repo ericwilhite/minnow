@@ -52,7 +52,7 @@ after generated declarations or asynchronous signatures change.
 ### Proving one change: `check:fast`
 
 `npm run check:fast` compares your branch and working tree with their merge base on `origin/main`
-(`--base <ref>` for another), builds the packages incrementally, and runs the version check,
+(`--base <ref>` or `MINNOW_FAST_BASE=<ref>` for another, such as a stacked branch's base), builds the packages incrementally, and runs the version check,
 Prettier and ESLint on the changed files, the whole typecheck, and the unit test files the change
 can affect. `npm run check:fast -- --list` builds the packages, then prints the selected files and why each one
 runs, without running them. Any other argument goes to Vitest, such as `--shard=1/2`.

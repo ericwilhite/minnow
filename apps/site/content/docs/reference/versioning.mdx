@@ -258,9 +258,11 @@ git commit -m "Prepare core 0.12.1"
 git push -u origin HEAD
 ```
 
-The pull request runs CI and `.github/workflows/release-readiness.yml`, which adds the full SQL,
-simulator and three-browser conformance campaigns with read-only repository permissions. It
-does not publish. Check both workflows before merging. `npm run release:publish -- --dry-run`
+The pull request runs CI's affected-test lane. Before merging a version bump, run the whole gate
+and the release campaigns on the branch: `gh workflow run CI --ref <branch>` and
+`gh workflow run "Release readiness" --ref <branch>`. Release readiness adds the full SQL,
+simulator and three-browser conformance campaigns with read-only repository permissions and does
+not publish. Check both runs before merging. `npm run release:publish -- --dry-run`
 checks the registry and packed package contents without publishing or writing tags.
 
 Publishing is driven by the versions in the manifests, not by a tag or a command. **Merging or
