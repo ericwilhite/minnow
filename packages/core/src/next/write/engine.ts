@@ -54,6 +54,7 @@ import {
   groupRootOf,
   LazyGroupRoot,
   Memtable,
+  MEMTABLE_BYTES,
   MEMTABLE_ROWS,
   type StagedPart,
 } from "./memtable.js";
@@ -115,9 +116,8 @@ export type EngineInput = OpenWritePathInput & {
     readonly beforeFundPins?: (kind: PublicationKind) => void;
     /** The garbage floor of the idle publish (ruling R10; default `IDLE_GARBAGE_BYTES`). */
     readonly idleGarbageBytes?: number;
-    /** The idle fold's row and byte floors (F8; defaults `FOLD_ROWS`, `FOLD_BYTES`). */
+    /** The idle fold's row floor (F8; default `FOLD_ROWS`). */
     readonly foldRows?: number;
-    readonly foldBytes?: number;
     /**
      * Tests: called at each step of a staging publication, for part `part` (the memtable's index
      * among those it stages in its table; −1 for the directory); a throw fails there.
@@ -361,16 +361,18 @@ export const IDLE_GARBAGE_BYTES = 16 * 1024 * 1024;
 
 /**
  * The idle fold (F8): once the database is idle after a write, or after recovery, a table's live
- * memtable with at least this many committed rows, or `FOLD_BYTES` of them, is flushed into a
- * stored group, so reads stop copying and sizing resident rows. Below both, rows stay resident
- * until the memtable bound or memory pressure flushes them: groups are never compacted, so a
- * trickle of small idle-separated writes would otherwise leave one tiny group per write. Groups
- * the fold writes are as small as this (against `MEMTABLE_ROWS`, 65,536, otherwise): at most 64×
- * the groups for a table written in idle-separated bursts.
+ * memtable with at least this many committed rows is flushed into a stored group, so reads stop
+ * copying and sizing resident rows. Below it, rows stay resident until the memtable's row or byte
+ * bound (`MEMTABLE_ROWS`, `MEMTABLE_BYTES`) or memory pressure flushes them: groups are never
+ * compacted, so a trickle of small idle-separated writes would otherwise leave one tiny group per
+ * write. A fold writes groups of at least this many rows (against `MEMTABLE_ROWS`, 65,536,
+ * otherwise): at most 64× the groups for a table written in idle-separated bursts. There is no
+ * byte floor: allocated memtable bytes are column buffers sized for 2,048 rows, so one wide row
+ * can allocate megabytes, and `MEMTABLE_BYTES` already bounds what a memtable keeps resident.
  */
 export const FOLD_ROWS = 1024;
-/** The idle fold's byte floor: a wide memtable folds before `FOLD_ROWS` (see `FOLD_ROWS`). */
-export const FOLD_BYTES = 4 * 1024 * 1024;
+/** Frozen bytes a fold may leave: the frozen bound less one full memtable a writer may freeze. */
+const FOLD_FROZEN_BYTES = FROZEN_MEMTABLE_CAP_BYTES - MEMTABLE_BYTES;
 /** How long live readers may postpone a due idle fold before it runs beside them (ms). */
 export const FOLD_READER_WAIT_MS = 250;
 
@@ -930,7 +932,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #recycling: Promise<void> | null = null;
   readonly #idleGarbageBytes: number;
   readonly #foldRows: number;
-  readonly #foldBytes: number;
   readonly #extentDeltas: ExtentDeltaSink | null;
   /** Ruling R25: the committed extent list every root this write path publishes carries. */
   readonly #lists: ExtentListKeeper;
@@ -1165,7 +1166,6 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#logRecycleBytes = input.tuning?.logRecycleBytes ?? LOG_RECYCLE_BYTES;
     this.#idleGarbageBytes = input.tuning?.idleGarbageBytes ?? IDLE_GARBAGE_BYTES;
     this.#foldRows = input.tuning?.foldRows ?? FOLD_ROWS;
-    this.#foldBytes = input.tuning?.foldBytes ?? FOLD_BYTES;
     this.#extentDeltas = input.extentDeltas ?? null;
     this.#afterDeltaPrepared = input.tuning?.afterDeltaPrepared ?? null;
     this.#publicationSwitch = input.tuning?.publicationSwitch ?? null;
@@ -3618,6 +3618,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#publishState();
     });
     if (current !== undefined && current !== previous) this.#releaseTableState(current);
+    this.#armIdleFold();
   }
 
   /** `state` is current for its table, or a state a pending TRUNCATE of it replaced. */
@@ -3766,6 +3767,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     }
     this.#publishDeferred();
     this.#scheduleFlush();
+    this.#armIdleFold();
   }
 
   /** States finalized TRUNCATEs replaced, until a state without their links is current. */
@@ -6810,7 +6812,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
           for (const state of this.#tables.values()) {
             const memtable = chosen(state);
             if (memtable === null) continue;
-            if (fold) this.maintenance.idleFolds += 1;
+            if (fold) {
+              // One table per fold, and only within the frozen headroom a writer's own full
+              // memtable still fits beside: a fold never puts writers over the frozen bound
+              // (`FROZEN_MEMTABLE_CAP_BYTES`, backpressure). The next table waits for the next
+              // idle check, which looks for foreground work again.
+              if (frozen || this.#frozenBytes() + memtable.bytes > FOLD_FROZEN_BYTES) continue;
+              this.maintenance.idleFolds += 1;
+            }
             memtable.state = "frozen";
             state.view = { ...state.view };
             frozen = true;
@@ -6862,11 +6871,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   #foldable(state: TableState): Memtable | null {
     if (this.#catalog.table(state.tableId) === undefined) return null;
     const memtable = this.#liveContent(state);
-    return memtable !== null &&
-      memtable.rowCount > 0 &&
-      (memtable.rowCount >= this.#foldRows || memtable.bytes >= this.#foldBytes)
-      ? memtable
-      : null;
+    return memtable !== null && memtable.rowCount >= this.#foldRows ? memtable : null;
   }
 
   /** The next table flush that can run now (null when none), or a wait for durability. */
@@ -7171,6 +7176,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // published while this flush wrote its groups has replaced runs (`state.view.runs`, not the
       // view this flush started from).
       if (this.#beforeFlushPublish !== null) await this.#beforeFlushPublish();
+      // Close (or a failure) before the publication starts: the groups are discarded and the
+      // log, which close keeps, still holds the rows. After the lock the switch completes.
+      this.#check();
       unlock = await this.#lock();
       this.#flushesWriting -= 1;
       writing = false;
@@ -8299,7 +8307,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * (`startInitialMaintenance`), and when a spill ends. Nothing is armed otherwise, so an idle
    * database with nothing to fold has no timer, as for R10.
    */
-  #armIdleFold(): void {
+  #armIdleFold(delay: number = IDLE_FLUSH_MS): void {
     if (
       this.#foldTimer !== null ||
       this.#closed ||
@@ -8313,7 +8321,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       this.#foldTimer = null;
       beginTask();
       this.#idleFold();
-    }, IDLE_FLUSH_MS);
+    }, delay);
     (this.#foldTimer as { unref?: () => void }).unref?.();
   }
 
@@ -8341,7 +8349,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return;
     }
     const now = performance.now();
-    if (this.#spilling || !this.#idle() || now - this.#lastCommitAt < IDLE_FLUSH_MS) {
+    if (
+      this.#spilling ||
+      this.#idleRun !== null ||
+      !this.#idle() ||
+      now - this.#lastCommitAt < IDLE_FLUSH_MS
+    ) {
       // Only readers of an otherwise idle database count toward the wait.
       this.#foldWaitingSince = null;
       this.#armIdleFold();
@@ -8352,8 +8365,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       // otherwise starve it, and they are the reads it makes cheaper. It then runs beside them,
       // a slice at a time.
       this.#foldWaitingSince ??= now;
-      if (now - this.#foldWaitingSince < FOLD_READER_WAIT_MS) {
-        this.#armIdleFold();
+      const left = this.#foldWaitingSince + FOLD_READER_WAIT_MS - now;
+      if (left > 0) {
+        this.#armIdleFold(Math.min(IDLE_FLUSH_MS, left));
         return;
       }
     }
@@ -9127,6 +9141,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
         if (stored === undefined) throw new RangeError("A memtable chunk is missing");
         return stored.view(length);
       });
+      this.#check();
       await group.append(vectors, length, 0);
     }
     const written = await group.finish();

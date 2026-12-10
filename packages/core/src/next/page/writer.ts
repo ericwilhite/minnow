@@ -1789,6 +1789,11 @@ export class GroupWriter {
       for (let index = 0; index < columns.length; index++) {
         const vector = columns[index];
         const writer = this.#columns[index];
+        // A column's append can resolve in a microtask: a wide group checks the clock between
+        // columns, or one append of every column runs as one task.
+        const pause = pauseIfDue(this.work);
+        if (pause !== undefined) await pause;
+        this.ensureOpen();
         if (vector !== undefined && writer !== undefined) await writer.append(vector, from, take);
         this.ensureOpen();
         this.work.signal?.throwIfAborted();
@@ -1963,6 +1968,9 @@ export class GroupWriter {
     }> = [];
     try {
       for (const column of inline) {
+        const pause = pauseIfDue(this.work);
+        if (pause !== undefined) await pause;
+        this.ensureOpen();
         const sink = column.sink;
         // The chunk's data starts here in the shared extent; its offsets are relative to it.
         const base = builder.length;

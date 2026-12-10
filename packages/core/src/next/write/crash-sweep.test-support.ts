@@ -246,8 +246,11 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
     return;
   }
   const view = path.pin();
-  const rows = new Map((await rowsOf(view, t)).map((row) => [Number(row[0]), Number(row[1])]));
+  const scanned = await rowsOf(view, t);
   view.release();
+  const rows = new Map(scanned.map((row) => [Number(row[0]), Number(row[1])]));
+  // A key recovered twice (a group and the log replay both holding it) would hide in the map.
+  expect(scanned.length, "each recovered key appears once").toBe(rows.size);
   for (const [id, state] of outcome.acked) {
     if (outcome.uncertain.has(id)) continue;
     if (state === "deleted")

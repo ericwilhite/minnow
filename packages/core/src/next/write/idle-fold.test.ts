@@ -135,6 +135,72 @@ describe("idle fold (F8)", () => {
     await harness.close();
   });
 
+  it("folds one table at a time and never puts writers into backpressure", async () => {
+    // Five qualifying tables, each memtable about 4 MiB of buffers (512 INT columns): freezing
+    // them all at once is 20 MiB frozen, past the bound at which writers wait.
+    const harness = new Harness("strict", "memory", undefined, undefined, { foldRows: 1 });
+    const path = await harness.open();
+    const wide = Array.from({ length: 512 }, (_, k) => column(`c${String(k)}`, INT, k === 0));
+    const tables: number[] = [];
+    for (let k = 0; k < 5; k++) {
+      let id = 0;
+      await autocommit(path, async (s) => {
+        id =
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(`w${String(k)}`, wide),
+            })
+          ).id ?? 0;
+      });
+      await autocommit(path, (s) =>
+        s.table(id).insert(batch(...wide.map((_, c) => ints([c]))), null),
+      );
+      tables.push(id);
+    }
+    let worstFrozen = 0;
+    let pressured = false;
+    await until(() => {
+      const stats = path.stats();
+      worstFrozen = Math.max(worstFrozen, stats.frozenMemtables);
+      pressured ||= stats.backpressure;
+      return tables.every((id) => residentRows(path, id) === 0);
+    });
+    expect(worstFrozen).toBe(1);
+    expect(pressured).toBe(false);
+    expect(path.maintenance.idleFolds).toBe(5);
+    await harness.close();
+  });
+
+  it("refolds rows a committed TRUNCATE replaced, and rows its rollback restored", async () => {
+    const harness = new Harness("strict", "memory", undefined, undefined, { foldRows: 1024 });
+    const path = await harness.open();
+    const t = await table(path);
+    await insert(path, t, 0, 500);
+    // Commit: truncate, then 2,000 rows in the same transaction.
+    const tx = await path.begin();
+    const s = tx.statement({ rules });
+    await s.changeCatalog({ kind: "truncateTable", tableId: t });
+    await s.table(t).insert(batch(ints(range(1000, 2000)), ints(range(1000, 2000))), null);
+    await s.end();
+    await (
+      await tx.commit(null)
+    ).durable;
+    await until(() => residentRows(path, t) === 0);
+    expect(await ids(path, t)).toEqual(range(1000, 2000));
+    // Rollback: a pending truncate hides 2,000 qualifying rows past the idle check.
+    await insert(path, t, 5000, 2000);
+    const pending = await path.begin();
+    const st = pending.statement({ rules });
+    await st.changeCatalog({ kind: "truncateTable", tableId: t });
+    await st.end();
+    await pause(SETTLE_MS);
+    pending.rollback();
+    await until(() => residentRows(path, t) === 0);
+    expect(await ids(path, t)).toEqual([...range(1000, 2000), ...range(5000, 2000)]);
+    await harness.close();
+  });
+
   it("leaves a memtable under foldRows resident, so small writes make no tiny groups", async () => {
     const harness = new Harness("strict", "memory", undefined, undefined, { foldRows: 1024 });
     const path = await harness.open();
@@ -253,6 +319,70 @@ describe("idle fold (F8)", () => {
     await harness.close();
   });
 
+  it("yields between columns while it folds a wide table", async () => {
+    // Gaps are measured until the fold reaches its publication. Building the root re-encodes
+    // the 768-column catalog record in one task (about 50 ms here), as every publication on main
+    // does: a limit of root encoding, not of the fold's own work, which is what this pins.
+    let publishing = false;
+    const harness = new Harness("strict", "memory", undefined, undefined, {
+      foldRows: 1024,
+      beforeFlushPublish: () => {
+        publishing = true;
+        return Promise.resolve();
+      },
+    });
+    const path = await harness.open();
+    const wide = Array.from({ length: 768 }, (_, k) => column(`c${String(k)}`, INT, k === 0));
+    let t = 0;
+    await autocommit(path, async (s) => {
+      t = (await s.changeCatalog({ kind: "createTable", table: tableInput("wide", wide) })).id ?? 0;
+    });
+    const rows = range(0, 1536);
+    await autocommit(path, (s) =>
+      s.table(t).insert(batch(...wide.map((_, c) => ints(rows.map((r) => r * 768 + c)))), null),
+    );
+    let worst = 0;
+    let last = performance.now();
+    const ticker = setInterval(() => {
+      const now = performance.now();
+      if (!publishing) worst = Math.max(worst, now - last);
+      last = now;
+    }, 1);
+    await until(() => residentRows(path, t) === 0);
+    clearInterval(ticker);
+    expect(worst).toBeLessThan(50);
+    await harness.close();
+  });
+
+  it("close before the fold publishes cancels it: nothing publishes, every row reopens", async () => {
+    let resume!: () => void;
+    const gate = new Promise<void>((resolve) => (resume = resolve));
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => (entered = resolve));
+    const harness = new Harness("strict", "sim", undefined, undefined, {
+      foldRows: 1024,
+      beforeFlushPublish: async () => {
+        entered();
+        await gate;
+      },
+    });
+    const path = await harness.open();
+    const t = await table(path);
+    await insert(path, t, 0, 2000);
+    await started;
+    const before = path.publications;
+    const closing = harness.close();
+    await pause(10);
+    expect(path.closed).toBe(true);
+    resume();
+    await closing;
+    expect(path.publications).toBe(before);
+    expect(harness.governor.usedBytes).toBe(0);
+    const reopened = await harness.open();
+    expect(await ids(reopened, t)).toEqual(range(0, 2000));
+    await harness.close();
+  });
+
   it("a step-down mid-fold (quiesce, then close) frees every byte, and reopens with every row", async () => {
     // The fold's flush parks after writing its group, before it publishes.
     let resume!: () => void;
@@ -302,6 +432,8 @@ describe("idle fold (F8)", () => {
 
 describe("idle fold crash points (F8)", () => {
   const FOLD_ROWS = 8;
+  /** Folded rows the last transaction deletes, one from each burst. */
+  const DOOMED = [3, 14, 30];
   /**
    * Three bursts, each folded on idle (no quiesce, no memtable bound reached), then a delete of
    * folded rows committed with a fourth burst, so the last fold also folds deletions.
@@ -322,6 +454,8 @@ describe("idle fold crash points (F8)", () => {
       const from = burst * 12;
       const keys = range(from, 12);
       for (const id of keys) outcome.uncertain.set(id, [id, "absent"]);
+      // All or none, apart from the rows the last commit deletes (its replacement covers them).
+      outcome.atomic?.push(keys.filter((id) => !DOOMED.includes(id)));
       await autocommit(path, (s) => s.table(t).insert(batch(ints(keys), ints(keys)), null));
       for (const id of keys) {
         outcome.uncertain.delete(id);
@@ -330,12 +464,13 @@ describe("idle fold crash points (F8)", () => {
       // Idle: the fold runs on its own and publishes the burst as a group.
       await idle(path);
     }
-    const doomed = [3, 14, 30];
+    const doomed = DOOMED;
     const located = await probe(path, t, path.catalog.table(t)?.primaryKey ?? 0, doomed);
     const fourth = range(100, 12);
     for (const id of doomed) outcome.uncertain.set(id, [id, "deleted"]);
     for (const id of fourth) outcome.uncertain.set(id, [id, "absent"]);
-    outcome.atomic?.push([...fourth]);
+    // One commit: the deletes and inserts land together or not at all.
+    outcome.replacements?.push({ before: [...doomed], after: [...fourth] });
     const tx = await path.begin();
     const s = tx.statement({ rules });
     await s.table(t).delete(batch(locators(located, t)), null);
@@ -371,7 +506,12 @@ describe("idle fold crash points (F8)", () => {
 
   it("verifies a crash-free fold run", async () => {
     const harness = new Harness("strict", "sim", 1024, undefined, { foldRows: FOLD_ROWS });
-    const outcome: Outcome = { acked: new Map(), uncertain: new Map() };
+    const outcome: Outcome = {
+      acked: new Map(),
+      uncertain: new Map(),
+      atomic: [],
+      replacements: [],
+    };
     await foldScenario(harness, outcome);
     expect(harness.path.maintenance.idleFolds).toBe(4);
     await verify(
