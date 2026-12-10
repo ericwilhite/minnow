@@ -6861,8 +6861,9 @@ export class WritePathImpl implements WritePath, EngineHooks {
       .finally(() => {
         this.#spilling = false;
         this.#reclaimable();
-        // Rows committed during the run may qualify for a fold of their own.
-        this.#armIdleFold();
+        // The next qualifying table, or rows committed during the run: after a fold, the next
+        // check runs in the next task (its idle and reader checks still apply).
+        this.#armIdleFold(fold ? 0 : IDLE_FLUSH_MS);
       });
     return true;
   }
