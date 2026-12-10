@@ -61,6 +61,7 @@
     "index-takeover-worker.ts",
     "unresponsive-worker.ts",
     "supersede-run.ts",
+    "next-owner/admission-worker.ts",
     "next-owner/run.ts",
     "next-owner/owner-worker.ts",
     "next-owner/broker-worker.ts",
