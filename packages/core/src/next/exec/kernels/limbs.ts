@@ -347,7 +347,8 @@ export function divideTo(
 
 /**
  * PostgreSQL's (weight, first digit) of c·10^−scale in base 10000 (numeric.c's NumericVar view):
- * writes them to `out` [weight, firstDigit]; zero is (0, 0).
+ * writes them to `out` [weight, firstDigit]; zero is (0, 0). t[at] must not be MIN (−2^127): its
+ * negation is itself, so the magnitude is never positive.
  */
 export function leadingDigitOf(t: Uint32Array, at: number, scale: number, out: Int32Array): void {
   if (isZero(t, at)) {
@@ -366,14 +367,19 @@ export function leadingDigitOf(t: Uint32Array, at: number, scale: number, out: I
     first = toDouble(SCRATCH, 12) * 10 ** -shift; // small: exact
   else {
     first = Math.floor(toDouble(SCRATCH, 12) / 10 ** shift);
-    // Exact correction: first · 10^shift ≤ |c| < (first + 1) · 10^shift.
+    // Exact correction: first · 10^shift ≤ |c| < (first + 1) · 10^shift. The estimate is at most
+    // what |c| < 2^127 allows, so first · 10^shift fits 128 bits; (first + 1) · 10^shift may not
+    // (2 · 10^38 for |c| ≥ 10^38), and a product past 128 bits exceeds |c|, so it adds nothing.
     setNumber(SCRATCH, 11, first);
     multiplyTo(SCRATCH, 11, SCRATCH, 11, POWERS_OF_TEN, shift);
     if (compare(SCRATCH, 11, SCRATCH, 12) > 0) first -= 1;
     else {
       setNumber(SCRATCH, 11, first + 1);
-      multiplyTo(SCRATCH, 11, SCRATCH, 11, POWERS_OF_TEN, shift);
-      if (compare(SCRATCH, 11, SCRATCH, 12) <= 0) first += 1;
+      if (
+        multiplyTo(SCRATCH, 11, SCRATCH, 11, POWERS_OF_TEN, shift) &&
+        compare(SCRATCH, 11, SCRATCH, 12) <= 0
+      )
+        first += 1;
     }
   }
   out[0] = weight;
