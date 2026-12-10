@@ -170,7 +170,8 @@ export class StorageCore implements NextCore {
       });
       try {
         const summary = await execution.executed;
-        const receipt = await tx.commit(null);
+        // As the owner's autocommit does: the commit waits beside what the statement keeps.
+        const receipt = await tx.commit(null, execution.holdings?.bind(execution));
         await receipt.durable;
         execution.acknowledgeCommit();
         const batches = await this.collect(execution, prepared);

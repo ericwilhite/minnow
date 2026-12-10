@@ -13,8 +13,10 @@ import type { ChangeFeed } from "./changes.js";
  *
  * ## Commit: the irreversible boundary (ruling R9)
  * The `commit()` call is the boundary. Before it, the owner may cancel (it calls `rollback()`);
- * `commit` takes no signal, and once called the transaction commits unless the write path fails,
- * in which case its outcome is unknown until reopen (the client retries; the ledger answers).
+ * `commit` takes no signal, and once called the transaction commits unless its memory admission
+ * refuses it beside what its statement still holds (53200, before its frame is appended: nothing
+ * committed), or the write path fails, in which case its outcome is unknown until reopen (the
+ * client retries; the ledger answers).
  * `commit(request)`:
  * 1. encodes the transaction's ordered effects (catalog changes, row changes per table and schema
  *    version, the request) as log frames of at most `MAX_FRAME_BYTES` (1 MiB) each, multipart
@@ -189,7 +191,12 @@ import type { ChangeFeed } from "./changes.js";
 import type { MaybePromise } from "./key-index.js";
 import type { CommitFrameBody } from "../format/log-frame.js";
 import type { RequestLedger } from "../format/ledger.js";
-import type { HolderChain, LentHoldings, MemoryGovernor } from "../memory/governor.js";
+import type {
+  HolderChain,
+  LentHoldings,
+  MemoryGovernor,
+  StatementHoldings,
+} from "../memory/governor.js";
 import type { StoreSession } from "../storage/contract.js";
 import type { StatValue } from "../types.js";
 import type { Int64Values } from "../vector/vector.js";
@@ -297,9 +304,13 @@ export interface WriteTransaction {
   release(savepoint: Savepoint): void;
   /**
    * The irreversible boundary ("Commit"). `TransactionStateError` (nothing committed) if a
-   * statement is open or the transaction is not open.
+   * statement is open or the transaction is not open. `holdings`: what the autocommit statement
+   * still keeps until its result is delivered (its result grant, its RETURNING spool's). The
+   * commit's memory waits carry them, so a commit that could never be served beside them is
+   * refused with 53200 before its frame is appended (nothing committed) instead of waiting on
+   * memory its own statement holds.
    */
-  commit(request: CommitRequest | null): Promise<CommitReceipt>;
+  commit(request: CommitRequest | null, holdings?: () => StatementHoldings): Promise<CommitReceipt>;
   /** Undoes everything and frees the writer slot. Idempotent; a no-op after commit. */
   rollback(): void;
 }

@@ -159,6 +159,19 @@ release.
   between its accounts and release it, and retire the metadata step it prepaid. Only the
   memtable rows that work will not publish count then, so the value is too large, never too
   small: nothing that could fit is refused.
+- An autocommit statement's commit waits for its memory (its metadata minimum, its commit
+  prepayment) beside what the statement keeps until its result is delivered: its result grant
+  and its `RETURNING` spool's grant (`Execution.holdings`, passed to `WriteTransaction.commit`).
+  Such a wait is the statement's, as its metadata minimum is, not the writer's own work: nothing of
+  the commit runs until it is served, so the writer's holdings stay exact beside it, this
+  transaction's memtable rows among them (`WriteEngine.#commitWait`). It is refused with 53200
+  before its frame is appended (nothing committed) when it could never be served beside them,
+  otherwise served once another connection's finite holdings release. Without them, a wide
+  `INSERT … RETURNING` at a 28 to 32 MiB cap waited for a 7.7 MB commit prepayment while its own
+  spool held 4.9 to 8.2 MB, and the writer, counted as running work, reported keeping nothing:
+  it waited until the stall guard failed it (`testing/commit-own-grants.test.ts`). The spool's
+  progress lane is not given back for the commit: delivering a wide returned row after the commit
+  needs it, and a refusal there would come after the effect.
 - While the writer's growth waits in the governor (a merge's credit, a flush's or merge's
   metadata), everything the writer holds counts, beyond its lifetime holding. That growth is
   holder growth (the maintenance tier, below), served before every statement request, so the

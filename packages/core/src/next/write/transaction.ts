@@ -346,6 +346,9 @@ export class TransactionImpl implements WriteTransaction {
   readonly undo: Undo[] = [];
   #ftsUndoBytes = 0;
   liveRekeyBytes = 0;
+  /** What its committing statement keeps until delivery, with the writer's lent holdings
+   * (`WriteTransaction.commit`): the commit's memory waits carry it. */
+  commitHoldings: (() => StatementHoldings) | undefined = undefined;
   /** Working minimum retained through publication; rollback may leave safe spare credit. */
   ftsMutationPrepared = false;
 
@@ -486,10 +489,19 @@ export class TransactionImpl implements WriteTransaction {
     }
   }
 
-  async commit(request: CommitRequest | null): Promise<CommitReceipt> {
+  async commit(
+    request: CommitRequest | null,
+    holdings?: () => StatementHoldings,
+  ): Promise<CommitReceipt> {
     this.#requireOpen();
     if (this.#open !== null) throw new TransactionStateError("A statement is still open");
     this.state = "committing";
+    if (holdings !== undefined)
+      this.commitHoldings = () => {
+        const kept = holdings();
+        const writer = kept.lent === undefined ? this.hooks.writerHoldings?.() : null;
+        return writer === null || writer === undefined ? kept : { ...kept, lent: writer };
+      };
     try {
       const receipt = await this.hooks.commit(this, request);
       // The engine consumed codecs, restamping and DDL iteration before releasing the slot.

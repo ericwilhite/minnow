@@ -196,6 +196,7 @@ import {
   type Grant,
   type LentHoldings,
   type Loan,
+  type StatementHoldings,
   type WaitingHoldings,
 } from "../memory/governor.js";
 import { CommandMaintenance, waitCommandMaintenance } from "./command-wait.js";
@@ -5694,7 +5695,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
       !this.#credits.hasMergeStep &&
       this.#commitEncoding === 0 &&
       !this.#appender.hasPendingWork &&
-      this.#commitRuns.size === 0 &&
+      this.#commitRuns.size <= this.#commitWaits &&
       this.#minimumRuns.size === this.#statementMinimums.size &&
       this.#flushing.size === 0 &&
       !this.#flushScheduled &&
@@ -6000,10 +6001,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
   ): Promise<CommitReceipt> {
     try {
       this.#check();
-      const minimum = this.#prepareMinimum(tx.catalog);
+      // An autocommit statement's commit waits beside what the statement keeps until delivery
+      // (`WriteTransaction.commit`): refused with 53200 when it could never be served beside it.
+      const holdings = tx.commitHoldings;
+      const minimum = this.#commitWait(holdings, () =>
+        this.#prepareMinimum(tx.catalog, undefined, false, holdings),
+      );
       if (minimum instanceof Promise)
         return this.#commitAfterMinimum(minimum, tx, request, staged, preflighted);
-      const commit = this.#credits.prepareCommit(this.#commitAbort.signal);
+      const commit = this.#commitWait(holdings, () =>
+        this.#credits.prepareCommit(this.#commitAbort.signal, holdings),
+      );
       if (commit instanceof Promise)
         return this.#commitAfterMinimum(commit, tx, request, staged, preflighted);
       const workspace = tx.commitWorkspaceBytes();
@@ -6054,6 +6062,37 @@ export class WritePathImpl implements WritePath, EngineHooks {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
   }
+
+  /**
+   * A commit's admission wait beside its statement's holdings (`WriteTransaction.commit`) is the
+   * statement's, not the writer's own work (`#ownWorkIdle`), as a statement's metadata minimum
+   * is: nothing of the commit runs until it is served, so the writer keeps what it holds beside
+   * it (this transaction's memtable rows among them). Counted as work, the writer reported keeping
+   * nothing, and the knot check waited for its rows to come back while the commit waited on them.
+   */
+  #commitWait(
+    holdings: (() => StatementHoldings) | undefined,
+    prepare: () => MaybePromise<void>,
+  ): MaybePromise<void> {
+    if (holdings === undefined) return prepare();
+    this.#commitWaits++;
+    let ready: MaybePromise<void>;
+    try {
+      ready = prepare();
+    } catch (error) {
+      this.#commitWaits--;
+      throw error;
+    }
+    if (!(ready instanceof Promise)) {
+      this.#commitWaits--;
+      return ready;
+    }
+    return ready.finally(() => {
+      this.#commitWaits--;
+    });
+  }
+  /** Commits in `#commitWait` (at most the one the writer turn allows). */
+  #commitWaits = 0;
 
   #commitAfterMinimum(
     minimum: Promise<void>,
@@ -6133,12 +6172,17 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const guard = retryGuard("commit preparation");
     for (;;) {
       guard.retry();
-      const metadata = this.#prepareMinimum(tx.catalog);
+      const holdings = tx.commitHoldings;
+      const metadata = this.#commitWait(holdings, () =>
+        this.#prepareMinimum(tx.catalog, undefined, false, holdings),
+      );
       if (metadata instanceof Promise) {
         await metadata;
         continue;
       }
-      const ready = this.#credits.prepareCommit(this.#commitAbort.signal);
+      const ready = this.#commitWait(holdings, () =>
+        this.#credits.prepareCommit(this.#commitAbort.signal, holdings),
+      );
       if (!(ready instanceof Promise)) break;
       await ready;
     }
