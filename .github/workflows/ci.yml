@@ -91,6 +91,29 @@ jobs:
           name: affected-selection
           path: selection.json
           retention-days: 7
+      # The parts test this build rather than each rebuilding it (about a minute each). The
+      # manifest names the commit it was built from and the hash of every file the tests read
+      # (packages/*/dist and the playground types); a part refuses a build that is missing, from
+      # another commit, or not exactly these files. bash: pipefail, so a missing path fails.
+      - name: Record the build
+        shell: bash
+        run: |
+          find packages/*/dist apps/site/public/playground-types.json -type f -print0 \
+            | sort -z | xargs -0 sha256sum > build.sha256
+          echo "$GITHUB_SHA" > build.commit
+          echo "$(wc -l < build.sha256) built files from $GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: affected-build
+          path: |
+            packages/*/dist/
+            apps/site/public/playground-types.json
+            build.sha256
+            build.commit
+          if-no-files-found: error
+          # dist/ holds each project's .tsbuildinfo; the manifest lists them too.
+          include-hidden-files: true
+          retention-days: 7
 
   affected-static:
     name: Affected checks (format, types, lint, build, API, SQLLogicTest, heap)
@@ -135,10 +158,27 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: affected-selection
-      # check:fast builds the packages before it runs a part.
+      # The selection job's build (download-artifact fails when it is missing). Refused unless it
+      # was built from this commit and every built file is present, unchanged, and listed.
+      - uses: actions/download-artifact@v8
+        with:
+          name: affected-build
+      - name: Require this commit's build
+        shell: bash
+        run: |
+          test -s build.commit && test -s build.sha256 || { echo "::error::The build manifest is missing"; exit 1; }
+          if [ "$(cat build.commit)" != "$GITHUB_SHA" ]; then
+            echo "::error::The build is from $(cat build.commit), not $GITHUB_SHA"; exit 1
+          fi
+          sha256sum --check --quiet --strict build.sha256
+          find packages/*/dist apps/site/public/playground-types.json -type f | sort > present
+          cut -c67- build.sha256 | sort > listed
+          diff listed present || { echo "::error::The built files differ from the manifest"; exit 1; }
+          echo "$(wc -l < listed) built files from $GITHUB_SHA"
+      # --prepared: test the build above instead of rebuilding.
       - name: Test part ${{ matrix.part }}
         run: >-
-          npm run check:fast -- --selection selection.json --skip-static --shard=${{ matrix.part }}
+          npm run check:fast -- --selection selection.json --skip-static --prepared --shard=${{ matrix.part }}
           --reporter=default --reporter=json
           --outputFile.json=durations/vitest-affected-${{ strategy.job-index }}.json
       - name: Upload this part's report
