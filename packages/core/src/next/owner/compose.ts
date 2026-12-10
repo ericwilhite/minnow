@@ -120,7 +120,17 @@ import type {
   PlannerContext,
   WriteShape,
 } from "./planner.js";
-import { checkInputRows, inputSizingRefusal, type InputRows } from "../exec/input-relation.js";
+import {
+  checkInputRows,
+  inputNeedsSizing,
+  inputRefusal,
+  inputRelation,
+  inputStarted,
+  sizeInput,
+  type InputRows,
+} from "../exec/input-relation.js";
+import { checkParameterType } from "../exec/parameters.js";
+import { admitWorkingSet } from "../memory/working-set.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { PlanningError } from "../lower/errors.js";
 import type { TransactionState, WireColumnMeta, WireValue } from "./protocol.js";
@@ -698,11 +708,6 @@ class ComposedEngine implements CatalogOwnerEngine {
 }
 
 /** The plan's `input` relation (a batch write's rows), or null. */
-function inputRelation(rel: Rel): Extract<Rel, { op: "input" }> | null {
-  if (rel.op === "input") return rel;
-  return "input" in rel && typeof rel.input === "object" ? inputRelation(rel.input) : null;
-}
-
 function controlOf(lowered: LoweredStatement): PlannedStatement["control"] {
   if (lowered.kind !== "transactionControl") return null;
   if (lowered.action === "begin" || lowered.action === "commit" || lowered.action === "rollback")
@@ -1384,16 +1389,19 @@ class ComposedSession implements EngineSession {
         !plan.volatile &&
         !plan.ftsQueries?.length &&
         plan.initPlans.length === 0;
-      if (sized) {
-        const source = inputRelation(root);
-        const refused =
-          source === null
-            ? null
-            : inputSizingRefusal(
-                input,
-                source.output.map((column) => column.name),
-              );
-        if (refused !== null) throw refused;
+      const source = sized ? inputRelation(root) : null;
+      if (source !== null && input !== undefined) {
+        const types = source.output.map((column) => column.type);
+        // A NUMERIC bigint beyond int64 is probed with scratch only the execution admits; its
+        // cap is checked there (exec/run.ts), still before anything runs.
+        await sizeInput(
+          input,
+          types,
+          source.output.map((column) => column.name),
+          inputNeedsSizing(input, types) ? Infinity : this.#engine.options.governor.capBytes,
+          null,
+          context.signal,
+        );
       }
       const options = this.#engine.options,
         queryId = this.#engine.nextQueryId();
@@ -1749,6 +1757,13 @@ class ComposedSession implements EngineSession {
     context: RunContext,
   ): Run {
     const owner = this.#state === "open" ? this.#transaction : null;
+    // An aborted or timed-out transaction refuses the statement before analysing it, as it
+    // refuses SQL (`#guard`).
+    if (this.#state === "failed") return failedRun(new InFailedTransactionError());
+    if (this.#state === "timedOut")
+      return failedRun(
+        new TransactionIdleTimeoutError(this.#engine.options.transactionIdleTimeoutMs ?? 0),
+      );
     let planned: PlannedStatement;
     const rows: InputRows = { rows: input.rowCount, columns: input.columns };
     try {
@@ -1770,8 +1785,13 @@ class ComposedSession implements EngineSession {
         this.#catalog(),
       );
     } catch (error) {
-      // PostgreSQL: any error inside an open transaction aborts it, a refused statement too.
-      if (this.#state === "open") this.#state = "failed";
+      // An INSERT that fails analysis has taken the transaction's snapshot (`statementFailed`),
+      // which fixes its isolation level and access mode. Any error inside an open transaction
+      // then aborts it, a refused statement too (PostgreSQL).
+      if (this.#state === "open") {
+        this.#takeSnapshot();
+        this.#state = "failed";
+      }
       return failedRun(error);
     }
     const run = ((): Run => {
@@ -1783,7 +1803,11 @@ class ComposedSession implements EngineSession {
       if (this.#state === "open") this.#hasWrites = true;
       return this.#modify(lowered, [], context, rows);
     })();
-    const done = this.#abortOnFailure(run.done, owner);
+    const root = planned.lowered.kind === "modify" ? planned.lowered.plan.root : null;
+    const done = this.#abortOnFailure(
+      run.done.catch((error: unknown) => this.#batchRefusal(error, rows, root, run, context)),
+      owner,
+    );
     done.catch(() => undefined);
     return {
       results: run.results,
@@ -1796,6 +1820,68 @@ class ComposedSession implements EngineSession {
         return run.reachedCommit;
       },
     };
+  }
+
+  /**
+   * What a failed batch write reports. A parameterized INSERT converts every value before any row
+   * runs, so a value it refuses outranks whatever failed here first: a constraint an earlier batch
+   * broke, a trigger's error, or the order the batch converted its columns in. A failed statement
+   * writes nothing, so checking every value once it has failed, in INSERT's row-major order, gives
+   * the outcome of converting them all up front without converting each one twice when the batch
+   * succeeds. The check runs in one row's parameter room, admitted once the execution has given
+   * its memory back. Cancellation (no SQLSTATE, or 57014) is never replaced.
+   */
+  async #batchRefusal(
+    error: unknown,
+    rows: InputRows,
+    root: Rel | null,
+    run: Run,
+    context: RunContext,
+  ): Promise<never> {
+    const state = (error as { sqlState?: unknown } | null)?.sqlState;
+    const source = root === null ? null : inputRelation(root);
+    if (
+      typeof state !== "string" ||
+      state === "57014" ||
+      context.signal.aborted ||
+      source === null ||
+      !inputStarted(rows)
+    )
+      throw error;
+    const types = source.output.map((column) => column.type),
+      names = source.output.map((column) => column.name);
+    const unsupported = types.map((type): Error | null => {
+      try {
+        checkParameterType(type);
+        return null;
+      } catch (refused) {
+        return refused as Error;
+      }
+    });
+    await run.cleaned;
+    const size = await sizeInput(rows, types, names, Infinity, null, context.signal);
+    const label = "batch-write/refusal-check";
+    const [grant] = await admitWorkingSet(this.#engine.options.governor, {
+      label,
+      signal: context.signal,
+      grants: [{ label, minimumBytes: size.bytes, spillable: false }],
+    });
+    if (grant === undefined) throw error;
+    try {
+      const refusal = await inputRefusal(
+        rows,
+        types,
+        unsupported,
+        names,
+        grant,
+        0,
+        rows.rows,
+        context.signal,
+      );
+      throw refusal ?? error;
+    } finally {
+      grant.close();
+    }
   }
 
   async begin(readOnly: boolean, signal: AbortSignal): Promise<void> {
