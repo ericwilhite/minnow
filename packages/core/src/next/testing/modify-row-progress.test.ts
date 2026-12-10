@@ -15,8 +15,9 @@
  * the typed 53200, writing nothing.
  */
 import fc from "fast-check";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { Governor } from "../memory/governor.js";
+import { Pool } from "../exec/spill-pool.js";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, MODIFY_ROW_PROGRESS_REACH } from "../../testing/reach.js";
 import { StorageCore } from "./storage-core.js";
@@ -130,6 +131,50 @@ it("writes a 2.5 MB row once a background flush that holds memory publishes", as
   } finally {
     hold = false;
     (resume as (() => void) | null)?.();
+    await core.close();
+  }
+}, 60_000);
+
+it("funds a spooled row's unknown-size column from the progress lane, not the idle window", async () => {
+  // `lag(v)` has no sizing rule, so the row bound marks it unknown and the spool row step adds
+  // the source envelope (exec/run.ts #resultLanes). The step here is smaller than the window, so
+  // without that term the lane is a 64 KiB floor and the 300 KB row's step is paid from the
+  // result window, which a spool without RETURNING leaves idle: the right total, the wrong lane.
+  const core = new StorageCore();
+  Object.defineProperty(core.harness, "governor", { value: new Governor(64 * MiB) });
+  await core.open();
+  const held = new Map<string, number>(),
+    peak = new Map<string, number>();
+  try {
+    await core.execute("CREATE TABLE t(id INT PRIMARY KEY, v TEXT)");
+    await core.execute("CREATE TABLE u(id INT, w TEXT, q TEXT)");
+    await core.execute("INSERT INTO t VALUES (0, $1), (1, 'a'), (2, 'b')", ["u".repeat(300_000)]);
+    // Pass-through: records each pool step the statement asks for.
+    const need = vi.spyOn(Pool.prototype, "need");
+    Governor.observeHoldings = (grant, delta) => {
+      const label = grant.label.replace(/^query#\d+\//, "");
+      const now = (held.get(label) ?? 0) + delta;
+      held.set(label, now);
+      peak.set(label, Math.max(peak.get(label) ?? 0, now));
+    };
+    await core.execute("INSERT INTO u SELECT id, lag(v) OVER (ORDER BY id), 'q' FROM t");
+    Governor.observeHoldings = null;
+    const largest = Math.max(...need.mock.calls.map((call) => call[0]));
+    need.mockRestore();
+    const after = await core.execute("SELECT id, w FROM u ORDER BY id");
+    if (!("batches" in after)) throw new Error("rows");
+    expect(
+      oracleRows(after).map((r) => [Number(r.id), typeof r.w === "string" ? r.w.length : r.w]),
+    ).toEqual([
+      [0, null],
+      [1, 300_000],
+      [2, 1],
+    ]);
+    expect(largest, "the 300 KB row takes a wide spool step").toBeGreaterThan(600_000);
+    expect(peak.get("result/progress") ?? 0).toBeGreaterThanOrEqual(largest);
+  } finally {
+    Governor.observeHoldings = null;
+    vi.restoreAllMocks();
     await core.close();
   }
 }, 60_000);
