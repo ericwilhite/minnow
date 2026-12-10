@@ -32,6 +32,7 @@ import {
   type Selection,
   testNodes,
 } from "./lib/affected-tests.mts";
+import { pruneStaleOutputs } from "./lib/stale-output.mts";
 import { durations } from "./test-shards.ts";
 import { defaultWeight } from "./test-parts.mjs";
 
@@ -139,6 +140,11 @@ function run(name: string, command: string, args: readonly string[], live = fals
 // Before selecting too: the graph runs through `dist/`, and a missing or stale build hides edges.
 // A replayed selection was planned against a build already; its tests still need one.
 if (!own.includes("--prepared")) {
+  // The build is incremental and keeps output whose source is gone (a deleted file, or another
+  // branch's); packing and tests would then load it.
+  const pruned = pruneStaleOutputs(root);
+  if (pruned.length > 0)
+    console.log(`check:fast: removed ${String(pruned.length)} built files with no source left`);
   const prepared = await run("build", "npm", ["run", "test:prepare"]);
   if (prepared.code !== 0) {
     process.stdout.write(prepared.output);
