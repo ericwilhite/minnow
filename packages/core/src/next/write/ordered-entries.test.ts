@@ -8,8 +8,9 @@
  * directory goes with the last slab. Law: the contract on `OrderedEntries` (ascending `compare`
  * order through `first`/`step`/`at`, newest-first removal) and memtable rule 2 (every buffer is
  * charged before it exists, and given back with it). Generated: entries added in random key
- * order (ties included), some after the last, popped newest first, and slab charges refused at
- * random, each refused add retried once the charge is allowed.
+ * order (ties included), some after the last, popped newest first one at a time or several at
+ * once (`removeFrom`, a rollback's: #173 review), and slab charges refused at random, each
+ * refused add retried once the charge is allowed.
  */
 import fc from "fast-check";
 import { afterAll, expect, it } from "vitest";
@@ -25,16 +26,32 @@ afterAll(() => {
 
 type Op =
   | { readonly kind: "add"; readonly key: number; readonly refuse: boolean }
-  | { readonly kind: "pop" };
+  | { readonly kind: "pop" }
+  | { readonly kind: "cut"; readonly count: number }
+  | { readonly kind: "burst"; readonly key: number; readonly count: number };
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(
   {
-    weight: 3,
+    weight: 12,
     arbitrary: fc
       .record({ key: fc.integer({ min: 0, max: 400 }), refuse: fc.boolean() })
       .map(({ key, refuse }) => ({ kind: "add", key, refuse }) as const),
   },
-  { weight: 1, arbitrary: fc.constant({ kind: "pop" } as const) },
+  { weight: 4, arbitrary: fc.constant({ kind: "pop" } as const) },
+  // Many entries of one key: a run in the middle of the order, whole leaves a cut empties there.
+  {
+    weight: 1,
+    arbitrary: fc
+      .record({ key: fc.integer({ min: 0, max: 400 }), count: fc.integer({ min: 1, max: 300 }) })
+      .map(({ key, count }) => ({ kind: "burst", key, count }) as const),
+  },
+  // The newest `count` at once (a rollback's, `removeFrom`): a few, or most of the order.
+  {
+    weight: 1,
+    arbitrary: fc
+      .oneof(fc.integer({ min: 1, max: 8 }), fc.integer({ min: 1, max: 3000 }))
+      .map((count) => ({ kind: "cut", count }) as const),
+  },
 );
 
 function walk(entries: OrderedEntries, direction: number, limit: number): number[] {
@@ -107,7 +124,7 @@ for (const seed of seedsFor("next-ordered-slabs", [0x51ab, 0x51ac]))
             expect(walk(entries, 1, keys.length), "ascending order").toEqual(expected);
           };
           // An optional ascending run first: the implicit prefix, then the leaves after it.
-          const run = ascendingRun ? 70 : 0;
+          let run = ascendingRun ? 70 : 0;
           for (let k = 0; k < run; k++) {
             keys.push(k - 1000);
             entries.add(k, true);
@@ -164,6 +181,36 @@ for (const seed of seedsFor("next-ordered-slabs", [0x51ab, 0x51ac]))
                 reach.reach("a freed slab's place reused");
               peakLive = Math.max(peakLive, entries.slabSlots.live);
               longest = Math.max(longest, keys.length - run);
+            } else if (op.kind === "burst") {
+              for (let k = 0; k < op.count; k++) {
+                const live = entries.slabSlots.live;
+                keys.push(op.key);
+                entries.add(keys.length - 1);
+                if (entries.slabSlots.live > live) slabsMade++;
+                peakLive = Math.max(peakLive, entries.slabSlots.live);
+              }
+              longest = Math.max(longest, keys.length - run);
+            } else if (op.kind === "cut") {
+              const from = Math.max(0, keys.length - op.count);
+              // 127 removed in a row hold a whole leaf (64 at most): one emptied before a kept one.
+              let removed = 0;
+              for (const entry of walk(entries, 1, keys.length)) {
+                if (entry >= from) removed++;
+                else if (removed >= 127) {
+                  reach.reach("a cut empties a leaf before kept ones");
+                  break;
+                } else removed = 0;
+              }
+              // Most of what the leaves hold goes in one pass.
+              if (keys.length - from > (keys.length - run) / 4)
+                reach.reach("a cut of most entries");
+              if (from < run) reach.reach("a cut into the implicit prefix");
+              const versionBefore = entries.version;
+              entries.removeFrom(from, keys.length);
+              if (from < keys.length)
+                expect(entries.version, "cut advances version").toBeGreaterThan(versionBefore);
+              keys.length = from;
+              run = Math.min(run, from);
             } else if (keys.length > run) {
               const live = entries.slabSlots.live;
               entries.remove(keys.length - 1);

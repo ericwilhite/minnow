@@ -470,6 +470,15 @@ export class TransactionImpl implements WriteTransaction {
 
   /** Undoes the log back to `length` entries. */
   undoTo(length: number): void {
+    // Each key delta's entries that these records wrote are popped at once, at its newest record
+    // (#173 review: a statement's records, one per batch, each searched the order for its
+    // entries). No other record reads a delta's entries.
+    const pops = new Map<KeyDelta, number>();
+    for (let k = length; k < this.undo.length; k++) {
+      const entry = need(this.undo[k]);
+      if (entry.kind === "delta")
+        pops.set(entry.delta, Math.min(pops.get(entry.delta) ?? entry.entry, entry.entry));
+    }
     while (this.undo.length > length) {
       const entry = this.undo.pop();
       if (entry === undefined) break;
@@ -481,7 +490,7 @@ export class TransactionImpl implements WriteTransaction {
         this.hooks.shared.budget.free(entry.liveRekey.bytes);
         this.liveRekeyBytes -= entry.liveRekey.bytes;
       }
-      undoEntry(this, entry);
+      undoEntry(this, entry, pops);
       if (entry.kind === "rows" && entry.ftsKeyed !== undefined) this.releaseFtsRowUndo();
     }
   }
@@ -794,15 +803,22 @@ function catalogEffect(change: LoggedChange, allocator?: BufferAllocator): BodyE
   return { kind: "catalog", definition: encodeLogged(change, allocator) };
 }
 
-function undoEntry(tx: TransactionImpl, entry: Undo): void {
+/** `pops`: per key delta, the oldest of its entries the records being undone wrote. */
+function undoEntry(tx: TransactionImpl, entry: Undo, pops: Map<KeyDelta, number>): void {
   switch (entry.kind) {
     case "rows":
       entry.memtable.truncate(entry.before, pendingSeq(entry.statement));
       break;
-    case "delta":
-      for (let added = entry.entry + entry.count - 1; added >= entry.entry; added--)
-        entry.delta.pop(added);
+    case "delta": {
+      // The delta's newest record pops them all; its older ones find them gone.
+      const from = pops.get(entry.delta);
+      if (from === undefined) break;
+      if (entry.delta.entryCount !== entry.entry + entry.count)
+        throw new RangeError("Key delta entries are removed newest first");
+      entry.delta.popFrom(from);
+      pops.delete(entry.delta);
       break;
+    }
     case "memDelete":
       entry.memtable.deletions.delete(entry.position);
       break;
@@ -1454,6 +1470,7 @@ export class StatementImpl implements Statement {
         for (let position = 0; position < segment.rowCount; position++)
           if (!deletions?.isDeleted(position))
             rowIds.push(table.rowId(segment.index * 65_536 + position));
+        if (taskClock.due()) await yieldTask();
       }
       const writer = new TableWriterImpl(this, def, {});
       for (let from = 0; from < rowIds.length; from += MEMORY_CHUNK_ROWS) {
@@ -1462,6 +1479,8 @@ export class StatementImpl implements Statement {
         // Rolled back during the reads: no entries for it (the guard refuses).
         const put = this.guard(() => writer.putKeys([index], vectors, null, ids, memtable));
         if (put instanceof Promise) await put;
+        // Reads of memtable rows complete at once: a chunk's entries may be all a task does.
+        if (taskClock.due()) await yieldTask();
       }
     };
     return work();

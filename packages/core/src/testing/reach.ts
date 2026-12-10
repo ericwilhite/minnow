@@ -15166,6 +15166,9 @@ export const ORDERED_SLABS_REACH = [
   // any refusal); the list after a granted slab, which gives the slab back.
   "a refused leaf list retried",
   "a refused directory retried",
+  "a cut of most entries",
+  "a cut into the implicit prefix",
+  "a cut empties a leaf before kept ones",
 ] as const;
 
 /** write/live-refusal-retry.test.ts (#70 round 10 review: a refused slab poisoned the next INSERT). */
