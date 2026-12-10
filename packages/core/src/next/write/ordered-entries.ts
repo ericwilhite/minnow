@@ -540,6 +540,40 @@ export class OrderedEntries {
     slab[base] = count + 1;
     this.version++;
   }
+  /**
+   * Removes the newest entries, `from … end − 1` (`end` is one past the newest). A few are found
+   * one at a time (a search of the order each); more than the order holds a leaf for each of are
+   * filtered out of every leaf in one pass, without a comparison: a rollback of a statement that
+   * wrote much of an index (#173 review: 1.4M entries of long keys took 9.1 s one at a time).
+   */
+  removeFrom(from: number, end: number): void {
+    if ((end - from) * 16 < this.#count * LEAF) {
+      for (let entry = end - 1; entry >= from; entry--) this.remove(entry);
+      return;
+    }
+    let kept = 0;
+    const emptied: number[] = [];
+    for (let i = 0; i < this.#count; i++) {
+      const id = this.#id(i),
+        slab = this.#slab(id),
+        base = this.#base(id),
+        count = slab[base] ?? 0;
+      let n = 0;
+      for (let k = 0; k < count; k++) {
+        const entry = slab[base + 1 + k] ?? 0;
+        if (entry < from) slab[base + 1 + n++] = entry;
+      }
+      slab[base] = n;
+      if (n === 0) emptied.push(id);
+      else if (kept++ !== i) this.#order[kept - 1] = id;
+    }
+    this.#count = kept;
+    // Leaves are freed once the list is final: the last frees the list with the directory.
+    for (const id of emptied) this.#freeLeaf(id);
+    // The implicit prefix holds entries below every leaf's: it is cut only once no leaf is left.
+    if (from < this.#linear) this.#linear = from;
+    this.version++;
+  }
   remove(entry: number): void {
     if (entry < this.#linear) {
       if (entry !== this.#linear - 1)
