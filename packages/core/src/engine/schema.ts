@@ -14,6 +14,7 @@ import type { BatchRow, BatchValue, InsertBatchInput } from "./batch.js";
 import type { Catalog, CatalogColumn, CatalogTable } from "./catalog.js";
 import type { DatabaseRow, DeleteBatchInput, UpdateBatchInput, UpsertOptions } from "./database.js";
 import type { QueryParameter, QueryValue } from "./query.js";
+import { coerceMigrationBackfill, type NativeBackfillOptions } from "./migration-backfill.js";
 import { externalSqlDomainValue, normalizeSqlDomainValue } from "./sql-domains.js";
 
 /**
@@ -1660,6 +1661,9 @@ export function planMigration(
   definition: SchemaDefinition<readonly AnyTable[]>,
   options: PlanMigrationOptions = {},
 ): MigrationPlan {
+  const coerceBackfill = (options as PlanMigrationOptions & NativeBackfillOptions)[
+    coerceMigrationBackfill
+  ];
   const steps: MigrationStep[] = [];
   const currentByName = new Map(catalog.tables.map((record) => [record.name, record]));
   for (const tableDefinition of orderedForCreation(definition.tables)) {
@@ -1757,7 +1761,11 @@ export function planMigration(
         existing.backfill !== undefined &&
         columnDefinition.backfillValue !== undefined &&
         typeof columnDefinition.backfillValue !== "function" &&
-        !backfillsEqual(existing.backfill, columnDefinition.backfillValue)
+        !backfillsEqual(
+          existing.backfill,
+          coerceBackfill?.(columnName, columnDefinition, columnDefinition.backfillValue) ??
+            columnDefinition.backfillValue,
+        )
       ) {
         throw new TypeError(`Backfills cannot change: ${tableDefinition.name}.${columnName}`);
       }

@@ -15,6 +15,7 @@ import {
   validateRules,
 } from "./ddl.js";
 import { declaredColumnType } from "./columns.js";
+import { decimalBackfillText } from "./catalog-schema.js";
 import { PlanningError, unsupported } from "./errors.js";
 import { samePhysicalType } from "../types.js";
 
@@ -31,6 +32,21 @@ function front(name: string, column: AnyColumn): ColumnDefinition {
     ...(column.enumValues === undefined ? {} : { enumValues: column.enumValues }),
   };
 }
+
+/** Compare a re-declared NUMERIC backfill in the same form as `inspectCatalog` reads it. */
+export function migrationBackfill(
+  name: string,
+  column: AnyColumn,
+  value: boolean | number | string | Date,
+  catalog: CatalogView,
+): boolean | number | string | Date {
+  if (column.sqlDomain?.kind !== "numeric") return value;
+  const definition = front(name, column);
+  const { type } = declaredColumnType(definition, name, catalog);
+  const data = missingValue({ ...definition, backfill: value }, type, catalog)?.data;
+  return data?.layout === "decimal" ? decimalBackfillText(data) : value;
+}
+
 function create(def: AnyTable, catalog: CatalogView): CatalogChange {
   const unique = Object.entries(def.columns).find(([, column]) => column.isUnique)?.[0];
   return {

@@ -13,6 +13,7 @@
  * - date → timestamp is midnight; timestamp → date floors to the day; infinities map to
  *   infinities. timestamp ↔ timestamptz keeps the stored µs (session time zone UTC, D1).
  */
+import { numericTypmodError } from "../../../numeric-input.js";
 import type { PhysicalType } from "../../types.js";
 import {
   INT16_MAX,
@@ -22,6 +23,10 @@ import {
   INT64_MAX,
   INT64_MIN,
   MICROS_PER_DAY,
+  applyDecimalTypmod,
+  decimalToFloat,
+  floatToDecimal,
+  roundDecimalCoefficient as roundCoefficient,
   samePhysicalType,
 } from "../../types.js";
 import { sqlTypeOf } from "../../ir/functions.js";
@@ -63,44 +68,6 @@ const FLOAT4_MAX = 3.4028234663852886e38;
 function rint(x: number): number {
   const r = Math.round(x);
   return r - x === 0.5 && r % 2 !== 0 ? r - 1 : r;
-}
-
-/** Round coefficient `c` at scale `from` to scale `to` < from, half away from zero. */
-function roundCoefficient(c: bigint, from: number, to: number): bigint {
-  const divisor = 10n ** BigInt(from - to);
-  const q = c / divisor;
-  const r = c - q * divisor;
-  const twice = (r < 0n ? -r : r) * 2n;
-  return twice >= divisor ? q + (c < 0n ? -1n : 1n) : q;
-}
-
-/** A finite decimal as an exact float (correctly rounded, through its decimal text). */
-function decimalToFloat(c: bigint, scale: number): number {
-  return Number(scale === 0 ? c.toString() : `${c.toString()}e-${String(scale)}`);
-}
-
-/**
- * PostgreSQL float → numeric: `digits` significant digits (15 for float8, 6 for float4: DBL_DIG
- * and FLT_DIG), trailing fraction zeros dropped.
- */
-function floatToDecimal(x: number, significant: number): { coefficient: bigint; scale: number } {
-  const text = x.toPrecision(significant);
-  const [mantissa = "0", exponentText] = text.split("e");
-  const exponent = exponentText === undefined ? 0 : Number(exponentText);
-  const negative = mantissa.startsWith("-");
-  const [whole = "0", fraction = ""] = (negative ? mantissa.slice(1) : mantissa).split(".");
-  let digits = whole + fraction;
-  let scale = fraction.length - exponent;
-  while (scale > 0 && digits.endsWith("0")) {
-    digits = digits.slice(0, -1);
-    scale -= 1;
-  }
-  let coefficient = BigInt(digits === "" ? "0" : digits);
-  if (scale < 0) {
-    coefficient *= 10n ** BigInt(-scale);
-    scale = 0;
-  }
-  return { coefficient: negative ? -coefficient : coefficient, scale };
 }
 
 type Reader = (row: number) => number | bigint;
@@ -468,17 +435,10 @@ class ToDecimal extends CastNode {
   }
   /** `#typmodNumber` in BigInt, for coefficients and intermediates past 2^53. */
   #typmodBig(c: bigint, s: number): bigint {
-    const target = this.#scale;
-    // Round to the declared scale, which may be negative (NUMERIC(3, −2) rounds to hundreds);
-    // the precision counts the digits at that scale. A negative scale is stored at scale 0.
-    if (target !== null && s > target) c = roundCoefficient(c, s, target);
-    else if (target !== null && s < target) c *= 10n ** BigInt(target - s);
-    if (this.#precision !== null) {
-      this.#wideLimit ??= 10n ** BigInt(this.#precision);
-      if ((c < 0n ? -c : c) >= this.#wideLimit)
-        throw new NumericOutOfRangeError("numeric field overflow");
-    }
-    return target !== null && target < 0 ? c * 10n ** BigInt(-target) : c;
+    if (this.#precision !== null) this.#wideLimit ??= 10n ** BigInt(this.#precision);
+    const coefficient = applyDecimalTypmod(c, s, this.#scale, this.#wideLimit);
+    if (coefficient === null) throw new NumericOutOfRangeError("numeric field overflow");
+    return coefficient;
   }
   override evaluate(batch: Batch, rows: Selection | null): Vector {
     // Before the base class can answer a NULL constant without calling `cast`.
@@ -671,26 +631,6 @@ class Retype implements Compiled {
 const NUMERIC = new Set(["int32", "int64", "float64", "float32", "decimal"]);
 
 /**
- * PostgreSQL's numeric typmodin (numeric.c): 22023 for a precision outside 1 … 1000 or a scale
- * outside −1000 … 1000, before any value is read.
- */
-function checkTypmod(type: Extract<PhysicalType, { kind: "decimal" }>): void {
-  const { precision, scale } = type;
-  if (precision !== null && !(Number.isInteger(precision) && precision >= 1 && precision <= 1000))
-    throw new ExecutionError(
-      `NUMERIC precision ${String(precision)} must be between 1 and 1000`,
-      "MINNOW_INVALID_TYPMOD",
-      "22023",
-    );
-  if (scale !== null && !(Number.isInteger(scale) && scale >= -1000 && scale <= 1000))
-    throw new ExecutionError(
-      `NUMERIC scale ${String(scale)} must be between -1000 and 1000`,
-      "MINNOW_INVALID_TYPMOD",
-      "22023",
-    );
-}
-
-/**
  * The kernel for `CAST(input AS type)`: the pairs ir/functions.ts allows minus bindings.ts
  * `CAST_REFUSALS` (bindings.test.ts checks every pair). Assignment casts (`cast.assignment`) use
  * the same kernels: numeric range and precision errors are the same, and the one difference,
@@ -700,8 +640,11 @@ export function compileCast(type: PhysicalType, input: Compiled, arena: OutputAr
   const from = input.type;
   // First: no refusal applies between numeric kinds, and a bound NUMERIC parameter compiles
   // one of these per value.
-  if (type.kind === "decimal") checkTypmod(type);
-  if (type.kind === "decimal" && NUMERIC.has(from.kind)) return new ToDecimal(type, input, arena);
+  if (type.kind === "decimal") {
+    const error = numericTypmodError(type.precision, type.scale);
+    if (error !== null) throw new ExecutionError(error, "MINNOW_INVALID_TYPMOD", "22023");
+    if (NUMERIC.has(from.kind)) return new ToDecimal(type, input, arena);
+  }
   const source = sqlTypeOf(from);
   const target = sqlTypeOf(type);
   if (type.kind === "enum" && from.kind === "text") return new EnumCast(type, input);

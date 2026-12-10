@@ -15,7 +15,15 @@ import type {
   TableInput,
 } from "../access/catalog.js";
 import { normalizedColumnBackfill } from "../../engine/catalog-mutations.js";
-import { floatLiteral, timestampLiteral } from "./literals.js";
+import {
+  decimalLiteral,
+  floatLiteral,
+  integerLiteralValue,
+  isNullLiteral,
+  nullLiteral,
+  numericSpecialLiteral,
+  timestampLiteral,
+} from "./literals.js";
 import { timestampFromDate } from "../temporal.js";
 import type { CompiledStatement, ForeignKeyDefinition } from "../../engine/query.js";
 import { compileCheckExpression, compileWithDeclaredTypes } from "../../engine/query.js";
@@ -24,6 +32,9 @@ import { defaultLiteralSql, defaultSourceOf } from "../access/catalog-default-so
 import {
   ENUM_LABEL_LIMIT,
   ENUM_LABEL_BYTES,
+  applyDecimalTypmod,
+  decimalToFloat,
+  floatToDecimal,
   type PhysicalType,
   type SqlTypeDescriptor,
 } from "../types.js";
@@ -32,8 +43,7 @@ import type { ScalarExpr } from "../ir/ir.js";
 import type { NativeStatement } from "./statements.js";
 import { builtInCatalogType } from "./catalog-type-names.js";
 import { utf8Length } from "../vector/varlen.js";
-import { integerLiteralValue } from "./literals.js";
-import type { FlatVector } from "../vector/vector.js";
+import { coefficientAt, scaleAt, specialAt, type FlatVector } from "../vector/vector.js";
 import { INT128_MAX, INT128_MIN } from "../vector/int128.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { coerce, ParameterTypes } from "./coerce.js";
@@ -43,6 +53,7 @@ import { NUL } from "../../engine/minted-names.js";
 import { minimallyQuoteSqlIdentifier } from "../../engine/sql-quote.js";
 import { lowerExpression, type ExpressionState } from "./expressions.js";
 import {
+  defaultValue,
   generatedValue,
   lowerTableRules,
   ruleReferences,
@@ -556,12 +567,13 @@ export function missingValue(
   // Validation uses resolved enum labels; the front end leaves a named type's labels empty.
   // Domain normalizers return the old engine's tagged representation, which is never a
   // native literal. Keep the source spelling for native coercion after validating it.
-  normalizedColumnBackfill(
-    type.kind === "enum" && column.sqlDomain?.kind === "enum"
-      ? { ...column, sqlDomain: { ...column.sqlDomain, values: [...type.labels] } }
-      : column,
-    column.backfill,
-  );
+  if (type.kind !== "decimal")
+    normalizedColumnBackfill(
+      type.kind === "enum" && column.sqlDomain?.kind === "enum"
+        ? { ...column, sqlDomain: { ...column.sqlDomain, values: [...type.labels] } }
+        : column,
+      column.backfill,
+    );
   const value = column.backfill;
   // API numbers are already Float64 values, not SQL NUMERIC spellings. Preserve their
   // declared physical type without requiring a runtime cast of a fabricated SQL literal.
@@ -580,12 +592,90 @@ export function missingValue(
     "assignment",
     state.parameters,
   );
-  if (typed.expr.op !== "literal")
+  const expr = type.kind === "decimal" ? foldNumericBackfill(typed.expr) : typed.expr;
+  if (expr.op !== "literal")
     throw unsupported(
       "alterTable",
       `ADD COLUMN ${column.name} with a constant default of type ${type.kind}`,
     );
-  const missing = typed.expr.value;
+  return storableMissingValue(expr.value);
+}
+
+/** An ALTER default that is a numeric constant (possibly signed or cast) can be frozen in the
+ * catalog. Leave other expressions to the existing runtime default path. */
+function foldNumericBackfill(expr: ScalarExpr): ScalarExpr {
+  const type = expr.type;
+  if (type.kind !== "decimal" && type.kind !== "float32" && type.kind !== "float64") return expr;
+  const operand =
+    expr.op === "cast"
+      ? expr.input
+      : expr.op === "call" && expr.fn === "neg"
+        ? expr.args[0]
+        : undefined;
+  if (operand === undefined) return expr;
+  const negative = expr.op === "call";
+  const input = foldNumericBackfill(operand);
+  if (input.op !== "literal") return expr;
+  if (isNullLiteral(input)) return nullLiteral(type);
+  const data = input.value.data;
+  const decimal = data.layout === "decimal" ? data : null;
+  const float = data.layout === "f32" || data.layout === "f64" ? (data.values[0] ?? 0) : undefined;
+  const special =
+    decimal !== null
+      ? specialAt(decimal, 0)
+      : float === undefined || Number.isFinite(float)
+        ? 0
+        : Number.isNaN(float)
+          ? 1
+          : float > 0
+            ? 2
+            : 3;
+  const coefficient = decimal === null ? integerLiteralValue(input) : coefficientAt(decimal, 0);
+  const scale = decimal === null ? 0 : scaleAt(decimal, 0);
+  if (type.kind !== "decimal") {
+    if (float === undefined && coefficient === null) return expr;
+    const value =
+      special === 1
+        ? NaN
+        : special === 2
+          ? Infinity
+          : special === 3
+            ? -Infinity
+            : (float ?? decimalToFloat(coefficient ?? 0n, scale));
+    const rounded = type.kind === "float32" ? Math.fround(value) : value;
+    if (special === 0 && !Number.isFinite(rounded))
+      throw new PlanningError("value out of range: overflow", "22003");
+    if (special === 0 && rounded === 0 && (float === undefined ? coefficient !== 0n : float !== 0))
+      throw new PlanningError("value out of range: underflow", "22003");
+    return floatLiteral(negative ? -rounded : rounded, type);
+  }
+  if (special === 1) return numericSpecialLiteral("NaN", type);
+  if (special === 2 || special === 3) {
+    if (type.precision !== null) throw new PlanningError("numeric field overflow", "22003");
+    return numericSpecialLiteral((special === 2) !== negative ? "Infinity" : "-Infinity", type);
+  }
+  const numeric =
+    float !== undefined
+      ? floatToDecimal(float, data.layout === "f32" ? 6 : 15)
+      : coefficient !== null
+        ? { coefficient, scale }
+        : null;
+  if (numeric === null) return expr;
+  const rounded = applyDecimalTypmod(
+    negative ? -numeric.coefficient : numeric.coefficient,
+    numeric.scale,
+    type.scale,
+    type.precision === null ? null : 10n ** BigInt(type.precision),
+  );
+  if (rounded === null) throw new PlanningError("numeric field overflow", "22003");
+  return decimalLiteral(
+    rounded,
+    type.scale === null ? numeric.scale : Math.max(0, type.scale),
+    type,
+  );
+}
+
+function storableMissingValue(missing: FlatVector): FlatVector {
   // A NUMERIC past 128 bits (only a wide coefficient can be) has no stored form yet
   // (write/columns.ts): refused here, as the memtable refuses it, before any row reads it.
   const data = missing.data;
@@ -704,11 +794,16 @@ export function lowerDdl(statement: NativeStatement, catalog: CatalogView): DdlR
         ...(defaultSource === undefined ? {} : { defaultSource }),
         generatedSql: null,
         identitySequence: null,
-        missing: missingValue(front, type, catalog),
         ...backfillMetadata(front.backfill, type),
         ...(namedType === undefined ? {} : { typeId: namedType.id }),
       };
-      const next: TableInput = { ...input, columns: [...columns, added] };
+      let missing: FlatVector | null;
+      if (type.kind === "decimal" && added.defaultSql !== null) {
+        const expr = foldNumericBackfill(defaultValue(added, rulesState(catalog)).expr);
+        missing =
+          expr.op === "literal" && !isNullLiteral(expr) ? storableMissingValue(expr.value) : null;
+      } else missing = missingValue(front, type, catalog);
+      const next: TableInput = { ...input, columns: [...columns, { ...added, missing }] };
       return {
         change: { kind: "alterTable", tableId: table.id, table: validateRules(next, catalog) },
         followUp: null,

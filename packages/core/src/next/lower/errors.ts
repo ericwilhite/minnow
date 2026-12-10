@@ -1,6 +1,7 @@
 import { displayNames } from "../../engine/minted-names.js";
 import { UnsupportedPlanError } from "../errors.js";
 import { EscapeStringError } from "../../engine/escape-strings.js";
+import { SqlTypeModifierError } from "../../engine/catalog-ddl-sources.js";
 
 /**
  * Errors lowering raises. Every failure of `Lowerer.lower` is a `PlanningError` with a SQLSTATE
@@ -154,9 +155,8 @@ export function frontEndError(error: unknown): unknown {
     "offset" in error && typeof error.offset === "number" && "length" in error
       ? { offset: error.offset, length: Number(error.length) }
       : undefined;
-  // An escape-string error knows its code: one message is 22025 in E'…' and 42601 in U&'…'.
   const sqlState =
-    error instanceof EscapeStringError
+    error instanceof EscapeStringError || error instanceof SqlTypeModifierError
       ? error.sqlState
       : frontEndSqlState(message, located !== undefined);
   const relation = /^SELECT \* requires known columns for: (.+)$/u.exec(message)?.[1];

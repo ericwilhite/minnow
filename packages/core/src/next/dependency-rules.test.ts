@@ -72,9 +72,10 @@ const ALLOWED: Readonly<Record<string, readonly string[]>> = {
     "owner",
   ],
 };
-// Representation-neutral leaves: captured Date intrinsics, shared FTS semantics and engine-made names.
+// Representation-neutral leaves shared with the front end or the old engine.
 const SHARED_LEAVES = new Set([
   join(SRC, "date-value.js"),
+  join(SRC, "numeric-input.js"),
   // The one seam for engine-made names (#109): it imports nothing, so next/'s storage catalog
   // mints the name of a foreign key's support index without loading the SQL front end (#111).
   join(SRC, "engine", "minted-names.js"),
@@ -157,7 +158,7 @@ describe("next/ dependency rules", () => {
     }
   });
 
-  it("shared Date and FTS leaves have only neutral transitive dependencies", () => {
+  it("shared leaves have only neutral transitive dependencies", () => {
     const allowed = new Set([...SHARED_LEAVES, join(SRC, "block-format/unicode.js")]);
     for (const target of allowed) {
       const file = target.replace(/\.js$/, ".ts");

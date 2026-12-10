@@ -20,6 +20,12 @@ import {
   builtInCatalogType,
   rememberCatalogDeclarations,
   copyCatalogDeclarations,
+  retainCatalogDeclarations,
+  SqlTypeModifierError,
+  needsTypeAnalysis,
+  requireTypeAnalysis,
+  rememberTypeModifierError,
+  typeModifierError,
 } from "./catalog-ddl-sources.js";
 import {
   rememberJsonCall,
@@ -138,6 +144,7 @@ import {
   MAX_SQL_TOKENS,
 } from "./cache-limits.js";
 import { SqlCompileError } from "./errors.js";
+import { integerInput, numericTypmodError } from "../numeric-input.js";
 import {
   cachedQueryTerms,
   ftsBm25Row,
@@ -1104,6 +1111,8 @@ interface Token {
   kind: "identifier" | "number" | "string" | "operator" | "punctuation" | "parameter" | "eof";
   /** For parameter tokens: the 1-based number of `$n`, or "" for positional `?`. */
   text: string;
+  /** A number's original spelling, when different from its normalized text. */
+  numericSource?: string;
   /** A `"double-quoted"` identifier: never a keyword, its text taken exactly as written. */
   quoted?: boolean;
   /** A `U&'…'` string (next/ only) whose `text` is its body, escapes not yet decoded. */
@@ -1114,6 +1123,52 @@ interface Token {
    */
   start: number;
   end: number;
+}
+
+const nonTextModifierKeyword =
+  /^(?:default|null|true|false|current_(?:date|time|timestamp|user|role|catalog|schema)|localtime|localtimestamp|session_user|system_user|user)$/i;
+// PostgreSQL reserved words that cannot start a scalar expression as a bare identifier.
+const reservedModifierWord = new Set(
+  (
+    "ALL ANALYSE ANALYZE AND ANY AS ASC ASYMMETRIC BOTH CHECK COLLATE COLUMN CONSTRAINT CREATE " +
+    "DEFERRABLE DESC DISTINCT DO ELSE END EXCEPT FETCH FOR FOREIGN FROM GRANT GROUP HAVING IN " +
+    "INITIALLY INTERSECT INTO LATERAL LEADING LIMIT OFFSET ON ONLY OR ORDER PLACING PRIMARY " +
+    "REFERENCES RETURNING SELECT SOME SYMMETRIC TABLE THEN TO TRAILING UNION USING " +
+    "VARIADIC WHEN WHERE WINDOW WITH"
+  ).split(" "),
+);
+// These PostgreSQL type/function-name keywords require a call or typed string in this position.
+const modifierTypeOrFunction = new Set(
+  (
+    "AUTHORIZATION BINARY COLLATION CONCURRENTLY CROSS FREEZE FULL ILIKE INNER IS ISNULL JOIN " +
+    "LEFT LIKE NATURAL NOTNULL OUTER OVERLAPS RIGHT SIMILAR TABLESAMPLE VERBOSE"
+  ).split(" "),
+);
+
+/** PostgreSQL accepts a simple constant or identifier, optionally parenthesized, as a modifier. */
+function numericModifierText(tokens: readonly Token[], start: number, end: number): string | null {
+  let negative = false;
+  let signed = false;
+  while (start < end - 1) {
+    const first = tokens[start];
+    if (first?.kind === "punctuation" && first.text === "(" && tokens[end - 1]?.text === ")") {
+      start++;
+      end--;
+    } else if (first?.kind === "operator" && first.text === "-") {
+      negative = !negative;
+      signed = true;
+      start++;
+    } else return null;
+  }
+  const token = tokens[start];
+  if (token === undefined || end !== start + 1) return null;
+  if (token.kind === "number") return (negative ? "-" : "") + (token.numericSource ?? token.text);
+  if (signed) return null;
+  if (token.kind === "string" || (token.kind === "identifier" && token.quoted === true))
+    return token.text;
+  if (token.kind === "identifier" && !nonTextModifierKeyword.test(token.text))
+    return token.text.toLowerCase();
+  return null;
 }
 
 /**
@@ -1406,7 +1461,10 @@ function throwLocated(error: unknown, offset: number, span: { start: number; end
   // A negative offset (the `TABLE name` rewrite lengthens the text) never lands before the start.
   if (error instanceof SqlCompileError) {
     if (offset === 0) throw error;
-    throw new SqlCompileError(error.message, Math.max(error.offset + offset, 0), error.length);
+    const start = Math.max(error.offset + offset, 0);
+    throw error instanceof SqlTypeModifierError
+      ? new SqlTypeModifierError(error.message, start, error.length, error.sqlState)
+      : new SqlCompileError(error.message, start, error.length);
   }
   if (error instanceof TypeError) {
     throw new SqlCompileError(
@@ -1436,7 +1494,7 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
   try {
     const tokens = tokenize(text);
     rejectSemicolons(tokens);
-    parser = new Parser(tokens);
+    parser = new Parser(tokens, recordDeclaredTypes ? text : "");
     plan = parser.parse(text);
   } catch (error) {
     throwLocated(error, offset, parser?.span ?? { start: 0, end: text.length });
@@ -1482,7 +1540,17 @@ export function compileQuery(sql: string, options: CompileQueryOptions = {}): Co
  * Reads a column DEFAULT into the catalog's own representation. Literal nodes stay structured;
  * every other variable-free SQL expression is preserved as authored for catalog introspection.
  */
-function columnDefaultFor(expression: Expression, sql: string): ColumnDefault {
+function columnDefaultFor(
+  expression: Expression,
+  sql: string,
+  exactNumeric: boolean,
+): ColumnDefault {
+  if (exactNumeric) {
+    const literal =
+      expression.kind === "binary" && isUnaryMinus(expression) ? expression.right : expression;
+    if (literal.kind === "literal" && literal.exactText !== undefined)
+      return { kind: "expression", sql };
+  }
   // A negative number is a constant too: the parser reads `-36` as `-1 * 36`, and left as an
   // expression it would not fill the rows an ADD COLUMN finds, and could not be NOT NULL.
   if (
@@ -4217,14 +4285,17 @@ export function prepareColumnarShape(
   plan: CompiledQuery,
   columnsOf: (tableName: string) => readonly string[] | undefined,
 ): CompiledQuery {
+  const diagnostic = needsTypeAnalysis(plan);
   plan = bindPendingSelectShapes(plan, columnsOf);
   plan = expandSourceColumnAliases(plan, columnsOf);
   plan = expandNaturalJoins(plan, columnsOf);
-  plan = expandQualifiedWildcards(plan, columnsOf);
+  if (!diagnostic) plan = expandQualifiedWildcards(plan, columnsOf);
   plan = expandDistinctWildcard(plan, columnsOf);
   plan = unifyPlanGroupedReferences(plan, columnsOf);
-  if (!isNoFromSource(plan.base)) assertTopLevelNamesResolve(plan, columnsOf);
-  validateGrouping(plan);
+  if (!diagnostic) {
+    if (!isNoFromSource(plan.base)) assertTopLevelNamesResolve(plan, columnsOf);
+    validateGrouping(plan);
+  }
   return plan;
 }
 
@@ -8646,10 +8717,13 @@ class Parser {
   readonly #recursiveCtes = new Map<string, RecursiveCte>();
   readonly #recursiveUses = new Set<string>();
   #recursiveCandidate: { name: string; reference: string } | undefined;
+  #hasInvalidNumericTarget = false;
+  #declarationScopes?: Map<object, readonly CompiledQuery[]>;
 
   constructor(
     private readonly tokens: Token[],
     text = "",
+    private readonly parsingTypeModifiers = false,
   ) {
     this.text = text;
   }
@@ -8719,21 +8793,46 @@ class Parser {
   #recordRowLockCtes(declarations: readonly CompiledQuery[], query: CompiledQuery): void {
     for (const body of declarations)
       if ((this.#cteRefCounts.get(body) ?? 0) > 0) this.rowLockingCtes.push(body);
-    if (recordDeclaredTypes)
-      rememberCatalogDeclarations(query, () =>
-        declarations
-          .filter((body) => (this.#cteRefCounts.get(body) ?? 0) === 0)
-          .map((body) => {
-            const recursive = [...this.#recursiveCtes].find(([, value]) => value.base === body);
-            return recursive
-              ? {
-                  table: mint("catalog recursive", recursive[0]),
-                  alias: mint("catalog alias"),
-                  recursive: recursive[1],
-                }
-              : { table: mint("catalog subquery"), alias: mint("catalog alias"), derived: body };
-          }),
+    if (recordDeclaredTypes && declarations.length > 0) {
+      retainCatalogDeclarations(query);
+      const scopes = (this.#declarationScopes ??= new Map());
+      const inner = scopes.get(query);
+      scopes.set(query, inner === undefined ? declarations : [...declarations, ...inner]);
+    }
+  }
+
+  /** A deferred cast error can be in an unused CTE. Retain every declaration on that path so
+   * normal binding, including FROM and earlier expressions, decides which error comes first. */
+  #publishDeclarations(query: object): void {
+    const ordered = this.#hasInvalidNumericTarget;
+    if (ordered) requireTypeAnalysis(query);
+    const scopes = this.#declarationScopes;
+    if (scopes === undefined) return;
+    if (ordered && !scopes.has(query)) scopes.set(query, []);
+    for (const [block, declarations] of scopes) {
+      if (ordered) requireTypeAnalysis(block);
+      rememberCatalogDeclarations(
+        block,
+        () =>
+          declarations
+            .filter((body) => ordered || (this.#cteRefCounts.get(body) ?? 0) === 0)
+            .map((body) => {
+              const recursive = [...this.#recursiveCtes].find(([, value]) => value.base === body);
+              if (ordered) {
+                requireTypeAnalysis(body);
+                if (recursive !== undefined) requireTypeAnalysis(recursive[1].step);
+              }
+              return recursive
+                ? {
+                    table: mint("catalog recursive", recursive[0]),
+                    alias: mint("catalog alias"),
+                    recursive: recursive[1],
+                  }
+                : { table: mint("catalog subquery"), alias: mint("catalog alias"), derived: body };
+            }),
+        ordered,
       );
+    }
   }
 
   /** The optional `(a, b, c)` between a CTE's name and its AS. */
@@ -8759,9 +8858,8 @@ class Parser {
     const token = this.#peek();
     const keyword =
       token.kind === "identifier" && token.quoted !== true ? token.text.toUpperCase() : "";
-    if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE") {
+    if (keyword === "INSERT" || keyword === "UPDATE" || keyword === "DELETE")
       return this.parseMutation(keyword);
-    }
     return undefined;
   }
 
@@ -8770,6 +8868,7 @@ class Parser {
     const plan = this.#queryExpression(sql);
     this.#take("eof");
     this.#recordRowLockCtes(declarations, plan);
+    this.#publishDeclarations(plan);
     return plan;
   }
 
@@ -8954,6 +9053,7 @@ class Parser {
       this.#keyword("AS");
       const query = this.#queryExpression("(create table as)");
       this.#take("eof");
+      this.#publishDeclarations(query);
       return {
         kind: "create-table-as",
         table,
@@ -9053,7 +9153,7 @@ class Parser {
             throw new TypeError(`Conflicting identity declarations for column ${name}`);
           // PostgreSQL-compatible variable-free scalar expression, retained in the catalog.
           this.#keyword("DEFAULT");
-          defaultValue = this.#columnDefault();
+          defaultValue = this.#columnDefault(columnType.sqlDomain);
           continue;
         }
         if (this.#isKeyword("GENERATED")) {
@@ -9410,12 +9510,12 @@ class Parser {
   }
 
   /** Reads one column DEFAULT while preserving its authored SQL for catalog introspection. */
-  #columnDefault(): ColumnDefault {
+  #columnDefault(domain: SqlDomain | undefined): ColumnDefault {
     const start = this.#peek().start;
     const expression = this.#expression();
     const sql = this.text.slice(start, this.#peek().start).trim();
     if (sql.length === 0) throw new TypeError("DEFAULT requires an expression");
-    return columnDefaultFor(expression, sql);
+    return columnDefaultFor(expression, sql, recordDeclaredTypes && domain?.kind === "numeric");
   }
 
   /** GENERATED [ALWAYS] AS (expression) STORED. */
@@ -9591,7 +9691,7 @@ class Parser {
     for (;;) {
       if (this.#isKeyword("DEFAULT")) {
         this.#keyword("DEFAULT");
-        defaultValue = this.#columnDefault();
+        defaultValue = this.#columnDefault(columnType.sqlDomain);
         continue;
       }
       if (this.#isKeyword("NOT")) {
@@ -9640,6 +9740,72 @@ class Parser {
     return Number(token.text);
   }
 
+  #numericType(): Extract<SqlDomain, { kind: "numeric" }> {
+    const domain: Extract<SqlDomain, { kind: "numeric" }> = { kind: "numeric" };
+    const start = this.#peek().start;
+    if (!this.#punctuation("(")) return domain;
+    if (!recordDeclaredTypes) {
+      const precision = this.#typeWidth();
+      const scale = this.#punctuation(",") ? this.#typeWidth() : 0;
+      this.#expectPunctuation(")");
+      return { ...domain, precision, scale };
+    }
+
+    // Parse the whole modifier list before resolving it: IF NOT EXISTS skips type resolution,
+    // but never skips SQL syntax. The separate parser keeps placeholders and function flags
+    // inside the modifier list out of the surrounding statement.
+    const syntax = this.parsingTypeModifiers ? this : new Parser(this.tokens, this.text, true);
+    syntax.#index = this.#index;
+    const modifiers: Array<string | null> = [];
+    let end: number;
+    try {
+      do {
+        const first = syntax.#index;
+        syntax.#expression();
+        modifiers.push(numericModifierText(this.tokens, first, syntax.#index));
+      } while (syntax.#punctuation(","));
+      end = syntax.#peek().end;
+      syntax.#expectPunctuation(")");
+    } catch (error) {
+      if (!(error instanceof TypeError) || error instanceof SqlCompileError) throw error;
+      const token = syntax.#peek();
+      const spelling =
+        this.text.slice(token.start, token.end) || (token.numericSource ?? token.text);
+      throw new SqlCompileError(
+        token.kind === "eof"
+          ? "syntax error at end of input"
+          : `syntax error at or near "${spelling}"`,
+        token.start,
+        token.end - token.start,
+      );
+    }
+    this.#index = syntax.#index;
+    if (this.parsingTypeModifiers) return domain;
+
+    // PostgreSQL extracts simple constants from the full list before int4 conversion, and
+    // converts every modifier before checking NUMERIC's arity and ranges.
+    const fail = (state: SqlTypeModifierError["sqlState"], message: string) => {
+      rememberTypeModifierError(
+        domain,
+        new SqlTypeModifierError(message, start, end - start, state),
+      );
+      return domain;
+    };
+    if (!modifiers.every((text) => text !== null))
+      return fail("42601", "type modifiers must be simple constants or identifiers");
+    const values: number[] = [];
+    for (const text of modifiers) {
+      const value = integerInput(text, 32);
+      if (value === "22003") return fail(value, `value "${text}" is out of range for type integer`);
+      if (value === "22P02") return fail(value, `invalid input syntax for type integer: "${text}"`);
+      values.push(Number(value));
+    }
+    if (values.length > 2) return fail("22023", "invalid NUMERIC type modifier");
+    const [precision = 0, scale = 0] = values;
+    const error = numericTypmodError(precision, scale);
+    return error === null ? { ...domain, precision, scale } : fail("22023", error);
+  }
+
   /**
    * A CAST target as the literal second argument of the CAST call. TIMESTAMP, TIMESTAMP WITHOUT
    * TIME ZONE, and DATETIME carry the `timestamp` mark: the value is the same instant as a
@@ -9674,16 +9840,16 @@ class Parser {
     if (recordDeclaredTypes && typeToken.quoted === true && !builtInCatalogType(declared))
       return { value: `enum:${declared}` };
     if (word === "NUMERIC" || word === "DECIMAL") {
-      let precision: number | undefined;
-      let scale: number | undefined;
-      if (this.#punctuation("(")) {
-        precision = this.#typeWidth();
-        if (this.#punctuation(",")) scale = this.#typeWidth();
-        else scale = 0;
-        this.#expectPunctuation(")");
+      const domain = this.#numericType();
+      const { precision, scale } = domain;
+      const error = typeModifierError(domain);
+      // AST normalization copies the target's value. Defer reporting until the target is resolved.
+      if (error !== undefined) {
+        this.#hasInvalidNumericTarget = true;
+        return { value: `numeric:!${error.sqlState}:${error.message}` };
       }
       return {
-        value: `numeric:${precision === undefined ? "" : String(precision)}:${scale === undefined ? "" : String(scale)}`,
+        value: `numeric:${String(precision ?? "")}:${String(scale ?? "")}`,
       };
     }
     if (["JSON", "JSONB", "UUID", "DATE", "TIME", "INTERVAL"].includes(word)) {
@@ -9779,20 +9945,9 @@ class Parser {
       };
     }
     if (word === "NUMERIC" || word === "DECIMAL") {
-      let precision: number | undefined;
-      let scale: number | undefined;
-      if (this.#punctuation("(")) {
-        precision = this.#typeWidth();
-        scale = this.#punctuation(",") ? this.#typeWidth() : 0;
-        this.#expectPunctuation(")");
-      }
       return {
         type: "string",
-        sqlDomain: {
-          kind: "numeric",
-          ...(precision === undefined ? {} : { precision }),
-          ...(scale === undefined ? {} : { scale }),
-        },
+        sqlDomain: this.#numericType(),
       };
     }
     if (["JSON", "JSONB", "UUID", "DATE", "TIME", "INTERVAL"].includes(word)) {
@@ -9862,6 +10017,7 @@ class Parser {
           ? this.#updateStatement()
           : this.#deleteStatement();
     this.#take("eof");
+    this.#publishDeclarations(statement);
     resolveStatementExactNumericConstants(statement);
     return statement;
   }
@@ -9907,12 +10063,14 @@ class Parser {
       // Any query expression feeds INSERT: a plain SELECT, a WITH, a set operation, or a
       // parenthesized member; ON CONFLICT then applies to the produced rows as it does to VALUES.
       const insertSource = this.#queryExpression("(insert select)");
+      if (this.#hasInvalidNumericTarget) requireTypeAnalysis(insertSource);
       annotatePlanTimestampText(insertSource);
       annotatePlanIntegerDivision(insertSource);
       resolvePlanExactNumericConstants(insertSource);
       const query = planHasPendingSelectShapes(insertSource)
         ? insertSource
         : optimizePlan(insertSource);
+      if (recordDeclaredTypes) copyCatalogDeclarations(insertSource, query);
       // A set operation or VALUES source projects `*` over its members until execution; the
       // materialized result is checked against the column list then, like every other source.
       if (
@@ -11218,7 +11376,12 @@ class Parser {
     const items: SelectItem[] = [];
     for (;;) {
       const start = this.#index;
-      const expression = this.#expression();
+      const token = this.#peek();
+      let expression: Expression;
+      if (this.parsingTypeModifiers && token.kind === "operator" && token.text === "*") {
+        this.#index++;
+        expression = { kind: "wildcard" };
+      } else expression = this.#expression();
       let alias = this.#spelledCallName(start, expression) ?? defaultAlias(expression);
       let quotedLabel =
         recordDeclaredTypes &&
@@ -11565,6 +11728,8 @@ class Parser {
         for (;;) {
           const name = this.#identifier();
           const columnType = this.#columnType();
+          const error = typeModifierError(columnType.sqlDomain);
+          if (error !== undefined) throw error;
           this.#keyword("PATH");
           columns.push({ name, ...columnType, path: this.#take("string").text });
           if (!this.#punctuation(",")) break;
@@ -12344,6 +12509,12 @@ class Parser {
 
   #primary(): Expression {
     const token = this.#peek();
+    if (this.parsingTypeModifiers && (token.kind === "number" || token.kind === "parameter")) {
+      // A modifier's number is lexical input to int4, not a value to evaluate. A parameter
+      // is valid expression syntax, but cannot be a simple modifier.
+      this.#index++;
+      return { kind: "literal", value: null };
+    }
     if (token.kind === "parameter") return this.#parameterExpression();
     if (token.kind === "number") {
       this.#index += 1;
@@ -12398,7 +12569,7 @@ class Parser {
       this.#index += 1;
       return this.#primary();
     }
-    if (token.kind === "operator" && token.text === "*") {
+    if (token.kind === "operator" && token.text === "*" && !this.parsingTypeModifiers) {
       this.#index += 1;
       return { kind: "wildcard" };
     }
@@ -12420,8 +12591,36 @@ class Parser {
       this.#expectPunctuation(")");
       return expression;
     }
+    if (
+      this.parsingTypeModifiers &&
+      token.kind === "identifier" &&
+      token.quoted !== true &&
+      reservedModifierWord.has(token.text.toUpperCase())
+    )
+      throw new TypeError("Expected expression");
     const quotedIdentifier = this.#peek().quoted === true;
     const identifier = this.#identifier();
+    const next = this.#peek();
+    if (this.parsingTypeModifiers && !quotedIdentifier) {
+      const keyword = this.#modifierKeywordExpression(identifier.toUpperCase());
+      if (keyword !== undefined) return keyword;
+    }
+    if (
+      this.parsingTypeModifiers &&
+      (quotedIdentifier || (next.kind === "punctuation" && next.text === "."))
+    ) {
+      while (this.#punctuation(".")) {
+        const part = this.#peek();
+        if (part.kind === "operator" && part.text === "*") {
+          this.#index++;
+          return { kind: "wildcard", table: identifier };
+        }
+        this.#identifier();
+      }
+      return this.#punctuation("(")
+        ? this.#modifierFunctionArguments()
+        : { kind: "column", reference: identifier };
+    }
     if (quotedIdentifier) {
       // A quoted identifier is always a plain reference — never a keyword, literal, or function.
       let reference = identifier;
@@ -12445,6 +12644,26 @@ class Parser {
     const upper = identifier.toUpperCase();
     if (upper === "TRUE" || upper === "FALSE" || upper === "NULL")
       return { kind: "literal", value: upper === "NULL" ? null : upper === "TRUE" };
+    if (
+      this.parsingTypeModifiers &&
+      nonTextModifierKeyword.test(upper) &&
+      upper !== "CURRENT_SCHEMA"
+    ) {
+      if (
+        /^(?:CURRENT_TIME(?:STAMP)?|LOCALTIME(?:STAMP)?)$/.test(upper) &&
+        this.#punctuation("(")
+      ) {
+        const token = this.#peek();
+        if (
+          token.kind !== "number" ||
+          typeof integerInput(token.numericSource ?? token.text, 32) !== "bigint"
+        )
+          throw new TypeError("Expected integer precision");
+        this.#index++;
+        this.#expectPunctuation(")");
+      }
+      return { kind: "literal", value: null };
+    }
     if (upper === "CASE") {
       let operand: Expression | undefined;
       if (!this.#isKeyword("WHEN")) operand = this.#expression();
@@ -12470,14 +12689,21 @@ class Parser {
     }
     if (upper === "EXISTS" && this.#peek().text === "(") {
       this.#expectPunctuation("(");
-      if (!this.#isKeyword("SELECT")) throw new TypeError("EXISTS requires a subquery");
-      const block = this.#selectBlock("(subquery)");
+      if (!this.parsingTypeModifiers && !this.#isKeyword("SELECT"))
+        throw new TypeError("EXISTS requires a subquery");
+      const block = this.parsingTypeModifiers
+        ? this.#queryExpression("(subquery)")
+        : this.#selectBlock("(subquery)");
       this.#expectPunctuation(")");
       // Existence needs at most one row, so cap the subquery unless it already limits itself.
       block.limit ??= 1;
       return { kind: "exists", block, negated: false };
     }
-    if ((upper === "MATCH" || upper === "BM25") && this.#peek().text === "(") {
+    if (
+      !this.parsingTypeModifiers &&
+      (upper === "MATCH" || upper === "BM25") &&
+      this.#peek().text === "("
+    ) {
       // MySQL-style full-text grammar for both nodes: MATCH(col, ... | *) AGAINST 'query' is
       // the boolean document predicate, BM25(col, ... | *) AGAINST 'query' the relevance score.
       const columns = this.#ftsColumns();
@@ -12523,6 +12749,7 @@ class Parser {
       // an explicit precision is not accepted, since the engine keeps milliseconds either way.
       if (this.#peek().text === "(") {
         this.#expectPunctuation("(");
+        if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
         // NOW has no overload with arguments (PostgreSQL's 42883); CURRENT_TIME,
         // CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP take a precision PostgreSQL accepts and
         // this engine does not. CURRENT_DATE takes none, a syntax error below.
@@ -12569,7 +12796,10 @@ class Parser {
       const restore = this.#index;
       this.#expectPunctuation("(");
       // SUBSTRING() names no overload (PostgreSQL's 42883), not a malformed expression.
-      if (this.#peek().text === ")") throw new TypeError("SUBSTRING requires a string argument");
+      if (this.#peek().text === ")") {
+        if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
+        throw new TypeError("SUBSTRING requires a string argument");
+      }
       const operand = this.#expression();
       if (this.#isKeyword("FROM")) {
         this.#keyword("FROM");
@@ -12591,7 +12821,14 @@ class Parser {
     if (upper === "OVERLAY" && this.#peek().text === "(") {
       // OVERLAY(s PLACING r FROM start [FOR length]).
       this.#expectPunctuation("(");
+      if (this.parsingTypeModifiers && this.#peek().text === ")")
+        return this.#modifierFunctionArguments();
+      const start = this.#index;
       const args = [this.#expression()];
+      if (this.parsingTypeModifiers && !this.#isKeyword("PLACING")) {
+        this.#index = start;
+        return this.#modifierFunctionArguments();
+      }
       this.#keyword("PLACING");
       args.push(this.#expression());
       this.#keyword("FROM");
@@ -12645,6 +12882,11 @@ class Parser {
       // CAST rides the call machinery: the target travels as a literal second argument.
       return { kind: "call", name: "CAST", arguments: [operand, target] };
     }
+    if (this.parsingTypeModifiers && this.#peek().kind === "string") {
+      // Type-name constants are expression syntax; their input functions do not run here.
+      this.#index++;
+      return { kind: "literal", value: null };
+    }
     if (upper === "DATE" && this.#peek().kind === "string") {
       return {
         kind: "literal",
@@ -12684,6 +12926,7 @@ class Parser {
       return { kind: "call", name: "ARRAY", arguments: arguments_ };
     }
     if (this.#punctuation("(")) {
+      if (this.parsingTypeModifiers) return this.#modifierFunctionArguments();
       if (
         upper === "ROW_NUMBER" ||
         upper === "RANK" ||
@@ -13234,6 +13477,82 @@ class Parser {
       arguments: [copyLoweredStructured(sorted.expression), ...direct],
       aggregateOrderBy: [sorted],
     };
+  }
+
+  /** Keyword expressions have grammar of their own, even when they look like function calls. */
+  #modifierKeywordExpression(upper: string): Expression | undefined {
+    const next = this.#peek();
+    const call = next.kind === "punctuation" && next.text === "(";
+    if (upper === "CAST" && !call) throw new TypeError("Expected CAST expression");
+    if (modifierTypeOrFunction.has(upper) && next.kind !== "string" && !call)
+      throw new TypeError("Expected call or typed string");
+    if (
+      next.kind === "punctuation" &&
+      next.text === "." &&
+      (nonTextModifierKeyword.test(upper) || upper === "CASE")
+    )
+      throw new TypeError("Expected expression");
+    if (upper === "ARRAY" || upper === "UNIQUE") {
+      if (upper === "ARRAY" && next.kind === "punctuation" && next.text === "[") return undefined;
+      this.#expectPunctuation("(");
+      this.#queryExpression("(subquery)");
+      this.#expectPunctuation(")");
+      if (upper === "UNIQUE")
+        throw new SqlTypeModifierError(
+          "UNIQUE predicate is not yet implemented",
+          next.start,
+          1,
+          "0A000",
+        );
+      return { kind: "literal", value: null };
+    }
+    if (call && ["COALESCE", "GREATEST", "LEAST", "NULLIF"].includes(upper)) {
+      this.#expectPunctuation("(");
+      if (upper === "NULLIF") {
+        this.#expression();
+        this.#expectPunctuation(",");
+        this.#expression();
+      } else this.#expressionList();
+      this.#expectPunctuation(")");
+      return { kind: "literal", value: null };
+    }
+    return undefined;
+  }
+
+  /** Parse an ordinary call without looking up its signature or evaluating its arguments. */
+  #modifierFunctionArguments(): Expression {
+    if (!this.#punctuation(")")) {
+      const token = this.#peek();
+      if (token.kind === "operator" && token.text === "*") this.#index++;
+      else {
+        if (this.#isKeyword("DISTINCT") || this.#isKeyword("ALL")) this.#index++;
+        this.#expressionList();
+        if (this.#isKeyword("ORDER")) this.#orderByClause();
+      }
+      this.#expectPunctuation(")");
+    }
+    if (this.#peek().kind === "string") this.#index++; // type-name constant
+    if (this.#isKeyword("WITHIN")) {
+      this.#keyword("WITHIN");
+      this.#keyword("GROUP");
+      this.#expectPunctuation("(");
+      if (!this.#isKeyword("ORDER")) throw new TypeError("Expected ORDER BY");
+      this.#orderByClause();
+      this.#expectPunctuation(")");
+    }
+    if (this.#isKeyword("FILTER")) {
+      this.#keyword("FILTER");
+      this.#expectPunctuation("(");
+      this.#keyword("WHERE");
+      this.#expression();
+      this.#expectPunctuation(")");
+    }
+    if (this.#isKeyword("OVER")) {
+      this.#keyword("OVER");
+      if (this.#peek().kind === "identifier") this.#identifier();
+      else this.#overClause();
+    }
+    return { kind: "literal", value: null };
   }
 
   #statisticalAggregate(name: string): Expression {
@@ -14972,6 +15291,7 @@ export function bindPendingSelectShapes(
 ): CompiledQuery {
   if (!planHasPendingSelectShapes(plan)) return plan;
   const bound = clonePlanRoot(plan);
+  const diagnostic = needsTypeAnalysis(bound);
   const preserveUnoptimizedShape = bound.preserveUnoptimizedShape === true;
   delete bound.preserveUnoptimizedShape;
   let sequence = 0;
@@ -15020,8 +15340,18 @@ export function bindPendingSelectShapes(
     }));
     const unknown = shaped.find(({ columns }) => columns === undefined);
     if (unknown !== undefined) {
+      if (diagnostic) return block.select;
       throw new TypeError(`SELECT * requires known columns for: ${unknown.source.table}`);
     }
+    // Missing wildcard sources are binding errors. Let WITH and FROM bind before reporting them.
+    if (
+      diagnostic &&
+      block.select.some(({ expression }) => {
+        if (expression.kind !== "wildcard" || expression.table === undefined) return false;
+        return !sources.some(({ alias }) => alias === expression.table);
+      })
+    )
+      return block.select;
     const merged = mergedWildcardColumns(
       block,
       (source) => source.columnAliases ?? sourceWildcardColumns(source, columnsOf),
@@ -15064,6 +15394,7 @@ export function bindPendingSelectShapes(
   };
 
   const carryPlanFlags = (from: CompiledQuery, to: CompiledQuery): void => {
+    if (recordDeclaredTypes) copyCatalogDeclarations(from, to);
     for (const key of [
       "parameterCount",
       "usesStatementDatetime",
@@ -16324,12 +16655,14 @@ function defaultAlias(expression: Expression): string {
 /**
  * Whether a numeric literal's digits are well formed: at most one decimal point and an optional
  * exponent (radix 10 only), and underscores only between digits, never leading, trailing, or
- * doubled (T662). Exponent digits are plain, as in PostgreSQL.
+ * doubled (T662). PostgreSQL also allows underscores between exponent digits.
  */
 function validNumericLiteral(text: string, radix: number): boolean {
   const digits = radix === 16 ? "0-9a-fA-F" : radix === 8 ? "0-7" : radix === 2 ? "01" : "0-9";
   const group = `[${digits}]+(?:_[${digits}]+)*`;
-  const pattern = radix === 10 ? `^${group}(?:\\.${group})?(?:[eE][+-]?\\d+)?$` : `^${group}$`;
+  const exponent = recordDeclaredTypes ? group : "\\d+";
+  const pattern =
+    radix === 10 ? `^${group}(?:\\.${group})?(?:[eE][+-]?${exponent})?$` : `^${group}$`;
   return new RegExp(pattern).test(text);
 }
 
@@ -16494,16 +16827,27 @@ function tokenize(sql: string): Token[] {
       if (character === "0" && radix !== undefined) {
         index += 2;
         while (index < sql.length && /[0-9a-fA-F_]/.test(sql[index] ?? "")) index += 1;
-        const digits = sql.slice(start + 2, index);
+        const spelled = sql.slice(start, index);
+        const digits = sql.slice(
+          start + (recordDeclaredTypes && sql[start + 2] === "_" ? 3 : 2),
+          index,
+        );
         const value = Number.parseInt(digits.replaceAll("_", ""), radix);
-        if (!validNumericLiteral(digits, radix) || !Number.isSafeInteger(value)) {
-          throw new SqlCompileError(
-            `Invalid number: ${sql.slice(start, index)}`,
-            start,
-            index - start,
-          );
+        if (
+          !validNumericLiteral(digits, radix) ||
+          (!recordDeclaredTypes && !Number.isSafeInteger(value))
+        ) {
+          throw new SqlCompileError(`Invalid number: ${spelled}`, start, index - start);
         }
-        push({ kind: "number", text: String(value), start, end: index });
+        push({
+          kind: "number",
+          text: Number.isSafeInteger(value)
+            ? String(value)
+            : String(BigInt(spelled.replaceAll("_", ""))),
+          ...(recordDeclaredTypes ? { numericSource: spelled } : {}),
+          start,
+          end: index,
+        });
         continue;
       }
       index += 1;
@@ -16515,7 +16859,8 @@ function tokenize(sql: string): Token[] {
         const signed = /[+-]/.test(sql[index + 1] ?? "") ? 1 : 0;
         if (/\d/.test(sql[index + 1 + signed] ?? "")) {
           index += 2 + signed;
-          while (index < sql.length && /\d/.test(sql[index] ?? "")) index += 1;
+          const digit = recordDeclaredTypes ? /[\d_]/ : /\d/;
+          while (index < sql.length && digit.test(sql[index] ?? "")) index += 1;
         }
       }
       // `.5` is 0.5. The 0.x engine reads `5.` as 5.0. next/ reads it as PostgreSQL's
@@ -16525,7 +16870,7 @@ function tokenize(sql: string): Token[] {
       const spelled = sql.slice(start, index);
       let text = spelled;
       if (spelled.startsWith(".")) text = `0${spelled}`;
-      else if (/^\d[\d_]*\.(?:[eE][+-]?\d+)?$/.test(spelled)) {
+      else if (/^\d[\d_]*\.(?:[eE][+-]?\d[\d_]*)?$/.test(spelled)) {
         const point = spelled.indexOf(".");
         if (recordDeclaredTypes)
           text = `${spelled.slice(0, point)}e${point + 1 === spelled.length ? "0" : spelled.slice(point + 2)}`;
@@ -16533,7 +16878,14 @@ function tokenize(sql: string): Token[] {
       }
       if (!validNumericLiteral(text, 10))
         throw new SqlCompileError(`Invalid number: ${spelled}`, start, index - start);
-      push({ kind: "number", text: text.replaceAll("_", ""), start, end: index });
+      text = text.replaceAll("_", "");
+      push({
+        kind: "number",
+        text,
+        ...(recordDeclaredTypes && text !== spelled ? { numericSource: spelled } : {}),
+        start,
+        end: index,
+      });
       continue;
     }
     if (character === "'") {

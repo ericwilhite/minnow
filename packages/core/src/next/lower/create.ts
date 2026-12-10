@@ -111,15 +111,19 @@ interface Planning {
 }
 
 /** `text`: the statement's, whose `$n` decide which placeholders it names (42P18). */
-function planning(placeholders: number, context: LoweringContext, text?: string): Planning {
-  const parameters = new ParameterTypes(
+function planning(
+  placeholders: number,
+  context: LoweringContext,
+  text?: string,
+  parameters = new ParameterTypes(
     placeholders,
     context.parameterTypes ?? [],
     // Tokenized as next/ reads constants (`1_000.`), like the statement itself.
     text === undefined || placeholders === 0
       ? null
       : compileWithDeclaredTypes(() => namedPlaceholders(text)),
-  );
+  ),
+): Planning {
   let builder: PlanBuilder | null = null;
   const state: ExpressionState = {
     parameters,
@@ -195,8 +199,39 @@ function placeholderCount(statement: { readonly parameterCount?: number }): numb
   return statement.parameterCount ?? 0;
 }
 
+/** Bind retained CTE declarations without adding their relations to the execution plan. */
+function bindCatalogDeclarations(
+  plan: Planning,
+  context: LoweringContext,
+  onBound?: (
+    query: CompiledQuery,
+    block: ReturnType<typeof lowerBlock>,
+    builder: PlanBuilder,
+  ) => void,
+): void {
+  const visited = new Map<readonly object[], Set<OuterResolver | undefined>>();
+  const bind = (query: CompiledQuery, outer?: OuterResolver): void => {
+    const sources = catalogDeclarations(query);
+    if (sources === undefined || sources.length === 0) return;
+    let contexts = visited.get(sources);
+    if (contexts === undefined) visited.set(sources, (contexts = new Set()));
+    if (contexts.has(outer)) return;
+    contexts.add(outer);
+    for (const source of sources) {
+      const probe = parseQuery("SELECT * FROM __catalog_cte");
+      probe.base = source as TableSource;
+      const child = planning(plan.placeholders, context, undefined, plan.state.parameters);
+      child.builder.catalogDeclarations = bind;
+      const block = lowerBlock(prepareQuery(probe, context.catalog), child.builder, outer);
+      onBound?.(probe, block, child.builder);
+    }
+  };
+  plan.builder.catalogDeclarations = bind;
+}
+
 function lowerSelect(text: string, parsed: CompiledQuery, context: LoweringContext): LoweredQuery {
   const plan = planning(placeholderCount(parsed), context, text);
+  if (catalogDeclarations(parsed) !== undefined) bindCatalogDeclarations(plan, context);
   const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
   return {
     kind: "query",
@@ -215,6 +250,7 @@ function lowerModify(
   context: LoweringContext,
 ): LoweredModify {
   const plan = planning(placeholderCount(statement), context, text);
+  if (catalogDeclarations(statement) !== undefined) bindCatalogDeclarations(plan, context);
   const write =
     statement.kind === "insert"
       ? lowerInsert(statement, plan.builder)
@@ -402,25 +438,10 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
         builder: PlanBuilder;
         parsed: CompiledQuery;
       }> = [];
-      const visitedDeclarations = new Map<readonly object[], Set<OuterResolver | undefined>>();
-      const bindDeclarations = (query: CompiledQuery, outer?: OuterResolver): void => {
-        const sources = catalogDeclarations(query);
-        if (!sources) return;
-        let contexts = visitedDeclarations.get(sources);
-        if (!contexts) visitedDeclarations.set(sources, (contexts = new Set()));
-        if (contexts.has(outer)) return;
-        contexts.add(outer);
-        for (const source of sources) {
-          const probe = parseQuery("SELECT * FROM __catalog_cte");
-          probe.base = source as TableSource;
-          const child = planning(0, context);
-          child.builder.catalogDeclarations = bindDeclarations;
-          const block = lowerBlock(prepareQuery(probe, context.catalog), child.builder, outer);
-          visit(probe);
-          metadataPlans.push({ block, builder: child.builder, parsed: probe });
-        }
-      };
-      plan.builder.catalogDeclarations = bindDeclarations;
+      bindCatalogDeclarations(plan, context, (probe, block, builder) => {
+        visit(probe);
+        metadataPlans.push({ block, builder, parsed: probe });
+      });
       const block = lowerBlock(prepareQuery(parsed, context.catalog), plan.builder);
       const addDependency = (kind: "sequence" | "type", objectId: number) => {
         if (!dependencies.some((dep) => dep.kind === kind && dep.objectId === objectId))
@@ -570,13 +591,16 @@ function lowerStatement(text: string, context: LoweringContext): LoweredStatemen
       };
     }
     case "create-table-as": {
+      // PostgreSQL analyzes the SELECT even if the target relation already exists.
+      const plan = planning(placeholderCount(statement.query), context, text);
+      if (catalogDeclarations(statement.query) !== undefined)
+        bindCatalogDeclarations(plan, context);
+      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
       if (context.catalog.tableByName(statement.table) !== undefined) {
         if (statement.ifNotExists === true)
           return { ...base, kind: "ddl", parameters: [], change: null, followUp: null };
         throw new PlanningError(`relation "${statement.table}" already exists`, "42P07");
       }
-      const plan = planning(placeholderCount(statement.query), context, text);
-      const block = lowerBlock(prepareQuery(statement.query, context.catalog), plan.builder);
       const columns = block.columns.map((column) => ({
         name: column.label ?? column.name,
         type: column.type,

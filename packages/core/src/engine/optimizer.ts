@@ -4,6 +4,11 @@ import {
   rememberRewrite,
   rowFieldSource,
 } from "./json-call-sources.js";
+import {
+  invalidNumericTarget,
+  needsTypeAnalysis,
+  requireTypeAnalysis,
+} from "./catalog-ddl-sources.js";
 import { encodeQueryIdentity } from "./query-identity.js";
 import { dateIsoString } from "../date-value.js";
 import { crossJoinPlan } from "../plan/model.js";
@@ -63,8 +68,12 @@ import { simpleScalarFunctions } from "./sql-functions.js";
 export function optimizePlan(plan: CompiledQuery, options: OptimizeOptions = {}): CompiledQuery {
   const optimized = clonePlanRoot(plan);
   const aliases = new Set<string>();
-  collectPlanAliases(optimized, aliases);
-  optimizeBlock(optimized, correlationAliasFactory(aliases, options.resolvedNames === true));
+  const invalidCast = collectPlanAliases(optimized, aliases, declaredTypesActive());
+  optimizeBlock(
+    optimized,
+    correlationAliasFactory(aliases, options.resolvedNames === true),
+    !invalidCast,
+  );
   optimized.optimized = true;
   return optimized;
 }
@@ -189,19 +198,29 @@ export function qualifyCorrelatedReferences(
   return changedReferences.length > 0 ? qualified : plan;
 }
 
-/** Every source alias in a plan tree, including blocks nested inside expressions. */
-function collectPlanAliases(block: CompiledQuery, aliases: Set<string>): void {
+/** Every source alias in the tree, and whether it still needs to diagnose a deferred cast. */
+function collectPlanAliases(block: CompiledQuery, aliases: Set<string>, native: boolean): boolean {
+  let invalidCast = native && needsTypeAnalysis(block);
   aliases.add(block.base.alias);
   for (const join of block.joins) aliases.add(join.alias);
+  const visitBlock = (nested: CompiledQuery): void => {
+    if (collectPlanAliases(nested, aliases, native)) invalidCast = true;
+  };
   const visitExpression = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      collectPlanAliases(expression.block, aliases);
+      visitBlock(expression.block);
       return;
+    }
+    if (native && !invalidCast && expression.kind === "call" && expression.name === "CAST") {
+      const target = expression.arguments[1];
+      if (target?.kind === "literal" && invalidNumericTarget(target.value) !== undefined)
+        invalidCast = true;
     }
     for (const child of childExpressions(expression)) visitExpression(child);
   };
   forEachBlockExpression(block, visitExpression);
-  forEachNestedBlock(block, (nested) => collectPlanAliases(nested, aliases));
+  forEachNestedBlock(block, visitBlock);
+  return invalidCast;
 }
 
 /**
@@ -235,18 +254,29 @@ export function chooseJoinOrder(
   };
 }
 
-function optimizeBlock(block: CompiledQuery, nextCorrelationAlias: NextAlias): void {
+function optimizeBlock(
+  block: CompiledQuery,
+  nextCorrelationAlias: NextAlias,
+  rewriteProjections: boolean,
+): void {
+  if (!rewriteProjections) requireTypeAnalysis(block);
   decorrelateLateralSources(block);
-  decorrelateBlock(block, nextCorrelationAlias);
-  forEachNestedBlock(block, (nested) => optimizeBlock(nested, nextCorrelationAlias));
+  // Decorrelation can drop an EXISTS projection. Let binding diagnose all its expressions.
+  if (rewriteProjections) decorrelateBlock(block, nextCorrelationAlias);
+  forEachNestedBlock(block, (nested) =>
+    optimizeBlock(nested, nextCorrelationAlias, rewriteProjections),
+  );
   const optimizeExpressionBlock = (expression: Expression): void => {
     if (expression.kind === "subquery" || expression.kind === "exists") {
-      optimizeBlock(expression.block, nextCorrelationAlias);
+      optimizeBlock(expression.block, nextCorrelationAlias, rewriteProjections);
       return;
     }
     for (const child of childExpressions(expression)) optimizeExpressionBlock(child);
   };
   forEachBlockExpression(block, optimizeExpressionBlock);
+  // Binding needs the original FROM, target list, and predicates in their SQL scopes. For
+  // example, pushing a WHERE predicate into a derived table can make it mask a later FROM error.
+  if (!rewriteProjections) return;
   // Lowering's compilation keeps constants typed; it folds after overload resolution.
   if (!declaredTypesActive()) foldBlockConstants(block);
   extractJoinKeys(block);

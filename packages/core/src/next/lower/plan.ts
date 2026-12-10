@@ -49,7 +49,7 @@ export interface LoweredRel {
 export class PlanBuilder {
   /** Bound source references, before access/optimizer pruning; stable catalog identities. */
   readonly columnDependencies = new Map<number, Set<number>>();
-  /** Definition-only binding; returned relations are discarded, never execution inputs. */
+  /** Declaration-only binding; returned relations are discarded, never execution inputs. */
   catalogDeclarations?: (query: CompiledQuery, outer?: OuterResolver) => void;
   depend(table: TableDef, columnId: number): void {
     let columns = this.columnDependencies.get(table.id);
