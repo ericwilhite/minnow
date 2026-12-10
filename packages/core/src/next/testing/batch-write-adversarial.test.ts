@@ -530,3 +530,44 @@ it("failed transaction (25P02): batch returning / ignoreConflicts report 0A000 i
     await owner.close();
   }
 });
+
+it("key-only upsert refuses as SQL ON CONFLICT DO UPDATE SET pk = EXCLUDED.pk does (42601)", async () => {
+  const owner = await publicOwner();
+  const db = new MinnowDatabaseClient(owner.client, { ready: Promise.resolve() });
+  const failure = async (work: Promise<unknown>) => {
+    try {
+      await work;
+      return null;
+    } catch (error) {
+      const e = error as { code?: string; sqlState?: unknown; message: string };
+      return { code: e.code, state: e.sqlState, message: e.message };
+    }
+  };
+  try {
+    for (const prefix of ["sql", "batch"]) {
+      await db.execute(`CREATE TABLE ${prefix}_pk (id INT PRIMARY KEY, v TEXT DEFAULT 'd')`);
+      await db.execute(`INSERT INTO ${prefix}_pk VALUES (1, 'orig')`);
+    }
+    const expected = await failure(
+      db.execute(
+        "INSERT INTO sql_pk (id) VALUES ($1) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id",
+        [1],
+      ),
+    );
+    const actual = await failure(db.upsert("batch_pk", [{ id: 1 }, { id: 2 }]));
+    expect(expected).toEqual({
+      code: "MINNOW_PLANNING",
+      state: "42601",
+      message: "ON CONFLICT DO UPDATE cannot reassign the conflict key",
+    });
+    expect(actual).toEqual(expected);
+    // Refused before any row is written: the new key 2 is absent and row 1 is unchanged.
+    expect((await db.query("SELECT id, v FROM batch_pk ORDER BY id")).tuples()).toEqual([
+      [1, "orig"],
+    ]);
+    // Supplying a non-key column still upserts.
+    expect((await db.upsert("batch_pk", [{ id: 1, v: "new" }])).affectedRows).toBe(1);
+  } finally {
+    await owner.close();
+  }
+});
