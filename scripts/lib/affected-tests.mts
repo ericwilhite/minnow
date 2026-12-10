@@ -1,41 +1,60 @@
 /**
- * Chooses the unit test files a change can affect, for `npm run check:fast` and CI's fast lane
- * (scripts/fast-check.mts).
+ * Chooses the unit test files a change can affect, for `npm run check:fast` and CI's
+ * affected-test lane (scripts/fast-check.mts). It fails closed: a test whose inputs it cannot
+ * see runs on every change.
  *
  * A test file is affected when any of these holds:
  *
  * - the file itself changed;
  * - its import graph reaches a changed file. The graph is the one Vite builds to run the test,
- *   followed through the packages' built `dist/` entry points back to the `src/` file each was
- *   compiled from, and through `new URL("./x.ts", import.meta.url)` workers;
- * - one of its modules names a changed path with `new URL(path, import.meta.url)` (a fixture, a
- *   docs directory);
- * - it reads files with `node:fs` and is cheap (under `CHEAP_READER_MS` on the plain profile), so
- *   any file it might read is covered without guessing which;
- * - it reads files and its own test code names a changed file's base name;
- * - it shares a reach campaign with an affected file (packages/core/src/testing/reach-unions.ts):
- *   a union check needs every file of its campaign.
+ *   with query suffixes (`?raw`) stripped, followed through the packages' built `dist/` back to
+ *   the `src/` file each was compiled or copied from, through the run's setup files, and through
+ *   modules named by `new URL("./x.ts", import.meta.url)` (workers, bundle entries);
+ * - one of its modules names a changed path with `new URL(path, import.meta.url)`;
+ * - it is opaque: a module in its graph reads checkout files with `node:fs`, starts processes or
+ *   workers, runs a bundler or compiler, imports a computed specifier, or is built output with no
+ *   source beside it, and is not declared in `DECLARED`. Its inputs are unknown, so it runs;
+ * - it shares a reach campaign with an affected or changed file
+ *   (packages/core/src/testing/reach-unions.ts): a union check needs every file of its campaign.
  *
- * A change to a global input (dependencies, compiler or test configuration, test setup) affects
- * every file. Selection only narrows what runs before merge; main runs the whole suite after.
+ * A change to a global input (dependencies, compiler or test configuration) affects every file.
+ * Selection only narrows what runs before merge; main runs the whole suite after.
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import type { TestProject, Vitest } from "vitest/node";
 import { REACH_UNIONS } from "../../packages/core/src/testing/reach-unions.ts";
 
 /** Changes to these affect every test file. */
 export const GLOBAL_INPUTS: readonly RegExp[] = [
-  /^package(-lock)?\.json$/u,
-  /^(packages|apps)\/[^/]+\/package\.json$/u,
+  /^package-lock\.json$/u,
   /(^|\/)tsconfig[^/]*\.json$/u,
   /^vitest[^/]*\.config\.ts$/u,
   /^scripts\/(test-shards\.ts|test-parts\.mjs|reach-directory\.ts|pglite-snapshot(\.client)?\.ts|[^/]+\.setup\.ts|ci-install\.sh)$/u,
   /^\.github\/actions\//u,
 ];
 
-/** File-reading tests under this many milliseconds (plain profile) always run. */
-export const CHEAP_READER_MS = 10_000;
+/** A manifest change other than to `scripts` is global (dependencies, workspaces, exports). */
+const MANIFEST = /^((packages|apps)\/[^/]+\/)?package\.json$/u;
+
+/**
+ * Modules that look opaque but whose every input the graph already sees. Each entry says why.
+ * Add one only with that reason; an undeclared opaque module makes its tests run on every change.
+ */
+export const DECLARED: ReadonlyMap<string, string> = new Map([
+  [
+    "packages/core/src/testing/reach-union.ts",
+    "reads and writes only the run's own reach directory, never checkout files",
+  ],
+  [
+    "packages/core/src/next/write/directory-frozen.ts",
+    "reads only ./fixtures/directory/ (named by new URL) and imports the frozen bundle it checks",
+  ],
+  [
+    "packages/core/src/next/write/directory-current.test-support.ts",
+    "bundles ./directory-compat-api.ts (named by new URL, so its graph is walked) and imports that bundle",
+  ],
+]);
 
 /** What selection needs to know about one test file. */
 export interface TestNode {
@@ -45,13 +64,8 @@ export interface TestNode {
   readonly imports: readonly string[];
   /** Repository-relative files or directories its modules name with `new URL(…, import.meta.url)`. */
   readonly reads: readonly string[];
-  /**
-   * Whether a source module in its graph imports `node:fs` and locates files in the checkout
-   * (`readsRepositoryFiles`). `node:fs` on temporary directories alone does not count.
-   */
-  readonly readsFiles: boolean;
-  /** The text of the file and of those modules, searched for changed files' base names. */
-  readonly testCode: string;
+  /** The first undeclared opaque module in its graph and why, or null. */
+  readonly opaque: string | null;
 }
 
 export interface Selection {
@@ -63,12 +77,10 @@ export interface Selection {
   readonly global: string | null;
 }
 
-const MODULE = /\.(c|m)?(t|j)sx?$|\.json$/u;
-
 /**
  * A manifest whose only change is to `scripts` changes nothing a test imports or installs; any
- * other change to it (dependencies, workspaces, exports) is global. `before` and `after` are its
- * text at the base and now, `null` when absent.
+ * other change to it is global. `before` and `after` are its text at the base and now, `null`
+ * when absent. Tests that read a manifest are opaque and still run.
  */
 export function onlyScriptsChanged(before: string | null, after: string | null): boolean {
   if (before === null || after === null) return false;
@@ -87,21 +99,21 @@ export function onlyScriptsChanged(before: string | null, after: string | null):
 export function selectTests(
   nodes: readonly TestNode[],
   changed: readonly string[],
-  weight: (file: string) => number,
-  /** Changed files that match a global input but provably change nothing tests see. */
+  /** Manifests whose only change is to `scripts` (`onlyScriptsChanged`). */
   inert: ReadonlySet<string> = new Set(),
 ): Selection {
   const reasons = new Map<string, string>();
   const global =
-    changed.find((file) => !inert.has(file) && GLOBAL_INPUTS.some((input) => input.test(file))) ??
-    null;
+    changed.find(
+      (file) =>
+        GLOBAL_INPUTS.some((input) => input.test(file)) ||
+        (MANIFEST.test(file) && !inert.has(file)),
+    ) ?? null;
   if (global !== null) {
     for (const node of nodes) reasons.set(node.file, `global input ${global}`);
     return { files: [...reasons.keys()].sort(), reasons, global };
   }
   const changedSet = new Set(changed);
-  // Base names of changed files a module graph cannot see (fixtures, docs, data).
-  const named = changed.filter((file) => !MODULE.test(file)).map((file) => basename(file));
   for (const node of nodes) {
     const reason = ((): string | undefined => {
       if (changedSet.has(node.file)) return "changed";
@@ -111,55 +123,66 @@ export function selectTests(
         const hit = changed.find((file) => file === read || file.startsWith(`${read}/`));
         if (hit !== undefined) return `reads ${hit}`;
       }
-      if (!node.readsFiles) return undefined;
-      if (weight(node.file) < CHEAP_READER_MS) return "reads files (cheap, always runs)";
-      const name = named.find((n) => node.testCode.includes(n));
-      return name === undefined ? undefined : `names ${name}`;
+      if (node.opaque !== null && changed.length > 0) return `opaque: ${node.opaque}`;
+      return undefined;
     })();
     if (reason !== undefined) reasons.set(node.file, reason);
   }
   const present = new Set(nodes.map((node) => node.file));
   for (const [campaign, { files, union }] of Object.entries(REACH_UNIONS)) {
     const members = [...files, union];
-    if (!members.some((file) => reasons.has(file))) continue;
+    // A changed member counts too: a deleted one is in no node, but its union must still run.
+    if (!members.some((file) => reasons.has(file) || changedSet.has(file))) continue;
     for (const file of members)
       if (present.has(file) && !reasons.has(file)) reasons.set(file, `reach campaign ${campaign}`);
   }
   return { files: [...reasons.keys()].sort(), reasons, global };
 }
 
-/** `packages/x/dist/a/b.js` (or `.d.ts`) → `packages/x/src/a/b.ts`; anything else unchanged. */
-export function sourceOf(file: string): string {
-  const match = /^(packages\/[^/]+)\/dist\/(.+?)(\.d)?\.(m?js|ts)$/u.exec(file);
-  return match === null ? file : `${match[1] ?? ""}/src/${match[2] ?? ""}.ts`;
+/**
+ * Built output → the file it was compiled or copied from: the same path with the last `dist/`
+ * replaced by `src/`, as `.ts`, `.tsx`, `.mts`, or the same name (a copied JSON fixture). Null when
+ * no such file exists, so the caller can treat it as opaque. Anything not under `dist/` is itself.
+ */
+export function sourceOf(file: string, exists: (path: string) => boolean): string | null {
+  const at = file.lastIndexOf("/dist/");
+  if (at < 0) return file;
+  const rest = `${file.slice(0, at)}/src/${file.slice(at + 6)}`;
+  const stem = rest.replace(/(\.d)?\.(m|c)?(j|t)s$/u, "");
+  const candidates =
+    stem === rest ? [rest] : [`${stem}.ts`, `${stem}.tsx`, `${stem}.mts`, `${stem}.js`];
+  return candidates.find(exists) ?? null;
 }
 
 const URL_REFERENCE = /new URL\(\s*(["'`])([^"'`$]+)\1\s*,\s*import\.meta\.url\s*\)/gu;
-const READS_FILES = /from\s+["']node:fs(\/promises)?["']/u;
-/**
- * How a module finds files in the checkout, once its import statements are removed: relative to
- * itself, the working directory, or a repository path. A module that uses `node:fs` only on
- * temporary directories has none of these.
- */
-const LOCATES_REPOSITORY_FILES =
-  /import\.meta\.(url|dirname|filename)|process\.cwd\(\)|__dirname|["'`](\.\.?\/|packages\/|apps\/|scripts\/)/u;
 const IMPORTS =
   /^\s*(import|export)\b[^;]*?from\s*["'][^"']+["'];?|import\(\s*["'][^"']+["']\s*\)/gmsu;
+const FS = /from\s+["']node:fs(\/promises)?["']/u;
+/** How a module finds checkout files once its imports are removed. */
+const LOCATES_REPOSITORY_FILES =
+  /import\.meta\.(url|dirname|filename)|process\.cwd\(\)|__dirname|["'`](\.\.?\/|packages\/|apps\/|scripts\/)/u;
+const PROCESSES = /from\s+["']node:(child_process|worker_threads)["']/u;
+const BUNDLERS = /from\s+["'](esbuild|rollup|vite|typescript)["']/u;
+/** `import(` in expression position with a specifier that is not a string literal. */
+const COMPUTED_IMPORT = /(?<=(?:\bawait|\breturn|=>|[=(,])\s*)import\(\s*(?!["'`])/u;
 
-/** Whether a module's text reads files from the checkout (see `TestNode.readsFiles`). */
+/** Whether a module's text reads files from the checkout. */
 export function readsRepositoryFiles(text: string): boolean {
-  return READS_FILES.test(text) && LOCATES_REPOSITORY_FILES.test(text.replace(IMPORTS, ""));
+  return FS.test(text) && LOCATES_REPOSITORY_FILES.test(text.replace(IMPORTS, ""));
 }
-/**
- * Modules that import `node:fs` but read only what the run itself writes, never repository files:
- * the reach campaigns' per-run directory.
- */
-const RUN_STATE_ONLY = new Set(["packages/core/src/testing/reach-union.ts"]);
+
+/** Why a module's inputs are invisible to the graph, or null. */
+export function opacityOf(text: string): string | null {
+  if (readsRepositoryFiles(text)) return "reads checkout files";
+  if (PROCESSES.test(text)) return "starts processes or workers";
+  if (BUNDLERS.test(text)) return "runs a bundler or compiler";
+  if (COMPUTED_IMPORT.test(text)) return "imports a computed specifier";
+  return null;
+}
 
 /**
  * Builds a `TestNode` for every test file of every project in a Vitest instance, from the module
- * graph Vite builds to run them. Run after the packages are built: tests import them through
- * `dist/`.
+ * graph Vite builds to run them. The packages must be built first: tests import their `dist/`.
  */
 export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
   const root = vitest.config.root;
@@ -182,21 +205,20 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
     if (found === undefined) {
       found = (async () => {
         const environment = project.vite.environments.ssr;
-        const transformed =
-          environment.moduleGraph.getModuleById(path)?.transformResult ??
-          (await environment.transformRequest(path));
+        const transformed = /\.(c|m)?(t|j)sx?$/u.test(path)
+          ? (environment.moduleGraph.getModuleById(path)?.transformResult ??
+            (await environment.transformRequest(path)))
+          : null;
         const imports = [...(transformed?.deps ?? []), ...(transformed?.dynamicDeps ?? [])].map(
-          (dep) => (dep.startsWith("/@fs/") ? dep.slice(4) : join(root, dep)),
+          // The file, not the module ID: `./x.txt?raw` is x.txt.
+          (dep) => (dep.startsWith("/@fs/") ? dep.slice(4) : join(root, dep)).replace(/\?.*$/u, ""),
         );
         const reads: string[] = [];
-        const runState = RUN_STATE_ONLY.has(repo(path));
-        for (const [, , target] of runState ? [] : read(path).matchAll(URL_REFERENCE)) {
-          if (target === undefined || target.startsWith("node:") || !target.startsWith("."))
-            continue;
+        for (const [, , target] of read(path).matchAll(URL_REFERENCE)) {
+          if (target === undefined || !target.startsWith(".")) continue;
           const resolved = resolve(dirname(path), target);
-          if (MODULE.test(resolved) && existsSync(resolved)) imports.push(resolved);
-          // The repository root names a base for other paths, not a read of everything; a
-          // module that reads under it imports `node:fs` and is a reader below.
+          if (/\.(c|m)?(t|j)sx?$/u.test(resolved) && existsSync(resolved)) imports.push(resolved);
+          // The repository root is a base for other paths; its readers are opaque.
           else if (repo(resolved) !== "") reads.push(resolved.replace(/\/$/u, ""));
         }
         return {
@@ -208,34 +230,59 @@ export async function testNodes(vitest: Vitest): Promise<TestNode[]> {
     }
     return found;
   };
+  const walk = async (project: TestProject, start: readonly string[]) => {
+    const seen = new Set<string>();
+    const reads = new Set<string>();
+    const visit = async (path: string): Promise<void> => {
+      if (seen.has(path)) return;
+      seen.add(path);
+      const { imports, reads: named } = await edgesOf(project, path);
+      for (const target of named) reads.add(repo(target));
+      await Promise.all(imports.map(visit));
+    };
+    await Promise.all(start.map(visit));
+    return { seen, reads };
+  };
+  const setup = new Map<string, Promise<{ seen: Set<string>; reads: Set<string> }>>();
+  const setupOf = (project: TestProject) => {
+    let found = setup.get(project.name);
+    if (found === undefined) {
+      const files = [...project.config.setupFiles, ...project.config.globalSetup].map((file) =>
+        resolve(root, file),
+      );
+      found = walk(project, files);
+      setup.set(project.name, found);
+    }
+    return found;
+  };
+  const exists = (path: string) => existsSync(join(root, path));
   return Promise.all(
     specs.map(async (spec) => {
-      const seen = new Set<string>();
-      const reads = new Set<string>();
-      const visit = async (path: string): Promise<void> => {
-        if (seen.has(path)) return;
-        seen.add(path);
-        const { imports, reads: named } = await edgesOf(spec.project, path);
-        for (const target of named) reads.add(repo(target));
-        await Promise.all(imports.map(visit));
-      };
-      await visit(spec.moduleId);
+      const own = await walk(spec.project, [spec.moduleId]);
+      const shared = await setupOf(spec.project);
+      const seen = new Set([...own.seen, ...shared.seen]);
       const file = repo(spec.moduleId);
-      // Source modules in its graph that read files off disk (built `dist/` never does).
-      const readers = [...seen].filter(
-        (path) =>
-          !repo(path).includes("/dist/") &&
-          !RUN_STATE_ONLY.has(repo(path)) &&
-          readsRepositoryFiles(read(path)),
-      );
+      const imports = new Set<string>();
+      let opaque: string | null = null;
+      for (const path of seen) {
+        const relativePath = repo(path);
+        const source = sourceOf(relativePath, exists);
+        if (source === null) opaque ??= `${relativePath}: built output with no source`;
+        else if (source !== file) imports.add(source);
+        if (
+          !relativePath.includes("/dist/") &&
+          !DECLARED.has(relativePath) &&
+          !relativePath.endsWith(".json")
+        ) {
+          const why = opacityOf(read(path));
+          if (why !== null) opaque ??= `${relativePath} ${why}`;
+        }
+      }
       return {
         file,
-        imports: [...new Set([...seen].map((path) => sourceOf(repo(path))))].filter(
-          (path) => path !== file,
-        ),
-        reads: [...reads],
-        readsFiles: readers.length > 0,
-        testCode: [spec.moduleId, ...readers].map(read).join("\n"),
+        imports: [...imports],
+        reads: [...new Set([...own.reads, ...shared.reads])],
+        opaque,
       };
     }),
   );

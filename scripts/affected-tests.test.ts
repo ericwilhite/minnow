@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  CHEAP_READER_MS,
+  DECLARED,
   onlyScriptsChanged,
-  readsRepositoryFiles,
+  opacityOf,
   selectTests,
   sourceOf,
   type TestNode,
@@ -13,13 +13,9 @@ const node = (file: string, extra: Partial<TestNode> = {}): TestNode => ({
   file,
   imports: [],
   reads: [],
-  readsFiles: false,
-  testCode: "",
+  opaque: null,
   ...extra,
 });
-
-const cheap = () => CHEAP_READER_MS - 1;
-const costly = () => CHEAP_READER_MS * 10;
 
 describe("selectTests", () => {
   it("selects a test whose graph reaches a changed source, and not its neighbour", () => {
@@ -27,61 +23,75 @@ describe("selectTests", () => {
       node("packages/core/src/a.test.ts", { imports: ["packages/core/src/a.ts"] }),
       node("packages/core/src/b.test.ts", { imports: ["packages/core/src/b.ts"] }),
     ];
-    expect(selectTests(nodes, ["packages/core/src/a.ts"], cheap).files).toEqual([
+    expect(selectTests(nodes, ["packages/core/src/a.ts"]).files).toEqual([
       "packages/core/src/a.test.ts",
     ]);
   });
 
-  it("runs every file of a reach campaign, union check included, when one member is affected", () => {
+  it("runs every file of a reach campaign when one member is affected, or deleted", () => {
     const [campaign] = Object.values(REACH_UNIONS);
     if (campaign === undefined) throw new Error("no reach campaign declared");
     const [first, ...rest] = campaign.files;
     if (first === undefined) throw new Error("empty campaign");
-    const nodes = [...campaign.files, campaign.union, "x/unrelated.test.ts"].map((f) => node(f));
-    const { files } = selectTests(nodes, [first], cheap);
-    expect(files).toEqual([first, ...rest, campaign.union].sort());
+    const all = [first, ...rest, campaign.union].sort();
+    const nodes = [...all, "x/unrelated.test.ts"].map((f) => node(f));
+    expect(selectTests(nodes, [first]).files).toEqual(all);
+    // Deleted: the member is in no node, but its union and the rest still run.
+    const remaining = nodes.filter((n) => n.file !== first);
+    expect(selectTests(remaining, [first]).files).toEqual([...rest, campaign.union].sort());
   });
 
   it("matches a read directory by path segment, not by string prefix", () => {
     const nodes = [node("t.test.ts", { reads: ["packages/core/fixtures"] })];
-    expect(selectTests(nodes, ["packages/core/fixtures-old/x.json"], costly).files).toEqual([]);
-    expect(selectTests(nodes, ["packages/core/fixtures/x.json"], costly).files).toEqual([
-      "t.test.ts",
-    ]);
+    expect(selectTests(nodes, ["packages/core/fixtures-old/x.json"]).files).toEqual([]);
+    expect(selectTests(nodes, ["packages/core/fixtures/x.json"]).files).toEqual(["t.test.ts"]);
   });
 
-  it("always runs cheap readers, and costly readers only when their code names the change", () => {
+  it("runs an opaque test on any change, and nothing on no change", () => {
     const nodes = [
-      node("reader.test.ts", { readsFiles: true, testCode: 'read("select.mdx")' }),
-      node("plain.test.ts"),
+      node("reader.test.ts", { opaque: "x.ts reads checkout files" }),
+      node("p.test.ts"),
     ];
-    const change = ["apps/site/content/docs/other.mdx"];
-    expect(selectTests(nodes, change, cheap).files).toEqual(["reader.test.ts"]);
-    expect(selectTests(nodes, change, costly).files).toEqual([]);
-    expect(selectTests(nodes, ["apps/site/content/docs/sql/select.mdx"], costly).files).toEqual([
+    expect(selectTests(nodes, ["apps/site/content/docs/other.mdx"]).files).toEqual([
       "reader.test.ts",
     ]);
+    expect(selectTests(nodes, []).files).toEqual([]);
   });
 
-  it("runs everything for a global input unless it is marked inert", () => {
+  it("runs everything for a global input or a manifest change beyond its scripts", () => {
     const nodes = [node("a.test.ts"), node("b.test.ts")];
-    expect(selectTests(nodes, ["package-lock.json"], cheap)).toMatchObject({
+    expect(selectTests(nodes, ["package-lock.json"])).toMatchObject({
       files: ["a.test.ts", "b.test.ts"],
       global: "package-lock.json",
     });
-    expect(selectTests(nodes, ["package.json"], cheap, new Set(["package.json"]))).toMatchObject({
+    expect(selectTests(nodes, ["packages/react/package.json"]).global).toBe(
+      "packages/react/package.json",
+    );
+    expect(selectTests(nodes, ["package.json"], new Set(["package.json"]))).toMatchObject({
       files: [],
       global: null,
     });
   });
 });
 
-it("maps a built file back to the source it was compiled from", () => {
-  expect(sourceOf("packages/core/dist/next/exec/run.js")).toBe(
+it("maps built output back to its source, and reports output with none", () => {
+  const exists = (path: string) =>
+    [
+      "packages/core/src/next/exec/run.ts",
+      "packages/react/next/src/index.ts",
+      "packages/core/src/next/format/root-r25.fixture.json",
+    ].includes(path);
+  expect(sourceOf("packages/core/dist/next/exec/run.js", exists)).toBe(
     "packages/core/src/next/exec/run.ts",
   );
-  expect(sourceOf("packages/core/dist/index.d.ts")).toBe("packages/core/src/index.ts");
-  expect(sourceOf("packages/core/src/index.ts")).toBe("packages/core/src/index.ts");
+  expect(sourceOf("packages/react/next/dist/index.d.ts", exists)).toBe(
+    "packages/react/next/src/index.ts",
+  );
+  expect(sourceOf("packages/core/dist/next/format/root-r25.fixture.json", exists)).toBe(
+    "packages/core/src/next/format/root-r25.fixture.json",
+  );
+  expect(sourceOf("packages/core/dist/chunk-abc.js", exists)).toBeNull();
+  expect(sourceOf("packages/core/src/index.ts", exists)).toBe("packages/core/src/index.ts");
 });
 
 it("treats a manifest as unchanged only when nothing but its scripts moved", () => {
@@ -95,11 +105,16 @@ it("treats a manifest as unchanged only when nothing but its scripts moved", () 
   expect(onlyScriptsChanged(null, before)).toBe(false);
 });
 
-it("counts node:fs as reading the checkout only when the module locates files in it", () => {
+it("finds a module opaque when the graph cannot see its inputs", () => {
   const fs = 'import { readFileSync } from "node:fs";\nimport { x } from "./x.js";\n';
-  expect(readsRepositoryFiles(`${fs}readFileSync(join(tmpdir(), "a"));`)).toBe(false);
-  expect(readsRepositoryFiles(`${fs}readFileSync(new URL("./data.json", import.meta.url));`)).toBe(
-    true,
-  );
-  expect(readsRepositoryFiles(`${fs}readFileSync("packages/core/x.json");`)).toBe(true);
+  expect(opacityOf(`${fs}readFileSync(join(tmpdir(), "a"));`)).toBeNull();
+  expect(opacityOf(`${fs}readFileSync(new URL("./data.json", import.meta.url));`)).not.toBeNull();
+  expect(opacityOf('import { spawn } from "node:child_process";')).not.toBeNull();
+  expect(opacityOf('import { build } from "esbuild";')).not.toBeNull();
+  expect(opacityOf("const m = await import(path);")).not.toBeNull();
+  expect(opacityOf('const m = await import("./literal.js");')).toBeNull();
+  // A method named import is not a dynamic import.
+  expect(opacityOf("interface O {\n  import(\n    source: X,\n  ): void;\n}")).toBeNull();
+  expect(opacityOf("this.operations.import(source);")).toBeNull();
+  for (const reason of DECLARED.values()) expect(reason.length).toBeGreaterThan(20);
 });

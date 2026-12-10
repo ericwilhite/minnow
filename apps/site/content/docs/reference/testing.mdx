@@ -58,16 +58,22 @@ can affect. `npm run check:fast -- --list` prints the selected files and why eac
 running anything. Any other argument goes to Vitest, such as `--shard=1/2`.
 
 A test file is affected when it changed; when its import graph reaches a changed file (through the
-packages' built `dist/` too); when a module it loads names a changed path with
-`new URL(…, import.meta.url)`; when it reads files from the checkout and is cheap (under ten
-seconds), or names a changed file; or when it belongs to a reach campaign with an affected file, so
-the union check always has every part. A change to dependencies, compiler or test configuration,
-or test setup runs every file; a `package.json` change to `scripts` alone does not.
+packages' built `dist/` back to their sources, through the run's setup files, and through modules
+named by `new URL(…, import.meta.url)`, such as workers and bundle entries); when a module it loads
+names a changed path with `new URL(…, import.meta.url)`; or when it belongs to a reach campaign with
+an affected or changed file, so the union check always has every part. Selection fails closed: a
+test whose graph reads checkout files, starts processes or workers, runs a bundler or compiler,
+imports a computed specifier, or loads built output with no source beside it runs on every change,
+unless `DECLARED` in `scripts/lib/affected-tests.mts` says why the graph already sees all its
+inputs. That is about 80 files and 15 CPU-minutes. A change to the lockfile, a manifest beyond its
+`scripts`, compiler or test configuration, or test setup runs every file.
 
-It is not the merge gate. Lint checks only the changed files, the coverage floors are not judged,
-and the browser, oldest-Node, and event-loop latency suites do not run: `npm run check` and CI run
-them all. A change to the `next/` write path, executor, or keys reaches most of the suite and takes
-correspondingly longer; a test or tooling change runs in a few minutes.
+It is not the merge gate. Lint checks only the changed files (the whole repository when the lint
+configuration or a global input changed), the coverage floors are not judged, and the browser,
+oldest-Node, and event-loop latency suites do not run. CI's whole gate runs all of them on every
+push to `main`; `npm run check` runs the whole unit suite under coverage locally. A change to the
+`next/` write path, executor, or keys reaches most of the suite and takes correspondingly longer;
+a test or tooling change runs in a few minutes.
 
 ### Failing fast on a memory wait
 

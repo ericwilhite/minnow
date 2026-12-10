@@ -13,10 +13,11 @@
  * version check, Prettier and ESLint on the changed files, the whole typecheck, and the affected
  * unit tests (scripts/lib/affected-tests.mts says how a test counts as affected).
  *
- * This is the pre-merge fast path, not the whole gate. Lint's type-aware rules see only the
- * changed files, coverage floors are not judged, and the browser, oldest-Node and latency suites
- * do not run: CI runs all of them on main after merge (`.github/workflows/ci.yml`), and
- * `npm run check` runs them locally.
+ * This is the pre-merge fast path, not the whole gate. Lint sees only the changed files (the
+ * whole repository when the lint configuration or a global input changed), coverage floors are not
+ * judged, and the browser, oldest-Node and latency suites do not run. CI's whole gate, on every
+ * push to main and on dispatch (`.github/workflows/ci.yml`), runs all of them; `npm run check`
+ * runs the whole unit suite with coverage locally.
  */
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -39,7 +40,7 @@ const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 // Its own flags; any other argument goes to Vitest.
 const argv = process.argv.slice(2).filter((arg) => arg !== "--");
 const valued = new Set(["--base", "--emit", "--selection"]);
-const flags = new Set(["--list", "--skip-tests", "--skip-static"]);
+const flags = new Set(["--list", "--skip-tests", "--skip-static", "--prepared"]);
 const own: string[] = [];
 const vitestArgs: string[] = [];
 for (let i = 0; i < argv.length; i += 1) {
@@ -59,19 +60,35 @@ const baseAt = own.indexOf("--base");
 const baseArg = baseAt >= 0 ? own[baseAt + 1] : process.env.MINNOW_FAST_BASE;
 
 function git(...args: string[]): string {
-  return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 }).trim();
+  return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 64 << 20 });
 }
 
-const base = git("merge-base", baseArg ?? "origin/main", "HEAD");
-const changed = [
-  ...new Set(
-    [git("diff", "--name-only", base), git("ls-files", "--others", "--exclude-standard")]
-      .join("\n")
-      .split("\n")
-      .filter((line) => line !== ""),
-  ),
-].sort();
-if (emitAt < 0)
+/** NUL-separated, so paths come back verbatim (no quoting of `café`, no trimmed spaces). */
+const paths = (output: string) => output.split("\0").filter((path) => path !== "");
+
+// A given selection needs no diff: a CI test part may not have the base at all.
+const replay = selectionAt >= 0;
+const base = ((): string => {
+  if (replay) return "";
+  const ref = baseArg ?? "origin/main";
+  try {
+    return git("merge-base", ref, "HEAD").trim();
+  } catch {
+    console.error(
+      `check:fast: no merge base with ${ref}. Fetch it (git fetch origin main) or pass --base <ref>.`,
+    );
+    process.exit(2);
+  }
+})();
+const changed = replay
+  ? []
+  : [
+      ...new Set([
+        ...paths(git("diff", "--no-renames", "--name-only", "-z", base)),
+        ...paths(git("ls-files", "--others", "--exclude-standard", "-z")),
+      ]),
+    ].sort();
+if (emitAt < 0 && !replay)
   console.log(`check:fast: ${String(changed.length)} changed files since ${base.slice(0, 10)}`);
 
 const started = Date.now();
@@ -114,7 +131,9 @@ function run(name: string, command: string, args: readonly string[], live = fals
 
 // Tests import the packages through their built entry points, and the console snippet tests read
 // the declaration bundle generated from them.
-if (!listOnly && emitAt < 0) {
+// Before selecting too: the graph runs through `dist/`, and a missing or stale build hides edges.
+// A replayed selection was planned against a build already; its tests still need one.
+if (!own.includes("--prepared")) {
   const prepared = await run("build", "npm", ["run", "test:prepare"]);
   if (prepared.code !== 0) {
     process.stdout.write(prepared.output);
@@ -146,12 +165,7 @@ const fallback = defaultWeight(plain);
 /** Selects in this process: Vite's graph of every test file, held until the process exits. */
 async function select(): Promise<Selection> {
   const vitest = await createVitest("test", { watch: false, run: true }, {});
-  const selected = selectTests(
-    await testNodes(vitest),
-    changed,
-    (file) => plain[file] ?? fallback,
-    inert,
-  );
+  const selected = selectTests(await testNodes(vitest), changed, inert);
   await vitest.close();
   return selected;
 }
@@ -186,6 +200,7 @@ async function selectApart(): Promise<Selection> {
       base,
       "--emit",
       out,
+      "--prepared",
     ]);
     if (child.code !== 0) {
       process.stdout.write(child.output);
