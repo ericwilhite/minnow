@@ -23,6 +23,7 @@ import {
   createReach,
   NUMERIC_128_BIT_BOUNDARY_REACH,
   NUMERIC_TIERS_REACH,
+  NUMERIC_MUL_DIV_LIMB_REACH,
 } from "../../../testing/reach.js";
 import { seedsFor } from "../../../testing/seeds.js";
 import type { ScalarExpr } from "../../ir/ir.js";
@@ -703,6 +704,244 @@ describe("kernels against PostgreSQL (PGlite, generated)", () => {
           0,
         );
   }, 60_000);
+
+  it.each(SEEDS)(
+    "numeric *, / and % at the limb kernels' boundaries (seed %i)",
+    async (seed) => {
+      // limbs.ts multiplyTo reports products past 128 bits as overflow, and divideTo estimates a
+      // quotient in doubles, corrects it in limbs and rounds it. Each row is judged by PG alone,
+      // so it is the kernel's limb call, and again after a coefficient past 128 bits, which
+      // sends the batch to decimal-div.ts's BigInt arithmetic.
+      const D = TYPES.numeric;
+      const reach = createReach("next-kernels-numeric-mul-div-limbs", NUMERIC_MUL_DIV_LIMB_REACH);
+      const MAX = 2n ** 127n - 1n;
+      type Op = "mul" | "div" | "mod";
+      type Row = readonly [Op, Value, Value];
+      const bits = (v: bigint) => (v < 0n ? -v : v).toString(2).length;
+      /** A magnitude of exactly `k` bits (k ≥ 1) drawn from `raw`. */
+      const ofBits = (k: number, raw: bigint) =>
+        2n ** BigInt(k - 1) + (raw % 2n ** BigInt(Math.max(k - 1, 0)));
+      const raw = fc.bigInt({ min: 0n, max: 2n ** 130n });
+      const neg = (v: bigint, n: boolean) => (n ? -v : v);
+      // Products whose magnitude lands within a few bits of 2^127, on either side of it.
+      const spread: fc.Arbitrary<Row> = fc
+        .tuple(
+          fc.integer({ min: 1, max: 126 }),
+          fc.integer({ min: 125, max: 129 }),
+          raw,
+          raw,
+          fc.boolean(),
+          fc.boolean(),
+          fc.integer({ min: 0, max: 3 }),
+          fc.integer({ min: 0, max: 3 }),
+        )
+        .map(([k1, total, r1, r2, n1, n2, s1, s2]) => {
+          const k2 = Math.min(126, Math.max(1, total - k1 + 1));
+          return ["mul", [neg(ofBits(k1, r1), n1), s1], [neg(ofBits(k2, r2), n2), s2]] as const;
+        });
+      // a · b just past 2^127: b = ⌈2^127 / a⌉ + k for a small k.
+      const pastLimit: fc.Arbitrary<Row> = fc
+        .tuple(
+          fc.integer({ min: 2, max: 126 }),
+          raw,
+          fc.integer({ min: 0, max: 3 }),
+          fc.boolean(),
+          fc.boolean(),
+        )
+        .map(([k1, r1, k, n1, n2]) => {
+          const a = ofBits(k1, r1);
+          const b = (2n ** 127n + a - 1n) / a + BigInt(k);
+          return ["mul", [neg(a, n1), 0], [neg(b > MAX ? MAX : b, n2), 0]] as const;
+        });
+      const product = fc.oneof(spread, pastLimit);
+      // x % y with a quotient past 2^50, where doubles lose the quotient's low bits.
+      const longQuotient: fc.Arbitrary<Row> = fc
+        .tuple(
+          fc.integer({ min: 10, max: 60 }),
+          fc.integer({ min: 50, max: 62 }),
+          raw,
+          raw,
+          raw,
+          fc.boolean(),
+          fc.boolean(),
+        )
+        .map(([kd, kq, r1, r2, r3, n1, n2]) => {
+          const y = ofBits(kd, r1);
+          const x = ofBits(kq, r2) * y + (r3 % y);
+          return ["mod", [neg(x, n1), 0], [neg(y, n2), 0]] as const;
+        });
+      /** The double estimate divideTo starts from: limbs of each magnitude summed as doubles. */
+      const limbDouble = (v: bigint) => {
+        const m = v < 0n ? -v : v;
+        const w = (k: number) => Number((m >> BigInt(32 * k)) & 0xffff_ffffn);
+        return w(3) * 2 ** 96 + w(2) * 2 ** 64 + w(1) * 2 ** 32 + w(0);
+      };
+      const estimateOf = (n: bigint, d: bigint) =>
+        BigInt(Math.trunc(limbDouble(n) / limbDouble(d)));
+      /**
+       * n near q·d for a wide d whose double estimate of n / d is above (or below) the exact
+       * quotient: searched over d, d + 1, … and offsets −2 … 2 from the multiple.
+       */
+      const offByOne = (d0: bigint, q: bigint, want: "above" | "below"): [bigint, bigint] => {
+        for (let j = 0n; j < 64n; j++)
+          for (const delta of [-2n, -1n, 0n, 1n, 2n]) {
+            const d = d0 + j;
+            const n = q * d + delta;
+            if (n < 0n || n > MAX) continue;
+            const est = estimateOf(n, d);
+            const exact = n / d;
+            if (want === "above" ? est > exact : est < exact) return [n, d];
+          }
+        return [q * d0, d0];
+      };
+      // x % y and capped x / y next to a multiple of a wide y, where the estimate is off by one.
+      const nearMultiple: fc.Arbitrary<Row> = fc
+        .tuple(
+          fc.constantFrom("mod" as const, "div" as const),
+          fc.integer({ min: 54, max: 120 }),
+          raw,
+          raw,
+          fc.constantFrom("above" as const, "below" as const),
+          fc.boolean(),
+          fc.boolean(),
+        )
+        .map(([op, kd, r1, r2, want, n1, n2]) => {
+          const q = 1n + (r2 % 2n ** BigInt(Math.min(40, 125 - kd)));
+          const [n, d] = offByOne(ofBits(kd, r1), q, want);
+          return [op, [neg(n, n1), op === "div" ? 1000 : 0], [neg(d, n2), 0]] as const;
+        });
+      // x / y with x at scale ≥ 1000: PostgreSQL caps the quotient's scale at 1000, so the
+      // quotient is small and rounded. The divisor in the kernel is d = y·10^(scale − 1000), and
+      // remainders around half of d test the rounding.
+      const capped: fc.Arbitrary<Row> = fc
+        .tuple(
+          fc.oneof(fc.integer({ min: 1, max: 124 }), fc.integer({ min: 125, max: 127 })),
+          raw,
+          raw,
+          fc.constantFrom("half", "half", "half-1", "half+1", "zero", "one", "d-1"),
+          fc.integer({ min: 0, max: 3 }),
+          fc.boolean(),
+          fc.boolean(),
+          fc.boolean(),
+          fc.boolean(),
+        )
+        .map(([kd, r1, r2, at, wanted, even, long, n1, n2]) => {
+          let y = kd === 127 ? MAX : ofBits(kd, r1);
+          if (even && y > 1n) y -= y % 2n;
+          const extra = bits(y * 10n ** BigInt(wanted)) <= 126 ? wanted : 0;
+          const d = y * 10n ** BigInt(extra);
+          const half = d / 2n;
+          const r = {
+            half,
+            "half-1": half - 1n,
+            "half+1": half + 1n,
+            zero: 0n,
+            one: 1n,
+            "d-1": d - 1n,
+          }[at];
+          const room = Math.max(0, 126 - bits(d));
+          // Quotients mostly below 2^40, sometimes in [2^53, 2^54), where a double holds only
+          // even integers, so the estimate can be exact and rounding up still lose the 1.
+          const q =
+            long && room >= 54
+              ? 2n ** 53n + (r2 % 2n ** 53n)
+              : room === 0
+                ? 0n
+                : r2 % 2n ** BigInt(Math.min(room, 40));
+          let x = q * d + (r < 0n ? 0n : r);
+          if (x > MAX) x = r < 0n ? 0n : r;
+          return ["div", [neg(x, n1), 1000 + extra], [neg(y, n2), 0]] as const;
+        });
+      // Division by zero where only BigInt arithmetic sees it: a dividend past 128 bits.
+      const wideByZero: fc.Arbitrary<Row> = fc
+        .tuple(
+          fc.constantFrom("div" as const, "mod" as const),
+          fc.bigInt({ min: 2n ** 128n, max: 10n ** 45n }),
+          fc.integer({ min: 0, max: 3 }),
+        )
+        .map(([op, x, s]) => [op, [x, 0], [0n, s]] as const);
+      const companion = (op: Op): readonly [Value, Value] =>
+        op === "mul"
+          ? [
+              [10n ** 45n, 0],
+              [3n, 0],
+            ]
+          : [
+              [10n ** 45n, 0],
+              [7n, 0],
+            ];
+      await fc.assert(
+        fc.asyncProperty(
+          fc.array(
+            fc.oneof(
+              { weight: 3, arbitrary: product },
+              { weight: 2, arbitrary: longQuotient },
+              { weight: 3, arbitrary: nearMultiple },
+              { weight: 4, arbitrary: capped },
+              { weight: 1, arbitrary: wideByZero },
+            ),
+            { minLength: 1, maxLength: 3 },
+          ),
+          async (rows) => {
+            reach.beginHistory();
+            for (const [op, x, y] of rows) {
+              const judged = (xs: Value[], ys: Value[]) =>
+                judge(
+                  call(op, D, col(0, D), col(1, D)),
+                  `c0 ${SYMBOLS[op]} c1`,
+                  "numeric",
+                  [
+                    ["numeric", xs],
+                    ["numeric", ys],
+                  ],
+                  ["flat", "flat"],
+                  0,
+                );
+              const [cx, cy] = companion(op);
+              await judged([x], [y]);
+              await judged([cx, x], [cy, y]);
+              const [xc, xs] = x as [bigint, number];
+              const [yc] = y as [bigint, number];
+              const wide = bits(xc) > 127;
+              if (wide) {
+                reach.reach("wide dividend by zero");
+                continue;
+              }
+              if (op === "mul") {
+                const size = bits(xc * yc);
+                if (size === 128)
+                  reach.reach(xc * yc < 0n ? "negative product past 2^127" : "product past 2^127");
+                if (size > 120 && size <= 127) reach.reach("product within 2^120 of the limit");
+                continue;
+              }
+              // The divisor the kernel divides by: y at x's scale, or y·10^(sx − 1000) for /.
+              const d = op === "mod" ? yc : yc * 10n ** BigInt(xs - 1000);
+              if (bits(d) > 127) continue;
+              const exact = (xc < 0n ? -xc : xc) / (d < 0n ? -d : d);
+              const estimate = estimateOf(xc, d);
+              const prefix = op === "mod" ? "modulo" : "capped division";
+              if (exact >= 2n ** 50n) {
+                if (op === "mod") reach.reach("modulo quotient past 2^50");
+                else if (exact >= 2n ** 53n) reach.reach("capped division quotient past 2^53");
+                continue;
+              }
+              if (estimate > exact) reach.reach(`${prefix} estimate above the quotient`);
+              if (estimate < exact) reach.reach(`${prefix} estimate below the quotient`);
+              if (op === "div") {
+                const rem = (xc < 0n ? -xc : xc) % (d < 0n ? -d : d);
+                if (2n * rem === (d < 0n ? -d : d)) reach.reach("capped division exactly half way");
+                if (bits(d) >= 126) reach.reach("capped division by 2^125 or more");
+                if (xs > 1000) reach.reach("capped dividend scale past 1000");
+              }
+            }
+          },
+        ),
+        { seed, numRuns: 120 },
+      );
+      reach.assertReached();
+    },
+    120_000,
+  );
 
   it("a CASE with 300 text branches", async () => {
     const n = 300;

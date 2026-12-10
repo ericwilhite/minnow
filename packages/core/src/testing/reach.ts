@@ -2752,6 +2752,26 @@ export const NUMERIC_TIERS_REACH = [
   "-2^127 in / or % beside NaN or Infinity",
 ] as const;
 
+/**
+ * Scalar NUMERIC *, / and % at the limb kernels' boundaries (multiplyTo's overflow, divideTo's
+ * estimate, correction and rounding), judged by PG for single-row batches only.
+ */
+export const NUMERIC_MUL_DIV_LIMB_REACH = [
+  "product past 2^127",
+  "negative product past 2^127",
+  "product within 2^120 of the limit",
+  "modulo quotient past 2^50",
+  "modulo estimate above the quotient",
+  "modulo estimate below the quotient",
+  "capped division estimate above the quotient",
+  "capped division estimate below the quotient",
+  "capped division exactly half way",
+  "capped division by 2^125 or more",
+  "capped dividend scale past 1000",
+  "capped division quotient past 2^53",
+  "wide dividend by zero",
+] as const;
+
 /** PostgreSQL numeric_round across storage tiers, vector forms, scales and precision limits. */
 export const NUMERIC_ROUND_REACH = [
   "safe precision boundary",
