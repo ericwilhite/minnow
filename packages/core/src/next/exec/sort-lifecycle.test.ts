@@ -10,7 +10,7 @@ import { createReach } from "../../testing/reach.js";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
-import type { Batch } from "../vector/vector.js";
+import { newDictionaryId, type Batch, type FlatVector } from "../vector/vector.js";
 import {
   ArraySource,
   CollectSink,
@@ -870,6 +870,119 @@ describe("review B7-p2c-1 #1: group top-k thresholds are charged", () => {
     await op.closed;
     expect(governor.usedBytes).toBe(0);
   }, 60_000);
+
+  it("refused #resolvePartDict rebuild never serves a stale map for an earlier dictionary", async () => {
+    const dictTypes: readonly PhysicalType[] = [TEXT, INT];
+    const { context: ctx, governor } = await context(dictTypes);
+    const encoder = new TextEncoder();
+    const dictFlat = (values: readonly string[]): FlatVector => {
+      const encoded = values.map((s) => encoder.encode(s));
+      const total = encoded.reduce((sum, b) => sum + b.length, 0);
+      const bytes = new Uint8Array(total);
+      const offsets = new Int32Array(values.length + 1);
+      let cursor = 0;
+      for (let i = 0; i < encoded.length; i++) {
+        const b = encoded[i] ?? new Uint8Array(0);
+        bytes.set(b, cursor);
+        cursor += b.length;
+        offsets[i + 1] = cursor;
+      }
+      return {
+        form: "flat",
+        type: TEXT,
+        length: values.length,
+        validity: null,
+        data: { layout: "varlen", bytes, offsets },
+      };
+    };
+    const dictA = dictFlat(["a", "b"]);
+    // dictB flips codes 0 ("b") and 1 ("a"), and puts a large string in the second BATCH_ROWS
+    // chunk (index 2048) so the first chunk overwrites map[0..1] in place before the second chunk's
+    // key-writer growth is refused by the grant.
+    const dictB = dictFlat([
+      "b",
+      "a",
+      ...Array.from({ length: 2046 }, (_, i) => `z${String(i)}`),
+      "q".repeat(2 << 20),
+    ]);
+    const idA = newDictionaryId();
+    const idB = newDictionaryId();
+    const makeBatch = (
+      dict: FlatVector,
+      dictId: ReturnType<typeof newDictionaryId>,
+      codes: readonly number[],
+      vals: readonly number[],
+    ): Batch => ({
+      length: codes.length,
+      selection: null,
+      columns: [
+        {
+          form: "dictionary",
+          type: TEXT,
+          length: codes.length,
+          validity: null,
+          codes: Int32Array.from(codes),
+          dictionary: dict,
+          dictionaryId: dictId,
+        },
+        {
+          form: "flat",
+          type: INT,
+          length: vals.length,
+          validity: null,
+          data: { layout: "i32", values: Int32Array.from(vals) },
+        },
+      ],
+    });
+    const grant = ctx.grant;
+    let refusedB = false;
+    const refusing = new Proxy(grant, {
+      get(target, property) {
+        if (property === "allocate")
+          return (bytes: number) => {
+            if (bytes >= 120_000 && new Error().stack?.includes("resolvePartDict") === true) {
+              refusedB = true;
+              return false;
+            }
+            return target.allocate(bytes);
+          };
+        const value: unknown = Reflect.get(target, property, target);
+        return typeof value === "function"
+          ? (value as (...a: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    });
+    const sink = new CollectSink();
+    const op = new GroupTopKOperator(
+      { types: dictTypes, partitionBy: [0], orderBy: [asc(1)], k: 1 },
+      { ...ctx, grant: refusing },
+      sink,
+    );
+    // Phase 1: trigger compaction (threshold for "a" = 5, "b" = 11), then cache dictA.
+    const batchLen = 2048;
+    const codes = new Array<number>(batchLen);
+    const vals = new Array<number>(batchLen);
+    for (let i = 0; i < batchLen; i++) {
+      codes[i] = i & 1;
+      vals[i] = (i & 1) === 0 ? 5 + i : 11 + i;
+    }
+    const batches: Batch[] = [];
+    for (let b = 0; b < 5; b++) batches.push(makeBatch(dictA, idA, codes, vals));
+    // Cache dictA after compaction (map = [0, 1]).
+    batches.push(makeBatch(dictA, idA, [0, 1], [100, 100]));
+    // Phase 2: dictB overwrites map[0] = 1, map[1] = 0 in chunk 0, then fails encode on chunk 1.
+    batches.push(makeBatch(dictB, idB, [0], [100]));
+    // Phase 3: dictA returns with qualifying row ("b", 7) which must beat 11 (not be checked
+    // against stale flipped map[1] -> group 0 threshold 5).
+    batches.push(makeBatch(dictA, idA, [1], [7]));
+    await drive(new ArraySource(batches), op);
+    expect(refusedB).toBe(true);
+    const byPart = new Map(sink.rows.map((r) => [String(r[0]), r[1]]));
+    expect(byPart.get("a")).toBe(5);
+    expect(byPart.get("b")).toBe(7);
+    await op.closed;
+    expect(governor.usedBytes).toBe(0);
+  });
 });
 
 describe("review B7-p2c-1 #2: the MSD stack is bounded and charged", () => {

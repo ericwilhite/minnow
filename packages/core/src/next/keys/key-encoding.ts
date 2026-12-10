@@ -248,8 +248,9 @@ export class KeyWriter {
 
   /** Inverts the bytes written since `start` (a DESC component). */
   invertFrom(start: number): void {
-    for (let index = start; index < this.length; index++)
-      this.bytes[index] = ~(this.bytes[index] ?? 0) & 0xff;
+    const bytes = this.bytes;
+    const end = this.length;
+    for (let index = start; index < end; index++) bytes[index] = ~(bytes[index] ?? 0) & 0xff;
   }
 
   #u32(value: number): void {
@@ -289,17 +290,52 @@ export class KeyWriter {
   }
 
   escaped(source: Uint8Array, start = 0, end = source.length): void {
+    const len = end - start;
+    if (len >= 24) {
+      const slice = source.subarray(start, end);
+      if (!slice.includes(0)) {
+        this.#ensure(len + 2);
+        const dst = this.bytes;
+        const out = this.length;
+        dst.set(slice, out);
+        dst[out + len] = 0x00;
+        dst[out + len + 1] = 0x01;
+        this.length = out + len + 2;
+        return;
+      }
+    } else if (this.length + len + 2 <= this.bytes.length) {
+      const dst = this.bytes;
+      let out = this.length;
+      let hitZero = false;
+      for (let index = start; index < end; index++) {
+        const byte = source[index] ?? 0;
+        if (byte === 0) {
+          hitZero = true;
+          break;
+        }
+        dst[out++] = byte;
+      }
+      if (!hitZero) {
+        dst[out++] = 0x00;
+        dst[out++] = 0x01;
+        this.length = out;
+        return;
+      }
+    }
     // Reserve exactly: each 0x00 expands to two bytes, plus the two-byte terminator.
     let zeros = 0;
     for (let index = start; index < end; index++) if (source[index] === 0) zeros += 1;
-    this.#ensure(end - start + zeros + 2);
+    this.#ensure(len + zeros + 2);
+    const dst = this.bytes;
+    let out = this.length;
     for (let index = start; index < end; index++) {
       const byte = source[index] ?? 0;
-      this.bytes[this.length++] = byte;
-      if (byte === 0) this.bytes[this.length++] = 0xff;
+      dst[out++] = byte;
+      if (byte === 0) dst[out++] = 0xff;
     }
-    this.bytes[this.length++] = 0x00;
-    this.bytes[this.length++] = 0x01;
+    dst[out++] = 0x00;
+    dst[out++] = 0x01;
+    this.length = out;
   }
 
   fixed(source: Uint8Array, start: number, length: number): void {

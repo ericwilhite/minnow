@@ -864,9 +864,10 @@ export class FirstKeyThreshold {
   filter(vector: Vector, ids: Uint16Array | null, count: number, out: Uint16Array): number {
     if (!this.ready) return count;
     const desc = this.key.direction === "desc";
+    const nullsFirst = this.key.nulls === "first";
     let n = 0;
     const plain = vector.form === "flat" ? vector : null;
-    if (plain !== null && plain.validity === null && !this.#null && !this.#integer) {
+    if (plain !== null && !this.#null && !this.#integer) {
       const data = plain.data;
       if (
         data.layout === "f64" ||
@@ -875,19 +876,39 @@ export class FirstKeyThreshold {
         data.layout === "bool"
       ) {
         const values = data.values;
+        const validity = plain.validity;
         const bound = this.#value;
         const nanBound = bound !== bound;
-        for (let i = 0; i < count; i++) {
-          const row = ids === null ? i : (ids[i] ?? 0);
-          const value = values[row] ?? 0;
-          if (
-            nanBound
-              ? !desc || value !== value
-              : desc
-                ? value >= bound || value !== value
-                : value <= bound
-          )
-            out[n++] = row;
+        if (validity === null) {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            const value = values[row] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[row] ?? 0;
+            if (
+              nanBound
+                ? !desc || value !== value
+                : desc
+                  ? value >= bound || value !== value
+                  : value <= bound
+            )
+              out[n++] = row;
+          }
         }
         return n;
       }
@@ -895,6 +916,81 @@ export class FirstKeyThreshold {
     for (let i = 0; i < count; i++) {
       const row = ids === null ? i : (ids[i] ?? 0);
       if (this.accepts(vector, row)) out[n++] = row;
+    }
+    return n;
+  }
+
+  /**
+   * Filters rows against per-group numeric first-key thresholds using pre-resolved group ids
+   * (`codeToGroup[code]`, `-1` for unseen partitions). Hoists vector layout outside the row loop.
+   */
+  static filterDictionaryGrouped(
+    gates: ReadonlyArray<FirstKeyThreshold | undefined>,
+    codeToGroup: Int32Array,
+    nullGroup: number,
+    partCodes: Int32Array,
+    partValidity: Uint32Array | null,
+    keyVector: Vector,
+    ids: Uint16Array | null,
+    count: number,
+    out: Uint16Array,
+  ): number {
+    let n = 0;
+    const plain = keyVector.form === "flat" ? keyVector : null;
+    const data = plain?.data;
+    if (
+      plain !== null &&
+      data !== undefined &&
+      (data.layout === "f64" ||
+        data.layout === "f32" ||
+        data.layout === "i32" ||
+        data.layout === "bool")
+    ) {
+      const values = data.values;
+      const validity = plain.validity;
+      for (let i = 0; i < count; i++) {
+        const row = ids === null ? i : (ids[i] ?? 0);
+        const validPart =
+          partValidity === null || (((partValidity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0;
+        const g = validPart ? (codeToGroup[partCodes[row] ?? 0] ?? -1) : nullGroup;
+        if (g < 0) {
+          out[n++] = row;
+          continue;
+        }
+        const gate = gates[g];
+        if (!gate?.ready) {
+          out[n++] = row;
+          continue;
+        }
+        if (gate.#integer) {
+          if (gate.accepts(keyVector, row)) out[n++] = row;
+          continue;
+        }
+        const isNull = validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0;
+        if (isNull || gate.#null) {
+          if (isNull === gate.#null || isNull === (gate.key.nulls === "first")) out[n++] = row;
+          continue;
+        }
+        const value = values[row] ?? 0;
+        const bound = gate.#value;
+        const desc = gate.key.direction === "desc";
+        if (
+          bound !== bound
+            ? !desc || value !== value
+            : desc
+              ? value >= bound || value !== value
+              : value <= bound
+        )
+          out[n++] = row;
+      }
+      return n;
+    }
+    for (let i = 0; i < count; i++) {
+      const row = ids === null ? i : (ids[i] ?? 0);
+      const validPart =
+        partValidity === null || (((partValidity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0;
+      const g = validPart ? (codeToGroup[partCodes[row] ?? 0] ?? -1) : nullGroup;
+      if (g < 0 || gates[g]?.accepts(keyVector, row) !== false) out[n++] = row;
     }
     return n;
   }

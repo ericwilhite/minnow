@@ -217,7 +217,8 @@ for (const { shape, returning } of cases)
         );
       publish();
       await h.path.quiesce();
-      const readText = "SELECT k FROM t WHERE v = 'y'";
+      // Non-pushable predicate so the scan must load the out-of-line value for the test hold.
+      const readText = "SELECT k FROM t WHERE v || '' = 'y'";
       const writeText = `INSERT INTO m VALUES (10)${ret}`;
 
       if (shape === "queued" || shape === "queuedHeld" || shape === "queuedCallerCancel") {
@@ -434,7 +435,8 @@ it.each(["control", "replacement", "queuedCancel"] as const)(
     // The writer's only connection, through a relay that keeps what it sent by text and every
     // owner answer by seq, drops the answers of `dropText`, and lets the test post to the owner.
     const writeText = "INSERT INTO m VALUES (10)";
-    const readText = "SELECT k FROM t WHERE v = 'y'";
+    // Non-pushable predicate so the scan must load the out-of-line value for the test hold.
+    const readText = "SELECT k FROM t WHERE v || '' = 'y'";
     const sent = new Map<string, Record<string, unknown>>();
     const answers = new Map<number, string[]>();
     const owner = new MessageChannel(),

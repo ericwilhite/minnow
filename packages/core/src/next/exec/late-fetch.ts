@@ -27,7 +27,7 @@ import type { CompileContext } from "./kernels/compile.js";
 import { isValidSlot, slotOf } from "./kernels/vectors.js";
 import { drive, type Operator, type PushResult, type Transfer } from "./pipeline.js";
 import { reclaimingReader } from "./reclaim-reader.js";
-import type { ChunkReads } from "./scan.js";
+import { chunkReads, directChunkReads, type ChunkReads } from "./scan.js";
 import type { SpaceReader } from "../access/space.js";
 import { ownedController, withLinkedSignal } from "../signals.js";
 import { SortOperator, sortMinimumBytes } from "./sort.js";
@@ -55,6 +55,9 @@ class Picks implements DeletionVector {
     total: number,
   ) {
     this.deletedCount = total - rows.length;
+  }
+  get pickedRows(): Uint16Array {
+    return this.rows;
   }
   isDeleted(position: number): boolean {
     return this.rows[lowerBound(this.rows, position)] !== position;
@@ -422,9 +425,12 @@ export class LateFetchOperator implements Operator {
       };
       const direct =
         context.orderedShortcut === true && order.every((ordinal, index) => ordinal === index);
-      const sort = direct
-        ? null
-        : new SortOperator(
+      let sort: SortOperator | null = null;
+      const ensureSort = (): SortOperator => {
+        if (sort === null) {
+          let chunkRows = 16;
+          while (chunkRows < count && chunkRows < 2048) chunkRows <<= 1;
+          sort = new SortOperator(
             {
               types: [...context.types, ORDINAL_TYPE],
               keys: [
@@ -442,10 +448,15 @@ export class LateFetchOperator implements Operator {
               spill: context.spill,
               queryId: context.queryId,
               signal: this.#abort.signal,
+              chunkRows,
             },
             output,
           );
-      this.#sort = sort;
+          this.#sort = sort;
+        }
+        return sort;
+      };
+      this.#sort = null;
       const pages =
         context.pages ??
         reclaimingReader(context.snapshot.pages, context.grant, this.#abort.signal);
@@ -466,12 +477,8 @@ export class LateFetchOperator implements Operator {
         emitLocator: false,
         pages: payloadPages,
         ...(context.directories === undefined ? {} : { directories: context.directories }),
-        reads: context.onePass
-          ? {
-              open: (pages, chunk, options) =>
-                context.reads.open(pages, chunk, { ...options, once: true }),
-            }
-          : context.reads,
+        reads: context.reads === directChunkReads ? chunkReads : context.reads,
+        ...(context.onePass ? { pageOnce: true } : {}),
         budget: context.grant,
         context: { ...context.compile, input: context.types },
         targetBytes: context.targetBytes,
@@ -486,6 +493,15 @@ export class LateFetchOperator implements Operator {
       let at = 0;
       const ordered: Operator = {
         push: (fetched, transfer) => {
+          const n = fetched.selection?.count ?? fetched.length;
+          if (n === 0) {
+            transfer?.release();
+            return "ready";
+          }
+          if (direct) {
+            at += n;
+            return output.push(fetched, transfer);
+          }
           const ordinal = this.#ordinal.vector;
           if (ordinal.data.layout !== "f64") throw new TypeError("ordinal layout");
           for (let c = 0; c < context.types.length; c++) {
@@ -493,13 +509,11 @@ export class LateFetchOperator implements Operator {
             if (!column) throw new TypeError("missing fetched column");
             this.#inputColumns[c] = column;
           }
-          const n = fetched.selection?.count ?? fetched.length;
           for (let k = 0; k < n; k++)
             ordinal.data.values[fetched.selection?.rows[k] ?? k] = order[at++] ?? -1;
           ordinal.length = fetched.length;
           this.#inputColumns[context.types.length] = ordinal;
-          if (sort === null) return output.push(fetched, transfer);
-          return sort.push(
+          return ensureSort().push(
             { length: fetched.length, columns: this.#inputColumns, selection: fetched.selection },
             transfer,
           );

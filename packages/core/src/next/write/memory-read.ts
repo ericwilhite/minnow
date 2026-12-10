@@ -64,6 +64,7 @@ import { layoutOf } from "../types.js";
 import {
   acceptsMemoryRow,
   copyMemoryRow,
+  copyMemoryRun,
   memoryNeed,
   memoryOutputBytes,
   memoryOutputLayout,
@@ -998,27 +999,45 @@ export class MemoryReads {
         seen.add(id);
         yield* pause(check);
       }
-      const widths = new Float64Array(rows);
-      // Per varlen column, the one row's bytes when the request is for one row.
-      const single = new Map<number, number>();
+      const colCount = request.columns.length;
+      const colTypes: PhysicalType[] = [];
+      const colIsVarlen = new Uint8Array(colCount);
+      const colVarlenBytes = new Float64Array(colCount);
+      let allFastVarlen = true;
+      let totalFastVarlen = 0;
       let gzip = 0,
         rowBytes = 0,
         offsetBytes = 0;
-      for (const id of request.columns) {
+      for (let c = 0; c < colCount; c++) {
         yield* pause(check);
+        const id = request.columns[c];
+        if (id === undefined) throw new RangeError("Missing memory column");
         const type = this.source.column(id)?.type;
         if (type === undefined) throw new RangeError("Missing memory column");
-        const extraOffset = layoutOf(type) === "varlen" ? 4 : 0;
+        colTypes.push(type);
+        const isVarlen = layoutOf(type) === "varlen";
+        colIsVarlen[c] = isVarlen ? 1 : 0;
+        const extraOffset = isVarlen ? 4 : 0;
         rowBytes += memoryOutputBytes(memoryOutputLayout(type), 1, 0) - 4 - extraOffset;
         offsetBytes += extraOffset;
-        if (layoutOf(type) === "varlen")
-          gzip = Math.max(
-            gzip,
-            yield* this.#lengths(id, request, rows, context, check, (row, bytes) => {
-              widths[row] = (widths[row] ?? 0) + bytes;
-              if (rows === 1) single.set(id, bytes);
-            }),
-          );
+        if (isVarlen) {
+          const missing = this.source.missing?.(id);
+          if (missing) {
+            const bytes = memoryValueBytes(missing, 0) * rows;
+            colVarlenBytes[c] = bytes;
+            totalFastVarlen += bytes;
+          } else {
+            const vector = this.source.resident(id, request.chunk);
+            if (vector !== null && vector.validity === null && vector.data.layout === "varlen") {
+              const sOff = vector.data.offsets;
+              const bytes = (sOff[request.startRow + rows] ?? 0) - (sOff[request.startRow] ?? 0);
+              colVarlenBytes[c] = bytes;
+              totalFastVarlen += bytes;
+            } else {
+              allFastVarlen = false;
+            }
+          }
+        }
         // Fixed columns still need their format envelope, including recovered gzip pages.
         else if (!this.source.missing?.(id) && this.source.resident(id, request.chunk) === null)
           gzip = Math.max(
@@ -1045,32 +1064,65 @@ export class MemoryReads {
           );
       }
       let count = 0,
-        payload = 0,
-        outputBytes = 0;
-      for (let n = 1; n <= rows; n++) {
-        payload += widths[n - 1] ?? 0;
-        const bytes =
-          payload + n * rowBytes + offsetBytes + request.columns.length * Math.ceil(n / 32) * 4;
-        if (!Number.isSafeInteger(bytes))
-          throw new RangeError("Memory read size exceeds safe accounting units");
-        if (n > 1 && bytes > request.targetBytes) break;
-        count = n;
-        outputBytes = bytes;
-        if (bytes > request.targetBytes) break;
+        outputBytes = 0,
+        exactColumnTotals = false;
+      const fullFastBytes = allFastVarlen
+        ? totalFastVarlen + rows * rowBytes + offsetBytes + colCount * Math.ceil(rows / 32) * 4
+        : Infinity;
+      if (
+        allFastVarlen &&
+        Number.isSafeInteger(fullFastBytes) &&
+        (rows <= 1 || fullFastBytes <= request.targetBytes)
+      ) {
+        count = rows;
+        outputBytes = fullFastBytes;
+        exactColumnTotals = true;
+      } else {
+        const widths = new Float64Array(rows);
+        for (let c = 0; c < colCount; c++) {
+          if (colIsVarlen[c] === 0) continue;
+          yield* pause(check);
+          const id = request.columns[c];
+          if (id === undefined) throw new RangeError("Missing memory column");
+          let colSum = 0;
+          gzip = Math.max(
+            gzip,
+            yield* this.#lengths(id, request, rows, context, check, (row, bytes) => {
+              widths[row] = (widths[row] ?? 0) + bytes;
+              colSum += bytes;
+            }),
+          );
+          colVarlenBytes[c] = colSum;
+        }
+        let payload = 0;
+        for (let n = 1; n <= rows; n++) {
+          payload += widths[n - 1] ?? 0;
+          const bytes = payload + n * rowBytes + offsetBytes + colCount * Math.ceil(n / 32) * 4;
+          if (!Number.isSafeInteger(bytes))
+            throw new RangeError("Memory read size exceeds safe accounting units");
+          if (n > 1 && bytes > request.targetBytes) break;
+          count = n;
+          outputBytes = bytes;
+          if (bytes > request.targetBytes) break;
+        }
+        exactColumnTotals = count === rows;
       }
       const outputs: MemoryOutputNeed[] = [];
-      for (const id of request.columns) {
+      for (let c = 0; c < colCount; c++) {
         yield* pause(check);
-        const type = this.source.column(id)?.type;
-        if (type === undefined) throw new RangeError("Missing memory column");
+        const id = request.columns[c];
+        const type = colTypes[c];
+        if (id === undefined || type === undefined) throw new RangeError("Missing memory column");
         let bytes = 0;
-        // A one-row hint (a point read) already has its row's widths from the first pass.
-        const known = rows === 1 && count === 1 ? single.get(id) : undefined;
-        if (known !== undefined) bytes = known;
-        else if (layoutOf(type) === "varlen")
-          yield* this.#lengths(id, request, count, context, check, (_, n) => {
-            bytes += n;
-          });
+        if (colIsVarlen[c] === 1) {
+          if (exactColumnTotals) {
+            bytes = colVarlenBytes[c] ?? 0;
+          } else {
+            yield* this.#lengths(id, request, count, context, check, (_, n) => {
+              bytes += n;
+            });
+          }
+        }
         outputs.push(
           Object.freeze(
             memoryNeed(id, request.startRow, count, Object.freeze(memoryOutputLayout(type)), bytes),
@@ -1178,6 +1230,23 @@ export class MemoryReads {
         const runStart = written,
           end = Math.min(hint.rowCount, written + RESIDENT_RUN_ROWS),
           until = bytes + RESIDENT_RUN_BYTES;
+        if (missing === null) {
+          const copied = copyMemoryRun(
+            vector,
+            start + written,
+            out.flat,
+            out.codes,
+            written,
+            end - written,
+            bytes,
+            until,
+          );
+          if (copied >= 0) {
+            bytes = copied;
+            written = end;
+            continue;
+          }
+        }
         for (; written < end && bytes < until; written++) {
           const slot = missing === null ? start + written : 0;
           const size = memoryValueBytes(vector, slot);

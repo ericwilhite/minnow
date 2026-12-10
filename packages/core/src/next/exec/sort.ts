@@ -178,6 +178,8 @@ export interface SortContext {
   readonly columnarOwnership?: boolean;
   readonly columnarDictionaries?: boolean;
   readonly columnarCompression?: boolean;
+  /** Optional power-of-two ColumnStore chunk rows (e.g. small late-fetch ordinal restores). */
+  readonly chunkRows?: number;
   /** Deterministic private clock for lifecycle tests; production uses the shared task clock. */
   readonly clock?: TaskClock;
 }
@@ -450,6 +452,12 @@ class Sorter {
   #thresholdBytes = 0;
   /** The grant refused a threshold: the optimization is off (rows are kept, just not filtered). */
   #groupThresholdsOff = false;
+  #groupsVersion = 0;
+  #partDict: FlatVector | null = null;
+  #partDictVersion = -1;
+  #partDictMap: Int32Array | null = null;
+  #partDictNull = -1;
+  #partDictBytes = 0;
   #lastSurvivors = 0;
   /**
    * Top-N: bytes held for the next compaction's store, so a full grant can always compact
@@ -592,7 +600,11 @@ class Sorter {
   }
 
   #newStore(): ColumnStore {
-    return new ColumnStore(this.storeTypes, this.charge);
+    return new ColumnStore(
+      this.storeTypes,
+      this.charge,
+      this.context.chunkRows === undefined ? undefined : { chunkRows: this.context.chunkRows },
+    );
   }
 
   get keyColumn(): number {
@@ -616,46 +628,165 @@ class Sorter {
   /** Takes the active rows of a batch; a Promise while a run is being written. */
   add(batch: Batch): MaybePromise<void> {
     this.checkAborted();
-    const count = batch.selection === null ? batch.length : batch.selection.count;
+    let count = batch.selection === null ? batch.length : batch.selection.count;
     this.profile.rowsIn += count;
     if (count === 0) return;
-    const ids = batch.selection?.rows ?? null;
-    const first = partRows(batch.columns, ids, 0, count);
-    if (first >= count) return this.#addRows(batch.columns, ids, count);
-    return this.#addParts(batch.columns, ids ?? this.#identity, count, first);
-  }
-
-  #addRows(columns: readonly Vector[], ids: Uint16Array | null, count: number): MaybePromise<void> {
+    let ids = batch.selection?.rows ?? null;
+    let preFiltered = false;
     if (this.mode === "keys") {
       const gate = this.#firstThreshold;
       if (gate?.ready) {
-        const vector = columns[gate.key.column];
+        const vector = batch.columns[gate.key.column];
         if (vector !== undefined) {
           const n = gate.filter(vector, ids, count, this.groupKept);
           this.profile.rejected += count - n;
           if (n === 0) return;
-          if (n !== count) return this.#addKeyed(columns, this.groupKept.subarray(0, n), n);
+          if (n !== count) {
+            ids = this.groupKept.subarray(0, n);
+            count = n;
+          }
+          preFiltered = true;
+        }
+      } else if (
+        this.spec.partition === 1 &&
+        this.#groups !== null &&
+        this.partEncoder !== null &&
+        this.#groupFirstThresholds.length > 0
+      ) {
+        const partKey = this.#partKeys[0];
+        const firstOrder = this.spec.keys[1];
+        const partVector = partKey === undefined ? undefined : batch.columns[partKey.column];
+        const orderVector = firstOrder === undefined ? undefined : batch.columns[firstOrder.column];
+        if (
+          partKey !== undefined &&
+          partVector?.form === "dictionary" &&
+          orderVector !== undefined
+        ) {
+          const map = this.#resolvePartDict(partVector, partKey.column);
+          if (map !== null) {
+            const n = FirstKeyThreshold.filterDictionaryGrouped(
+              this.#groupFirstThresholds,
+              map,
+              this.#partDictNull,
+              partVector.codes,
+              partVector.validity,
+              orderVector,
+              ids,
+              count,
+              this.groupKept,
+            );
+            this.profile.rejected += count - n;
+            if (n === 0) return;
+            if (n !== count) {
+              ids = this.groupKept.subarray(0, n);
+              count = n;
+            }
+            preFiltered = true;
+          }
         }
       }
-      const groups = this.#groups,
-        part = this.partEncoder;
-      if (groups !== null && part !== null && this.#groupFirstThresholds.length > 0) {
-        const encoded = part.encode(columns, ids, 0, count);
-        const first = this.spec.keys[this.spec.partition];
-        const vector = first === undefined ? undefined : columns[first.column];
-        if (encoded.done === count && vector !== undefined) {
-          const bytes = part.keys.writer.bytes,
-            offsets = part.keys.offsets;
-          let kept = 0;
-          for (let i = 0; i < count; i++) {
-            const id = groups.find(bytes, offsets[i] ?? 0, offsets[i + 1] ?? 0);
-            const row = ids === null ? i : (ids[i] ?? 0);
-            if (id < 0 || this.#groupFirstThresholds[id]?.accepts(vector, row) !== false)
-              this.groupKept[kept++] = row;
+    }
+    const first = partRows(batch.columns, ids, 0, count);
+    if (first >= count) return this.#addRows(batch.columns, ids, count, preFiltered);
+    return this.#addParts(batch.columns, ids ?? this.#identity, count, first, preFiltered);
+  }
+
+  #resolvePartDict(
+    vector: Extract<Vector, { form: "dictionary" }>,
+    partColumn: number,
+  ): Int32Array | null {
+    const dict = vector.dictionary;
+    if (dict.length > 4096) return null;
+    if (this.#partDict === dict && this.#partDictVersion === this.#groupsVersion)
+      return this.#partDictMap;
+    this.#partDict = null;
+    this.#partDictVersion = -1;
+    this.#partDictNull = -1;
+    const groups = this.#groups;
+    const part = this.partEncoder;
+    if (groups === null || part === null) return null;
+    const need = dict.length * 4;
+    if (this.#partDictMap === null || this.#partDictMap.length < dict.length) {
+      if (this.#partDictBytes > 0) {
+        this.charge.free(this.#partDictBytes);
+        this.#partDictBytes = 0;
+        this.#partDictMap = null;
+      }
+      if (!this.charge.allocate(need)) return null;
+      this.#partDictBytes = need;
+      this.#partDictMap = new Int32Array(dict.length);
+    }
+    const map = this.#partDictMap;
+    const cols: Vector[] = new Array<Vector>(partColumn + 1);
+    cols[partColumn] = dict;
+    for (let at = 0; at < dict.length; at += BATCH_ROWS) {
+      const take = Math.min(BATCH_ROWS, dict.length - at);
+      const encoded = part.encode(cols, null, at, take);
+      if (encoded.done < take) return null;
+      const bytes = part.keys.writer.bytes;
+      const offsets = part.keys.offsets;
+      for (let i = 0; i < take; i++)
+        map[at + i] = groups.find(bytes, offsets[i] ?? 0, offsets[i + 1] ?? 0);
+    }
+    const nullFlat: FlatVector = {
+      form: "flat",
+      type: dict.type,
+      length: 1,
+      validity: new Uint32Array([0]),
+      data: allocateData(dict.type, 1),
+    };
+    cols[partColumn] = nullFlat;
+    const nullEncoded = part.encode(cols, null, 0, 1);
+    if (nullEncoded.done < 1) return null;
+    this.#partDictNull = groups.find(
+      part.keys.writer.bytes,
+      part.keys.offsets[0] ?? 0,
+      part.keys.offsets[1] ?? 0,
+    );
+    this.#partDict = dict;
+    this.#partDictVersion = this.#groupsVersion;
+    return map;
+  }
+
+  #addRows(
+    columns: readonly Vector[],
+    ids: Uint16Array | null,
+    count: number,
+    preFiltered = false,
+  ): MaybePromise<void> {
+    if (this.mode === "keys") {
+      if (!preFiltered) {
+        const gate = this.#firstThreshold;
+        if (gate?.ready) {
+          const vector = columns[gate.key.column];
+          if (vector !== undefined) {
+            const n = gate.filter(vector, ids, count, this.groupKept);
+            this.profile.rejected += count - n;
+            if (n === 0) return;
+            if (n !== count) return this.#addKeyed(columns, this.groupKept.subarray(0, n), n);
           }
-          this.profile.rejected += count - kept;
-          if (kept === 0) return;
-          if (kept < count) return this.#addKeyed(columns, this.groupKept.subarray(0, kept), kept);
+        }
+        const groups = this.#groups,
+          part = this.partEncoder;
+        if (groups !== null && part !== null && this.#groupFirstThresholds.length > 0) {
+          const encoded = part.encode(columns, ids, 0, count);
+          const first = this.spec.keys[this.spec.partition];
+          const vector = first === undefined ? undefined : columns[first.column];
+          if (encoded.done === count && vector !== undefined) {
+            const bytes = part.keys.writer.bytes,
+              offsets = part.keys.offsets;
+            let kept = 0;
+            for (let i = 0; i < count; i++) {
+              const id = groups.find(bytes, offsets[i] ?? 0, offsets[i + 1] ?? 0);
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if (id < 0 || this.#groupFirstThresholds[id]?.accepts(vector, row) !== false)
+                this.groupKept[kept++] = row;
+            }
+            this.profile.rejected += count - kept;
+            if (kept === 0) return;
+            if (kept < count)
+              return this.#addKeyed(columns, this.groupKept.subarray(0, kept), kept);
+          }
         }
       }
       return this.#addKeyed(columns, ids, count);
@@ -674,17 +805,22 @@ class Sorter {
     rows: Uint16Array,
     count: number,
     first: number,
+    preFiltered = false,
   ): Promise<void> {
+    const owned =
+      rows === this.groupKept || rows.buffer === this.groupKept.buffer
+        ? rows.slice(0, count)
+        : rows;
     let at = 0;
     let n = first;
     for (;;) {
-      const done = this.#addRows(columns, rows.slice(at, at + n), n);
+      const done = this.#addRows(columns, owned.slice(at, at + n), n, preFiltered);
       if (isPromise(done)) await done;
       at += n;
       if (at >= count) return;
       await yieldTask();
       this.checkAborted();
-      n = partRows(columns, rows, at, count - at);
+      n = partRows(columns, owned, at, count - at);
     }
   }
 
@@ -990,7 +1126,21 @@ class Sorter {
   #maybeCompact(): MaybePromise<void> {
     const keep = this.spec.keep;
     if (keep === null || this.mode !== "keys" || this.runs.length > 0) return;
-    const floor = this.spec.partition > 0 ? 65_536 : keep + 4096;
+    let floor: number;
+    if (this.spec.partition > 0) {
+      const firstOrder = this.spec.keys[this.spec.partition];
+      floor =
+        this.profile.compactions === 0 &&
+        firstOrder !== undefined &&
+        directWidth(this.spec.types, [firstOrder]) !== null
+          ? Math.max(2 * keep, 8192)
+          : 65_536;
+    } else {
+      floor =
+        this.#firstThreshold !== null
+          ? Math.min(keep + 4096, Math.max(2 * keep, 1024))
+          : keep + 4096;
+    }
     if (this.store.rows < Math.max(2 * keep, floor, 4 * this.#lastSurvivors)) return;
     const done = this.sliced(this.compactJob());
     if (isPromise(done)) return done.then(() => undefined);
@@ -1118,12 +1268,20 @@ class Sorter {
         this.#thresholdBytes -= old.length;
       }
     }
+    this.#groupsVersion++;
   }
 
   /** Frees every threshold copy and stops making them (no row is lost: none is filtered). */
   #dropGroupThresholds(): void {
     if (this.#thresholdBytes > 0) this.charge.free(this.#thresholdBytes);
     this.#thresholdBytes = 0;
+    if (this.#partDictBytes > 0) {
+      this.charge.free(this.#partDictBytes);
+      this.#partDictBytes = 0;
+    }
+    this.#partDictMap = null;
+    this.#partDict = null;
+    this.#partDictVersion = -1;
     this.#groupThresholds = [];
     this.#groupFirstThresholds = [];
     this.#groupThresholdsOff = true;
@@ -2215,6 +2373,14 @@ class Sorter {
     this.#groups?.close();
     if (this.#thresholdBytes > 0) this.charge.free(this.#thresholdBytes);
     this.#thresholdBytes = 0;
+    if (this.#partDictBytes > 0) {
+      this.charge.free(this.#partDictBytes);
+      this.#partDictBytes = 0;
+    }
+    this.#partDictMap = null;
+    this.#partDict = null;
+    this.#partDictVersion = -1;
+    this.#partDictNull = -1;
     this.#groupThresholds = [];
     this.#groupFirstThresholds = [];
     this.partEncoder?.close(this.pool);
@@ -2377,7 +2543,10 @@ class Emitter {
     readonly downstream: Operator,
     withRowNumber: boolean,
   ) {
-    this.out = new ColumnStore(sorter.spec.types, sorter.pool, { targetBytes: BATCH_TARGET_BYTES });
+    this.out = new ColumnStore(sorter.spec.types, sorter.pool, {
+      targetBytes: BATCH_TARGET_BYTES,
+      ...(sorter.context.chunkRows === undefined ? {} : { chunkRows: sorter.context.chunkRows }),
+    });
     this.rowNumbers = withRowNumber ? new Float64Array(BATCH_ROWS) : null;
     this.#rowNumber =
       this.rowNumbers === null

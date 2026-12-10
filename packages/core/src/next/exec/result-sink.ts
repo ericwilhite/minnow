@@ -221,7 +221,7 @@ export class ResultSink implements Operator {
     this.#transfer = transfer ?? null;
     this.#at = 0;
     try {
-      this.#dictionaryPlan = this.#dictionaries.plan(this.types, batch.columns);
+      this.#dictionaryPlan = this.#dictionaries.plan(this.types, batch.columns, count);
       return this.#drain();
     } catch (error) {
       this.abort(error);

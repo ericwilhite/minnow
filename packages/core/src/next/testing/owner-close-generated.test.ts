@@ -1020,7 +1020,8 @@ async function run(
       clients.push(protocol);
       connectedAt.set(w, importsNow());
       if (await within(record("connect", w, 0, protocol.connect(relay.port2)), DEADLINE_MS)) {
-        const readText = "SELECT k FROM t WHERE v = 'y'";
+        // Non-pushable predicate so the scan must load the out-of-line value for the test hold.
+        const readText = "SELECT k FROM t WHERE v || '' = 'y'";
         const writeText = `INSERT INTO m VALUES (${String(commits++)})`;
         const queued = h0.lost !== "ackAdvance";
         if (queued) dropping.add(readText);

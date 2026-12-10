@@ -29,6 +29,7 @@ import {
   type CompiledPredicate,
   type PredicateConstant,
 } from "../page/predicate.js";
+import { LARGE_VALUE_BYTES } from "../page/large-value.js";
 import type { FlatVector, Vector } from "../vector/vector.js";
 import type { MaybePromise } from "../access/key-index.js";
 import { compileExpr, selectTrue, type CompileContext } from "./kernels/compile.js";
@@ -133,26 +134,90 @@ const isColumn = (expr: ScalarExpr): expr is Extract<ScalarExpr, { op: "column" 
 const byteOrder = (collation: string | null): boolean =>
   collation === null || collation === "C" || collation === "default";
 
+function sameConstantKind(valueType: PhysicalType, columnType: PhysicalType): boolean {
+  if (valueType.kind === columnType.kind) return true;
+  return (
+    (valueType.kind === "float32" && columnType.kind === "float64") ||
+    (valueType.kind === "float64" && columnType.kind === "float32")
+  );
+}
+
+function boundVector(
+  expr: ScalarExpr,
+  columnType: PhysicalType,
+  params: readonly FlatVector[] | undefined,
+): FlatVector | null {
+  if (expr.op === "literal") return expr.value;
+  if (expr.op === "param" && params !== undefined) {
+    const value = params[expr.slot];
+    if (value === undefined || !sameConstantKind(value.type, columnType)) return null;
+    if (
+      (columnType.kind === "text" || columnType.kind === "bytes") &&
+      value.data.layout === "varlen" &&
+      (value.data.offsets[1] ?? 0) - (value.data.offsets[0] ?? 0) > LARGE_VALUE_BYTES
+    )
+      return null;
+    return value;
+  }
+  return null;
+}
+
+function paramTypePushable(paramType: PhysicalType, columnType: PhysicalType): boolean {
+  if (!sameConstantKind(paramType, columnType)) return false;
+  switch (columnType.kind) {
+    case "int32":
+    case "date":
+    case "int64":
+    case "time":
+    case "timestamp":
+    case "float32":
+    case "float64":
+    case "bool":
+    case "decimal":
+    case "text":
+    case "bytes":
+    case "uuid":
+      return true;
+    default:
+      return false;
+  }
+}
+
 /** The conjunct as a pushed predicate over scan column `types`, or null (it stays residual). */
-function pushable(expr: ScalarExpr, types: readonly PhysicalType[]): PushedPredicate | null {
+function pushable(
+  expr: ScalarExpr,
+  types: readonly PhysicalType[],
+  params: readonly FlatVector[] | undefined,
+): PushedPredicate | null {
   const renumber = (column: number, rest: (column0: ScalarExpr) => ScalarExpr): ScalarExpr =>
     rest({ op: "column", index: 0, type: at(types, column) });
   switch (expr.op) {
+    case "column": {
+      const type = types[expr.index];
+      if (type?.kind !== "bool") return null;
+      return {
+        column: expr.index,
+        predicate: { op: "=", value: true },
+        expr: renumber(expr.index, (c) => c),
+      };
+    }
     case "compare": {
       let column: Extract<ScalarExpr, { op: "column" }>;
-      let literal: Extract<ScalarExpr, { op: "literal" }>;
+      let rhsExpr: ScalarExpr;
       let op = expr.cmp;
-      if (isColumn(expr.left) && isLiteral(expr.right)) {
+      if (isColumn(expr.left)) {
         column = expr.left;
-        literal = expr.right;
-      } else if (isLiteral(expr.left) && isColumn(expr.right)) {
+        rhsExpr = expr.right;
+      } else if (isColumn(expr.right)) {
         column = expr.right;
-        literal = expr.left;
+        rhsExpr = expr.left;
         op = FLIP[op];
       } else return null;
       const type = types[column.index];
       if (type === undefined || (type.kind === "text" && !byteOrder(expr.collation))) return null;
-      const value = constantOf(literal.value, type);
+      const vec = boundVector(rhsExpr, type, params);
+      if (vec === null) return null;
+      const value = constantOf(vec, type);
       if (value === null) return null;
       return {
         column: column.index,
@@ -160,21 +225,23 @@ function pushable(expr: ScalarExpr, types: readonly PhysicalType[]): PushedPredi
         expr: renumber(column.index, (c) => ({
           ...expr,
           left: c,
-          right: literal,
+          right: rhsExpr,
           cmp: op,
         })),
       };
     }
     case "inList": {
-      if (expr.negated || !isColumn(expr.arg) || !expr.list.every(isLiteral)) return null;
+      if (expr.negated || !isColumn(expr.arg)) return null;
       const column = expr.arg;
       const type = types[column.index];
       if (type === undefined || (type.kind === "text" && !byteOrder(expr.collation))) return null;
       const values: PredicateConstant[] = [];
       for (const item of expr.list) {
+        const vec = boundVector(item, type, params);
+        if (vec === null) return null;
         // A NULL item never makes IN true (it only turns false into NULL, which WHERE drops).
-        if (!slotOf(item.value).valid) continue;
-        const value = constantOf(item.value, type);
+        if (!slotOf(vec).valid) continue;
+        const value = constantOf(vec, type);
         if (value === null) return null;
         values.push(value);
       }
@@ -237,38 +304,60 @@ function literalHasConstant(literal: FlatVector, type: PhysicalType): boolean {
 export function hasResidualFilter(
   filter: ScalarExpr | null,
   types: readonly PhysicalType[],
+  params?: readonly FlatVector[],
+  allowParams = false,
 ): boolean {
   if (filter === null) return false;
   switch (filter.op) {
     case "and":
-      for (const arg of filter.args) if (hasResidualFilter(arg, types)) return true;
+      for (const arg of filter.args)
+        if (hasResidualFilter(arg, types, params, allowParams)) return true;
       return false;
+    case "column":
+      return types[filter.index]?.kind !== "bool";
     case "compare": {
       let column: Extract<ScalarExpr, { op: "column" }>;
-      let literal: Extract<ScalarExpr, { op: "literal" }>;
-      if (isColumn(filter.left) && isLiteral(filter.right)) {
+      let rhsExpr: ScalarExpr;
+      if (isColumn(filter.left)) {
         column = filter.left;
-        literal = filter.right;
-      } else if (isLiteral(filter.left) && isColumn(filter.right)) {
+        rhsExpr = filter.right;
+      } else if (isColumn(filter.right)) {
         column = filter.right;
-        literal = filter.left;
+        rhsExpr = filter.left;
       } else return true;
       const type = types[column.index];
-      return (
-        type === undefined ||
-        (type.kind === "text" && !byteOrder(filter.collation)) ||
-        !literalHasConstant(literal.value, type)
-      );
+      if (type === undefined || (type.kind === "text" && !byteOrder(filter.collation))) return true;
+      if (isLiteral(rhsExpr)) return !literalHasConstant(rhsExpr.value, type);
+      if (rhsExpr.op === "param") {
+        if (params !== undefined) {
+          const vec = boundVector(rhsExpr, type, params);
+          return vec === null || !literalHasConstant(vec, type);
+        }
+        return !(allowParams && paramTypePushable(rhsExpr.type, type));
+      }
+      return true;
     }
     case "inList": {
       if (filter.negated || !isColumn(filter.arg)) return true;
       const type = types[filter.arg.index];
       if (type === undefined || (type.kind === "text" && !byteOrder(filter.collation))) return true;
       for (const item of filter.list) {
-        if (!isLiteral(item)) return true;
-        // NULL members are dropped by the existing positive IN pushdown too.
-        if (item.value.validity !== null && ((item.value.validity[0] ?? 0) & 1) === 0) continue;
-        if (!literalHasConstant(item.value, type)) return true;
+        if (isLiteral(item)) {
+          // NULL members are dropped by the existing positive IN pushdown too.
+          if (item.value.validity !== null && ((item.value.validity[0] ?? 0) & 1) === 0) continue;
+          if (!literalHasConstant(item.value, type)) return true;
+        } else if (item.op === "param") {
+          if (params !== undefined) {
+            const vec = boundVector(item, type, params);
+            if (vec === null) return true;
+            if (vec.validity !== null && ((vec.validity[0] ?? 0) & 1) === 0) continue;
+            if (!literalHasConstant(vec, type)) return true;
+          } else if (!(allowParams && paramTypePushable(item.type, type))) {
+            return true;
+          }
+        } else {
+          return true;
+        }
       }
       return false;
     }
@@ -283,13 +372,14 @@ export function hasResidualFilter(
 export function splitFilter(
   filter: ScalarExpr | null,
   types: readonly PhysicalType[],
+  params?: readonly FlatVector[],
 ): SplitFilter {
   if (filter === null) return { pushed: [], residual: null };
   const all = filter.op === "and" ? flatten(filter) : [filter];
   const pushed: PushedPredicate[] = [];
   const rest: ScalarExpr[] = [];
   for (const conjunct of all) {
-    const p = pushable(conjunct, types);
+    const p = pushable(conjunct, types, params);
     if (p === null) rest.push(conjunct);
     else pushed.push(p);
   }
@@ -312,6 +402,8 @@ function flatten(expr: ScalarExpr): ScalarExpr[] {
 export interface PushedColumn {
   /** Evaluated on encoded pages (B2), or on decoded values (the fallback). */
   readonly encoded: boolean;
+  /** True when evaluating this predicate over an out-of-line varlen row needs `loadValues`. */
+  readonly needsLargeValues?: boolean;
   /** Whether the chunk's statistics allow a qualifying row (false prunes the group). */
   mayMatch(rowCount: number, statistics: ColumnStatistics): boolean;
   /** Loads what `select(from, to)` needs (pages it cannot rule out). */
@@ -362,15 +454,49 @@ export function pushedColumn(
   return new DecodedColumn(pages, fallback, work);
 }
 
+/** Whether `varlenPage` may need out-of-line values loaded to evaluate `compiled`. */
+function needsLargeValues(compiled: CompiledPredicate): boolean {
+  if (compiled.domain !== "bytes" || compiled.nulls !== null || compiled.empty || compiled.all)
+    return false;
+  const equality = compiled.bytes.every(
+    ({ low, high }) =>
+      low !== null &&
+      high !== null &&
+      low.inclusive &&
+      high.inclusive &&
+      low.value === high.value &&
+      low.value.length <= LARGE_VALUE_BYTES,
+  );
+  if (equality) return false;
+  const b0 = compiled.bytes[0];
+  const b1 = compiled.bytes[1];
+  const notEqual =
+    compiled.bytes.length === 2 &&
+    b0 !== undefined &&
+    b1 !== undefined &&
+    b0.low === null &&
+    b0.high !== null &&
+    !b0.high.inclusive &&
+    b1.low !== null &&
+    !b1.low.inclusive &&
+    b1.high === null &&
+    b0.high.value === b1.low.value &&
+    b0.high.value.length <= LARGE_VALUE_BYTES;
+  return !notEqual;
+}
+
 /** B2's pushdown on encoded pages. */
 class EncodedColumn implements PushedColumn {
   readonly encoded = true;
+  readonly needsLargeValues: boolean;
   #prunedThrough = 0;
   constructor(
     readonly pages: ChunkPages,
     readonly compiled: CompiledPredicate,
     readonly work?: PageWork,
-  ) {}
+  ) {
+    this.needsLargeValues = needsLargeValues(compiled);
+  }
   mayMatch(rowCount: number, statistics: ColumnStatistics): boolean {
     return chunkMayMatch(this.compiled, rowCount, statistics);
   }
@@ -384,10 +510,26 @@ class EncodedColumn implements PushedColumn {
       this.work.pagesPruned += Math.max(0, end - Math.max(first, this.#prunedThrough) - kept);
     }
     this.#prunedThrough = Math.max(this.#prunedThrough, end);
-    return loadProfiled(this.pages, matching, this.work);
+    const loaded = loadProfiled(this.pages, matching, this.work);
+    if (!this.needsLargeValues || matching.length === 0) return loaded;
+    return andThen(loaded, () => {
+      if (this.pages.pageEntry === undefined)
+        return matching.length === end - first ? this.pages.loadValues(from, to) : undefined;
+      let chain: MaybePromise<void> = undefined;
+      for (const page of matching) {
+        const entry = this.pages.pageEntry(page);
+        if (entry.largeRegion === undefined) continue;
+        const lo = Math.max(from, entry.firstRow);
+        const hi = Math.min(to, entry.firstRow + entry.rowCount);
+        if (lo < hi) chain = andThen(chain, () => this.pages.loadValues(lo, hi));
+      }
+      return chain;
+    });
   }
   prepareRows(rows: Uint16Array, count: number): MaybePromise<void> {
-    return loadProfiled(this.pages, this.pages.pagesForRows(rows, 0, count), this.work);
+    const loaded = loadProfiled(this.pages, this.pages.pagesForRows(rows, 0, count), this.work);
+    if (!this.needsLargeValues) return loaded;
+    return andThen(loaded, () => this.pages.loadValuesOf(rows, 0, count));
   }
   select(from: number, to: number, out: Uint16Array): number {
     return this.pages.select(this.compiled, from, to, out, 0);

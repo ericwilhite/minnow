@@ -605,7 +605,21 @@ function varlenPage(
     ({ low, high }) =>
       low !== null && high !== null && low.inclusive && high.inclusive && low.value === high.value,
   );
-  const largeMatches = equality ? false : null;
+  const b0 = compiled.bytes[0];
+  const b1 = compiled.bytes[1];
+  const notEqual =
+    !equality &&
+    compiled.bytes.length === 2 &&
+    b0 !== undefined &&
+    b1 !== undefined &&
+    b0.low === null &&
+    b0.high !== null &&
+    !b0.high.inclusive &&
+    b1.low !== null &&
+    !b1.low.inclusive &&
+    b1.high === null &&
+    b0.high.value === b1.low.value;
+  const largeMatches = equality ? false : notEqual ? true : null;
   let longest = 0;
   for (const { low, high } of compiled.bytes)
     longest = Math.max(longest, low?.value.length ?? 0, high?.value.length ?? 0);

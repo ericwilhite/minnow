@@ -1176,13 +1176,16 @@ export class JoinTable {
     const level = this.#level;
     const hashes = scratch.hashes;
     const starts = this.#slotScratch;
-    for (let k = 0; k < count; k++)
-      starts[k] = ((levelHash(hashes[k] ?? 0, level) << 4) >>> shift) & mask;
-    if (this.#touch) {
-      // Touch every first slot before comparing: the misses overlap instead of serialising.
-      let sink = 0;
-      for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
-      if (sink === 0x7fff_ffff) heads[0] = 0;
+    const precomputed = this.#touch || level !== 0;
+    if (precomputed) {
+      for (let k = 0; k < count; k++)
+        starts[k] = ((levelHash(hashes[k] ?? 0, level) << 4) >>> shift) & mask;
+      if (this.#touch) {
+        // Touch every first slot before comparing: the misses overlap instead of serialising.
+        let sink = 0;
+        for (let k = 0; k < count; k++) sink ^= slots[(starts[k] ?? 0) * stride] ?? 0;
+        if (sink === 0x7fff_ffff) heads[0] = 0;
+      }
     }
     if (this.kind === "words") {
       const width = this.#layout.width;
@@ -1191,9 +1194,9 @@ export class JoinTable {
           let head = 0;
           if (((nulls[k] ?? 0) & strict) === 0) {
             const key = words[k] ?? 0;
-            let s = starts[k] ?? 0;
+            let s = precomputed ? (starts[k] ?? 0) : (((hashes[k] ?? 0) << 4) >>> shift) & mask;
             for (;;) {
-              const slot = s * 2;
+              const slot = s << 1;
               const h = slots[slot] ?? 0;
               if (h === 0) break;
               if (slots[slot + 1] === key) {
@@ -1214,7 +1217,7 @@ export class JoinTable {
           if (((nulls[k] ?? 0) & strict) === 0) {
             const lo = words[k * 2] ?? 0;
             const hi = words[k * 2 + 1] ?? 0;
-            let s = starts[k] ?? 0;
+            let s = precomputed ? (starts[k] ?? 0) : (((hashes[k] ?? 0) << 4) >>> shift) & mask;
             for (;;) {
               const slot = s * 3;
               const h = slots[slot] ?? 0;
@@ -1235,7 +1238,7 @@ export class JoinTable {
         let head = 0;
         if (((nulls[k] ?? 0) & strict) === 0) {
           const at = k * width;
-          let s = starts[k] ?? 0;
+          let s = precomputed ? (starts[k] ?? 0) : (((hashes[k] ?? 0) << 4) >>> shift) & mask;
           for (;;) {
             const slot = s * stride;
             const h = slots[slot] ?? 0;
@@ -1258,6 +1261,10 @@ export class JoinTable {
     const raw = this.#layout.family === "raw";
     const probeRaw = scratch.rawData;
     const encoded = scratch.encoded;
+    const probeBytes = raw
+      ? (probeRaw?.bytes ?? JoinTable.#empty)
+      : (encoded?.writer.bytes ?? JoinTable.#empty);
+    const probeOffsets = raw ? probeRaw?.offsets : encoded?.offsets;
     // Dictionary probe keys: one lookup per distinct entry, then its head for every row.
     const seen = raw && scratch.rawShared ? new Map<number, number>() : null;
     for (let k = 0; k < count; k++) {
@@ -1270,21 +1277,11 @@ export class JoinTable {
       }
       if (((nulls[k] ?? 0) & strict) === 0) {
         const hash = hashes[k] ?? 0;
-        let probeBytes: Uint8Array;
-        let start: number;
-        let end: number;
-        if (raw) {
-          const slot = scratch.slots[k] ?? 0;
-          probeBytes = probeRaw?.bytes ?? new Uint8Array(0);
-          start = probeRaw?.offsets[slot] ?? 0;
-          end = probeRaw?.offsets[slot + 1] ?? 0;
-        } else {
-          probeBytes = encoded?.writer.bytes ?? new Uint8Array(0);
-          start = encoded?.offsets[k] ?? 0;
-          end = encoded?.offsets[k + 1] ?? 0;
-        }
+        const idx = raw ? (scratch.slots[k] ?? 0) : k;
+        const start = probeOffsets?.[idx] ?? 0;
+        const end = probeOffsets?.[idx + 1] ?? 0;
         const hash2 = scratch.hashes2[k] ?? 0;
-        let s = starts[k] ?? 0;
+        let s = precomputed ? (starts[k] ?? 0) : ((hash << 4) >>> shift) & mask;
         if (this.#shortOnly) {
           const pLen = end - start;
           for (;;) {

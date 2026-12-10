@@ -735,7 +735,7 @@ function pageSource(rel: Rel, ftsEnabled: boolean): boolean {
     rel.op === "scan" &&
     !rel.emitLocator &&
     !ftsEnabled &&
-    !hasResidualFilter(rel.filter, types(rel))
+    !hasResidualFilter(rel.filter, types(rel), undefined, true)
   );
 }
 function pageReduction(rel: Extract<Rel, { op: "aggregate" }>, ftsEnabled: boolean): boolean {
@@ -1517,7 +1517,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           fixed(sort, sortMinimum, rel.id);
           optionalIndexSorts.set(sort.id, needsSort);
         }
-        return (runtime, downstream, stops) =>
+        return (runtime, downstream, stops, rowsNeeded) =>
           stops.some((stop) => stop())
             ? downstream.finish()
             : runIndexAccess(
@@ -1532,6 +1532,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 needsSort(runtime) ? sort : null,
                 sortMinimum,
                 () => stops.some((stop) => stop()),
+                stops.length > 0,
+                rowsNeeded,
               );
       }
       case "recursive": {
@@ -1765,8 +1767,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                         ...(runtime.request.outputBuffers
                           ? { outputBuffers: runtime.request.outputBuffers }
                           : {}),
-                        outputDictionary: (dictionary) =>
-                          owner?.admitDictionary(dictionary) ?? false,
+                        outputDictionary: (dictionary) => {
+                          const demand = scanDemand?.();
+                          if (
+                            demand !== undefined &&
+                            (demand <= 1 || demand * 2 < dictionary.length)
+                          )
+                            return false;
+                          return owner?.admitDictionary(dictionary) ?? false;
+                        },
                         borrowOutputOnRefusal: true,
                       }),
                   ...(scanDemand === undefined ? {} : { rowsNeeded: scanDemand }),

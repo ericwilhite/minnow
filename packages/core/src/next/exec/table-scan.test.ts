@@ -2020,4 +2020,39 @@ describe("review B4-p2c-3: loans under the real governor", () => {
     },
     300_000,
   );
+
+  it("pushed ordering and inequality predicates over out-of-line varlen rows load and release values", async () => {
+    const space = new MemoryExtentSpace();
+    const base = rowsOf(mulberry32(7), 4, false);
+    const largeA = "a".repeat(70_000);
+    const largeZ = "z".repeat(70_000);
+    const rows: Row[] = [
+      { ...at(base, 0), i: 1, t: largeA },
+      { ...at(base, 1), i: 2, t: "m" },
+      { ...at(base, 2), i: 3, t: largeZ },
+      { ...at(base, 3), i: 4, t: "b" },
+    ];
+    const table: TableSnapshot = {
+      tableId: 9,
+      schemaVersion: 1,
+      columns: DEFS,
+      liveRowCount: rows.length,
+      segments: [await groupSegment(0, rows, new Set(), false, space)],
+    };
+    const cases: Array<[ScalarExpr, number[]]> = [
+      [cmp(">", C(3), lit(texts(["c"]))), [2, 3]],
+      [cmp("<>", C(3), lit(texts(["m"]))), [1, 3, 4]],
+      [cmp(">", C(3), lit(texts(["{"]))), []],
+    ];
+    for (const [filter, expectedIds] of cases) {
+      const { governor, grant, loans } = await grantOf();
+      const scan = scanOf(table, space, filter, { budget: grant, loans });
+      const ours = await collect(scan);
+      scan.close();
+      expect(ours.map((r) => r[0])).toEqual(expectedIds);
+      expect([grant.allocated, grant.loaned]).toEqual([0, 0]);
+      grant.close();
+      expect(governor.usedBytes).toBe(0);
+    }
+  });
 });
