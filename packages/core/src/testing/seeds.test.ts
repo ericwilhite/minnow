@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import regressions from "../../regression-seeds.json" with { type: "json" };
-import { seedsFor } from "./seeds.js";
+import { committedSeeds, seedsFor } from "./seeds.js";
 
 const regressionSeeds = regressions as { suites: Record<string, readonly number[]> };
 
@@ -76,6 +76,8 @@ describe("regression seeds", () => {
   it("replays exactly the MINNOW_SEED override and refuses a non-numeric one", () => {
     vi.stubEnv("MINNOW_SEED", "123456");
     expect(seedsFor("auto-compaction-soak", [0x7a5c])).toEqual([123456]);
+    // A campaign that splits its seeds across files still sees the order it would run them in.
+    expect(committedSeeds("never-recorded", [2, 1, 2])).toEqual([2, 1]);
     vi.stubEnv("MINNOW_SEED", "");
     expect(seedsFor("never-recorded", [7])).toEqual([7]);
     vi.stubEnv("MINNOW_SEED", "soon");
