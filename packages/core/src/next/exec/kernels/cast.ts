@@ -480,6 +480,14 @@ class ToDecimal extends CastNode {
     }
     return target !== null && target < 0 ? c * 10n ** BigInt(-target) : c;
   }
+  override evaluate(batch: Batch, rows: Selection | null): Vector {
+    // Before the base class can answer a NULL constant without calling `cast`.
+    if (this.#wideDirty) {
+      this.#wide?.fill(0n);
+      this.#wideDirty = false;
+    }
+    return super.evaluate(batch, rows);
+  }
   cast(value: Vector, rows: Uint16Array, count: number, length: number): Vector {
     const from = this.input.type.kind;
     const target = this.#scale;
@@ -488,10 +496,6 @@ class ToDecimal extends CastNode {
     const safe = (this.#safe ??= new Float64Array(capacity));
     let specials = this.#specials;
     if (specials !== null) for (let k = 0; k < count; k++) specials[rows[k] ?? 0] = 0;
-    if (this.#wideDirty) {
-      this.#wide?.fill(0n);
-      this.#wideDirty = false;
-    }
     // Written only once a row of this batch is past the safe tier.
     let wide: bigint[] | null = null;
     let anySpecial = false;

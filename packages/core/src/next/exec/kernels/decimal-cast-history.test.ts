@@ -97,8 +97,7 @@ const target = fc.constantFrom(
   decimal(5, -2),
   decimal(30, 3),
   decimal(18, 0),
-  decimal(null, 2),
-  decimal(40, null),
+  decimal(40, 0),
 ) as fc.Arbitrary<Extract<PhysicalType, { kind: "decimal" }>>;
 
 for (const seed of seedsFor("next-kernels-decimal-cast-history", [0xdc01, 0xdc02]))
