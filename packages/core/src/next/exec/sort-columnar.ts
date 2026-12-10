@@ -164,6 +164,9 @@ export class ColumnarSortOperator implements Operator {
             rankedKeys: this.#compressionStats.rankedKeys,
             orderedSuffixKeys: this.#compressionStats.orderedSuffixKeys,
             rankRefusals: this.#compressionStats.rankRefusals,
+            ...(this.#compressionStats.directDigits === undefined
+              ? {}
+              : { directDigits: this.#compressionStats.directDigits }),
           }),
       radixPasses: this.#radixProfile.passes,
     };
@@ -523,13 +526,14 @@ export class ColumnarSortOperator implements Operator {
     if (n >= SMALL_SORT) {
       if (this.context.columnarCompression !== false) {
         this.#compression = new SortKeyCompression(this.#charge);
-        const packed = yield* this.#compression.pack(this.#words, groups, n, this.#slice);
-        if (packed === null) {
+        const selected = yield* this.#compression.pack(this.#words, groups, n, this.#slice);
+        if (selected !== null) {
+          this.#words = selected;
+          this.#compressionStats = { ...this.#compression.stats };
+        }
+        if (selected === null || this.#compression.stats.directDigits !== undefined) {
           this.#compression.close();
           this.#compression = null;
-        } else {
-          this.#words = packed;
-          this.#compressionStats = { ...this.#compression.stats };
         }
       }
       // Both histograms remain inside the prepaid minimum, allocated only after its charge.

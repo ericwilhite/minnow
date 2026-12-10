@@ -4,6 +4,10 @@ import { mergeSortJob } from "./sort-keys.js";
 import type { Slice, SlicedJob } from "./slices.js";
 const LIMIT = 32768,
   SLOTS = 65536;
+// For a short direct radix over one remaining key, don't finish building a large rank
+// table. This is a bound on distinct tuples proved by the existing table, not an NDV estimate.
+const DIRECT_RANK_LIMIT = 8192;
+const DIRECT_MAX_DIGITS = 4;
 interface Field {
   readonly values: Uint32Array;
   readonly shift: number;
@@ -17,6 +21,7 @@ export interface CompressionStats {
   rankedKeys: number;
   words: number;
   rankRefusals: number;
+  directDigits?: number;
 }
 export class SortKeyCompression {
   readonly stats: CompressionStats = {
@@ -60,9 +65,15 @@ export class SortKeyCompression {
     }
     return true;
   }
-  *#rank(words: readonly Uint32Array[], n: number, slice: Slice): SlicedJob<Uint32Array | null> {
+  *#rank(
+    words: readonly Uint32Array[],
+    n: number,
+    slice: Slice,
+    directDigits: number,
+  ): SlicedJob<Uint32Array | null> {
     const count = this.#arrays.length,
       charged = this.#charged;
+    const limit = directDigits === 0 ? LIMIT : DIRECT_RANK_LIMIT;
     let keep = false;
     try {
       const slots = this.#array(SLOTS),
@@ -89,7 +100,10 @@ export class SortKeyCompression {
         for (;;) {
           const found = slots[slot] ?? 0;
           if (found === 0) {
-            if (size === LIMIT) return null;
+            if (size === limit) {
+              if (directDigits !== 0) this.stats.directDigits = directDigits;
+              return null;
+            }
             code = size++;
             representatives[code] = row;
             slots[slot] = code + 1;
@@ -212,8 +226,17 @@ export class SortKeyCompression {
       }
       originalDigits += original.reduce((sum, field) => sum + field.digits, 0);
       const width = original.reduce((sum, field) => sum + field.bits, 0);
+      const directDigits =
+        active === 1 && this.stats.orderedSuffixKeys > 0 && originalDigits <= DIRECT_MAX_DIGITS
+          ? originalDigits
+          : 0;
       const ranked =
-        width > 16 ? yield* this.#rank(words.slice(from, from + length), n, slice) : null;
+        width > 16
+          ? yield* this.#rank(words.slice(from, from + length), n, slice, directDigits)
+          : null;
+      // Stable radix preserves input order among prefix peers, which already puts the proved
+      // suffix in order. Use the existing key words; don't pack or move any rows.
+      if (this.stats.directDigits !== undefined) return words.slice(0, total);
       if (ranked) {
         const field = yield* this.#field(ranked, n, slice);
         if (field) fields.push(field);

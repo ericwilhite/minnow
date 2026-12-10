@@ -1,6 +1,6 @@
 /** Packing and dictionary ranks must preserve the complete normalized lexicographic order. */
 import { PGlite } from "@electric-sql/pglite";
-import { beforeAll, afterAll, expect, it } from "vitest";
+import { beforeAll, afterAll, expect, it, vi } from "vitest";
 import { createReach, SORT_COMPRESSION_REACH } from "../../testing/reach.js";
 import { seedsFor, mulberry32 } from "../../testing/seeds.js";
 import { Governor } from "../memory/governor.js";
@@ -188,6 +188,143 @@ for (const seed of seedsFor("next-sort-compress", [0x1827, 0x91b3, 0x1826]))
           reach.reach(state);
       }, 120000);
     }
+
+for (const seed of seedsFor("next-sort-compress-selection", [0xa6e1, 0x06b5]))
+  it(`selects from exact rank and digit bounds without changing PG order (${String(seed)})`, async () => {
+    const random = mulberry32(seed),
+      shift = Math.floor(random() * 32768),
+      n = 65536,
+      types = [INT, DBL, INT];
+    for (const [distinct, fifthDigit, state] of [
+      [8192, false, "rank cap stays packed"],
+      [8193, false, "first excess tuple goes direct"],
+      [8193, true, "fifth digit stays packed"],
+    ] as const) {
+      const direct = distinct === 8193 && !fifthDigit;
+      for (const [direction, nulls] of [
+        ["asc", "first"],
+        ["asc", "last"],
+        ["desc", "last"],
+      ] as const) {
+        // DESC NULL payload words are zero, which adds a varying digit in this fixture.
+        // Keep it nullable in both ASC histories; the DESC history exercises direct order.
+        const nullable = direction === "asc";
+        if (fifthDigit && !nullable) continue;
+        const rows: Row[] = Array.from({ length: n }, (_, id) => {
+          const suffix = id >>> 1,
+            k = ((suffix * 7919 + shift) % 32768) % distinct;
+          // Each tuple occurs twice. Give signed-zero peers the input order a signed-zero
+          // tiebreak would reverse. Normal floats share the high word and vary both low-word
+          // digits. Zero, NaN and infinity vary the high digit; negative infinity adds a digit.
+          const key =
+            k === 0
+              ? nullable
+                ? null
+                : 1
+              : k === 1
+                ? NaN
+                : k === 2
+                  ? (id & 1) === Number(direction === "asc")
+                    ? -0
+                    : 0
+                  : k === 3
+                    ? fifthDigit
+                      ? -Infinity
+                      : Infinity
+                    : 1 + k * 65537 * Number.EPSILON;
+          return [id, key, suffix];
+        });
+        const domain = `(((i/2*7919+${String(shift)})%32768)%${String(distinct)})`;
+        const oracle = `CASE ${domain} WHEN 0 THEN ${nullable ? "NULL" : "1::float8"} WHEN 1 THEN 'NaN'::float8 WHEN 2 THEN 0::float8 WHEN 3 THEN '${fifthDigit ? "-Infinity" : "Infinity"}'::float8 ELSE 1::float8+${domain}::float8*65537/'4503599627370496'::float8 END`;
+        const expected = (
+          await pg.query<{ id: number }>(
+            `SELECT i AS id FROM generate_series(0,${String(n - 1)}) g(i) ORDER BY ${oracle} ${direction} NULLS ${nulls}, i/2, i`,
+          )
+        ).rows.map((r) => r.id);
+        const governor = new Governor(64 << 20),
+          spill = new MemorySpillService(),
+          grant = await governor.admit({
+            label: "rank-selection",
+            minimumBytes: sortMinimumBytes(types),
+            spillable: true,
+          }),
+          sink = new CollectSink();
+        const op = new SortOperator(
+          {
+            types,
+            keys: [
+              { column: 1, direction, nulls, collation: null },
+              { column: 2, direction: "asc", nulls: "last", collation: null },
+            ],
+            limit: null,
+            offset: 0,
+            withTies: false,
+          },
+          { grant, spill, queryId: 1, columnar: true },
+          sink,
+        );
+        for (const batch of batchesOf(types, rows, { batchRows: 997 }))
+          if (op.push(batch) === "blocked") await op.ready();
+        const resident = grant.allocated,
+          fullIdBuffers: number[] = [];
+        try {
+          if (direct)
+            vi.stubGlobal(
+              "Int32Array",
+              new Proxy(Int32Array, {
+                construct(target, args, newTarget) {
+                  const array = Reflect.construct(target, args, newTarget) as Int32Array;
+                  if (array.length === n) fullIdBuffers.push(grant.allocated);
+                  return array;
+                },
+              }),
+            );
+          await op.finish();
+          await op.closed;
+        } finally {
+          vi.unstubAllGlobals();
+        }
+        expect(sink.rows).toHaveLength(n);
+        const mismatch = sink.rows.findIndex((row, at) => row[0] !== expected[at]);
+        expect(
+          mismatch < 0
+            ? null
+            : { at: mismatch, actual: sink.rows[mismatch]?.[0], expected: expected[mismatch] },
+        ).toBeNull();
+        for (const row of sink.rows) expect(row[1]).toBe(rows[Number(row[0])]?.[1]);
+        const digits = nullable ? 4 : 3;
+        expect(op.profile).toMatchObject({
+          columnarRows: n,
+          orderedSuffixKeys: 1,
+          rankedKeys: direct ? 0 : 1,
+          packedWords: direct ? 0 : 1,
+          radixPasses: direct ? digits : 1,
+        });
+        expect(op.profile.directDigits).toBe(direct ? digits : undefined);
+        if (direct) {
+          // Three normalized words (four if nullable) and two full ID buffers are prepaid.
+          // No extra pass allocates a third full ID buffer outside the charged pair.
+          expect(fullIdBuffers).toHaveLength(2);
+          for (const held of fullIdBuffers)
+            expect(held - resident).toBeGreaterThanOrEqual((nullable ? 6 : 5) * n * 4);
+        }
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+        reach.beginHistory();
+        reach.reach(state);
+        if (direct) {
+          reach.reach("direct stable peers");
+          reach.reach(
+            !nullable
+              ? "direct descending"
+              : nulls === "first"
+                ? "direct nulls first"
+                : "direct nulls last",
+          );
+        }
+      }
+    }
+  }, 120_000);
 
 it("checks the shared deadline in compression and aborts before reading again on resume", async () => {
   const { SortKeyCompression } = await import("./sort-compress.js");
