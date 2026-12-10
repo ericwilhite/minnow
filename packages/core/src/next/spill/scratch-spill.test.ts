@@ -55,11 +55,16 @@ describe("scratch spill service", () => {
     // 40 × 20 KB crossed the 256 KiB batch several times; every page reads back.
     for (const [index, ref] of refs.entries())
       expectBytes(await file.read(ref), page(20_000, index), `page ${String(index)}`);
-    const target = new Uint8Array(20_000);
-    const last = refs.at(-1);
-    if (last === undefined) throw new Error("no refs");
-    await file.readInto(last, target);
-    expect(target).toEqual(page(20_000, 39));
+    for (const index of [0, 39]) {
+      const ref = refs[index];
+      if (ref === undefined) throw new Error("no ref");
+      const target = new Uint8Array(ref.length);
+      await file.readInto(ref, target);
+      expectBytes(target, page(20_000, index));
+      structuredClone(null, { transfer: [target.buffer] });
+      expect(target.byteLength).toBe(0);
+      expectBytes(await file.read(ref), page(20_000, index));
+    }
     // Batches are written as consecutive extents: a run reads back sequentially.
     const offsets = refs.map((ref) => ref.offset);
     expect(offsets).toEqual([...offsets].sort((a, b) => a - b));

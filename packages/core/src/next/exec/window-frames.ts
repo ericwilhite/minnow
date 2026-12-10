@@ -164,7 +164,7 @@ export function* frameBounds(
     if (frame.unit === "rows") {
       for (let i = 0; i < n; i++) {
         const at = i + sign * offset;
-        out[i] = end ? Math.min(n - 1, at) : Math.max(0, Math.min(n, at));
+        out[i] = end ? Math.max(-1, Math.min(n - 1, at)) : Math.max(0, Math.min(n, at));
       }
       continue;
     }
@@ -304,6 +304,14 @@ export function membersOf(
   pe: number,
   ranges: Int32Array | number[],
 ): number {
+  if (exclude === "no-others") {
+    if (s <= e) {
+      ranges[0] = s;
+      ranges[1] = e;
+      return 1;
+    }
+    return 0;
+  }
   let k = 0;
   const push = (a: number, b: number) => {
     if (a <= b) {
@@ -312,9 +320,6 @@ export function membersOf(
     }
   };
   switch (exclude) {
-    case "no-others":
-      push(s, e);
-      break;
     case "current-row":
       push(s, Math.min(e, i - 1));
       push(Math.max(s, i + 1), e);
@@ -599,12 +604,14 @@ function* floatAggregate(
       peers.end[i] ?? i,
       ranges,
     );
-    for (let r = 0; r < k; r++)
-      for (let j = ranges[2 * r] ?? 0; j <= (ranges[2 * r + 1] ?? -1); j++) {
+    for (let r = 0; r < k; r++) {
+      const to = ranges[2 * r + 1] ?? -1;
+      for (let j = ranges[2 * r] ?? 0; j <= to; j++) {
         if (arg.valid[j] === 1) state.add(arg.values[j] ?? 0);
         if (out.errors === undefined) state.check();
         if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
+    }
     out.valid[i] = state.count > 0 ? 1 : 0;
     if (out.errors !== undefined) out.errors[i] = state.bad ? 1 : 0;
     out.values[i] = state.count === 0 ? 0 : kind === "avg" ? state.sum / state.count : state.sum;
@@ -637,14 +644,16 @@ function* bigExtremes(
       ranges,
     );
     let best: bigint | null = null;
-    for (let r = 0; r < k; r++)
-      for (let j = ranges[2 * r] ?? 0; j <= (ranges[2 * r + 1] ?? -1); j++) {
+    for (let r = 0; r < k; r++) {
+      const to = ranges[2 * r + 1] ?? -1;
+      for (let j = ranges[2 * r] ?? 0; j <= to; j++) {
         if (arg.valid[j] === 1) {
           const v = big[j] ?? 0n;
           if (best === null || (max ? v > best : v < best)) best = v;
         }
         if ((j & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
       }
+    }
     result[i] = best ?? 0n;
     if (slice.tick()) yield;
   }

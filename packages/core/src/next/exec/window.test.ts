@@ -8,13 +8,15 @@
  * function, ROWS / RANGE / GROUPS with offsets, every EXCLUDE, NULL keys, resident and spilled
  * (tight grants spill the sort and big partitions), with and without backpressure.
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { createReach, WINDOW_RING_GROWTH_CASES } from "../../testing/reach.js";
 import { mulberry32, seedsFor } from "../../testing/seeds.js";
 import { Governor, type Grant } from "../memory/governor.js";
+import { bigintBytes } from "../memory-values.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
 import type { PhysicalType } from "../types.js";
 import {
+  ANYNUM,
   ArraySource,
   BIG,
   CollectSink,
@@ -29,7 +31,8 @@ import {
 } from "./join-fixtures.js";
 import { drive, type Operator } from "./pipeline.js";
 import type { SortColumn } from "./sort-keys.js";
-import type { Frame, FrameBound } from "./window-frames.js";
+import type { Frame, FrameBound, Peers } from "./window-frames.js";
+import { WindowOwner } from "./window-owner.js";
 import { streamable } from "./window-stream.js";
 import {
   WindowOperator,
@@ -1051,7 +1054,7 @@ describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 
         ],
         streamRows: 64,
       };
-      const perRow = 4 + 9 + 1 * (8 + 1 + 8 + 8 + 8);
+      const perRow = Float64Array.BYTES_PER_ELEMENT + 9 + 1 * (8 + 1 + 8 + 8 + 8);
       const sizes = await allocations(spec, rows);
       expect(sizes).toContain(16_384 * perRow);
       if (count > 16_384) expect(sizes).toContain(32_768 * perRow);
@@ -1078,6 +1081,74 @@ describe("window: growth charges the overlap (review B7-p2d-1 #5, governor rule 
     expect(sizes).toContain(scratch(3000));
     expect(sizes).toContain(scratch(10_000));
   }, 120_000);
+
+  it("drops resident peer buffers before spilling after a numeric result charge refusal", async () => {
+    const governor = new Governor(64 << 20);
+    const grant = await governor.admit({
+      label: "resident numeric fallback",
+      minimumBytes: windowMinimumBytes([INT, ANYNUM]),
+      spillable: true,
+    });
+    const buffers: ArrayBufferLike[] = [];
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- The wrapper invokes release with its original receiver.
+    const release = WindowOwner.prototype.release;
+    WindowOwner.prototype.release = function (this: WindowOwner<object | bigint>) {
+      const payload = this.value;
+      if (payload !== null && typeof payload !== "bigint" && "peers" in payload) {
+        const { peers } = payload as { peers: Peers };
+        const { start, end, group, groupStart, groupEnd } = peers;
+        for (const column of [start, end, group, groupStart, groupEnd]) buffers.push(column.buffer);
+      }
+      release.call(this);
+    };
+    const allocate = grant.allocate.bind(grant);
+    let refused = false;
+    const allocation = vi.spyOn(grant, "allocate").mockImplementation((bytes) => {
+      if (!refused && bytes === 64 + bigintBytes(7n)) {
+        refused = true;
+        return false;
+      }
+      return allocate(bytes);
+    });
+    let retained: number | undefined;
+    const spill = new MemorySpillService();
+    const create = spill.create.bind(spill);
+    const file = vi.spyOn(spill, "create").mockImplementation((queryId) => {
+      if (refused && retained === undefined) {
+        expect(buffers).toHaveLength(5);
+        retained = buffers.reduce((bytes, buffer) => bytes + buffer.byteLength, 0);
+      }
+      return create(queryId);
+    });
+    try {
+      const sink = new CollectSink();
+      const spec: WindowSpec = {
+        types: [INT, ANYNUM],
+        partitionBy: [],
+        orderBy: [{ column: 0, direction: "asc", nulls: "last", collation: null }],
+        functions: [{ fn: "sum", arg: 1, frame: null, type: ANYNUM }],
+      };
+      const window = new WindowOperator(spec, { grant, spill, queryId: 1 }, sink);
+      await drive(
+        new ArraySource(
+          batchesOf(spec.types, [
+            [0, 7n],
+            [1, 3n],
+          ]),
+        ),
+        window,
+      );
+      await window.closed;
+      expect(refused).toBe(true);
+      expect(window.profile.streamedPartitions).toBe(1);
+      expect(window.profile.rowsOut).toBe(2);
+      expect(retained).toBe(0);
+    } finally {
+      file.mockRestore();
+      allocation.mockRestore();
+      WindowOwner.prototype.release = release;
+    }
+  });
 });
 
 describe("window: streamed partitions against the oracle", () => {
@@ -1191,7 +1262,7 @@ describe("window: R23 slices and the abort signal", () => {
       { grant, spill, queryId: 8, ...(signal ? { signal } : {}) },
       sink,
     );
-    return { op, governor, spill };
+    return { op, grant, governor, spill };
   }
   async function pushAll(op: Operator, rows: readonly Row[]) {
     for (const batch of batchesOf(TYPES, rows)) if (op.push(batch) === "blocked") await op.ready();
@@ -1287,6 +1358,72 @@ describe("window: R23 slices and the abort signal", () => {
     await op.closed;
     expect(governor.usedBytes).toBe(0);
   });
+
+  for (const mode of ["resident output", "streamed output", "spill read"] as const)
+    it(`abort waits for the borrower (${mode})`, async () => {
+      let entered!: () => void;
+      let release!: () => void;
+      const borrowed = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const ready = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const streamed = mode !== "resident output";
+      const reading = mode === "spill read";
+      let pushes = 0;
+      const sink: Operator = {
+        push: () => {
+          pushes++;
+          entered();
+          return "blocked";
+        },
+        ready: () => ready,
+        finish: () => undefined,
+        abort: () => undefined,
+      };
+      const { op, grant, governor, spill } = await operator(
+        { ...spec(streamed ? 1 : undefined), sortPath: "grouped" },
+        sink,
+      );
+      if (reading) {
+        const create = spill.create.bind(spill);
+        spill.create = async (id) => {
+          const file = await create(id);
+          const read = file.read.bind(file);
+          file.read = async (ref) => {
+            entered();
+            await ready;
+            return read(ref);
+          };
+          return file;
+        };
+      }
+      await pushAll(op, generateRows(mulberry32(5), 6000, 1));
+      const finishing = Promise.resolve().then(() => op.finish());
+      void finishing.catch(() => undefined);
+      const reason = new Error("cancel while borrowed");
+      try {
+        await Promise.race([borrowed, finishing]);
+        expect(pushes).toBe(reading ? 0 : 1);
+        expect(op.profile.streamedPartitions > 0).toBe(streamed);
+        const allocated = grant.allocated;
+        expect(allocated).toBeGreaterThan(0);
+        op.abort(reason);
+        const closed = op.closed;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(grant.allocated, "borrowed bytes stay charged").toBe(allocated);
+        release();
+        await expect(finishing).rejects.toBe(reason);
+        await closed;
+        expect(governor.usedBytes).toBe(0);
+        expect(spill.bytesInUse).toBe(0);
+      } finally {
+        release();
+        await finishing.catch(() => undefined);
+      }
+      expect(pushes).toBe(reading ? 0 : 1);
+    });
 });
 
 describe("window: a streamed partition across ring slides", () => {

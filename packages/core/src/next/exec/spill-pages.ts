@@ -28,6 +28,7 @@ import { layoutOf } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import type { FlatVector, VectorData } from "../vector/vector.js";
 import { TIER_INT128, TIER_INT64, TIER_SAFE, TIER_WIDE } from "./column-store.js";
+import { WindowOwner } from "./window-owner.js";
 
 const HEADER_BYTES = 32;
 const COLUMN_BYTES = 16;
@@ -522,19 +523,48 @@ export class SpilledRun {
   get pageCount(): number {
     return this.pages.length;
   }
-  readonly pages: SpillPageRef[] = [];
+  readonly #pages: SpillPageRef[] = [];
+  readonly #rowIndex: WindowOwner<{ pages: SpillPageRef[]; starts: number[] }> | null;
+  get pages(): SpillPageRef[] {
+    return this.#rowIndex?.value?.pages ?? this.#pages;
+  }
   rows = 0;
   bytes = 0;
   file: SpillFile | null = null;
-  /** First row of each page, for a reader that addresses rows rather than whole pages. */
-  readonly pageStarts: number[] | null;
   constructor(readonly rowIndexCharge: ByteCharge | null = null) {
-    this.pageStarts = rowIndexCharge === null ? null : [];
+    this.#rowIndex =
+      rowIndexCharge === null
+        ? null
+        : new WindowOwner({ pages: [], starts: [] }, rowIndexCharge, 0);
+  }
+  retain(ref: SpillPageRef): void {
+    if (this.#rowIndex === null) {
+      this.#pages.push(ref);
+      return;
+    }
+    const index = this.#rowIndex.value;
+    if (index === null) throw new SpillClosedError();
+    if (!this.rowIndexCharge?.allocate(16))
+      throw new RangeError("A spill row index does not fit the grant");
+    this.#rowIndex.addCharge(16);
+    index.pages.push(ref);
+    index.starts.push(this.rows);
+  }
+  /** Locate a row without lending the index to a reader that might suspend. */
+  pageAtRow(row: number): { page: number; start: number } {
+    const starts = this.#rowIndex?.value?.starts;
+    if (starts === undefined) throw new RangeError("A numeric window needs indexed spill pages");
+    let lo = 0;
+    let hi = starts.length;
+    while (hi - lo > 1) {
+      const mid = Math.floor((lo + hi) / 2);
+      if ((starts[mid] ?? 0) <= row) lo = mid;
+      else hi = mid;
+    }
+    return { page: lo, start: starts[lo] ?? 0 };
   }
   closeRowIndex(): void {
-    if (this.pageStarts === null || this.pageStarts.length === 0) return;
-    this.rowIndexCharge?.free(16 * this.pageStarts.length);
-    this.pageStarts.length = 0;
+    this.#rowIndex?.release();
   }
 }
 
@@ -690,12 +720,7 @@ export class SpillFiles {
       borrowed.add(fence);
       const ref = await run.file.append(page);
       if (this.isClosed) throw new SpillClosedError();
-      if (retain) {
-        if (run.rowIndexCharge?.allocate(16) === false)
-          throw new RangeError("A spill row index does not fit the grant");
-        run.pages.push(ref);
-        run.pageStarts?.push(run.rows);
-      }
+      if (retain) run.retain(ref);
       run.rows += rows;
       run.bytes += page.length;
       this.written += page.length;
