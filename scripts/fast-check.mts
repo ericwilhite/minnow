@@ -177,16 +177,22 @@ async function select(): Promise<Selection> {
 
 interface Emitted {
   files: string[];
+  /** Their measured time on the plain profile, milliseconds: CI's planning job sizes its parts by it. */
+  cpuMs: number;
   reasons: Array<[string, string]>;
   global: string | null;
+  /** The changed files it was selected for. */
+  changed: string[];
 }
 
 if (emitAt >= 0) {
   const selected = await select();
   const emitted: Emitted = {
     files: [...selected.files],
+    cpuMs: selected.files.reduce((sum, file) => sum + (plain[file] ?? fallback), 0),
     reasons: [...selected.reasons],
     global: selected.global,
+    changed,
   };
   writeFileSync(own[emitAt + 1] ?? "", JSON.stringify(emitted));
   process.exit(0);

@@ -1,4 +1,7 @@
-# The merge gate. Everything here must pass before a change lands on main.
+# Two lanes. A pull request, draft or not, runs the affected-test lane: the static checks and only
+# the unit test files its diff can affect, in minutes (the `Affected tests and checks` check). Every
+# push to main, and `gh workflow run CI --ref <branch>`, runs the whole gate below, which is what a
+# release follows.
 #
 # Split by failure domain: the static checks catch most mistakes, the unit suite proves behavior
 # and holds the coverage floors, the browser matrix proves storage and site behavior a Node
@@ -16,8 +19,8 @@ name: CI
 on:
   push:
     branches: [main]
+  # The affected-test lane, drafts included: it is cheap enough to run on every push.
   pull_request:
-    # Drafts skip the gate; marking a PR ready for review runs it.
     types: [opened, synchronize, reopened, ready_for_review]
   # The whole gate on any branch (`gh workflow run CI --ref <branch>`), e.g. a merge candidate,
   # without opening a pull request. Release publishing follows only push runs on main.
@@ -35,9 +38,159 @@ permissions:
   contents: read
 
 jobs:
+  # ── Pull requests: the affected-test lane ──────────────────────────────────────────────────────
+  #
+  # A pull request, draft or not, runs the static checks and every unit test file its diff can
+  # affect (scripts/lib/affected-tests.mts), uninstrumented and split across Linux runners by
+  # measured duration. The whole gate below runs on every push to main and on dispatch
+  # (`gh workflow run CI --ref <branch>`); what a pull request defers to it is named in
+  # apps/site/content/docs/reference/testing.mdx ("What a pull request runs").
+
+  # Selects once, so every part runs its share of the same list.
+  affected-plan:
+    name: Affected tests (selection)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      parts: ${{ steps.plan.outputs.parts }}
+    steps:
+      # The merge commit and its first parent, the base it merges into: the diff is the PR's.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - run: npm run test:prepare
+      - name: Select the affected test files
+        run: npx vite-node scripts/fast-check.mts --base HEAD^1 --emit selection.json
+      # About eight minutes of measured test time per part at four workers, at most eight parts.
+      - name: Choose the parts
+        id: plan
+        run: |
+          node -e '
+            const s = require("./selection.json");
+            const n = Math.min(8, Math.max(1, Math.ceil(s.cpuMs / (4 * 8 * 60000))));
+            const parts = Array.from({ length: n }, (_, i) => `${i + 1}/${n}`);
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, `parts=${JSON.stringify(parts)}\n`);
+            const summary = [
+              `### ${s.files.length} affected test files, ${(s.cpuMs / 60000).toFixed(0)} measured CPU-minutes, ${n} parts`,
+              s.global ? `\`${s.global}\` is a global input, so every file runs.` : "",
+              `Changed: ${s.changed.map((f) => "`" + f + "`").join(", ")}`,
+              "<details><summary>Selected files and why</summary>\n",
+              ...s.reasons.map(([f, r]) => `- \`${f}\`: ${r}`),
+              "</details>",
+            ].join("\n");
+            require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + "\n");
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: affected-selection
+          path: selection.json
+          retention-days: 7
+
+  affected-static:
+    name: Affected checks (format, types, lint, build, API, SQLLogicTest, heap)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      # Version, Prettier and ESLint on the changed files, and the whole typecheck. A change to
+      # the lint configuration or a global input lints the whole repository.
+      - run: npm run check:fast -- --base HEAD^1 --skip-tests
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+      - name: Build the site
+        run: npm run site:build
+      - run: npm run api:check:built
+      - run: npm run test:sql:standard
+      - name: Heap plateau
+        run: npm run soak:memory
+
+  affected-tests:
+    name: Affected tests (${{ matrix.part }})
+    needs: affected-plan
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      # One failed part fails the pull request; the rest stop rather than hold runners.
+      fail-fast: true
+      matrix:
+        part: ${{ fromJSON(needs.affected-plan.outputs.parts) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: affected-selection
+      # check:fast builds the packages before it runs a part.
+      - name: Test part ${{ matrix.part }}
+        run: >-
+          npm run check:fast -- --selection selection.json --skip-static --shard=${{ matrix.part }}
+          --reporter=default --reporter=json
+          --outputFile.json=durations/vitest-affected-${{ strategy.job-index }}.json
+      - name: Upload this part's report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: durations-vitest-affected-${{ strategy.job-index }}
+          path: durations/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The stable check name for a pull request's lane.
+  affected:
+    name: Affected tests and checks
+    if: always() && github.event_name == 'pull_request'
+    needs: [affected-plan, affected-static, affected-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require the selection, the checks, and every part
+        env:
+          PLAN: ${{ needs.affected-plan.result }}
+          STATIC: ${{ needs.affected-static.result }}
+          TESTS: ${{ needs.affected-tests.result }}
+        run: |
+          echo "selection: $PLAN, checks: $STATIC, parts: $TESTS"
+          test "$PLAN" = success && test "$STATIC" = success && test "$TESTS" = success
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: affected-selection
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: durations-vitest-affected-*
+          path: durations/affected
+          merge-multiple: true
+      # The parts split the selection by measured duration; this proves from what each part
+      # reported that together they ran every selected file, each exactly once. Listing loads
+      # the test files, which import the built packages.
+      - run: npx tsc -b
+      - name: Require every selected file in exactly one part
+        run: |
+          files=$(node -p 'require("./selection.json").files.join(" ")')
+          if [ -z "$files" ]; then echo "No test file is affected."; exit 0; fi
+          npx vite-node scripts/check-parts.mts vitest durations/affected $files
+
+  # ── The whole gate: every push to main, and dispatch ───────────────────────────────────────────
+
   static:
     name: Format, types, lint, build, API contract, SQLLogicTest, heap plateau
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -78,7 +231,7 @@ jobs:
   # coverage instrumentation. The parallel unit lane keeps deterministic work counts.
   stall-latency:
     name: Event-loop latency guarantees (isolated)
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -99,7 +252,7 @@ jobs:
   # campaign split across files keeps its files and its reach-union check in one part.
   unit:
     name: Unit tests with coverage (${{ matrix.part }})
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -152,7 +305,7 @@ jobs:
   coverage:
     name: Unit test results and coverage floors
     needs: unit
-    if: ${{ (!cancelled()) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -189,7 +342,7 @@ jobs:
   # static checks, every unit-test part, and the merged coverage gate all passed.
   check:
     name: Format, types, lint, build, unit tests
-    if: ${{ (always()) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: always() && github.event_name != 'pull_request'
     needs: [static, unit, coverage, stall-latency]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -209,7 +362,7 @@ jobs:
 
   browser-matrix:
     name: Real browser (${{ matrix.name }})
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     # Each browser step first runs `tsc -b packages/core --force`, which outgrew Node's default
@@ -364,15 +517,51 @@ jobs:
   # result fail the aggregate gate.
   browser:
     name: Real browsers
-    if: ${{ (always()) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: always() && github.event_name != 'pull_request'
     needs: browser-matrix
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     steps:
+      # Hosted macOS capacity sometimes never assigns a runner to a WebKit job. That job warns
+      # instead of failing the gate; a WebKit job that ran and failed still fails it, and so does
+      # any other engine's job that did not pass. On main, the gate also fails when no WebKit job
+      # has passed on main in the last 24 hours, so Safari coverage cannot quietly lapse.
       - name: Require every browser engine
+        id: engines
+        shell: bash
         env:
-          BROWSER_MATRIX_RESULT: ${{ needs.browser-matrix.result }}
-        run: test "$BROWSER_MATRIX_RESULT" = "success"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" |
+            jq -c '[.[].jobs[] | select(.name | startswith("Real browser (")) | {name, conclusion, runner_id}]')
+          echo "$jobs" | jq -r '.[] | "\(.name): \(.conclusion) (runner \(.runner_id))"'
+          # Never assigned: cancelled without a runner.
+          unrun=$(echo "$jobs" | jq -r '[.[] | select((.name | contains("webkit")) and .conclusion != "success" and ((.runner_id // 0) == 0))] | map(.name) | join(", ")')
+          bad=$(echo "$jobs" | jq -r '[.[] | select(.conclusion != "success" and (((.name | contains("webkit")) and ((.runner_id // 0) == 0)) | not))] | map("\(.name): \(.conclusion)") | join(", ")')
+          ran_webkit=$(echo "$jobs" | jq '[.[] | select((.name | contains("webkit")) and .conclusion == "success")] | length')
+          echo "unrun_webkit=$unrun" >> "$GITHUB_OUTPUT"
+          if [ -n "$unrun" ]; then
+            echo "::warning::WebKit not run, no macOS runner was assigned: $unrun"
+            echo "### ⚠️ WebKit did not run: no macOS runner was assigned ($unrun)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$(echo "$jobs" | jq length)" -eq 0 ]; then echo "No browser jobs found"; exit 1; fi
+          if [ -n "$bad" ]; then echo "Failed: $bad"; exit 1; fi
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$ran_webkit" -eq 0 ]; then
+            since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            passed=0
+            for run in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&created=>=$since&per_page=50" --jq '.workflow_runs[].id'); do
+              n=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=100" |
+                jq '[.[].jobs[] | select((.name | startswith("Real browser (webkit")) and .conclusion == "success")] | length')
+              if [ "$n" -gt 0 ]; then passed=1; echo "WebKit last passed on main in run $run"; break; fi
+            done
+            if [ "$passed" -eq 0 ]; then
+              echo "::error::No WebKit job has passed on main in the last 24 hours."
+              exit 1
+            fi
+          fi
       # The library parts choose their specs by measured duration; this proves from what each part
       # reported that together they ran every test an unsplit run lists, each exactly once.
       - uses: actions/checkout@v5
@@ -386,8 +575,13 @@ jobs:
       # Listing loads the specs, which import the built core package.
       - run: npx tsc -b packages/core
       - name: Require every library test in exactly one part
+        env:
+          UNRUN_WEBKIT: ${{ steps.engines.outputs.unrun_webkit }}
         run: |
-          for browser in chromium firefox webkit; do
+          browsers="chromium firefox webkit"
+          # Parts that never ran report nothing; the warning above already names them.
+          if [ -n "$UNRUN_WEBKIT" ]; then browsers="chromium firefox"; fi
+          for browser in $browsers; do
             mkdir -p "parts/$browser"
             cp durations/durations-playwright-"$browser"-*/*.json "parts/$browser/"
             npx vite-node scripts/check-parts.mts playwright "$browser" "parts/$browser"
@@ -395,7 +589,7 @@ jobs:
 
   engines-floor-part:
     name: Unit tests on the oldest supported Node (${{ matrix.shard }})
-    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     # The whole unit suite without coverage, balanced by measured file duration
     # (scripts/test-shards.ts). Hosted runners differ in speed, and a part's time follows its
@@ -451,7 +645,7 @@ jobs:
   # Preserve the stable check name for the oldest-Node gate: it passes only when every shard did.
   engines-floor:
     name: Unit tests on the oldest supported Node
-    if: ${{ (always()) && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: always() && github.event_name != 'pull_request'
     needs: engines-floor-part
     runs-on: ubuntu-latest
     permissions:

@@ -12,7 +12,8 @@
  * compares them with the runner's own listing of the unsplit run. Run it after the parts.
  */
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -47,13 +48,20 @@ function compare(what: string, expected: readonly string[], ran: readonly string
 }
 
 function checkVitest(dir: string, args: readonly string[]): string[] {
-  const listing = JSON.parse(
-    execFileSync("npx", ["vitest", "list", "--filesOnly", "--json", ...args], {
+  // `--json=<file>`, not a bare `--json`: Vitest takes the argument after a bare `--json` as the
+  // file to write, so a file filter there would be overwritten with the listing.
+  const scratch = mkdtempSync(join(tmpdir(), "minnow-parts-"));
+  const out = join(scratch, "listing.json");
+  let listing: Array<{ file: string; projectName?: string }>;
+  try {
+    execFileSync("npx", ["vitest", "list", "--filesOnly", `--json=${out}`, ...args], {
       cwd: root,
-      encoding: "utf8",
-      maxBuffer: 64 << 20,
-    }),
-  ) as Array<{ file: string; projectName?: string }>;
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+    listing = JSON.parse(readFileSync(out, "utf8")) as typeof listing;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
   const expected = listing.map((entry) => repositoryPath(entry.file));
   const ran = reports(dir)
     .filter((path) => path.endsWith(".json"))
