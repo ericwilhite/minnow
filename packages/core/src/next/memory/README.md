@@ -646,7 +646,11 @@ the phase's buffers close; result frames and retained source leases can outlive 
 producer. Allocation never waits: data-dependent state spills or runs at its minimum.
 Breakers and the result sink borrow from their own `StepLoans` credit, including unused
 fixed space, rather than queueing for the owner's shared reserve. A local loan must be
-freed and repaid before the next local loan. The read lease's ownership conversion is
+freed and repaid before the next local loan. A step that finds more to hold may grow its
+outstanding loan within the same `StepLoans` capacity (`extendLoan`): it never waits and never
+takes from another holder or the shared reserve. Only a modification's pool asks for this (an
+upsert's conflict row beside its RETURNING copy); every other pool's second request inside a
+step stays an error. The read lease's ownership conversion is
 separate: its destination is charged before its I/O allocation is freed. `transferCredit`
 is never used on a live lease or loan-backed charge. There is no owner-level restart or
 spill service that can rescue a cycle involving pinned inputs.

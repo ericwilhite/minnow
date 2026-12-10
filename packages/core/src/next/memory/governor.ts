@@ -262,6 +262,12 @@ export interface Grant {
   release(bytes: number): void;
   /** Rule 5. */
   borrow(bytes: number, signal?: AbortSignal): Promise<Loan>;
+  /**
+   * Grows the outstanding loan by `bytes` from progress this grant already holds for its steps
+   * (an admitted progress lane): never waits and never takes from another holder or the shared
+   * reserve. False when there is no loan, or no such room. Optional: plain grants have none.
+   */
+  extendLoan?(bytes: number): boolean;
   /** Rule 7. */
   onReclaimRequest(callback: (bytes: number) => unknown): void;
   /** Rule 8. Idempotent. */

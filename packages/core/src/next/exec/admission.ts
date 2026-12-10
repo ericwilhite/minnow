@@ -24,6 +24,8 @@ export class ReservedGrant implements Grant {
   #closeRequested = false;
   #loan: Loan | null = null;
   #loanExtra = 0;
+  /** Bytes `extendLoan` added to the outstanding loan. */
+  #loanGrown = 0;
   #reclaim: ((bytes: number) => unknown) | null = null;
   constructor(
     readonly fixed: Grant,
@@ -62,7 +64,7 @@ export class ReservedGrant implements Grant {
     return this.#used + this.extra.allocated + (this.progress?.budget.allocated ?? 0);
   }
   get loaned(): number {
-    return this.extra.loaned + (this.#loan?.bytes ?? 0);
+    return this.extra.loaned + (this.#loan === null ? 0 : this.#loan.bytes + this.#loanGrown);
   }
   allocate(bytes: number): boolean {
     if (!Number.isSafeInteger(bytes) || bytes < 0)
@@ -151,6 +153,7 @@ export class ReservedGrant implements Grant {
             if (this.#loan === tracked) {
               this.#loan = null;
               this.#loanExtra = 0;
+              this.#loanGrown = 0;
             }
           },
         };
@@ -160,6 +163,14 @@ export class ReservedGrant implements Grant {
       });
     }
     return this.extra.borrow(bytes, signal);
+  }
+  extendLoan(bytes: number): boolean {
+    if (this.#closed || this.#closing || this.#loan === null || this.progress === null)
+      return false;
+    if (!this.progress.extend(bytes)) return false;
+    this.#loanExtra += bytes;
+    this.#loanGrown += bytes;
+    return true;
   }
   onReclaimRequest(callback: (bytes: number) => unknown): void {
     this.#reclaim = callback;
@@ -232,6 +243,7 @@ export class ReservedGrant implements Grant {
     this.progress?.close();
     this.#loan = null;
     this.#loanExtra = 0;
+    this.#loanGrown = 0;
     this.extra.close();
     if (this.#used > 0) this.fixed.free(this.#used);
     const returned = this.#credit + (this.closeFixed ? 0 : (this.progress?.capacity ?? 0));

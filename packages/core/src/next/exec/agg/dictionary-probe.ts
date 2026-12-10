@@ -141,7 +141,14 @@ export function probeDictionaryGroups(
         }
       };
       if (table.segments.some((segment) => segment.kind === "memory" && segment.liveRowCount !== 0))
-        return yield* scanRows();
+        try {
+          return yield* scanRows();
+        } catch (error) {
+          // An optional probe: a read its bound refuses falls back to the plan's scan, as the
+          // group segments' reads below do, never refuses the statement.
+          if (error instanceof PageBudgetError || error instanceof ReadDeniedError) return null;
+          throw error;
+        }
       let scanFlat = false;
       segments: for (const segment of table.segments) {
         check();

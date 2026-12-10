@@ -63,6 +63,9 @@ export class DeferredGrant implements Grant {
   borrow(bytes: number, signal?: AbortSignal): Promise<Loan> {
     return this.#target?.borrow(bytes, signal) ?? Promise.reject(new GrantClosedError(this.label));
   }
+  extendLoan(bytes: number): boolean {
+    return this.#target?.extendLoan?.(bytes) ?? false;
+  }
   onReclaimRequest(callback: (bytes: number) => void | Promise<void>): void {
     this.#reclaim = callback;
     this.#target?.onReclaimRequest(callback);

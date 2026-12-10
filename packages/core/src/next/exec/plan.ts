@@ -1198,7 +1198,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   const idle = grant.held - grant.allocated - grant.loaned;
                   if (idle > 0) grant.release(idle);
                 });
-                const pool = new Pool(new Charge(grant), minimum(runtime));
+                const pool = new Pool(new Charge(grant), minimum(runtime), false, true);
                 const input = new ModifySpool(
                   types(rel.input),
                   grant,

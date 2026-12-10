@@ -24,6 +24,7 @@ import type {
   TableSnapshot,
 } from "../access/snapshot.js";
 import { MEMORY_CHUNK_ROWS } from "../access/snapshot.js";
+import { PageBudgetError } from "../page/reader.js";
 import type { Grant } from "../memory/governor.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import type { PhysicalType } from "../types.js";
@@ -32,10 +33,16 @@ import type { ColumnStore } from "./column-store.js";
 import type { CompileContext } from "./kernels/compile.js";
 import { selectedSegment } from "./late-fetch.js";
 import { isPromise } from "./pipeline.js";
-import { MemoryOutputs } from "./memory-output.js";
+import { MEMORY_OUTPUT_LABEL, MemoryOutputs } from "./memory-output.js";
+import { MemoryAdmissionError } from "../memory-values.js";
 import type { ChunkReads } from "./scan.js";
 import type { Pool } from "./spill-pool.js";
 import { TableScan } from "./table-scan.js";
+
+/** A memory read's own call charge, held while it sizes and reads (`MemoryReads.#during`). */
+const MEMORY_READ_CALL_BYTES = 1024;
+/** Doubling rooms a refused conflict-row read asks for before its refusal stands. */
+const READ_RETRIES = 6;
 
 /** The one-row read's byte target (as the one-row scan it replaces). */
 const POINT_TARGET_BYTES = 16384;
@@ -94,30 +101,59 @@ export class PointFetcher {
       budget: this.options.pool,
       signal: this.options.signal,
     };
-    // Kept across steps, so charged where the memo is (outside the pool's step room).
-    const outputs = (this.#outputs ??= new MemoryOutputs(
-      this.options.types,
-      this.options.memoBudget ?? this.options.pool.charge,
-    ));
+    // Kept across steps, so charged where the memo is (outside the pool's step room). When that
+    // cannot hold this row's outputs, they are this fetch's alone, in the pool's step.
+    let step: MemoryOutputs | null = null;
+    const read = async (): Promise<readonly Vector[]> => {
+      const outputs =
+        step ??
+        (this.#outputs ??= new MemoryOutputs(
+          this.options.types,
+          this.options.memoBudget ?? this.options.pool.charge,
+        ));
+      if (this.memo.closed) return this.#read(source, chunk, row, plain, outputs);
+      try {
+        return await this.#read(source, chunk, row, { ...plain, readers: this.memo }, outputs);
+      } catch (error) {
+        if (!(error instanceof MemoDeclinedError)) throw error;
+        // The memo is optional: give back what it holds and read as an ordinary read.
+        this.declines += 1;
+        this.memo.close();
+        return this.#read(source, chunk, row, plain, outputs);
+      }
+    };
     let vectors: readonly Vector[];
+    // The read charges its working set to the pool as it goes, and its outputs where they are
+    // kept. Refused either, it gives everything back: room for at least what it was refused
+    // (doubling), held until the read is done (a free mid-read must not repay the step), then
+    // the read again. Past the progress the statement holds, `need` refuses the statement.
+    let room = 0;
     try {
-      if (this.memo.closed) vectors = await this.#read(source, chunk, row, plain, outputs);
-      else
+      for (let tries = 0; ; tries++) {
+        const release = room === 0 ? null : this.options.pool.pinStep();
         try {
-          vectors = await this.#read(source, chunk, row, { ...plain, readers: this.memo }, outputs);
+          vectors = await read();
+          break;
         } catch (error) {
-          if (!(error instanceof MemoDeclinedError)) throw error;
-          // The memo is optional: give back what it holds and read as an ordinary read.
-          this.declines += 1;
-          this.memo.close();
-          vectors = await this.#read(source, chunk, row, plain, outputs);
+          // A failed read may leave its buffers half filled: the next read prepares new ones.
+          this.#closeOutputs();
+          step?.close();
+          step = null;
+          const outputs =
+            error instanceof MemoryAdmissionError && error.label === MEMORY_OUTPUT_LABEL;
+          if (!(error instanceof PageBudgetError || outputs) || tries >= READ_RETRIES) throw error;
+          room = Math.max(error.bytes + MEMORY_READ_CALL_BYTES, 2 * room);
+          if (outputs) step = new MemoryOutputs(this.options.types, this.options.pool);
+        } finally {
+          release?.();
         }
-    } catch (error) {
-      // A failed read may leave its buffers half filled: the next fetch prepares new ones.
-      this.#closeOutputs();
-      throw error;
+        await this.options.pool.need(room, this.options.grant, this.options.signal);
+      }
+      await this.#append(vectors, null, 0, into);
+    } finally {
+      // Step outputs go back once the row is copied, so the step's loan can be repaid.
+      step?.close();
     }
-    await this.#append(vectors, null, 0, into);
   }
 
   #closeOutputs(): void {
@@ -178,7 +214,9 @@ export class PointFetcher {
     into: ColumnStore,
   ): Promise<void> {
     const { pool, grant, signal } = this.options;
-    await pool.need(2 * into.appendNeed(vectors, row) + 65536, grant, signal);
+    // `appendNeed` bounds the copy itself (its chunk and arena growth): a second copy's worth
+    // would only push a wide row's step past the progress the statement holds.
+    await pool.need(into.appendNeed(vectors, row) + 65536, grant, signal);
     if (into.append(vectors, rows, 0, 1) !== 1)
       throw new RangeError("Conflict row copy was not funded");
   }

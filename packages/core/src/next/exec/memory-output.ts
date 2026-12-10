@@ -12,6 +12,9 @@ interface Prepared {
   readonly bytes: number;
 }
 
+/** The label of `prepare`'s refusal: its caller may make room and prepare outputs elsewhere. */
+export const MEMORY_OUTPUT_LABEL = "memory read output";
+
 export class MemoryOutputs {
   #current: Prepared | null = null;
   // Retain the old allocation's charge until the caller has installed the replacement.
@@ -52,7 +55,7 @@ export class MemoryOutputs {
     // The statement's budget cannot hold the row it must read: a memory refusal (53200).
     if (!this.budget.allocate(bytes))
       throw new MemoryAdmissionError(
-        "memory read output",
+        MEMORY_OUTPUT_LABEL,
         bytes,
         0,
         "needs more memory than the statement's admitted budget holds",

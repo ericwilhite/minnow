@@ -67,6 +67,12 @@ export class Pool implements ByteCharge {
     size: number,
     /** Shared emit workspace charges only the part outside its prepaid envelope. */
     readonly splitOverflow = false,
+    /**
+     * A step may grow its one loan within the progress the grant already holds (`extendLoan`).
+     * Only for an owner whose whole row step lives in this pool: a modification's conflict row
+     * beside its RETURNING copy. Elsewhere a second request inside a step stays an error.
+     */
+    readonly growsStep = false,
   ) {
     if (!charge.allocate(size)) throw new RangeError("A join's spill pool must be admitted");
     this.#size = size;
@@ -150,6 +156,18 @@ export class Pool implements ByteCharge {
       // that same prepaid step without a second borrow or any new admission.
       if (shortfall <= this.#trimmed && this.charge.allocate(shortfall)) {
         this.#trimmed -= shortfall;
+        this.#size += shortfall;
+        this.#beginStep(shortfall);
+        return;
+      }
+      // The step found more to hold (an upsert's RETURNING copy beside its conflict row): grow
+      // its one loan within the progress the statement already holds, never a second loan.
+      if (
+        this.growsStep &&
+        grant.extendLoan?.(shortfall - this.#trimmed) === true &&
+        this.charge.allocate(shortfall)
+      ) {
+        this.#trimmed = 0;
         this.#size += shortfall;
         this.#beginStep(shortfall);
         return;
