@@ -13694,6 +13694,24 @@ export const NATIVE_RECOVERY_CREDIT_REACH = [
   "zero final charge",
 ] as const;
 
+/** Client batch writes against parameterized INSERT (next/testing/batch-write.test.ts). */
+export const BATCH_WRITE_REACH = [
+  "insert ok",
+  "upsert ok",
+  "insert 22P02",
+  "upsert 22P02",
+  "refused 22003",
+  "refused 22021",
+  "refused 22023",
+  "refused 23502",
+  "refused 23503",
+  "refused 23505",
+  "refused 23514",
+  "refused 25006",
+  "refused 0A000",
+  "value named by its own SQL refusal",
+] as const;
+
 export const WRITE_SINK_CAPTURE_REACH = [
   "internal capture retries",
   "sink error",

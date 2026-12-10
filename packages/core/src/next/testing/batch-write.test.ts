@@ -8,6 +8,7 @@
  */
 import fc from "fast-check";
 import { expect, it } from "vitest";
+import { BATCH_WRITE_REACH, createReach } from "../../testing/reach.js";
 import { seedsFor } from "../../testing/seeds.js";
 import type { ColumnarInput, Param, SqlExecutor } from "../owner/api.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
@@ -22,6 +23,33 @@ async function outcome(work: Promise<{ readonly affectedRows: number | null }>):
   } catch (error) {
     const e = error as { code?: string; sqlState?: unknown; name?: string };
     return { code: e.code ?? e.name ?? "", state: e.sqlState };
+  }
+}
+
+/**
+ * The outcome with its error message, as a batch names the value: SQL's `$k: …` becomes
+ * `column "name", row r: …` (slots are row-major), and the twin tables' prefixes are dropped.
+ */
+async function named(
+  work: Promise<{ readonly affectedRows: number | null }>,
+  names: readonly string[] | null,
+): Promise<Outcome & { readonly message?: string }> {
+  try {
+    return { ok: (await work).affectedRows };
+  } catch (error) {
+    const e = error as { code?: string; sqlState?: unknown; name?: string; message?: string };
+    // Constraint messages name catalog and plan numbers (`unique index 4`, `non-null column 19`),
+    // which differ between the twin tables and their plans, so only those numbers are dropped.
+    // (PostgreSQL names the column and constraint instead: a separate defect of these messages.)
+    let message = (e.message ?? "")
+      .replaceAll(/\b(?:sql|batch)_/gu, "")
+      .replace(/\b(non-null column|constraint|index|Foreign key) \d+/u, "$1");
+    if (names !== null)
+      message = message.replace(/^\$(\d+): /u, (_, k: string) => {
+        const slot = Number(k) - 1;
+        return `column "${names[slot % names.length] ?? ""}", row ${String(Math.floor(slot / names.length) + 1)}: `;
+      });
+    return { code: e.code ?? e.name ?? "", state: e.sqlState, message };
   }
 }
 
@@ -107,7 +135,7 @@ async function dump(db: SqlExecutor, prefix: string): Promise<unknown> {
 }
 
 /** What the committed seeds reach together (checked after the last seed). */
-const reached = new Set<string>();
+const reach = createReach("next batch write", BATCH_WRITE_REACH);
 const seeds = seedsFor("next-batch-write-insert", [0xba01, 0xba02, 0xba03]);
 for (const seed of seeds)
   it(`batch insert and upsert match parameterized INSERT (${String(seed)})`, async () => {
@@ -129,6 +157,7 @@ for (const seed of seeds)
           }),
         }),
         async (history) => {
+          reach.beginHistory();
           const names: Column[] =
             history.op === "upsert" || history.clean
               ? ["id", ...history.names.filter((name) => name !== "id")]
@@ -175,14 +204,15 @@ for (const seed of seeds)
                   ? tx.insert("batch_t", input)
                   : tx.upsert("batch_t", input);
             const run = async (sql: boolean) => {
-              if (history.mode === "autocommit") return { write: await outcome(write(db, sql)) };
+              if (history.mode === "autocommit")
+                return { write: await named(write(db, sql), sql ? names : null) };
               let written: Outcome | null = null,
                 after: Outcome | null = null;
               const committed = await outcome(
                 db
                   .transaction(
                     async (tx) => {
-                      written = await outcome(write(tx, sql));
+                      written = await named(write(tx, sql), sql ? names : null);
                       // A failed statement aborts the transaction (25P02 until it ends).
                       after = await outcome(tx.query("SELECT 1"));
                     },
@@ -194,11 +224,70 @@ for (const seed of seeds)
             };
             const expected = await run(true);
             const actual = await run(false);
-            expect(actual).toEqual(expected);
+            const sqlWrite = expected.write,
+              batchWrite = actual.write;
+            const position =
+              sqlWrite !== null &&
+              batchWrite !== null &&
+              "message" in sqlWrite &&
+              "message" in batchWrite
+                ? /^column "([^"]*)", row (\d+): (.*)$/su.exec(batchWrite.message ?? "")
+                : null;
+            if (
+              position !== null &&
+              sqlWrite !== null &&
+              "message" in sqlWrite &&
+              !(sqlWrite.message ?? "").startsWith("column ")
+            ) {
+              // The SQL error does not say which value it refused: the batch's choice must be the
+              // first value, in row-major order, that SQL refuses on its own, with SQL's message.
+              // SQL checks every value's presence and encoding (22023, 22021) before converting
+              // any, so a conversion refusal before it only matters for a conversion refusal.
+              const sizing = (state: unknown) => state === "22023" || state === "22021";
+              const refused = sqlWrite as { code: string; state: unknown; message?: string };
+              const [, name = "", row = "0", detail = ""] = position;
+              expect(detail).toBe(refused.message);
+              const alone = async (c: number, r: number) =>
+                outcome(
+                  db.transaction(async (tx) => {
+                    const result = await tx.execute(
+                      `INSERT INTO sql_t (${names[c] ?? ""}) VALUES ($1)`,
+                      [rows[r]?.[c] ?? null],
+                    );
+                    throw Object.assign(new Error("probe"), { probe: result });
+                  }),
+                );
+              const named = names.indexOf(name as Column),
+                at = Number(row) - 1;
+              for (let r = 0; r <= at; r++)
+                for (let c = 0; c < (r === at ? named : names.length); c++) {
+                  const earlier = (await alone(c, r)) as { code?: string; state?: unknown };
+                  const outranks =
+                    earlier.code === "MINNOW_PARAMETER_BIND" &&
+                    (sizing(earlier.state) || !sizing(refused.state));
+                  expect(outranks, `${String(names[c])} row ${String(r + 1)} refuses first`).toBe(
+                    false,
+                  );
+                }
+              reach.reach("value named by its own SQL refusal");
+              expect(await alone(named, at)).toMatchObject({
+                code: refused.code,
+                state: refused.state,
+              });
+              expect(actual).toEqual({
+                ...expected,
+                write: { ...sqlWrite, message: batchWrite?.message },
+              });
+            } else expect(actual).toEqual(expected);
             expect(await dump(db, "batch")).toEqual(await dump(db, "sql"));
             const written = expected.write;
             if (written !== null)
-              reached.add(`${history.op} ${"ok" in written ? "ok" : String(written.state)}`);
+              for (const state of [
+                `${history.op} ${"ok" in written ? "ok" : String(written.state)}`,
+                ...("ok" in written ? [] : [`refused ${String(written.state)}`]),
+              ])
+                if ((BATCH_WRITE_REACH as readonly string[]).includes(state))
+                  reach.reach(state as (typeof BATCH_WRITE_REACH)[number]);
           } finally {
             await owner.close();
           }
@@ -208,23 +297,8 @@ for (const seed of seeds)
     );
   });
 
-it("the committed seeds reach success and each refusal for both operations", () => {
-  if (process.env.MINNOW_SEED !== undefined) return;
-  const codes = new Set([...reached].map((label) => label.split(" ")[1]));
-  for (const label of ["insert ok", "upsert ok", "insert 22P02", "upsert 22P02"])
-    expect(reached).toContain(label);
-  for (const code of [
-    "22003",
-    "22021",
-    "22023",
-    "23502",
-    "23503",
-    "23505",
-    "23514",
-    "25006",
-    "0A000",
-  ])
-    expect(codes).toContain(code);
+it("the committed seeds reach success, each refusal, and a value named by its own refusal", () => {
+  reach.assertReached();
 });
 
 it("matches INSERT across execution batches: values, and which refusal a long load reports", async () => {
@@ -308,11 +382,14 @@ it("matches INSERT across execution batches: values, and which refusal a long lo
 it("charges a batch one batch at a time and funds a large value as INSERT does", async () => {
   const held = new Map<string, { now: number; peak: number }>();
   Governor.observeHoldings = (grant, delta) => {
-    if (!/\/input#\d+\/minimum$/u.test(grant.label)) return;
-    const entry = held.get(grant.label) ?? { now: 0, peak: 0 };
+    // The input relation's minimum and its growth: what its batches hold.
+    const match = /^(.*\/input#\d+)\/(?:minimum|growth)$/u.exec(grant.label);
+    if (match === null) return;
+    const key = match[1] ?? "";
+    const entry = held.get(key) ?? { now: 0, peak: 0 };
     entry.now += delta;
     entry.peak = Math.max(entry.peak, entry.now);
-    held.set(grant.label, entry);
+    held.set(key, entry);
   };
   try {
     for (const capMiB of [32, 64]) {
@@ -349,13 +426,13 @@ it("charges a batch one batch at a time and funds a large value as INSERT does",
         await owner.close();
       }
     }
-    // Each execution held about one batch (1 MiB of rows), never its whole 12 MiB input, and
-    // returned it all.
-    expect(held.size).toBe(2);
-    for (const entry of held.values()) {
-      expect(entry.peak).toBeLessThan(1.5 * 2 ** 20);
-      expect(entry.now).toBe(0);
-    }
+    // The 6,000-row load held about one batch (1 MiB of rows) at a time: charged, never its
+    // whole 12 MiB input, and every execution returned it all.
+    // (The load is the last execution with an input; a 5 MiB value's row is held whole.)
+    const load = [...held.values()].at(-1)?.peak ?? 0;
+    expect(load).toBeGreaterThan(2 ** 19);
+    expect(load).toBeLessThan(1.5 * 2 ** 20);
+    for (const entry of held.values()) expect(entry.now).toBe(0);
   } finally {
     Governor.observeHoldings = null;
   }
