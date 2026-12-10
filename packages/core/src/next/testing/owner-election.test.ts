@@ -3294,6 +3294,34 @@ describe("item 3: a silent owner's callers fail at the bound; the connection sta
     expect(await value(b.client)).toBe(1);
   });
 
+  it("a callback session retired during the silence stays retired through giveUp and a reconnect", async () => {
+    const retire = async (b: Tab) => {
+      const begin = await outcome(b.client.query("BEGIN", [], { session: 1 }));
+      expect(begin.error).toMatchObject({ effect: "unknown" });
+      // `transaction()`'s teardown: the ROLLBACK is sent and abandoned, then the session retires.
+      await outcome(b.client.rollback(1));
+      b.client.retireSession(1);
+    };
+    // giveUp fails the abandoned BEGIN: it must not mark the retired session lost again.
+    const gaveUp = await silentOwner();
+    gaveUp.w.freeze(60_000);
+    await retire(gaveUp.b);
+    gaveUp.b.client.giveUp("test");
+    expect([...gaveUp.b.client.lostSessions]).toEqual([]);
+    gaveUp.w.freeze(0);
+    // The unresponsive deadline reconnects to the thawed owner and resends the abandoned BEGIN.
+    const w = world();
+    const a = tab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.connector.start();
+    const b = tab(w, { silentFailMs: 300, silenceDeadlineMs: 100 });
+    await b.connector.start();
+    const generation = b.client.generation;
+    w.freeze(4_000);
+    await retire(b);
+    await until(() => b.client.generation > generation && b.client.pendingCount === 0, 8_000);
+    expect([...b.client.lostSessions]).toEqual([]);
+  }, 15_000);
+
   it("a busy owner that keeps sending alive is never failed, however long its statement", async () => {
     const w = world();
     const a = tab(w, { settings: { aliveIntervalMs: 50 } });
@@ -3453,6 +3481,11 @@ describe("item 3 property: silence, request kinds and thaw time", () => {
                 const after = await step(b.client.query("COMMIT", [], { session }));
                 expect(after).toMatchObject({ ok: false, effect: "none" });
                 expect((after as { error: unknown }).error).toBeInstanceOf(SessionLostError);
+                // Ends it as `transaction()` does: the thawed owner may have run the BEGIN, and
+                // its open transaction holds the writer slot every later write waits for.
+                expect(await step(b.client.query("ROLLBACK", [], { session }))).toMatchObject({
+                  ok: true,
+                });
                 return { kind, id, session, last: done, commit: false, lost };
               }
               if (!done.ok || sql === end)

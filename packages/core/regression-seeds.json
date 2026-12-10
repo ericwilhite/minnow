@@ -71,6 +71,7 @@
     "next-live-row-values": [8840, 8841],
     "next-live-cleanup-fence": [8812, 8813],
     "next-live-pressure": [],
+    "next-owner-silence": [202],
     "next-live-rejected-delivery": [8826, 8827],
     "next-live-observer-reentry": [8860, 8861],
     "next-live-dispatch": [8862, 8863],

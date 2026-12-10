@@ -1214,12 +1214,6 @@ export const STORAGE_SHARED_CONNECTION_REACH = [
   "both-backends-owned",
 ] as const;
 
-/**
- * A broker replaced under its ports (next/testing/owner-election.test.ts, WebKit 26.6's
- * SharedWorker restart, next/owner/webkit-sharedworker.md): the restart overlapped a client's
- * broker request; it emptied a live owner's registration; it emptied a client's wait for one; a
- * request id reached one instance twice.
- */
 /** Item 3: a still-connected owner's silence fails waiting callers at the bound, once. */
 export const OWNER_SILENCE_STATES = [
   "caller failed at the bound",
@@ -1230,6 +1224,12 @@ export const OWNER_SILENCE_STATES = [
   "busy owner past the bound, nothing failed",
 ] as const;
 
+/**
+ * A broker replaced under its ports (next/testing/owner-election.test.ts, WebKit 26.6's
+ * SharedWorker restart, next/owner/webkit-sharedworker.md): the restart overlapped a client's
+ * broker request; it emptied a live owner's registration; it emptied a client's wait for one; a
+ * request id reached one instance twice.
+ */
 export const BROKER_RESTART_STATES = [
   "restart during connect",
   "restart while the owner is registered",

@@ -260,7 +260,8 @@ interface Pending {
   readonly kind: StatementKind | null;
   /** It may open, end or change a transaction: `kind` is neither `other` nor null. */
   readonly control: boolean;
-  readonly session: number | null;
+  /** Cleared when its callback session retires (`retireSession`): it no longer touches one. */
+  session: number | null;
   columns: readonly WireColumnMeta[] | null;
   readonly frames: FramePayload[];
   /** Reset when the request is resent: a resent stream starts again at frame 0. */
@@ -1181,6 +1182,9 @@ export class ProtocolClient {
     for (const pending of this.#pending.values())
       if (pending.session === session && !pending.abandoned)
         throw new TypeError("A callback session still has pending requests");
+    // Its abandoned requests stay in flight; a giveUp or resend must not make it lost again.
+    for (const pending of this.#pending.values())
+      if (pending.session === session) pending.session = null;
     this.#sessions.delete(session);
     this.#lostCauses.delete(session);
   }
