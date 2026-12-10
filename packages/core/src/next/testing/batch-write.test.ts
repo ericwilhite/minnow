@@ -26,6 +26,19 @@ async function outcome(work: Promise<{ readonly affectedRows: number | null }>):
   }
 }
 
+/** `outcome` with the error's message. */
+async function withMessage(
+  work: Promise<unknown>,
+): Promise<Outcome & { readonly message?: string }> {
+  try {
+    await work;
+    return { ok: null };
+  } catch (error) {
+    const e = error as { code?: string; sqlState?: unknown; name?: string; message?: string };
+    return { code: e.code ?? e.name ?? "", state: e.sqlState, message: e.message ?? "" };
+  }
+}
+
 /**
  * The outcome with its error message, as a batch names the value: SQL's `$k: …` becomes
  * `column "name", row r: …` (slots are row-major), and the twin tables' prefixes are dropped.
@@ -243,12 +256,17 @@ for (const seed of seeds)
               // first value, in row-major order, that SQL refuses on its own, with SQL's message.
               // SQL checks every value's presence and encoding (22023, 22021) before converting
               // any, so a conversion refusal before it only matters for a conversion refusal.
-              const sizing = (state: unknown) => state === "22023" || state === "22021";
+              // Only a missing value (22023, "undefined is not a parameter value") and a zero byte
+              // (22021) are sizing refusals; other 22023s, such as "date text expected", convert.
+              const sizing = (refusal: { state?: unknown; message?: string }) =>
+                refusal.state === "22021" ||
+                (refusal.state === "22023" &&
+                  (refusal.message ?? "").includes("undefined is not a parameter value"));
               const refused = sqlWrite as { code: string; state: unknown; message?: string };
               const [, name = "", row = "0", detail = ""] = position;
               expect(detail).toBe(refused.message);
               const alone = async (c: number, r: number) =>
-                outcome(
+                withMessage(
                   db.transaction(async (tx) => {
                     const result = await tx.execute(
                       `INSERT INTO sql_t (${names[c] ?? ""}) VALUES ($1)`,
@@ -261,10 +279,14 @@ for (const seed of seeds)
                 at = Number(row) - 1;
               for (let r = 0; r <= at; r++)
                 for (let c = 0; c < (r === at ? named : names.length); c++) {
-                  const earlier = (await alone(c, r)) as { code?: string; state?: unknown };
+                  const earlier = (await alone(c, r)) as {
+                    code?: string;
+                    state?: unknown;
+                    message?: string;
+                  };
                   const outranks =
                     earlier.code === "MINNOW_PARAMETER_BIND" &&
-                    (sizing(earlier.state) || !sizing(refused.state));
+                    (sizing(earlier) || !sizing(refused));
                   expect(outranks, `${String(names[c])} row ${String(r + 1)} refuses first`).toBe(
                     false,
                   );
