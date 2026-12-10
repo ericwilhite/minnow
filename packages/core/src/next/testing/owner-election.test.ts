@@ -4200,4 +4200,148 @@ describe("item 3 adversarial findings: the silence bound holds across APIs and c
     await sleep(500);
     expect(seen.at(-1)).toEqual([[42]]);
   }, 15_000);
+
+  // ---- ADV3 (third adversarial pass on #173 at 850c651f) ----
+
+  it("ADV3-U1: a prepare abandoned at the bound leaves no prepared handle behind after the thaw", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+    const before = b.client.retainedPreparedCount;
+
+    w.hang = true;
+    const prepared = await timed(b.db.prepare("SELECT n FROM t WHERE id = $1"));
+    expect(prepared.ok).toBe(false);
+    expect(prepared.error).toBeInstanceOf(OwnerUnreachableError);
+
+    w.hang = false;
+    await until(() => b.client.pendingCount === 0 && !b.client.silent, 3_000);
+    await sleep(100);
+    // The caller never received the handle, so nobody can ever unprepare it.
+    expect(b.client.retainedPreparedCount).toBe(before);
+  }, 15_000);
+
+  it("ADV3-U2: a wall clock stepped back during the silence pushes the bound out by the step", async () => {
+    const w = nativeWorld();
+    const a = nativeTab(w, { settings: { aliveIntervalMs: 50 } });
+    await a.db.ready();
+    await a.db.execute("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    const b = nativeTab(w, { silentFailMs: 300, silenceDeadlineMs: 10_000 });
+    await b.db.ready();
+
+    w.hang = true;
+    const started = performance.now();
+    const read = b.db.query("SELECT n FROM t").then(
+      () => ({ ok: true, ms: performance.now() - started }),
+      () => ({ ok: false, ms: performance.now() - started }),
+    );
+    await sleep(50);
+    // NTP step, a manual clock change, a VM restored from a snapshot: Date.now() goes back 3 s.
+    const realNow = Date.now.bind(Date);
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() - 3_000);
+    try {
+      const outcome = await read;
+      expect(outcome.ok).toBe(false);
+      // Bound 300 ms + grace 75 ms; the hung owner must not keep the caller waiting 3 s longer.
+      expect(outcome.ms).toBeLessThan(1_000);
+    } finally {
+      spy.mockRestore();
+      w.hang = false;
+    }
+  }, 15_000);
+
+  it("ADV3-U3: once the silent owner is gone, calls wait for its replacement instead of failing as 'hung'", async () => {
+    const w = nativeWorld();
+    const base = nativeOwner(w);
+    const first: OwnerHandle[] = [];
+    // The first owner is ordinary; a replacement recovers for 1.5 s, reporting progress.
+    const startOwner: StartOwner = (init) => {
+      if (first.length === 0) {
+        const handle = base(init);
+        first.push(handle);
+        return handle;
+      }
+      const listeners: Array<(phase: string) => void> = [];
+      const started = (async () => {
+        for (let i = 0; i < 15; i++) {
+          for (const listener of listeners) listener(`recovering ${String(i)}`);
+          await sleep(100);
+        }
+        return base(init);
+      })();
+      return {
+        ready: started.then((h) => h.ready),
+        stopped: started.then((h) => h.stopped),
+        progress: (listener) => {
+          listeners.push(listener);
+        },
+        lifecycle: () => undefined,
+        terminate: () => {
+          void started.then((h) => h.terminate());
+        },
+        stepDown: async (reason) => {
+          const h = await started;
+          await h.stepDown?.(reason);
+        },
+      };
+    };
+    const makeTab = () => {
+      const client = new ProtocolClient();
+      const connector = new OwnerConnector({
+        database: "db",
+        client,
+        locks: w.registry.context(),
+        openBroker: () => {
+          const { port1, port2 } = new MessageChannel();
+          w.broker.accept(port1, port2);
+          cleanups.push(() => {
+            port1.close();
+            port2.close();
+          });
+          return port2;
+        },
+        startOwner,
+        context: (): HostContext => ({
+          kind: "page",
+          visible: true,
+          platform: { mobile: false },
+          superseded: false,
+        }),
+        settings: { aliveIntervalMs: 50 },
+        retryMs: 50,
+        silentFailMs: 300,
+        silenceDeadlineMs: 10_000,
+        brokerBoundMs: 10_000,
+      });
+      cleanups.push(() => connector.close());
+      return { client, connector };
+    };
+    const a = makeTab();
+    await a.connector.start();
+    await a.client.query("CREATE TABLE t (id INT PRIMARY KEY, n INT)");
+    await a.client.query("INSERT INTO t VALUES (1, 7)");
+    const b = makeTab();
+    await b.connector.start();
+
+    w.hang = true;
+    const failed = await timed(b.client.query("SELECT n FROM t"));
+    expect(failed.error).toBeInstanceOf(OwnerUnreachableError);
+    expect(b.client.silent).toBe(true);
+    // The hung owner's worker is killed (the browser's hang monitor, its tab closed): its locks
+    // go, and b's host-lock watch starts a replacement.
+    a.connector.close();
+    first[0]?.terminate();
+    w.hang = false;
+    await until(() => b.connector.status === "connecting", 2_000);
+    await sleep(100);
+    // Mid-startup: the old owner is known dead, a new one is coming.
+    const during = await timed(b.client.query("SELECT n FROM t WHERE id = $1", [1]));
+    expect(
+      during.ok,
+      `${String(during.ms)} ms: ${String(during.error)} (status ${b.connector.status})`,
+    ).toBe(true);
+  }, 20_000);
 });

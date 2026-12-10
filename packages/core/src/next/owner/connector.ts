@@ -598,7 +598,7 @@ export class OwnerConnector {
           this.#disarmUnresponsive();
           // The next deadline counts from now, with the backoff the rounds have reached: a resume
           // is not an answer (B5-p2d review 2, D2).
-          this.#silence.roundAt = Date.now();
+          this.#silence.roundAt = performance.now();
           this.#activity();
           return;
         }
@@ -1109,7 +1109,7 @@ export class OwnerConnector {
         this.#disarmSilentFail();
       return;
     }
-    if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - Date.now());
+    if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - performance.now());
     if (this.#silentFailTimer === null && !this.#client.silent) this.#armSilentFail();
   }
 
@@ -1137,7 +1137,7 @@ export class OwnerConnector {
           (this.#client.pendingCount === 0 && this.#client.liveCount === 0)
         )
           return;
-        const silentFor = Date.now() - this.#client.lastHeardAt;
+        const silentFor = performance.now() - this.#client.lastHeardAt;
         if (silentFor < bound) {
           this.#armSilentFail();
           return;
@@ -1145,16 +1145,16 @@ export class OwnerConnector {
         // Heard nothing since the grace began (or it has not begun): ping, then look again.
         if (graceFrom === null || this.#client.lastHeardAt > graceFrom) {
           this.#client.ping();
-          this.#armSilentFail(Date.now());
+          this.#armSilentFail(performance.now());
           return;
         }
         this.#client.ownerSilent(
-          `it sent nothing for ${String(silentFor)} ms; it may be hung or frozen, ` +
+          `it sent nothing for ${String(Math.round(silentFor))} ms; it may be hung or frozen, ` +
             "and no other tab can take over while it holds the database",
           new OwnerUnresponsiveError(bound),
         );
       },
-      Math.max(0, due - Date.now()),
+      Math.max(0, due - performance.now()),
     );
   }
 
@@ -1222,7 +1222,7 @@ export class OwnerConnector {
       };
     }
     const state = this.#silence;
-    const now = Date.now();
+    const now = performance.now();
     if (state.probeAt === null) {
       const due = this.#silenceDueAt();
       if (now < due) {
@@ -1299,6 +1299,8 @@ export class OwnerConnector {
         () => {
           if (this.#watch !== watch) return;
           this.#watch = null;
+          this.#lostToSilence = false;
+          this.#client.ownerGone();
           const hosting = this.#hosting;
           if (hosting !== null) {
             this.#hosting = null;

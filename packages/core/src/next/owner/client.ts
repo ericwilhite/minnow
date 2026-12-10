@@ -535,14 +535,15 @@ export class ProtocolClient {
 
   /**
    * When the client last heard from its owner (any message), or when its requests came into
-   * flight if later (`now()` clock): the connector's silence deadline (protocol.ts
+   * flight if later (`performance.now()` clock, so a wall-clock step cannot move the silence
+   * bound): the connector's silence deadline (protocol.ts
    * `SILENCE_DEADLINE_MS`) counts from here.
    */
   get lastHeardAt(): number {
     return this.#lastHeardAt;
   }
 
-  /** When the last message from an owner arrived (`now()` clock), 0 before any. */
+  /** When the last message from an owner arrived (`performance.now()` clock), 0 before any. */
   get lastMessageAt(): number {
     return this.#lastMessageAt;
   }
@@ -781,6 +782,11 @@ export class ProtocolClient {
     }
   }
 
+  /** The silent owner is gone (its lock was released, it stepped down): the silence is over. */
+  ownerGone(): void {
+    this.#silent = null;
+  }
+
   /** Whether the owner is known silent (`ownerSilent`) and has not spoken since. */
   get silent(): boolean {
     return this.#silent !== null;
@@ -943,7 +949,7 @@ export class ProtocolClient {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- parameter getters can close the client during structuredClone.
     if (this.#closed) throw new ClientClosedError();
     // Nothing was in flight: silence counts from now, not from an idle stretch before.
-    if (this.#pending.size === 0 && this.#live.size === 0) this.#lastHeardAt = this.#now();
+    if (this.#pending.size === 0 && this.#live.size === 0) this.#lastHeardAt = performance.now();
     this.#live.add(state);
     this.#startLive(state);
     this.onActivity?.();
@@ -1652,7 +1658,7 @@ export class ProtocolClient {
     if (control && session === 0) this.#session0.unresolvedControl++;
     // Silence is counted from when requests came into flight, not from an idle stretch before.
     // A live subscription keeps the owner sending `alive`, so its silence counts as well.
-    if (this.#pending.size === 0 && this.#live.size === 0) this.#lastHeardAt = this.#now();
+    if (this.#pending.size === 0 && this.#live.size === 0) this.#lastHeardAt = performance.now();
     this.#pending.set(seq, pending);
     if (cursor !== null) {
       cursor.dictionaries = pending.dictionaries;
@@ -1959,7 +1965,7 @@ export class ProtocolClient {
   }
 
   #receive(message: OwnerMessage): void {
-    this.#lastHeardAt = this.#now();
+    this.#lastHeardAt = performance.now();
     this.#lastMessageAt = this.#lastHeardAt;
     if (this.#silent !== null) {
       // The owner spoke: the silence is over, and the connector arms its deadline again.
@@ -2153,6 +2159,12 @@ export class ProtocolClient {
       case "prepared": {
         const pending = this.#pending.get(message.seq);
         if (pending === undefined) return;
+        if (pending.abandoned) {
+          // Its caller already failed and never saw the handle: release it on the owner.
+          this.#settle(message.seq);
+          this.#queueUnprepare(message.id);
+          return;
+        }
         this.#preparedKinds.set(message.id, message.statementKind);
         this.#settle(message.seq);
         pending.resolve(
