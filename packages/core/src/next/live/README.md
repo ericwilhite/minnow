@@ -2,8 +2,8 @@
 
 This directory is private. Native cancellation uses the lazy executor resource fence described
 below. B6 owns the facade, lossless result decoder and adapter binding;
-package exports stay unchanged until cutover. The public behavior change is described in the
-site changelog's unreleased section.
+package exports stay unchanged until cutover. The unreleased 1.0 behavior notes live in
+`packages/core/src/next/CHANGELOG.md`.
 
 - `LiveRuntime` belongs to one native owner. `composeEngine().live` creates it lazily from the
   native writer's `ChangeFeed`. Ordinary committed changes use the table dependency index;

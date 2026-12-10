@@ -31,8 +31,8 @@ keep working unchanged.
 Anything with OPFS synchronous access handles: current Chrome, Firefox, Safari 16.4+, and Edge.
 Two gaps to know about: Firefox and Safari private browsing have no OPFS at all, and the store must live in
 a dedicated worker (`{ kind: "opfs", name }` through the worker client just works; the main thread cannot
-hold synchronous handles). Where OPFS is unavailable, [IndexedDB](/docs/storage/indexeddb) is the
-durable fallback, and the worker client can make that choice itself:
+hold synchronous handles). Where OPFS is unavailable — including Firefox and Safari private windows —
+[IndexedDB](/docs/storage/indexeddb) is the durable fallback, and the worker client falls back to it automatically with `auto`:
 
 ```ts
 const store = { kind: "auto", name: "shop" }; // Reuses existing data; prefers OPFS for a new name

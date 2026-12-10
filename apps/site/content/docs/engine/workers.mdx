@@ -389,13 +389,17 @@ or `{ kind: "opfs" }` descriptor before the application switched to `auto`, or w
 cleared — opens that database and records the store then, so the switch never starts an empty
 one beside it. When `navigator.storage.getDirectory()` refuses OPFS outright in private browsing
 (`SecurityError`, `UnknownError`, or `NotSupportedError`), no OPFS database can exist in that
-context and `auto` falls back to IndexedDB. If an existence probe fails with a permission, I/O,
-or other unexpected error after obtaining a storage root — or with an unexpected error from
-`getDirectory()` — resolution rejects with that error; uncertainty is never treated as an absent
-database.
+context and `auto` falls back to IndexedDB. If a brand-new `auto` database (none existed on either
+store) passes the initial probe and opening OPFS is then refused with `SecurityError` or
+`NotSupportedError` without leaving an OPFS database behind, `openAutoStore()` releases its
+reservation and falls back to IndexedDB automatically. If an existence probe fails with a
+permission, I/O, or other unexpected error after obtaining a storage root — or with an unexpected
+error from `getDirectory()` — resolution rejects with that error; uncertainty is never treated as
+an absent database.
 The choice must commit before its adapter opens. A successful IndexedDB request followed by a
-transaction abort rejects the open; deleting a remembered choice also waits for commit.
-When you delete the database, call `forgetStoreChoice(name)` from
+transaction abort rejects the open; deleting a remembered choice also waits for commit. If the
+`minnowdb-store-choice` database is damaged and missing its `choices` object store, Minnow
+rebuilds it automatically. When you delete the database, call `forgetStoreChoice(name)` from
 `@minnowdb/core` as well, so the name can decide afresh.
 
 `auto` is served by the generic entry and by `@minnowdb/core/worker/auto`, which bundles the two

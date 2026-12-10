@@ -22,6 +22,8 @@ const docs = (page: string) =>
     new URL(`../../../../../apps/site/content/docs/${page}`, import.meta.url),
     "utf8",
   ).replace(/\s+/g, " ");
+const nextChangelog = () =>
+  readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8").replace(/\s+/g, " ");
 const n = (bytes: number) => bytes.toLocaleString("en-US");
 
 /** A mark's share of its table's slots: at the load limit, and just after the table doubled. */
@@ -46,14 +48,14 @@ it("states the deletion mark sizes the sizing module charges", () => {
   );
   expect(memory).toContain(`a mark costs from about ${String(least)} to ${String(most)} bytes`);
   expect(memory).toContain("A table whose marks were partly pruned keeps its capacity");
-  const changelog = docs("changelog.mdx");
+  const changelog = nextChangelog();
   expect(changelog).toContain(
     `${n(MARK_FIRST_BYTES)} bytes for a table's first mark and about ${String(least)} to ${String(most)} bytes for each further one`,
   );
 });
 
 it("states the index leaf sizes the sizing module charges", () => {
-  const changelog = docs("changelog.mdx");
+  const changelog = nextChangelog();
   expect(changelog).toContain(
     `An index's first leaf is alone (${n(ORDERED_SOLO_BYTES)} bytes), and each next shared array holds twice as many leaves, up to 16 (${n(ORDERED_SLAB_BYTES)} bytes, ${n(ORDERED_LEAF_BYTES)} a leaf), so a small table's index asks for ${n(ORDERED_SOLO_BYTES)} bytes, not ${n(ORDERED_SLAB_BYTES)}.`,
   );
