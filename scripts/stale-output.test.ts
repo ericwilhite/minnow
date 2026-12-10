@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import ts from "typescript";
 import { afterEach, expect, it } from "vitest";
-import { pruneStaleOutputs, sourceFor, staleOutputs } from "./lib/stale-output.mts";
+import { pruneStaleOutputs, sourceFor } from "./lib/stale-output.mts";
 
 const scratch: string[] = [];
 afterEach(() => {
@@ -20,6 +20,13 @@ function checkout(files: Record<string, string>): string {
   return root;
 }
 
+/** What `pruneStaleOutputs` deleted, relative to `root` and sorted. */
+function prune(root: string): string[] {
+  return pruneStaleOutputs(root)
+    .map((file) => relative(root, file))
+    .sort();
+}
+
 /** `tsc -b` on the given projects, in this process. */
 function build(root: string, projects: readonly string[]): void {
   const host = ts.createSolutionBuilderHost(ts.sys);
@@ -32,24 +39,20 @@ function build(root: string, projects: readonly string[]): void {
 }
 
 it("maps each output to the exact sources that emit it", () => {
-  const present = new Set([
-    "packages/p/src/a.ts",
-    "packages/p/src/b.cts",
-    "packages/p/src/c.mts",
-    "packages/p/src/fixture.json",
-  ]);
-  const exists = (path: string) => present.has(path);
+  const present = new Set(["a.ts", "b.cts", "c.mts", "fixture.json", "lib/dist/d.ts"]);
+  const exists = (path: readonly string[]) => present.has(path.join("/"));
+  const source = (output: string) => sourceFor(output.split("/"), exists);
   for (const output of ["a.js", "a.d.ts", "a.js.map", "b.cjs", "b.d.cts", "c.mjs", "c.d.mts"])
-    expect(sourceFor(`packages/p/dist/${output}`, exists), output).not.toBeNull();
-  expect(sourceFor("packages/p/dist/fixture.json", exists)).toBe("packages/p/src/fixture.json");
+    expect(source(output), output).not.toBeNull();
+  expect(source("fixture.json")).toEqual(["fixture.json"]);
+  // A directory named dist inside the sources is an ordinary directory.
+  expect(source("lib/dist/d.js")).toEqual(["lib", "dist", "d.ts"]);
   // A source in another format does not keep an output: b.cts emits no b.js, a.ts no a.cjs.
-  expect(staleOutputs(["packages/p/dist/b.js", "packages/p/dist/a.cjs"], exists)).toEqual([
-    "packages/p/dist/b.js",
-    "packages/p/dist/a.cjs",
-  ]);
+  expect(source("b.js")).toBeNull();
+  expect(source("a.cjs")).toBeNull();
   // Not compiler output: never a candidate.
   for (const other of [".npmignore", ".tsbuildinfo", "README.md"])
-    expect(sourceFor(`packages/p/dist/${other}`, exists), other).toBeUndefined();
+    expect(source(other), other).toBeUndefined();
 });
 
 it("rebuilds a project whose sources leave and come back (A, then B, then A)", () => {
@@ -76,7 +79,7 @@ it("rebuilds a project whose sources leave and come back (A, then B, then A)", (
   // Branch B has no such project: its source and configuration are gone, so nothing builds it.
   rmSync(join(root, "packages/p/src"), { recursive: true });
   rmSync(join(root, "packages/p/tsconfig.json"));
-  expect(pruneStaleOutputs(root).sort()).toEqual([
+  expect(prune(root)).toEqual([
     "packages/p/dist/.tsbuildinfo",
     "packages/p/dist/index.d.ts",
     "packages/p/dist/index.js",
@@ -104,22 +107,39 @@ it("keeps packaging metadata and current output, and leaves linked trees alone",
   mkdirSync(join(root, "packages/q"), { recursive: true });
   symlinkSync(join(cache, "dist"), join(root, "packages/q/dist"));
   symlinkSync(join(cache, "next"), join(root, "packages/p/next"));
-  expect(pruneStaleOutputs(root).sort()).toEqual([
-    "packages/p/dist/.tsbuildinfo",
-    "packages/p/dist/gone.js",
-  ]);
+  expect(prune(root)).toEqual(["packages/p/dist/.tsbuildinfo", "packages/p/dist/gone.js"]);
   expect(existsSync(join(root, "packages/p/dist/kept.js"))).toBe(true);
   expect(existsSync(join(root, "packages/p/dist/.npmignore"))).toBe(true);
   expect(existsSync(join(cache, "dist/orphan.js"))).toBe(true);
   expect(existsSync(join(cache, "next/dist/orphan.js"))).toBe(true);
 });
 
+it.skipIf(process.platform === "win32")(
+  "deletes exactly the file it listed, whatever its name holds",
+  () => {
+    // On POSIX a backslash is an ordinary name character: odd\\name.js is one stale file, and
+    // odd/name.js is another file entirely, with a source.
+    const root = checkout({
+      "packages/p/src/odd/name.ts": "",
+      "packages/p/dist/odd/name.js": "",
+    });
+    writeFileSync(join(root, "packages/p/dist/odd\\name.js"), "");
+    expect(prune(root)).toEqual(["packages/p/dist/odd\\name.js"]);
+    expect(existsSync(join(root, "packages/p/dist/odd/name.js"))).toBe(true);
+    expect(existsSync(join(root, "packages/p/dist/odd\\name.js"))).toBe(false);
+  },
+);
+
 it("leaves a current tree, its .tsbuildinfo included, untouched", () => {
   const root = checkout({
     "packages/p/src/a.ts": "",
     "packages/p/dist/a.js": "",
+    // A source directory named dist emits into dist/…/dist/.
+    "packages/p/src/lib/dist/example.ts": "",
+    "packages/p/dist/lib/dist/example.js": "",
+    "packages/p/dist/lib/dist/example.d.ts": "",
     "packages/p/dist/.tsbuildinfo": "{}",
   });
-  expect(pruneStaleOutputs(root)).toEqual([]);
+  expect(prune(root)).toEqual([]);
   expect(existsSync(join(root, "packages/p/dist/.tsbuildinfo"))).toBe(true);
 });
