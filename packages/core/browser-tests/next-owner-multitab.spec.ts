@@ -205,7 +205,41 @@ test("F9 a hung owner worker stalls the other tab; its read then fails with no e
   // query() cannot change the database.
   expect(read.ms).toBeGreaterThan(20_000);
   expect(read).toMatchObject({ ok: false, error: "OwnerUnreachableError", effect: "none" });
-  expect(read.message).toMatch(/was a read and changed nothing/u);
+  expect(read.message).toMatch(/read outside any transaction and changed nothing/u);
+});
+
+test("F10 a healthy owner running a long query keeps answering well inside 12 s", async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(240_000);
+  const name = dbName("busy");
+  const a = await seeded(page, name, true);
+  const b = await tab(await context.newPage());
+  await b.evaluate(async (url) => {
+    const run = (await import(url)) as { recordPortMessages(): void };
+    run.recordPortMessages();
+  }, RUN);
+  await call(b, "open", name, { store, broker: true });
+  const shapes = [
+    "SELECT count(*) AS c FROM generate_series(1, 120000000) AS g(i) WHERE i % 7 = 3",
+    "SELECT sum(x) AS s FROM (SELECT i % 1000 AS k, sum(i) AS x FROM generate_series(1, 8000000) AS g(i) GROUP BY i % 1000) AS q",
+    "SELECT max(i) AS m FROM (SELECT i FROM generate_series(1, 3000000) AS g(i) ORDER BY i % 9973, i DESC) AS q",
+  ];
+  const results: unknown[] = [];
+  for (const sql of shapes) {
+    await call(a, "startProbes", 200);
+    const long = await call(b, "silenceDuring", sql);
+    const probes = await call(a, "stopProbes");
+    results.push({ sql: sql.slice(0, 60), long, probes });
+    expect(long.ok, JSON.stringify(long)).toBe(true);
+    if (sql.includes("120000000")) expect(long.ms).toBeGreaterThan(12_000);
+    // The waiting client hears its owner (`alive`, frames) and another tab's read is answered
+    // far inside item 3's 12 s bound: a busy owner is never mistaken for a hung one.
+    expect(long.maxGapMs).toBeLessThan(3_000);
+    expect(probes.worstMs).toBeLessThan(3_000);
+  }
+  record("F10-busy-owner", { results });
 });
 
 test("F8 a closed owner's next open in the same page (OPFS_OWNER_OPEN_UNREACHABLE shape)", async ({

@@ -40,7 +40,19 @@ async function timed(run: () => Promise<{ rows?: unknown }>): Promise<Outcome> {
     return {
       ok: true,
       ms: Math.round(performance.now() - start),
-      ...(Array.isArray(rows) ? { rows: rows.slice(0, 5) } : {}),
+      ...(Array.isArray(rows)
+        ? {
+            // BigInt does not cross page.evaluate: report it as text.
+            rows: (rows.slice(0, 5) as Array<Record<string, unknown>>).map((row) =>
+              Object.fromEntries(
+                Object.entries(row).map(([key, value]) => [
+                  key,
+                  typeof value === "bigint" ? String(value) : value,
+                ]),
+              ),
+            ),
+          }
+        : {}),
     };
   } catch (error) {
     return {
@@ -181,6 +193,71 @@ export async function wipe(name: string): Promise<void> {
   for await (const [entry] of (root as unknown as { entries(): AsyncIterable<[string]> }).entries())
     if (entry.includes(name))
       await root.removeEntry(entry, { recursive: true }).catch(() => undefined);
+}
+
+/**
+ * Records when this page's MessagePorts receive anything (owner replies, `alive`), so a test can
+ * read the longest silence a waiting client sees. Install before `open()`.
+ */
+const heard: number[] = [];
+export function recordPortMessages(): void {
+  const descriptor = Object.getOwnPropertyDescriptor(MessagePort.prototype, "onmessage");
+  // Accessors taken off the prototype and called with an explicit receiver below.
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const get = descriptor?.get as ((this: MessagePort) => unknown) | undefined;
+  // eslint-disable-next-line @typescript-eslint/unbound-method
+  const set = descriptor?.set as ((this: MessagePort, value: unknown) => void) | undefined;
+  if (get === undefined || set === undefined) return;
+  Object.defineProperty(MessagePort.prototype, "onmessage", {
+    configurable: true,
+    get(this: MessagePort) {
+      return get.call(this);
+    },
+    set(this: MessagePort, handler: ((event: MessageEvent) => void) | null) {
+      set.call(
+        this,
+        handler === null
+          ? null
+          : (event: MessageEvent) => {
+              heard.push(performance.now());
+              handler.call(this, event);
+            },
+      );
+    },
+  });
+}
+
+/** Runs `sql` and reports its time and the longest gap between port messages meanwhile. */
+export async function silenceDuring(sql: string): Promise<Outcome & { maxGapMs: number }> {
+  const start = performance.now();
+  heard.length = 0;
+  const outcome = await query(sql);
+  const times = [start, ...heard.filter((t) => t >= start), performance.now()];
+  let maxGapMs = 0;
+  for (let i = 1; i < times.length; i++)
+    maxGapMs = Math.max(maxGapMs, (times[i] ?? 0) - (times[i - 1] ?? 0));
+  return { ...outcome, maxGapMs: Math.round(maxGapMs) };
+}
+
+/** Sends `SELECT 1` every `everyMs` until `stop()`; returns the slowest answer. */
+let probing: { stop: boolean; worst: number; count: number } | null = null;
+export function startProbes(everyMs: number): void {
+  const state = { stop: false, worst: 0, count: 0 };
+  probing = state;
+  void (async () => {
+    while (!state.stop) {
+      const outcome = await query("SELECT 1");
+      state.worst = Math.max(state.worst, outcome.ms);
+      state.count++;
+      await new Promise((resolve) => setTimeout(resolve, everyMs));
+    }
+  })();
+}
+export function stopProbes(): { worstMs: number; count: number } {
+  const state = probing;
+  if (state === null) return { worstMs: -1, count: 0 };
+  state.stop = true;
+  return { worstMs: state.worst, count: state.count };
 }
 
 export function hangOwner(ms: number): void {
