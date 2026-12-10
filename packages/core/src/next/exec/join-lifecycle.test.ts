@@ -598,7 +598,7 @@ describe("review B7-p2c-1 #3: join work is bounded by key bytes", () => {
   it("a dictionary probe batch hashes and looks up each entry once (reviewer: 3,879 ms)", () => {
     const store = new ColumnStore(types, FREE);
     for (const batch of batchesOf(types, rows.slice(0, 2), { batchRows: 2 }))
-      store.append(batch.columns, null, 0, batch.length);
+      expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
     const layout = new KeyLayout([TEXT], [false]);
     const scratch = new KeyScratch(layout, 2048, FREE);
     const table = JoinTable.build(store, [0], layout, 0, FREE, scratch);
@@ -685,7 +685,7 @@ describe("review B7-p2c-2: every byte of key work is in a step", () => {
       ]);
       const store = new ColumnStore(types2, FREE);
       for (const batch of batchesOf(types2, keyRows))
-        store.append(batch.columns, null, 0, batch.length);
+        expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
       const layout = new KeyLayout([TEXT], [false]);
       const scratch = new KeyScratch(layout, 2048, FREE);
       const work = new KeyWork();
@@ -752,7 +752,7 @@ describe("review B7-p2c-2: every byte of key work is in a step", () => {
       ],
       { batchRows: 1 },
     ))
-      store.append(batch.columns, null, 0, batch.length);
+      expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
     const layout = new KeyLayout([TEXT], [false]);
     const scratch = new KeyScratch(layout, 2048, FREE);
     const work = new KeyWork();
@@ -854,7 +854,7 @@ describe("review B7-p2c-3: no key work past a due step", () => {
         for (const left of [1, 12, 13, 4096, at + 1, at + 2, n - at, KEY_STEP_BYTES]) {
           const store = new ColumnStore([TEXT, INT], FREE);
           for (const batch of batchesOf([TEXT, INT], keyRows))
-            store.append(batch.columns, null, 0, batch.length);
+            expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
           const layout = new KeyLayout([TEXT], [false]);
           const scratch = new KeyScratch(layout, 2048, FREE);
           const work = new KeyWork();

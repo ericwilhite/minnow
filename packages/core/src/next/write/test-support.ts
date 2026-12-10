@@ -400,9 +400,11 @@ export function texts(values: ReadonlyArray<string | null>): FlatVector {
     ? new Uint32Array(Math.ceil(values.length / 32))
     : null;
   values.forEach((value, k) => {
-    if (value === null) builder.appendEmpty();
-    else {
-      builder.appendString(value);
+    if (value === null) {
+      if (builder.appendEmpty() !== "ok") throw new RangeError("test text vector did not fit");
+    } else {
+      if (builder.appendString(value) !== "ok")
+        throw new RangeError("test text vector did not fit");
       if (validity !== null) validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
     }
   });

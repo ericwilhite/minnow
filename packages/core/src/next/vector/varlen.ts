@@ -144,6 +144,7 @@ export class VarlenBuilder {
     this.#offsets[this.#rows] = this.#used;
   }
 
+  /** @mustUse */
   appendBytes(source: Uint8Array, start = 0, end = source.length): AppendResult {
     const result = this.#admit(end - start);
     if (result !== "ok") return result;
@@ -153,7 +154,10 @@ export class VarlenBuilder {
     return "ok";
   }
 
-  /** Encodes a JS string (input boundary only: parameters, literals, inserted rows). */
+  /**
+   * Encodes a JS string (input boundary only: parameters, literals, inserted rows).
+   * @mustUse
+   */
   appendString(value: string): AppendResult {
     const length = utf8Length(value);
     const result = this.#admit(length);
@@ -164,7 +168,10 @@ export class VarlenBuilder {
     return "ok";
   }
 
-  /** An empty slot (for a null row; the validity bitmap carries the null). */
+  /**
+   * An empty slot (for a null row; the validity bitmap carries the null).
+   * @mustUse
+   */
   appendEmpty(): AppendResult {
     if (this.#rows + 1 >= this.#offsets.length) return "full";
     this.#close();

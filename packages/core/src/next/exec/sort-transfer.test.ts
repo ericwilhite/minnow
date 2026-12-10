@@ -140,7 +140,7 @@ it("moves only a complete unchanged tight source chunk", async () => {
     [INT],
     Array.from({ length: 2048 }, (_, i) => [i]),
   ))
-    store.append(batch.columns, null, 0, batch.length);
+    expect(store.append(batch.columns, null, 0, batch.length)).toBe(batch.length);
   const slice = new Slice(4, new TaskClock(() => 0));
   const source = await runSliced(gatherSource(store, 0, slice), slice, () => undefined);
   const ids = Int32Array.from({ length: 2048 }, (_, i) => i);

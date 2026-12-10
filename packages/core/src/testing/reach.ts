@@ -11309,6 +11309,20 @@ export const PUBLICATION_PRESSURE_REACH = [
 ] as const;
 
 /** Modification rows larger than their parameters (next/testing/modify-row-progress.test.ts). */
+/** Window value functions over wide text under swept caps (window-wide-values.test.ts). */
+export const WINDOW_WIDE_VALUE_REACH = [
+  "lag",
+  "lead",
+  "first_value",
+  "nth_value",
+  "rank by a wide key",
+  "select",
+  "insert",
+  "stored exactly",
+  "returned exactly",
+  "refused typed",
+] as const;
+
 export const MODIFY_ROW_PROGRESS_REACH = [
   "insert",
   "update",

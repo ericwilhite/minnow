@@ -533,6 +533,7 @@ export class ColumnStore {
    * Appends rows of `vectors` (one per store column): active rows `ids[from … from + count)` (or
    * `from … from + count` when `ids` is null). Returns how many it appended, in order; fewer than
    * `count` when the charge refused (or, in single-chunk mode, the chunk or its byte target filled).
+   * @mustUse
    */
   append(
     vectors: readonly Vector[],
@@ -566,6 +567,7 @@ export class ColumnStore {
    * null row. Columns map store-to-store by position (`columns[c]` is the source column of `c`);
    * `columns[c] < 0` skips column c: its slots are left unwritten (empty for varlen), for a
    * caller that never reads them (the window's partition column, emitted as a constant).
+   * @mustUse
    */
   appendFrom(
     source: ColumnStore,

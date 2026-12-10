@@ -19,7 +19,7 @@ function textVector(values: string[]): FlatVector {
     allocate: () => true,
     free: () => undefined,
   });
-  for (const value of values) builder.appendString(value);
+  for (const value of values) expect(builder.appendString(value)).toBe("ok");
   return {
     form: "flat",
     type: { kind: "text" },

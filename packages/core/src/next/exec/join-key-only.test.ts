@@ -53,7 +53,7 @@ for (const seed of seedsFor("next-join-key-only", [0xb701, 0xb702]))
           store.truncate(0);
           reads = 0;
           const source = new ColumnStore([], { allocate: () => true, free: () => undefined });
-          source.append([], null, 0, 1);
+          expect(source.append([], null, 0, 1)).toBe(1);
           try {
             expect(store.appendFrom(source, [], Int32Array.of(-1, 0, 0), 0, 3)).toBe(3);
           } finally {
