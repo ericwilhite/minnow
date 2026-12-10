@@ -1235,6 +1235,27 @@ export class WritePathImpl implements WritePath, EngineHooks {
 
   // ── Open and recovery ────────────────────────────────────────────────────────────────────
 
+  /**
+   * Test observation only (null in production): an admitted step's relief awaiting the flushes it
+   * scheduled (`#relieve`), by the step's admission token (`admit`'s `token`), with the tables whose
+   * frozen memtables it awaits; then, once that wait ends however it ends, the same token with
+   * null. A flush another loop runs for those memtables (one begun before the step) runs on the
+   * step's behalf while the window is open (next/write/step-hold.test.ts `watchStepWaits`).
+   */
+  static observeRelief: ((step: object, flushing: readonly number[] | null) => void) | null = null;
+
+  /**
+   * Test observation only (null in production): runs each flush of a table, from its funding to
+   * its end, and each merge attempt inside `nameWork(kind, table, …)`, so a test can name the work
+   * a governor request was made for. A flush's metadata growth and a merge's grow the writer's
+   * accounts under the same labels, made outside every step; only this tells them apart. A merge
+   * is named too because it is scheduled at a flush's end and would inherit that flush's context
+   * (next/write/step-hold.test.ts `watchStepWaits`).
+   */
+  static nameWork:
+    (<T>(kind: "flush" | "merge", table: number, work: () => Promise<T>) => Promise<T>) | null =
+    null;
+
   /** Simulated crash (test support): the abandoned engine never closes, as when its worker
    * dies with its governor; a new engine may then claim the same governor. */
   static abandonForCrash(path: WritePathImpl): void {
@@ -4783,7 +4804,8 @@ export class WritePathImpl implements WritePath, EngineHooks {
     // memtable it opened: a first round that continues the transaction's memtable reserves one the
     // next round then uses. Two per memtable opened, exactly (#89 r3 review P3-1: the `+ 1` held
     // two spare pins; an instrumented count over 604 steps never exceeded this, and met it in 479).
-    this.#stepPins = rows === undefined ? 0 : 2 * Math.ceil(rows / this.#memtableRows);
+    this.#stepExecutionPins = rows === undefined ? 0 : 2 * Math.ceil(rows / this.#memtableRows);
+    this.#stepPins = this.#stepExecutionPins;
     // The step's rows are held from here to its last allocation (`stepStored`): a growth its
     // relief or its wait is granted lands in the row account, and the drain that granted it may
     // serve a queued admission whose reclaim would take them back before the append (G1). Until
@@ -4874,9 +4896,12 @@ export class WritePathImpl implements WritePath, EngineHooks {
    * part way beside a queued request, 346 bytes, although it completes alone).
    */
   #stepPins = 0;
-  /** The step's rows and the pins it may still reserve. */
+  /** What the mutation needs when it starts. Relief may spend fallback pins to freeze live
+   * memtables, but the final quote must fund the mutation's full quota again. */
+  #stepExecutionPins = 0;
+  /** The step's rows and its full execution pin quota, quoted before the mutation starts. */
   #stepNeed(bytes: number, growth: (() => number) | undefined): number {
-    return bytes + (growth?.() ?? 0) + this.#stepPins * pinBytes(STATE_PIN);
+    return bytes + (growth?.() ?? 0) + this.#stepExecutionPins * pinBytes(STATE_PIN);
   }
 
   #holdStep(bytes: number, growth: (() => number) | undefined, heldOnly = false): void {
@@ -4915,6 +4940,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const previous = this.#stepHold;
     this.#stepHold = this.#credits.holdRowsWhileWaiting(need);
     this.#stepNeedAt = full ? { need, held: true } : null;
+    if (full) this.#stepPins = this.#stepExecutionPins;
     previous?.();
   }
 
@@ -4948,6 +4974,26 @@ export class WritePathImpl implements WritePath, EngineHooks {
     return true;
   }
 
+  /**
+   * Holds `bytes` more beside the admitted step's hold, or beside a native command's prepared row
+   * step (`WriteCredits.extendRowStep`), when the governor grants them at once: never a wait, so
+   * a live re-key capture (`#reserveRekeys` in write/transaction.ts) can skip its work if they do
+   * not fit now. False when they do not fit now, or no step is admitted.
+   */
+  reserveBeside(bytes: number): boolean {
+    if (bytes <= 0) return true;
+    this.#check();
+    if (this.#stepHold === null) return this.#credits.extendRowStep(bytes);
+    const rows = this.#credits.rows;
+    const held = Math.max(0, this.#credits.rowWaitFloor - rows.allocated - rows.loaned);
+    if (!this.#headroom(held + bytes)) return false;
+    const previous = this.#stepHold;
+    this.#stepHold = this.#credits.holdRowsWhileWaiting(held + bytes);
+    this.#stepNeedAt = null;
+    previous();
+    return true;
+  }
+
   /** Test observation only: an admitted step's rows are held (`admit` to `stepStored`). */
   get stepHeld(): boolean {
     return this.#stepHold !== null;
@@ -4960,6 +5006,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
     const release = this.#stepHold;
     this.#stepHold = null;
     this.#stepPins = 0;
+    this.#stepExecutionPins = 0;
     this.#stepNeedAt = null;
     release?.();
   }
@@ -5157,14 +5204,25 @@ export class WritePathImpl implements WritePath, EngineHooks {
       if (stage !== null) await this.#stage(stage, signal);
       signal?.throwIfAborted();
       this.#scheduleFlush();
-      if (signal) {
-        // These operations own only committed data/log work. They remain owned by the
-        // write path when this command cancels; no command buffer/undo is abandoned.
-        await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
-        await waitCommandMaintenance(this.#flushes, signal);
-      } else {
-        await this.#appender.flush();
-        await this.#flushes;
+      const observe = step === undefined ? null : WritePathImpl.observeRelief;
+      observe?.(
+        need(step),
+        [...this.#tables.values()]
+          .filter((state) => state.view.memtables.some((memtable) => memtable.state === "frozen"))
+          .map((state) => state.tableId),
+      );
+      try {
+        if (signal) {
+          // These operations own only committed data/log work. They remain owned by the
+          // write path when this command cancels; no command buffer/undo is abandoned.
+          await this.#commandLogMaintenance.wait(() => this.#appender.flush(), signal);
+          await waitCommandMaintenance(this.#flushes, signal);
+        } else {
+          await this.#appender.flush();
+          await this.#flushes;
+        }
+      } finally {
+        observe?.(need(step), null);
       }
       this.#check();
       if (this.#funded(bytes, growth, step)) return;
@@ -6878,7 +6936,13 @@ export class WritePathImpl implements WritePath, EngineHooks {
   }
 
   #flushTable(state: TableState, set: readonly Memtable[], through: number): Promise<void> {
-    const flush = this.#metadataAsync(() => this.#writeFlush(state, set, through));
+    const named = WritePathImpl.nameWork;
+    const flush =
+      named === null
+        ? this.#metadataAsync(() => this.#writeFlush(state, set, through))
+        : named("flush", state.tableId, () =>
+            this.#metadataAsync(() => this.#writeFlush(state, set, through)),
+          );
     this.#flushing.set(state, flush);
     const done = () => {
       if (this.#flushing.get(state) === flush) this.#flushing.delete(state);
@@ -8643,9 +8707,14 @@ export class WritePathImpl implements WritePath, EngineHooks {
         let done = false;
         for (const divisor of [1, 4]) {
           try {
-            await this.#metadataRetry(() =>
-              this.#merge(job.state, job.indexId, job.plan, job.inputs, divisor),
-            );
+            const merge = () =>
+              this.#metadataRetry(() =>
+                this.#merge(job.state, job.indexId, job.plan, job.inputs, divisor),
+              );
+            const named = WritePathImpl.nameWork;
+            await (named === null
+              ? merge()
+              : named("merge", job.state.tableId, async () => merge()));
             done = true;
             break;
           } catch (error) {

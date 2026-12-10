@@ -200,6 +200,11 @@ export class KeyWriter {
     this.bytes = new Uint8Array(initialBytes);
   }
 
+  /** The size `reset` shrinks the buffer back to. */
+  get initialBytes(): number {
+    return this.#initialBytes;
+  }
+
   reset(): void {
     this.length = 0;
     if (this.bytes.length > this.#initialBytes) {

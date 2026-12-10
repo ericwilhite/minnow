@@ -809,6 +809,25 @@ function columnIndex(def: TableDef): ReadonlyMap<number, number> {
 /** Segments a view builds one at a time (`segmentAt`) before it builds its list instead. */
 export const SPARSE_SEGMENTS = 16;
 
+/** Locates a row in the groups then memtables without pinning or building segment wrappers. */
+export function rowLocator({ memtables, groups }: TableView, rowId: number): number {
+  for (let k = memtables.length - 1; k >= 0; k--) {
+    const first = need(memtables[k]).firstRowId;
+    if (first <= rowId) return packLocator(groups.count + k, rowId - first);
+  }
+  // Last group whose first row id ≤ rowId.
+  let lo = 0;
+  let hi = groups.count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (groups.firstRowId(mid) <= rowId) lo = mid + 1;
+    else hi = mid;
+  }
+  const segment = lo - 1;
+  if (segment < 0) throw new RangeError(`Row ${String(rowId)} is not in this view`);
+  return packLocator(segment, rowId - groups.firstRowId(segment));
+}
+
 export class TableSnapshotImpl implements TableSnapshot {
   readonly tableId: number;
   readonly schemaVersion: number;
@@ -1148,23 +1167,7 @@ export class TableSnapshotImpl implements TableSnapshot {
    * columns), then the memtables. Nothing per view is materialized.
    */
   locator(rowId: number): number {
-    const memtables = this.tableView.memtables;
-    const groups = this.tableView.groups;
-    for (let k = memtables.length - 1; k >= 0; k--) {
-      const first = need(memtables[k]).firstRowId;
-      if (first <= rowId) return packLocator(groups.count + k, rowId - first);
-    }
-    // Last group whose first row id ≤ rowId.
-    let lo = 0;
-    let hi = groups.count;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (groups.firstRowId(mid) <= rowId) lo = mid + 1;
-      else hi = mid;
-    }
-    const segment = lo - 1;
-    if (segment < 0) throw new RangeError(`Row ${String(rowId)} is not in this view`);
-    return packLocator(segment, rowId - groups.firstRowId(segment));
+    return rowLocator(this.tableView, rowId);
   }
 
   /** The row id a locator names. */

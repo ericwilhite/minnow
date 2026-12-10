@@ -15303,6 +15303,34 @@ export const LIVE_KEY_PAST_TARGET_REACH = [
   "a NUMERIC or uuid column shares a key past the target",
 ] as const;
 
+/** Live deletes, updates, cascades and ON CONFLICT arbiters each admit a step before allocating. */
+export const LIVE_KEY_WRITER_STEPS_REACH = [
+  "a delete chunk of 2,048 rows",
+  "a delete's key batch grows past 4 KiB",
+  "tombstones open a memtable",
+  "a delete marks rows of a durable group",
+  "a delete encodes referenced keys",
+  "an update's halves share a step",
+  "an update changes an indexed key",
+  "arbiter keys past 4 KiB",
+  "a cascade delete",
+  "a re-key capture taken",
+  "a re-key reservation refused, the rows reset",
+  "an update keeps wide index keys",
+  "a delete step copies keys into its undo entries",
+  "a delete step's mark tables grow",
+] as const;
+
+/** An UPDATE prices each unchanged index for one copy of the key and two entries. */
+export const LIVE_UPDATE_KEPT_KEYS_REACH = [
+  "an index whose keys the update keeps",
+  "a kept index beside a changed one",
+  "a kept index's delta already holds keys",
+  "old keys shared by several rows",
+  "only kept indexes, and their deltas grow",
+  "a chunk of 2,048 rows",
+] as const;
+
 /** NUMERIC parameters from a client's numbers and text, against numeric_in and its typmod. */
 export const NUMERIC_CLIENT_BIND_REACH = [
   "number",

@@ -82,9 +82,14 @@ test("a wide write under metadata pressure releases the writer turn for a second
 
   const admissions = () => a.evaluate(() => (window as TestPage).metadataAdmissions);
   const before = await admissions();
-  const wide = sql(a, "UPDATE t SET v = $1", 4 << 20);
+  let settled = false;
+  const wide = sql(a, "UPDATE t SET v = $1", 4 << 20).finally(() => {
+    settled = true;
+  });
   const other = (async () => {
-    await expect.poll(admissions).toBeGreaterThan(before);
+    // Admission can now fund the write without reaching metadata growth. If it does wait, send
+    // the competing write while it still holds the turn, as in the original stall.
+    await expect.poll(async () => settled || (await admissions()) > before).toBe(true);
     return test.step(
       "the second tab's write finishes without closing the owner",
       async () => {
@@ -93,18 +98,26 @@ test("a wide write under metadata pressure releases the writer turn for a second
       { timeout: 10_000 },
     );
   })();
-  const [refused] = await Promise.all([wide, other]);
-  expect(refused).toEqual({ sqlState: "53200" });
+  const [outcome] = await Promise.all([wide, other]);
+  const refused = "sqlState" in outcome;
+  if (refused) {
+    expect(outcome).toEqual({ sqlState: "53200" });
+    expect(await admissions()).toBeGreaterThan(before);
+  } else expect(outcome).toEqual({ rows: [] });
   expect(await sql(b, "SELECT id FROM t ORDER BY id")).toEqual({
     rows: [1, 2, 3].map((id) => ({ id })),
   });
+  const size = refused ? 1_500_000 : 4 << 20;
   for (const id of [1, 2, 3]) {
-    const unchanged = await b.evaluate(async (id) => {
-      const client = (window as TestPage).minnow;
-      const result = await client.execute("SELECT v FROM t WHERE id = $1", [id]);
-      return result.rows()[0]?.v === "x".repeat(1_500_000);
-    }, id);
-    expect(unchanged, `row ${String(id)} is unchanged`).toBe(true);
+    const matches = await b.evaluate(
+      async ({ id, size }) => {
+        const client = (window as TestPage).minnow;
+        const result = await client.execute("SELECT v FROM t WHERE id = $1", [id]);
+        return result.rows()[0]?.v === "x".repeat(size);
+      },
+      { id, size },
+    );
+    expect(matches, `row ${String(id)} reflects the outcome`).toBe(true);
   }
   expect(await sql(b, "SELECT id FROM progress")).toEqual({ rows: [{ id: 42 }] });
 });

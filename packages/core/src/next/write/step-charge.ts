@@ -43,7 +43,7 @@ import {
 function freshDeltaBytes(t: Pick<StepTable, "replay">): number {
   return KEY_DELTA_INITIAL_BYTES + (t.replay === true ? KEY_DELTA_OBJECT_BYTES : 0);
 }
-import type { Memtable } from "./memtable.js";
+import { MEMTABLE_BYTES, type Memtable } from "./memtable.js";
 import { MemtableMemoryError, need } from "./bytes.js";
 
 /** Per-row undo an insert of a table with full-text columns keeps (write/transaction.ts). */
@@ -582,6 +582,249 @@ function largestKeyBytes(
       if (fixed + bytes > largest) largest = fixed + bytes;
     }
   return largest;
+}
+
+/** Keys a step encodes into the live key batch, one set at a time: `columnIds` of `columns`, and
+ * for arbiter keys (`decimals`) each decimal's width past the live bound's 32 bytes. */
+interface KeySet {
+  readonly columns: readonly Vector[];
+  readonly columnIds: readonly number[];
+  readonly decimals?: true;
+}
+
+/**
+ * The live key batch's growth for a step whose widest set of keys (`sets`, encoded one at a time,
+ * the writer reset between them) is bounded by `widest` bytes: its writer from the 4 KiB `#encode`
+ * leaves it at (`keyWriterBytes`), past the batch target sized from the largest key of any set
+ * (`largestKeyBytes`, as `liveKeyBatchBytes`), and its offsets past 65.
+ */
+export function keyBatchGrowth(
+  t: StepTable,
+  plan: RowPlan,
+  widest: number,
+  sets: readonly KeySet[],
+): number {
+  let largest = 0;
+  if (widest > BATCH_TARGET_BYTES)
+    for (const set of sets)
+      largest = Math.max(
+        largest,
+        largestKeyBytes(t, set.columns, plan, set.columnIds) +
+          (set.decimals === true ? decimalExcess(t, set.columns, plan, set.columnIds) : 0),
+      );
+  return keyWriterBytes(widest, largest) + (plan.count + 1 > 65 ? 4 * (plan.count + 1) : 0);
+}
+
+/** The most any one row's decimal key columns among `columnIds` encode past 32 bytes each (an
+ * arbiter's key, encoded before a decimal past 128 bits is refused). */
+function decimalExcess(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  columnIds: readonly number[],
+): number {
+  let bytes = 0;
+  const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
+  for (const columnId of columnIds) {
+    const vector = t.key(columns, columnId);
+    if (layoutOf(vector.type) !== "decimal") continue;
+    let most = 0;
+    for (let i = plan.from; i < plan.from + plan.count; i++) {
+      sourceSlot(vector, plan.rows === null ? i : (plan.rows[i] ?? 0), slot);
+      if (slot.index < 0 || slot.flat.data.layout !== "decimal") continue;
+      most = Math.max(most, 1 + decimalKeyBytes(slot.flat.data, slot.index) - 32);
+    }
+    bytes += most;
+  }
+  return bytes;
+}
+
+/**
+ * A live delete step (write/transaction.ts `#deleteStep`; LIVE_KEY_WRITER_UNSTEPPED): a DELETE's
+ * or a cascade's chunk, or an UPDATE chunk's delete half and parent-key checks, which its insert
+ * half's step carries. They allocated outside any admission, on the row account's on-demand growth,
+ * and were refused 53200 part way beside a finite holder instead of waiting for it.
+ */
+export interface DeleteStep {
+  /** The deleted rows' stored columns, in catalog order. */
+  readonly old: readonly Vector[];
+  /** An UPDATE's new versions, encoded here only for parent-key checks or a combined step. */
+  readonly next?: readonly Vector[];
+  /** The insert half runs under the same hold, so it may add keys to the tombstones' deltas. */
+  readonly combined?: boolean;
+  readonly plan: RowPlan;
+  /** Indexes other tables' foreign keys reference: their keys are encoded and copied for parent
+   * checks, even where the index is invalid. */
+  readonly referenced: ReadonlySet<number>;
+  /** An UPDATE's indexes whose keys its new versions keep (none of their columns assigned): each
+   * key is in the delta once, its tombstone's and its new version's entries both under it
+   * (`KeyDelta.add` finds the key before it inserts one). */
+  readonly kept?: ReadonlySet<number>;
+}
+
+/**
+ * What a delete step allocates on the row account (write/transaction.ts `#deleteRows`): a memtable
+ * for its tombstones when the newest one does not take them (`liveMemtable(table, 0)`), each valid
+ * index's tombstones in that memtable's key delta, every tombstone a new key at the live bound
+ * (`tombstoneBytes`, no distinct-key pass, as live inserts), the deletion marks (`marks`,
+ * `markTablesPeak`), and the key batch at the widest index it encodes (`keyBatchGrowth`; the
+ * writer is reset after each index, so the widest, not their sum).
+ *
+ * An UPDATE's tombstones and new keys go into the same delta, one after the other: priced apart,
+ * the second append can cross a doubling neither crosses alone, so each delta is priced for both
+ * at once (twice the entries; old and new keys, or the old keys alone for an index whose keys the
+ * UPDATE keeps, `kept`). Its insert half charges its own delta growth
+ * again (`stepCharge`): an over-charge of that growth, never an under-charge.
+ */
+export function deleteGrowth(t: StepTable, d: DeleteStep, marks: number): number {
+  const live = t.live();
+  const usable = live !== undefined && memtableTakes(live, t.def.schemaVersion, 0);
+  const entries = d.plan.count * (d.combined === true ? 2 : 1);
+  let bytes = (usable ? 0 : emptyMemtableBytes(t)) + marks,
+    widest = 0;
+  const sets: KeySet[] = [];
+  for (const index of t.def.indexes) {
+    const valid = !t.invalid(index.id);
+    const referenced = d.referenced.has(index.id);
+    if (!valid && !referenced) continue;
+    const old = keyBytes(t, d.old, d.plan, index.columnIds);
+    const next =
+      d.next === undefined || (d.combined !== true && !referenced)
+        ? 0
+        : keyBytes(t, d.next, d.plan, index.columnIds);
+    widest = Math.max(widest, old, next);
+    sets.push({ columns: d.old, columnIds: index.columnIds });
+    if (d.next !== undefined && (d.combined === true || referenced))
+      sets.push({ columns: d.next, columnIds: index.columnIds });
+    // A kept key is one key with two entries; a changed one, two keys.
+    const kept = d.kept?.has(index.id) === true;
+    if (valid)
+      bytes += tombstoneBytes(
+        usable ? live.deltas.get(index.id) : undefined,
+        entries,
+        kept || d.combined !== true ? old : old + next,
+        kept ? d.plan.count : entries,
+      );
+  }
+  return bytes + keyBatchGrowth(t, d.plan, widest, sets);
+}
+
+/** A combined UPDATE chooses its insert memtable after it tombstones the old rows. When those
+ * tombstones could fill the live receiver, fund the larger of both placements before mutating. */
+export function updateInsertGrowth(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  deletion: DeleteStep,
+  marks: number,
+): number {
+  const insert = stepCharge(t, columns, plan);
+  const live = t.live();
+  if (!takesRows(t, live, plan.count) || live.rowCount === 0) return insert;
+  let afterDelete = live.bytes + marks;
+  for (const index of t.def.indexes)
+    if (!t.invalid(index.id))
+      afterDelete += tombstoneBytes(
+        live.deltas.get(index.id),
+        deletion.plan.count,
+        keyBytes(t, deletion.old, deletion.plan, index.columnIds),
+      );
+  return afterDelete < MEMTABLE_BYTES
+    ? insert
+    : Math.max(insert, stepCharge({ ...t, live: () => undefined }, columns, plan));
+}
+
+/**
+ * The widest of a delete step's tombstone keys (`deleteGrowth`'s key term for one index: its old
+ * keys, and an UPDATE's new keys unless the index keeps them), at the live bound. A chunk whose
+ * widest passes the batch target is split into steps as an insert's wide steps are
+ * (write/transaction.ts `#deleteSlices`), so no one step is charged all its rows' tombstones.
+ */
+export function deleteKeyBytes(t: StepTable, d: DeleteStep): number {
+  let widest = 0;
+  for (const index of t.def.indexes) {
+    if (t.invalid(index.id) && !d.referenced.has(index.id)) continue;
+    const kept = d.next === undefined || d.kept?.has(index.id) === true;
+    widest = Math.max(
+      widest,
+      keyBytes(t, d.old, d.plan, index.columnIds) +
+        (kept ? 0 : keyBytes(t, need(d.next), d.plan, index.columnIds)),
+    );
+  }
+  return widest;
+}
+
+/**
+ * A delete step's per-row metadata, as `rowMetadata` is an insert's: each row's undo entry, its
+ * copy of every valid index's key, and the copies parent-key checks keep of referenced keys.
+ */
+export function deleteMetadata(t: StepTable, d: DeleteStep): number {
+  let bytes = 96 * d.plan.count;
+  for (const index of t.def.indexes) {
+    const copies = (t.invalid(index.id) ? 0 : 1) + (d.referenced.has(index.id) ? 1 : 0);
+    if (copies > 0)
+      bytes += copies * (keyBytes(t, d.old, d.plan, index.columnIds) + 48 * d.plan.count);
+  }
+  return bytes;
+}
+
+/**
+ * An ON CONFLICT arbiter step (write/transaction.ts `conflicts`): every arbiter's keys encoded,
+ * one index at a time, and copied (`arbiterKeyBytes`). Its growth is the key batch at the widest.
+ */
+export function arbiterGrowth(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  indexes: ReadonlyArray<{ readonly columnIds: readonly number[] }>,
+): number {
+  let widest = 0;
+  for (const index of indexes)
+    widest = Math.max(widest, arbiterKeyBytes(t, columns, plan, index.columnIds));
+  return keyBatchGrowth(
+    t,
+    plan,
+    widest,
+    indexes.map((index) => ({ columns, columnIds: index.columnIds, decimals: true })),
+  );
+}
+
+/** The arbiter keys' copies (`arbiterGrowth`): each key and its array slot. */
+export function arbiterMetadata(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  indexes: ReadonlyArray<{ readonly columnIds: readonly number[] }>,
+): number {
+  let bytes = 0;
+  for (const index of indexes)
+    bytes += arbiterKeyBytes(t, columns, plan, index.columnIds) + 48 * plan.count;
+  return bytes;
+}
+
+/**
+ * An arbiter's key bytes: the live bound (`keyBytes`), and for a decimal its value's own width past
+ * that bound's 32 bytes. Arbiter keys are encoded before the rows are stored, so before a decimal
+ * past 128 bits is refused ("numeric-past-128-bits"): a 1,000-digit one is a 507-byte key.
+ */
+function arbiterKeyBytes(
+  t: StepTable,
+  columns: readonly Vector[],
+  plan: RowPlan,
+  columnIds: readonly number[],
+): number {
+  let bytes = keyBytes(t, columns, plan, columnIds);
+  const slot: { flat: FlatVector | null; index: number } = { flat: null, index: -1 };
+  for (const columnId of columnIds) {
+    const vector = t.key(columns, columnId);
+    if (layoutOf(vector.type) !== "decimal") continue;
+    for (let i = plan.from; i < plan.from + plan.count; i++) {
+      sourceSlot(vector, plan.rows === null ? i : (plan.rows[i] ?? 0), slot);
+      if (slot.index < 0 || slot.flat.data.layout !== "decimal") continue;
+      bytes += Math.max(0, 1 + decimalKeyBytes(slot.flat.data, slot.index) - 32);
+    }
+  }
+  return bytes;
 }
 
 /** Whether `liveMemtable` keeps `live` for the step and every row lands in its last chunk,

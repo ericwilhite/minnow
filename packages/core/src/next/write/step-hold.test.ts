@@ -74,11 +74,23 @@ const sleep = (ms: number) =>
 const ROW_WAIT = "write path memtable";
 /** The step a governor request is made for: the work run inside `stepTag.run(tag, …)`. */
 const stepTag = new AsyncLocalStorage<object>();
+/** The flush or merge a governor request is made for (`WritePathImpl.nameWork`). */
+const workTag = new AsyncLocalStorage<{
+  readonly kind: "flush" | "merge";
+  readonly table: number;
+}>();
 /** One request a step waits on in the governor; `left`: when it left the queue (`clock`). */
 interface StepWait {
   readonly label: string;
   left?: number;
+  /** The steps it is listed under now: the step that made it, or the steps it is credited to. */
+  readonly steps: Set<object>;
+  /** Made outside every step, inside a flush of this table (`WritePathImpl.nameWork`). */
+  readonly flush?: number | undefined;
 }
+/** The writer's own growth (credits.ts `#growTo`): the only waits made outside a step that may be
+ * credited to one (`watchStepWaits`). */
+const WRITER_GROWTH = "complete grow write";
 /** One step's view in `watchStepWaits`. */
 interface StepView {
   /** Its requests waiting in the governor now, by label. */
@@ -92,7 +104,16 @@ interface StepView {
  * stall detector replaced). An `admit` or `admitGroup` made inside `stepTag.run(tag, …)` is the
  * step's: its row wait, its metadata growth (credits.ts `#growTo`), and the growth of a flush its
  * relief runs on its call path. Work begun outside the step, such as an earlier write's flush
- * still running, keeps the context it began in and is never the step's.
+ * still running, keeps the context it began in and is the step's only while the step's relief
+ * awaits that flush (`WritePathImpl.observeRelief`, by the step's admission token, naming the
+ * tables whose frozen memtables it awaits): then the writer's growth (`WRITER_GROWTH`) made inside
+ * a flush of one of those tables (`WritePathImpl.nameWork`) is credited to the step, under its
+ * own label, from the window's opening (a growth already queued is listed then) until it leaves
+ * the queue or the window closes. Only that flush's: a merge grows the same account under the same
+ * label, and the step's relief does not await it (#115 in a narrower window). Credited before the
+ * window, an earlier flush's growth released the other holder before the step had begun (#115);
+ * never credited, the step's relief waited on that growth beside a holder the harness never
+ * released, and the governor's stall detector ended it (LIVE_KEY_WRITER_UNSTEPPED, seed 14850).
  * A request is listed from its call until it leaves the queue: `onLeave`, which the governor runs
  * as it serves or withdraws it, or its settlement. Once the microtasks have run, a listed one is
  * queued, since the governor queues a request it cannot serve in the call itself. `tick` orders
@@ -106,22 +127,68 @@ function watchStepWaits() {
   /** The first of each step's requests the governor's stall detector ended. */
   const stalls = new Map<object, string>();
   let clock = 0;
+  /** Steps whose relief awaits a flush now, with the tables it awaits (`observeRelief`). */
+  const relieving = new Map<object, ReadonlySet<number>>();
+  /** Each admission token's step (`observeRelief` names the token, run inside the step's tag). */
+  const tokens = new WeakMap<object, object>();
+  const observed = new Map<object, object>();
+  /** The writer's growth made outside every step inside a flush, still listed. */
+  const outside = new Set<StepWait>();
+  const list = (step: object, wait: StepWait) => {
+    const listed = waits.get(step) ?? new Set<StepWait>();
+    waits.set(step, listed);
+    listed.add(wait);
+    wait.steps.add(step);
+  };
+  const unlist = (step: object, wait: StepWait) => {
+    waits.get(step)?.delete(wait);
+    wait.steps.delete(step);
+  };
+  WritePathImpl.observeRelief = (token, flushing) => {
+    let step = tokens.get(token);
+    if (step === undefined) {
+      step = stepTag.getStore();
+      if (step === undefined) return;
+      tokens.set(token, step);
+      observed.set(token, step);
+    }
+    if (flushing !== null && flushing.length > 0) {
+      const tables = new Set(flushing);
+      relieving.set(step, tables);
+      for (const wait of outside) if (tables.has(need(wait.flush))) list(step, wait);
+    } else {
+      relieving.delete(step);
+      for (const wait of outside) unlist(step, wait);
+    }
+  };
+  WritePathImpl.nameWork = (kind, table, work) => workTag.run({ kind, table }, work);
   const enter = (label: string) => {
     const tag = stepTag.getStore();
-    if (tag === undefined) return null;
-    const list = waits.get(tag) ?? new Set<StepWait>();
-    waits.set(tag, list);
-    const wait: StepWait = { label };
-    list.add(wait);
+    const named = workTag.getStore();
+    const flush = named?.kind === "flush" ? named.table : undefined;
+    const wait: StepWait = { label, steps: new Set(), flush };
+    if (flush !== undefined && label.startsWith(WRITER_GROWTH)) {
+      outside.add(wait);
+      for (const [step, tables] of relieving) if (tables.has(flush)) list(step, wait);
+    } else if (named === undefined && tag !== undefined) list(tag, wait);
+    else return null;
+    // Leaves once, when the governor serves or withdraws it (`onLeave`) or it settles: its own
+    // tick, never the window's closing.
     const leave = () => {
-      if (list.delete(wait)) wait.left = ++clock;
+      if (wait.left !== undefined) return;
+      wait.left = ++clock;
+      outside.delete(wait);
+      for (const step of [...wait.steps]) waits.get(step)?.delete(wait);
     };
     return {
       leave,
       settled: (made: Promise<unknown>) => {
         made.then(leave, (error: unknown) => {
+          // The steps it was listed under when the stall detector ended it: their stall.
+          const steps = [...wait.steps];
           leave();
-          if (error instanceof GovernorStallError && !stalls.has(tag)) stalls.set(tag, label);
+          if (error instanceof GovernorStallError)
+            for (const step of steps) if (!stalls.has(step)) stalls.set(step, label);
         });
       },
     };
@@ -161,7 +228,14 @@ function watchStepWaits() {
     }),
     /** The next leave time, for a request this does not watch. */
     tick: () => ++clock,
+    /** Whether the step's relief awaits a flush now (`WritePathImpl.observeRelief`). */
+    relieving: (tag: object) => relieving.has(tag),
+    /** The admission tokens each step's relief was observed under. */
+    tokens: (tag: object) =>
+      [...observed].filter(([, step]) => step === tag).map(([token]) => token),
     restore() {
+      WritePathImpl.observeRelief = null;
+      WritePathImpl.nameWork = null;
       prototype.admit = admit;
       prototype.admitGroup = admitGroup;
     },
@@ -295,9 +369,10 @@ interface History {
   readonly preRows?: number;
   readonly preWide?: boolean;
   /** A request asked the writer to reclaim between the earlier writes and the statement: its idle
-   * live memtable spilled (frozen), and that flush publishes once the step has settled, so the
-   * statement finds no live memtable (UPDATE's delete half opens one, and pins its state, before
-   * the step's admission and hold). */
+   * live memtable spilled (frozen), and that flush is held at its publish until the step's relief
+   * awaits it (`watchStepWaits` `relieving`), so the statement finds no live memtable (UPDATE's
+   * delete half opens one, and pins its state, inside the step). Held until the step settled, it
+   * waited on the step whose relief waited on it: the harness's cycle, not the engine's. */
   readonly spilled?: boolean;
   /** Metadata each flush charges while it writes its groups beside the step
    * (`tuning.flushMetadataBytes`): at 512 KiB and above, more than the writer's idle credit, so
@@ -342,6 +417,8 @@ interface Outcome {
   readonly rBehind: boolean;
   /** R, queued behind, was served once the step's row wait had been. */
   readonly rAfter: boolean;
+  /** The statement's rows stored once it ended (ids below 1000, `width` wide): 0 when refused. */
+  readonly stored: number;
 }
 
 /** One history: R queued behind the waiting step, or (`withR` false) the step alone. */
@@ -668,8 +745,13 @@ async function history(h: History, withR = true, released?: () => void): Promise
           );
         // The other holder and the tight metadata stay until the step is written, refused or
         // waiting on its own request: the freezes before its wait meet them every run, whatever
-        // the machine's speed.
-        const gate = await settledOrWaiting("the step", write, governor, steps.step(stepId));
+        // the machine's speed. A spilled flush held at its publish is released once the step's
+        // relief awaits it.
+        const gate = await settledOrWaiting("the step", write, governor, steps.step(stepId), () => {
+          if (h.spilled !== true || !steps.relieving(stepId)) return false;
+          openSpillFlush?.();
+          return true;
+        });
         expectOwnWait("the step", gate);
         const early = gate.result;
         const waited = path.maintenance.rowWaits > waitsBefore;
@@ -729,13 +811,30 @@ async function history(h: History, withR = true, released?: () => void): Promise
         expect(await within(queued, 6_000), "R settles once the statement has ended").not.toBe(
           PENDING,
         );
+        let stored = 0;
+        if (path.failure === null) {
+          const view = path.pin();
+          try {
+            stored = (await rowsOf(view, t)).filter(
+              (row) => Number(row[0]) < 1000 && String(row[1]).length === h.width,
+            ).length;
+          } finally {
+            view.release();
+          }
+        }
         if (ended === "committed") {
           const view = path.pin();
           try {
-            const stored = (await rowsOf(view, t))
-              .filter((row) => Number(row[0]) < 1000)
-              .map((row) => [row[0], String(row[1]).length]);
-            expect(stored, "every row the step wrote").toEqual(ids.map((id) => [id, h.width]));
+            const stored = (await rowsOf(view, t)).filter((row) => Number(row[0]) < 1000);
+            const value = "w".repeat(h.width);
+            expect(
+              stored.map((row) => row[0]),
+              "every row the step wrote",
+            ).toEqual(ids);
+            expect(
+              stored.every((row) => row[1] === value),
+              "each row has the new value",
+            ).toBe(true);
           } finally {
             view.release();
           }
@@ -756,6 +855,7 @@ async function history(h: History, withR = true, released?: () => void): Promise
           rowWaited,
           rBehind,
           rAfter,
+          stored,
         };
       } finally {
         if (result === "pending") {
@@ -992,6 +1092,304 @@ it("funds a flush's growth from a commit window that closes while it waits, besi
 
 it("funds a flush's growth from a closing commit window and free memory together, beside a holder kept for good", async () => {
   await flushBesideClosingWindow(10 * MiB, 3 * 1024, false);
+}, 60_000);
+
+// LIVE_KEY_WRITER_UNSTEPPED's harness credit (#115's rule), pinned: an earlier write's flush loop,
+// begun outside the step, runs a flush the step's relief awaits, and that flush's metadata growth
+// queues beside the other holder. It is the step's wait only while the step's relief awaits it
+// (`WritePathImpl.observeRelief`): listed under its own label, never as the row wait; it leaves when
+// the governor serves it, not when the window closes; and the stall detector ending it is the
+// step's stall. Never credited, the harness kept the other holder and the step stalled (seed 14850
+// on the WIP, 3/10).
+for (const holder of ["lets go", "keeps"] as const)
+  it(`credits an earlier flush's growth to the step only while its relief awaits it (holder ${holder})`, async () => {
+    Governor.stallAfterMs = 5_000;
+    let charging = false;
+    let reachedPublish: (() => void) | null = null;
+    let resume: (() => void) | null = null;
+    let hold: Promise<void> | null = null;
+    const harness = new Harness("strict", "memory", 2, undefined, {
+      flushMetadataBytes: () => (charging ? 2 * MiB : 0),
+      beforeFlushPublish: () => {
+        const held = hold;
+        hold = null;
+        if (held === null) return Promise.resolve();
+        reachedPublish?.();
+        return held;
+      },
+      merges: { mode: "off" },
+    });
+    const governor = new Governor(32 * MiB);
+    Object.defineProperty(harness, "governor", { value: governor });
+    const path = await harness.open();
+    const engine = WritePathImpl.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply)
+    const admit = engine.admit;
+    const admitted: object[] = [];
+    engine.admit = function (this: WritePathImpl, ...args: Parameters<WritePathImpl["admit"]>) {
+      if (args[4] !== undefined) admitted.push(args[4]);
+      return admit.apply(this, args);
+    };
+    const steps = watchStepWaits();
+    const undo: Array<() => void> = [];
+    let other: Grant | null = null;
+    try {
+      const ids: number[] = [];
+      await autocommit(path, async (s) => {
+        for (const name of ["x", "t", "w"])
+          ids.push(
+            (
+              await s.changeCatalog({
+                kind: "createTable",
+                table: tableInput(name, [column("id", INT, false), column("v", TEXT)]),
+              })
+            ).id ?? 0,
+          );
+      });
+      const [x, t, w] = ids as [number, number, number];
+      await path.quiesce();
+      // Two full memtables, x's and t's, committed: one flush loop, begun here, outside the step,
+      // its first flush held at its publish.
+      const reached = new Promise<void>((resolve) => {
+        reachedPublish = resolve;
+      });
+      hold = new Promise<void>((resolve) => {
+        resume = resolve;
+      });
+      for (const table of [x, t]) {
+        await autocommit(path, async (s) => {
+          await s
+            .table(table)
+            .insert(batch(ints([1, 2]), texts(["a", "b"].map((v) => v.repeat(4096)))), null);
+        });
+        await autocommit(path, async (s) => {
+          await s.table(table).insert(batch(ints([3]), texts(["c".repeat(4096)])), null);
+        });
+      }
+      expect(await within(reached, 2_000), "the loop's first flush waits at its publish").not.toBe(
+        PENDING,
+      );
+      const tx = await path.begin();
+      const statement = tx.statement({ rules });
+      statement.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
+      // No idle credit of the writer's own but its metadata account's (the step's metadata minimum
+      // is funded, so its relief is its first wait), and no free memory but 64 KiB: another
+      // holder takes it.
+      const [rows, , ...rest] = path.writerHoldings().grants;
+      for (const grant of [need(rows), ...rest]) {
+        const idle = grant.held - grant.allocated - grant.loaned;
+        if (idle > 0 && grant.allocate(idle)) undo.push(() => grant.free(idle));
+      }
+      const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - 64 * 1024;
+      other = governor.tryAdmit({ label: "another holder", minimumBytes: free, spillable: false });
+      if (other === null) throw new Error("the other holder");
+      const rowWaits = path.maintenance.rowWaits;
+      charging = true;
+      const stepId = {};
+      const view = steps.step(stepId);
+      const write = stepTag
+        .run(stepId, async () => {
+          await statement
+            .table(w)
+            .insert(batch(ints([1, 2]), texts(["w", "w"].map((v) => v.repeat(MiB)))), null);
+        })
+        .then(
+          () => "written",
+          (error: unknown) => answerOf(error),
+        );
+      // Its relief awaits the held loop: the window opens before any growth of that loop is
+      // queued, and nothing of the loop's is the step's yet.
+      for (let i = 0; i < 400 && !steps.relieving(stepId); i++) await sleep(5);
+      expect(steps.relieving(stepId), "the step's relief awaits the loop").toBe(true);
+      expect(view.own(), "nothing credited before the loop's growth").toEqual([]);
+      // The loop's next flush, t's, charges its metadata growth: queued beside the other holder,
+      // made outside every step while the step's relief awaits it.
+      (resume as (() => void) | null)?.();
+      if (holder === "keeps") {
+        // Nothing releases: the stall detector ends the loop's growth, the step's stall.
+        const failed = await settledOrWaiting("the step", write, governor, view).then(
+          (outcome) => outcome.own,
+          (error: unknown) => answerOf(error),
+        );
+        if (Array.isArray(failed)) {
+          expect(failed.join(), "the credited wait").toMatch(/^complete grow write path metadata$/);
+          for (let i = 0; i < 1_600 && view.stalled() === undefined; i++) await sleep(5);
+        }
+        expect(view.stalled(), "the loop's growth ended by the stall detector is the step's").toBe(
+          "complete grow write path metadata",
+        );
+        return;
+      }
+      const gate = await settledOrWaiting("the step", write, governor, view);
+      expect(gate.result, "the step waits").toBe(PENDING);
+      // Under its own label, never the row wait: the step made no row wait.
+      expect(gate.own, "the loop's growth credited").toEqual(["complete grow write path metadata"]);
+      expect(path.maintenance.rowWaits, "no row wait of the step's").toBe(rowWaits);
+      const wait = steps.pending(stepId, "complete grow write path metadata");
+      expect(wait?.left, "listed until it leaves the queue").toBe(undefined);
+      other.close();
+      other = null;
+      for (const step of undo.splice(0)) step();
+      // The governor served it in that drain: it left then, with its own tick, while the step's
+      // relief still awaits the loop.
+      expect(wait?.left, "left when the governor served it").not.toBe(undefined);
+      expect(steps.relieving(stepId), "before the window closes").toBe(true);
+      expect(steps.of(stepId), "no wait listed once served").toEqual([]);
+      expect(await within(write, 8_000), "written").toBe("written");
+      await statement.end();
+      await (
+        await tx.commit(null)
+      ).durable;
+      expect(steps.relieving(stepId), "the window closed").toBe(false);
+      // Observed by the step's admission tokens, never the write path's state.
+      const observed = steps.tokens(stepId);
+      expect(observed.length, "observed").toBeGreaterThan(0);
+      for (const token of observed) expect(admitted, "an admission token").toContain(token);
+      expect(path.failure, "the write path stays usable").toBe(null);
+    } finally {
+      engine.admit = admit;
+      steps.restore();
+      other?.close();
+      for (const step of undo) step();
+      (resume as (() => void) | null)?.();
+      await harness.close();
+    }
+  }, 60_000);
+
+// The same window, #115's rule from the other side: a merge grows the writer's accounts under the
+// same label prefix, outside every step, while the step's relief awaits a flush. The step does not
+// await the merge, so its growth is never the step's (credited, the harness would release the other
+// holder for work the step is not blocked on).
+it("never credits a merge's growth to a step whose relief awaits a flush", async () => {
+  Governor.stallAfterMs = 5_000;
+  let merging = false;
+  let reachedPublish: (() => void) | null = null;
+  let resume: (() => void) | null = null;
+  let hold: Promise<void> | null = null;
+  const harness = new Harness("strict", "memory", 2, undefined, {
+    mergeCreditBytes: () => (merging ? 8 * MiB : 0),
+    beforeFlushPublish: () => {
+      const held = hold;
+      hold = null;
+      if (held === null) return Promise.resolve();
+      reachedPublish?.();
+      return held;
+    },
+    merges: { mode: "manual", fanIn: 2 },
+  });
+  const governor = new Governor(32 * MiB);
+  Object.defineProperty(harness, "governor", { value: governor });
+  const path = await harness.open();
+  const steps = watchStepWaits();
+  const undo: Array<() => void> = [];
+  let other: Grant | null = null;
+  let maintenance: Promise<string> | null = null;
+  try {
+    const ids: number[] = [];
+    await autocommit(path, async (s) => {
+      for (const name of ["m", "x", "t", "w"])
+        ids.push(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(name, [column("id", INT, false), column("v", TEXT)]),
+            })
+          ).id ?? 0,
+        );
+    });
+    const [m, x, t, w] = ids as [number, number, number, number];
+    // Two runs of m's, flushed: a merge is due when maintenance runs (manual merges).
+    for (const first of [1, 4]) {
+      await autocommit(path, async (s) => {
+        await s.table(m).insert(batch(ints([first, first + 1]), texts(["m", "m"])), null);
+      });
+      await autocommit(path, async (s) => {
+        await s.table(m).insert(batch(ints([first + 2]), texts(["m"])), null);
+      });
+      await path.quiesce();
+    }
+    const merges = path.maintenance.merges;
+    // Two full memtables, x's and t's, committed: one flush loop, its first flush held at its
+    // publish.
+    const reached = new Promise<void>((resolve) => {
+      reachedPublish = resolve;
+    });
+    hold = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    for (const table of [x, t]) {
+      await autocommit(path, async (s) => {
+        await s
+          .table(table)
+          .insert(batch(ints([1, 2]), texts(["a", "b"].map((v) => v.repeat(4096)))), null);
+      });
+      await autocommit(path, async (s) => {
+        await s.table(table).insert(batch(ints([3]), texts(["c".repeat(4096)])), null);
+      });
+    }
+    expect(await within(reached, 2_000), "the loop's first flush waits at its publish").not.toBe(
+      PENDING,
+    );
+    const tx = await path.begin();
+    const statement = tx.statement({ rules });
+    statement.waitHoldings = () => ({ grants: [], lent: path.writerHoldings() });
+    // As above: no idle credit but the metadata account's, no free memory but 64 KiB.
+    const [rows, , ...rest] = path.writerHoldings().grants;
+    for (const grant of [need(rows), ...rest]) {
+      const idle = grant.held - grant.allocated - grant.loaned;
+      if (idle > 0 && grant.allocate(idle)) undo.push(() => grant.free(idle));
+    }
+    const free = governor.capBytes - governor.reserveBytes - governor.usedBytes - 64 * 1024;
+    other = governor.tryAdmit({ label: "another holder", minimumBytes: free, spillable: false });
+    if (other === null) throw new Error("the other holder");
+    const stepId = {};
+    const view = steps.step(stepId);
+    const write = stepTag
+      .run(stepId, async () => {
+        await statement
+          .table(w)
+          .insert(batch(ints([1, 2]), texts(["w", "w"].map((v) => v.repeat(MiB)))), null);
+      })
+      .then(
+        () => "written",
+        (error: unknown) => answerOf(error),
+      );
+    for (let i = 0; i < 400 && !steps.relieving(stepId); i++) await sleep(5);
+    expect(steps.relieving(stepId), "the step's relief awaits the held flush").toBe(true);
+    // m's merge, outside every step, charges its credit: queued beside the other holder while the
+    // step's relief awaits the flush.
+    merging = true;
+    const queued = governor.queueLengths.holders;
+    maintenance = path.runMaintenance().then(
+      () => "merged",
+      (error: unknown) => answerOf(error),
+    );
+    for (let i = 0; i < 400 && governor.queueLengths.holders === queued; i++) await sleep(5);
+    expect(governor.queueLengths.holders, "the merge's growth waits").toBe(queued + 1);
+    expect(steps.relieving(stepId), "while the step's relief awaits the flush").toBe(true);
+    expect(view.own(), "the merge's growth is not the step's").toEqual([]);
+    expect(await within(write, 50), "the step still waits for its flush").toBe(PENDING);
+    other.close();
+    other = null;
+    for (const step of undo.splice(0)) step();
+    (resume as (() => void) | null)?.();
+    expect(await within(write, 8_000), "written").toBe("written");
+    expect(await within(maintenance, 8_000), "merged").toBe("merged");
+    expect(path.maintenance.merges, "the merge ran").toBeGreaterThan(merges);
+    await statement.end();
+    await (
+      await tx.commit(null)
+    ).durable;
+    expect(view.stalled(), "no stall").toBe(undefined);
+    expect(path.failure, "the write path stays usable").toBe(null);
+  } finally {
+    steps.restore();
+    other?.close();
+    for (const step of undo) step();
+    (resume as (() => void) | null)?.();
+    await maintenance;
+    await harness.close();
+  }
 }, 60_000);
 
 /** The write path's typed memory refusal (53200 over SQL), or the governor's. */
@@ -1417,41 +1815,119 @@ it("keeps every waiting step's rows from requests queued behind it, generated", 
   reach.assertReached();
 }, 900_000);
 
-// UPDATE's delete half grows its memtable's key delta before the step's admission, with no hold and
-// no wait: R queued first takes what it would grow into, and the UPDATE is refused there, typed,
-// before its effect, although it is written alone (#89 r3 review P2-3; 15361:2). Pre-existing on
-// main: the step's exact charge funds it (R* PR 3b, G4). Pinned as a typed refusal, so a change
-// that lets it escape untyped, or wait forever, fails here.
-it("refuses an R-first UPDATE's delete half before its admission, typed (3b, G4)", async () => {
-  const h: History = {
-    kind: "update",
-    rows: 1,
-    width: MiB / 2,
-    memtableRows: 2,
-    share: 0.95,
-    preRows: 1,
-    flushMetadata: 2 * MiB,
-    rFirst: true,
+// UPDATE's delete half (its tombstones, marks and key delta) is funded by its step: admitted for
+// both halves before either allocates (R* PR 3b, G4; LIVE_KEY_WRITER_UNSTEPPED ruling 1). It grew
+// its memtable's key delta before the step's admission, with no hold and no wait, and R queued
+// first took what it would grow into: refused there, typed, though written alone (#89 r3 review
+// P2-3; 15361:2). Now it waits beside R and is written, R is served once the statement has ended,
+// and no hold is left (`history`). An untyped escape fails the outcome, and an unbounded wait the
+// history's own checks (`settledOrWaiting`, `within`).
+it("funds an R-first UPDATE's delete half in its step, and writes it beside R (3b, G4)", async () => {
+  const engine = WritePathImpl.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+  const admit = engine.admit;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+  const live = engine.liveMemtable;
+  const writes: Array<{ rows: number | undefined; token: object | undefined }> = [];
+  let active: object | undefined;
+  let pinsDuringSizing = 0;
+  engine.liveMemtable = function (id, rows) {
+    if (stepTag.getStore() !== undefined && workTag.getStore() === undefined)
+      writes.push({ rows, token: this.stepHeld ? active : undefined });
+    return live.call(this, id, rows);
   };
-  const beside = await history(h);
-  const alone = await history(h, false);
+  engine.admit = function (this: WritePathImpl, bytes, growth, wait, rows, token) {
+    if (stepTag.getStore() !== undefined && workTag.getStore() === undefined) active = token;
+    if (growth === undefined) return admit.call(this, bytes, growth, wait, rows, token);
+    const shared = this.shared;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+    const pin = shared.pinState;
+    return admit.call(
+      this,
+      bytes,
+      () => {
+        shared.pinState = function (...args) {
+          pinsDuringSizing++;
+          return pin.apply(this, args);
+        };
+        try {
+          return growth();
+        } finally {
+          shared.pinState = pin;
+        }
+      },
+      wait,
+      rows,
+      token,
+    );
+  };
+  let beside: Outcome;
+  try {
+    beside = await history({
+      kind: "update",
+      rows: 1,
+      width: MiB / 2,
+      memtableRows: 2,
+      share: 0.95,
+      preRows: 1,
+      flushMetadata: 2 * MiB,
+      rFirst: true,
+    });
+  } finally {
+    engine.admit = admit;
+    engine.liveMemtable = live;
+  }
+  expect(pinsDuringSizing, "repricing after a flush uses no unadmitted snapshot pin").toBe(0);
+  expect(writes.map((write) => write.rows)).toEqual([0, 1]);
+  expect(writes[0]?.token, "the tombstone and append share an admitted step").toBeDefined();
+  expect(writes[1]?.token).toBe(writes[0]?.token);
   expect({
     admitted: beside.admitted,
-    typed: typed(beside.step),
+    step: beside.step,
+    ended: beside.ended,
+    r: beside.r,
     failure: beside.failure,
-    alone: alone.step,
-  }).toEqual({ admitted: false, typed: true, failure: "null", alone: "written" });
+    stored: beside.stored,
+  }).toEqual({
+    admitted: true,
+    step: "written",
+    ended: "committed",
+    r: "served",
+    failure: "null",
+    stored: 1,
+  });
 }, 60_000);
 
-// UPDATE's delete half opens a live memtable for its tombstones when none is live, before the
-// step's admission and hold, and pins the new state (346 bytes). Its refusal escaped as an untyped
-// ParseBudgetError (#89 r4 review P2-3: an upsert over SQL, beside other sessions): only a step's
-// freeze was typed. Now every freeze's pin is 53200, before the statement's effect. Pre-existing on
-// main; the step's exact charge funds it (R* PR 3b, G4). The metadata account refuses here.
-it("refuses the pin of the delete half's new memtable typed, before the step's admission", async () => {
+// Its misfit: the same UPDATE beside a holder that keeps all but 64 KiB for good, with nothing its
+// relief could free. Its step can never be funded: refused in its admission, typed 53200, before
+// either half's effect, and nothing stored; the write path stays usable.
+it("refuses an UPDATE whose step can never be funded, typed, before either half", async () => {
+  const outcome = await history(
+    { kind: "update", rows: 4, width: MiB, memtableRows: 2, share: 0.95, otherHolds: true },
+    false,
+  );
+  expect({
+    admitted: outcome.admitted,
+    step: typed(outcome.step) ? "typed" : outcome.step,
+    failure: outcome.failure,
+    stored: outcome.stored,
+  }).toEqual({ admitted: true, step: "typed", failure: "null", stored: 0 });
+}, 60_000);
+
+// UPDATE's delete half opens a live memtable for its tombstones when none is live, and pins the new
+// state: inside its step now (LIVE_KEY_WRITER_UNSTEPPED ruling 1), so a pin neither the metadata
+// account nor the step's hold funds is the step's freeze's refusal, typed 53200, before the
+// statement's effect, nothing stored. It escaped as an untyped ParseBudgetError (#89 r4 review
+// P2-3: an upsert over SQL, beside other sessions). Forced: the metadata account and the move of the
+// hold's credit into it refuse only the delete half's publication. `spilled`: the statement finds
+// no live memtable, and the spill's flush is released once the step's relief awaits it.
+it("refuses the pin of the delete half's new memtable in its step, typed, nothing stored", async () => {
   const engine = WritePathImpl.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const { liveMemtable } = engine;
+  const governor = Governor.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
+  const { transferCredit } = governor;
   const budget = MetadataBudget.prototype;
   // eslint-disable-next-line @typescript-eslint/unbound-method -- invoked below with the original receiver (apply/call)
   const { allocate } = budget;
@@ -1464,6 +1940,9 @@ it("refuses the pin of the delete half's new memtable typed, before the step's a
     } finally {
       deleteHalf = false;
     }
+  };
+  governor.transferCredit = function (this: Governor, source: Grant, target: Grant, bytes) {
+    return deleteHalf ? false : transferCredit.call(this, source, target, bytes);
   };
   budget.allocate = function (this: MetadataBudget, bytes: number) {
     if (deleteHalf) {
@@ -1482,9 +1961,11 @@ it("refuses the pin of the delete half's new memtable typed, before the step's a
       admitted: outcome.admitted,
       step: typed(outcome.step) ? "typed" : outcome.step,
       failure: outcome.failure,
-    }).toEqual({ admitted: false, step: "typed", failure: "null" });
+      stored: outcome.stored,
+    }).toEqual({ admitted: true, step: "typed", failure: "null", stored: 0 });
   } finally {
     engine.liveMemtable = liveMemtable;
+    governor.transferCredit = transferCredit;
     budget.allocate = allocate;
   }
 }, 60_000);
@@ -2356,6 +2837,97 @@ it("clears the row floor only on the newest hold's release, by identity", async 
     credits.close();
   }
   expect(governor.usedBytes).toBe(0);
+});
+
+it("holds a DELETE publication pin when admission relief flushes the tombstone receiver", async () => {
+  const h = new Harness("strict", "memory");
+  const path = await h.open();
+  const admit = path.admit.bind(path);
+  const live = path.liveMemtable.bind(path);
+  const budget = MetadataBudget.prototype;
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- forwarded with its receiver
+  const allocate = budget.allocate;
+  try {
+    const tables: number[] = [];
+    for (const name of ["other", "target"]) {
+      let id = 0;
+      await autocommit(path, async (s) => {
+        id = need(
+          (
+            await s.changeCatalog({
+              kind: "createTable",
+              table: tableInput(name, [column("v", INT, false)]),
+            })
+          ).id,
+        );
+      });
+      await autocommit(path, (s) => s.table(id).insert(batch(ints([42])), null));
+      tables.push(id);
+    }
+    const t = need(tables[1]);
+    const receivers = tables.map((id) => need(path.state().tables.get(id)?.memtables.at(-1)));
+    const receiver = need(receivers[1]);
+    expect(receiver.state).toBe("live");
+    const reliefDenied = new Set<number>();
+    let opening = false;
+    let denied = false;
+    path.admit = (bytes, growth, wait, rows, token) =>
+      admit(
+        bytes,
+        () => (growth?.() ?? 0) + (receiver.state === "live" ? 1 << 30 : 0),
+        wait,
+        rows,
+        token,
+      );
+    path.liveMemtable = (id, rows) => {
+      if (rows !== 0) return live(id, rows);
+      expect(receiver.state, "relief published the old receiver before the mutation").toBe(
+        "published",
+      );
+      opening = true;
+      try {
+        return live(id, rows);
+      } finally {
+        opening = false;
+      }
+    };
+    budget.allocate = function (bytes) {
+      if (opening && !denied) {
+        denied = true;
+        return false;
+      }
+      // Both relief freezes must use the fallback too. Deny the first state-pin charge for each
+      // frozen memtable, without denying the allocation once its transfer funded the pin.
+      const frozen = receivers.find(
+        (memtable) => memtable.state === "frozen" && !reliefDenied.has(memtable.tableId),
+      );
+      if (bytes === 346 && frozen !== undefined) {
+        reliefDenied.add(frozen.tableId);
+        return false;
+      }
+      return allocate.call(this, bytes);
+    };
+    const pins = path.maintenance.stepPins;
+    await autocommit(path, async (s) => {
+      expect(await s.table(t).delete(batch(locators(await locate(s.view, t, [42]), t)), null)).toBe(
+        1,
+      );
+    });
+    expect(reliefDenied.size, "both relief freezes needed fallback credit").toBe(2);
+    expect(denied, "the new publication had to use its fallback credit").toBe(true);
+    expect(path.maintenance.stepPins - pins).toBe(3);
+    const view = path.pin();
+    try {
+      expect(await rowsOf(view, t)).toEqual([]);
+    } finally {
+      view.release();
+    }
+  } finally {
+    path.admit = admit;
+    path.liveMemtable = live;
+    budget.allocate = allocate;
+    await h.close();
+  }
 });
 
 /**
