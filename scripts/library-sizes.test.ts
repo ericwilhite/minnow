@@ -62,9 +62,15 @@ describe("compressed download budgets", () => {
     // #110 escape strings read as PostgreSQL does under next/ (engine/escape-strings.js and the
     // tokenizer branches in query.js): 577,368 combined gzip bytes (+1,722 over main 20db82c5).
     // Raise once by 1.75 KiB; the client is byte-identical and the private-input isolation stays.
+    // #156 PostgreSQL NUMERIC modifiers and REAL rounding: 580,371 combined gzip bytes (+2,835
+    // over the 564 KiB cap). library-size-audit.mts against e2203efb attributes the worker's
+    // +7,821 raw / +2,870 gzip bytes to engine/query.js (+6,233), the new numeric-input.js (+867),
+    // catalog-ddl-sources.js (+509), optimizer.js (+187), migration-backfill.js (+41) and
+    // schema.js (+34). Raise once by 3 KiB; the client is byte-identical and no next/ or test
+    // input ships.
     expect(
       worker.totalGzipBytes + client.totalGzipBytes,
       "worker plus client gzip bytes",
-    ).toBeLessThanOrEqual(564 * 1024);
+    ).toBeLessThanOrEqual(567 * 1024);
   });
 });
