@@ -3973,9 +3973,10 @@ describe("item 3 adversarial findings: the silence bound holds across APIs and c
     await b.connector.start();
 
     const clamped: Array<() => void> = [];
-    const baseNow = Date.now();
+    // The bound reads the monotonic clock: jump it, as a late timer sees it.
+    const realPerf = performance.now.bind(performance);
     let offset = 0;
-    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => baseNow + offset);
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => realPerf() + offset);
     const timerSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
       fn: () => void,
       ms?: number,
