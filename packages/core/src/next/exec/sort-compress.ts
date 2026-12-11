@@ -54,14 +54,10 @@ export class SortKeyCompression {
     n: number,
     slice: Slice,
   ): SlicedJob<boolean> {
-    for (let row = 1; row < n; row++) {
-      for (let c = from; c < from + count; c++) {
-        const a = words[c]?.[row - 1] ?? 0,
-          b = words[c]?.[row] ?? 0;
-        if (a > b) return false;
-        if (a < b) break;
-      }
-      if ((row & 1023) === 1023 && slice.due()) yield;
+    const step = 4096;
+    for (let at = 1; at < n; at += step) {
+      if (!orderedChunk(words, from, count, at, Math.min(n, at + step))) return false;
+      if (slice.due()) yield;
     }
     return true;
   }
@@ -74,10 +70,12 @@ export class SortKeyCompression {
     const count = this.#arrays.length,
       charged = this.#charged;
     const limit = directDigits === 0 ? LIMIT : DIRECT_RANK_LIMIT;
+    const slotCount = directDigits === 0 ? SLOTS : 16384;
+    const slotMask = slotCount - 1;
     let keep = false;
     try {
-      const slots = this.#array(SLOTS),
-        representatives = this.#array(LIMIT),
+      const slots = this.#array(slotCount),
+        representatives = this.#array(limit),
         codes = this.#array(n);
       if (
         !(slots instanceof Uint32Array) ||
@@ -94,7 +92,7 @@ export class SortKeyCompression {
         hash = Math.imul(hash ^ (hash >>> 16), 0x7feb352d);
         hash = Math.imul(hash ^ (hash >>> 15), 0x846ca68b);
         hash ^= hash >>> 16;
-        let slot = hash & (SLOTS - 1),
+        let slot = hash & slotMask,
           probes = 0,
           code: number;
         for (;;) {
@@ -120,7 +118,7 @@ export class SortKeyCompression {
           if (equal) break;
           // Adversarial collisions decline this optimization; the original words remain exact.
           if (++probes === 128) return null;
-          slot = (slot + 1) & (SLOTS - 1);
+          slot = (slot + 1) & slotMask;
           if (slice.tick()) yield;
         }
         codes[row] = code;
@@ -174,16 +172,15 @@ export class SortKeyCompression {
   }
   *#field(values: Uint32Array, n: number, slice: Slice): SlicedJob<Field | null> {
     const first = values[0] ?? 0;
-    let mask = 0,
-      min = first,
-      max = first;
-    for (let row = 1; row < n; row++) {
-      const value = values[row] ?? 0;
-      mask |= value ^ first;
-      min = Math.min(min, value);
-      max = Math.max(max, value);
-      if ((row & 1023) === 1023 && slice.due()) yield;
+    const stats = [0, first, first];
+    const step = 4096;
+    for (let at = 1; at < n; at += step) {
+      fieldChunk(values, first, at, Math.min(n, at + step), stats);
+      if (slice.due()) yield;
     }
+    const mask = stats[0] ?? 0,
+      min = stats[1] ?? 0,
+      max = stats[2] ?? 0;
     if (mask === 0) return null;
     const shift = 31 - Math.clz32(mask & -mask),
       bits = 32 - Math.clz32((max - min) / 2 ** shift);
@@ -294,4 +291,63 @@ export class SortKeyCompression {
     if (this.#charged) this.charge.free(this.#charged);
     this.#charged = 0;
   }
+}
+
+function orderedChunk(
+  words: readonly Uint32Array[],
+  from: number,
+  count: number,
+  start: number,
+  end: number,
+): boolean {
+  if (count === 1) {
+    const col = words[from];
+    if (col === undefined) return true;
+    for (let row = start; row < end; row++) if ((col[row - 1] ?? 0) > (col[row] ?? 0)) return false;
+    return true;
+  }
+  if (count === 2) {
+    const c0 = words[from],
+      c1 = words[from + 1];
+    if (c0 === undefined || c1 === undefined) return true;
+    for (let row = start; row < end; row++) {
+      const a0 = c0[row - 1] ?? 0,
+        b0 = c0[row] ?? 0;
+      if (a0 > b0) return false;
+      if (a0 === b0 && (c1[row - 1] ?? 0) > (c1[row] ?? 0)) return false;
+    }
+    return true;
+  }
+  for (let row = start; row < end; row++) {
+    for (let c = from; c < from + count; c++) {
+      const col = words[c];
+      if (col === undefined) continue;
+      const a = col[row - 1] ?? 0,
+        b = col[row] ?? 0;
+      if (a > b) return false;
+      if (a < b) break;
+    }
+  }
+  return true;
+}
+
+function fieldChunk(
+  values: Uint32Array,
+  first: number,
+  start: number,
+  end: number,
+  stats: number[],
+): void {
+  let mask = stats[0] ?? 0,
+    min = stats[1] ?? 0,
+    max = stats[2] ?? 0;
+  for (let row = start; row < end; row++) {
+    const value = values[row] ?? 0;
+    mask |= value ^ first;
+    if (value < min) min = value;
+    if (value > max) max = value;
+  }
+  stats[0] = mask;
+  stats[1] = min;
+  stats[2] = max;
 }

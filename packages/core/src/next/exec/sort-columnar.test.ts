@@ -758,3 +758,240 @@ it("columnarNumericSort handles deep OFFSET/LIMIT windows and empty windows", as
     expect(governor.usedBytes).toBe(0);
   }
 });
+
+it("columnar text sort matches byte order for LCP, embedded NUL, NULLS, dictionary keys, partial radix select, and wide batches", async () => {
+  const textReach = createReach("columnar-text-sort", [
+    "lcp-prefix",
+    "embedded-nul-asc",
+    "embedded-nul-desc",
+    "nullable-text",
+    "dictionary-text-key",
+    "partial-radix-select",
+    "wide-text-batch",
+    "oversized-row-fallback",
+  ]);
+  const enc = new TextEncoder();
+  const cmpBytes = (a: string, b: string): number => {
+    const ab = enc.encode(a);
+    const bb = enc.encode(b);
+    const len = Math.min(ab.length, bb.length);
+    for (let i = 0; i < len; i++) {
+      const x = ab[i] ?? 0;
+      const y = bb[i] ?? 0;
+      if (x !== y) return x < y ? -1 : 1;
+    }
+    return ab.length - bb.length;
+  };
+
+  // 1. Common prefix (LCP), embedded NULs ("ab", "ab\0", "ab\0x"), long strings > 12 bytes, NULLS FIRST/LAST, ASC/DESC
+  const types: PhysicalType[] = [INT, TEXT];
+  const baseStrings: Array<string | null> = [
+    null,
+    "user000000@mail0.example.com",
+    "user000000@mail0.example.com\0",
+    "user000000@mail0.example.com\0x",
+    "user000000@mail0B.example.com",
+    "user000000@mail0A.example.com",
+    "user000000@mail1.example.com",
+    "user123456@mail9.example.com",
+    "user123456@mail9.example.com-long-tail-1",
+    "user123456@mail9.example.com-long-tail-2",
+    "user",
+    "user\0",
+    "user\0a",
+  ];
+  const rows: Row[] = Array.from({ length: 4200 }, (_, i) => [
+    i,
+    i < baseStrings.length
+      ? (baseStrings[i] ?? null)
+      : i % 37 === 0
+        ? null
+        : `user${String((i * 7919) % 900000)}@mail${String(i % 50)}.example.com`,
+  ]);
+  for (const direction of ["asc", "desc"] as const)
+    for (const nulls of ["first", "last"] as const) {
+      const { governor, spill, context } = await setup(types);
+      const sink = new CollectSink();
+      const op = new SortOperator(
+        {
+          types,
+          keys: [
+            { column: 1, direction, nulls, collation: null },
+            { column: 0, direction: "asc", nulls: "last", collation: null },
+          ],
+          limit: null,
+          offset: 0,
+          withTies: false,
+        },
+        context,
+        sink,
+      );
+      await drive(new ArraySource(batchesOf(types, rows, { batchRows: 512 })), op);
+      await op.closed;
+      const expected = [...rows].sort((a, b) => {
+        const av = a[1] as string | null;
+        const bv = b[1] as string | null;
+        if (av === null || bv === null) {
+          if (av === null && bv === null) return (a[0] as number) - (b[0] as number);
+          return (av === null) === (nulls === "first") ? -1 : 1;
+        }
+        const c = cmpBytes(av, bv);
+        if (c !== 0) return direction === "desc" ? -c : c;
+        return (a[0] as number) - (b[0] as number);
+      });
+      expect(sink.rows.map((r) => r[0])).toEqual(expected.map((r) => r[0]));
+      expect(op.profile.columnarRows).toBe(rows.length);
+      expect(governor.usedBytes).toBe(0);
+      expect(spill.bytesInUse).toBe(0);
+    }
+  textReach.beginHistory();
+  textReach.reach("lcp-prefix");
+  textReach.reach("embedded-nul-asc");
+  textReach.reach("embedded-nul-desc");
+  textReach.reach("nullable-text");
+
+  // 2. Partial radix select (OFFSET + LIMIT >= 4096) on wide text batches (> 256 KiB total per batch, < 256 KiB per row)
+  const wideRows: Row[] = Array.from({ length: 5000 }, (_, i) => [
+    5000 - i,
+    `${String((i * 104729) % 997).padStart(4, "0")}-${"x".repeat(160)}-${String(5000 - i).padStart(4, "0")}`,
+  ]);
+  const wideExpected = [...wideRows].sort(
+    (a, b) => cmpBytes(a[1] as string, b[1] as string) || (a[0] as number) - (b[0] as number),
+  );
+  {
+    const { governor, spill, context } = await setup(types);
+    const sink = new CollectSink();
+    const op = new SortOperator(
+      {
+        types,
+        keys: [
+          { column: 1, direction: "asc", nulls: "last", collation: null },
+          { column: 0, direction: "asc", nulls: "last", collation: null },
+        ],
+        limit: 22,
+        offset: 4900,
+        withTies: false,
+      },
+      context,
+      sink,
+    );
+    // 2048 rows × ~170 bytes = ~348 KiB > 256 KiB total batch varlen, but every row is ~170 B.
+    await drive(new ArraySource(batchesOf(types, wideRows, { batchRows: 2048 })), op);
+    await op.closed;
+    expect(sink.rows.map((r) => r[0])).toEqual(wideExpected.slice(4900, 4922).map((r) => r[0]));
+    expect(op.profile.columnarRows).toBe(5000);
+    expect(governor.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+    textReach.reach("partial-radix-select");
+    textReach.reach("wide-text-batch");
+  }
+
+  // 3. Dictionary-encoded text key (O(D log D) rank path with reclassifiesTransfers downstream)
+  {
+    const { governor, spill, context } = await setup(types);
+    const collected: Row[] = [];
+    const downstream: Operator = {
+      reclassifiesTransfers: true,
+      push(batch, transfer) {
+        const ids = batch.columns[0];
+        const txt = batch.columns[1];
+        if (!ids || !txt) throw new Error("missing columns");
+        const idData = ids.form === "flat" && ids.data.layout === "i32" ? ids.data.values : null;
+        if (!idData) throw new Error("expected i32");
+        const dec = new TextDecoder();
+        for (let i = 0; i < batch.length; i++) {
+          let s: string | null = null;
+          if (txt.form === "dictionary") {
+            const valid =
+              txt.validity === null || (((txt.validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0;
+            if (valid && txt.dictionary.data.layout === "varlen") {
+              const code = txt.codes[i] ?? 0;
+              s = dec.decode(
+                txt.dictionary.data.bytes.subarray(
+                  txt.dictionary.data.offsets[code] ?? 0,
+                  txt.dictionary.data.offsets[code + 1] ?? 0,
+                ),
+              );
+            }
+          }
+          collected.push([idData[i] ?? 0, s]);
+        }
+        transfer?.release();
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const dictRows: Row[] = Array.from({ length: 3000 }, (_, i) => [
+      i,
+      i % 29 === 0 ? null : `cat_${String((i * 17) % 12).padStart(2, "0")}`,
+    ]);
+    const op = new SortOperator(
+      {
+        types,
+        keys: [
+          { column: 1, direction: "desc", nulls: "first", collation: null },
+          { column: 0, direction: "asc", nulls: "last", collation: null },
+        ],
+        limit: null,
+        offset: 0,
+        withTies: false,
+      },
+      context,
+      downstream,
+    );
+    await drive(
+      new ArraySource(batchesOf(types, dictRows, { dictionary: true, batchRows: 1000 })),
+      op,
+    );
+    await op.closed;
+    const dictExpected = [...dictRows].sort((a, b) => {
+      const av = a[1] as string | null;
+      const bv = b[1] as string | null;
+      if (av === null || bv === null) {
+        if (av === null && bv === null) return (a[0] as number) - (b[0] as number);
+        return av === null ? -1 : 1;
+      }
+      const c = cmpBytes(av, bv);
+      if (c !== 0) return -c;
+      return (a[0] as number) - (b[0] as number);
+    });
+    expect(collected.map((r) => r[0])).toEqual(dictExpected.map((r) => r[0]));
+    expect(op.profile.columnarRows).toBe(3000);
+    expect(governor.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+    textReach.reach("dictionary-text-key");
+  }
+
+  // 4. Oversized single row (> 256 KiB) falls back cleanly to GeneralSortOperator
+  {
+    const { governor, spill, context } = await setup(types);
+    const sink = new CollectSink();
+    const bigRows: Row[] = [
+      [1, "z".repeat(300_000)],
+      [2, "a"],
+      [3, "m"],
+    ];
+    const op = new SortOperator(
+      {
+        types,
+        keys: [{ column: 1, direction: "asc", nulls: "last", collation: null }],
+        limit: null,
+        offset: 0,
+        withTies: false,
+      },
+      context,
+      sink,
+    );
+    await drive(new ArraySource(batchesOf(types, bigRows, { batchRows: 3 })), op);
+    await op.closed;
+    expect(sink.rows.map((r) => r[0])).toEqual([2, 3, 1]);
+    expect(op.profile.columnarRows).toBe(0);
+    expect(governor.usedBytes).toBe(0);
+    expect(spill.bytesInUse).toBe(0);
+    textReach.reach("oversized-row-fallback");
+  }
+
+  textReach.assertReached();
+});
