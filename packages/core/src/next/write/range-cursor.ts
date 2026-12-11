@@ -46,6 +46,42 @@ const FIXED_PAYLOAD: Partial<Record<PhysicalKind, number>> = {
   uuid: 16,
   interval: 16,
 };
+/** Group `continues: true` pieces into sequential chains and filter/order each chain for `direction`. */
+function continuationChains(
+  runs: readonly RunRef[] | undefined,
+  range: KeyRange,
+  direction: number,
+): RunRef[][] {
+  if (runs === undefined || runs.length === 0) return [];
+  const chains: RunRef[][] = [];
+  for (const run of runs) {
+    if (run.continues === true && chains.length > 0) need(chains[chains.length - 1]).push(run);
+    else chains.push([run]);
+  }
+  const active: RunRef[][] = [];
+  for (const chain of chains) {
+    const filtered: RunRef[] = [];
+    for (const run of chain) if (!runOutsideRange(run, range)) filtered.push(run);
+    if (filtered.length === 0) continue;
+    if (direction < 0) filtered.reverse();
+    active.push(filtered);
+  }
+  return active;
+}
+
+function chainRunBytes(runs: readonly RunRef[], direction: number): number {
+  let max = 0;
+  for (const run of runs) max = Math.max(max, rangeRunBytes(run, direction));
+  return max;
+}
+
+interface PendingRunChain {
+  readonly runs: readonly RunRef[];
+  at: number;
+  readonly limit: number;
+  readonly pure: boolean;
+}
+
 export class StreamingRangeCursor implements IndexCursor {
   readonly #abort = ownedController();
   readonly #unwatch: () => void;
@@ -61,6 +97,7 @@ export class StreamingRangeCursor implements IndexCursor {
   #unlink: (() => void) | null = null;
   #prepared: RetainedDeltaInput | null = null;
   #inputs: RangeInput[] = [];
+  #chains = new Map<RunRangeInput, PendingRunChain>();
   #heap: RangeInput[] = [];
   #size = 0;
   #pair = EMPTY;
@@ -95,7 +132,12 @@ export class StreamingRangeCursor implements IndexCursor {
 
   /** Enumeration is synchronous: capture paid inputs before the first metadata read can publish. */
   #layers(
-    visit: (delta: KeyDelta | null, run: RunRef | null, limit: number, pure: boolean) => void,
+    visit: (
+      delta: KeyDelta | null,
+      runs: readonly RunRef[] | null,
+      limit: number,
+      pure: boolean,
+    ) => void,
   ): void {
     const captured = this.#prepared;
     if (captured !== null) {
@@ -107,18 +149,26 @@ export class StreamingRangeCursor implements IndexCursor {
     const primary = this.index.def.role === "primary";
     const stored = (run: RunRef, limit: number, pure = false) => {
       if (runOutsideRange(run, this.range)) return;
-      visit(null, run, limit, pure);
+      visit(null, [run], limit, pure);
     };
     for (const memtable of table.tableView.memtables) {
       const published = memtable.published;
       if (published !== null && memtable.deltasDropped) {
-        for (const run of published.runs.get(id) ?? []) stored(run, Infinity);
+        for (const chain of continuationChains(published.runs.get(id), this.range, this.#direction))
+          visit(null, chain, Infinity, false);
       } else {
         const delta = memtable.deltas.get(id);
         if (delta !== undefined && delta.entryCount > 0) visit(delta, null, Infinity, false);
       }
-      for (const run of memtable.staged?.runs.get(id) ?? [])
-        stored(run, memtable.visibleRowIdEnd(table.snapshot.bound), primary);
+      const limit = memtable.visibleRowIdEnd(table.snapshot.bound);
+      if (limit > memtable.firstRowId) {
+        for (const chain of continuationChains(
+          memtable.staged?.runs.get(id),
+          this.range,
+          this.#direction,
+        ))
+          visit(null, chain, limit, primary);
+      }
     }
     // Every stored live row has a primary-key put. Equality leaves no capacity for dead puts,
     // tombstones or duplicate entries. Newer deletions still live in competing inputs, so the
@@ -134,12 +184,12 @@ export class StreamingRangeCursor implements IndexCursor {
     let resident = 1024,
       io = 0,
       keyBytes = 2048;
-    this.#layers((delta, run) => {
+    this.#layers((delta, runs) => {
       resident += 512; // source, two reference-array slots and heap head
       if (delta !== null) keyBytes = Math.max(keyBytes, delta.maxKeyBytes);
-      if (run !== null) {
-        resident += rangeRunBytes(run, this.#direction);
-        keyBytes = Math.max(keyBytes, runKeyBytes(run));
+      if (runs !== null) {
+        resident += chainRunBytes(runs, this.#direction);
+        for (const run of runs) keyBytes = Math.max(keyBytes, runKeyBytes(run));
         // Fixed credit for one verified directory blob and one one-pass block. Parsed
         // navigation belongs to the governed cache, not this non-spillable admission.
         io = MAX_BLOB_BYTES;
@@ -151,6 +201,29 @@ export class StreamingRangeCursor implements IndexCursor {
       minimum: resident + (io === 0 ? 0 : io * 2 + 128 * 1024),
       keyBytes,
     };
+  }
+  /** Closes an exhausted run piece and opens the next continuation piece in its chain, if any. */
+  #advanceChain(done: RunRangeInput): RunRangeInput | null {
+    done.close();
+    const chain = this.#chains.get(done);
+    if (chain === undefined) return null;
+    this.#chains.delete(done);
+    if (this.#stopped() || chain.at >= chain.runs.length) return null;
+    const next = new RunRangeInput(
+      this.index.table.snapshot.shared.space,
+      need(this.#grant),
+      need(chain.runs[chain.at++]),
+      this.range,
+      this.#direction,
+      chain.limit,
+      this.#abort.signal,
+      chain.pure,
+    );
+    const slot = this.#inputs.indexOf(done);
+    if (slot >= 0) this.#inputs[slot] = next;
+    else this.#inputs.push(next);
+    if (chain.at < chain.runs.length) this.#chains.set(next, chain);
+    return next;
   }
   *#open(): Generator<Promise<unknown>, void, unknown> {
     const shared = this.index.table.snapshot.shared;
@@ -209,36 +282,43 @@ export class StreamingRangeCursor implements IndexCursor {
         throw new TypeError("Admitted cursor scratch did not fit");
       this.#pair = new Uint8Array(current.keyBytes);
       this.#previous = new Uint8Array(current.keyBytes);
-      this.#layers((delta, run, limit, pure) => {
-        this.#inputs.push(
-          this.#prepared !== null
-            ? new DeltaRangeInput(
-                this.#prepared.delta,
-                this.index.table.snapshot.bound,
-                this.range,
-                this.#direction,
-                this.#abort.signal,
-                this.#prepared,
-              )
-            : delta !== null
-              ? new DeltaRangeInput(
-                  delta,
-                  this.index.table.snapshot.bound,
-                  this.range,
-                  this.#direction,
-                  this.#abort.signal,
-                )
-              : new RunRangeInput(
-                  shared.space,
-                  grant,
-                  need(run),
-                  this.range,
-                  this.#direction,
-                  limit,
-                  this.#abort.signal,
-                  pure,
-                ),
-        );
+      this.#layers((delta, runs, limit, pure) => {
+        if (this.#prepared !== null) {
+          this.#inputs.push(
+            new DeltaRangeInput(
+              this.#prepared.delta,
+              this.index.table.snapshot.bound,
+              this.range,
+              this.#direction,
+              this.#abort.signal,
+              this.#prepared,
+            ),
+          );
+        } else if (delta !== null) {
+          this.#inputs.push(
+            new DeltaRangeInput(
+              delta,
+              this.index.table.snapshot.bound,
+              this.range,
+              this.#direction,
+              this.#abort.signal,
+            ),
+          );
+        } else {
+          const chain = need(runs);
+          const input = new RunRangeInput(
+            shared.space,
+            grant,
+            need(chain[0]),
+            this.range,
+            this.#direction,
+            limit,
+            this.#abort.signal,
+            pure,
+          );
+          this.#inputs.push(input);
+          if (chain.length > 1) this.#chains.set(input, { runs: chain, at: 1, limit, pure });
+        }
       });
       this.#prepared = null; // The ordinary cursor input list now owns the transferred lease.
       this.#heap = new Array<RangeInput>(this.#inputs.length);
@@ -395,7 +475,8 @@ export class StreamingRangeCursor implements IndexCursor {
       if (head.ref.entryCount <= limit) {
         this.#pop();
         this.#previousLength = -1;
-        head.close();
+        const next = this.#advanceChain(head);
+        if (next !== null) this.#push(next);
         return head.ref.entryCount;
       }
       const entryBytes = this.#fixedEntryBytes();
@@ -413,6 +494,10 @@ export class StreamingRangeCursor implements IndexCursor {
       if (this.#stopped()) return skipped;
       head.pending = false;
       if (ready) this.#push(head);
+      else {
+        const next = this.#advanceChain(head);
+        if (next !== null) this.#push(next);
+      }
       return skipped;
     }
     let skipped = head.skipBlock(limit);
@@ -438,7 +523,13 @@ export class StreamingRangeCursor implements IndexCursor {
     }
     let ready = head.advance();
     if (ready instanceof Promise) ready = (yield ready) as boolean;
-    if (!this.#stopped() && ready) this.#push(head);
+    if (!this.#stopped()) {
+      if (ready) this.#push(head);
+      else {
+        const next = this.#advanceChain(head);
+        if (next !== null) this.#push(next);
+      }
+    }
     return skipped;
   }
   *#fill(limit: number, out: Float64Array | null): Generator<Promise<unknown>, number, unknown> {
@@ -470,6 +561,10 @@ export class StreamingRangeCursor implements IndexCursor {
         if (this.#stopped()) return count;
         head.pending = false;
         if (ready) this.#push(head);
+        else {
+          const next = this.#advanceChain(head);
+          if (next !== null) this.#push(next);
+        }
         continue;
       }
       if (this.#size === 1 && head instanceof RunRangeInput) {
@@ -499,7 +594,11 @@ export class StreamingRangeCursor implements IndexCursor {
           checked = 0;
         }
         if (this.#stopped()) return count;
-        if (!ready) this.#size = 0;
+        if (!ready) {
+          this.#size = 0;
+          const next = this.#advanceChain(head);
+          if (next !== null) this.#push(next);
+        }
         continue;
       }
       const first = head,
@@ -510,6 +609,7 @@ export class StreamingRangeCursor implements IndexCursor {
       for (let i = 0; i < length; i++) this.#pair[i] = key[start + i] ?? 0;
       let put = false,
         dead = false;
+      let endedRuns: RunRangeInput[] | null = null;
       for (;;) {
         const input = this.#pop();
         dead ||= input.tombstone;
@@ -518,12 +618,22 @@ export class StreamingRangeCursor implements IndexCursor {
         if (ready instanceof Promise) ready = (yield ready) as boolean;
         if (this.#stopped()) return count;
         if (ready) this.#push(input);
+        else if (input instanceof RunRangeInput) {
+          endedRuns ??= [];
+          endedRuns.push(input);
+        }
         const next = this.#size > 0 ? need(this.#heap[0]) : null;
         if (next?.rowId !== row) break;
         if (compareBytes(next.bytes(), next.keyStart(), next.keyEnd(), this.#pair, 0, length) !== 0)
           break;
         if (taskClock.due()) yield yieldTask();
         if (this.#stopped()) return count;
+      }
+      if (endedRuns !== null) {
+        for (const ended of endedRuns) {
+          const next = this.#advanceChain(ended);
+          if (next !== null) this.#push(next);
+        }
       }
       if (!put || dead) continue;
       if (
@@ -554,6 +664,7 @@ export class StreamingRangeCursor implements IndexCursor {
     this.#prepared = null;
     for (const input of this.#inputs) input.close();
     this.#inputs = [];
+    this.#chains.clear();
     this.#heap = [];
     this.#size = 0;
     this.#pair = EMPTY;
