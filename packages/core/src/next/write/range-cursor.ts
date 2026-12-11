@@ -82,6 +82,14 @@ interface PendingRunChain {
   readonly pure: boolean;
 }
 
+/** Caller-owned, governor-charged scratch for capturing exact index key bytes during scans. */
+export interface KeyCapture {
+  readonly bytes: Uint8Array;
+  readonly offsets: Int32Array;
+  pos: number;
+  readonly maxKeyBytes: number;
+}
+
 export class StreamingRangeCursor implements IndexCursor {
   readonly #abort = ownedController();
   readonly #unwatch: () => void;
@@ -381,21 +389,31 @@ export class StreamingRangeCursor implements IndexCursor {
     if (this.#size > 0) this.#heap[k] = last;
     return head;
   }
+  /** Upper bound on encoded key byte length for this cursor's admitted plan (available before open). */
+  get keyCapacity(): number {
+    return this.admitted?.plan.sizes.keyBytes ?? this.#pair.length;
+  }
   next(out: Float64Array): MaybePromise<number> {
-    return this.#consume(out.length, out);
+    return this.#consume(out.length, out, null);
+  }
+  /** Internal bounded scan capturing exact index key bytes alongside row locators. */
+  nextWithKeys(out: Float64Array, keys: KeyCapture): MaybePromise<number> {
+    keys.pos = 0;
+    keys.offsets[0] = 0;
+    return this.#consume(out.length, out, keys);
   }
   skip(count: number): MaybePromise<number> {
     if (!Number.isSafeInteger(count) || count < 0)
       throw new RangeError("Index cursor skip count must be a nonnegative safe integer");
-    return this.#consume(count, null);
+    return this.#consume(count, null, null);
   }
-  #consume(limit: number, out: Float64Array | null): MaybePromise<number> {
+  #consume(limit: number, out: Float64Array | null, keys: KeyCapture | null): MaybePromise<number> {
     this.index.table.snapshot.checkRead();
     this.admitted?.signal.throwIfAborted();
     if (this.#closed || limit === 0) return 0;
     if (this.#busy) throw new TypeError("Only one outstanding index cursor call is allowed");
     this.#busy = true;
-    const work = this.#fill(limit, out);
+    const work = this.#fill(limit, out, keys);
     const resume = (value?: unknown): MaybePromise<number> => {
       try {
         const result = work.next(value);
@@ -532,12 +550,17 @@ export class StreamingRangeCursor implements IndexCursor {
     }
     return skipped;
   }
-  *#fill(limit: number, out: Float64Array | null): Generator<Promise<unknown>, number, unknown> {
+  *#fill(
+    limit: number,
+    out: Float64Array | null,
+    keys: KeyCapture | null,
+  ): Generator<Promise<unknown>, number, unknown> {
     if (this.#grant === null) yield* this.#open();
     let count = 0,
       checked = 0;
     const unique = this.index.def.unique;
     while (!this.#stopped() && this.#size > 0 && count < limit) {
+      if (keys !== null && count > 0 && keys.pos + keys.maxKeyBytes > keys.bytes.length) break;
       if ((checked++ & 63) === 0) {
         this.index.table.snapshot.checkRead();
         if (taskClock.due()) yield yieldTask();
@@ -586,6 +609,13 @@ export class StreamingRangeCursor implements IndexCursor {
           this.#previousLength = length;
           this.#previousRow = row;
           if (out !== null) out[count] = this.index.table.locator(row);
+          if (keys !== null) {
+            if (keys.pos + length > keys.bytes.length)
+              throw new RangeError("Index key exceeded captured cursor key capacity");
+            keys.bytes.set(key.subarray(start, start + length), keys.pos);
+            keys.pos += length;
+            keys.offsets[count + 1] = keys.pos;
+          }
           count++;
         }
         let ready = head.advance();
@@ -647,6 +677,13 @@ export class StreamingRangeCursor implements IndexCursor {
       this.#previousLength = length;
       this.#previousRow = row;
       if (out !== null) out[count] = this.index.table.locator(row);
+      if (keys !== null) {
+        if (keys.pos + length > keys.bytes.length)
+          throw new RangeError("Index key exceeded captured cursor key capacity");
+        keys.bytes.set(this.#pair.subarray(0, length), keys.pos);
+        keys.pos += length;
+        keys.offsets[count + 1] = keys.pos;
+      }
       count++;
     }
     if (!this.#stopped() && this.#size === 0) this.close();

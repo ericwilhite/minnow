@@ -146,13 +146,16 @@ export type EngineInput = OpenWritePathInput & {
 import { CatalogChangeError, type IndexDef, type TableDef } from "../access/catalog.js";
 import { FROZEN_MEMTABLE_CAP_BYTES, MAX_LSN, PENDING_BASE } from "../access/snapshot.js";
 import type { Space, SpacePin, ByteBudget } from "../access/space.js";
+import type { TableRules } from "../access/modify.js";
 import {
   WritePathClosedError,
   TransactionStateError,
   type BeginOptions,
+  type CheckIntegrityOptions,
   type ColumnSummary,
   type CommitReceipt,
   type CommitRequest,
+  type CorruptIndexReport,
   type Durability,
   type ExtentDeltaResult,
   type ExtentDeltaSink,
@@ -160,6 +163,8 @@ import {
   type InvalidIndexReport,
   type OpenWritePathInput,
   type PinOptions,
+  type ReindexOptions,
+  type ReindexReport,
   type TableSummary,
   type WritePath,
   type WritePathStats,
@@ -190,14 +195,14 @@ import {
 } from "../format/manifest.js";
 import { Replayer, type Effect } from "../format/replay.js";
 import { walkReachable, type ManifestReader } from "../format/reachable.js";
-import { KeyBatch } from "../keys/key-encoding.js";
+import { encodeKeyBatch, KeyBatch, type KeyColumn } from "../keys/key-encoding.js";
 import {
   OBJECT_OVERHEAD_BYTES,
   MemoryAdmissionError,
-  type Governor,
   type Grant,
   type LentHoldings,
   type Loan,
+  type MemoryGovernor,
   type WaitingHoldings,
 } from "../memory/governor.js";
 import { CommandMaintenance, waitCommandMaintenance } from "./command-wait.js";
@@ -216,6 +221,8 @@ import { nativeGroupOptions } from "./group-options.js";
 import { claimWriteOwner } from "./owner-claim.js";
 import { GroupWriter } from "../page/writer.js";
 import { OwnershipLostError, StoreClosedError, type StoreSession } from "../storage/contract.js";
+import { SpillQuotaError, StoreQuotaError } from "../storage-errors.js";
+import { StreamingRangeCursor, type KeyCapture } from "./range-cursor.js";
 import { checkLogHeaderSlots } from "../storage/durable-header.js";
 import { ExtentListKeeper, type ExtentList } from "../storage/extent-list.js";
 import { ReadDeniedError, type ExtentWriter } from "../storage/extents.js";
@@ -888,7 +895,7 @@ export class WritePathImpl implements WritePath, EngineHooks {
   /** Memtables whose release a held release has claimed (`#claimRelease`). */
   readonly #releaseClaimed = new WeakSet<Memtable>();
   readonly #governorCap: number;
-  readonly #governor: Pick<Governor, "capBytes" | "reserveBytes" | "usedBytes">;
+  readonly #governor: Pick<MemoryGovernor, "admit" | "capBytes" | "reserveBytes" | "usedBytes">;
   readonly #memtableRows: number;
   /** `EngineInput.tuning.flushMetadataBytes`. */
   readonly #flushMetadataBytes: (() => number) | null;
@@ -6500,9 +6507,11 @@ export class WritePathImpl implements WritePath, EngineHooks {
     };
   }
 
-  async checkIntegrity(options?: { readonly signal?: AbortSignal }): Promise<IntegrityReport> {
+  async checkIntegrity(options?: CheckIntegrityOptions): Promise<IntegrityReport> {
     if (this.#closed) throw new WritePathClosedError();
-    options?.signal?.throwIfAborted();
+    const signal = options?.signal;
+    const verifyIndexes = options?.verifyIndexes ?? true;
+    signal?.throwIfAborted();
     const issues: string[] = [];
     let storageOk = true;
     let storageError: string | null = null;
@@ -6518,49 +6527,656 @@ export class WritePathImpl implements WritePath, EngineHooks {
       try {
         await this.#space.audit();
       } catch (error) {
-        if (
-          options?.signal?.aborted ||
-          error instanceof OwnershipLostError ||
-          error instanceof StoreClosedError
-        )
-          throw error;
+        if (signal?.aborted || isIntegrityResourceError(error)) throw error;
         storageOk = false;
         storageError = error instanceof Error ? error.message : String(error);
         issues.push(storageError);
       }
     }
-    options?.signal?.throwIfAborted();
+    signal?.throwIfAborted();
     const invalidIndexes: InvalidIndexReport[] = [];
+    const corruptIndexes: CorruptIndexReport[] = [];
     let checkedTables = 0;
     let checkedIndexes = 0;
-    for (const table of this.#catalog.tables) {
-      checkedTables++;
-      if (!this.#tables.has(table.id))
-        issues.push(
-          `Missing table state for catalog table "${table.name}" (id ${String(table.id)})`,
-        );
-      for (const index of table.indexes) {
-        checkedIndexes++;
-        if (index.invalid === true) {
-          invalidIndexes.push({
-            table: table.name,
-            index: index.name,
-            tableId: table.id,
-            indexId: index.id,
-          });
-          issues.push(`Invalid index "${index.name}" on table "${table.name}"`);
+
+    if (!verifyIndexes || !storageOk) {
+      for (const table of this.#catalog.tables) {
+        checkedTables++;
+        if (!this.#tables.has(table.id))
+          issues.push(
+            `Missing table state for catalog table "${table.name}" (id ${String(table.id)})`,
+          );
+        for (const index of table.indexes) {
+          checkedIndexes++;
+          if (index.invalid === true) {
+            invalidIndexes.push({
+              table: table.name,
+              index: index.name,
+              tableId: table.id,
+              indexId: index.id,
+            });
+            issues.push(`Invalid index "${index.name}" on table "${table.name}"`);
+          }
         }
       }
+      return {
+        ok:
+          storageOk &&
+          invalidIndexes.length === 0 &&
+          corruptIndexes.length === 0 &&
+          issues.length === 0,
+        storageOk,
+        storageError,
+        invalidIndexes,
+        corruptIndexes,
+        issues,
+        checkedTables,
+        checkedIndexes,
+      };
     }
+
+    const checkGrant = await this.#governor.admit({
+      label: "checkIntegrity",
+      minimumBytes: 0,
+      spillable: true,
+      ...(signal === undefined ? {} : { signal }),
+    });
+    let snapshot: SnapshotImpl | null = null;
+    try {
+      snapshot = this.pin({ label: "checkIntegrity", atLeastLsn: this.appliedLsn });
+      for (const def of snapshot.catalog.tables) {
+        signal?.throwIfAborted();
+        checkedTables++;
+        if (!this.#tables.has(def.id)) {
+          issues.push(`Missing table state for catalog table "${def.name}" (id ${String(def.id)})`);
+          for (const index of def.indexes) {
+            checkedIndexes++;
+            if (index.invalid === true) {
+              invalidIndexes.push({
+                table: def.name,
+                index: index.name,
+                tableId: def.id,
+                indexId: index.id,
+              });
+              issues.push(`Invalid index "${index.name}" on table "${def.name}"`);
+            }
+          }
+          continue;
+        }
+        const table = snapshot.internalTable(def.id);
+        for (const index of def.indexes) {
+          signal?.throwIfAborted();
+          checkedIndexes++;
+          if (index.invalid === true) {
+            invalidIndexes.push({
+              table: def.name,
+              index: index.name,
+              tableId: def.id,
+              indexId: index.id,
+            });
+            issues.push(`Invalid index "${index.name}" on table "${def.name}"`);
+            continue;
+          }
+          await this.#verifyIndexIntegrity(
+            snapshot,
+            table,
+            def,
+            index,
+            checkGrant,
+            corruptIndexes,
+            issues,
+            signal,
+          );
+        }
+      }
+    } finally {
+      snapshot?.release();
+      checkGrant.close();
+    }
+
     return {
-      ok: storageOk && invalidIndexes.length === 0 && issues.length === 0,
+      ok: invalidIndexes.length === 0 && corruptIndexes.length === 0 && issues.length === 0,
       storageOk,
       storageError,
       invalidIndexes,
+      corruptIndexes,
       issues,
       checkedTables,
       checkedIndexes,
     };
+  }
+
+  async #runWithCheckBudget<T>(
+    grant: Grant,
+    fn: (budget: ByteBudget) => MaybePromise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    for (;;) {
+      signal?.throwIfAborted();
+      try {
+        const result = fn(grant);
+        return result instanceof Promise ? await result : result;
+      } catch (error) {
+        if (!(error instanceof ReadDeniedError)) throw error;
+        const made = (await grant.makeRoom?.(error.bytes, signal)) ?? false;
+        if (!made) throw error;
+      }
+    }
+  }
+
+  async #verifyIndexIntegrity(
+    snapshot: SnapshotImpl,
+    table: TableSnapshotImpl,
+    def: TableDef,
+    index: IndexDef,
+    checkGrant: Grant,
+    corruptIndexes: CorruptIndexReport[],
+    issues: string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    let expectedEntries = 0;
+    let validEntries = 0;
+    let orphanEntries = 0;
+    try {
+      const reader = snapshot.index(def.id, index.id);
+      const keyColumnIds = new Set(index.columnIds);
+      const keyColumnPositions = index.columnIds.map((columnId) => {
+        const at = def.columns.findIndex((column) => column.id === columnId);
+        if (at < 0)
+          throw new RangeError(
+            `Index "${index.name}" references missing column ${String(columnId)}`,
+          );
+        return at;
+      });
+      const allNonNull = keyColumnPositions.every(
+        (position) => def.columns[position]?.nullable === false,
+      );
+
+      // Pass 1: O(N) bounded streaming pass over table segments to count `expectedEntries` (live
+      // rows with all index key columns non-null). Never probes the index, avoiding quadratic
+      // behavior on low-cardinality keys.
+      for (const segment of table.segments) {
+        signal?.throwIfAborted();
+        try {
+          const deletions = await this.#runWithCheckBudget(
+            checkGrant,
+            (budget) => segment.deletions(budget),
+            signal,
+          );
+          if (allNonNull) {
+            if (deletions === null) {
+              expectedEntries += segment.rowCount;
+            } else {
+              for (let position = 0; position < segment.rowCount; position++) {
+                if ((position & 4095) === 4095 && taskClock.due()) {
+                  await yieldTask();
+                  signal?.throwIfAborted();
+                }
+                if (!deletions.isDeleted(position)) expectedEntries++;
+              }
+            }
+            continue;
+          }
+          let ids: number[] = [];
+          for (let position = 0; position < segment.rowCount; position++) {
+            if ((position & 1023) === 1023 && taskClock.due()) {
+              await yieldTask();
+              signal?.throwIfAborted();
+            }
+            if (deletions?.isDeleted(position)) continue;
+            ids.push(table.rowId(segment.index * 65_536 + position));
+            if (ids.length === MEMORY_CHUNK_ROWS) {
+              expectedEntries += await this.#countNonNullChunk(
+                table,
+                keyColumnIds,
+                keyColumnPositions,
+                ids,
+                checkGrant,
+                signal,
+              );
+              ids = [];
+            }
+          }
+          if (ids.length > 0) {
+            expectedEntries += await this.#countNonNullChunk(
+              table,
+              keyColumnIds,
+              keyColumnPositions,
+              ids,
+              checkGrant,
+              signal,
+            );
+          }
+        } finally {
+          if (segment.kind === "group" && "dropRoot" in segment)
+            (segment as { dropRoot(): void }).dropRoot();
+          checkGrant.release(checkGrant.held - checkGrant.allocated - checkGrant.loaned);
+        }
+      }
+
+      // Pass 2: O(N) bounded streaming index scan capturing exact `(key, rowId)` entries.
+      // Verifying (a) strict ascending `(key, rowId)` order (no duplicates/reordering), (b) live
+      // row membership, and (c) byte-for-byte equality with `encodeKeyBatch(row)` proves `B ⊆ A`
+      // deterministically in O(1) governed memory; comparing `validEntries === expectedEntries`
+      // then proves `B === A` (exact missing and orphan counts, even on 2-value hot keys).
+      const plan =
+        index.kind === "ordered"
+          ? reader.planRange({ lower: null, upper: null }, "asc")
+          : reader.planProbe(new Uint8Array(0));
+      const cursorGrant = await this.#governor.admit({
+        label: "checkIntegrity index scan",
+        minimumBytes: plan.minimumBytes,
+        spillable: false,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      let cursor: StreamingRangeCursor | null = null;
+      let keys: KeyBatch | null = null;
+      let scratchCharged = 0;
+      try {
+        const scanSignal = signal ?? new AbortController().signal;
+        const opened = plan.open({ budget: cursorGrant, signal: scanSignal });
+        if (!(opened instanceof StreamingRangeCursor)) {
+          opened.close();
+          throw new TypeError("checkIntegrity expected a StreamingRangeCursor");
+        }
+        cursor = opened;
+
+        const batchLimit = 256;
+        const keyCap = Math.max(2048, cursor.keyCapacity);
+        const captureLen = Math.max(256 * 1024, keyCap);
+        const scratchBytes =
+          batchLimit * Float64Array.BYTES_PER_ELEMENT +
+          (batchLimit + 1) * Int32Array.BYTES_PER_ELEMENT +
+          captureLen +
+          keyCap;
+        for (let attempt = 0; !checkGrant.allocate(scratchBytes); attempt++) {
+          if (attempt >= 8) throw new ReadDeniedError(scratchBytes);
+          const made = (await checkGrant.makeRoom?.(scratchBytes, signal)) ?? false;
+          if (!made) throw new ReadDeniedError(scratchBytes);
+        }
+        scratchCharged = scratchBytes;
+
+        const keyBatchInitialBytes = 4096;
+        const keyBatchMinimumBytes = keyBatchInitialBytes + 4 * 65;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            keys = new KeyBatch(checkGrant, undefined, keyBatchInitialBytes);
+            break;
+          } catch (error) {
+            if (!(error instanceof RangeError)) throw error;
+            if (attempt >= 8) throw new ReadDeniedError(keyBatchMinimumBytes);
+            const made = (await checkGrant.makeRoom?.(keyBatchMinimumBytes, signal)) ?? false;
+            if (!made) throw new ReadDeniedError(keyBatchMinimumBytes);
+          }
+        }
+
+        const locators = new Float64Array(batchLimit);
+        const capture: KeyCapture = {
+          bytes: new Uint8Array(captureLen),
+          offsets: new Int32Array(batchLimit + 1),
+          pos: 0,
+          maxKeyBytes: keyCap,
+        };
+        const prevKey = new Uint8Array(keyCap);
+        let prevLen = -1;
+        let prevRowId = -1;
+        const segments = table.segments;
+
+        for (;;) {
+          signal?.throwIfAborted();
+          const next = cursor.nextWithKeys(locators, capture);
+          const count = next instanceof Promise ? await next : next;
+          if (count === 0) break;
+
+          const batchDeletions = new Map<
+            number,
+            { readonly isDeleted: (position: number) => boolean } | null
+          >();
+          const touchedGroups = new Set<number>();
+          const liveRowIds: number[] = [];
+          const liveEntryIndices: number[] = [];
+
+          try {
+            for (let i = 0; i < count; i++) {
+              const loc = locators[i] ?? 0;
+              const segIdx = Math.floor(loc / 65_536);
+              const position = loc % 65_536;
+              const kStart = capture.offsets[i] ?? 0;
+              const kEnd = capture.offsets[i + 1] ?? 0;
+              const kLen = kEnd - kStart;
+              const segment = segments[segIdx];
+              if (segment === undefined || position < 0 || position >= segment.rowCount) {
+                orphanEntries++;
+                continue;
+              }
+              const rowId = table.rowId(loc);
+
+              if (prevLen >= 0) {
+                const cmp = compareBytes(prevKey, 0, prevLen, capture.bytes, kStart, kEnd);
+                if (cmp > 0 || (cmp === 0 && rowId <= prevRowId)) {
+                  orphanEntries++;
+                  continue;
+                }
+              }
+              prevKey.set(capture.bytes.subarray(kStart, kEnd), 0);
+              prevLen = kLen;
+              prevRowId = rowId;
+
+              let deletions = batchDeletions.get(segIdx);
+              if (deletions === undefined && !batchDeletions.has(segIdx)) {
+                deletions = await this.#runWithCheckBudget(
+                  checkGrant,
+                  (budget) => segment.deletions(budget),
+                  signal,
+                );
+                batchDeletions.set(segIdx, deletions);
+                if (segment.kind === "group") touchedGroups.add(segIdx);
+              }
+              if (deletions?.isDeleted(position)) {
+                orphanEntries++;
+                continue;
+              }
+              liveRowIds.push(rowId);
+              liveEntryIndices.push(i);
+            }
+
+            if (liveRowIds.length > 0) {
+              const batchResult = await this.#verifyScannedBatch(
+                table,
+                keyColumnIds,
+                keyColumnPositions,
+                liveRowIds,
+                liveEntryIndices,
+                capture,
+                keys,
+                checkGrant,
+                signal,
+              );
+              validEntries += batchResult.valid;
+              orphanEntries += batchResult.orphans;
+            }
+          } finally {
+            for (const segIdx of touchedGroups) {
+              const segment = segments[segIdx];
+              if (segment?.kind === "group" && "dropRoot" in segment)
+                (segment as { dropRoot(): void }).dropRoot();
+            }
+            checkGrant.release(checkGrant.held - checkGrant.allocated - checkGrant.loaned);
+          }
+
+          if (taskClock.due()) {
+            await yieldTask();
+            signal?.throwIfAborted();
+          }
+        }
+      } finally {
+        keys?.close();
+        if (scratchCharged > 0) checkGrant.free(scratchCharged);
+        checkGrant.release(checkGrant.held - checkGrant.allocated - checkGrant.loaned);
+        cursor?.close();
+        cursorGrant.close();
+      }
+
+      const missingEntries = Math.max(0, expectedEntries - validEntries);
+      const extraEntries = Math.max(0, validEntries - expectedEntries);
+      const totalOrphans = orphanEntries + extraEntries;
+      if (missingEntries > 0 || totalOrphans > 0) {
+        corruptIndexes.push({
+          table: def.name,
+          index: index.name,
+          tableId: def.id,
+          indexId: index.id,
+          missingEntries,
+          orphanEntries: totalOrphans,
+        });
+        issues.push(
+          `Index "${index.name}" on table "${def.name}" disagrees with table rows (${String(missingEntries)} missing, ${String(totalOrphans)} orphan)`,
+        );
+      }
+    } catch (error) {
+      if (signal?.aborted || isIntegrityResourceError(error)) throw error;
+      corruptIndexes.push({
+        table: def.name,
+        index: index.name,
+        tableId: def.id,
+        indexId: index.id,
+        missingEntries: null,
+        orphanEntries: null,
+      });
+      issues.push(
+        `Index "${index.name}" on table "${def.name}" failed verification before completion: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  async #countNonNullChunk(
+    table: TableSnapshotImpl,
+    keyColumnIds: ReadonlySet<number>,
+    keyColumnPositions: readonly number[],
+    ids: readonly number[],
+    checkGrant: Grant,
+    signal?: AbortSignal,
+  ): Promise<number> {
+    await this.#runWithCheckBudget(
+      checkGrant,
+      (budget) => readRowRoots(table, ids, budget),
+      signal,
+    );
+    const read = await this.#runWithCheckBudget(
+      checkGrant,
+      (budget) => readIndexedRows(table, ids, budget, keyColumnIds),
+      signal,
+    );
+    try {
+      let count = 0;
+      for (let row = 0; row < ids.length; row++) {
+        let isNull = false;
+        for (const position of keyColumnPositions) {
+          if (vectorIsNullAt(need(read.vectors[position]), row)) {
+            isNull = true;
+            break;
+          }
+        }
+        if (!isNull) count++;
+      }
+      return count;
+    } finally {
+      checkGrant.free(read.charged);
+    }
+  }
+
+  async #verifyScannedBatch(
+    table: TableSnapshotImpl,
+    keyColumnIds: ReadonlySet<number>,
+    keyColumnPositions: readonly number[],
+    liveRowIds: readonly number[],
+    liveEntryIndices: readonly number[],
+    capture: KeyCapture,
+    keys: KeyBatch,
+    checkGrant: Grant,
+    signal?: AbortSignal,
+  ): Promise<{ readonly valid: number; readonly orphans: number }> {
+    await this.#runWithCheckBudget(
+      checkGrant,
+      (budget) => readRowRoots(table, liveRowIds, budget),
+      signal,
+    );
+    const read = await this.#runWithCheckBudget(
+      checkGrant,
+      (budget) => readIndexedRows(table, liveRowIds, budget, keyColumnIds),
+      signal,
+    );
+    let valid = 0;
+    let orphans = 0;
+    try {
+      const columns: KeyColumn[] = keyColumnPositions.map((position) => ({
+        vector: need(read.vectors[position]),
+        direction: "asc",
+        nulls: "first",
+      }));
+      const hasNull = (row: number): boolean => {
+        for (const column of columns) if (vectorIsNullAt(column.vector, row)) return true;
+        return false;
+      };
+      let end = 0;
+      for (let at = 0; at < liveRowIds.length;) {
+        signal?.throwIfAborted();
+        if (at >= end) {
+          if (hasNull(at)) {
+            orphans++;
+            at++;
+            continue;
+          }
+          end = at + 1;
+          while (end < liveRowIds.length && !hasNull(end)) end++;
+        }
+        const encoded = encodeKeyBatch(
+          "equality",
+          columns,
+          { length: end, selection: null },
+          keys,
+          at,
+        );
+        if (!encoded.done && encoded.reason === "denied" && encoded.encoded === 0) {
+          const made = (await checkGrant.makeRoom?.(encoded.requiredBytes, signal)) ?? false;
+          if (!made) throw new ReadDeniedError(encoded.requiredBytes);
+          continue;
+        }
+        const count = encoded.encoded;
+        if (count === 0) throw new RangeError("Index integrity key encoding made no progress");
+        const encodedBytes = keys.writer.bytes;
+        for (let k = 0; k < count; k++) {
+          const eStart = keys.offsets[k] ?? 0;
+          const eEnd = keys.offsets[k + 1] ?? 0;
+          const entryIdx = need(liveEntryIndices[at + k]);
+          const cStart = capture.offsets[entryIdx] ?? 0;
+          const cEnd = capture.offsets[entryIdx + 1] ?? 0;
+          if (
+            eEnd - eStart === cEnd - cStart &&
+            compareBytes(encodedBytes, eStart, eEnd, capture.bytes, cStart, cEnd) === 0
+          )
+            valid++;
+          else orphans++;
+        }
+        at += count;
+      }
+    } finally {
+      checkGrant.free(read.charged);
+    }
+    return { valid, orphans };
+  }
+
+  async reindex(options: ReindexOptions = {}): Promise<ReindexReport> {
+    this.#check();
+    const signal = options.signal;
+    signal?.throwIfAborted();
+    if (options.indexName !== undefined && options.tableName === undefined)
+      throw new TypeError("reindex requires tableName when indexName is specified");
+
+    const tx = await this.begin({
+      label: "reindex",
+      ...(signal === undefined ? {} : { signal }),
+    });
+    let committed = false;
+    try {
+      signal?.throwIfAborted();
+      const catalog = tx.catalog;
+      const referencedByFk = new Set<number>();
+      for (const table of catalog.tables)
+        for (const fk of table.foreignKeys) {
+          referencedByFk.add(fk.parentIndexId);
+          if (fk.supportIndexId !== null) referencedByFk.add(fk.supportIndexId);
+        }
+      const isRebuildable = (table: TableDef, index: IndexDef): boolean =>
+        index.role === "secondary" &&
+        table.primaryKey !== index.id &&
+        !referencedByFk.has(index.id);
+
+      const targets: Array<{ readonly table: TableDef; readonly index: IndexDef }> = [];
+      if (options.tableName !== undefined) {
+        const table = catalog.tableByName(options.tableName);
+        if (table === undefined)
+          throw new CatalogChangeError(`Table "${options.tableName}" does not exist`);
+        if (options.indexName !== undefined) {
+          const index = table.indexes.find((candidate) => candidate.name === options.indexName);
+          if (index === undefined)
+            throw new CatalogChangeError(
+              `Index "${options.indexName}" does not exist on table "${table.name}"`,
+            );
+          if (!isRebuildable(table, index))
+            throw new CatalogChangeError(
+              `Index "${index.name}" on table "${table.name}" belongs to a constraint or foreign key and cannot be reindexed independently`,
+              "2BP01",
+            );
+          targets.push({ table, index });
+        } else {
+          for (const index of table.indexes)
+            if (isRebuildable(table, index)) targets.push({ table, index });
+        }
+      } else {
+        for (const table of catalog.tables)
+          for (const index of table.indexes)
+            if (isRebuildable(table, index)) targets.push({ table, index });
+      }
+
+      if (targets.length === 0) {
+        tx.rollback();
+        return { rebuilt: [], stillInvalid: [], changedTableIds: [] };
+      }
+
+      const stmt = tx.statement({
+        rules: () => REINDEX_EMPTY_RULES,
+        ...(signal === undefined ? {} : { signal }),
+      });
+      const rebuilt: InvalidIndexReport[] = [];
+      const stillInvalid: InvalidIndexReport[] = [];
+      const changedTables = new Set<number>();
+      try {
+        for (const { table, index } of targets) {
+          signal?.throwIfAborted();
+          await stmt.changeCatalog({ kind: "dropIndex", indexId: index.id });
+          const created = await stmt.changeCatalog({
+            kind: "createIndex",
+            index: {
+              name: index.name,
+              tableId: table.id,
+              columnIds: index.columnIds,
+              unique: index.unique,
+              role: "secondary",
+              ...(index.keyLimit === undefined ? {} : { keyLimit: index.keyLimit }),
+              ...(index.directions === undefined ? {} : { directions: index.directions }),
+            },
+          });
+          const newId = created.id ?? index.id;
+          const nextIndex = tx.catalog.index(newId);
+          const entry: InvalidIndexReport = {
+            table: table.name,
+            index: index.name,
+            tableId: table.id,
+            indexId: newId,
+          };
+          changedTables.add(table.id);
+          if (nextIndex?.invalid === true) stillInvalid.push(entry);
+          else rebuilt.push(entry);
+        }
+        await stmt.end(signal);
+      } catch (error) {
+        stmt.rollback();
+        throw error;
+      }
+
+      const receipt = await tx.commit(null);
+      committed = true;
+      if (this.durability === "strict") await receipt.durable;
+      return {
+        rebuilt,
+        stillInvalid,
+        changedTableIds: [...changedTables],
+      };
+    } catch (error) {
+      if (!committed) tx.rollback();
+      throw error;
+    }
   }
 
   /**
@@ -10616,4 +11232,38 @@ function decodeCatalogEffect(effect: BodyEffect): LoggedChange | null {
   )
     throw new LogCorruptionError("A catalog effect disagrees with its logged definition");
   return change;
+}
+
+function isIntegrityResourceError(error: unknown): boolean {
+  return (
+    error instanceof OwnershipLostError ||
+    error instanceof StoreClosedError ||
+    error instanceof WritePathClosedError ||
+    error instanceof MemoryAdmissionError ||
+    error instanceof ReadDeniedError ||
+    error instanceof ParseBudgetError ||
+    error instanceof MemtableMemoryError ||
+    error instanceof PageBudgetError ||
+    error instanceof StoreQuotaError ||
+    error instanceof SpillQuotaError
+  );
+}
+
+const REINDEX_EMPTY_RULES: TableRules = {
+  check: () => null,
+  generate: () => undefined,
+};
+
+function vectorIsNullAt(vector: Vector, row: number): boolean {
+  if (vector.form === "flat")
+    return (
+      vector.validity !== null && (((vector.validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0
+    );
+  if (vector.form === "constant")
+    return vector.value.validity !== null && ((vector.value.validity[0] ?? 0) & 1) === 0;
+  if (vector.validity !== null && (((vector.validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0)
+    return true;
+  const code = vector.codes[row] ?? 0;
+  const dict = vector.dictionary;
+  return dict.validity !== null && (((dict.validity[code >>> 5] ?? 0) >>> (code & 31)) & 1) === 0;
 }

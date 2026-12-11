@@ -1,8 +1,21 @@
 import { sharedSignal, sharedSignalCache } from "../signals.js";
-import type { IntegrityReport, InvalidIndexReport } from "../access/write-path.js";
+import type {
+  CheckIntegrityOptions,
+  CorruptIndexReport,
+  IntegrityReport,
+  InvalidIndexReport,
+  ReindexReport,
+} from "../access/write-path.js";
 import type { MemoryStats } from "./compose.js";
 import type { CatalogDescription, ExplainDescription } from "./inspection.js";
-export type { IntegrityReport, InvalidIndexReport, MemoryStats };
+export type {
+  CheckIntegrityOptions,
+  CorruptIndexReport,
+  IntegrityReport,
+  InvalidIndexReport,
+  MemoryStats,
+  ReindexReport,
+};
 /** Internal 1.0 facade. ProtocolClient remains the sole sequence/retry/outcome dispatcher.
  * Live external-store binding is added on B8's runtime; public barrels are held for cutover. */
 import type {
@@ -410,18 +423,47 @@ export class MinnowDatabaseClient extends ClientSql {
     );
     return task.value as ExplainDescription;
   }
-  /** Runs physical/extent-space and catalog/index integrity verification on the owner. */
-  async checkIntegrity(options: CallOptions = {}): Promise<IntegrityReport> {
+  /** Runs physical/extent-space, catalog/index validity, and logical index integrity checks on the owner. */
+  async checkIntegrity(
+    options: CallOptions & { readonly verifyIndexes?: boolean } = {},
+  ): Promise<IntegrityReport> {
     this.check();
     options.signal?.throwIfAborted();
+    const args = options.verifyIndexes === undefined ? [] : [options.verifyIndexes];
     const task = await this.track(
       callTask(
         this.shared.protocol,
-        this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args: [] }),
+        this.shared.protocol.send({ t: "admin", op: "checkIntegrity", args }),
         options.signal,
       ),
     );
     return task.value as IntegrityReport;
+  }
+  /**
+   * Rebuilds standalone secondary indexes in one atomic DDL write transaction on the owner.
+   * Primary-key, unique-constraint, and FK-support indexes are refused with SQLSTATE `2BP01`.
+   */
+  async reindex(
+    tableName?: string,
+    indexName?: string,
+    options: CallOptions = {},
+  ): Promise<ReindexReport> {
+    this.check();
+    options.signal?.throwIfAborted();
+    if (indexName !== undefined && tableName === undefined)
+      throw new TypeError("reindex requires tableName when indexName is specified");
+    const task = await this.track(
+      callTask(
+        this.shared.protocol,
+        this.shared.protocol.send({
+          t: "admin",
+          op: "reindex",
+          args: [tableName ?? null, indexName ?? null],
+        }),
+        options.signal,
+      ),
+    );
+    return task.value as ReindexReport;
   }
   /** Reports governor and write-path memory accounting snapshot from the owner. */
   async memoryStats(options: CallOptions = {}): Promise<MemoryStats> {

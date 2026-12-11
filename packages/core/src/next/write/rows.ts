@@ -9,7 +9,7 @@ import type { MaybePromise } from "../access/key-index.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
 import { ChunkReader } from "../page/reader.js";
 import type { ByteBudget } from "../storage/extents.js";
-import type { FlatVector, Vector } from "../vector/vector.js";
+import type { FlatVector, Vector, VectorData } from "../vector/vector.js";
 import { MemtableMemoryError, need, type Charge } from "./bytes.js";
 import { missingVector } from "./missing-value.js";
 import { allocateData, dataBytes } from "../vector/vector.js";
@@ -417,15 +417,31 @@ async function readGroupRows(
       // Out-of-line values decode only once loaded.
       await reader.loadValuesOf(positions);
       const bytes = reader.gatherBytes(positions);
+      const decimalInt128 = column.type.kind === "decimal" && reader.needsInt128;
+      const decimalSpecials = column.type.kind === "decimal" && reader.hasDecimalSpecials;
       if (charges !== null) {
         // Charged before it is allocated (freed once the chunk is assembled).
         const gathered =
           dataBytes(column.type, positions.length, bytes) +
+          (decimalInt128 ? positions.length * 8 : 0) +
+          (decimalSpecials ? positions.length : 0) +
           (stored.statistics.nullCount === 0 ? 0 : Math.ceil(positions.length / 32) * 4) +
           2 * OBJECT_OVERHEAD_BYTES;
         if (!budget.allocate(gathered)) throw new ReadDeniedError(gathered);
         charges.gathered += gathered;
       }
+      const targetData: VectorData =
+        column.type.kind === "decimal" && (decimalInt128 || decimalSpecials)
+          ? {
+              layout: "decimal",
+              scale: column.type.scale === null ? null : Math.max(0, column.type.scale),
+              scales: column.type.scale === null ? new Uint16Array(positions.length) : null,
+              coefficients: decimalInt128
+                ? { repr: "int128", limbs: new Uint32Array(positions.length * 4) }
+                : { repr: "int64", values: new BigInt64Array(positions.length) },
+              specials: decimalSpecials ? new Uint8Array(positions.length) : null,
+            }
+          : allocateData(column.type, positions.length, bytes, "int64");
       const target: FlatVector = {
         form: "flat",
         type: column.type,
@@ -434,9 +450,10 @@ async function readGroupRows(
           stored.statistics.nullCount === 0
             ? null
             : new Uint32Array(Math.ceil(positions.length / 32)),
-        // A stored page may contain any signed int64 word. Do not assume a safe-number
-        // lane before gathering OLD values for keys, RETURNING and row completion.
-        data: allocateData(column.type, positions.length, bytes, "int64"),
+        // A stored page may contain any signed int64 word, 128-bit decimal coefficient, or
+        // decimal special. Match the chunk reader's exact target shape before gathering OLD
+        // values for keys, RETURNING and row completion.
+        data: targetData,
       };
       reader.gather(positions, target, 0);
       target.length = positions.length;

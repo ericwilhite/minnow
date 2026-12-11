@@ -1,0 +1,65 @@
+/**
+ * Shared leaf module for storage and spill error classes that cross the owner/client boundary.
+ *
+ * Defined once with zero runtime dependencies so storage, spill, owner, and thin-client bundles
+ * share exact class identity (`===` and `instanceof`) without pulling storage/spill
+ * implementations into client bundles.
+ */
+
+/** A publish was rejected (outcome unknown) or ownership was lost: reopen to continue writing. */
+export class SpaceFailedError extends Error {
+  readonly code = "MINNOW_SPACE_FAILED";
+  override readonly name = "SpaceFailedError";
+  constructor(cause?: unknown) {
+    super(
+      "The extent space failed after a rejected publish; reopen the store",
+      cause === undefined ? undefined : { cause },
+    );
+  }
+}
+
+/**
+ * The platform refused space. Implementations map every quota signal to it by error name:
+ * `QuotaExceededError` everywhere, and `InvalidStateError` from a sync-handle *write* on WebKit
+ * when the disk is full (bug 327929).
+ */
+export class StoreQuotaError extends Error {
+  readonly code = "MINNOW_STORE_QUOTA";
+  override readonly name = "StoreQuotaError";
+  constructor(message = "Storage quota exceeded") {
+    super(message);
+  }
+}
+
+/** The platform refused space for spill. The query fails; the database is unaffected. */
+export class SpillQuotaError extends Error {
+  readonly code = "MINNOW_SPILL_QUOTA";
+  override readonly name = "SpillQuotaError";
+  constructor(message = "Spill quota exceeded") {
+    super(message);
+  }
+}
+
+/** Stored bytes that cannot be what was written: out-of-range reads, failed checksums. */
+export class StoreCorruptionError extends Error {
+  readonly code = "MINNOW_STORE_CORRUPT";
+  override readonly name = "StoreCorruptionError";
+  constructor(message = "Store corruption detected") {
+    super(message);
+  }
+}
+
+/** Read-only identification of the shipped 0.x stores. This is a refusal, never an upgrade. */
+export class LegacyDataError extends Error {
+  readonly code = "MINNOW_LEGACY_DATA";
+  override readonly name = "LegacyDataError";
+  readonly store: "opfs" | "indexeddb";
+  readonly location: string;
+  constructor(store: "opfs" | "indexeddb", location: string) {
+    super(
+      `The database at ${store === "opfs" ? "OPFS" : "IndexedDB"} "${location}" was written by Minnow 0.x; Minnow 1.0 does not open it. The old data has not been changed. Use a new database name or explicitly delete the old database.`,
+    );
+    this.store = store;
+    this.location = location;
+  }
+}

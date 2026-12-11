@@ -98,13 +98,7 @@ export class SpillCorruptionError extends Error {
   }
 }
 
-/** The platform refused space for spill. The query fails; the database is unaffected. */
-export class SpillQuotaError extends Error {
-  readonly code = "MINNOW_SPILL_QUOTA";
-  constructor(message: string) {
-    super(message);
-    this.name = "SpillQuotaError";
-  }
-}
+/** Defined once in next/storage-errors.ts (re-exported via storage/contract.ts to satisfy layer rules). */
+export { SpillQuotaError } from "../storage/contract.js";
 
 export const SPILL_PAGE_MAGIC = 0x50534e4d; // "MNSP"
