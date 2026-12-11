@@ -11,10 +11,15 @@
 import { deepStrictEqual } from "node:assert/strict";
 import { beforeAll, afterAll, expect, it } from "vitest";
 import type { DIRECTORY_TRANSITION_REACH, Reach } from "../../testing/reach.js";
-import { SimLocks, SimulatedCrash } from "../storage/sim-disk.js";
+import { SimLocks, SimulatedCrash, type SimDiskOptions } from "../storage/sim-disk.js";
+import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";
 import { openDirectory, type DirectoryDb } from "./directory-compat-api.js";
-import { DirectoryFiles, simulatedImage, type DirectoryImage } from "./directory-fixture-files.js";
-import { directoryPeer, currentDirectoryFixture } from "./directory-current.test-support.js";
+import { DirectoryFiles } from "./directory-fixture-files.js";
+import {
+  directoryPeer,
+  currentDirectoryRawFixture,
+  type RawDirectoryImage,
+} from "./directory-current.test-support.js";
 import { decodeGroupPage, decodeGroupIndex } from "../format/manifest-codec.js";
 import { partition } from "./directory-tails-test-support.js";
 import { yieldTask } from "./merge.js";
@@ -35,7 +40,33 @@ const edges = [
 type Transition = (typeof transitions)[number];
 const range = (n: number) => Array.from({ length: n }, (_, k) => k);
 let old: Awaited<ReturnType<typeof directoryPeer>>;
-let images: Record<Transition, DirectoryImage>;
+let images: Record<Transition, RawDirectoryImage>;
+
+function snapshotDirectoryFiles(files: DirectoryFiles): RawDirectoryImage {
+  return {
+    epoch: files.epoch,
+    files: [...files.files].map(([name, c]) => [name, c.bytes.slice(0, c.size)] as const),
+  };
+}
+
+function loadRawDirectoryFiles(image: RawDirectoryImage): DirectoryFiles {
+  const disk = new DirectoryFiles();
+  disk.epoch = image.epoch;
+  for (const [name, bytes] of image.files) {
+    disk.files.set(name, { bytes: bytes.slice(), size: bytes.length, holder: null });
+  }
+  return disk;
+}
+
+function fastSimulatedImage(image: RawDirectoryImage, options: SimDiskOptions = {}): FastSimDisk {
+  const disk = new FastSimDisk(options);
+  disk.epoch = image.epoch;
+  for (const [name, bytes] of image.files) {
+    disk.seedFile(name, bytes, name === "data" ? 256 * 1024 : 0);
+  }
+  disk.steps = image.files.length * 2;
+  return disk;
+}
 /**
  * Defines part `part` (1..PARTS) of the campaign in the calling test file: the shared fixtures,
  * its slot of `seeds` (the campaign's whole list) for both builds, and the competing-open and
@@ -58,23 +89,23 @@ export function directoryCompatPart(
 function useFixtures(): void {
   beforeAll(async () => {
     old = await directoryPeer();
-    const empty = await currentDirectoryFixture("packed-0");
-    const files = DirectoryFiles.load(empty),
+    const empty = await currentDirectoryRawFixture("packed-0");
+    const files = loadRawDirectoryFiles(empty),
       locks = new SimLocks();
     const db = await openDirectory(files, locks);
     await db.insert(range(7));
     await db.settle();
     await db.close();
-    const shared = files.image();
+    const shared = snapshotDirectoryFiles(files);
     const edited = await openDirectory(files, locks);
     await edited.delete(6);
     await edited.settle();
     await edited.close();
     images = {
-      "packed normalization": await currentDirectoryFixture("packed-4099"),
-      "full carry": await currentDirectoryFixture("packed-4095"),
+      "packed normalization": await currentDirectoryRawFixture("packed-4099"),
+      "full carry": await currentDirectoryRawFixture("packed-4095"),
       "partial edit": shared,
-      "shared carry": files.image(),
+      "shared carry": snapshotDirectoryFiles(files),
     };
   }, 60_000);
   afterAll(async () => {
@@ -114,7 +145,7 @@ function interruptionCases(seed: number): void {
         for (const edge of edges) {
           reach.beginHistory();
           const plan = { seed, crashAtStep: Infinity };
-          const disk = simulatedImage(images[transition], plan),
+          const disk = fastSimulatedImage(images[transition], plan),
             locks = new SimLocks();
           const db = await (build === "current" ? openDirectory : old.open)(disk, locks);
           let armed = false;
@@ -275,7 +306,7 @@ function competingOpenCases(transition: Transition): void {
   for (const first of ["current", "peer"] as const)
     it(`two competing opens: ${first} owns ${transition}`, async () => {
       reach.beginHistory();
-      const files = DirectoryFiles.load(images[transition]),
+      const files = loadRawDirectoryFiles(images[transition]),
         locks = new SimLocks();
       const owner = await (first === "current" ? openDirectory : old.open)(files, locks);
       let settled = false;
@@ -320,7 +351,7 @@ function damageCases(transition: Transition): void {
   for (const build of ["current", "peer"] as const)
     it(`${build} refuses damaged page/index after ${transition}`, async () => {
       reach.beginHistory();
-      const files = DirectoryFiles.load(images[transition]),
+      const files = loadRawDirectoryFiles(images[transition]),
         locks = new SimLocks();
       const db = await openDirectory(files, locks);
       await change(db, transition);
@@ -331,13 +362,13 @@ function damageCases(transition: Transition): void {
       const target = pages.at(-1)?.ref;
       expect(target).toBeDefined();
       await db.close();
-      const image = files.image();
+      const image = snapshotDirectoryFiles(files);
       for (const [kind, ref] of [
         ["page", target],
         ["index", index],
       ] as const) {
         if (ref === undefined) throw new Error("missing damage target");
-        const broken = DirectoryFiles.load(image),
+        const broken = loadRawDirectoryFiles(image),
           data = broken.files.get("data");
         if (data === undefined) throw new Error("missing data");
         const at = ref.extent.offset + ref.offset + ref.length - 1;

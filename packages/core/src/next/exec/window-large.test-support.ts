@@ -11,10 +11,8 @@
 import { expect } from "vitest";
 import { Governor } from "../memory/governor.js";
 import { MemorySpillService } from "../spill/memory-spill.js";
-import type { Batch } from "../vector/vector.js";
-import { rowsOf } from "./join-fixtures.js";
+import type { Batch, FlatVector, Vector } from "../vector/vector.js";
 import type { Operator, PushResult } from "./pipeline.js";
-import { batchesOf } from "./join-fixtures.js";
 import type { SortColumn } from "./sort-keys.js";
 import { WindowOperator, windowMinimumBytes, type WindowSpec } from "./window.js";
 
@@ -27,13 +25,15 @@ export const asc = (column: number): SortColumn => ({
   collation: null,
 });
 
-/** A sink that checks each row as it arrives (in order) and keeps nothing. */
-export class Check implements Operator {
+/** A zero-allocation sink that inspects each output batch directly on its typed arrays. */
+export class BatchCheck implements Operator {
   rows = 0;
   finished = false;
-  constructor(readonly check: (row: readonly unknown[], index: number) => void) {}
+  constructor(readonly checkBatch: (batch: Batch, startRow: number) => void) {}
   push(batch: Batch): PushResult {
-    for (const row of rowsOf(batch)) this.check(row, this.rows++);
+    const count = batch.selection === null ? batch.length : batch.selection.count;
+    this.checkBatch(batch, this.rows);
+    this.rows += count;
     return "ready";
   }
   ready(): Promise<void> {
@@ -47,8 +47,34 @@ export class Check implements Operator {
   }
 }
 
-/** Feeds `ROWS` rows built by `row(i)` in batches (generated lazily: no 10 M-row array). */
-export async function run(spec: WindowSpec, row: (i: number) => unknown[], sink: Check) {
+/** True when `row` is non-null in `validity`. */
+export function isValid(validity: Uint32Array | null, row: number): boolean {
+  return validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0;
+}
+
+/** Returns `vector` as a `FlatVector` when flat, or null so callers can fall back to `rowsOf`. */
+export function asFlat(vector: Vector | undefined): FlatVector | null {
+  return vector?.form === "flat" ? vector : null;
+}
+
+/** Reads an `int64` flat column slot as a JS number when it fits exact safe integer range. */
+export function int64NumberAt(
+  values:
+    | { readonly repr: "safe"; readonly values: Float64Array }
+    | { readonly repr: "int64"; readonly values: BigInt64Array },
+  slot: number,
+): number {
+  if (values.repr === "safe") return values.values[slot] ?? Number.NaN;
+  const v = values.values[slot] ?? 0n;
+  return v >= -9_007_199_254_740_991n && v <= 9_007_199_254_740_991n ? Number(v) : Number.NaN;
+}
+
+/** Feeds `ROWS` rows built directly into typed batches in the same shuffled block order as `run`. */
+export async function runBatches(
+  spec: WindowSpec,
+  makeBatch: (at: number, length: number) => Batch,
+  sink: Operator & { readonly finished: boolean; readonly rows: number },
+) {
   const minimum = windowMinimumBytes(spec.types, spec.functions.length);
   const governor = new Governor(GRANT);
   const spill = new MemorySpillService();
@@ -59,10 +85,8 @@ export async function run(spec: WindowSpec, row: (i: number) => unknown[], sink:
   const blocks = Math.ceil(ROWS / block);
   for (let b = 0; b < blocks; b++) {
     const at = ((b * 7919) % blocks) * block;
-    const rows = [];
-    for (let i = at; i < Math.min(ROWS, at + block); i++) rows.push(row(i));
-    for (const batch of batchesOf(spec.types, rows as never))
-      if (op.push(batch) === "blocked") await op.ready();
+    const length = Math.min(ROWS, at + block) - at;
+    if (op.push(makeBatch(at, length)) === "blocked") await op.ready();
   }
   await op.finish();
   await op.closed;

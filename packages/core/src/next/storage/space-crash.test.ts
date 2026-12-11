@@ -13,6 +13,7 @@ import type { BlobRef, ExtentRef, ExtentSpace } from "./extents.js";
 import type { StorageBackend } from "./contract.js";
 import { createIndexedDbBackend } from "./indexeddb.js";
 import { SimBackend, SimDisk, SimLocks } from "./sim-disk.js";
+import { FastSimDisk, type PreCrashSnapshot } from "./fast-sim-disk.test-support.js";
 import { simIndexedDb } from "./sim-idb.js";
 import { blobsOf, bytesOf, openOver, rootOf } from "./space-test-support.js";
 import { DATA_ALIGN } from "./contract.js";
@@ -28,8 +29,8 @@ interface Ack {
   inFlight: string | null;
 }
 
-const text = (bytes: Uint8Array | null) =>
-  bytes === null ? null : new TextDecoder().decode(bytes);
+const decoder = new TextDecoder();
+const text = (bytes: Uint8Array | null) => (bytes === null ? null : decoder.decode(bytes));
 
 /** Rounds of: one streamed (extended) chunk and one small blob; retire the previous round. */
 async function workload(
@@ -72,6 +73,13 @@ async function readAll(space: ExtentSpace, blobs: readonly BlobRef[]): Promise<v
   lease.release();
 }
 
+interface CapturedStep {
+  readonly disk: PreCrashSnapshot;
+  readonly ack: Ack;
+}
+
+const capturedByMode = new Map<string, readonly CapturedStep[]>();
+
 describe("extent space crash sweep", () => {
   // Every backend/placement/seed still sweeps every physical step. Give each seed its own
   // ordinary test deadline rather than putting eight complete sweeps inside one test.
@@ -98,25 +106,69 @@ describe("extent space crash sweep", () => {
               name: "db",
               locks: new SimLocks(),
             });
-      const clean = new SimDisk();
-      const { space } = await openOver(backendOf(clean));
-      await workload(space, { published: [], inFlight: null }, 5, 1, [], forceRelocation);
-      if (forceRelocation) expect(space.stats.relocations).toBeGreaterThan(0);
-      else expect(space.stats.relocations).toBe(0);
-      const steps = clean.steps;
+      const modeKey = `${store}/${String(forceRelocation)}`;
+      let captured: readonly CapturedStep[] | undefined;
+      let steps: number;
+      if (store === "files") {
+        captured = capturedByMode.get(modeKey);
+        if (captured === undefined) {
+          const list: CapturedStep[] = [];
+          let recording = true;
+          const cleanAck: Ack = { published: [], inFlight: null };
+          const clean = new FastSimDisk({
+            onStep: (_step, d) => {
+              if (!recording) return;
+              list.push({
+                disk: d.snapshotPreCrash(),
+                ack: { published: cleanAck.published.slice(), inFlight: cleanAck.inFlight },
+              });
+            },
+          });
+          const { space } = await openOver(backendOf(clean));
+          await workload(space, cleanAck, 5, 1, [], forceRelocation);
+          recording = false;
+          if (forceRelocation) expect(space.stats.relocations).toBeGreaterThan(0);
+          else expect(space.stats.relocations).toBe(0);
+          const cleanSteps = clean.steps;
+          expect(list.length).toBe(cleanSteps);
+          captured = list.slice(0, cleanSteps);
+          capturedByMode.set(modeKey, captured);
+        }
+        steps = captured.length;
+      } else {
+        // IndexedDB batching/release timing varies across runs, so measure and crash live per seed.
+        const clean = new FastSimDisk();
+        const { space } = await openOver(backendOf(clean));
+        await workload(space, { published: [], inFlight: null }, 5, 1, [], forceRelocation);
+        if (forceRelocation) expect(space.stats.relocations).toBeGreaterThan(0);
+        else expect(space.stats.relocations).toBe(0);
+        steps = clean.steps;
+      }
+      const runLivePreCrash = store !== "files" || seed === SEEDS[0];
       let checked = 0;
       for (let step = 0; step < steps; step++) {
-        const disk = new SimDisk({ crashAtStep: step, seed: seed + step * 7919 });
-        const ack: Ack = { published: [], inFlight: null };
-        try {
-          const { space: first } = await openOver(backendOf(disk));
-          await workload(first, ack, 5, 1, [], forceRelocation);
-          disk.powerLoss();
-        } catch (error) {
-          // Once the disk has crashed the process is dead, whatever its calls then report (a
-          // crash in background work, an IndexedDB release, fails the space; a call in flight
-          // meets a dead handle). Before a crash, any error is a real failure.
-          if (disk.crashes === 0) throw error;
+        let disk: FastSimDisk;
+        let ack: Ack;
+        if (runLivePreCrash) {
+          disk = new FastSimDisk({ crashAtStep: step, seed: seed + step * 7919 });
+          ack = { published: [], inFlight: null };
+          try {
+            const { space: first } = await openOver(backendOf(disk));
+            await workload(first, ack, 5, 1, [], forceRelocation);
+            disk.powerLoss();
+          } catch (error) {
+            // Once the disk has crashed the process is dead, whatever its calls then report (a
+            // crash in background work, an IndexedDB release, fails the space; a call in flight
+            // meets a dead handle). Before a crash, any error is a real failure.
+            if (disk.crashes === 0) throw error;
+          }
+        } else {
+          // On the synchronous files backend, `workload` is deterministic and independent of
+          // `seed` before `powerLoss()`: replay `powerLoss()` from the frozen pre-crash state.
+          const snap = captured?.[step];
+          if (snap === undefined) throw new Error(`missing captured step ${String(step)}`);
+          disk = FastSimDisk.crashedFrom(snap.disk, seed + step * 7919);
+          ack = snap.ack;
         }
         const label = `crash at step ${String(step)}, seed ${String(seed)}`;
         const { space: reopened } = await openOver(backendOf(disk));
@@ -182,4 +234,7 @@ describe("extent space crash sweep", () => {
   });
 });
 
-afterAll(() => reach.assertReached());
+afterAll(() => {
+  capturedByMode.clear();
+  reach.assertReached();
+});

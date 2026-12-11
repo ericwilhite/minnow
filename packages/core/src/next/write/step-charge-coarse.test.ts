@@ -74,19 +74,6 @@ const TYPES: Record<Kind, PhysicalType> = {
 /** A NUMERIC vector's coefficient tier (vector/vector.ts). */
 type Tier = "safe" | "int64" | "int128";
 
-/** An int64 vector: safe integers, or (`wide`) the BigInt representation. */
-function int64s(values: ReadonlyArray<number | null>, wide: boolean): FlatVector {
-  const vector = ints(values, BIGINT);
-  if (!wide || vector.data.layout !== "int64") return vector;
-  return {
-    ...vector,
-    data: {
-      layout: "int64",
-      values: { repr: "int64", values: BigInt64Array.from(values, (v) => BigInt(v ?? 0)) },
-    },
-  };
-}
-
 interface Shape {
   readonly kinds: readonly Kind[];
   readonly indexes: ReadonlyArray<{
@@ -174,57 +161,99 @@ const shapes: fc.Arbitrary<Shape> = fc
     return { ...r, indexes, lengths };
   });
 
-/** A NUMERIC vector at scale 0 of `values` in `tier`, NaN where `special(k)`. */
-function numerics(
-  values: ReadonlyArray<number | null>,
-  tier: Tier,
-  special: (k: number) => boolean,
-): FlatVector {
-  const base = ints(values, INT);
-  const big = values.map(
-    (v) => BigInt(v ?? 0) + (tier === "int64" ? 2n ** 60n : tier === "int128" ? 2n ** 100n : 0n),
-  );
-  let coefficients;
-  if (tier === "safe")
-    coefficients = { repr: "safe" as const, values: Float64Array.from(big, Number) };
-  else if (tier === "int64")
-    coefficients = { repr: "int64" as const, values: BigInt64Array.from(big) };
-  else {
-    const limbs = new Uint32Array(4 * big.length);
-    big.forEach((v, k) => {
-      setInt128(limbs, k, v);
-    });
-    coefficients = { repr: "int128" as const, limbs };
+const textEncoder = new TextEncoder();
+const deltaKeyCache: Uint8Array[] = [];
+function deltaKeyAt(k: number): Uint8Array {
+  let key = deltaKeyCache[k];
+  if (key === undefined) {
+    key = textEncoder.encode(`key-${String(k)}`.padEnd(8 + (k % 23), "k"));
+    deltaKeyCache[k] = key;
   }
-  const specials = values.some((_, k) => special(k))
-    ? Uint8Array.from(values, (_, k) => (special(k) ? DecimalSpecial.nan : DecimalSpecial.finite))
-    : null;
+  return key;
+}
+
+function digitCount(n: number): number {
+  if (n < 10) return 1;
+  if (n < 100) return 2;
+  if (n < 1000) return 3;
+  if (n < 10_000) return 4;
+  if (n < 100_000) return 5;
+  return String(n).length;
+}
+
+function writeAsciiUint(buf: Uint8Array, at: number, n: number, digits: number): void {
+  let v = n;
+  for (let i = digits - 1; i >= 0; i--) {
+    buf[at + i] = 48 + (v % 10);
+    v = (v / 10) | 0;
+  }
+}
+
+/**
+ * Builds a flat TEXT vector whose non-null row `k` holds `String(prefix(k)).padEnd(len(k), "x")`
+ * (or `"w".repeat(len(k))` when `prefix(k) < 0`), bit-for-bit identical to `texts(...)` without
+ * allocating intermediate strings or running `TextEncoder`.
+ */
+function asciiTexts(
+  rows: number,
+  isNull: (k: number) => boolean,
+  lengthAt: (k: number) => number,
+  prefixAt: (k: number) => number,
+): FlatVector {
+  const offsets = new Int32Array(rows + 1);
+  let validity: Uint32Array | null = null;
+  let total = 0;
+  for (let k = 0; k < rows; k++) {
+    if (isNull(k)) {
+      if (validity === null) {
+        validity = new Uint32Array((rows + 31) >>> 5);
+        for (let j = 0; j < k; j++) validity[j >>> 5] = (validity[j >>> 5] ?? 0) | (1 << (j & 31));
+      }
+      offsets[k + 1] = total;
+    } else {
+      if (validity !== null) validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+      const p = prefixAt(k);
+      const target = lengthAt(k);
+      const len = p < 0 ? target : Math.max(digitCount(p), target);
+      total += len;
+      offsets[k + 1] = total;
+    }
+  }
+  const bytes = new Uint8Array(total);
+  bytes.fill(0x78); // 'x'
+  for (let k = 0; k < rows; k++) {
+    const start = offsets[k] ?? 0;
+    const end = offsets[k + 1] ?? 0;
+    if (end === start) continue;
+    const p = prefixAt(k);
+    if (p < 0) {
+      bytes.fill(0x77, start, end); // 'w'
+    } else {
+      writeAsciiUint(bytes, start, p, digitCount(p));
+    }
+  }
   return {
     form: "flat",
-    type: TYPES.numeric,
-    length: values.length,
-    validity: base.validity,
-    data: { layout: "decimal", scale: 0, scales: null, coefficients, specials },
+    type: TEXT,
+    length: rows,
+    validity,
+    data: { layout: "varlen", bytes, offsets },
   };
 }
 
-/** An INTERVAL vector: micros safe, or (`wide`) the int64 representation. */
-function intervals(values: ReadonlyArray<number | null>, wide: boolean): FlatVector {
-  const base = ints(values, INT);
-  return {
-    form: "flat",
-    type: TYPES.interval,
-    length: values.length,
-    validity: base.validity,
-    data: {
-      layout: "interval",
-      months: Int32Array.from(values, (v) => (v ?? 0) % 12),
-      days: Int32Array.from(values, (v) => (v ?? 0) % 31),
-      micros: wide
-        ? { repr: "int64", values: BigInt64Array.from(values, (v) => BigInt(v ?? 0)) }
-        : { repr: "safe", values: Float64Array.from(values, (v) => v ?? 0) },
-    },
-  };
+function buildValidity(rows: number, isNull: (k: number) => boolean): Uint32Array | null {
+  let validity: Uint32Array | null = null;
+  for (let k = 0; k < rows; k++) {
+    if (isNull(k)) {
+      if (validity === null) {
+        validity = new Uint32Array((rows + 31) >>> 5);
+        for (let j = 0; j < k; j++) validity[j >>> 5] = (validity[j >>> 5] ?? 0) | (1 << (j & 31));
+      }
+    } else if (validity !== null) {
+      validity[k >>> 5] = (validity[k >>> 5] ?? 0) | (1 << (k & 31));
+    }
+  }
+  return validity;
 }
 
 function vectorOf(
@@ -234,18 +263,116 @@ function vectorOf(
   nulls: boolean,
   offset: number,
 ): Vector {
-  const isNull = (k: number) => nulls && (k + offset) % 5 === 3;
-  if (kind === "text")
-    return texts(
-      Array.from({ length: rows }, (_, k) =>
-        isNull(k) ? null : String(k + offset).padEnd(s.lengths[k % s.lengths.length] ?? 0, "x"),
-      ),
+  const isNull = nulls ? (k: number) => (k + offset) % 5 === 3 : () => false;
+  if (kind === "text") {
+    const lens = s.lengths;
+    const nLens = lens.length;
+    return asciiTexts(
+      rows,
+      isNull,
+      (k) => lens[k % nLens] ?? 0,
+      (k) => k + offset,
     );
-  const values = Array.from({ length: rows }, (_, k) => (isNull(k) ? null : (k + offset) * 977));
-  if (kind === "numeric")
-    return numerics(values, s.tier, (k) => s.specials && !isNull(k) && (k + offset) % 7 === 5);
-  if (kind === "interval") return intervals(values, s.wide);
-  return kind === "bigint" ? int64s(values, s.wide) : ints(values, INT);
+  }
+  const validity = nulls ? buildValidity(rows, isNull) : null;
+  if (kind === "int") {
+    const values = new Int32Array(rows);
+    for (let k = 0; k < rows; k++) values[k] = isNull(k) ? 0 : (k + offset) * 977;
+    return { form: "flat", type: INT, length: rows, validity, data: { layout: "i32", values } };
+  }
+  if (kind === "bigint") {
+    if (s.wide) {
+      const values = new BigInt64Array(rows);
+      for (let k = 0; k < rows; k++) values[k] = isNull(k) ? 0n : BigInt((k + offset) * 977);
+      return {
+        form: "flat",
+        type: BIGINT,
+        length: rows,
+        validity,
+        data: { layout: "int64", values: { repr: "int64", values } },
+      };
+    }
+    const values = new Float64Array(rows);
+    for (let k = 0; k < rows; k++) values[k] = isNull(k) ? 0 : (k + offset) * 977;
+    return {
+      form: "flat",
+      type: BIGINT,
+      length: rows,
+      validity,
+      data: { layout: "int64", values: { repr: "safe", values } },
+    };
+  }
+  if (kind === "interval") {
+    const months = new Int32Array(rows);
+    const days = new Int32Array(rows);
+    if (s.wide) {
+      const micros = new BigInt64Array(rows);
+      for (let k = 0; k < rows; k++) {
+        const v = isNull(k) ? 0 : (k + offset) * 977;
+        months[k] = v % 12;
+        days[k] = v % 31;
+        micros[k] = BigInt(v);
+      }
+      return {
+        form: "flat",
+        type: TYPES.interval,
+        length: rows,
+        validity,
+        data: { layout: "interval", months, days, micros: { repr: "int64", values: micros } },
+      };
+    }
+    const micros = new Float64Array(rows);
+    for (let k = 0; k < rows; k++) {
+      const v = isNull(k) ? 0 : (k + offset) * 977;
+      months[k] = v % 12;
+      days[k] = v % 31;
+      micros[k] = v;
+    }
+    return {
+      form: "flat",
+      type: TYPES.interval,
+      length: rows,
+      validity,
+      data: { layout: "interval", months, days, micros: { repr: "safe", values: micros } },
+    };
+  }
+  // numeric
+  let coefficients:
+    | { readonly repr: "safe"; readonly values: Float64Array }
+    | { readonly repr: "int64"; readonly values: BigInt64Array }
+    | { readonly repr: "int128"; readonly limbs: Uint32Array };
+  if (s.tier === "safe") {
+    const values = new Float64Array(rows);
+    for (let k = 0; k < rows; k++) values[k] = isNull(k) ? 0 : (k + offset) * 977;
+    coefficients = { repr: "safe", values };
+  } else if (s.tier === "int64") {
+    const base = 2n ** 60n;
+    const values = new BigInt64Array(rows);
+    for (let k = 0; k < rows; k++) values[k] = BigInt(isNull(k) ? 0 : (k + offset) * 977) + base;
+    coefficients = { repr: "int64", values };
+  } else {
+    const base = 2n ** 100n;
+    const limbs = new Uint32Array(4 * rows);
+    for (let k = 0; k < rows; k++)
+      setInt128(limbs, k, BigInt(isNull(k) ? 0 : (k + offset) * 977) + base);
+    coefficients = { repr: "int128", limbs };
+  }
+  let specials: Uint8Array | null = null;
+  if (s.specials) {
+    for (let k = 0; k < rows; k++) {
+      if (!isNull(k) && (k + offset) % 7 === 5) {
+        specials ??= new Uint8Array(rows);
+        specials[k] = DecimalSpecial.nan;
+      }
+    }
+  }
+  return {
+    form: "flat",
+    type: TYPES.numeric,
+    length: rows,
+    validity,
+    data: { layout: "decimal", scale: 0, scales: null, coefficients, specials },
+  };
 }
 
 /**
@@ -360,7 +487,7 @@ for (const seed of seedsFor("next-step-charge-coarse", [0x7c01, 0x7c02, 0x7c03])
         for (const index of indexes) {
           const delta = need(memtable.deltas.get(index.id));
           for (let k = 0; k < s.deltaKeys; k++) {
-            const key = new TextEncoder().encode(`key-${String(k)}`.padEnd(8 + (k % 23), "k"));
+            const key = deltaKeyAt(k);
             delta.add(key, 0, key.length, k, 1, false);
           }
         }
@@ -712,12 +839,11 @@ for (const seed of seedsFor("next-step-charge-live-columns", [0x7c31, 0x7c32, 0x
           const shape = c.texts[col];
           if (shape === undefined)
             return vectorOf(kind, c.from + count, { ...fixed, lengths: [0] }, false, 0);
-          return texts(
-            Array.from({ length: c.from + count }, (_, k) =>
-              k >= c.from && isNull(shape, k)
-                ? null
-                : String(k).padEnd(shape.length + ((k * 7919) % (c.spread + 1)), "x"),
-            ),
+          return asciiTexts(
+            c.from + count,
+            (k) => k >= c.from && isNull(shape, k),
+            (k) => shape.length + ((k * 7919) % (c.spread + 1)),
+            (k) => k,
           );
         });
         const t: StepTable = {
@@ -991,23 +1117,25 @@ for (const { seed, label, steps, numRuns } of seedsFor(
             undefined,
             KEY_DELTA_OBJECT_BYTES,
           );
-        const lengthsOf = (length: number, rows: number) =>
-          Array.from({ length: rows }, (_, k) => length + ((k * 7919) % (c.spread + 1)));
+        const spreadPlus1 = c.spread + 1;
         const fixed = { wide: false, tier: "safe" as const, specials: false };
         const none = new Set<number>();
         // The live memtable as earlier steps left it: their rows, then their keys.
-        let memtable = create();
-        const before = kinds.map((kind) =>
-          vectorOf(
-            kind,
-            c.filled,
-            { ...fixed, lengths: lengthsOf(c.filledLength, c.filled) },
-            false,
-            10_000,
-          ),
-        );
-        memtable.append(before, null, 0, c.filled);
-        putEntries(memtable, indexes, none, before, 0, c.filled, counter.charge);
+        // A "fresh" step opens a brand-new memtable (`t.live() === undefined`) and never touches
+        // the prior memtable, so skip building and discarding an unused one.
+        let memtable: Memtable | undefined;
+        if (c.mode !== "fresh") {
+          memtable = create();
+          const beforeLengths = Array.from(
+            { length: c.filled },
+            (_, k) => c.filledLength + ((k * 7919) % spreadPlus1),
+          );
+          const before = kinds.map((kind) =>
+            vectorOf(kind, c.filled, { ...fixed, lengths: beforeLengths }, false, 10_000),
+          );
+          memtable.append(before, null, 0, c.filled);
+          putEntries(memtable, indexes, none, before, 0, c.filled, counter.charge);
+        }
         const room = 2048 - c.filled;
         const count =
           c.mode === "into"
@@ -1017,8 +1145,10 @@ for (const { seed, label, steps, numRuns } of seedsFor(
               : c.rows;
         // Rows before `repeated` take stored row `stored(k)`'s values (no NULLs), the rest new ones.
         const repeated = Math.max(0, Math.min(c.repeat, count - c.fresh));
-        const lengths = lengthsOf(c.length, count),
-          storedLengths = lengthsOf(c.filledLength, c.filled);
+        const lengths = Array.from(
+          { length: count },
+          (_, k) => c.length + ((k * 7919) % spreadPlus1),
+        );
         const stored = (k: number) => (k * 131) % c.filled;
         const isNull = (k: number) => c.nulls && k % 5 === 3;
         // Each column's own NULLs, and the wide tuple last, when the step draws them.
@@ -1032,23 +1162,32 @@ for (const { seed, label, steps, numRuns } of seedsFor(
           repeated === 0 && !own
             ? vectorOf(kind, count, { ...fixed, lengths }, c.nulls, 0)
             : kind === "text"
-              ? texts(
-                  Array.from({ length: count }, (_, k) =>
+              ? asciiTexts(
+                  count,
+                  (k) => k >= repeated && k !== wideRow && textNull(k),
+                  (k) =>
                     k < repeated
-                      ? String(stored(k) + 10_000).padEnd(storedLengths[stored(k)] ?? 0, "x")
+                      ? c.filledLength + ((stored(k) * 7919) % spreadPlus1)
                       : k === wideRow
-                        ? "w".repeat(c.wide ?? 0)
-                        : textNull(k)
-                          ? null
-                          : String(k).padEnd(lengths[k] ?? 0, "x"),
-                  ),
+                        ? (c.wide ?? 0)
+                        : (lengths[k] ?? 0),
+                  (k) => (k < repeated ? stored(k) + 10_000 : k === wideRow ? -1 : k),
                 )
-              : ints(
-                  Array.from({ length: count }, (_, k) =>
-                    k < repeated ? (stored(k) + 10_000) * 977 : intNull(k) ? null : k * 977,
-                  ),
-                  INT,
-                ),
+              : (() => {
+                  const isIntNull = (k: number) => k >= repeated && intNull(k);
+                  const validity = buildValidity(count, isIntNull);
+                  const values = new Int32Array(count);
+                  for (let k = 0; k < count; k++)
+                    values[k] =
+                      k < repeated ? (stored(k) + 10_000) * 977 : intNull(k) ? 0 : k * 977;
+                  return {
+                    form: "flat",
+                    type: INT,
+                    length: count,
+                    validity,
+                    data: { layout: "i32", values },
+                  } satisfies FlatVector;
+                })(),
         );
         const lookup = lookupOf(def);
         const t: StepTable = {
@@ -1062,7 +1201,7 @@ for (const { seed, label, steps, numRuns } of seedsFor(
         };
         const plan = { rows: null, from: 0, count };
         // The live memtable takes the step only as the engine admits it (a full one is replaced).
-        if (c.mode !== "fresh" && !takesRows(t, memtable, count)) return;
+        if (memtable !== undefined && !takesRows(t, memtable, count)) return;
         const precise = liveStepBound({ ...t, bound: true }, input, plan);
         expect(precise === null, "into the live chunks only when the step stays there").toBe(
           c.mode !== "into",
@@ -1076,12 +1215,12 @@ for (const { seed, label, steps, numRuns } of seedsFor(
             stepCharge(bound, input, plan) + replayEntryBytes(bound, input, plan),
           );
         }
-        const arenas = () =>
-          indexes.map((index) => need(memtable.deltas.get(index.id)).keyArena().length);
-        const text = memtable.chunks[0]?.at(-1)?.arena?.length ?? 0;
+        const text = memtable?.chunks[0]?.at(-1)?.arena?.length ?? 0;
         const start = counter.held();
         counter.mark();
-        if (c.mode === "fresh") memtable = create();
+        const activeMemtable = memtable ?? create();
+        const arenas = () =>
+          indexes.map((index) => need(activeMemtable.deltas.get(index.id)).keyArena().length);
         const keysBefore = arenas();
         // Whether the first repeated key, were it new, would resize each key arena.
         const first = need(input[0]);
@@ -1092,16 +1231,16 @@ for (const { seed, label, steps, numRuns } of seedsFor(
         const wouldResize = indexes.map(
           (index) =>
             repeated > 0 &&
-            need(memtable.deltas.get(index.id)).appendKeyBytes(
+            need(activeMemtable.deltas.get(index.id)).appendKeyBytes(
               index.columnIds.reduce((sum, id) => sum + (id === 0 ? 3 + textLength : 5), 0),
             ) > 0,
         );
-        const chunks = memtable.chunks[0]?.length ?? 0;
-        memtable.append(input, null, 0, count);
+        const chunks = activeMemtable.chunks[0]?.length ?? 0;
+        activeMemtable.append(input, null, 0, count);
         const textGrew =
-          c.mode === "into" && (memtable.chunks[0]?.at(-1)?.arena?.length ?? 0) > text;
+          c.mode === "into" && (activeMemtable.chunks[0]?.at(-1)?.arena?.length ?? 0) > text;
         const added = putEntries(
-          memtable,
+          activeMemtable,
           indexes,
           none,
           input,
@@ -1119,7 +1258,7 @@ for (const { seed, label, steps, numRuns } of seedsFor(
               : "opens a new memtable",
         );
         if (c.mode === "cross")
-          expect(memtable.chunks[0]?.length, "the step opened a new chunk").toBe(chunks + 1);
+          expect(activeMemtable.chunks[0]?.length, "the step opened a new chunk").toBe(chunks + 1);
         if (indexes.some((index) => index.columnIds.includes(1)))
           keysReach.reach("an index on the INT column");
         if (added < count * indexes.length) keysReach.reach("NULL keys");

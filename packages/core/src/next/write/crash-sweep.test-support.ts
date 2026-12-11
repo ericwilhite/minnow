@@ -8,7 +8,8 @@
  */
 import { expect } from "vitest";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import { SimDisk, SimFile, SimulatedCrash, type SimDiskOptions } from "../storage/sim-disk.js";
+import type { SimDisk } from "../storage/sim-disk.js";
+import { FastSimDisk } from "../storage/fast-sim-disk.test-support.js";
 import type { WritePathImpl } from "./engine.js";
 import {
   autocommit,
@@ -73,6 +74,41 @@ export async function probe(
     await view.index(t, indexId).probe(encoded, out);
     encoded.close();
     return Array.from(out.locators.subarray(0, out.count));
+  } finally {
+    if (useScratch) probeScratchBusy = false;
+    view.release();
+  }
+}
+
+async function probePerKeyCounts(
+  path: WritePathImpl,
+  t: number,
+  indexId: number,
+  keys: number[],
+): Promise<Int32Array> {
+  const view = path.pin();
+  const useScratch = !probeScratchBusy;
+  if (useScratch) probeScratchBusy = true;
+  const out = useScratch
+    ? probeScratch
+    : { probes: new Int32Array(4096), locators: new Float64Array(4096), count: 0 };
+  out.count = 0;
+  try {
+    const encoded = new KeyBatch(FREE);
+    encodeKeyBatch(
+      "equality",
+      [{ vector: ints(keys), direction: "asc", nulls: "first" }],
+      { length: keys.length, selection: null },
+      encoded,
+    );
+    await view.index(t, indexId).probe(encoded, out);
+    encoded.close();
+    const counts = new Int32Array(keys.length);
+    for (let i = 0; i < out.count; i++) {
+      const k = out.probes[i] ?? -1;
+      if (k >= 0 && k < counts.length) counts[k] = (counts[k] ?? 0) + 1;
+    }
+    return counts;
   } finally {
     if (useScratch) probeScratchBusy = false;
     view.release();
@@ -281,33 +317,39 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
     }
   }
   for (const group of outcome.atomic ?? []) {
-    const present = group.filter((id) => rows.has(id)).length;
-    expect(
-      [0, group.length],
-      `a transaction's ${String(group.length)} rows, all or none`,
-    ).toContain(present);
+    let present = 0;
+    for (const id of group) if (rows.has(id)) present += 1;
+    if (present !== 0 && present !== group.length)
+      expect(
+        [0, group.length],
+        `a transaction's ${String(group.length)} rows, all or none`,
+      ).toContain(present);
   }
   for (const { before, after } of outcome.replacements ?? []) {
     const old = before.every((id) => rows.has(id)) && after.every((id) => !rows.has(id));
     const fresh = before.every((id) => !rows.has(id)) && after.every((id) => rows.has(id));
-    expect(
-      old || fresh,
-      `one transaction replaced ${String(before.length)} rows with ${String(after.length)}: before or after, never both or neither`,
-    ).toBe(true);
+    if (!old && !fresh)
+      expect(
+        false,
+        `one transaction replaced ${String(before.length)} rows with ${String(after.length)}: before or after, never both or neither`,
+      ).toBe(true);
   }
   // Indexes agree with the rows: every present key is found, and no absent one (a removed
   // generation's entries must not answer), in the primary and the secondary index.
   const def = path.catalog.table(t);
+  const primaryId = def?.primaryKey ?? 0;
   const ids = [...rows.keys()];
-  if (ids.length > 0)
-    expect((await probe(path, t, def?.primaryKey ?? 0, ids)).length).toBe(ids.length);
+  if (ids.length > 0) {
+    const found = (await probe(path, t, primaryId, ids)).length;
+    if (found !== ids.length) expect(found).toBe(ids.length);
+  }
   const known = new Set([...outcome.acked.keys(), ...outcome.uncertain.keys()]);
-  const absent = [...known].filter((id) => !rows.has(id));
-  for (let from = 0; from < absent.length; from += 60)
-    expect(
-      await probe(path, t, def?.primaryKey ?? 0, absent.slice(from, from + 60)),
-      "absent keys have no primary-key entry",
-    ).toEqual([]);
+  const absent: number[] = [];
+  for (const id of known) if (!rows.has(id)) absent.push(id);
+  for (let from = 0; from < absent.length; from += 512) {
+    const hits = await probe(path, t, primaryId, absent.slice(from, from + 512));
+    if (hits.length !== 0) expect(hits, "absent keys have no primary-key entry").toEqual([]);
+  }
   const secondary = def?.indexes.find((index) => index.name === "v_idx");
   if (secondary !== undefined) {
     const valueCounts = new Map<number, number>();
@@ -320,13 +362,18 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
     for (const states of outcome.uncertain.values())
       for (const value of states) if (typeof value === "number") candidates.add(value);
     const all = [...candidates];
-    for (let from = 0; from < all.length; from += 60) {
-      const values = all.slice(from, from + 60);
-      let expected = 0;
-      for (const value of values) expected += valueCounts.get(value) ?? 0;
-      const actual = (await probe(path, t, secondary.id, values)).length;
-      if (actual !== expected)
-        expect(actual, "secondary-index entries match the present rows").toBe(expected);
+    for (let from = 0; from < all.length; from += 512) {
+      const values = all.slice(from, from + 512);
+      const actualCounts = await probePerKeyCounts(path, t, secondary.id, values);
+      for (let k = 0; k < values.length; k++) {
+        const expected = valueCounts.get(values[k] ?? 0) ?? 0;
+        const actual = actualCounts[k] ?? 0;
+        if (actual !== expected)
+          expect(
+            actual,
+            `secondary-index entries for value ${String(values[k])} match the present rows`,
+          ).toBe(expected);
+      }
     }
   }
   await path.quiesce();
@@ -334,270 +381,11 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
   // Writing continues, and survives another reopen.
   await autocommit(path, (s) => s.table(t).insert(batch(ints([9999]), ints([1])), null));
   const reopened = await harness.reopen();
-  expect((await probe(reopened, t, def?.primaryKey ?? 0, [9999])).length).toBe(1);
+  const reopenedFound = (await probe(reopened, t, primaryId, [9999])).length;
+  if (reopenedFound !== 1) expect(reopenedFound).toBe(1);
   await reopened.quiesce();
   await harness.space.audit();
   await harness.close();
-}
-
-type SimFileState = SimDisk["files"] extends Map<string, infer S> ? S : never;
-type SimOp = SimFileState["pending"][number];
-
-/** mulberry32, stream-identical to storage/sim-disk.ts `generator`. */
-function simGenerator(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let mixed = state;
-    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
-    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
-    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
-  };
-}
-
-class FastSimFile extends SimFile {
-  override write(buffer: Uint8Array, options: { at: number }): number {
-    // Once crashed (during verify), powerLoss will not run again so we avoid cloning `buffer`.
-    if (this.disk.crashes > 0) {
-      if (this.dead) return super.write(buffer, options);
-      this.disk.step(this.state, { kind: "write", at: options.at, bytes: buffer });
-      return buffer.length;
-    }
-    return super.write(buffer, options);
-  }
-}
-
-/**
- * Drop-in `SimDisk` for honest-flush crash sweeps that avoids copying the entire file
- * (e.g. the 1.47 MiB `space-meta` journal) on every in-place write and during `powerLoss()`.
- * Keeps `current`, `durable`, `pending`, `steps`, and `powerLoss()` bit-for-bit identical to
- * `SimDisk`.
- */
-class FastSimDisk extends SimDisk {
-  readonly #crashAt: number | undefined;
-  readonly #onCrash: (() => void) | undefined;
-  readonly #random: () => number;
-  readonly #durableCap = new WeakMap<SimFileState, Uint8Array>();
-  #armedLocal = true;
-
-  constructor(options: SimDiskOptions = {}) {
-    if (options.flush === "lying") {
-      throw new Error("FastSimDisk supports honest-flush sweeps only");
-    }
-    const { crashAtStep, onCrash, ...rest } = options;
-    super(rest);
-    this.#crashAt = crashAtStep;
-    this.#onCrash = onCrash;
-    this.#random = simGenerator(options.seed ?? 1);
-  }
-
-  override open(name: string, exclusive: boolean): SimFile {
-    const base = super.open(name, exclusive);
-    const fast = new FastSimFile(this, base.state, exclusive);
-    base.state.handles.delete(base);
-    base.state.handles.add(fast);
-    return fast;
-  }
-
-  override powerLoss(): void {
-    if (this.crashes > 0) {
-      throw new Error("FastSimDisk supports at most one powerLoss()");
-    }
-    this.#armedLocal = false;
-    this.crashes += 1;
-    const random = this.#random;
-    for (const state of this.files.values()) {
-      state.append = null;
-      state.appendEnd = 0;
-      let image = state.durable;
-      let cap = this.#durableCap.get(state) ?? null;
-      if (cap !== null && (cap.buffer !== image.buffer || image.byteOffset !== 0)) cap = null;
-      const ensureCap = (needed: number): Uint8Array => {
-        if (cap?.buffer !== image.buffer || image.byteOffset !== 0 || needed > cap.length) {
-          const nextCap = Math.max(needed, 4096, image.length * 2);
-          const next = new Uint8Array(nextCap);
-          next.set(image);
-          cap = next;
-          image = next.subarray(0, image.length);
-        }
-        return cap;
-      };
-      const applyInPlace = (op: SimOp) => {
-        if (op.kind === "truncate") {
-          const curLen = image.length;
-          if (op.size > curLen) {
-            const buf = ensureCap(op.size);
-            buf.fill(0, curLen, op.size);
-            image = buf.subarray(0, op.size);
-          } else {
-            image = image.subarray(0, op.size);
-          }
-          return;
-        }
-        const end = op.at + op.bytes.length;
-        const curLen = image.length;
-        const nextLen = Math.max(end, curLen);
-        const buf = ensureCap(nextLen);
-        if (op.at > curLen) buf.fill(0, curLen, op.at);
-        buf.set(op.bytes, op.at);
-        image = buf.subarray(0, nextLen);
-      };
-      const applyTornInPlace = (op: Extract<SimOp, { kind: "write" }>) => {
-        const len = op.bytes.length;
-        const end = op.at + len;
-        const curLen = image.length;
-        const nextLen = Math.max(end, curLen);
-        const buf = ensureCap(nextLen);
-        if (end > curLen) buf.fill(0, curLen, end);
-        const sectors = Math.ceil(len / 512);
-        const torn = Math.floor(random() * sectors);
-        for (let sector = 0; sector < sectors; sector++) {
-          const start = sector * 512;
-          const sectorEnd = Math.min(len, start + 512);
-          if (sector === torn) {
-            const cut = start + Math.floor(random() * (sectorEnd - start));
-            buf.set(op.bytes.subarray(start, cut), op.at + start);
-          } else if (random() < 0.5) {
-            buf.set(op.bytes.subarray(start, sectorEnd), op.at + start);
-          }
-        }
-        image = buf.subarray(0, nextLen);
-      };
-      let survived = true;
-      if (state.queued.length > 0) {
-        const kept = Math.floor(random() * (state.queued.length + 1));
-        for (const op of state.queued.slice(0, kept)) applyInPlace(op);
-        survived = kept === state.queued.length;
-      }
-      if (survived) {
-        for (const op of state.pending) {
-          const outcome = random();
-          if (op.kind === "truncate") {
-            if (outcome < 0.5) applyInPlace(op);
-          } else if (outcome < 2 / 3) {
-            if (outcome < 1 / 3) applyInPlace(op);
-            else applyTornInPlace(op);
-          }
-        }
-      }
-      state.durable = image;
-      state.current = image;
-      if (cap !== null && cap.buffer === image.buffer && image.byteOffset === 0) {
-        state.append = cap;
-        state.appendEnd = image.length;
-      }
-      this.#durableCap.delete(state);
-      state.pending = [];
-      state.queued = [];
-      for (const handle of state.handles) handle.dead = true;
-      state.handles.clear();
-    }
-  }
-
-  override step(state: SimFileState, operation: SimOp | null): void {
-    const step = this.steps++;
-    if (operation !== null) {
-      const postCrash = this.crashes > 0;
-      if (operation.kind === "write") {
-        const end = operation.at + operation.bytes.length;
-        const curLen = state.current.length;
-        const nextLen = Math.max(end, curLen);
-        let buf = state.append;
-        if (
-          (!postCrash && state.current.buffer === state.durable.buffer) ||
-          buf?.buffer !== state.current.buffer ||
-          state.current.byteOffset !== 0 ||
-          end > buf.length
-        ) {
-          const cap = Math.max(nextLen, 4096, curLen * 2);
-          buf = new Uint8Array(cap);
-          buf.set(state.current);
-          state.append = buf;
-        }
-        if (operation.at > curLen) buf.fill(0, curLen, operation.at);
-        buf.set(operation.bytes, operation.at);
-        state.current = buf.subarray(0, nextLen);
-        state.appendEnd = nextLen;
-      } else {
-        const size = operation.size;
-        const curLen = state.current.length;
-        let buf = state.append;
-        if (
-          (!postCrash && state.current.buffer === state.durable.buffer) ||
-          buf?.buffer !== state.current.buffer ||
-          state.current.byteOffset !== 0 ||
-          size > buf.length
-        ) {
-          const cap = Math.max(size, 4096);
-          buf = new Uint8Array(cap);
-          buf.set(state.current.subarray(0, Math.min(size, curLen)));
-          state.append = buf;
-        } else if (size > curLen) {
-          buf.fill(0, curLen, size);
-        }
-        state.current = buf.subarray(0, size);
-        state.appendEnd = size;
-      }
-      if (!postCrash) state.pending.push(operation);
-    }
-    if (this.#armedLocal && step === this.#crashAt) {
-      this.#onCrash?.();
-      this.powerLoss();
-      throw new SimulatedCrash();
-    }
-  }
-
-  override flushFile(state: SimFileState): void {
-    this.step(state, null);
-    if (this.crashes > 0) {
-      state.durable = state.current;
-      state.pending = [];
-      return;
-    }
-    if (state.pending.length === 0) return;
-    let dBuf = state.durable;
-    let dCap = this.#durableCap.get(state) ?? null;
-    for (const op of state.pending) {
-      if (op.kind === "write") {
-        const end = op.at + op.bytes.length;
-        const dLen = dBuf.length;
-        const nextLen = Math.max(end, dLen);
-        if (
-          dCap?.buffer !== dBuf.buffer ||
-          dBuf.byteOffset !== 0 ||
-          dBuf.buffer === state.current.buffer ||
-          end > dCap.length
-        ) {
-          const cap = Math.max(nextLen, 4096, dLen * 2);
-          dCap = new Uint8Array(cap);
-          dCap.set(dBuf);
-          this.#durableCap.set(state, dCap);
-        }
-        if (op.at > dLen) dCap.fill(0, dLen, op.at);
-        dCap.set(op.bytes, op.at);
-        dBuf = dCap.subarray(0, nextLen);
-      } else {
-        const size = op.size;
-        const dLen = dBuf.length;
-        if (
-          dCap?.buffer !== dBuf.buffer ||
-          dBuf.byteOffset !== 0 ||
-          dBuf.buffer === state.current.buffer ||
-          size > dCap.length
-        ) {
-          const cap = Math.max(size, 4096);
-          dCap = new Uint8Array(cap);
-          dCap.set(dBuf.subarray(0, Math.min(size, dLen)));
-          this.#durableCap.set(state, dCap);
-        } else if (size > dLen) {
-          dCap.fill(0, dLen, size);
-        }
-        dBuf = dCap.subarray(0, size);
-      }
-    }
-    state.durable = dBuf;
-    state.pending = [];
-  }
 }
 
 /** Crashes `make(disk)`'s scenario at every step of a clean run's step count. */

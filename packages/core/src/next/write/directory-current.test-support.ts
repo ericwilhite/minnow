@@ -295,20 +295,36 @@ export const DIRECTORY_RECIPES = {
     ],
   },
 } satisfies Record<string, ManifestRoot>;
+export interface RawDirectoryImage {
+  readonly epoch: number;
+  readonly files: ReadonlyArray<readonly [string, Uint8Array]>;
+}
+
+/** Fast base64 -> standalone Uint8Array without `Uint8Array.from`'s per-byte JS iterator loop. */
+function decodeBase64Bytes(b64: string): Uint8Array {
+  const buf = Buffer.from(b64, "base64");
+  const out = new Uint8Array(buf.byteLength);
+  out.set(buf);
+  return out;
+}
+
+const readyRaw = new Map<string, Promise<RawDirectoryImage>>();
 const ready = new Map<string, Promise<DirectoryImage>>();
-export function currentDirectoryFixture(
+
+export function currentDirectoryRawFixture(
   name: keyof typeof DIRECTORY_RECIPES,
-): Promise<DirectoryImage> {
-  let image = ready.get(name);
+): Promise<RawDirectoryImage> {
+  let image = readyRaw.get(name);
   if (image !== undefined) return image;
   image = (async () => {
     const source = await readDirectoryFixture(name);
-    const files = DirectoryFiles.load({
-      ...source,
-      files: Object.fromEntries(
-        Object.entries(source.files).filter(([key]) => key !== "root-0" && key !== "root-1"),
-      ),
-    });
+    const files = new DirectoryFiles();
+    files.epoch = source.epoch;
+    for (const [key, b64] of Object.entries(source.files)) {
+      if (key === "root-0" || key === "root-1") continue;
+      const bytes = decodeBase64Bytes(b64);
+      files.files.set(key, { bytes, size: bytes.length, holder: null });
+    }
     const backend = new SimBackend(files as unknown as SimDisk, "handle", {
       locks: new SimLocks(),
     });
@@ -444,8 +460,26 @@ export function currentDirectoryFixture(
     } finally {
       await lease.release();
     }
-    return files.image();
+    return {
+      epoch: files.epoch,
+      files: [...files.files].map(([key, c]) => [key, c.bytes.slice(0, c.size)] as const),
+    };
   })();
+  readyRaw.set(name, image);
+  return image;
+}
+
+export function currentDirectoryFixture(
+  name: keyof typeof DIRECTORY_RECIPES,
+): Promise<DirectoryImage> {
+  let image = ready.get(name);
+  if (image !== undefined) return image;
+  image = currentDirectoryRawFixture(name).then((raw) => ({
+    epoch: raw.epoch,
+    files: Object.fromEntries(
+      raw.files.map(([key, bytes]) => [key, Buffer.from(bytes).toString("base64")]),
+    ),
+  }));
   ready.set(name, image);
   return image;
 }
