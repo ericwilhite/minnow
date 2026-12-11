@@ -300,7 +300,10 @@ export class NativeCommandChecks {
       const index = def.indexes.find((candidate) => candidate.id === fk.parentIndexId),
         support = child.indexes.find((candidate) => candidate.id === fk.supportIndexId);
       if (!index) invalid();
-      if (!support && !fk.enforced) {
+      if (
+        (!support && !fk.enforced) ||
+        (support?.invalid === true && this.scope.scan !== undefined)
+      ) {
         const key = await this.#key(parent, index, index.columnIds, stop, "old");
         return this.#captureScan(child, fk.columnIds, key, targets, stop);
       }
@@ -421,7 +424,7 @@ export class NativeCommandChecks {
                     { length: batch.length, selection: { rows: one, count: 1 } },
                     keys,
                   );
-                  if (!encoded.done || encoded.encoded !== 1) invalid();
+                  if (!encoded.done || encoded.encoded !== 1) return false;
                   const candidate = keys.key(0);
                   if (candidate.length !== length) return false;
                   for (let i = 0; i < length; i++) if (candidate[i] !== previous[i]) return false;

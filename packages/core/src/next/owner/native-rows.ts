@@ -1,6 +1,8 @@
 /** Common admitted primary continuation for root/body/RI writes. Discovery and rule
  * programs are immutable root preparation; no independent governor admission or end. */
-import type { TableDef } from "../access/catalog.js";
+import type { IndexDef, TableDef } from "../access/catalog.js";
+import { layoutOf } from "../types.js";
+import { indexLimitViolation } from "../write/index-limits.js";
 import type {
   CommandToken,
   NativeRowHooks,
@@ -69,6 +71,15 @@ export function nativeRowMinimumBytes(columns: number, frames: number, rowEvents
   if (!Number.isSafeInteger(bytes)) throw new RangeError("Native row metadata too large");
   return bytes;
 }
+function indexNeedsDomainPreflight(index: IndexDef, table: TableDef): boolean {
+  if (index.invalid === true) return false;
+  if (index.columnIds.length > 16) return true;
+  return index.columnIds.some((id) => {
+    const column = table.columns.find((c) => c.id === id);
+    return !column || ["varlen", "decimal"].includes(layoutOf(column.type));
+  });
+}
+
 export class NativeRows {
   #scope: NativeRowScope | null;
   #slots: Slot[] = [];
@@ -217,6 +228,46 @@ export class NativeRows {
         )
           throw new TypeError("Native row image sides differ from event");
         scope.releaseIdleStep();
+        if (event !== "delete") {
+          const currentTable = scope.statement.catalog.table(tableId);
+          if (
+            currentTable?.indexes.some((index) => indexNeedsDomainPreflight(index, currentTable))
+          ) {
+            await scope.prepareRules(binding.table, images, "validate", signal);
+            check();
+            const invalid: number[] = [];
+            const preflightLease = await scope.images.readRowImages(images, signal);
+            try {
+              check();
+              const proposed = preflightLease.new;
+              if (preflightLease.tableId !== tableId || !proposed)
+                throw new TypeError("Missing proposed native NEW");
+              binding.rules.validate?.(proposed, null);
+              for (const index of currentTable.indexes) {
+                if (index.invalid === true) continue;
+                const failure = indexLimitViolation(
+                  index,
+                  currentTable,
+                  proposed.columns,
+                  null,
+                  0,
+                  1,
+                );
+                if (failure !== null) {
+                  if (index.unique) throw failure;
+                  invalid.push(index.id);
+                }
+              }
+            } finally {
+              preflightLease.release();
+              binding.rules.retireGenerated();
+            }
+            if (invalid.length > 0) {
+              await scope.primary.invalidateIndexes(command, tableId, invalid);
+              check();
+            }
+          }
+        }
         const prepared = await scope.primary.prepare(
           command,
           tableId,

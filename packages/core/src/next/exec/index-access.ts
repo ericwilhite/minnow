@@ -14,7 +14,8 @@ import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
 import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { compileExpr, type CompileContext } from "./kernels/compile.js";
-import { OutputArena, isValidSlot } from "./kernels/vectors.js";
+import { ExpressionMemoryError, OutputArena, isValidSlot } from "./kernels/vectors.js";
+import { RowExpressionHost, grantGrow } from "./row-expr-host.js";
 import { selectedSegment } from "./late-fetch.js";
 import { pushAndWait, taskClock, yieldTask, type Operator, type Transfer } from "./pipeline.js";
 import type { QueryRuntime, OperatorIdentity } from "./run.js";
@@ -90,7 +91,9 @@ export function encodeIndexKey(
     return out.key(0);
   }
   const tupleArena = new OutputArena(grant, 1);
+  let host: RowExpressionHost | null = null;
   try {
+    host = new RowExpressionHost(tupleArena, { grow: grantGrow(grant) });
     const scope = { ...context, arena: tupleArena, input: [] };
     const columns = tuple.map((expr) =>
       compileExpr(expr, scope).evaluate(ONE_ROW_EMPTY_BATCH, null),
@@ -104,6 +107,14 @@ export function encodeIndexKey(
     );
     if (!result.done) throw new RangeError("Prepaid index key workspace did not fit");
     return out.key(0);
+  } catch (error) {
+    if (error instanceof ExpressionMemoryError)
+      throw new MemoryAdmissionError(
+        "index key expression",
+        Math.max(error.bytes, host?.consumeDenied() ?? 0),
+        grant.held,
+      );
+    throw error;
   } finally {
     tupleArena.close();
   }

@@ -29,7 +29,7 @@ export interface DictionaryProbeSource {
   readonly payloads: readonly number[];
 }
 export function probeDictionaryGroups(
-  view: Snapshot,
+  view: Pick<Snapshot, "table" | "pages" | "released">,
   source: DictionaryProbeSource,
   reads: ChunkReads,
   governor: MemoryGovernor,
@@ -91,6 +91,7 @@ export function probeDictionaryGroups(
           return type;
         });
         const arena = new OutputArena(budget, 2048);
+        const batchRows = read.batchRows;
         let scan: TableScan | null = null;
         try {
           scan = new TableScan({
@@ -104,6 +105,7 @@ export function probeDictionaryGroups(
             context: { arena, input, params: { slots: [] } },
             targetBytes: batchTargetFor(governor.capBytes, 4),
             boundedMemory: true,
+            ...(batchRows === undefined ? {} : { rowsNeeded: () => batchRows }),
             loans: {
               borrow: () =>
                 Promise.reject(new Error("Domain probe exceeded its admitted read bound")),
@@ -135,6 +137,9 @@ export function probeDictionaryGroups(
             }
           }
           return activeProbe.seal();
+        } catch (error) {
+          if (error instanceof PageBudgetError || error instanceof ReadDeniedError) return null;
+          throw error;
         } finally {
           scan?.abort();
           arena.close();

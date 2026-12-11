@@ -178,12 +178,16 @@ export class NativePrefixImages {
   #closed = false;
   readonly #bytes: number;
   readonly #catalogVersion: number;
+  readonly #schemaVersions = new Map<number, number>();
   constructor(scope: NativePrefixImageScope) {
     scope.signal.throwIfAborted();
     if (!Number.isSafeInteger(scope.rootId) || scope.rootId < 1) invalid();
     let columns = 0;
-    for (const id of scope.tables)
-      columns = Math.max(columns, (scope.statement.catalog.table(id) ?? invalid()).columns.length);
+    for (const id of scope.tables) {
+      const table = scope.statement.catalog.table(id) ?? invalid();
+      columns = Math.max(columns, table.columns.length);
+      this.#schemaVersions.set(id, table.schemaVersion);
+    }
     this.#bytes = nativePrefixImageBytes(columns);
     this.#catalogVersion = scope.statement.catalog.version;
     if (!scope.charge.allocate(this.#bytes)) throw new RangeError("Prefix images must be admitted");
@@ -272,10 +276,14 @@ export class NativePrefixImages {
     visitor: (batch: Batch, row: number) => MaybePromise<T>,
   ): Promise<T> {
     this.#check(signal);
+    const currentVersion = this.scope.statement.catalog.version;
+    const expectedSchema = this.#schemaVersions.get(tableId);
     if (
       this.#pending ||
-      this.scope.statement.catalog.version !== this.#catalogVersion ||
-      !this.scope.tables.includes(tableId) ||
+      (currentVersion !== this.#catalogVersion &&
+        this.scope.statement.nativeBaseCatalogVersion !== this.#catalogVersion) ||
+      expectedSchema === undefined ||
+      this.scope.statement.catalog.table(tableId)?.schemaVersion !== expectedSchema ||
       !Number.isSafeInteger(rowId) ||
       rowId < 0
     )

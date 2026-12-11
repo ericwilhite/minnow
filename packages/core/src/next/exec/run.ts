@@ -461,11 +461,15 @@ export class QueryRuntime {
   /** The grants of live source recipes: the query holds them until it closes, across phases. */
   readonly #recipeGrants = new Set<Grant>();
   /** Sizing and execution must use the SAME retained source; never reopen after publication. */
-  sourceView(): Pick<Snapshot, "table" | "pages"> {
+  sourceView(): Pick<Snapshot, "table" | "pages" | "released"> {
     if (this.#sourceRecipes.size === 0) return this.view;
+    const view = this.view;
     return {
-      pages: this.view.pages,
-      table: (id, options) => this.#sourceRecipes.get(id)?.table ?? this.view.table(id, options),
+      pages: view.pages,
+      get released() {
+        return view.released;
+      },
+      table: (id, options) => this.#sourceRecipes.get(id)?.table ?? view.table(id, options),
     };
   }
   /** Exact row count of an explicitly retained source, never a pruning certificate. */

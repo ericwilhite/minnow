@@ -1,0 +1,358 @@
+/**
+ * Governed, memory-bounded host for variable-size scalar expressions (text/array concat,
+ * output-function casts to text, JSON/JSONB constructors, validators, and extractors) at
+ * row sites outside a resumable projection/filter: VALUES, CHECK constraints, stored
+ * generated columns, ON CONFLICT DO UPDATE SET/WHERE, RETURNING, index keys, and defaults.
+ *
+ * - Every variable output and transient scratch buffer is charged through `arena.charge`
+ *   before allocation and freed on `retire()` / `arena.close()` or immediately on error/abort.
+ * - Supports both synchronous evaluation (for `TableRules.check`/`generate` and direct
+ *   synchronous callers) and cooperative R23 async evaluation (`evalAsync`) that yields to
+ *   the event loop on slice expiry and honours cancellation.
+ */
+import type { Grant } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
+import type { ByteCharge } from "../vector/varlen.js";
+import { ReservedGrant } from "./admission.js";
+import type { Batch, Selection, Vector } from "../vector/vector.js";
+import { installJsonHost, type JsonHost, type JsonMemory, type JsonNode } from "./kernels/json.js";
+import { ExpressionMemoryError, type OutputArena } from "./kernels/vectors.js";
+import { afterYield, yieldTask, YIELD_INTERVAL_MS } from "./pipeline.js";
+import { Slice, runSliced, type SlicedJob } from "./slices.js";
+import type { Pool } from "./spill-pool.js";
+
+export interface RowExpressionHostOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly check?: (() => void) | undefined;
+  /** Optional synchronous growth callback (e.g. Grant.tryGrow) tried before refusing. */
+  readonly grow?: ((bytes: number) => boolean) | undefined;
+}
+
+/** Internal suspension caught only by `RowExpressionHost.evalAsync`. Reused per node. */
+class RowRequest extends Error {
+  batch!: Batch;
+  rows: Selection | null = null;
+  constructor(readonly node: JsonNode) {
+    super("Internal row expression suspension");
+  }
+}
+
+class RowMemory implements JsonMemory {
+  #used = 0;
+  constructor(readonly host: RowExpressionHost) {}
+  // eslint-disable-next-line require-yield -- synchronous governed allocation, never waits
+  *take(bytes: number): SlicedJob<void> {
+    if (bytes === 0) return;
+    this.host.check();
+    if (!this.host.takeBytes(bytes)) throw new ExpressionMemoryError(bytes);
+    this.#used += bytes;
+  }
+  free(bytes: number): void {
+    if (bytes === 0) return;
+    if (bytes < 0 || bytes > this.#used) throw new Error("Row expression workspace underflow");
+    this.#used -= bytes;
+    this.host.freeBytes(bytes);
+  }
+}
+
+/**
+ * Free bytes immediately allocatable via `grant.allocate(bytes)` (including any active loan on
+ * `grant` / `grant.extra`, excluding unborrowed `ReservedGrant.progress` step-loan capacity).
+ */
+export function allocatableFree(grant: Grant): number {
+  if (grant instanceof ReservedGrant) {
+    const progressUnused = grant.progress
+      ? Math.max(0, grant.progress.capacity - grant.progress.budget.allocated)
+      : 0;
+    return Math.max(0, grant.held - grant.allocated - progressUnused);
+  }
+  return Math.max(0, grant.held - grant.allocated);
+}
+
+/**
+ * Ensures `pool` has room for `bytes` more, first trying non-blocking grant growth under the
+ * cap and otherwise falling back to `pool.need` (private step loan). Surfaces typed
+ * `MemoryAdmissionError` (SQLSTATE 53200) instead of an untyped second-loan error when the
+ * governor cap is exhausted while a prior step loan is still active.
+ */
+export async function ensurePoolRoom(
+  pool: Pool,
+  grant: Grant,
+  bytes: number,
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  if (bytes > pool.room) {
+    const missing = bytes - pool.room;
+    const free = allocatableFree(grant);
+    if (missing > free) grant.tryGrow(missing - free);
+    const available = allocatableFree(grant);
+    if (pool.loaned && available < missing)
+      throw new MemoryAdmissionError(grant.label, grant.allocated + missing, grant.held);
+  }
+  await pool.need(bytes, grant, signal);
+}
+
+/** Synchronous growth helper for a `Grant`-backed arena. */
+export function grantGrow(grant: Grant): (bytes: number) => boolean {
+  return (bytes: number) => {
+    const free = allocatableFree(grant);
+    if (bytes <= free) return false;
+    return grant.tryGrow(bytes - free);
+  };
+}
+
+const rowHosts = new WeakMap<OutputArena, RowExpressionHost>();
+
+/** Returns the existing `RowExpressionHost` on `arena`, or installs a new one. */
+export function ensureRowExpressionHost(
+  arena: OutputArena,
+  options: RowExpressionHostOptions = {},
+): RowExpressionHost {
+  const existing = rowHosts.get(arena);
+  if (existing !== undefined) return existing;
+  const created = new RowExpressionHost(arena, options);
+  rowHosts.set(arena, created);
+  return created;
+}
+
+export class RowExpressionHost implements JsonHost {
+  readonly slice = new Slice(YIELD_INTERVAL_MS);
+  readonly #arena: OutputArena;
+  readonly #options: RowExpressionHostOptions;
+  readonly #nodes: JsonNode[] = [];
+  readonly #dependencies = new Map<JsonNode, Set<JsonNode>>();
+  readonly #users = new Map<JsonNode, number>();
+  readonly #requests = new Map<JsonNode, RowRequest>();
+  readonly #completed = new Map<JsonNode, number>();
+  readonly #values = new Map<JsonNode, Vector>();
+  readonly #stack: JsonNode[] = [];
+  #epoch = 0;
+  #asyncMode = false;
+  #rowBytes = 0;
+  #progressBytes = 0;
+  #denied = 0;
+  #variableCharge: ByteCharge;
+  #variableGrow: ((bytes: number) => boolean) | undefined;
+  #progressBudget: ByteCharge | null = null;
+
+  constructor(arena: OutputArena, options: RowExpressionHostOptions = {}) {
+    this.#arena = arena;
+    this.#options = options;
+    this.#variableCharge = arena.charge;
+    this.#variableGrow = options.grow;
+    arena.take(512);
+    installJsonHost(arena, this);
+    rowHosts.set(arena, this);
+    arena.onVarlenRetire(() => this.retire());
+  }
+
+  /** Redirects variable-expression buffer charges to a dedicated grant (must be called while `#rowBytes === 0`). */
+  useVariableGrant(grant: Grant): void {
+    if (this.#rowBytes !== 0)
+      throw new Error("Cannot switch variable grant while buffers are live");
+    this.#variableCharge = grant;
+    this.#variableGrow = grantGrow(grant);
+  }
+
+  /**
+   * Allows a strictly synchronous host (such as a join predicate whose buffers are always retired
+   * in a synchronous `finally` before returning) to fall back to an operator's already-admitted
+   * `ReservedGrant.progress` reserve when non-loan growth hits the governor's soft ceiling.
+   */
+  useSyncProgressFallback(grant: Grant): void {
+    if (this.#rowBytes !== 0)
+      throw new Error("Cannot switch progress fallback while buffers are live");
+    this.#progressBudget = grant instanceof ReservedGrant ? (grant.progress?.budget ?? null) : null;
+  }
+
+  get nodeCount(): number {
+    return this.#nodes.length;
+  }
+
+  get usedBytes(): number {
+    return this.#rowBytes;
+  }
+
+  check(): void {
+    this.#options.signal?.throwIfAborted();
+    this.#options.check?.();
+  }
+
+  takeBytes(bytes: number): boolean {
+    if (this.#variableCharge.allocate(bytes)) {
+      this.#rowBytes += bytes;
+      return true;
+    }
+    if (this.#variableGrow?.(bytes) === true && this.#variableCharge.allocate(bytes)) {
+      this.#rowBytes += bytes;
+      return true;
+    }
+    if (this.#progressBudget !== null && this.#progressBudget.allocate(bytes)) {
+      this.#progressBytes += bytes;
+      this.#rowBytes += bytes;
+      return true;
+    }
+    this.#denied = Math.max(this.#denied, this.#rowBytes + bytes);
+    return false;
+  }
+
+  freeBytes(bytes: number): void {
+    if (bytes < 0 || bytes > this.#rowBytes) throw new Error("Row expression byte underflow");
+    this.#rowBytes -= bytes;
+    const progress = this.#progressBudget;
+    const fromProgress = progress !== null ? Math.min(bytes, this.#progressBytes) : 0;
+    if (fromProgress > 0 && progress !== null) {
+      this.#progressBytes -= fromProgress;
+      progress.free(fromProgress);
+    }
+    const fromCharge = bytes - fromProgress;
+    if (fromCharge > 0) this.#variableCharge.free(fromCharge);
+  }
+
+  /** Peak row-variable bytes required by the last denied allocation, then resets the counter. */
+  consumeDenied(): number {
+    const need = this.#denied;
+    this.#denied = 0;
+    return need;
+  }
+
+  memory(node: JsonNode): JsonMemory {
+    this.#arena.take(256);
+    this.#nodes.push(node);
+    this.#dependencies.set(node, new Set());
+    this.#users.set(node, 0);
+    this.#requests.set(node, new RowRequest(node));
+    return new RowMemory(this);
+  }
+
+  inputsConsumed(node: JsonNode): void {
+    const dependencies = this.#dependencies.get(node);
+    if (!dependencies || dependencies.size === 0) return;
+    for (const child of dependencies) {
+      const users = (this.#users.get(child) ?? 0) - 1;
+      if (users < 0) throw new Error("Row expression dependency underflow");
+      this.#users.set(child, users);
+      if (users === 0) {
+        child.reset();
+        this.#completed.delete(child);
+        this.#values.delete(child);
+      }
+    }
+    dependencies.clear();
+  }
+
+  evaluate(node: JsonNode, batch: Batch, rows: Selection | null): Vector {
+    if (this.#asyncMode) {
+      if (this.#completed.get(node) === this.#epoch) {
+        const value = this.#values.get(node);
+        if (value === undefined) throw new Error("Missing row expression value");
+        return value;
+      }
+      const request = this.#requests.get(node);
+      if (request === undefined) throw new Error("Unregistered row expression kernel");
+      request.batch = batch;
+      request.rows = rows;
+      throw request;
+    }
+    this.check();
+    const parent = this.#stack[this.#stack.length - 1];
+    if (parent !== undefined) {
+      const dependencies = this.#dependencies.get(parent);
+      if (dependencies && !dependencies.has(node)) {
+        dependencies.add(node);
+        this.#users.set(node, (this.#users.get(node) ?? 0) + 1);
+      }
+    }
+    this.#stack.push(node);
+    const job = node.run(batch, rows);
+    try {
+      let step: IteratorResult<void | Promise<void>, Vector>;
+      for (;;) {
+        step = job.next();
+        if (step.done) break;
+        this.check();
+      }
+      return step.value;
+    } catch (error) {
+      node.discard(job);
+      node.reset();
+      throw error;
+    } finally {
+      this.#stack.pop();
+      this.inputsConsumed(node);
+    }
+  }
+
+  async #computeAsync(request: RowRequest): Promise<void> {
+    try {
+      for (;;) {
+        this.check();
+        if (this.slice.due()) {
+          await yieldTask();
+          afterYield(this.slice.clock);
+          this.check();
+        }
+        try {
+          const job = request.node.run(request.batch, request.rows);
+          let value: Vector;
+          try {
+            value = await runSliced(job, this.slice, () => this.check());
+          } catch (error) {
+            request.node.discard(job);
+            request.node.reset();
+            throw error;
+          }
+          this.#completed.set(request.node, this.#epoch);
+          this.#values.set(request.node, value);
+          return;
+        } catch (error) {
+          if (!(error instanceof RowRequest)) throw error;
+          const dependencies = this.#dependencies.get(request.node);
+          if (!dependencies)
+            throw new Error("Missing row expression dependency owner", { cause: error });
+          if (!dependencies.has(error.node)) {
+            dependencies.add(error.node);
+            this.#users.set(error.node, (this.#users.get(error.node) ?? 0) + 1);
+          }
+          await this.#computeAsync(error);
+        }
+      }
+    } finally {
+      this.inputsConsumed(request.node);
+    }
+  }
+
+  /** Evaluates `fn` with cooperative R23 slicing for every variable expression it triggers. */
+  async evalAsync<T>(fn: () => T): Promise<T> {
+    this.check();
+    if (this.#nodes.length === 0) return fn();
+    this.#epoch++;
+    const previous = this.#asyncMode;
+    this.#asyncMode = true;
+    try {
+      for (;;) {
+        this.check();
+        try {
+          return fn();
+        } catch (error) {
+          if (!(error instanceof RowRequest)) throw error;
+          await this.#computeAsync(error);
+        }
+      }
+    } finally {
+      this.#asyncMode = previous;
+    }
+  }
+
+  /** Frees every live variable buffer owned by kernels on this host. */
+  retire(): void {
+    this.#completed.clear();
+    this.#values.clear();
+    for (const dependencies of this.#dependencies.values()) dependencies.clear();
+    for (const node of this.#nodes) {
+      this.#users.set(node, 0);
+      node.reset();
+    }
+  }
+}

@@ -413,7 +413,7 @@ path does not run, goes through the native command runtime (see "Ordinary native
 triggers"): FOR EACH ROW BEFORE/AFTER bodies in PostgreSQL trigger-name and FK order, one further
 cascade level (54001 beyond it), and whole-statement rollback. FOR EACH STATEMENT and transaction
 control in bodies are syntax refusals. RETURNING/conflict/MERGE roots, volatile/FTS/init-plan
-inputs, auto-increment or indexed domains without native preflight, parameterized or growing
+inputs, auto-increment domains without native preflight, parameterized or growing
 CHECK/generated workspace, and multi-set grouping in body subqueries refuse with typed 0A000;
 a preparation whose metered memory need exceeds the cap refuses with 53200. Rule admission
 walks stable trigger target IDs and referential edges with event, assigned columns and remaining
@@ -2543,8 +2543,10 @@ shipped-engine or stored-format change.
   including PostgreSQL's non-strict NULL-array behavior. These kernels copy native array
   headers, bitmaps and payload views without a growing decoded element list. Expanding
   projection output uses the existing resumable complete-row phase; copying and NULL-bitmap
-  repacking obey the shared task clock. Placements without that resumable project/filter
-  host are typed-refused. Existing limitations
+  repacking obey the shared task clock. Row sites outside a resumable project/filter
+  (`VALUES`, `ON CONFLICT DO UPDATE SET/WHERE`, `RETURNING`, `CHECK`, stored `GENERATED`
+  columns, index keys, join predicates/keys, and defaults) run through the governed,
+  memory-bounded `RowExpressionHost` (`exec/row-expr-host.ts`). Existing limitations
   remain: SQL ARRAY constructors/text-to-array casts, BYTEA SQL input/DDL, JSON array elements
   and casts between different array element types are unsupported. Array-to-unbounded-TEXT
   output is supported; array-to-bounded-text remains refused with other bounded text casts. Native stored arrays
@@ -5076,7 +5078,10 @@ remain independent of undo-array positions.
 Accepted native-primary UPDATE/DELETE calls preserve the same FTS mutation notifications,
 funded row undo and atomic WAL history as legacy writers. Ordinary INSERT keeps insert deltas;
 rollback and savepoints retire this history with the rows.
-Its initial preflight refuses auto-increment and wide/variable indexed domains before writes.
+Its initial preflight refuses auto-increment domains before writes; wide (`> 16`-column) and
+variable/decimal (`TEXT`, `BYTEA`, `NUMERIC`, `ENUM`) indexed domains run bounded per-row
+preflight in `owner/native-rows.ts` (enforcing unique `IndexKeyLimitError` and invalidating
+oversized non-unique indexes cleanly mid-command).
 The ordinary owner's native SQL dispatch installs it, and the compiled body-input host
 consumes this continuation (see "Ordinary native SQL row triggers").
 
@@ -5140,7 +5145,8 @@ payload fragments without changing canonical OLD or materializing unrelated valu
 These internal components are composed with the actual native writer and B6 controller in
 generated PGlite action/rollback/key-order and small-cap tests. The later user-AFTER error
 adapter in the per-action uniqueness test is synthetic, not a compiled-body proof. Native
-primary preflight still refuses auto-increment and wide/variable indexed domains. Native
+primary preflight still refuses auto-increment domains (wide and variable/decimal indexed
+domains run bounded per-row preflight). Native
 sequence defaults retain their kernel refusal; RI assignments to generated FK columns also
 refuse rather than silently recomputing away the assignment. The compiled COMPLETE-MODIFY body host
 is exercised with actual native RI and user-body ordering. Owner admission and SQL dispatch
@@ -5954,7 +5960,7 @@ name family, preserving FK allocation order across decimal widths. User names re
 ordering around that family; native suffixes are not PostgreSQL OID spellings.
 
 Typed 0A000 refusals remain for RETURNING/conflict/MERGE roots, volatile/FTS/init-plan inputs,
-auto-increment or indexed domains missing native preflight, parameterized or growing/
+auto-increment domains missing native preflight, parameterized or growing/
 structural CHECK/generated workspace. A trigger body subquery with grouping sets runs as
 PostgreSQL's does: one set as an ordinary grouped subquery, several (ROLLUP, CUBE, GROUPING
 SETS) as a UNION ALL of grouped aggregates. Raw executor calls do not

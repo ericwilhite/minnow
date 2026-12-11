@@ -83,7 +83,14 @@ import {
   type ReadBound,
 } from "../page/read-bounds.js";
 import { directoryCacheFor } from "../page/directory-cache.js";
-import { batchTargetFor, type Grant } from "../memory/governor.js";
+import { batchTargetFor, MemoryAdmissionError, type Grant } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
+import {
+  RowExpressionHost,
+  allocatableFree,
+  ensureRowExpressionHost,
+  grantGrow,
+} from "./row-expr-host.js";
 import { jsonLiteralBytes, jsonInputsBounded, phaseRetainingParents } from "./json-plan.js";
 import { JsonExpressions } from "./json-expressions.js";
 import {
@@ -165,7 +172,7 @@ import {
 } from "./join.js";
 import { compileExpr, type CompileContext, type CallResolver } from "./kernels/compile.js";
 import { bindCall } from "./kernels/bindings.js";
-import { OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
+import { ExpressionMemoryError, OutputArena, isValidSlot, slotOf } from "./kernels/vectors.js";
 import { ReservedGrant } from "./admission.js";
 import { LimitOperator } from "./limit.js";
 import { nullParameter, integerParameterBytes } from "./parameters.js";
@@ -505,8 +512,16 @@ function condition(
   left: number,
   extendedLeft: number,
   right: number,
+  options?: {
+    readonly host?: RowExpressionHost | null | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly capBytes?: number | undefined;
+  },
 ): VectorPredicate | null {
   if (expr === null) return null;
+  const host = jsonExpression(expr)
+    ? (options?.host ?? ensureRowExpressionHost(context.arena, { signal: options?.signal }))
+    : null;
   const compiled = compileExpr(expr, context);
   const cols: Vector[] = [];
   const projected: { length: number; selection: Selection | null; columns: Vector[] } = {
@@ -514,23 +529,56 @@ function condition(
     selection: null,
     columns: cols,
   };
+  const one: Selection = { rows: new Uint16Array(1), count: 1 };
   const select = (batch: Batch, out: Selection, unknown: boolean): Selection => {
     for (let c = 0; c < left; c++) cols[c] = at(batch.columns, c);
     for (let c = 0; c < right; c++) cols[left + c] = at(batch.columns, extendedLeft + c);
     projected.length = batch.length;
     projected.selection = batch.selection;
-    const vector = compiled.evaluate(projected, batch.selection);
-    const n = batch.selection?.count ?? batch.length;
-    let count = 0;
-    for (let k = 0; k < n; k++) {
-      const row = batch.selection?.rows[k] ?? k;
-      const [flat, at] = slotOf(vector, row);
-      const valid = isValidSlot(flat, at);
-      if (unknown ? !valid : valid && flat.data.layout === "bool" && flat.data.values[at] === 1)
-        out.rows[count++] = row;
+    try {
+      const vector = compiled.evaluate(projected, batch.selection);
+      const n = batch.selection?.count ?? batch.length;
+      let count = 0;
+      for (let k = 0; k < n; k++) {
+        const row = batch.selection?.rows[k] ?? k;
+        const [flat, at] = slotOf(vector, row);
+        const valid = isValidSlot(flat, at);
+        if (unknown ? !valid : valid && flat.data.layout === "bool" && flat.data.values[at] === 1)
+          out.rows[count++] = row;
+      }
+      out.count = count;
+      return out;
+    } catch (error) {
+      if (!(error instanceof ExpressionMemoryError) || host === null) throw error;
+      context.arena.retireVarlen();
+      const n = batch.selection?.count ?? batch.length;
+      let count = 0;
+      for (let k = 0; k < n; k++) {
+        options?.signal?.throwIfAborted();
+        const row = batch.selection?.rows[k] ?? k;
+        one.rows[0] = row;
+        projected.selection = one;
+        try {
+          const vector = compiled.evaluate(projected, one);
+          const [flat, at] = slotOf(vector, row);
+          const valid = isValidSlot(flat, at);
+          if (unknown ? !valid : valid && flat.data.layout === "bool" && flat.data.values[at] === 1)
+            out.rows[count++] = row;
+        } catch (rowError) {
+          if (rowError instanceof ExpressionMemoryError) {
+            const need = Math.max(rowError.bytes, host.consumeDenied());
+            throw new MemoryAdmissionError("join predicate", need, options?.capBytes ?? 0);
+          }
+          throw rowError;
+        } finally {
+          context.arena.retireVarlen();
+        }
+      }
+      out.count = count;
+      return out;
+    } finally {
+      if (host !== null) context.arena.retireVarlen();
     }
-    out.count = count;
-    return out;
   };
   return {
     filter: (batch, out) => select(batch, out, false),
@@ -1208,6 +1256,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               shape.types,
               MODIFY_ROWS,
               (context) => {
+                new RowExpressionHost(context.arena);
                 if (rel.kind === "upsert") {
                   context.arena.flat({ kind: "locator", tableId: rel.tableId });
                   new UpsertExpressions(rel, { ...context, input: upsertTypes(rel) });
@@ -1284,6 +1333,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   2,
                 );
                 const arena = new OutputArena(pool, MODIFY_ROWS);
+                const rowHost = new RowExpressionHost(arena, {
+                  signal: runtime.signal,
+                  grow: grantGrow(grant),
+                });
                 const statement = runtime.request.statement;
                 const table = statement?.catalog.table(rel.tableId);
                 if (!statement || !table) throw new TypeError("Missing RETURNING statement/table");
@@ -1300,6 +1353,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                     runtime.signal,
                     runtime.request.spill,
                     runtime.request.queryId,
+                    { pool, grant },
                   );
                   writer =
                     rel.kind === "upsert"
@@ -1315,6 +1369,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           runtime.signal,
                           runtime.counts,
                           runtime.request.rowRules,
+                          rowHost,
                         )
                       : new ReturningWriter(
                           rel,
@@ -1328,6 +1383,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                           pool,
                           grant,
                           rel.uniqueTargets === true,
+                          rowHost,
                         );
                 } catch (error) {
                   return (async () => {
@@ -1474,7 +1530,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               compilation,
               [],
               1,
-              (context) => tuple.map((expr) => compileExpr(expr, context)),
+              (context) => {
+                if (tuple.some(jsonExpression)) new RowExpressionHost(context.arena);
+                return tuple.map((expr) => compileExpr(expr, context));
+              },
               () => undefined,
             ),
           );
@@ -1677,33 +1736,116 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           );
       }
       case "values": {
-        const setup = (context: CompileContext) =>
-          rel.rows.map((row) => row.map((expr) => compileExpr(expr, context)));
-        const minimum = measureCompilerBuffers(compilation, [], 1, setup, () => undefined);
+        const hasVariable = rel.rows.some((row) => row.some(jsonExpression));
+        const compileRows = (context: CompileContext, charge: ByteCharge, signal?: AbortSignal) => {
+          const grant = hasVariable && "tryGrow" in charge ? (charge as Grant) : undefined;
+          const host = hasVariable
+            ? new RowExpressionHost(context.arena, {
+                signal,
+                grow: grant ? grantGrow(grant) : undefined,
+              })
+            : null;
+          return {
+            rows: rel.rows.map((row) => row.map((expr) => compileExpr(expr, context))),
+            host,
+            arena: context.arena,
+            grant,
+          };
+        };
+        const minimum = measureCompilerBuffers(
+          compilation,
+          [],
+          1,
+          (context, charge) => compileRows(context, charge),
+          () => undefined,
+        );
         fixed(rel, Math.max(4096, minimum));
         return (runtime, downstream, stops) =>
-          instantiate(runtime, rel, [], minimum, 1, setup, (rows) => {
-            let at = 0;
-            const source: BatchSource = {
-              next() {
-                if (at === rows.length || stops.some((stop) => stop())) return null;
-                const row = rows[at++];
-                return {
-                  batch: {
-                    length: 1,
-                    columns: (row ?? []).map((expr) => expr.evaluate(EMPTY, null)),
-                    selection: null,
-                  },
-                };
-              },
-              abort() {
-                at = rows.length;
-              },
-            };
-            runtime.onAbort((reason) => source.abort(reason));
-            runtime.pipeline();
-            return drive(source, counted(runtime, rel, downstream), runtime.signal);
-          });
+          instantiate(
+            runtime,
+            rel,
+            [],
+            minimum,
+            1,
+            (context, grant) => compileRows(context, grant, runtime.signal),
+            ({ rows, host, arena, grant }) => {
+              let at = 0;
+              const source: BatchSource = {
+                next() {
+                  if (at === rows.length || stops.some((stop) => stop())) return null;
+                  const row = rows[at++] ?? [];
+                  if (host === null || host.nodeCount === 0)
+                    return {
+                      batch: {
+                        length: 1,
+                        columns: row.map((expr) => expr.evaluate(EMPTY, null)),
+                        selection: null,
+                      },
+                    };
+                  return (async () => {
+                    host.retire();
+                    if (grant) {
+                      const idle = grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                      if (idle > 0) grant.release(idle);
+                    }
+                    const guard = retryGuard("values expression");
+                    let columns: Vector[];
+                    let need = 0;
+                    for (;;) {
+                      runtime.signal.throwIfAborted();
+                      try {
+                        columns = [];
+                        for (const expr of row)
+                          columns.push(await host.evalAsync(() => expr.evaluate(EMPTY, null)));
+                        break;
+                      } catch (error) {
+                        arena.retireVarlen();
+                        if (!(error instanceof ExpressionMemoryError)) throw error;
+                        const denied = Math.max(error.bytes, host.consumeDenied());
+                        const free = grant ? Math.max(0, grant.held - grant.allocated) : 0;
+                        need = Math.max(need + Math.max(4096, denied), free + denied);
+                        guard.round(need);
+                        if (!grant)
+                          throw new MemoryAdmissionError(
+                            "values expression",
+                            need,
+                            runtime.governor.capBytes,
+                          );
+                        const spare =
+                          grant.held - Math.max(minimum, grant.allocated) - grant.loaned;
+                        if (spare > 0) grant.release(spare);
+                        const totalNeed = Math.max(
+                          grant.allocated + need,
+                          runtime.governor.usedBytes + need,
+                        );
+                        const ok = await grant.reclaimRoom?.(need, runtime.signal);
+                        if (!ok || grant.held - grant.allocated < need)
+                          throw new MemoryAdmissionError(
+                            "values expression",
+                            totalNeed,
+                            runtime.governor.capBytes,
+                          );
+                      }
+                    }
+                    return {
+                      batch: {
+                        length: 1,
+                        columns,
+                        selection: null,
+                      },
+                    };
+                  })();
+                },
+                abort() {
+                  at = rows.length;
+                  host?.retire();
+                },
+              };
+              runtime.onAbort((reason) => source.abort(reason));
+              runtime.pipeline();
+              return drive(source, counted(runtime, rel, downstream), runtime.signal);
+            },
+          );
       }
       case "scan": {
         // One recipe for both scan forms: a page-consuming parent (pageScan) selects encoded
@@ -3102,7 +3244,26 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             lk = keyProjection(lt, actual.leftKeys),
             rk = keyProjection(rt, actual.rightKeys),
             predicateTypes = [...lt, ...rt];
+          const hasVariableLeftKey = lk.exprs.some(jsonExpression);
+          const hasVariableRightKey = rk.exprs.some(jsonExpression);
+          const hasVariableKey = hasVariableLeftKey || hasVariableRightKey;
+          const hasVariablePredicate =
+            (rel.residual !== null && jsonExpression(rel.residual)) ||
+            (rel.filter !== undefined && rel.filter !== null && jsonExpression(rel.filter));
+          const predicateRowHost = hasVariablePredicate
+            ? ensureRowExpressionHost(context.arena, {
+                signal: runtime?.signal,
+                grow: grant ? grantGrow(grant) : undefined,
+              })
+            : null;
+          if (predicateRowHost !== null && grant !== null)
+            predicateRowHost.useSyncProgressFallback(grant);
           const predicateContext = { ...context, input: predicateTypes };
+          const conditionOptions = {
+            host: predicateRowHost,
+            signal: runtime?.signal,
+            capBytes: runtime?.governor.capBytes,
+          };
           const spec: HashJoinSpec = {
             oldestFirst: plan.root.op === "modify" && plan.root.onRepeat === "first",
             kind: rel.kind === "cross" ? "inner" : rel.kind,
@@ -3118,6 +3279,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               lt.length,
               lk.types.length,
               rt.length,
+              conditionOptions,
             ),
             filter: condition(
               rel.filter ?? null,
@@ -3125,6 +3287,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               lt.length,
               lk.types.length,
               rt.length,
+              conditionOptions,
             ),
             // Runtime filters are optional acceleration; scans still evaluate every predicate.
             publishes: [],
@@ -3162,21 +3325,88 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               : rel.kind === "semi" || rel.kind === "anti"
                 ? lk.types
                 : [...lk.types, ...rk.types];
+          // Isolate variable join-key expression arenas and step loans from HashJoin's grant so
+          // HashJoin allocations into `grant.extra` can never collide with a key step loan's repay().
+          const keyArena = hasVariableKey
+            ? new OutputArena(context.arena.charge, BATCH_ROWS)
+            : null;
+          const keyRowHost =
+            keyArena !== null
+              ? new RowExpressionHost(keyArena, {
+                  signal: runtime?.signal,
+                  grow: grant ? grantGrow(grant) : undefined,
+                })
+              : null;
+          let keyGrant: Grant | null = null;
+          const setKeyGrant = (dedicated: Grant) => {
+            keyGrant = dedicated;
+            keyRowHost?.useVariableGrant(dedicated);
+          };
+          const keyProgress =
+            runtime !== undefined && grant !== null && keyRowHost !== null
+              ? {
+                  available: () => allocatableFree(keyGrant ?? grant),
+                  signal: runtime.signal,
+                  host: keyRowHost,
+                  releaseIdle: () => {
+                    const active = keyGrant;
+                    if (active === null) return;
+                    const idle = active.held - active.allocated - active.loaned;
+                    if (idle > 0) active.release(idle);
+                  },
+                  grow: async (bytes: number) => {
+                    const active = keyGrant ?? grant;
+                    const free = allocatableFree(active);
+                    const shortfall = Math.max(0, bytes - free);
+                    const totalNeed = Math.max(
+                      active.allocated + bytes,
+                      runtime.governor.usedBytes + shortfall,
+                    );
+                    const ok = await active.reclaimRoom?.(bytes, runtime.signal);
+                    if (ok && allocatableFree(active) >= bytes) return null;
+                    const afterFree = allocatableFree(active);
+                    const borrowBytes = Math.max(0, bytes - afterFree);
+                    if (
+                      !(active instanceof ReservedGrant && active.bounded) &&
+                      borrowBytes > 0 &&
+                      active.loaned === 0 &&
+                      runtime.governor.usedBytes + borrowBytes <= runtime.governor.capBytes
+                    ) {
+                      return await active.borrow(borrowBytes, runtime.signal);
+                    }
+                    throw new MemoryAdmissionError(
+                      "join key expression",
+                      totalNeed,
+                      runtime.governor.capBytes,
+                    );
+                  },
+                }
+              : undefined;
           const probe = new ProjectOperator(
             lk.exprs,
-            { ...context, input: lt },
+            {
+              ...context,
+              arena: hasVariableLeftKey && keyArena ? keyArena : context.arena,
+              input: lt,
+            },
             join === null
               ? (new ProjectOperator(output, { ...context, input: joinTypes }, downstream), DISCARD)
               : join.probe(
                   new ProjectOperator(output, { ...context, input: joinTypes }, downstream),
                 ),
+            hasVariableLeftKey ? keyProgress : undefined,
           );
           const build = new ProjectOperator(
             rk.exprs,
-            { ...context, input: rt },
+            {
+              ...context,
+              arena: hasVariableRightKey && keyArena ? keyArena : context.arena,
+              input: rt,
+            },
             join?.build ?? DISCARD,
+            hasVariableRightKey ? keyProgress : undefined,
           );
-          return { join, build, probe, spec };
+          return { join, build, probe, spec, keyArena, setKeyGrant, hasVariableKey };
         };
         let base = 0;
         const measured = measureCompilerBuffers(
@@ -3191,6 +3421,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           (value) => {
             value.probe.abort(undefined);
             value.build.abort(undefined);
+            value.keyArena?.close();
           },
         );
         // The operator helper already includes its constructor's fixed buffers. Add only
@@ -3207,14 +3438,39 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             complete ?? minimum,
             BATCH_ROWS,
             (context, grant) => make(context, grant, counted(runtime, rel, downstream), runtime),
-            ({ join, build, probe }) => {
+            ({ join, build, probe, keyArena, setKeyGrant, hasVariableKey }) => {
               if (join === null) throw new TypeError("missing execution join");
               runtime.onAbort((reason) => join.abort(reason));
               runtime.dispose(() => join.closed);
               return (async () => {
                 const state = phases.get(runtime);
                 state?.joins.set(rel.id, join);
+                let dedicatedKeyGrant: Grant | null = null;
                 try {
+                  if (hasVariableKey) {
+                    const [allocatedKeyGrant] = await runtime.governor.admitGroup({
+                      label: `join-key#${String(rel.id)}`,
+                      grants: [
+                        {
+                          label: `join-key#${String(rel.id)}`,
+                          minimumBytes: 0,
+                          spillable: true,
+                        },
+                      ],
+                      signal: runtime.signal,
+                    });
+                    if (allocatedKeyGrant) {
+                      dedicatedKeyGrant = allocatedKeyGrant;
+                      dedicatedKeyGrant.onReclaimRequest(() => {
+                        const free =
+                          allocatedKeyGrant.held -
+                          allocatedKeyGrant.allocated -
+                          allocatedKeyGrant.loaned;
+                        if (free > 0) allocatedKeyGrant.release(free);
+                      });
+                      setKeyGrant(dedicatedKeyGrant);
+                    }
+                  }
                   const saved = state?.savedJoins.get(rel.id);
                   if (saved) {
                     await join.restore(saved);
@@ -3233,6 +3489,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   throw error;
                 } finally {
                   state?.joins.delete(rel.id);
+                  await Promise.allSettled([probe.closed, build.closed]);
+                  keyArena?.close();
+                  dedicatedKeyGrant?.close();
                 }
               })();
             },
@@ -4271,7 +4530,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         if (!read) continue;
         const proof = yield* readValue(
           probeDictionaryGroups(
-            runtime.view,
+            runtime.sourceView(),
             planner.shape.source,
             runtime.request.reads,
             runtime.governor,
@@ -4344,7 +4603,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           if (read !== undefined) {
             const proof = yield* readValue(
               probeDictionaryGroups(
-                runtime.view,
+                runtime.sourceView(),
                 planner.dictionary.source,
                 runtime.request.reads,
                 runtime.governor,
@@ -4431,7 +4690,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             );
             const proof = yield* readValue(
               probeDictionaryGroups(
-                runtime.view,
+                runtime.sourceView(),
                 {
                   tableId: scan.tableId,
                   keys: indices.map((i) => at(scan.columns, i)),

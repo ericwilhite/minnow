@@ -6,17 +6,20 @@ import {
   ClosedSetViolationError,
   NotNullViolationError,
 } from "../access/modify.js";
+import { expressionDataError } from "./expression-errors.js";
 import { rowValueError, UnsupportedPlanError } from "./errors.js";
-import type { Rel } from "../ir/ir.js";
+import type { Rel, ScalarExpr } from "../ir/ir.js";
 import type { PhysicalType } from "../types.js";
 import type { Batch, Selection, Vector } from "../vector/vector.js";
-import type { CompileContext } from "./kernels/compile.js";
-import type { Operator, Transfer } from "./pipeline.js";
+import { compileExpr, type CompileContext } from "./kernels/compile.js";
+import { pushAndWait, type Operator, type Transfer } from "./pipeline.js";
 import { ProjectOperator } from "./filter.js";
-import { ExpressionMemoryError } from "./kernels/vectors.js";
+import { ExpressionMemoryError, type Compiled } from "./kernels/vectors.js";
 import type { StatementRules } from "./statement-rules.js";
 import type { Pool } from "./spill-pool.js";
 import type { Grant } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
+import { ensurePoolRoom, type RowExpressionHost } from "./row-expr-host.js";
 
 export type ModifyRel = Extract<Rel, { op: "modify" }>;
 export const MODIFY_ROWS = 256;
@@ -46,10 +49,106 @@ export function returningShape(rel: ModifyRel): {
 }
 export const returningMetadata = (rel: ModifyRel): number =>
   2048 + 64 * rel.input.output.length + 4 * MODIFY_ROWS;
+
+/** Projects accepted RETURNING rows, using row-by-row R23 slicing and pool growth when variable
+ * expressions are present, and the vectorized ProjectOperator fast path otherwise. */
+export class ReturningProjector {
+  readonly #project: ProjectOperator | null;
+  readonly #exprs: readonly Compiled[] | null;
+  readonly #one: Selection = { rows: new Uint16Array(1), count: 1 };
+  constructor(
+    exprs: readonly ScalarExpr[],
+    readonly context: CompileContext,
+    readonly output: Operator,
+    readonly pool: Pool,
+    readonly grant: Grant,
+    readonly signal: AbortSignal,
+    readonly rowHost?: RowExpressionHost,
+  ) {
+    if (rowHost) {
+      this.#exprs = exprs.map((expr) => compileExpr(expr, context));
+      this.#project = null;
+    } else {
+      this.#exprs = null;
+      this.#project = new ProjectOperator(exprs, context, output, {
+        signal,
+        available: () => Infinity,
+      });
+    }
+  }
+  async emit(batch: Batch): Promise<void> {
+    if (this.#project !== null) {
+      if (this.#project.push(batch) === "blocked") await this.#project.ready();
+      return;
+    }
+    const exprs = this.#exprs;
+    const host = this.rowHost;
+    if (!exprs) return;
+    const count = batch.selection?.count ?? batch.length;
+    if (count === 0) return;
+    if (!host || host.nodeCount === 0) {
+      try {
+        const columns = exprs.map((expr) => expr.evaluate(batch, batch.selection));
+        await pushAndWait(this.output, {
+          length: batch.length,
+          columns,
+          selection: batch.selection,
+        });
+        return;
+      } catch (error) {
+        if (!expressionDataError(error) && !(error instanceof ExpressionMemoryError)) throw error;
+        this.context.arena.retireVarlen();
+      }
+    }
+    for (let k = 0; k < count; k++) {
+      this.signal.throwIfAborted();
+      this.#one.rows[0] = batch.selection?.rows[k] ?? k;
+      const guard = retryGuard("returning expression");
+      let columns: Vector[];
+      let need = 0;
+      for (;;) {
+        this.signal.throwIfAborted();
+        try {
+          columns = [];
+          for (const expr of exprs)
+            columns.push(
+              host
+                ? await host.evalAsync(() => expr.evaluate(batch, this.#one))
+                : expr.evaluate(batch, this.#one),
+            );
+          break;
+        } catch (error) {
+          this.context.arena.retireVarlen();
+          if (!(error instanceof ExpressionMemoryError)) throw error;
+          const denied = Math.max(error.bytes, host?.consumeDenied() ?? 0);
+          need = Math.max(need + Math.max(65536, denied), this.pool.room + denied);
+          guard.round(need);
+          await ensurePoolRoom(this.pool, this.grant, need, this.signal);
+        }
+      }
+      try {
+        await pushAndWait(this.output, {
+          length: batch.length,
+          columns,
+          selection: this.#one,
+        });
+      } finally {
+        this.context.arena.retireVarlen();
+      }
+    }
+  }
+  finish() {
+    return this.#project ? this.#project.finish() : this.output.finish();
+  }
+  abort(reason: unknown): void {
+    this.#project?.abort(reason);
+  }
+}
+
 export class ReturningWriter implements Operator {
   readonly #written: Selection;
   readonly #part: Selection;
-  #project: ProjectOperator | null;
+  #project: ReturningProjector | null;
   readonly #assigned: readonly number[];
   readonly #start: number;
   readonly #width: number;
@@ -67,6 +166,7 @@ export class ReturningWriter implements Operator {
     readonly pool: Pool,
     readonly grant: Grant,
     uniqueTargets: boolean,
+    rowHost?: RowExpressionHost,
   ) {
     context.arena.take(returningMetadata(rel));
     this.#written = { rows: new Uint16Array(MODIFY_ROWS), count: 0 };
@@ -87,10 +187,7 @@ export class ReturningWriter implements Operator {
     this.#project =
       rel.returning === null
         ? null
-        : new ProjectOperator(rel.returning, context, output, {
-            signal,
-            available: () => Infinity,
-          });
+        : new ReturningProjector(rel.returning, context, output, pool, grant, signal, rowHost);
   }
   push(batch: Batch, transfer?: Transfer): "blocked" {
     this.#pending = this.#write(batch).finally(() => transfer?.release());
@@ -130,22 +227,26 @@ export class ReturningWriter implements Operator {
       this.pool.trimStep();
       const idle = this.grant.held - this.grant.allocated - this.grant.loaned;
       if (idle > 0) this.grant.release(idle);
-      const written = await this.#writer[kind](
-        { ...batch, selection: this.#part, columns: prepared.columns },
-        this.#written,
-      );
+      const writeBatch = () =>
+        Promise.resolve(
+          this.#writer[kind](
+            { ...batch, selection: this.#part, columns: prepared.columns },
+            this.#written,
+          ),
+        );
+      const written =
+        kind !== "delete" && this.#width > 0 && this.scope
+          ? await this.scope.withPrevalidated(this.table.id, writeBatch)
+          : await writeBatch();
       this.counts[kind === "insert" ? "inserted" : kind === "update" ? "updated" : "deleted"] +=
         written;
       const project = this.#project;
       if (project && this.#written.count > 0) {
-        if (
-          project.push({
-            length: batch.length,
-            columns: prepared.affected,
-            selection: this.#written,
-          }) === "blocked"
-        )
-          await project.ready();
+        await project.emit({
+          length: batch.length,
+          columns: prepared.affected,
+          selection: this.#written,
+        });
       }
       this.context.arena.retireVarlen();
       this.scope?.retire(this.table.id);

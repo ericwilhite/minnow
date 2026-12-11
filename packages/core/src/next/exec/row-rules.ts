@@ -14,6 +14,7 @@ import type { ByteCharge } from "../vector/varlen.js";
 import { BATCH_ROWS, type Batch, type Selection } from "../vector/vector.js";
 import { ColumnStore } from "./column-store.js";
 import { compileExpr } from "./kernels/compile.js";
+import { RowExpressionHost } from "./row-expr-host.js";
 import {
   OutputArena,
   ExpressionMemoryError,
@@ -24,6 +25,10 @@ import {
 import { tableRuleProgram, ruleRetentionBytes, type RuleProgram } from "./rule-program.js";
 
 export interface BoundTableRules extends TableRules {
+  /** True when any compiled CHECK or GENERATED expression requires `RowExpressionHost`. */
+  readonly hasVariableExpressions?: boolean;
+  /** Cooperative async path used by StatementRules.prepare for R23 slicing on variable expressions. */
+  prepareAsync?(batch: Batch, generated: boolean, changed: readonly number[]): Promise<void>;
   /** Caller fences all output borrows first; keep kernels/program alive for later FK actions. */
   retireGenerated(): void;
   close(): void;
@@ -34,6 +39,7 @@ export interface RowRuleContext extends RowRuleOptions {
 export interface RowRuleOptions {
   readonly capacity?: number;
   readonly signal?: AbortSignal;
+  readonly grow?: (bytes: number) => boolean;
 }
 function capacityOf(options: RowRuleOptions): number {
   const n = options.capacity ?? BATCH_ROWS;
@@ -149,6 +155,7 @@ function total(expr: ScalarExpr): boolean {
 }
 class Evaluator implements BoundTableRules {
   readonly #arena: OutputArena;
+  readonly #host: RowExpressionHost;
   readonly #one: Selection;
   readonly #prefix: Selection;
   readonly #checks;
@@ -163,6 +170,10 @@ class Evaluator implements BoundTableRules {
     const arena = (this.#arena = new OutputArena(charge, capacity));
 
     try {
+      this.#host = new RowExpressionHost(arena, {
+        signal: options.signal,
+        grow: options.grow,
+      });
       arena.take(
         ruleRetentionBytes(program) +
           256 +
@@ -196,6 +207,9 @@ class Evaluator implements BoundTableRules {
     }
   }
 
+  get hasVariableExpressions(): boolean {
+    return this.#host.nodeCount > 0;
+  }
   #validate(batch: Batch): void {
     if (this.#closed) throw new TypeError("Row-rule binding is closed");
     this.options.signal?.throwIfAborted();
@@ -238,10 +252,12 @@ class Evaluator implements BoundTableRules {
           if (data.layout !== "bool") throw new TypeError("CHECK kernel did not produce BOOLEAN");
           if (data.values[slotIndex(result, row)] === 0) return { row, checkId: c.def.id };
         }
+        if (this.#host.nodeCount > 0) this.#arena.retireVarlen();
       }
       return null;
     } finally {
       for (const c of checks) c.value = null;
+      this.#arena.retireVarlen();
     }
   }
   validate(batch: Batch, changed: readonly number[] | null): void {
@@ -323,6 +339,7 @@ class Evaluator implements BoundTableRules {
         arena.retireVarlen();
       }
     } finally {
+      this.#host.retire();
       arena.borrowVarlen = borrow;
       arena.exactVarlenGrowth = exact;
     }
@@ -334,12 +351,13 @@ class Evaluator implements BoundTableRules {
       const target = batch.columns[g.index];
       if (target?.form !== "flat")
         throw new TypeError("Generated target must be an owned flat vector wrapper");
-      const value = g.kernel.evaluate(batch, batch.selection);
-      const store = new ColumnStore([g.expr.type], this.charge, {
-        chunkRows: this.#arena.capacity,
-      });
-      const source = [value];
+      let store: ColumnStore | null = null;
       try {
+        const value = g.kernel.evaluate(batch, batch.selection);
+        store = new ColumnStore([g.expr.type], this.charge, {
+          chunkRows: this.#arena.capacity,
+        });
+        const source = [value];
         let active = 0;
         for (let row = 0; row < batch.length; row++) {
           this.options.signal?.throwIfAborted();
@@ -358,9 +376,159 @@ class Evaluator implements BoundTableRules {
         Object.assign(target, { data: out.data, validity: out.validity, length: batch.length });
         g.store?.close();
         g.store = store;
-      } catch (error) {
-        store.close();
-        throw error;
+        store = null;
+      } finally {
+        store?.close();
+        this.#host.retire();
+      }
+    }
+  }
+  async prepareAsync(batch: Batch, generated: boolean, changed: readonly number[]): Promise<void> {
+    if (this.#host.nodeCount === 0) {
+      if (generated) this.generate(batch, changed);
+      this.validate(batch, null);
+      return;
+    }
+    this.#validate(batch);
+    if (generated) await this.generateAsync(batch, changed);
+    await this.validateAsync(batch, null);
+  }
+  async generateAsync(batch: Batch, changed: readonly number[]): Promise<void> {
+    if (this.#host.nodeCount === 0) {
+      this.generate(batch, changed);
+      return;
+    }
+    this.#validate(batch);
+    try {
+      await this.#generateAsync(batch, changed);
+    } catch (error) {
+      if (!expressionDataError(error)) throw error;
+      await this.#preciseAsync(batch, changed);
+      throw error;
+    }
+  }
+  async validateAsync(batch: Batch, changed: readonly number[] | null): Promise<void> {
+    if (this.#host.nodeCount === 0) {
+      this.validate(batch, changed);
+      return;
+    }
+    await this.#validateAsync(batch, changed);
+  }
+  async #checkAsync(
+    batch: Batch,
+    changed: readonly number[] | null,
+  ): Promise<ReturnType<TableRules["check"]>> {
+    this.#validate(batch);
+    const ids = this.#changed(changed);
+    const checks = this.#checks.filter((c) => {
+      if (c.reads.size === 0 || ids === null) return true;
+      for (const id of c.reads) if (ids.has(id)) return true;
+      return false;
+    });
+    try {
+      for (const c of checks) if (c.total) c.value = c.kernel.evaluate(batch, batch.selection);
+      const count = batch.selection?.count ?? batch.length;
+      for (let k = 0; k < count; k++) {
+        this.options.signal?.throwIfAborted();
+        const row = batch.selection?.rows[k] ?? k;
+        this.#one.rows[0] = row;
+        for (const c of checks) {
+          const result =
+            c.value ?? (await this.#host.evalAsync(() => c.kernel.evaluate(batch, this.#one)));
+          if (!isValidSlot(result, row)) continue;
+          const data = flatOf(result).data;
+          if (data.layout !== "bool") throw new TypeError("CHECK kernel did not produce BOOLEAN");
+          if (data.values[slotIndex(result, row)] === 0) return { row, checkId: c.def.id };
+        }
+        this.#arena.retireVarlen();
+      }
+      return null;
+    } finally {
+      for (const c of checks) c.value = null;
+      this.#arena.retireVarlen();
+    }
+  }
+  async #validateAsync(batch: Batch, changed: readonly number[] | null): Promise<void> {
+    this.#validate(batch);
+    const prefix = this.#prefix;
+    prefix.count = 0;
+    let columnFailure: NotNullViolationError | ClosedSetViolationError | null = null;
+    for (let k = 0; k < (batch.selection?.count ?? batch.length); k++) {
+      const row = batch.selection?.rows[k] ?? k;
+      columnFailure = this.#columnFailure(batch, row);
+      if (columnFailure) break;
+      prefix.rows[prefix.count++] = row;
+    }
+    const failure = await this.#checkAsync(
+      columnFailure ? { ...batch, selection: prefix } : batch,
+      changed,
+    );
+    if (failure) throw new CheckViolationError(this.program.table.id, failure.checkId, failure.row);
+    if (columnFailure) throw columnFailure;
+  }
+  async #preciseAsync(batch: Batch, changed: readonly number[]): Promise<void> {
+    const arena = this.#arena,
+      borrow = arena.borrowVarlen,
+      exact = arena.exactVarlenGrowth;
+    arena.retireVarlen();
+    arena.borrowVarlen = true;
+    arena.exactVarlenGrowth = true;
+    const columns = [...batch.columns],
+      one = { ...batch, columns, selection: this.#one };
+    try {
+      const count = batch.selection?.count ?? batch.length;
+      for (let k = 0; k < count; k++) {
+        this.options.signal?.throwIfAborted();
+        const row = batch.selection?.rows[k] ?? k;
+        this.#one.rows[0] = row;
+        for (const g of this.#generated) {
+          if (g.reads.size !== 0 && !changed.some((id) => g.reads.has(id))) continue;
+          columns[g.index] = await this.#host.evalAsync(() => g.kernel.evaluate(one, this.#one));
+        }
+        await this.#validateAsync(one, changed);
+        arena.retireVarlen();
+      }
+    } finally {
+      this.#host.retire();
+      arena.borrowVarlen = borrow;
+      arena.exactVarlenGrowth = exact;
+    }
+  }
+  async #generateAsync(batch: Batch, changed: readonly number[]): Promise<void> {
+    if ((batch.selection?.count ?? batch.length) === 0) return;
+    for (const g of this.#generated) {
+      if (g.reads.size !== 0 && !changed.some((id) => g.reads.has(id))) continue;
+      const target = batch.columns[g.index];
+      if (target?.form !== "flat")
+        throw new TypeError("Generated target must be an owned flat vector wrapper");
+      let store: ColumnStore | null = null;
+      try {
+        const value = await this.#host.evalAsync(() => g.kernel.evaluate(batch, batch.selection));
+        store = new ColumnStore([g.expr.type], this.charge, {
+          chunkRows: this.#arena.capacity,
+        });
+        const source = [value];
+        let active = 0;
+        for (let row = 0; row < batch.length; row++) {
+          this.options.signal?.throwIfAborted();
+          const take =
+            batch.selection === null ||
+            (active < batch.selection.count && batch.selection.rows[active] === row);
+          if (take) active++;
+          this.#one.rows[0] = row;
+          source[0] = take ? value : target;
+          if (store.append(source, this.#one.rows, 0, 1) !== 1)
+            throw new ExpressionMemoryError(store.fixedBytes(batch.length));
+        }
+        const out = store.vectors()[0];
+        if (!out) throw new TypeError("Missing generated result");
+        Object.assign(target, { data: out.data, validity: out.validity, length: batch.length });
+        g.store?.close();
+        g.store = store;
+        store = null;
+      } finally {
+        store?.close();
+        this.#host.retire();
       }
     }
   }

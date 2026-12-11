@@ -3,6 +3,8 @@
 import type { Snapshot } from "../access/snapshot.js";
 import { SnapshotReleasedError } from "../access/snapshot.js";
 import type { PhysicalPlan } from "../ir/ir.js";
+import { planCatalogCompatible, planUsesAnyIndex } from "../exec/trigger-body.js";
+import type { StatementImpl } from "../write/transaction.js";
 import { bigintBytes, stringBytes } from "../memory/governor.js";
 import type { ByteCharge } from "../vector/varlen.js";
 import { compileModificationInput } from "../exec/plan.js";
@@ -53,6 +55,20 @@ export function nativeInputProgramBytes(plan: PhysicalPlan): number {
   if (!Number.isSafeInteger(bytes)) throw new RangeError("Native input program too large");
   return bytes;
 }
+export { planUsesAnyIndex };
+
+/** True when `plan` stays valid against `statement.catalog`, including after a mid-statement
+ * nonunique index invalidation that touched no index referenced by `plan`. */
+export function nativePlanCatalogCompatible(
+  statement: Pick<
+    StatementImpl,
+    "catalog" | "nativeBaseCatalogVersion" | "nativeInvalidatedIndexes"
+  >,
+  plan: PhysicalPlan,
+): boolean {
+  return planCatalogCompatible(statement, plan);
+}
+
 export interface NativeInputRequest {
   readonly inputView: Snapshot;
   readonly parameters: BoundParameters;
@@ -61,6 +77,8 @@ export interface NativeInputRequest {
   readonly execution: Omit<ExecuteRequest, "snapshot" | "parameters" | "statement" | "signal">;
   readonly metadata: ByteCharge;
   readonly targets?: NativeInputTargets;
+  /** Caller verified `nativePlanCatalogCompatible` after a mid-statement index invalidation. */
+  readonly allowInvalidatedCatalog?: boolean;
 }
 export class NativeInputProgram {
   #program: Program | null = null;
@@ -98,7 +116,10 @@ export class NativeInputProgram {
       throw new TypeError("Native input program is closed or active");
     request.signal.throwIfAborted();
     if (request.inputView.released) throw new SnapshotReleasedError();
-    if (request.inputView.catalog.version !== this.plan.catalogVersion)
+    if (
+      !request.allowInvalidatedCatalog &&
+      request.inputView.catalog.version !== this.plan.catalogVersion
+    )
       throw new PlanStaleError(this.plan.catalogVersion, request.inputView.catalog.version);
     const charge = this.#charge;
     let program = this.#program,

@@ -11,7 +11,7 @@ import type {
   NativeRowHooks,
   RowImageRef,
 } from "../access/statement-command.js";
-import type { PhysicalPlan } from "../ir/ir.js";
+import type { PhysicalPlan, Rel } from "../ir/ir.js";
 import type { TaskWork } from "../task.js";
 import { samePhysicalType } from "../types.js";
 import type { ByteCharge } from "../vector/varlen.js";
@@ -67,6 +67,42 @@ export interface TriggerBodyScope {
 function invalid(message: string): never {
   throw new ExecutionError(`Invalid trigger body ${message}`, "MINNOW_TRIGGER_BODY_STATE", "XX000");
 }
+/** True when `rel` (or any relational descendant) reads an index in `indexIds`. */
+export function planUsesAnyIndex(rel: Rel, indexIds: ReadonlySet<number>): boolean {
+  if (indexIds.size === 0) return false;
+  if ((rel.op === "keyLookup" || rel.op === "indexRange") && indexIds.has(rel.indexId)) return true;
+  if ("input" in rel && planUsesAnyIndex(rel.input, indexIds)) return true;
+  if ("base" in rel && planUsesAnyIndex(rel.base, indexIds)) return true;
+  if ("step" in rel && planUsesAnyIndex(rel.step, indexIds)) return true;
+  if ("left" in rel && "right" in rel)
+    return planUsesAnyIndex(rel.left, indexIds) || planUsesAnyIndex(rel.right, indexIds);
+  if (rel.op === "apply")
+    return planUsesAnyIndex(rel.outer, indexIds) || planUsesAnyIndex(rel.inner, indexIds);
+  if ("inputs" in rel) return rel.inputs.some((child) => planUsesAnyIndex(child, indexIds));
+  return false;
+}
+
+/** True when `plan` stays valid against `statement.catalog`, including after a mid-statement
+ * nonunique index invalidation that touched no index referenced by `plan`. */
+export function planCatalogCompatible(
+  statement: {
+    readonly catalog: { readonly version: number };
+    readonly nativeBaseCatalogVersion?: number | null;
+    readonly nativeInvalidatedIndexes?: ReadonlySet<number>;
+  },
+  plan: PhysicalPlan,
+): boolean {
+  if (statement.catalog.version === plan.catalogVersion) return true;
+  const invalidated = statement.nativeInvalidatedIndexes;
+  return (
+    statement.nativeBaseCatalogVersion === plan.catalogVersion &&
+    invalidated !== undefined &&
+    invalidated.size > 0 &&
+    !planUsesAnyIndex(plan.root, invalidated) &&
+    !plan.initPlans.some((init) => planUsesAnyIndex(init.plan, invalidated))
+  );
+}
+
 export class TriggerBodyRunner {
   readonly plan: PhysicalPlan;
   readonly #bindings: TriggerBindingProgram;
@@ -104,7 +140,7 @@ export class TriggerBodyRunner {
   async run(command: CommandToken, images: RowImageRef, scope: TriggerBodyScope): Promise<void> {
     const { statement, native, host, hooks, charge, work } = scope;
     work.signal.throwIfAborted();
-    if (statement.catalog.version !== this.plan.catalogVersion)
+    if (!planCatalogCompatible(statement, this.plan))
       throw new PlanStaleError(this.plan.catalogVersion, statement.catalog.version);
     let pin: Snapshot | null = null,
       input: TriggerBodyInput | null = null,

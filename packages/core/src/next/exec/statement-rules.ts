@@ -19,7 +19,10 @@ import type { Rel } from "../ir/ir.js";
 import { expressionInputBytes, projectedInputBytes } from "./input-size-plan.js";
 import { tableRuleProgram } from "./rule-program.js";
 import type { Grant } from "../memory/governor.js";
+import { MemoryAdmissionError } from "../memory/governor.js";
+import { retryGuard } from "../memory/retry-guard.js";
 import { ExpressionMemoryError } from "./kernels/vectors.js";
+import { ensurePoolRoom } from "./row-expr-host.js";
 
 export class StatementRules {
   readonly #tables: number[];
@@ -27,6 +30,7 @@ export class StatementRules {
   readonly requiresReferentialRuntime: boolean;
   readonly #bound = new Map<number, BoundTableRules>();
   readonly #native = new Map<number, TableRules>();
+  readonly #prevalidated = new Set<number>();
   #targets: ModifyTargetSet | null = null;
   #closing: Promise<void> | null = null;
   readonly targets = {
@@ -37,7 +41,11 @@ export class StatementRules {
     },
   };
   #charge: ByteCharge | null = null;
+  #retry: { readonly pool: Pool; readonly grant: Grant; readonly signal: AbortSignal } | null =
+    null;
   #metadata = 0;
+  #allocated = 0;
+  #stepBase = 0;
   #denied = 0;
   constructor(
     readonly catalog: CatalogView,
@@ -126,18 +134,32 @@ export class StatementRules {
     const returned = projectedInputBytes(rel.returning ?? [], source, sizes);
     return returned === null ? null : generated + returned;
   }
-  bind(charge: ByteCharge, signal: AbortSignal, spill: SpillService, queryId: number): void {
+  bind(
+    charge: ByteCharge,
+    signal: AbortSignal,
+    spill: SpillService,
+    queryId: number,
+    retry?: { readonly pool: Pool; readonly grant: Grant },
+  ): void {
     if (this.#charge) throw new TypeError("Statement row rules already bound");
     this.#metadata = this.#tables.length === 0 ? 0 : 4096 + this.#tables.length * 1024;
     if (!charge.allocate(this.#metadata)) throw new ExpressionMemoryError(this.#metadata);
     this.#charge = charge;
+    this.#retry = retry ? { pool: retry.pool, grant: retry.grant, signal } : null;
     const counted: ByteCharge = {
       allocate: (n) => {
         const ok = charge.allocate(n);
-        if (!ok) this.#denied = Math.max(this.#denied, n);
+        if (ok) this.#allocated += n;
+        else {
+          const liveInStep = Math.max(0, this.#allocated - this.#stepBase);
+          this.#denied = Math.max(this.#denied, liveInStep + n);
+        }
         return ok;
       },
-      free: (n) => charge.free(n),
+      free: (n) => {
+        this.#allocated = Math.max(0, this.#allocated - n);
+        charge.free(n);
+      },
     };
     try {
       this.#targets = new ModifyTargetSet(counted, spill, queryId, signal);
@@ -149,18 +171,107 @@ export class StatementRules {
             ? bindColumnRules(table, counted, { capacity: BATCH_ROWS, signal })
             : bindTableRules(this.lookup(id), counted, { capacity: BATCH_ROWS, signal });
         this.#bound.set(id, bound);
+        const variable = bound.hasVariableExpressions === true;
+        const validateAsync = bound.validateAsync?.bind(bound);
+        const generateAsync = bound.generateAsync?.bind(bound);
         this.#native.set(id, {
-          check: bound.check.bind(bound),
-          ...(bound.validate ? { validate: bound.validate.bind(bound) } : {}),
+          check: (batch, columnIds) =>
+            this.#prevalidated.has(id) ? null : bound.check(batch, columnIds),
+          ...(bound.validate
+            ? {
+                validate: (batch, columnIds) => {
+                  if (this.#prevalidated.has(id)) return;
+                  bound.validate?.(batch, columnIds);
+                },
+              }
+            : {}),
+          ...(variable && validateAsync
+            ? {
+                validateAsync: (batch, columnIds) => {
+                  if (this.#prevalidated.has(id)) return Promise.resolve();
+                  return this.#runWriterRule(bound, "validate", () =>
+                    validateAsync(batch, columnIds),
+                  );
+                },
+              }
+            : {}),
           generate: (batch, columns) => {
             bound.retireGenerated();
             bound.generate(batch, columns);
           },
+          ...(variable && generateAsync
+            ? {
+                generateAsync: (batch, columns) =>
+                  this.#runWriterRule(bound, "generate", () => {
+                    bound.retireGenerated();
+                    return generateAsync(batch, columns);
+                  }),
+              }
+            : {}),
         });
       }
     } catch (error) {
       void this.close(); // Binding precedes all spill I/O; cleanup is synchronous here.
       throw error;
+    }
+  }
+  /** Marks `tableId` as already validated by `prepare()` during the immediately following writer call,
+   * eliminating redundant synchronous CHECK re-evaluation inside `TableWriterImpl`. */
+  async withPrevalidated<T>(tableId: number, work: () => Promise<T>): Promise<T> {
+    this.#prevalidated.add(tableId);
+    try {
+      return await work();
+    } finally {
+      this.#prevalidated.delete(tableId);
+    }
+  }
+  async #runWriterRule(
+    bound: BoundTableRules,
+    kind: "validate" | "generate",
+    work: () => Promise<void>,
+  ): Promise<void> {
+    const retry = this.#retry;
+    if (!retry) {
+      try {
+        await work();
+      } catch (error) {
+        if (error instanceof ExpressionMemoryError)
+          throw new MemoryAdmissionError(`row ${kind}`, error.bytes, 0);
+        throw error;
+      }
+      return;
+    }
+    const { pool, grant, signal } = retry;
+    const guard = retryGuard(`writer row ${kind}`);
+    let need = 0;
+    try {
+      for (;;) {
+        signal.throwIfAborted();
+        try {
+          const release = pool.pinStep();
+          try {
+            this.#denied = 0;
+            this.#stepBase = this.#allocated;
+            await work();
+            return;
+          } finally {
+            release();
+          }
+        } catch (error) {
+          if (kind === "generate") bound.retireGenerated();
+          if (!(error instanceof ExpressionMemoryError)) throw error;
+          const denied = Math.max(error.bytes, this.#denied);
+          need = Math.max(need + Math.max(65536, denied), pool.room + denied);
+          guard.round(need);
+          await ensurePoolRoom(pool, grant, need, signal);
+        }
+      }
+    } finally {
+      if (kind === "validate") {
+        pool.trimStep();
+        const idle = grant.held - grant.allocated - grant.loaned;
+        if (idle > 0) grant.release(idle);
+      }
     }
   }
   table(id: number): TableRules {
@@ -190,7 +301,7 @@ export class StatementRules {
         throw new UnsupportedPlanError("row constraints require bound row rules");
       return batch.columns;
     }
-    const run = () => {
+    const run = async () => {
       const release = pool.pinStep();
       try {
         const columns = generated
@@ -200,25 +311,34 @@ export class StatementRules {
           : batch.columns;
         this.#denied = 0;
         bound.retireGenerated();
-        if (generated)
-          bound.generate(
-            { ...batch, columns },
-            table.columns.map((column) => column.id),
-          );
-        bound.validate?.({ ...batch, columns }, null);
+        this.#stepBase = this.#allocated;
+        const allIds = table.columns.map((column) => column.id);
+        if (bound.prepareAsync) {
+          await bound.prepareAsync({ ...batch, columns }, generated, allIds);
+        } else {
+          if (generated) bound.generate({ ...batch, columns }, allIds);
+          bound.validate?.({ ...batch, columns }, null);
+        }
         return columns;
       } finally {
         release();
       }
     };
-    try {
-      return run();
-    } catch (error) {
-      if (!(error instanceof ExpressionMemoryError)) throw error;
-      bound.retireGenerated();
-      if ((batch.selection?.count ?? batch.length) > 1) throw error;
-      await pool.need(Math.max(65536, 2 * this.#denied), grant, signal);
-      return run();
+    const guard = retryGuard("row rules preparation");
+    let need = 0;
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        return await run();
+      } catch (error) {
+        if (!(error instanceof ExpressionMemoryError)) throw error;
+        bound.retireGenerated();
+        if ((batch.selection?.count ?? batch.length) > 1) throw error;
+        const denied = Math.max(error.bytes, this.#denied);
+        need = Math.max(need + Math.max(65536, denied), pool.room + denied);
+        guard.round(need);
+        await ensurePoolRoom(pool, grant, need, signal);
+      }
     }
   }
 
@@ -227,9 +347,14 @@ export class StatementRules {
     for (const bound of this.#bound.values()) bound.close();
     this.#bound.clear();
     this.#native.clear();
+    this.#prevalidated.clear();
+    this.#retry = null;
     this.#charge?.free(this.#metadata);
     this.#charge = null;
     this.#metadata = 0;
+    this.#allocated = 0;
+    this.#stepBase = 0;
+    this.#denied = 0;
     const targets = this.#targets;
     this.#targets = null;
     const closing = targets?.close();
