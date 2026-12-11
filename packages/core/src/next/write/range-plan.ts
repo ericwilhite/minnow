@@ -2,11 +2,42 @@
 import { indexMaximumKeyBytes } from "./index-limits.js";
 import type { IndexRangePlan, ResidentIndexRangePlan, KeyRange } from "../access/key-index.js";
 import { MAX_BLOB_BYTES } from "../access/space.js";
+import { MAX_LSN } from "../access/snapshot.js";
+import type { RunRef } from "../format/manifest.js";
 import { StreamingRangeCursor } from "./range-cursor.js";
 import { runKeyBytes, overflowCapacityBytes } from "./overflow-keys.js";
 import { rangeRunBytes } from "./range-input.js";
 import type { RetainedDeltaInput } from "./range-input.js";
+import { MAX_KEY_BYTES } from "./runs.js";
 import type { ViewIndex } from "./view.js";
+
+/**
+ * Resident cost of one list of runs grouped into `continues: true` chains, mirroring
+ * `StreamingRangeCursor` (which opens at most one active piece per continuation chain at a time).
+ */
+function addContinuationChains(
+  runs: readonly RunRef[] | undefined,
+  sign: number,
+): { resident: number; keyBytes: number; io: boolean } {
+  if (runs === undefined || runs.length === 0) return { resident: 0, keyBytes: 0, io: false };
+  let resident = 0;
+  let keyBytes = 0;
+  let chainMaxRun = 0;
+  let inChain = false;
+  for (const run of runs) {
+    const runBytes = rangeRunBytes(run, sign);
+    keyBytes = Math.max(keyBytes, runKeyBytes(run));
+    if (run.continues === true && inChain) {
+      chainMaxRun = Math.max(chainMaxRun, runBytes);
+    } else {
+      if (inChain) resident += 512 + chainMaxRun;
+      chainMaxRun = runBytes;
+      inChain = true;
+    }
+  }
+  if (inChain) resident += 512 + chainMaxRun;
+  return { resident, keyBytes, io: true };
+}
 
 export interface PlannedRange {
   readonly sizes: { resident: number; minimum: number; keyBytes: number };
@@ -25,33 +56,62 @@ export function planIndexRange(
   let resident = 1024,
     keyBytes = 2048,
     io = false;
-  // A flush writes one run per index per memtable, in pieces when its keys are wide (each
-  // piece a slot, as a staged run is). Staging writes one own-put run (its pieces) plus a
-  // residual delta (#writeStaged); replay can already hold multiple staged runs.
-  // Reserve both representations, even for empty/invisible inputs and out-of-range fences.
-  // Neither later writes (invisible at this bound) nor publication can add a memtable to
-  // this immutable TableView. Truncating a staged run cannot increase its run count.
+  // Mirror `StreamingRangeCursor.#layers` directly so `minimumBytes` stays tight and monotonically
+  // non-increasing across concurrent writes, flushes, staging, and `undoFreeze` on both read
+  // snapshots and statement views:
+  // 1. Own layer: the cursor opens `memtable.published` runs ONLY when `memtable.deltasDropped` is
+  //    true (which cannot flip from false to true while this snapshot is pinned, because
+  //    `releaseAll` waits behind `holdUntilOlderClose`). Otherwise it opens at most one
+  //    `DeltaRangeInput` (512 B) regardless of how many pieces a background flush produces.
+  // 2. Staged layer: both `#layers` and this plan skip `memtable.staged` whenever
+  //    `visibleRowIdEnd(bound) <= memtable.firstRowId` (zero visible rows — always true for
+  //    uncommitted memtables on read snapshots). When rows are visible (`bound > MAX_LSN` statement
+  //    views), `StreamingRangeCursor` opens each continuation chain one piece at a time, so staging
+  //    a live or frozen uncommitted memtable (`published === null && visibleRows(MAX_LSN) === 0`)
+  //    into any number of continuation pieces costs at most one active run slot.
   for (const memtable of table.tableView.memtables) {
-    const delta = memtable.deltas.get(id),
-      published = memtable.published?.runs.get(id) ?? [];
-    let width = Math.max(
-      delta?.maxKeyBytes ?? 0,
-      memtable.state === "live" ? indexMaximumKeyBytes(index.def, table.def) : 0,
-    );
-    for (const run of published) width = Math.max(width, runKeyBytes(run));
-    keyBytes = Math.max(keyBytes, width);
-    const staged = memtable.staged?.runs.get(id) ?? [];
-    const slots = Math.max(1, published.length) + Math.max(1, staged.length);
-    resident += slots * (512 + 4096 + 512);
-    const possible = width > 2048 ? overflowCapacityBytes(width) : 0;
-    for (const run of published) resident += Math.max(possible, rangeRunBytes(run, sign) - 4608);
-    if (published.length === 0) resident += possible;
-    for (const run of staged) {
-      keyBytes = Math.max(keyBytes, runKeyBytes(run));
-      resident += Math.max(possible, rangeRunBytes(run, sign) - 4608);
+    const published = memtable.published;
+    if (published !== null && memtable.deltasDropped) {
+      const chain = addContinuationChains(published.runs.get(id), sign);
+      resident += chain.resident;
+      keyBytes = Math.max(keyBytes, chain.keyBytes);
+      if (chain.io) io = true;
+    } else {
+      const delta = memtable.deltas.get(id);
+      const mayGrowKey =
+        memtable.state === "live" ||
+        (memtable.state === "frozen" && !memtable.full && published === null);
+      const width = Math.max(
+        delta?.maxKeyBytes ?? 0,
+        mayGrowKey ? indexMaximumKeyBytes(index.def, table.def) : 0,
+      );
+      keyBytes = Math.max(keyBytes, width);
+      resident += 512 + (width > MAX_KEY_BYTES ? overflowCapacityBytes(width) : 0);
+      io = true;
     }
-    if (staged.length === 0) resident += possible;
-    io = true;
+
+    const visibleEnd = memtable.visibleRowIdEnd(table.snapshot.bound);
+    if (visibleEnd > memtable.firstRowId) {
+      if (memtable.staged !== null) {
+        const chain = addContinuationChains(memtable.staged.runs.get(id), sign);
+        resident += chain.resident;
+        keyBytes = Math.max(keyBytes, chain.keyBytes);
+        if (chain.io) io = true;
+      } else if (published === null && memtable.visibleRows(MAX_LSN) === 0) {
+        const delta = memtable.deltas.get(id);
+        const mayGrow = memtable.state === "live" || !memtable.full;
+        if (mayGrow || (delta?.entryCount ?? 0) > 0) {
+          const width = Math.max(
+            delta?.maxKeyBytes ?? 0,
+            mayGrow ? indexMaximumKeyBytes(index.def, table.def) : 0,
+          );
+          const possible = width > MAX_KEY_BYTES ? overflowCapacityBytes(width) : 0;
+          resident += 512 + 4096 + 512 + possible;
+          keyBytes = Math.max(keyBytes, width);
+          io = true;
+        }
+      }
+    }
   }
   for (const run of table.tableView.runs.get(id) ?? []) {
     resident += 512 + rangeRunBytes(run, sign);
