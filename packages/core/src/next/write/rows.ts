@@ -161,6 +161,15 @@ function readColumns(
     for (const [memtable, chunks] of borrowed) for (const chunk of chunks) memtable.unborrow(chunk);
     borrowed.clear();
   };
+  // A failed read gives back what it charged (its retry charges again).
+  const unwind = (error: unknown): never => {
+    if (charges !== null) {
+      budget.free(charges.gathered + charges.assembled);
+      charges.gathered = charges.assembled = 0;
+    }
+    unfund();
+    throw error;
+  };
   try {
     for (const [segmentIndex, rows] of bySegment) {
       const segment = table.segments[segmentIndex];
@@ -306,15 +315,6 @@ function readColumns(
         });
       }
     };
-    // A failed read gives back what it charged (its retry charges again).
-    const unwind = (error: unknown): never => {
-      if (charges !== null) {
-        budget.free(charges.gathered + charges.assembled);
-        charges.gathered = charges.assembled = 0;
-      }
-      unfund();
-      throw error;
-    };
     if (pending.length === 0) {
       let result: Vector[];
       try {
@@ -336,9 +336,16 @@ function readColumns(
       .catch(unwind)
       .finally(release);
   } catch (error) {
+    // If an earlier segment already started an async read before a later segment threw
+    // synchronously (e.g. a peeked root hit ParseBudgetError), settle every started read before
+    // freeing charges and unborrowing memtables so retries start with zero leaked bytes.
+    if (pending.length > 0) {
+      return Promise.allSettled(pending)
+        .then(() => unwind(error))
+        .finally(release);
+    }
     release();
-    unfund();
-    throw error;
+    return unwind(error);
   }
 }
 
@@ -354,21 +361,30 @@ export function readRowRoots(
 ): MaybePromise<void> {
   const pending: Array<Promise<unknown>> = [];
   const seen = new Set<number>();
-  for (const rowId of rowIds) {
-    const segmentIndex = Math.floor(table.locator(rowId) / 65_536);
-    if (seen.has(segmentIndex)) continue;
-    seen.add(segmentIndex);
-    const segment = table.segments[segmentIndex];
-    if (segment === undefined) throw new RangeError("A row id names no segment");
-    if (segment.kind === "memory") {
-      const memtable = (segment as unknown as { memtable: Memtable }).memtable;
-      if (memtable.published === null) continue;
-      const root = groupRootOf(memtable.published.groupRoot, budget);
+  try {
+    for (const rowId of rowIds) {
+      const segmentIndex = Math.floor(table.locator(rowId) / 65_536);
+      if (seen.has(segmentIndex)) continue;
+      seen.add(segmentIndex);
+      const segment = table.segments[segmentIndex];
+      if (segment === undefined) throw new RangeError("A row id names no segment");
+      if (segment.kind === "memory") {
+        const memtable = (segment as unknown as { memtable: Memtable }).memtable;
+        if (memtable.published === null) continue;
+        const root = groupRootOf(memtable.published.groupRoot, budget);
+        if (root instanceof Promise) pending.push(root);
+        continue;
+      }
+      const root = segment.root(budget);
       if (root instanceof Promise) pending.push(root);
-      continue;
     }
-    const root = segment.root(budget);
-    if (root instanceof Promise) pending.push(root);
+  } catch (error) {
+    if (pending.length > 0) {
+      return Promise.allSettled(pending).then(() => {
+        throw error;
+      });
+    }
+    throw error;
   }
   if (pending.length === 0) return;
   // Settled before the first refusal is thrown, as readRows is.

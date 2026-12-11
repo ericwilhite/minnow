@@ -300,6 +300,7 @@ import {
 import { manifestReader, MetadataReader, bindMetadataCaches } from "../format/metadata-reader.js";
 import { createDirectoryCache } from "../page/directory-cache.js";
 import { readIndexedRows, readRowRoots } from "./rows.js";
+import { isBudgetRefusal } from "./memory-read.js";
 import {
   RunBuilder,
   RunReader,
@@ -5022,6 +5023,167 @@ export class WritePathImpl implements WritePath, EngineHooks {
     this.#stepExecutionPins = 0;
     this.#stepNeedAt = null;
     release?.();
+  }
+
+  /**
+   * Runs a write-path row read (`readRows` / `segment.deletions`) on the writer's row account
+   * (`this.#grant`). The uncontended fast path runs synchronously/directly with zero extra
+   * admission overhead; on a budget refusal (`ReadDeniedError`, `PageBudgetError`,
+   * `ParseBudgetError`) it obtains row-account headroom (immediate grow / arena-pool clear /
+   * idle-forecast transfer, then session-tier admission carrying the statement's `holdings` and
+   * `signal`) while protecting the acquired headroom from reclaim until the retry runs, returns
+   * any extra unused credit on exit, and surfaces genuine cap exhaustion as a typed
+   * `MemoryAdmissionError` (53200).
+   */
+  readWithBudget<T>(read: () => MaybePromise<T>, wait?: RowsWait): MaybePromise<T> {
+    try {
+      const result = read();
+      if (!(result instanceof Promise)) return result;
+      return result.catch((error: unknown) => {
+        if (!isBudgetRefusal(error)) throw error;
+        return this.#retryReadWithBudget(read, error, wait);
+      });
+    } catch (error) {
+      if (!isBudgetRefusal(error)) throw error;
+      return this.#retryReadWithBudget(read, error, wait);
+    }
+  }
+
+  async #retryReadWithBudget<T>(
+    read: () => MaybePromise<T>,
+    firstError: PageBudgetError | ReadDeniedError | ParseBudgetError,
+    wait?: RowsWait,
+  ): Promise<T> {
+    const signal = wait?.signal;
+    const holdings = wait?.holdings;
+    const governor = this.#credits.governor;
+    const guard = retryGuard("write path row read");
+    const freeNow = () => Math.max(0, this.#grant.held - this.#grant.allocated);
+    const refusalOf = (
+      error: PageBudgetError | ReadDeniedError | ParseBudgetError,
+    ): MemoryAdmissionError =>
+      new MemoryAdmissionError(
+        "write path row read",
+        Math.max(1, error.bytes),
+        this.governorFree(),
+        "was refused memory for its read: retry once memory is free",
+      );
+
+    const beforeHeld = this.#grant.held;
+    let hold: (() => void) | null = null;
+    const setHold = (bytes: number): void => {
+      if (this.#stepHold !== null) return;
+      const previous = hold;
+      hold = this.#credits.holdRowsWhileWaiting(bytes);
+      previous?.();
+    };
+    const clearHold = (): void => {
+      const release = hold;
+      hold = null;
+      release?.();
+    };
+
+    let lastError: PageBudgetError | ReadDeniedError | ParseBudgetError = firstError;
+    let floor = freeNow();
+    let target = floor + Math.max(1, firstError.bytes);
+    let capped = false;
+    let clampedForFloor = false;
+    let extraCreditHeld = false;
+
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        this.#check();
+        guard.round(this.#grant.held);
+
+        // 1. Obtain at least `target` free bytes in `this.#grant`:
+        //    first via immediate headroom (`tryGrow` + `#arenaPool.clear()` + `fundFromIdle`),
+        //    then via session-tier admission bounded by `holdings` and `signal` (never holding
+        //    back new admissions behind the writer's own credit, and immediately refusing 53200
+        //    on genuine cap exhaustion).
+        if (this.#headroom(target)) {
+          extraCreditHeld = true;
+        } else if (holdings === undefined) {
+          const reclaimed = (await this.#grant.reclaimRoom?.(target, signal)) ?? false;
+          signal?.throwIfAborted();
+          this.#check();
+          if (!reclaimed && !this.#headroom(target)) throw refusalOf(lastError);
+          extraCreditHeld = true;
+        } else {
+          const deficit = target - freeNow();
+          if (deficit > 0) {
+            // Keep our existing idle row credit from being reclaimed for this admission itself.
+            setHold(freeNow());
+            let credit: Grant | undefined;
+            try {
+              [credit] = await governor.admitGroup({
+                label: "write path row read",
+                grants: [{ label: "write path row read", minimumBytes: deficit, spillable: false }],
+                holdings,
+                ...(signal === undefined ? {} : { signal }),
+              });
+            } catch (error) {
+              if (error instanceof MemoryAdmissionError) {
+                // If an estimate overshot usable capacity, clamp once to the maximum that fits
+                // when it still strictly exceeds `floor`; otherwise the cap is genuinely exhausted.
+                const overflow = Math.max(1, error.bytes - Math.max(0, error.capacity));
+                const fits = target - overflow;
+                if (!clampedForFloor && fits > floor && fits < target) {
+                  capped = true;
+                  clampedForFloor = true;
+                  target = fits;
+                  continue;
+                }
+              }
+              throw error;
+            }
+            try {
+              signal?.throwIfAborted();
+              this.#check();
+              const incoming = credit === undefined ? 0 : credit.held - credit.allocated;
+              // Protect the transferred credit BEFORE `credit.close()` drains the governor.
+              setHold(freeNow() + incoming);
+              if (credit === undefined || !governor.transferCredit(credit, this.#grant, incoming))
+                throw new Error("Admitted row-read credit was not transferred");
+              extraCreditHeld = true;
+            } finally {
+              credit?.close();
+            }
+          }
+        }
+
+        // Hold acquired headroom against reclaim while the retry runs.
+        const available = freeNow();
+        const allocatedBefore = this.#grant.allocated;
+        setHold(available);
+
+        // 2. Retry the read.
+        try {
+          const result = read();
+          return result instanceof Promise ? await result : result;
+        } catch (error) {
+          if (!isBudgetRefusal(error)) throw error;
+          lastError = error;
+          const afterFree = freeNow();
+          // If earlier segments cached their GroupRoot during the failed attempt (`allocated`
+          // increased), those bytes stay held and are not re-allocated on retry; `afterFree` is
+          // the transient headroom that was insufficient for the remaining work.
+          floor =
+            this.#grant.allocated > allocatedBefore
+              ? afterFree
+              : Math.max(floor, available, afterFree);
+          clampedForFloor = false;
+          const asked = floor + Math.max(1, error.bytes);
+          target = capped ? asked : Math.max(floor * 2, asked);
+        }
+      }
+    } finally {
+      clearHold();
+      if (extraCreditHeld && !this.#closed) {
+        const keep = Math.max(beforeHeld, this.#credits.nativeRowFloorBytes);
+        releaseIdle(this.#grant, keep);
+      }
+    }
   }
 
   /**
