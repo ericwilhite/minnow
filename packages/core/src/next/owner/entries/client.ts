@@ -1,20 +1,109 @@
 /** Internal client-only entry. The release commit selects the public export map. */
 export { MinnowDatabaseClient } from "../database-client.js";
+export type {
+  CheckIntegrityOptions,
+  ClientLifecycle,
+  CorruptIndexReport,
+  IntegrityReport,
+  InvalidIndexReport,
+  MemoryStats,
+  ReindexReport,
+} from "../database-client.js";
 export { connectNativeClient } from "../client-connect.js";
 export type { NativeClientConnectionOptions } from "../client-connect.js";
 export { connectNativeWorkerClient } from "../client-worker-connect.js";
 export type { NativeWorkerClientOptions } from "../client-worker-connect.js";
+export { NativeLiveStore } from "../live-store.js";
 export type {
-  Result,
-  Row,
-  Value,
-  Param,
-  SqlExecutor,
-  Cursor,
+  NativeKeyedLiveStore,
+  NativeLiveDriver,
+  NativeLiveOptions,
+  NativeStoreSnapshot,
+} from "../live-store.js";
+export type {
   CallOptions,
+  ClientOptions,
+  ClientStatus,
+  ColumnView,
+  ColumnarInput,
+  Cursor,
   CursorOptions,
+  InsertOptions,
+  LiveQuery,
+  MinnowClient,
+  Param,
+  PreparedStatement,
+  RelayLifecycle,
+  Result,
+  ResultColumn,
+  Row,
+  SqlExecutor,
+  Transaction,
+  TransactionOptions,
+  ValidityBytes,
+  Value,
+  WriteInput,
+  WriteOptions,
 } from "../api.js";
+export type { MinnowSqlDriver, MinnowSqlExecutor } from "../sql-driver.js";
+export type { SnapshotApi, SnapshotExportOptions, SnapshotImportOptions } from "../snapshot-api.js";
 
 export { AmbiguousResultColumnError } from "../result.js";
 
 export type { CatalogDescription, ExplainDescription } from "../inspection.js";
+
+export {
+  DatetimeSyntaxError,
+  formatDate,
+  formatTimestamp,
+  parseDate,
+  parseTimestamp,
+  timestampFromDate,
+  unixMillisFromTimestamp,
+} from "../../temporal.js";
+
+export {
+  CancelledError,
+  ClientClosedError,
+  CommittedWithoutResultError,
+  ConnectionRefusedError,
+  DatabaseReplacedError,
+  DurableFormatError,
+  ImportNotPublishedError,
+  ImportOutcomeUnknownError,
+  InFailedTransactionError,
+  LegacyDataError,
+  LogCorruptionError,
+  ManifestCorruptionError,
+  NoActiveTransactionError,
+  OutcomeUnknownError,
+  OwnerUnreachableError,
+  OwnerUnresponsiveError,
+  ReadOnlyTransactionError,
+  RecordedFailureError,
+  RequestExpiredError,
+  SavepointNotFoundError,
+  SequenceStateError,
+  SessionLostError,
+  SpaceFailedError,
+  SpillQuotaError,
+  StatementWithoutResultError,
+  StoreConflictError,
+  StoreCorruptionError,
+  StoreQuotaError,
+  SupersededError,
+  TransactionIdleTimeoutError,
+  TransactionModeError,
+  WritePathFailedError,
+} from "../errors.js";
+export {
+  LegacySnapshotError,
+  SnapshotBudgetError,
+  SnapshotFormatError,
+  SnapshotHandleError,
+  SnapshotScopeError,
+  SnapshotSourceChangedError,
+} from "../../snapshot-errors.js";
+export { DatabaseIdentityExhaustedError, UnsupportedPlanError } from "../../errors.js";
+export { MemoryAdmissionError } from "../../memory-values.js";
+export { InvalidStoreNameError } from "../../store-name.js";
