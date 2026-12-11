@@ -588,4 +588,58 @@ describe("spill decoding charges (review B7-p2a-2 #2, #3)", () => {
     }
     expect(atCharge).toBe(0);
   });
+
+  it("reusing PageWriter zeroes padding bytes and preserves zero-base and shifted varlen offsets", () => {
+    const writer = new PageWriter(FREE, 4096);
+    const enc = new TextEncoder();
+    const header = { queryId: 1, run: 0, partition: 0, sequence: 0 };
+    // First write a large page full of 0xff bytes so the reusable buffer is dirty.
+    const dirtyBytes = new Uint8Array(1024).fill(0xff);
+    const dirty: FlatVector = {
+      form: "flat",
+      type: { kind: "bytes" },
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: dirtyBytes, offsets: Int32Array.of(0, 1024) },
+    };
+    defined(writer.encode(header, [dirty], 1));
+
+    // Next encode a short varlen column (3 bytes -> 5 bytes of 8-byte alignment padding) with base=0
+    const shortBytes = enc.encode("abc");
+    const zeroBase: FlatVector = {
+      form: "flat",
+      type: { kind: "text" },
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: shortBytes, offsets: Int32Array.of(0, 3) },
+    };
+    const page1 = defined(writer.encode(header, [zeroBase], 1)).slice();
+    // Compare byte-for-byte against a brand-new clean PageWriter
+    const cleanWriter = new PageWriter(FREE, 4096);
+    const pageClean = defined(cleanWriter.encode(header, [zeroBase], 1)).slice();
+    expect(page1).toEqual(pageClean);
+
+    // Also verify shifted non-zero base offset roundtrips cleanly
+    const shiftedBytes = enc.encode("ZZabc");
+    const nonZeroBase: FlatVector = {
+      form: "flat",
+      type: { kind: "text" },
+      length: 1,
+      validity: null,
+      data: { layout: "varlen", bytes: shiftedBytes, offsets: Int32Array.of(2, 5) },
+    };
+    const page2 = defined(writer.encode(header, [nonZeroBase], 1)).slice();
+    expect(page2).toEqual(pageClean);
+    const decoded = decodePage(page2, [{ kind: "text" }], FREE);
+    expect("columns" in decoded).toBe(true);
+    if ("columns" in decoded) {
+      const col = decoded.columns[0];
+      expect(col?.data.layout).toBe("varlen");
+      if (col?.data.layout === "varlen") {
+        expect(new TextDecoder().decode(col.data.bytes)).toBe("abc");
+      }
+    }
+    writer.close();
+    cleanWriter.close();
+  });
 });

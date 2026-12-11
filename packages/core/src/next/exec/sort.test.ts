@@ -519,4 +519,89 @@ describe("sort: ownership across statements and errors", () => {
       expect(releases, "the credit returns exactly once").toBe(1);
       expect(governor.usedBytes).toBe(0);
     });
+
+  it("FirstKeyThreshold heap bootstraps on batch 1 and stays exact across NaN, NULL, ties, and safe-to-wide int64", async () => {
+    const { FirstKeyThreshold } = await import("./sort-keys.js");
+    // 1. Safe int64 fast filter + heap bootstrap + safe->wide transition
+    for (const direction of ["asc", "desc"] as const)
+      for (const nulls of ["first", "last"] as const) {
+        const gate = new FirstKeyThreshold({ column: 0, direction, nulls, collation: null }, 5);
+        const safeVals = [50, 10, null, 30, 20, 40, 5, 100, 15, 25];
+        const [safeBatch] = batchesOf(
+          [BIG],
+          safeVals.map((v) => [v === null ? null : BigInt(v)]),
+          {
+            int64: "safe",
+            batchRows: 10,
+          },
+        );
+        const safeVec = safeBatch?.columns[0];
+        if (!safeVec) throw new Error("missing safeVec");
+        gate.observeBatch(safeVec, null, safeVals.length);
+        expect(gate.ready).toBe(true);
+        const out = new Uint16Array(10);
+        const kept = gate.filter(safeVec, null, safeVals.length, out);
+        // Must reject rows strictly worse than the 5th-best value in batch 1!
+        expect(kept).toBeLessThan(safeVals.length);
+        expect(kept).toBeGreaterThanOrEqual(5);
+
+        // Transition to wide BigInt64Array batch: heap disables cleanly and exact 64-bit accepts() keeps extreme values.
+        const wideVals = [-(1n << 60n), 0n, 1n << 60n, null];
+        const [wideBatch] = batchesOf(
+          [BIG],
+          wideVals.map((v) => [v]),
+          {
+            int64: "int64",
+            batchRows: 4,
+          },
+        );
+        const wideVec = wideBatch?.columns[0];
+        if (!wideVec) throw new Error("missing wideVec");
+        gate.observeBatch(wideVec, null, wideVals.length);
+        const wideKept = gate.filter(wideVec, null, wideVals.length, out);
+        const wideRows = [...out.subarray(0, wideKept)];
+        if (direction === "asc") expect(wideRows).toContain(0);
+        else expect(wideRows).toContain(2);
+        if (nulls === "first") expect(wideRows).toContain(3);
+      }
+
+    // 2. Float64 NaN + NULLS FIRST saturation + DESC NaN saturation + ties
+    const nanGate = new FirstKeyThreshold(
+      { column: 0, direction: "desc", nulls: "last", collation: null },
+      2,
+    );
+    const [nanBatch] = batchesOf([DBL], [[1.0], [NaN], [Infinity], [NaN], [-Infinity], [null]], {
+      batchRows: 6,
+    });
+    const nanVec = nanBatch?.columns[0];
+    if (!nanVec) throw new Error("missing nanVec");
+    nanGate.observeBatch(nanVec, null, 6);
+    expect(nanGate.ready).toBe(true);
+    const nanOut = new Uint16Array(6);
+    const nanKept = nanGate.filter(nanVec, null, 6, nanOut);
+    // Only the two NaNs can match/tie NaN DESC NULLS LAST!
+    expect([...nanOut.subarray(0, nanKept)]).toEqual([1, 3]);
+
+    // 3. End-to-end Top-N rejects rows on batch 1 before storing them
+    const random = mulberry32(42);
+    const data: Row[] = Array.from({ length: 2048 }, (_, i) => [
+      BigInt(i),
+      Math.floor(random() * 1_000_000) / 100,
+      `p-${String(i)}`,
+    ]);
+    const topTypes: PhysicalType[] = [BIG, DBL, TEXT];
+    const topKeys: SortColumn[] = [
+      { column: 1, direction: "desc", nulls: "last", collation: null },
+      { column: 0, direction: "asc", nulls: "last", collation: null },
+    ];
+    const res = await runSort(topTypes, topKeys, data, { limit: 50, offset: 0 });
+    expect(res.profile.rejected).toBeGreaterThan(1900);
+    checkOrder(
+      topTypes,
+      topKeys,
+      data,
+      res.rows,
+      [...data].sort(oracleCompare(topTypes, topKeys)).slice(0, 50),
+    );
+  });
 });

@@ -11,7 +11,62 @@ import { DecimalSuffixBitmap } from "./decimal-suffix-bitmap.js";
 
 const EMPTY_BYTES = new Uint8Array(0);
 const EMPTY_SLOTS = new Uint32Array(0);
-const EMPTY_VIEW = new DataView(EMPTY_BYTES.buffer);
+const MAX_ARENA = 0xffff_fffc;
+const LITTLE_ENDIAN = new Uint8Array(Uint32Array.of(1).buffer)[0] === 1;
+
+const PRIME1 = 0x9e3779b1;
+const PRIME2 = 0x85ebca77;
+const PRIME3 = 0xc2b2ae3d;
+const PRIME4 = 0x27d4eb2f;
+const PRIME5 = 0x165667b1;
+
+/** Exact XXH32 (seed 0) using caller's DataView for 32-bit words and Uint8Array for tail bytes. */
+function hashBytes(bytes: Uint8Array, view: DataView, start: number, end: number): number {
+  const length = end - start;
+  let index = start;
+  let hash: number;
+  if (length >= 16) {
+    let v1 = (PRIME1 + PRIME2) | 0;
+    let v2 = PRIME2 | 0;
+    let v3 = 0;
+    let v4 = -PRIME1 | 0;
+    const limit = end - 16;
+    while (index <= limit) {
+      v1 = (v1 + Math.imul(view.getInt32(index, true), PRIME2)) | 0;
+      v1 = Math.imul((v1 << 13) | (v1 >>> 19), PRIME1);
+      v2 = (v2 + Math.imul(view.getInt32(index + 4, true), PRIME2)) | 0;
+      v2 = Math.imul((v2 << 13) | (v2 >>> 19), PRIME1);
+      v3 = (v3 + Math.imul(view.getInt32(index + 8, true), PRIME2)) | 0;
+      v3 = Math.imul((v3 << 13) | (v3 >>> 19), PRIME1);
+      v4 = (v4 + Math.imul(view.getInt32(index + 12, true), PRIME2)) | 0;
+      v4 = Math.imul((v4 << 13) | (v4 >>> 19), PRIME1);
+      index += 16;
+    }
+    hash =
+      (((v1 << 1) | (v1 >>> 31)) +
+        ((v2 << 7) | (v2 >>> 25)) +
+        ((v3 << 12) | (v3 >>> 20)) +
+        ((v4 << 18) | (v4 >>> 14))) |
+      0;
+  } else hash = PRIME5 | 0;
+  hash = (hash + length) | 0;
+  while (index + 4 <= end) {
+    hash = (hash + Math.imul(view.getInt32(index, true), PRIME3)) | 0;
+    hash = Math.imul((hash << 17) | (hash >>> 15), PRIME4);
+    index += 4;
+  }
+  while (index < end) {
+    hash = (hash + Math.imul(bytes[index] ?? 0, PRIME5)) | 0;
+    hash = Math.imul((hash << 11) | (hash >>> 21), PRIME1);
+    index++;
+  }
+  hash ^= hash >>> 15;
+  hash = Math.imul(hash, PRIME2);
+  hash ^= hash >>> 13;
+  hash = Math.imul(hash, PRIME3);
+  hash ^= hash >>> 16;
+  return hash >>> 0;
+}
 
 export function supportsScalarByteDistinct(type: PhysicalType): boolean {
   return (
@@ -25,7 +80,7 @@ export class ScalarByteDistinct {
       4096 +
       this.#bitmap.growthBytes(rows) +
       arrayGrowth(this.#slots.length, 2 * (this.#count + rows) + 1, 5, true) +
-      arrayGrowth(this.#arena.length, this.#used + payloadBytes(vector) + 8 * rows, 1) +
+      arrayGrowth(this.#arena.length, this.#used + payloadBytes(vector) + 12 * rows, 1) +
       (vector.form === "dictionary"
         ? arrayGrowth(this.#translation.length, vector.dictionary.length, 1, true)
         : 0)
@@ -38,9 +93,9 @@ export class ScalarByteDistinct {
   #slots: Uint32Array;
   #tags: Uint8Array;
   #mask = 1023;
-  /** Packed records: uint32 hash, uint32 byte length, then exactly those bytes. */
+  /** 4-byte aligned packed records: uint32 hash, uint32 byte length, bytes, 0..3 pad bytes. */
   #arena: Uint8Array;
-  #view: DataView;
+  #arena32: Uint32Array;
   #used = 0;
   #count = 0;
   #dictionary = -1;
@@ -57,8 +112,8 @@ export class ScalarByteDistinct {
       this.#slots = memory.make(Uint32Array, 1024);
       this.#tags = memory.make(Uint8Array, 1024);
       this.#arena = memory.make(Uint8Array, 4096);
+      this.#arena32 = new Uint32Array(this.#arena.buffer);
       this.#translation = memory.make(Uint8Array, 0);
-      this.#view = new DataView(this.#arena.buffer);
     } catch (error) {
       memory.close();
       throw error;
@@ -86,16 +141,20 @@ export class ScalarByteDistinct {
       next = memory.make(Uint32Array, old.length * 2);
       tags = memory.make(Uint8Array, next.length);
       const mask = next.length - 1,
-        view = this.#view;
+        arena32 = this.#arena32,
+        used = this.#used;
       // Read stored hashes in append order, instead of scanning a sparse old table or
       // chasing its record pointers. Growth never hashes input bytes again.
-      for (let record = 0; record < this.#used; record += 8 + view.getUint32(record + 4, true)) {
-        const hash = view.getUint32(record, true),
-          tag = hash >>> 24 || 1;
+      for (let record = 0; record < used;) {
+        const w = record >>> 2;
+        const hash = arena32[w] ?? 0;
+        const len = arena32[w + 1] ?? 0;
+        const tag = hash >>> 24 || 1;
         let at = hash & mask;
         while (tags[at] !== 0) at = (at + 1) & mask;
         next[at] = record + 1;
         tags[at] = tag;
+        record = (record + 8 + len + 3) & ~3;
       }
       this.#slots = next;
       this.#tags = tags;
@@ -110,18 +169,19 @@ export class ScalarByteDistinct {
   }
   #reserve(needed: number): void {
     if (needed <= this.#arena.length) return;
-    if (needed > 0xffff_fffe)
+    if (needed > MAX_ARENA)
       throw new RangeError("Scalar distinct byte arena exceeds its offset range");
     const old = this.#arena,
       memory = this.#memory;
     memory.take(3 * OBJECT_OVERHEAD_BYTES);
     let next: Uint8Array | undefined;
     try {
-      next = memory.make(Uint8Array, Math.min(0xffff_fffe, grownCapacity(old.length, needed)));
+      const target = Math.min(MAX_ARENA, (grownCapacity(old.length, needed) + 3) & ~3);
+      next = memory.make(Uint8Array, target);
       next.set(old);
-      const view = new DataView(next.buffer);
+      const arena32 = new Uint32Array(next.buffer);
       this.#arena = next;
-      this.#view = view;
+      this.#arena32 = arena32;
       memory.give(old.byteLength + 3 * OBJECT_OVERHEAD_BYTES);
     } catch (error) {
       if (next !== undefined) memory.give(next.byteLength);
@@ -129,38 +189,35 @@ export class ScalarByteDistinct {
       throw error;
     }
   }
-  #equal(record: number, source: DataView, from: number, length: number): boolean {
-    const own = this.#view;
-    if (own.getUint32(record + 4, true) !== length) return false;
-    let b = 0;
-    for (; b + 4 <= length; b += 4)
-      if (own.getUint32(record + 8 + b, true) !== source.getUint32(from + b, true)) return false;
-    for (; b < length; b++)
-      if (own.getUint8(record + 8 + b) !== source.getUint8(from + b)) return false;
-    return true;
-  }
-  #insert(source: DataView, from: number, to: number, bitmap: boolean): boolean {
-    if (bitmap) {
-      const membership = this.#bitmap.insert(source, from, to);
-      if (membership !== null) return membership;
-    }
+  #insertHashed(bytes: Uint8Array, source: DataView, from: number, to: number): boolean {
     const hash = xxHash32View(source, 0, from, to),
       length = to - from,
       tag = hash >>> 24 || 1;
     let slots = this.#slots,
       tags = this.#tags,
       mask = this.#mask,
+      arena = this.#arena,
+      arena32 = this.#arena32,
       at = hash & mask;
     for (;;) {
       const before = tags[at] ?? 0;
       if (before === 0) break;
       if (before === tag) {
         const record = (slots[at] ?? 0) - 1;
-        if (
-          this.#view.getUint32(record, true) === hash &&
-          this.#equal(record, source, from, length)
-        )
-          return false;
+        const w = record >>> 2;
+        if (arena32[w] === hash && arena32[w + 1] === length) {
+          let b = 0;
+          if (LITTLE_ENDIAN) {
+            const pWord = w + 2;
+            for (; b + 4 <= length; b += 4)
+              if (arena32[pWord + (b >>> 2)] !== source.getUint32(from + b, true)) break;
+          }
+          if (!LITTLE_ENDIAN || b + 4 > length) {
+            const payload = record + 8;
+            while (b < length && arena[payload + b] === bytes[from + b]) b++;
+            if (b === length) return false;
+          }
+        }
       }
       at = (at + 1) & mask;
     }
@@ -173,26 +230,31 @@ export class ScalarByteDistinct {
       while (tags[at] !== 0) at = (at + 1) & mask;
     }
     const record = this.#used,
-      end = record + 8 + length;
-    this.#reserve(end);
-    const own = this.#view;
-    own.setUint32(record, hash, true);
-    own.setUint32(record + 4, length, true);
+      end = (record + 8 + length + 3) & ~3;
+    if (end > arena.length) {
+      this.#reserve(end);
+      arena = this.#arena;
+      arena32 = this.#arena32;
+    }
+    const w = record >>> 2;
+    arena32[w] = hash;
+    arena32[w + 1] = length;
+    const payload = record + 8;
     if (length > 64) {
       this.#memory.take(OBJECT_OVERHEAD_BYTES);
       try {
-        this.#arena.set(
-          new Uint8Array(source.buffer, source.byteOffset + from, length),
-          record + 8,
-        );
+        arena.set(bytes.subarray(from, to), payload);
       } finally {
         this.#memory.give(OBJECT_OVERHEAD_BYTES);
       }
     } else {
       let b = 0;
-      for (; b + 4 <= length; b += 4)
-        own.setUint32(record + 8 + b, source.getUint32(from + b, true), true);
-      for (; b < length; b++) own.setUint8(record + 8 + b, source.getUint8(from + b));
+      if (LITTLE_ENDIAN) {
+        const pWord = w + 2;
+        for (; b + 4 <= length; b += 4)
+          arena32[pWord + (b >>> 2)] = source.getUint32(from + b, true);
+      }
+      for (; b < length; b++) arena[payload + b] = bytes[from + b] ?? 0;
     }
     this.#used = end;
     slots[at] = record + 1;
@@ -201,21 +263,138 @@ export class ScalarByteDistinct {
     return true;
   }
 
+  #copyLong(bytes: Uint8Array, from: number, to: number, payload: number): void {
+    this.#memory.take(OBJECT_OVERHEAD_BYTES);
+    try {
+      this.#arena.set(bytes.subarray(from, to), payload);
+    } finally {
+      this.#memory.give(OBJECT_OVERHEAD_BYTES);
+    }
+  }
+
+  /** Hoisted flat-varlen open-addressed insertion for rows `startK .. count` (no try/finally in hot loop). */
+  #filterFlatHashed(
+    bytes: Uint8Array,
+    source: DataView,
+    offsets: Int32Array,
+    validity: Uint32Array | null,
+    rows: Uint16Array | null,
+    startK: number,
+    count: number,
+    out: Selection,
+  ): void {
+    let slots = this.#slots,
+      tags = this.#tags,
+      mask = this.#mask,
+      arena = this.#arena,
+      arena32 = this.#arena32,
+      used = this.#used,
+      ownCount = this.#count;
+    const outRows = out.rows;
+    let outCount = out.count;
+    for (let k = startK; k < count; k++) {
+      const row = rows === null ? k : (rows[k] ?? 0);
+      if (validity !== null && (((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) continue;
+      const from = offsets[row] ?? 0,
+        to = offsets[row + 1] ?? 0,
+        length = to - from;
+      const hash = hashBytes(bytes, source, from, to);
+      const tag = hash >>> 24 || 1;
+      let at = hash & mask;
+      let duplicate = false;
+      for (;;) {
+        const before = tags[at] ?? 0;
+        if (before === 0) break;
+        if (before === tag) {
+          const record = (slots[at] ?? 0) - 1;
+          const w = record >>> 2;
+          if (arena32[w] === hash && arena32[w + 1] === length) {
+            let b = 0;
+            if (LITTLE_ENDIAN) {
+              const pWord = w + 2;
+              for (; b + 4 <= length; b += 4)
+                if (arena32[pWord + (b >>> 2)] !== source.getUint32(from + b, true)) break;
+            }
+            if (!LITTLE_ENDIAN || b + 4 > length) {
+              const payload = record + 8;
+              while (b < length && arena[payload + b] === bytes[from + b]) b++;
+              if (b === length) {
+                duplicate = true;
+                break;
+              }
+            }
+          }
+        }
+        at = (at + 1) & mask;
+      }
+      if (duplicate) continue;
+      if (2 * (ownCount + 1) > mask + 1) {
+        this.#used = used;
+        this.#count = ownCount;
+        out.count = outCount;
+        this.#grow();
+        slots = this.#slots;
+        tags = this.#tags;
+        mask = this.#mask;
+        at = hash & mask;
+        while (tags[at] !== 0) at = (at + 1) & mask;
+      }
+      const record = used,
+        end = (record + 8 + length + 3) & ~3;
+      if (end > arena.length) {
+        this.#used = used;
+        this.#count = ownCount;
+        out.count = outCount;
+        this.#reserve(end);
+        arena = this.#arena;
+        arena32 = this.#arena32;
+      }
+      const w = record >>> 2;
+      arena32[w] = hash;
+      arena32[w + 1] = length;
+      const payload = record + 8;
+      if (length > 64) {
+        this.#used = used;
+        this.#count = ownCount;
+        out.count = outCount;
+        this.#copyLong(bytes, from, to, payload);
+      } else {
+        let b = 0;
+        if (LITTLE_ENDIAN) {
+          const pWord = w + 2;
+          for (; b + 4 <= length; b += 4)
+            arena32[pWord + (b >>> 2)] = source.getUint32(from + b, true);
+        }
+        for (; b < length; b++) arena[payload + b] = bytes[from + b] ?? 0;
+      }
+      used = end;
+      slots[at] = record + 1;
+      tags[at] = tag;
+      ownCount++;
+      outRows[outCount++] = row;
+    }
+    this.#used = used;
+    this.#count = ownCount;
+    out.count = outCount;
+  }
+
   *members(): Generator<{ group: number; id: number } | undefined, void, void> {
     let count = 0;
-    for (let at = 0; at < this.#used; at += 8 + this.#view.getUint32(at + 4, true)) {
+    for (let at = 0; at < this.#used;) {
+      const len = this.#arena32[(at >>> 2) + 1] ?? 0;
       yield { group: 0, id: at };
       if ((++count & 511) === 0) yield;
+      at = (at + 8 + len + 3) & ~3;
     }
     yield* this.#bitmap.members();
   }
   memberBytes(id: number): number {
     if (id < 0) return this.#bitmap.memberBytes(id);
-    return 8 + this.#view.getUint32(id + 4, true);
+    return 8 + (this.#arena32[(id >>> 2) + 1] ?? 0);
   }
   memberValue(id: number, type: PhysicalType): FlatVector {
     if (id < 0) return this.#bitmap.memberValue(id, type);
-    const length = this.#view.getUint32(id + 4, true);
+    const length = this.#arena32[(id >>> 2) + 1] ?? 0;
     if (type.kind === "uuid")
       return {
         form: "flat",
@@ -284,17 +463,47 @@ export class ScalarByteDistinct {
     }
     this.#memory.take(OBJECT_OVERHEAD_BYTES);
     try {
-      const source = new DataView(data.bytes.buffer, data.bytes.byteOffset, data.bytes.byteLength),
-        bitmap = this.#bitmap.active;
+      const bytes = data.bytes;
+      const source = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
       if (constant) {
         const from = data.layout === "varlen" ? (data.offsets[0] ?? 0) : 0;
         const end = data.layout === "varlen" ? (data.offsets[1] ?? 0) : 16;
-        if (this.#insert(source, from, end, bitmap)) {
+        const membership = this.#bitmap.active ? this.#bitmap.insertBytes(bytes, from, end) : null;
+        if (membership ?? this.#insertHashed(bytes, source, from, end)) {
           out.rows[0] = active[0] ?? 0;
           out.count = 1;
         }
         return out;
       }
+      if (vector.form === "flat" && data.layout === "varlen") {
+        let startK = 0;
+        if (this.#bitmap.active) {
+          startK = this.#bitmap.filterFlatVarlen(
+            bytes,
+            data.offsets,
+            validity,
+            rows === null ? null : rows.rows,
+            count,
+            out,
+            (row, from, to) => {
+              if (this.#insertHashed(bytes, source, from, to)) out.rows[out.count++] = row;
+            },
+          );
+          if (startK >= count) return out;
+        }
+        this.#filterFlatHashed(
+          bytes,
+          source,
+          data.offsets,
+          validity,
+          rows === null ? null : rows.rows,
+          startK,
+          count,
+          out,
+        );
+        return out;
+      }
+      const bitmap = this.#bitmap.active;
       for (let k = 0; k < count; k++) {
         const row = active[k] ?? 0;
         if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
@@ -302,7 +511,8 @@ export class ScalarByteDistinct {
         if (vector.form === "dictionary" && this.#translation[slot] === 1) continue;
         const from = data.layout === "varlen" ? (data.offsets[slot] ?? 0) : slot * 16;
         const end = data.layout === "varlen" ? (data.offsets[slot + 1] ?? 0) : from + 16;
-        if (this.#insert(source, from, end, bitmap)) out.rows[out.count++] = row;
+        const membership = bitmap ? this.#bitmap.insertBytes(bytes, from, end) : null;
+        if (membership ?? this.#insertHashed(bytes, source, from, end)) out.rows[out.count++] = row;
         if (vector.form === "dictionary") this.#translation[slot] = 1;
       }
       return out;
@@ -315,7 +525,7 @@ export class ScalarByteDistinct {
     this.#slots = EMPTY_SLOTS;
     this.#tags = EMPTY_BYTES;
     this.#arena = EMPTY_BYTES;
-    this.#view = EMPTY_VIEW;
+    this.#arena32 = EMPTY_SLOTS;
     this.#translation = EMPTY_BYTES;
     this.#bitmap.close();
     this.#memory.close();

@@ -153,9 +153,13 @@ function buffersOf(
     case "varlen": {
       const base = data.offsets[0] ?? 0;
       const end = data.offsets[rows] ?? 0;
-      const offsets = new Int32Array(rows + 1);
-      for (let i = 0; i <= rows; i++) offsets[i] = (data.offsets[i] ?? 0) - base;
-      buffers.push(view(offsets, (rows + 1) * 4), data.bytes.subarray(base, end));
+      if (base === 0) {
+        buffers.push(view(data.offsets, (rows + 1) * 4), data.bytes.subarray(0, end));
+      } else {
+        const offsets = new Int32Array(rows + 1);
+        for (let i = 0; i <= rows; i++) offsets[i] = (data.offsets[i] ?? 0) - base;
+        buffers.push(view(offsets, (rows + 1) * 4), data.bytes.subarray(base, end));
+      }
       break;
     }
     case "decimal": {
@@ -245,7 +249,6 @@ export class PageWriter {
     }
     const view = this.#view;
     const bytes = this.#bytes;
-    bytes.fill(0, 0, total);
     view.setUint32(0, SPILL_PAGE_MAGIC, true);
     view.setUint32(4, header.queryId >>> 0, true);
     view.setUint32(8, header.run >>> 0, true);
@@ -264,12 +267,17 @@ export class PageWriter {
       view.setUint8(at + 2, tierOf(column.data));
       view.setUint8(at + 3, part.flags);
       view.setUint32(at + 4, part.scale, true);
+      view.setUint32(at + 8, 0, true);
+      view.setUint32(at + 12, 0, true);
       at += COLUMN_BYTES;
       for (const buffer of part.buffers) {
         view.setUint32(at, buffer.length, true);
+        view.setUint32(at + 4, 0, true);
         at += 8;
         bytes.set(buffer, at);
-        at += pad8(buffer.length);
+        const padded = pad8(buffer.length);
+        for (let p = buffer.length; p < padded; p++) bytes[at + p] = 0;
+        at += padded;
       }
     }
     return bytes.subarray(0, total);

@@ -1,10 +1,11 @@
-/** Numeric sort words and a single gather of each payload column. No key byte strings. */
+/** Numeric/text sort words, prefix extraction, and single gather of each payload column. */
 import { layoutOf, type PhysicalType } from "../types.js";
 import { allocateData, dataBytes, type FlatVector, type VectorData } from "../vector/vector.js";
 import { ColumnStore, TIER_INT64, wordsOf } from "./column-store.js";
-import type { SortColumn } from "./sort-keys.js";
+import { compareRanges, mergeSortJob, type SortColumn } from "./sort-keys.js";
+import type { SortDictionary } from "./sort-dictionary.js";
 import { frameTransferList } from "./frame-buffers.js";
-import type { Slice, SlicedJob } from "./slices.js";
+import { SLICE_ROWS, type Slice, type SlicedJob } from "./slices.js";
 
 type Varlen = Extract<VectorData, { layout: "varlen" }>;
 export interface GatherColumn {
@@ -298,21 +299,26 @@ export function gatherColumn(
       }
       break;
     case "varlen": {
+      const outBytes = data.bytes;
+      const outOffsets = data.offsets;
+      const variable = source.variable;
       let at = 0;
       for (let i = 0; i < n; i++) {
         const id = ids[from + i] ?? 0,
-          input = source.variable[id >>> shift],
+          input = variable[id >>> shift],
           slot = id & mask;
         if (!input) throw new TypeError("Missing varlen gather");
         const start = input.offsets[slot] ?? 0,
-          end = input.offsets[slot + 1] ?? 0;
-        if (end - start <= 4096)
-          for (let b = start; b < end; b++) data.bytes[at++] = input.bytes[b] ?? 0;
-        else {
-          data.bytes.set(input.bytes.subarray(start, end), at);
-          at += end - start;
+          end = input.offsets[slot + 1] ?? 0,
+          srcBytes = input.bytes,
+          len = end - start;
+        if (len <= 64) {
+          for (let b = start; b < end; b++) outBytes[at++] = srcBytes[b] ?? 0;
+        } else {
+          outBytes.set(srcBytes.subarray(start, end), at);
+          at += len;
         }
-        data.offsets[i + 1] = at;
+        outOffsets[i + 1] = at;
       }
       break;
     }
@@ -357,4 +363,476 @@ export function moveGatherColumn(
     return null;
   }
   return chunk;
+}
+
+/** Rank a SortDictionary's unique byte entries once in O(D log D) into dense uint32 ranks. */
+export function* rankDictionary(
+  dictionary: SortDictionary,
+  direction: "asc" | "desc",
+  order: Int32Array,
+  temp: Int32Array,
+  ranks: Uint32Array,
+  slice: Slice,
+): SlicedJob<void> {
+  const vec = dictionary.vector();
+  const data = vec.data;
+  if (data.layout !== "varlen") throw new TypeError("Expected varlen sort dictionary");
+  const d = vec.length;
+  for (let i = 0; i < d; i++) order[i] = i;
+  const bytes = data.bytes;
+  const offsets = data.offsets;
+  yield* mergeSortJob(
+    order,
+    temp,
+    (a, b) =>
+      compareRanges(
+        bytes,
+        offsets[a] ?? 0,
+        offsets[a + 1] ?? 0,
+        bytes,
+        offsets[b] ?? 0,
+        offsets[b + 1] ?? 0,
+      ),
+    slice,
+  );
+  if (direction === "desc") {
+    for (let r = 0; r < d; r++) ranks[order[r] ?? 0] = d - 1 - r;
+  } else {
+    for (let r = 0; r < d; r++) ranks[order[r] ?? 0] = r;
+  }
+}
+
+/** Encodes a dictionary-ranked text key column into optional null header + 1 uint32 rank word. */
+export function* encodeDictionaryKey(
+  store: ColumnStore,
+  key: SortColumn,
+  ranks: Uint32Array,
+  header: Uint32Array | null,
+  low: Uint32Array,
+  slice: Slice,
+): SlicedJob<void> {
+  const nullHeader = key.nulls === "first" ? 0 : 2;
+  for (let k = 0; k < store.chunkCount; k++) {
+    const chunk = store.chunk(key.column, k);
+    if (chunk.data.layout !== "i32") throw new TypeError("Expected dictionary code chunk");
+    const codes = chunk.data.values;
+    const bits = chunk.validity;
+    const base = k * store.chunkRows;
+    const len = chunk.length;
+    if (bits === null) {
+      if (header !== null) header.fill(1, base, base + len);
+      for (let i = 0; i < len; i++) low[base + i] = ranks[codes[i] ?? 0] ?? 0;
+    } else {
+      for (let i = 0; i < len; i++) {
+        if ((((bits[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0) {
+          if (header !== null) header[base + i] = nullHeader;
+          low[base + i] = 0;
+        } else {
+          if (header !== null) header[base + i] = 1;
+          low[base + i] = ranks[codes[i] ?? 0] ?? 0;
+        }
+      }
+    }
+    if (slice.due()) yield;
+  }
+}
+
+function lcpChunk(
+  refBytes: Uint8Array,
+  refStart: number,
+  lcp: number,
+  data: Varlen,
+  validity: Uint32Array | null,
+  len: number,
+): number {
+  const bytes = data.bytes;
+  const offsets = data.offsets;
+  if (validity === null) {
+    for (let i = 0; i < len && lcp > 0; i++) {
+      const s = offsets[i] ?? 0;
+      const slen = (offsets[i + 1] ?? 0) - s;
+      if (slen < lcp) lcp = slen;
+      let p = 0;
+      while (p < lcp && bytes[s + p] === refBytes[refStart + p]) p++;
+      lcp = p;
+    }
+  } else {
+    for (let i = 0; i < len && lcp > 0; i++) {
+      if ((((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0) continue;
+      const s = offsets[i] ?? 0;
+      const slen = (offsets[i + 1] ?? 0) - s;
+      if (slen < lcp) lcp = slen;
+      let p = 0;
+      while (p < lcp && bytes[s + p] === refBytes[refStart + p]) p++;
+      lcp = p;
+    }
+  }
+  return lcp;
+}
+
+/** Exact longest common byte prefix across all non-null rows of a varlen column (O(1) fast-out). */
+export function* computeCommonPrefix(source: GatherColumn, slice: Slice): SlicedJob<number> {
+  const chunks = source.chunks;
+  const variable = source.variable;
+  let refBytes: Uint8Array | null = null;
+  let refStart = 0;
+  let lcp = 0;
+  for (let k = 0; k < chunks.length; k++) {
+    const chunk = chunks[k];
+    const data = variable[k];
+    if (!chunk || !data) continue;
+    const validity = chunk.validity;
+    if (refBytes === null) {
+      let first = -1;
+      if (validity === null) {
+        if (chunk.length > 0) first = 0;
+      } else {
+        for (let i = 0; i < chunk.length; i++) {
+          if ((((validity[i >>> 5] ?? 0) >>> (i & 31)) & 1) !== 0) {
+            first = i;
+            break;
+          }
+        }
+      }
+      if (first < 0) continue;
+      refBytes = data.bytes;
+      refStart = data.offsets[first] ?? 0;
+      lcp = (data.offsets[first + 1] ?? 0) - refStart;
+      if (lcp === 0) return 0;
+      // Fast O(1) check against the last row of the last chunk when non-nullable.
+      if (!source.nullable && chunks.length > 0) {
+        const lastK = chunks.length - 1;
+        const lastData = variable[lastK];
+        const lastLen = chunks[lastK]?.length ?? 0;
+        if (lastData && lastLen > 0) {
+          const ls = lastData.offsets[lastLen - 1] ?? 0;
+          const le = lastData.offsets[lastLen] ?? 0;
+          if (le === ls || lastData.bytes[ls] !== refBytes[refStart]) return 0;
+        }
+      }
+    }
+    lcp = lcpChunk(refBytes, refStart, lcp, data, validity, chunk.length);
+    if (lcp === 0) return 0;
+    if (slice.due()) yield;
+  }
+  return lcp;
+}
+
+/** Partitions rows `0 .. n` into NULL and non-NULL row ids for a nullable key column. */
+export function* partitionNulls(
+  source: GatherColumn,
+  n: number,
+  nullsFirst: boolean,
+  ids: Int32Array,
+  nonNullIds: Int32Array,
+  slice: Slice,
+): SlicedJob<{ nullStart: number; nullCount: number; nonNullStart: number; nonNullCount: number }> {
+  const chunks = source.chunks;
+  let nullCount = 0;
+  let nonNullCount = 0;
+  let base = 0;
+  // First pass counts nulls so we can place nulls directly in their final slice of `ids`.
+  for (const chunk of chunks) {
+    if (!chunk) continue;
+    const bits = chunk.validity;
+    const len = chunk.length;
+    if (bits === null) {
+      nonNullCount += len;
+    } else {
+      for (let i = 0; i < len; i++) {
+        if ((((bits[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0) nullCount++;
+        else nonNullCount++;
+      }
+    }
+    base += len;
+    if (slice.due()) yield;
+  }
+  const nullStart = nullsFirst ? 0 : nonNullCount;
+  const nonNullStart = nullsFirst ? nullCount : 0;
+  let ni = nullStart;
+  let vi = 0;
+  base = 0;
+  for (const chunk of chunks) {
+    if (!chunk) continue;
+    const bits = chunk.validity;
+    const len = chunk.length;
+    if (bits === null) {
+      for (let i = 0; i < len; i++) nonNullIds[vi++] = base + i;
+    } else {
+      for (let i = 0; i < len; i++) {
+        if ((((bits[i >>> 5] ?? 0) >>> (i & 31)) & 1) === 0) ids[ni++] = base + i;
+        else nonNullIds[vi++] = base + i;
+      }
+    }
+    base += len;
+    if (slice.due()) yield;
+  }
+  if (base !== n) throw new RangeError("Columnar null partition row mismatch");
+  return { nullStart, nullCount, nonNullStart, nonNullCount };
+}
+
+function fillTextTuplesChunk(
+  data: Varlen,
+  baseRow: number,
+  len: number,
+  lcp: number,
+  flip: number,
+  tuples: Uint32Array,
+): void {
+  const bytes = data.bytes;
+  const offsets = data.offsets;
+  for (let i = 0; i < len; i++) {
+    const row = baseRow + i;
+    const start = (offsets[i] ?? 0) + lcp;
+    const end = offsets[i + 1] ?? 0;
+    const rem = end - start;
+    let w0: number, w1: number, w2: number;
+    if (rem >= 12) {
+      w0 =
+        (((bytes[start] ?? 0) << 24) |
+          ((bytes[start + 1] ?? 0) << 16) |
+          ((bytes[start + 2] ?? 0) << 8) |
+          (bytes[start + 3] ?? 0)) ^
+        flip;
+      w1 =
+        (((bytes[start + 4] ?? 0) << 24) |
+          ((bytes[start + 5] ?? 0) << 16) |
+          ((bytes[start + 6] ?? 0) << 8) |
+          (bytes[start + 7] ?? 0)) ^
+        flip;
+      w2 =
+        (((bytes[start + 8] ?? 0) << 24) |
+          ((bytes[start + 9] ?? 0) << 16) |
+          ((bytes[start + 10] ?? 0) << 8) |
+          (bytes[start + 11] ?? 0)) ^
+        flip;
+    } else {
+      const b = (off: number) => (off < rem ? (bytes[start + off] ?? 0) : 0);
+      w0 = ((b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3)) ^ flip;
+      w1 = ((b(4) << 24) | (b(5) << 16) | (b(6) << 8) | b(7)) ^ flip;
+      w2 = ((b(8) << 24) | (b(9) << 16) | (b(10) << 8) | b(11)) ^ flip;
+    }
+    const at = row * 4;
+    tuples[at] = w0 >>> 0;
+    tuples[at + 1] = w1 >>> 0;
+    tuples[at + 2] = w2 >>> 0;
+    tuples[at + 3] = row;
+  }
+}
+
+function fillTextTuplesIndexed(
+  variable: ReadonlyArray<Varlen | undefined>,
+  rowIds: Int32Array,
+  from: number,
+  to: number,
+  lcp: number,
+  flip: number,
+  shift: number,
+  mask: number,
+  tuples: Uint32Array,
+): void {
+  for (let i = from; i < to; i++) {
+    const row = rowIds[i] ?? 0;
+    const data = variable[row >>> shift];
+    if (data === undefined) continue;
+    const slot = row & mask;
+    const bytes = data.bytes;
+    const start = (data.offsets[slot] ?? 0) + lcp;
+    const end = data.offsets[slot + 1] ?? 0;
+    const rem = end - start;
+    let w0: number, w1: number, w2: number;
+    if (rem >= 12) {
+      w0 =
+        (((bytes[start] ?? 0) << 24) |
+          ((bytes[start + 1] ?? 0) << 16) |
+          ((bytes[start + 2] ?? 0) << 8) |
+          (bytes[start + 3] ?? 0)) ^
+        flip;
+      w1 =
+        (((bytes[start + 4] ?? 0) << 24) |
+          ((bytes[start + 5] ?? 0) << 16) |
+          ((bytes[start + 6] ?? 0) << 8) |
+          (bytes[start + 7] ?? 0)) ^
+        flip;
+      w2 =
+        (((bytes[start + 8] ?? 0) << 24) |
+          ((bytes[start + 9] ?? 0) << 16) |
+          ((bytes[start + 10] ?? 0) << 8) |
+          (bytes[start + 11] ?? 0)) ^
+        flip;
+    } else {
+      const b = (off: number) => (off < rem ? (bytes[start + off] ?? 0) : 0);
+      w0 = ((b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3)) ^ flip;
+      w1 = ((b(4) << 24) | (b(5) << 16) | (b(6) << 8) | b(7)) ^ flip;
+      w2 = ((b(8) << 24) | (b(9) << 16) | (b(10) << 8) | b(11)) ^ flip;
+    }
+    const at = i * 4;
+    tuples[at] = w0 >>> 0;
+    tuples[at + 1] = w1 >>> 0;
+    tuples[at + 2] = w2 >>> 0;
+    tuples[at + 3] = row;
+  }
+}
+
+/** Extracts 4-word tuples `[w0, w1, w2, rowId]` (12 big-endian bytes starting at `lcp`). */
+export function* extractTextTuples(
+  source: GatherColumn,
+  rowIds: Int32Array | null,
+  m: number,
+  lcp: number,
+  desc: boolean,
+  shift: number,
+  mask: number,
+  tuples: Uint32Array,
+  slice: Slice,
+): SlicedJob<void> {
+  const flip = desc ? 0xffff_ffff : 0;
+  if (rowIds === null) {
+    let base = 0;
+    for (let k = 0; k < source.chunks.length; k++) {
+      const chunk = source.chunks[k];
+      const data = source.variable[k];
+      if (!chunk || !data) continue;
+      fillTextTuplesChunk(data, base, chunk.length, lcp, flip, tuples);
+      base += chunk.length;
+      if (slice.due()) yield;
+    }
+  } else {
+    for (let at = 0; at < m; at += SLICE_ROWS) {
+      fillTextTuplesIndexed(
+        source.variable,
+        rowIds,
+        at,
+        Math.min(m, at + SLICE_ROWS),
+        lcp,
+        flip,
+        shift,
+        mask,
+        tuples,
+      );
+      if (slice.due()) yield;
+    }
+  }
+}
+
+/** Direct multi-key row comparator over cached GatherColumn arrays (no per-call allocations). */
+export function compareColumnarRow(
+  columns: readonly GatherColumn[],
+  dictionaries: ReadonlyArray<SortDictionary | null>,
+  keys: readonly SortColumn[],
+  startKey: number,
+  key0Lcp: number,
+  a: number,
+  b: number,
+  shift: number,
+  mask: number,
+): number {
+  const ca = a >>> shift,
+    sa = a & mask;
+  const cb = b >>> shift,
+    sb = b & mask;
+  for (let k = startKey; k < keys.length; k++) {
+    const key = keys[k];
+    if (key === undefined) continue;
+    const col = columns[key.column];
+    if (col === undefined) continue;
+    if (col.nullable) {
+      const ba = col.chunks[ca]?.validity;
+      const bb = col.chunks[cb]?.validity;
+      const na = ba != null && (((ba[sa >>> 5] ?? 0) >>> (sa & 31)) & 1) === 0;
+      const nb = bb != null && (((bb[sb >>> 5] ?? 0) >>> (sb & 31)) & 1) === 0;
+      if (na || nb) {
+        if (na && nb) continue;
+        return na === (key.nulls === "first") ? -1 : 1;
+      }
+    }
+    let order = 0;
+    const dict = dictionaries[key.column];
+    if (dict !== null && dict !== undefined) {
+      const codeA = col.integers[ca]?.[sa] ?? 0;
+      const codeB = col.integers[cb]?.[sb] ?? 0;
+      if (codeA !== codeB) {
+        const ddata = dict.vector().data as Varlen;
+        order = compareRanges(
+          ddata.bytes,
+          ddata.offsets[codeA] ?? 0,
+          ddata.offsets[codeA + 1] ?? 0,
+          ddata.bytes,
+          ddata.offsets[codeB] ?? 0,
+          ddata.offsets[codeB + 1] ?? 0,
+        );
+      }
+    } else {
+      const layout = layoutOf(col.type);
+      switch (layout) {
+        case "varlen": {
+          const da = col.variable[ca];
+          const db = col.variable[cb];
+          if (da === undefined || db === undefined) break;
+          let aStart = da.offsets[sa] ?? 0;
+          const aEnd = da.offsets[sa + 1] ?? 0;
+          let bStart = db.offsets[sb] ?? 0;
+          const bEnd = db.offsets[sb + 1] ?? 0;
+          if (k === 0 && key0Lcp >= 0) {
+            const skip =
+              aEnd - aStart > key0Lcp + 12 && bEnd - bStart > key0Lcp + 12 ? key0Lcp + 12 : key0Lcp;
+            aStart += skip;
+            bStart += skip;
+          }
+          order = compareRanges(da.bytes, aStart, aEnd, db.bytes, bStart, bEnd);
+          break;
+        }
+        case "int64": {
+          if (col.wideInt64) {
+            const wa = col.wide[ca];
+            const wb = col.wide[cb];
+            if (wa === undefined || wb === undefined) break;
+            const ha = wa[sa * 2 + 1] ?? 0,
+              hb = wb[sb * 2 + 1] ?? 0;
+            if (ha !== hb) order = ha < hb ? -1 : 1;
+            else {
+              const la = (wa[sa * 2] ?? 0) >>> 0,
+                lb = (wb[sb * 2] ?? 0) >>> 0;
+              if (la !== lb) order = la < lb ? -1 : 1;
+            }
+          } else {
+            const x = col.floats[ca]?.[sa] ?? 0,
+              y = col.floats[cb]?.[sb] ?? 0;
+            if (x !== y) order = x < y ? -1 : 1;
+          }
+          break;
+        }
+        case "f64": {
+          const x = col.floats[ca]?.[sa] ?? 0,
+            y = col.floats[cb]?.[sb] ?? 0;
+          if (x !== x) order = y !== y ? 0 : 1;
+          else if (y !== y) order = -1;
+          else if (x !== y) order = x < y ? -1 : 1;
+          break;
+        }
+        case "f32": {
+          const x = col.singles[ca]?.[sa] ?? 0,
+            y = col.singles[cb]?.[sb] ?? 0;
+          if (x !== x) order = y !== y ? 0 : 1;
+          else if (y !== y) order = -1;
+          else if (x !== y) order = x < y ? -1 : 1;
+          break;
+        }
+        case "i32": {
+          const x = col.integers[ca]?.[sa] ?? 0,
+            y = col.integers[cb]?.[sb] ?? 0;
+          if (x !== y) order = x < y ? -1 : 1;
+          break;
+        }
+        case "bool": {
+          const x = col.booleans[ca]?.[sa] ?? 0,
+            y = col.booleans[cb]?.[sb] ?? 0;
+          if (x !== y) order = x < y ? -1 : 1;
+          break;
+        }
+      }
+    }
+    if (order !== 0) return key.direction === "desc" ? -order : order;
+  }
+  return 0;
 }

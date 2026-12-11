@@ -255,3 +255,154 @@ it.each(seedsFor("next-distinct-bitmap-refusal", [0xe243, 0xe244]))(
     reach.assertReached();
   },
 );
+
+it("grouped decimal-suffix bitmap stays exact across mixed batches, forms, late groups and checkpoints", () => {
+  const reach = createReach("grouped decimal suffix", [
+    "pure-suffix",
+    "mixed-batch",
+    "late-group",
+    "mixed-forms",
+    "checkpoint-roundtrip",
+    "growth-bound",
+    "released",
+  ]);
+  reach.beginHistory();
+  let held = 0,
+    ceiling = Infinity;
+  const charge = {
+    allocate(n: number) {
+      if (held + n > ceiling) throw new RangeError("Exceeded growthBytes bound");
+      held += n;
+      return true;
+    },
+    free(n: number) {
+      held -= n;
+    },
+  };
+  const controlCharge = budget();
+  const fast = new DistinctSet(TEXT, charge, 2048, true);
+  const control = new DistinctSet(TEXT, controlCharge, 2048, false);
+  const restoredCharge = budget();
+  const restored = new DistinctSet(TEXT, restoredCharge, 2048, true);
+  const outFast = { rows: new Uint16Array(2048), count: 0 };
+  const outCtrl = { rows: new Uint16Array(2048), count: 0 };
+  try {
+    // 1. Pure suffix batch across 10 groups (< 64)
+    const pureValues = Array.from({ length: 500 }, (_, i) =>
+      i % 23 === 0 ? null : `acct-${String((i * 137) % 5000)}`,
+    );
+    const pureVec = texts(pureValues);
+    const pureGids = Int32Array.from({ length: 500 }, (_, i) => i % 10);
+    ceiling = held + fast.growthBytes(pureVec, 500);
+    fast.filter(pureVec, pureGids, 500, null, false, outFast);
+    control.filter(pureVec, pureGids, 500, null, false, outCtrl);
+    expect([...outFast.rows.subarray(0, outFast.count)]).toEqual([
+      ...outCtrl.rows.subarray(0, outCtrl.count),
+    ]);
+    expect(fast.suffixCount).toBeGreaterThan(0);
+    expect(fast.valueCount).toBe(0);
+    reach.reach("pure-suffix");
+    reach.reach("growth-bound");
+
+    // 2. Mixed batch: valid suffix, leading zeros, overflow >= 2^20, other prefix, empty, NULL, and late group >= 64
+    const mixedValues = [
+      "acct-0",
+      "acct-00",
+      "acct-01",
+      "acct-1048575",
+      "acct-1048576",
+      "other-1",
+      "",
+      null,
+      "acct-42",
+      "acct-42",
+      "acct-0",
+    ];
+    const mixedVec = texts(mixedValues);
+    const mixedGids = Int32Array.from([0, 0, 1, 2, 2, 3, 4, 5, 64, 65, 0]);
+    ceiling = held + fast.growthBytes(mixedVec, mixedValues.length);
+    fast.filter(mixedVec, mixedGids, mixedValues.length, null, false, outFast);
+    control.filter(mixedVec, mixedGids, mixedValues.length, null, false, outCtrl);
+    expect([...outFast.rows.subarray(0, outFast.count)]).toEqual([
+      ...outCtrl.rows.subarray(0, outCtrl.count),
+    ]);
+    reach.reach("mixed-batch");
+    reach.reach("late-group");
+
+    // 3. Dictionary & constant forms with already-seen and new suffix values (must never double-count)
+    const dictEntries = ["acct-0", "acct-42", "acct-9999", "acct-00", "other-1"];
+    const dictCodes = [0, 1, 2, 3, 4, null, 2];
+    const dictVec = dictionary(texts(dictEntries), dictCodes);
+    const dictGids = Int32Array.from([0, 64, 7, 0, 3, 2, 7]);
+    ceiling = held + fast.growthBytes(dictVec, dictCodes.length);
+    fast.filter(dictVec, dictGids, dictCodes.length, null, false, outFast);
+    control.filter(dictVec, dictGids, dictCodes.length, null, false, outCtrl);
+    expect([...outFast.rows.subarray(0, outFast.count)]).toEqual([
+      ...outCtrl.rows.subarray(0, outCtrl.count),
+    ]);
+
+    const constVec: Vector = {
+      form: "constant",
+      type: TEXT,
+      length: 4,
+      value: texts(["acct-9999"]),
+    };
+    const constGids = Int32Array.from([7, 8, 8, 66]);
+    ceiling = held + fast.growthBytes(constVec, 4);
+    fast.filter(constVec, constGids, 4, null, false, outFast);
+    control.filter(constVec, constGids, 4, null, false, outCtrl);
+    expect([...outFast.rows.subarray(0, outFast.count)]).toEqual([
+      ...outCtrl.rows.subarray(0, outCtrl.count),
+    ]);
+    reach.reach("mixed-forms");
+
+    // 4. Checkpoint roundtrip: members() + memberBytes() + memberValue() restore exact logical membership
+    restored.restoreMode(fast.checkpointMode);
+    for (let id = 0; id < fast.valueCount; id++) {
+      const val = fast.memberValue(id);
+      expect(fast.memberBytes(id)).toBeGreaterThan(0);
+      restored.restoreValue(val, 0);
+    }
+    const savedPairs = new Set<string>();
+    const decoder = new TextDecoder();
+    const g1 = new Int32Array(1);
+    for (const member of fast.members(false)) {
+      if (member === undefined) continue;
+      expect(fast.memberBytes(member.id)).toBeGreaterThan(0);
+      const val = fast.memberValue(member.id);
+      if (val.data.layout !== "varlen") throw new Error("Expected varlen");
+      const text = decoder.decode(
+        val.data.bytes.subarray(val.data.offsets[0], val.data.offsets[1]),
+      );
+      savedPairs.add(`${String(member.group)}|${text}`);
+      g1[0] = member.group;
+      restored.filter(val, g1, 1, null, false, outFast);
+    }
+    const controlPairs = new Set<string>();
+    for (const member of control.members(false)) {
+      if (member === undefined) continue;
+      const val = control.memberValue(member.id);
+      if (val.data.layout !== "varlen") throw new Error("Expected varlen");
+      const text = decoder.decode(
+        val.data.bytes.subarray(val.data.offsets[0], val.data.offsets[1]),
+      );
+      controlPairs.add(`${String(member.group)}|${text}`);
+    }
+    expect(savedPairs).toEqual(controlPairs);
+    // Re-probing restored set with already-restored values must return 0 new rows.
+    restored.filter(pureVec, pureGids, 500, null, false, outFast);
+    expect(outFast.count).toBe(0);
+    restored.filter(mixedVec, mixedGids, mixedValues.length, null, false, outFast);
+    expect(outFast.count).toBe(0);
+    reach.reach("checkpoint-roundtrip");
+  } finally {
+    fast.close();
+    control.close();
+    restored.close();
+    expect(held).toBe(0);
+    expect(controlCharge.used).toBe(0);
+    expect(restoredCharge.used).toBe(0);
+    reach.reach("released");
+  }
+  reach.assertReached();
+});

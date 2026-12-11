@@ -825,21 +825,252 @@ export class DirectKeyEncoder {
  */
 export class FirstKeyThreshold {
   static readonly BYTES = 128;
+  static readonly MAX_HEAP_KEEP = 1024;
+  static readonly HEAP_BYTES = FirstKeyThreshold.MAX_HEAP_KEEP * 8;
   ready = false;
   #null = false;
   #integer = false;
+  #safeInt = false;
   #value = 0;
   #hi = 0;
   #lo = 0;
-  constructor(readonly key: SortColumn) {}
+  readonly #heap: Float64Array | null;
+  readonly #heapKeep: number;
+  #heapSize = 0;
+  #nullBestCount = 0;
+  #nanBestCount = 0;
+  #heapDisabled: boolean;
+
+  constructor(
+    readonly key: SortColumn,
+    heapKeep = 0,
+  ) {
+    const keep = heapKeep > 0 && heapKeep <= FirstKeyThreshold.MAX_HEAP_KEEP ? heapKeep : 0;
+    this.#heapKeep = keep;
+    this.#heap = keep > 0 ? new Float64Array(keep) : null;
+    this.#heapDisabled = keep === 0;
+  }
+
+  /**
+   * Updates an exact binary heap of the best `keep` values of key 0 seen across batches, establishing
+   * or tightening the conservative first-key threshold before encoding or copying any batch rows.
+   * Ties always pass `filter()`; unsupported vector forms disable the heap without losing soundness.
+   */
+  observeBatch(vector: Vector, ids: Uint16Array | null, count: number): void {
+    const heap = this.#heap;
+    if (this.#heapDisabled || heap === null || count === 0) return;
+    if (vector.form !== "flat") {
+      this.#heapDisabled = true;
+      return;
+    }
+    const data = vector.data;
+    let values: ArrayLike<number>;
+    let isInt64 = false;
+    let mayHaveNaN = false;
+    if (data.layout === "f64" || data.layout === "f32") {
+      values = data.values;
+      mayHaveNaN = true;
+    } else if (data.layout === "i32" || data.layout === "bool") {
+      values = data.values;
+    } else if (data.layout === "int64" && data.values.repr === "safe") {
+      values = data.values.values;
+      isInt64 = true;
+    } else {
+      this.#heapDisabled = true;
+      return;
+    }
+    const desc = this.key.direction === "desc";
+    const nullsFirst = this.key.nulls === "first";
+    const validity = vector.validity;
+    const keep = this.#heapKeep;
+    let size = this.#heapSize;
+    let nullBest = this.#nullBestCount;
+    let nanBest = this.#nanBestCount;
+    let need = Math.max(0, keep - nullBest - nanBest);
+
+    const popWorst = (): void => {
+      size--;
+      if (size > 0) {
+        const last = heap[size] ?? 0;
+        let i = 0;
+        const half = size >>> 1;
+        if (desc) {
+          while (i < half) {
+            let child = (i << 1) + 1;
+            const right = child + 1;
+            if (right < size && (heap[right] ?? 0) < (heap[child] ?? 0)) child = right;
+            const childVal = heap[child] ?? 0;
+            if (last <= childVal) break;
+            heap[i] = childVal;
+            i = child;
+          }
+        } else {
+          while (i < half) {
+            let child = (i << 1) + 1;
+            const right = child + 1;
+            if (right < size && (heap[right] ?? 0) > (heap[child] ?? 0)) child = right;
+            const childVal = heap[child] ?? 0;
+            if (last >= childVal) break;
+            heap[i] = childVal;
+            i = child;
+          }
+        }
+        heap[i] = last;
+      }
+    };
+
+    const pushVal = (v: number): void => {
+      if (size < need) {
+        let i = size++;
+        if (desc) {
+          while (i > 0) {
+            const p = (i - 1) >>> 1;
+            const pv = heap[p] ?? 0;
+            if (pv <= v) break;
+            heap[i] = pv;
+            i = p;
+          }
+        } else {
+          while (i > 0) {
+            const p = (i - 1) >>> 1;
+            const pv = heap[p] ?? 0;
+            if (pv >= v) break;
+            heap[i] = pv;
+            i = p;
+          }
+        }
+        heap[i] = v;
+        return;
+      }
+      if (need === 0) return;
+      const root = heap[0] ?? 0;
+      if (desc ? v <= root : v >= root) return;
+      let i = 0;
+      const half = size >>> 1;
+      if (desc) {
+        while (i < half) {
+          let child = (i << 1) + 1;
+          const right = child + 1;
+          if (right < size && (heap[right] ?? 0) < (heap[child] ?? 0)) child = right;
+          const childVal = heap[child] ?? 0;
+          if (v <= childVal) break;
+          heap[i] = childVal;
+          i = child;
+        }
+      } else {
+        while (i < half) {
+          let child = (i << 1) + 1;
+          const right = child + 1;
+          if (right < size && (heap[right] ?? 0) > (heap[child] ?? 0)) child = right;
+          const childVal = heap[child] ?? 0;
+          if (v >= childVal) break;
+          heap[i] = childVal;
+          i = child;
+        }
+      }
+      heap[i] = v;
+    };
+
+    if (validity === null && !mayHaveNaN) {
+      for (let i = 0; i < count; i++) {
+        const row = ids === null ? i : (ids[i] ?? 0);
+        const v = values[row] ?? 0;
+        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+          continue;
+        pushVal(v);
+      }
+    } else if (validity === null) {
+      for (let i = 0; i < count; i++) {
+        const row = ids === null ? i : (ids[i] ?? 0);
+        const v = values[row] ?? 0;
+        if (v !== v) {
+          if (desc) {
+            nanBest++;
+            if (need > 0) {
+              need--;
+              if (size > need) popWorst();
+            }
+          }
+          continue;
+        }
+        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+          continue;
+        pushVal(v);
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const row = ids === null ? i : (ids[i] ?? 0);
+        if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+          if (nullsFirst) {
+            nullBest++;
+            if (need > 0) {
+              need--;
+              if (size > need) popWorst();
+            }
+          }
+          continue;
+        }
+        const v = values[row] ?? 0;
+        if (mayHaveNaN && v !== v) {
+          if (desc) {
+            nanBest++;
+            if (need > 0) {
+              need--;
+              if (size > need) popWorst();
+            }
+          }
+          continue;
+        }
+        if (size >= need && need > 0 && (desc ? v <= (heap[0] ?? 0) : v >= (heap[0] ?? 0)))
+          continue;
+        pushVal(v);
+      }
+    }
+
+    this.#heapSize = size;
+    this.#nullBestCount = nullBest;
+    this.#nanBestCount = nanBest;
+    if (nullBest >= keep) {
+      this.#null = true;
+      this.#integer = isInt64;
+      this.#safeInt = isInt64;
+      this.ready = true;
+      this.#heapDisabled = true;
+      return;
+    }
+    if (nullBest + nanBest >= keep) {
+      this.#null = false;
+      this.#integer = false;
+      this.#safeInt = false;
+      this.#value = NaN;
+      this.ready = true;
+      this.#heapDisabled = true;
+      return;
+    }
+    if (nullBest + nanBest + size >= keep) {
+      const bound = heap[0] ?? 0;
+      this.#null = false;
+      this.#integer = isInt64;
+      this.#safeInt = isInt64;
+      this.#value = bound;
+      if (isInt64) {
+        this.#hi = Math.floor(bound / 4294967296) | 0;
+        this.#lo = (bound - this.#hi * 4294967296) >>> 0;
+      }
+      this.ready = true;
+    }
+  }
 
   capture(vector: FlatVector, row: number): void {
     this.#null = !bit(vector.validity, row);
     const data = vector.data;
     this.#integer = data.layout === "int64";
+    this.#safeInt = false;
     if (data.layout === "int64") {
       if (data.values.repr === "safe") {
         const value = data.values.values[row] ?? 0;
+        this.#value = value;
+        this.#safeInt = true;
         this.#hi = Math.floor(value / 4294967296) | 0;
         this.#lo = (value - this.#hi * 4294967296) >>> 0;
       } else {
@@ -867,13 +1098,14 @@ export class FirstKeyThreshold {
     const nullsFirst = this.key.nulls === "first";
     let n = 0;
     const plain = vector.form === "flat" ? vector : null;
-    if (plain !== null && !this.#null && !this.#integer) {
+    if (plain !== null && !this.#null) {
       const data = plain.data;
       if (
-        data.layout === "f64" ||
-        data.layout === "f32" ||
-        data.layout === "i32" ||
-        data.layout === "bool"
+        !this.#integer &&
+        (data.layout === "f64" ||
+          data.layout === "f32" ||
+          data.layout === "i32" ||
+          data.layout === "bool")
       ) {
         const values = data.values;
         const validity = plain.validity;
@@ -908,6 +1140,40 @@ export class FirstKeyThreshold {
                   : value <= bound
             )
               out[n++] = row;
+          }
+        }
+        return n;
+      }
+      if (
+        this.#integer &&
+        this.#safeInt &&
+        data.layout === "int64" &&
+        data.values.repr === "safe"
+      ) {
+        const values = data.values.values;
+        const validity = plain.validity;
+        const bound = this.#value;
+        if (validity === null) {
+          if (desc) {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[row] ?? 0) >= bound) out[n++] = row;
+            }
+          } else {
+            for (let i = 0; i < count; i++) {
+              const row = ids === null ? i : (ids[i] ?? 0);
+              if ((values[row] ?? 0) <= bound) out[n++] = row;
+            }
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const row = ids === null ? i : (ids[i] ?? 0);
+            if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) === 0) {
+              if (nullsFirst) out[n++] = row;
+              continue;
+            }
+            const value = values[row] ?? 0;
+            if (desc ? value >= bound : value <= bound) out[n++] = row;
           }
         }
         return n;
@@ -1060,9 +1326,12 @@ export class FirstKeyThreshold {
 
 /** Tuple stride: the prefix words then the row id. */
 export const TUPLE_WORDS = PREFIX_WORDS + 1;
+/** Compact 4-word tuple stride for columnar text sort: 3 prefix words (12 bytes) + row id. */
+export const TEXT_PREFIX_WORDS = 3;
+export const TEXT_TUPLE_WORDS = TEXT_PREFIX_WORDS + 1;
 
 /**
- * An MSD sort's histogram and bucket starts (65,537 words each), owned and charged by the
+ * An MSD/LSD sort's histogram and bucket starts (65,537 words each), owned and charged by the
  * operator (R23.1: a sort job pauses between slices).
  */
 export class RadixScratch {
@@ -1073,22 +1342,190 @@ export class RadixScratch {
   readonly diffs = new Uint32Array(PREFIX_WORDS);
 }
 
-/** Unsigned order of two tuples' prefix words. */
-function compareTuples(t: Uint32Array, a: number, b: number): number {
-  for (let w = 0; w < PREFIX_WORDS; w++) {
-    const x = t[a + w] ?? 0;
-    const y = t[b + w] ?? 0;
-    if (x !== y) return x < y ? -1 : 1;
+/** Synchronous bounded MSD kernels: called from the sliced generator so V8 compiles tight loops. */
+function msdHistogram(
+  tuples: Uint32Array,
+  stride: number,
+  word: number,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+  counts: Int32Array,
+): void {
+  for (let i = from; i < to; i++) {
+    const digit = ((tuples[i * stride + word] ?? 0) >>> shift) & mask;
+    counts[digit + 1] = (counts[digit + 1] ?? 0) + 1;
   }
-  return 0;
+}
+
+function msdPrefixSum(counts: Int32Array, starts: Int32Array, buckets: number): void {
+  let sum = 0;
+  starts[0] = 0;
+  for (let d = 0; d < buckets; d++) {
+    sum += counts[d + 1] ?? 0;
+    counts[d + 1] = sum;
+    starts[d + 1] = sum;
+  }
+}
+
+function msdScatter6(
+  tuples: Uint32Array,
+  scratch: Uint32Array,
+  lo: number,
+  word: number,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+  counts: Int32Array,
+): void {
+  for (let i = from; i < to; i++) {
+    const src = i * 6;
+    const digit = ((tuples[src + word] ?? 0) >>> shift) & mask;
+    const pos = counts[digit] ?? 0;
+    counts[digit] = pos + 1;
+    const dst = (lo + pos) * 6;
+    scratch[dst] = tuples[src] ?? 0;
+    scratch[dst + 1] = tuples[src + 1] ?? 0;
+    scratch[dst + 2] = tuples[src + 2] ?? 0;
+    scratch[dst + 3] = tuples[src + 3] ?? 0;
+    scratch[dst + 4] = tuples[src + 4] ?? 0;
+    scratch[dst + 5] = tuples[src + 5] ?? 0;
+  }
+}
+
+function msdScatter4(
+  tuples: Uint32Array,
+  scratch: Uint32Array,
+  lo: number,
+  word: number,
+  shift: number,
+  mask: number,
+  from: number,
+  to: number,
+  counts: Int32Array,
+): void {
+  for (let i = from; i < to; i++) {
+    const src = i * 4;
+    const digit = ((tuples[src + word] ?? 0) >>> shift) & mask;
+    const pos = counts[digit] ?? 0;
+    counts[digit] = pos + 1;
+    const dst = (lo + pos) * 4;
+    scratch[dst] = tuples[src] ?? 0;
+    scratch[dst + 1] = tuples[src + 1] ?? 0;
+    scratch[dst + 2] = tuples[src + 2] ?? 0;
+    scratch[dst + 3] = tuples[src + 3] ?? 0;
+  }
+}
+
+/** Shift-based unrolled insertion sort over 6-word tuples `[w0..w4, id]`. */
+function msdLeaf6(tuples: Uint32Array, lo: number, hi: number): void {
+  for (let i = lo + 1; i < hi; i++) {
+    const base = i * 6;
+    const w0 = tuples[base] ?? 0,
+      w1 = tuples[base + 1] ?? 0,
+      w2 = tuples[base + 2] ?? 0,
+      w3 = tuples[base + 3] ?? 0,
+      w4 = tuples[base + 4] ?? 0,
+      id = tuples[base + 5] ?? 0;
+    let j = i;
+    while (j > lo) {
+      const p = (j - 1) * 6;
+      const p0 = tuples[p] ?? 0;
+      if (p0 < w0) break;
+      if (p0 === w0) {
+        const p1 = tuples[p + 1] ?? 0;
+        if (p1 < w1) break;
+        if (p1 === w1) {
+          const p2 = tuples[p + 2] ?? 0;
+          if (p2 < w2) break;
+          if (p2 === w2) {
+            const p3 = tuples[p + 3] ?? 0;
+            if (p3 < w3) break;
+            if (p3 === w3 && (tuples[p + 4] ?? 0) <= w4) break;
+          }
+        }
+      }
+      const d = j * 6;
+      tuples[d] = p0;
+      tuples[d + 1] = tuples[p + 1] ?? 0;
+      tuples[d + 2] = tuples[p + 2] ?? 0;
+      tuples[d + 3] = tuples[p + 3] ?? 0;
+      tuples[d + 4] = tuples[p + 4] ?? 0;
+      tuples[d + 5] = tuples[p + 5] ?? 0;
+      j--;
+    }
+    if (j !== i) {
+      const d = j * 6;
+      tuples[d] = w0;
+      tuples[d + 1] = w1;
+      tuples[d + 2] = w2;
+      tuples[d + 3] = w3;
+      tuples[d + 4] = w4;
+      tuples[d + 5] = id;
+    }
+  }
+}
+
+/** Shift-based unrolled insertion sort over 4-word tuples `[w0..w2, id]`. */
+function msdLeaf4(tuples: Uint32Array, lo: number, hi: number): void {
+  for (let i = lo + 1; i < hi; i++) {
+    const base = i * 4;
+    const w0 = tuples[base] ?? 0,
+      w1 = tuples[base + 1] ?? 0,
+      w2 = tuples[base + 2] ?? 0,
+      id = tuples[base + 3] ?? 0;
+    let j = i;
+    while (j > lo) {
+      const p = (j - 1) * 4;
+      const p0 = tuples[p] ?? 0;
+      if (p0 < w0) break;
+      if (p0 === w0) {
+        const p1 = tuples[p + 1] ?? 0;
+        if (p1 < w1) break;
+        if (p1 === w1 && (tuples[p + 2] ?? 0) <= w2) break;
+      }
+      const d = j * 4;
+      tuples[d] = p0;
+      tuples[d + 1] = tuples[p + 1] ?? 0;
+      tuples[d + 2] = tuples[p + 2] ?? 0;
+      tuples[d + 3] = tuples[p + 3] ?? 0;
+      j--;
+    }
+    if (j !== i) {
+      const d = j * 4;
+      tuples[d] = w0;
+      tuples[d + 1] = w1;
+      tuples[d + 2] = w2;
+      tuples[d + 3] = id;
+    }
+  }
+}
+
+function msdDiffChunk(
+  tuples: Uint32Array,
+  stride: number,
+  prefixWords: number,
+  w0: number,
+  base: number,
+  from: number,
+  to: number,
+  diffs: Uint32Array,
+): void {
+  for (let i = from; i < to; i++) {
+    const at = i * stride;
+    for (let w = w0; w < prefixWords; w++)
+      diffs[w] = (diffs[w] ?? 0) | ((tuples[at + w] ?? 0) ^ (tuples[base + w] ?? 0));
+  }
 }
 
 /**
  * Sorts `n` tuples (PREFIX_WORDS words + row id, `TUPLE_WORDS` each) in place: MSD radix on
  * 8-bit digits of the prefix (16-bit for large ranges; a digit every tuple shares is skipped
  * without moving), insertion sort below 48 tuples, then (when `refine` is given) full-key order
- * among equal prefixes. `scratch` holds n tuples; refinement sorts through it too. A sliced job:
- * it yields when `slice` is due (R23.2). One job at a time per `radix`.
+ * among equal prefixes. Optional `[wantLo, wantHi)` skips buckets completely outside the output
+ * slice (partial radix select). `scratch` holds n tuples; refinement sorts through it too.
  */
 export function* msdSort(
   tuples: Uint32Array,
@@ -1098,36 +1535,38 @@ export function* msdSort(
   slice: Slice,
   radix: RadixScratch,
   stack: Int32Array = new Int32Array(msdStackWords(n)),
+  wantLo = 0,
+  wantHi = n,
 ): Generator<void, void, void> {
+  if (n <= 1 || wantLo >= wantHi) return;
   const S = TUPLE_WORDS;
   const bytes = 4 * PREFIX_WORDS;
-  const { counts, starts } = radix;
-  /** A range of at most LEAF_ROWS rows, or whose prefix bytes are all consumed. */
+  const step = SLICE_ROWS;
   function* leaf(lo: number, hi: number): Generator<void, void, void> {
-    // Insertion sort by the prefix (no moves when every prefix is equal), then the full key
-    // among equal prefixes.
-    for (let i = lo + 1; i < hi; i++) {
-      for (let j = i; j > lo && compareTuples(tuples, (j - 1) * S, j * S) > 0; j--)
-        for (let x = 0; x < S; x++) {
-          const t = tuples[(j - 1) * S + x] ?? 0;
-          tuples[(j - 1) * S + x] = tuples[j * S + x] ?? 0;
-          tuples[j * S + x] = t;
-        }
-      if (((i - lo) & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+    if (hi <= wantLo || lo >= wantHi) return;
+    if (hi - lo <= LEAF_ROWS) {
+      msdLeaf6(tuples, lo, hi);
+    } else {
+      // Every prefix byte was already consumed (all prefixes in [lo, hi) are equal).
+      if (refine !== null) {
+        yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
+        return;
+      }
+      msdLeaf6(tuples, lo, hi);
     }
-    if (refine !== null) yield* refineRuns(tuples, scratch, lo, hi, refine, slice);
+    if (refine !== null)
+      yield* refineRuns(tuples, scratch, S, PREFIX_WORDS, lo, hi, refine, slice, wantLo, wantHi);
   }
-  // The pending ranges [lo, hi, byte]: each holds more than LEAF_ROWS rows (smaller ones are
-  // sorted at once) and they are disjoint, so the caller's `msdStackWords(n)` words suffice.
   let top = 0;
   const push = (lo: number, hi: number, b: number) => {
+    if (hi <= wantLo || lo >= wantHi) return;
     if (top + 3 > stack.length) throw new RangeError("MSD sort stack overflow");
     stack[top++] = lo;
     stack[top++] = hi;
     stack[top++] = b;
   };
   if (n > LEAF_ROWS) push(0, n, 0);
-  else if (n > 1) yield* leaf(0, n);
+  else yield* leaf(0, n);
   while (top > 0) {
     const b = stack[--top] ?? 0;
     const hi = stack[--top] ?? 0;
@@ -1138,44 +1577,165 @@ export function* msdSort(
       continue;
     }
     const word = b >>> 2;
-    // Large ranges take two bytes per pass (65,536 buckets) when both lie in one word.
     const wide = hi - lo >= 65_536 && (b & 3) !== 3;
     const width = wide ? 2 : 1;
     const shift = 32 - 8 * ((b & 3) + width);
     const mask = wide ? 0xffff : 0xff;
     const buckets = mask + 1;
+    const counts = radix.counts;
+    const starts = radix.starts;
     counts.fill(0, 0, buckets + 1);
-    for (let i = lo; i < hi; i++) {
-      const digit = ((tuples[i * S + word] ?? 0) >>> shift) & mask;
-      counts[digit + 1] = (counts[digit + 1] ?? 0) + 1;
-      if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    for (let at = lo; at < hi; at += step) {
+      msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
+      if (slice.due()) yield;
     }
-    // Every tuple shares this digit: nothing to move. The next digits are often shared too
-    // (high bytes of small integers, a common text prefix): one pass finds the first byte in
-    // which any tuple differs, instead of a counting pass per shared digit.
     const first = ((tuples[lo * S + word] ?? 0) >>> shift) & mask;
     if (counts[first + 1] === hi - lo) {
-      push(lo, hi, yield* firstDifference(tuples, lo, hi, b + width, slice, radix.diffs));
+      push(
+        lo,
+        hi,
+        yield* firstDifference(tuples, S, PREFIX_WORDS, lo, hi, b + width, slice, radix.diffs),
+      );
       continue;
     }
-    for (let d = 0; d < buckets; d++) counts[d + 1] = (counts[d + 1] ?? 0) + (counts[d] ?? 0);
-    starts.set(counts.subarray(0, buckets + 1));
-    for (let i = lo; i < hi; i++) {
-      const digit = ((tuples[i * S + word] ?? 0) >>> shift) & mask;
-      const at = (lo + (counts[digit] ?? 0)) * S;
-      counts[digit] = (counts[digit] ?? 0) + 1;
-      for (let x = 0; x < S; x++) scratch[at + x] = tuples[i * S + x] ?? 0;
-      if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+    msdPrefixSum(counts, starts, buckets);
+    for (let at = lo; at < hi; at += step) {
+      msdScatter6(tuples, scratch, lo, word, shift, mask, at, Math.min(hi, at + step), counts);
+      if (slice.due()) yield;
     }
     tuples.set(scratch.subarray(lo * S, hi * S), lo * S);
     for (let d = 0; d < buckets; d++) {
       const start = lo + (starts[d] ?? 0);
       const end = lo + (starts[d + 1] ?? 0);
+      if (end <= wantLo || start >= wantHi) continue;
       if (end - start > LEAF_ROWS) push(start, end, b + width);
       else if (end - start > 1) {
-        // Small buckets are finished now: only large ones wait (the bound above).
-        yield* leaf(start, end);
-        if (slice.tick()) yield;
+        msdLeaf6(tuples, start, end);
+        if (refine !== null)
+          yield* refineRuns(
+            tuples,
+            scratch,
+            S,
+            PREFIX_WORDS,
+            start,
+            end,
+            refine,
+            slice,
+            wantLo,
+            wantHi,
+          );
+        if ((d & 63) === 63 && slice.due()) yield;
+      }
+    }
+    if (slice.due()) yield;
+  }
+}
+
+/**
+ * Compact 4-word MSD radix sort (`[w0, w1, w2, rowId]`, 12-byte prefix) with partial radix select
+ * `[wantLo, wantHi)`. Uses non-generator synchronous kernels for histogram, scatter, and leaves.
+ */
+export function* msdSort4(
+  tuples: Uint32Array,
+  scratch: Uint32Array,
+  n: number,
+  refine: ((a: number, b: number) => number) | null,
+  slice: Slice,
+  radix: RadixScratch,
+  stack: Int32Array = new Int32Array(msdStackWords(n)),
+  wantLo = 0,
+  wantHi = n,
+): Generator<void, void, void> {
+  if (n <= 1 || wantLo >= wantHi) return;
+  const S = TEXT_TUPLE_WORDS;
+  const bytes = 4 * TEXT_PREFIX_WORDS;
+  const step = SLICE_ROWS;
+  let top = 0;
+  const push = (lo: number, hi: number, b: number) => {
+    if (hi <= wantLo || lo >= wantHi) return;
+    if (top + 3 > stack.length) throw new RangeError("MSD sort stack overflow");
+    stack[top++] = lo;
+    stack[top++] = hi;
+    stack[top++] = b;
+  };
+  if (n > LEAF_ROWS) push(0, n, 0);
+  else {
+    msdLeaf4(tuples, 0, n);
+    if (refine !== null)
+      yield* refineRuns(tuples, scratch, S, TEXT_PREFIX_WORDS, 0, n, refine, slice, wantLo, wantHi);
+    return;
+  }
+  while (top > 0) {
+    const b = stack[--top] ?? 0;
+    const hi = stack[--top] ?? 0;
+    const lo = stack[--top] ?? 0;
+    if (b >= bytes) {
+      if (refine !== null) {
+        yield* refineRuns(
+          tuples,
+          scratch,
+          S,
+          TEXT_PREFIX_WORDS,
+          lo,
+          hi,
+          refine,
+          slice,
+          wantLo,
+          wantHi,
+        );
+      }
+      if (slice.due()) yield;
+      continue;
+    }
+    const word = b >>> 2;
+    const wide = hi - lo >= 65_536 && (b & 3) !== 3;
+    const width = wide ? 2 : 1;
+    const shift = 32 - 8 * ((b & 3) + width);
+    const mask = wide ? 0xffff : 0xff;
+    const buckets = mask + 1;
+    const counts = radix.counts;
+    const starts = radix.starts;
+    counts.fill(0, 0, buckets + 1);
+    for (let at = lo; at < hi; at += step) {
+      msdHistogram(tuples, S, word, shift, mask, at, Math.min(hi, at + step), counts);
+      if (slice.due()) yield;
+    }
+    const first = ((tuples[lo * S + word] ?? 0) >>> shift) & mask;
+    if (counts[first + 1] === hi - lo) {
+      push(
+        lo,
+        hi,
+        yield* firstDifference(tuples, S, TEXT_PREFIX_WORDS, lo, hi, b + width, slice, radix.diffs),
+      );
+      continue;
+    }
+    msdPrefixSum(counts, starts, buckets);
+    for (let at = lo; at < hi; at += step) {
+      msdScatter4(tuples, scratch, lo, word, shift, mask, at, Math.min(hi, at + step), counts);
+      if (slice.due()) yield;
+    }
+    tuples.set(scratch.subarray(lo * S, hi * S), lo * S);
+    for (let d = 0; d < buckets; d++) {
+      const start = lo + (starts[d] ?? 0);
+      const end = lo + (starts[d + 1] ?? 0);
+      if (end <= wantLo || start >= wantHi) continue;
+      if (end - start > LEAF_ROWS) push(start, end, b + width);
+      else if (end - start > 1) {
+        msdLeaf4(tuples, start, end);
+        if (refine !== null)
+          yield* refineRuns(
+            tuples,
+            scratch,
+            S,
+            TEXT_PREFIX_WORDS,
+            start,
+            end,
+            refine,
+            slice,
+            wantLo,
+            wantHi,
+          );
+        if ((d & 63) === 63 && slice.due()) yield;
       }
     }
     if (slice.due()) yield;
@@ -1184,34 +1744,33 @@ export function* msdSort(
 
 /**
  * The first prefix byte at or after `from` in which some tuple of `lo … hi` differs from tuple
- * `lo` (`4 × PREFIX_WORDS` when none does).
+ * `lo` (`4 × prefixWords` when none does).
  */
 function* firstDifference(
   tuples: Uint32Array,
+  stride: number,
+  prefixWords: number,
   lo: number,
   hi: number,
   from: number,
   slice: Slice,
   diffs: Uint32Array,
 ): Generator<void, number, void> {
-  const S = TUPLE_WORDS;
   const w0 = from >>> 2;
-  if (w0 >= PREFIX_WORDS) return 4 * PREFIX_WORDS;
-  diffs.fill(0);
-  const base = lo * S;
-  for (let i = lo + 1; i < hi; i++) {
-    const at = i * S;
-    for (let w = w0; w < PREFIX_WORDS; w++)
-      diffs[w] = (diffs[w] ?? 0) | ((tuples[at + w] ?? 0) ^ (tuples[base + w] ?? 0));
-    if (((i - lo) & (SLICE_ROWS - 1)) === 0 && slice.due()) yield;
+  if (w0 >= prefixWords) return 4 * prefixWords;
+  diffs.fill(0, 0, prefixWords);
+  const base = lo * stride;
+  for (let at = lo + 1; at < hi; at += SLICE_ROWS) {
+    msdDiffChunk(tuples, stride, prefixWords, w0, base, at, Math.min(hi, at + SLICE_ROWS), diffs);
+    if (slice.due()) yield;
   }
   // Bytes of the first word before `from` are already known to be shared.
   diffs[w0] = (diffs[w0] ?? 0) & (0xffff_ffff >>> (8 * (from & 3)));
-  for (let w = w0; w < PREFIX_WORDS; w++) {
+  for (let w = w0; w < prefixWords; w++) {
     const diff = diffs[w] ?? 0;
     if (diff !== 0) return 4 * w + (Math.clz32(diff) >>> 3);
   }
-  return 4 * PREFIX_WORDS;
+  return 4 * prefixWords;
 }
 
 /** Ranges of at most this many rows are insertion-sorted at once (never pushed). */
@@ -1224,28 +1783,56 @@ export function msdStackWords(n: number): number {
 
 /**
  * Orders runs of equal prefixes in tuples `lo … hi` by `refine` over their row ids, merging
- * through the scratch tuples of the same range (free here: 2 × ids fit in TUPLE_WORDS words).
+ * through the scratch tuples of the same range (free here: 2 × ids fit in stride words).
  */
 function* refineRuns(
   tuples: Uint32Array,
   scratch: Uint32Array,
+  stride: number,
+  prefixWords: number,
   lo: number,
   hi: number,
   refine: (a: number, b: number) => number,
   slice: Slice,
+  wantLo: number,
+  wantHi: number,
 ): Generator<void, void, void> {
-  const S = TUPLE_WORDS;
   let start = lo;
   for (let i = lo + 1; i <= hi; i++) {
-    if (i < hi && compareTuples(tuples, start * S, i * S) === 0) continue;
+    if (i < hi) {
+      let eq = true;
+      const a = start * stride,
+        b = i * stride;
+      for (let w = 0; w < prefixWords; w++)
+        if (tuples[a + w] !== tuples[b + w]) {
+          eq = false;
+          break;
+        }
+      if (eq) continue;
+    }
     const length = i - start;
-    if (length > 1) {
-      const base = scratch.byteOffset + start * S * 4;
-      const ids = new Int32Array(scratch.buffer, base, length);
-      const temp = new Int32Array(scratch.buffer, base + length * 4, length);
-      for (let k = 0; k < length; k++) ids[k] = tuples[(start + k) * S + PREFIX_WORDS] ?? 0;
-      yield* mergeSortJob(ids, temp, refine, slice);
-      for (let k = 0; k < length; k++) tuples[(start + k) * S + PREFIX_WORDS] = ids[k] ?? 0;
+    if (length > 1 && i > wantLo && start < wantHi) {
+      if (length <= 16) {
+        // Tiny tie run: inline insertion sort directly on the row-id slot (zero typed-array view).
+        for (let p = start + 1; p < i; p++) {
+          const id = tuples[p * stride + prefixWords] ?? 0;
+          let q = p - 1;
+          for (; q >= start; q--) {
+            const cmp = refine(tuples[q * stride + prefixWords] ?? 0, id);
+            if (slice.tick()) yield;
+            if (cmp <= 0) break;
+            tuples[(q + 1) * stride + prefixWords] = tuples[q * stride + prefixWords] ?? 0;
+          }
+          tuples[(q + 1) * stride + prefixWords] = id;
+        }
+      } else {
+        const base = scratch.byteOffset + start * stride * 4;
+        const ids = new Int32Array(scratch.buffer, base, length);
+        const temp = new Int32Array(scratch.buffer, base + length * 4, length);
+        for (let k = 0; k < length; k++) ids[k] = tuples[(start + k) * stride + prefixWords] ?? 0;
+        yield* mergeSortJob(ids, temp, refine, slice);
+        for (let k = 0; k < length; k++) tuples[(start + k) * stride + prefixWords] = ids[k] ?? 0;
+      }
     }
     start = i;
   }

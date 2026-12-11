@@ -2,7 +2,8 @@
 import type { Slice } from "./slices.js";
 import type { RadixScratch } from "./sort-keys.js";
 
-const LSD_STEP_ROWS = 1024;
+const LSD_STEP_ROWS = 4096;
+const LSD_PREFIX_STEP = 8192;
 
 export function* lsdSortIds(
   columns: readonly Uint32Array[],
@@ -14,9 +15,9 @@ export function* lsdSortIds(
   profile?: { passes: number },
   adopt?: (sorted: Int32Array, temporary: Int32Array) => void,
 ): Generator<void, void, void> {
-  for (let i = 0; i < n; i++) {
-    ids[i] = i;
-    if ((i & (LSD_STEP_ROWS - 1)) === LSD_STEP_ROWS - 1 && slice.due()) yield;
+  for (let at = 0; at < n; at += LSD_STEP_ROWS) {
+    fillIdentity(ids, at, Math.min(n, at + LSD_STEP_ROWS));
+    if (slice.due()) yield;
   }
   let source = ids;
   let target = temporary;
@@ -38,9 +39,10 @@ export function* lsdSortIds(
         histogram(values, source, counts, shift, at, Math.min(n, at + LSD_STEP_ROWS));
         if (slice.due()) yield;
       }
-      for (let d = 0; d < 65536; d++) {
-        counts[d + 1] = (counts[d + 1] ?? 0) + (counts[d] ?? 0);
-        if ((d & (LSD_STEP_ROWS - 1)) === LSD_STEP_ROWS - 1 && slice.due()) yield;
+      let sum = 0;
+      for (let d = 0; d < 65536; d += LSD_PREFIX_STEP) {
+        sum = prefixSum(counts, d, d + LSD_PREFIX_STEP, sum);
+        if (slice.due()) yield;
       }
       for (let at = 0; at < n; at += LSD_STEP_ROWS) {
         scatter(values, source, target, counts, shift, at, Math.min(n, at + LSD_STEP_ROWS));
@@ -59,6 +61,9 @@ export function* lsdSortIds(
 
 // Hot kernels are synchronous and bounded; the owning generator checks the task clock between
 // calls. No kernel state survives independently of the operator-owned arrays.
+function fillIdentity(ids: Int32Array, from: number, to: number): void {
+  for (let i = from; i < to; i++) ids[i] = i;
+}
 function difference(values: Uint32Array, first: number, from: number, to: number): number {
   let diff = 0;
   for (let i = from; i < to; i++) diff |= (values[i] ?? 0) ^ first;
@@ -77,6 +82,13 @@ function histogram(
     counts[digit + 1] = (counts[digit + 1] ?? 0) + 1;
   }
 }
+function prefixSum(counts: Int32Array, from: number, to: number, sum: number): number {
+  for (let d = from; d < to; d++) {
+    sum += counts[d + 1] ?? 0;
+    counts[d + 1] = sum;
+  }
+  return sum;
+}
 function scatter(
   values: Uint32Array,
   source: Int32Array,
@@ -89,7 +101,8 @@ function scatter(
   for (let i = from; i < to; i++) {
     const id = source[i] ?? 0;
     const digit = ((values[id] ?? 0) >>> shift) & 65535;
-    target[counts[digit] ?? 0] = id;
-    counts[digit] = (counts[digit] ?? 0) + 1;
+    const pos = counts[digit] ?? 0;
+    target[pos] = id;
+    counts[digit] = pos + 1;
   }
 }

@@ -50,7 +50,7 @@ import {
   type Vector,
 } from "../vector/vector.js";
 import { lsdSortIds } from "./sort-lsd.js";
-import { ColumnarSortOperator, columnarNumericSort } from "./sort-columnar.js";
+import { ColumnarSortOperator, columnarSort } from "./sort-columnar.js";
 import type { TaskClock } from "./pipeline.js";
 import { ColumnStore } from "./column-store.js";
 import { sortRowView, SORT_ROW_VIEW_BYTES } from "./sort-row.js";
@@ -133,12 +133,19 @@ const DECODE_BYTES = 256 * 1024;
 const ARRIVAL_BYTES = 512 * 1024;
 /** Top-N up to this many rows holds its next compaction's store in reserve (never spills). */
 const COMPACT_RESERVE_ROWS = 65_536;
+/** Frozen identity row indices `0 .. BATCH_ROWS - 1` (never written). */
+const BATCH_IDENTITY = Uint16Array.from({ length: BATCH_ROWS }, (_, i) => i);
+
 /**
  * A sorter's own scratch (R23.1), charged at construction: survivor rows, partition key
  * lengths, identity rows and group survivors per batch row, and the radix histograms.
  */
 const SORTER_SCRATCH_BYTES =
-  BATCH_ROWS * (2 + 4 + 2 + 2) + RadixScratch.BYTES + FirstKeyThreshold.BYTES + 2048;
+  BATCH_ROWS * (2 + 4 + 2 + 2) +
+  RadixScratch.BYTES +
+  FirstKeyThreshold.BYTES +
+  FirstKeyThreshold.HEAP_BYTES +
+  2048;
 
 export interface SortSpec {
   readonly types: readonly PhysicalType[];
@@ -506,7 +513,7 @@ class Sorter {
     // All sorter scratch is constructed only after its owning reservation succeeds.
     this.keptRows = new Uint16Array(BATCH_ROWS);
     this.partLengths = new Int32Array(BATCH_ROWS);
-    this.#identity = Uint16Array.from({ length: BATCH_ROWS }, (_, i) => i);
+    this.#identity = BATCH_IDENTITY;
     this.groupKept = new Uint16Array(BATCH_ROWS);
     this.radix = new RadixScratch();
     this.files = new SpillFiles(context.spill, context.queryId, {
@@ -542,7 +549,7 @@ class Sorter {
       spec.keep !== null &&
       first !== undefined &&
       directWidth(spec.types, [first]) !== null
-        ? new FirstKeyThreshold(first)
+        ? new FirstKeyThreshold(first, spec.withTies ? 0 : spec.keep)
         : null;
     this.directEncoder = this.direct
       ? new DirectKeyEncoder(spec.types, spec.keys, this.pool)
@@ -635,17 +642,20 @@ class Sorter {
     let preFiltered = false;
     if (this.mode === "keys") {
       const gate = this.#firstThreshold;
-      if (gate?.ready) {
+      if (gate !== null) {
         const vector = batch.columns[gate.key.column];
         if (vector !== undefined) {
-          const n = gate.filter(vector, ids, count, this.groupKept);
-          this.profile.rejected += count - n;
-          if (n === 0) return;
-          if (n !== count) {
-            ids = this.groupKept.subarray(0, n);
-            count = n;
+          gate.observeBatch(vector, ids, count);
+          if (gate.ready) {
+            const n = gate.filter(vector, ids, count, this.groupKept);
+            this.profile.rejected += count - n;
+            if (n === 0) return;
+            if (n !== count) {
+              ids = this.groupKept.subarray(0, n);
+              count = n;
+            }
+            preFiltered = true;
           }
-          preFiltered = true;
         }
       } else if (
         this.spec.partition === 1 &&
@@ -686,7 +696,7 @@ class Sorter {
         }
       }
     }
-    const first = partRows(batch.columns, ids, 0, count);
+    const first = partRows(batch.columns, this.#varlenColumns, ids, 0, count);
     if (first >= count) return this.#addRows(batch.columns, ids, count, preFiltered);
     return this.#addParts(batch.columns, ids ?? this.#identity, count, first, preFiltered);
   }
@@ -820,7 +830,7 @@ class Sorter {
       if (at >= count) return;
       await yieldTask();
       this.checkAborted();
-      n = partRows(columns, owned, at, count - at);
+      n = partRows(columns, this.#varlenColumns, owned, at, count - at);
     }
   }
 
@@ -1138,7 +1148,7 @@ class Sorter {
     } else {
       floor =
         this.#firstThreshold !== null
-          ? Math.min(keep + 4096, Math.max(2 * keep, 1024))
+          ? Math.min(keep + 4096, Math.max(2 * keep, 256))
           : keep + 4096;
     }
     if (this.store.rows < Math.max(2 * keep, floor, 4 * this.#lastSurvivors)) return;
@@ -1750,13 +1760,17 @@ class Sorter {
    * store in order, or null when its memory (rank arrays, operands) was refused. Its scratch was
    * reserved as the rows arrived.
    */
-  *sortJob(slice: Slice = this.slice): SlicedJob<Int32Array | null> {
+  *sortJob(
+    slice: Slice = this.slice,
+    wantLo = 0,
+    wantHi = this.store.rows,
+  ): SlicedJob<Int32Array | null> {
     const store = this.store;
     const n = store.rows;
     if (!this.#reserve(n)) return null;
     const ids = new Int32Array(n);
     if (this.mode === "keys") {
-      if (this.direct && n >= 65_536) {
+      if (this.direct && n >= 65_536 && wantLo === 0 && wantHi >= n) {
         // Normalized fixed-width words already live in columns. Keep this layout and scatter
         // row ids, rather than constructing/moving six-word tuples on every digit pass.
         // 5 word columns + ids + temporary = 28 bytes/row, within the existing tuple reserve.
@@ -1808,6 +1822,8 @@ class Sorter {
         if (slice.due()) yield;
       }
       const covered = this.direct || this.#maxKey <= 4 * PREFIX_WORDS;
+      const lo = Math.max(0, Math.min(n, wantLo));
+      const hi = Math.max(lo, Math.min(n, wantHi));
       yield* msdSort(
         tuples,
         new Uint32Array(n * S),
@@ -1817,10 +1833,12 @@ class Sorter {
         this.radix,
         // Its stack (at most n / 49 ranges of 3 words): the reserve's last byte per row.
         new Int32Array(msdStackWords(n)),
+        lo,
+        hi,
       );
-      for (let i = 0; i < n; i++) {
+      for (let i = lo; i < hi; i++) {
         ids[i] = tuples[i * S + PREFIX_WORDS] ?? 0;
-        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
+        if (((i - lo) & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
       }
       return ids;
     }
@@ -2478,24 +2496,19 @@ function varlenBytes(vector: Vector, row: number): number {
  */
 function partRows(
   columns: readonly Vector[],
+  varlenColumns: readonly number[],
   ids: Uint16Array | null,
   from: number,
   count: number,
 ): number {
-  const varlen = columns.filter((vector) => {
-    const flat =
-      vector.form === "flat"
-        ? vector
-        : vector.form === "constant"
-          ? vector.value
-          : vector.dictionary;
-    return flat.data.layout === "varlen";
-  });
-  if (varlen.length === 0) return count;
+  if (varlenColumns.length === 0) return count;
   let bytes = 0;
   for (let k = 0; k < count; k++) {
     const row = ids === null ? from + k : (ids[from + k] ?? 0);
-    for (const vector of varlen) bytes += varlenBytes(vector, row);
+    for (const v of varlenColumns) {
+      const vector = columns[v];
+      if (vector !== undefined) bytes += varlenBytes(vector, row);
+    }
     if (bytes > ARRIVAL_BYTES) return Math.max(1, k);
   }
   return count;
@@ -2897,7 +2910,11 @@ class GeneralSortOperator implements Operator {
     const sorter = this.#sorter;
     const slice = sorter.slice;
     const spec = this.spec;
-    const all = yield* sorter.sortJob(slice);
+    const n = sorter.store.rows;
+    const wantLo = !spec.withTies && spec.limit !== null ? Math.min(n, spec.offset) : 0;
+    const wantHi =
+      !spec.withTies && spec.limit !== null ? Math.min(n, spec.offset + spec.limit) : n;
+    const all = yield* sorter.sortJob(slice, wantLo, wantHi);
     if (all === null) return false;
     let end = spec.limit === null ? all.length : Math.min(all.length, spec.offset + spec.limit);
     if (spec.withTies && spec.limit !== null && end > spec.offset && end < all.length)
@@ -3019,7 +3036,7 @@ export class SortOperator implements Operator {
     downstream: Operator,
   ) {
     this.#operator =
-      context.columnar === true && columnarNumericSort(spec)
+      context.columnar === true && columnarSort(spec)
         ? new ColumnarSortOperator(
             spec,
             context,

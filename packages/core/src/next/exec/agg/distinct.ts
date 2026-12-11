@@ -19,6 +19,7 @@ import type { PhysicalType } from "../../types.js";
 import type { ByteCharge } from "../../vector/varlen.js";
 import type { Selection, Vector } from "../../vector/vector.js";
 import { IDENTITY } from "../kernels/vectors.js";
+import { GroupedDecimalSuffixBitmap } from "./decimal-suffix-bitmap.js";
 import { Charged, GroupTable, grownCapacity } from "./groups.js";
 import { arrayGrowth } from "./growth.js";
 
@@ -30,6 +31,10 @@ function mix(a: number, b: number): number {
 }
 
 const BITMAP_GROUPS = 64;
+
+function supportsSuffixType(type: PhysicalType): boolean {
+  return type.kind === "text" || type.kind === "bytes" || type.kind === "enum";
+}
 
 export class DistinctSet {
   growthBytes(vector: Vector, rows: number): number {
@@ -48,9 +53,13 @@ export class DistinctSet {
           arrayGrowth(this.#bitmaps[group]?.length ?? 0, words, 4, true) +
           2 * OBJECT_OVERHEAD_BYTES;
     }
+    if (this.#suffix !== null && this.#bitmapMode !== false) {
+      bytes += this.#suffix.growthBytes(rows);
+    }
     return bytes;
   }
 
+  readonly #type: PhysicalType;
   readonly #values: GroupTable;
   readonly #memory: Charged;
   readonly #vids: Int32Array;
@@ -62,11 +71,15 @@ export class DistinctSet {
   /** Scalar DISTINCT: value ids already counted. */
   #seen: Uint8Array;
   readonly #one: Vector[] = [];
+  readonly #singleRow = new Uint16Array(1);
+  readonly #singleSel: Selection = { rows: this.#singleRow, count: 1 };
   #bitmaps: Array<Uint32Array | undefined> | null = null;
   #bitmapMode: boolean | null = false;
+  #suffix: GroupedDecimalSuffixBitmap | null = null;
 
   /** Throws (having released everything it took) when the grant refuses its first buffers. */
   constructor(type: PhysicalType, charge: ByteCharge, capacity: number, bitmap = false) {
+    this.#type = type;
     this.#values = new GroupTable([type], charge);
     const memory = (this.#memory = new Charged(charge));
     try {
@@ -74,6 +87,9 @@ export class DistinctSet {
         memory.take(BITMAP_GROUPS * 8 + OBJECT_OVERHEAD_BYTES);
         this.#bitmaps = new Array<Uint32Array | undefined>(BITMAP_GROUPS);
         this.#bitmapMode = null;
+        if (supportsSuffixType(type)) {
+          this.#suffix = new GroupedDecimalSuffixBitmap(memory, BITMAP_GROUPS, true);
+        }
       }
       this.#vids = memory.make(Int32Array, capacity);
       this.#slots = memory.make(Int32Array, 1024);
@@ -84,6 +100,11 @@ export class DistinctSet {
       this.close();
       throw error;
     }
+  }
+
+  /** Diagnostics: entries tracked in the lossless grouped decimal-suffix bitmap. */
+  get suffixCount(): number {
+    return this.#suffix?.count ?? 0;
   }
 
   /** The rows of `rows` (or every row) with a non-null value whose pair is new, into `out`. */
@@ -101,9 +122,6 @@ export class DistinctSet {
     const constant = vector.form === "constant";
     const validity = constant ? vector.value.validity : vector.validity;
     if (constant && validity !== null && ((validity[0] ?? 0) & 1) === 0) return out;
-    this.#one[0] = vector;
-    const vids = this.#vids;
-    this.#values.assign(this.#one, length, rows, vids);
     if (this.#bitmapMode === null && count > 0) {
       let maxGroup = 0;
       if (!scalar)
@@ -111,7 +129,84 @@ export class DistinctSet {
       // Do not add bitmap state to queries that already start with many groups.
       this.#bitmapMode = scalar || maxGroup < BITMAP_GROUPS;
     }
-    if (this.#bitmapMode === true) {
+    this.#one[0] = vector;
+    const vids = this.#vids;
+    if (this.#bitmapMode === true && this.#suffix !== null && this.#suffix.active) {
+      const flat =
+        vector.form === "dictionary" ? vector.dictionary : constant ? vector.value : vector;
+      const data = flat.data;
+      if (data.layout === "varlen") {
+        const bytes = data.bytes;
+        const offsets = data.offsets;
+        const suffix = this.#suffix;
+        if (vector.form === "flat") {
+          const done = suffix.filterFlatPrefix(
+            bytes,
+            offsets,
+            validity,
+            gids,
+            rows === null ? null : rows.rows,
+            count,
+            scalar,
+            out,
+          );
+          if (done >= count) return out;
+          if (done >= 0) {
+            this.#filterMixed(
+              suffix,
+              vector,
+              bytes,
+              offsets,
+              validity,
+              gids,
+              length,
+              active,
+              done,
+              count,
+              scalar,
+              out,
+            );
+            return out;
+          }
+          // #suffix turned off on the first valid row (rows 0..done were NULLs); fall through
+          // to ordinary GroupTable path below.
+        } else {
+          const codes = vector.form === "dictionary" ? vector.codes : null;
+          let k = 0;
+          for (; k < count; k++) {
+            const row = active[k] ?? 0;
+            if (
+              !constant &&
+              validity !== null &&
+              ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0
+            )
+              continue;
+            const group = scalar ? 0 : (gids[row] ?? 0);
+            const slot = constant ? 0 : codes !== null ? (codes[row] ?? 0) : row;
+            const from = offsets[slot] ?? 0;
+            const to = offsets[slot + 1] ?? 0;
+            const membership = suffix.insertBytes(group, bytes, from, to);
+            if (membership !== null) {
+              if (membership) out.rows[out.count++] = row;
+              continue;
+            }
+            if (!suffix.active && out.count === 0) break;
+            this.#singleRow[0] = row;
+            this.#values.assign(this.#one, length, this.#singleSel, vids);
+            const id = vids[row] ?? 0;
+            if (group < BITMAP_GROUPS ? this.#mark(group, id) : this.#insert(group, id))
+              out.rows[out.count++] = row;
+          }
+          if (k >= count) return out;
+          // Suffix turned off on first valid row; fall through to ordinary GroupTable path.
+        }
+      }
+    }
+    this.#values.assign(this.#one, length, rows, vids);
+    if (this.#bitmapMode === true && this.#bitmaps !== null) {
+      const maps = this.#bitmaps;
+      const outRows = out.rows;
+      let outCount = out.count;
       for (let k = 0; k < count; k++) {
         const i = active[k] ?? 0;
         if (!constant && validity !== null && ((validity[i >>> 5] ?? 0) & (1 << (i & 31))) === 0)
@@ -120,9 +215,24 @@ export class DistinctSet {
           id = vids[i] ?? 0;
         // A later increase in group cardinality needs no migration or duplicate membership:
         // groups below the cutoff always use bits, the others always use the original set.
-        if (group < BITMAP_GROUPS ? this.#mark(group, id) : this.#insert(group, id))
-          out.rows[out.count++] = i;
+        if (group < BITMAP_GROUPS) {
+          const bits = maps[group];
+          const word = id >>> 5;
+          if (bits !== undefined && word < bits.length) {
+            const mask = 1 << (id & 31);
+            const before = bits[word] ?? 0;
+            if ((before & mask) === 0) {
+              bits[word] = before | mask;
+              outRows[outCount++] = i;
+            }
+          } else if (this.#mark(group, id)) {
+            outRows[outCount++] = i;
+          }
+        } else if (this.#insert(group, id)) {
+          outRows[outCount++] = i;
+        }
       }
+      out.count = outCount;
       return out;
     }
     if (scalar) {
@@ -153,10 +263,63 @@ export class DistinctSet {
     return out;
   }
 
+  /** Handles remaining rows `[startK .. count)` when a flat varlen batch mixes suffix and ordinary keys. */
+  #filterMixed(
+    suffix: GroupedDecimalSuffixBitmap,
+    _vector: Vector,
+    bytes: Uint8Array,
+    offsets: Int32Array,
+    validity: Uint32Array | null,
+    gids: Int32Array,
+    length: number,
+    active: Uint16Array,
+    startK: number,
+    count: number,
+    scalar: boolean,
+    out: Selection,
+  ): void {
+    const vids = this.#vids;
+    const singleRow = this.#singleRow;
+    const singleSel = this.#singleSel;
+    for (let k = startK; k < count; k++) {
+      const row = active[k] ?? 0;
+      if (validity !== null && ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0) continue;
+      const group = scalar ? 0 : (gids[row] ?? 0);
+      const from = offsets[row] ?? 0;
+      const to = offsets[row + 1] ?? 0;
+      const membership = suffix.insertBytes(group, bytes, from, to);
+      if (membership !== null) {
+        if (membership) out.rows[out.count++] = row;
+        continue;
+      }
+      singleRow[0] = row;
+      this.#values.assign(this.#one, length, singleSel, vids);
+      const id = vids[row] ?? 0;
+      if (group < BITMAP_GROUPS ? this.#mark(group, id) : this.#insert(group, id))
+        out.rows[out.count++] = row;
+    }
+  }
+
   /** Snapshot logical membership, not hash-slot identities. Undefined is a bounded
    * scan checkpoint for sparse bitmap words / long pair arrays. */
   *members(scalar: boolean): Generator<{ group: number; id: number } | undefined, void, void> {
+    if (this.#bitmapMode === true && this.#suffix !== null && this.#suffix.count > 0) {
+      yield* this.#suffix.members();
+    }
     if (scalar) {
+      if (this.#bitmapMode === true && this.#bitmaps !== null) {
+        const bits = this.#bitmaps[0];
+        if (bits) {
+          for (let word = 0; word < bits.length; word++) {
+            const mask = bits[word] ?? 0;
+            if (mask !== 0)
+              for (let b = 0; b < 32; b++)
+                if ((mask & (1 << b)) !== 0) yield { group: 0, id: 32 * word + b };
+            if ((word & 511) === 511) yield;
+          }
+        }
+        return;
+      }
       for (let id = 0; id < this.#values.groupCount; id++) {
         if (this.#seen[id] === 1) yield { group: 0, id };
         if ((id & 511) === 511) yield;
@@ -205,9 +368,17 @@ export class DistinctSet {
   }
 
   memberBytes(id: number): number {
+    if (id < 0) {
+      if (this.#suffix === null) throw new Error("Missing DISTINCT suffix bitmap");
+      return this.#suffix.memberBytes(id);
+    }
     return this.#values.keyBytes(0, id, 1);
   }
   memberValue(id: number): ReturnType<GroupTable["emitKey"]> {
+    if (id < 0) {
+      if (this.#suffix === null) throw new Error("Missing DISTINCT suffix bitmap");
+      return this.#suffix.memberValue(id, this.#type);
+    }
     return this.#values.emitKey(0, id, 1);
   }
 
@@ -285,6 +456,8 @@ export class DistinctSet {
     this.#one.length = 0;
     this.#bitmaps?.fill(undefined);
     this.#bitmaps = null;
+    this.#suffix?.close();
+    this.#suffix = null;
     this.#values.close();
     this.#memory.close();
   }

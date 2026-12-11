@@ -19,17 +19,29 @@ import {
   type PushResult,
   type Transfer,
 } from "./pipeline.js";
-import { RadixScratch, isByteCollation, mergeSortJob } from "./sort-keys.js";
+import {
+  RadixScratch,
+  isByteCollation,
+  mergeSortJob,
+  msdSort4,
+  msdStackWords,
+} from "./sort-keys.js";
 import { lsdSortIds } from "./sort-lsd.js";
-import { Slice, runSliced, type SlicedJob } from "./slices.js";
+import { SLICE_ROWS, Slice, runSliced, type SlicedJob } from "./slices.js";
 import { frameTransferList } from "./frame-buffers.js";
 import { Charge } from "./spill-pool.js";
 import {
+  compareColumnarRow,
+  computeCommonPrefix,
+  encodeDictionaryKey,
   encodeNumericColumns,
+  extractTextTuples,
   gatherBytes,
   gatherColumn,
   gatherSource,
   moveGatherColumn,
+  partitionNulls,
+  rankDictionary,
   retireGatherChunk,
   numericWordCount,
   varlenGatherBytes,
@@ -57,6 +69,16 @@ const COLUMNAR_WINDOW_MIN = 4_096;
 function payloadType(type: PhysicalType): boolean {
   return numericWordCount(type) > 0 || type.kind === "text" || type.kind === "bytes";
 }
+
+function copyTupleIds(
+  tuples: Uint32Array,
+  ids: Int32Array,
+  from: number,
+  to: number,
+  dstOffset: number,
+): void {
+  for (let i = from; i < to; i++) ids[dstOffset + i] = tuples[i * 4 + 3] ?? 0;
+}
 export function columnarNumericSort(spec: SortSpec): boolean {
   return (
     (spec.limit === null || spec.offset + spec.limit >= COLUMNAR_WINDOW_MIN) &&
@@ -68,6 +90,26 @@ export function columnarNumericSort(spec: SortSpec): boolean {
     spec.keys.every((key) => {
       const type = spec.types[key.column];
       return type !== undefined && numericWordCount(type) > 0 && isByteCollation(key.collation);
+    })
+  );
+}
+
+/** Columnar sort eligibility: numeric and C-collation text/bytes keys over supported payloads. */
+export function columnarSort(spec: SortSpec): boolean {
+  return (
+    (spec.limit === null || spec.offset + spec.limit >= COLUMNAR_WINDOW_MIN) &&
+    !spec.withTies &&
+    spec.keys.length > 0 &&
+    spec.keys.length <= 4 &&
+    spec.types.length <= 16 &&
+    spec.types.every(payloadType) &&
+    spec.keys.every((key) => {
+      const type = spec.types[key.column];
+      return (
+        type !== undefined &&
+        isByteCollation(key.collation) &&
+        (numericWordCount(type) > 0 || type.kind === "text" || type.kind === "bytes")
+      );
     })
   );
 }
@@ -219,15 +261,13 @@ export class ColumnarSortOperator implements Operator {
     if (this.#slice.due()) yield;
     let bytes = 0;
     try {
-      const prepared =
-        this.#fallback === null && this.#bounded(batch)
-          ? yield* this.#dictionaryBatch(batch)
-          : { batch, bytes: 0 };
+      const isBounded = this.#fallback === null && this.#bounded(batch);
+      const prepared = isBounded ? yield* this.#dictionaryBatch(batch) : { batch, bytes: 0 };
       bytes = prepared?.bytes ?? 0;
       const work =
         prepared === null
           ? this.#external().then(() => this.#forward(batch))
-          : this.#add(prepared.batch, batch);
+          : this.#add(prepared.batch, batch, isBounded);
       if (isPromise(work)) yield work;
     } finally {
       if (bytes) this.#charge.free(bytes);
@@ -317,7 +357,7 @@ export class ColumnarSortOperator implements Operator {
   #bounded(batch: Batch): boolean {
     if (batch.length > BATCH_ROWS) return false;
     let variableBytes = 0;
-    return batch.columns.every((vector) => {
+    for (const vector of batch.columns) {
       const flat =
         vector.form === "flat"
           ? vector
@@ -325,10 +365,73 @@ export class ColumnarSortOperator implements Operator {
             ? vector.value
             : vector.dictionary;
       if (flat.data.layout === "varlen") variableBytes += flat.data.bytes.byteLength;
-      // Bound the combined payload of one row, including constant/dictionary expansion.
-      // The general path owns larger rows and its progress-loan/error contract.
-      return variableBytes <= MAX_INPUT_BYTES;
-    });
+    }
+    // Fast check: when the entire batch's varlen storage fits in MAX_INPUT_BYTES, no single row
+    // can exceed MAX_INPUT_BYTES either.
+    if (variableBytes <= MAX_INPUT_BYTES) return true;
+    // Fast per-column upper bound: sum of max single-value length per varlen column.
+    // Proves wide batches (e.g. 2048 rows × 150 B) fit in one tight scan per varlen column.
+    const sel = batch.selection;
+    const count = sel === null ? batch.length : sel.count;
+    const rows = sel === null ? null : sel.rows;
+    let maxSum = 0;
+    for (const vector of batch.columns) {
+      let colMax = 0;
+      if (vector.form === "flat") {
+        if (vector.data.layout !== "varlen") continue;
+        const offsets = vector.data.offsets;
+        if (rows === null) {
+          for (let i = 0; i < count; i++) {
+            const len = (offsets[i + 1] ?? 0) - (offsets[i] ?? 0);
+            if (len > colMax) colMax = len;
+          }
+        } else {
+          for (let k = 0; k < count; k++) {
+            const r = rows[k] ?? 0;
+            const len = (offsets[r + 1] ?? 0) - (offsets[r] ?? 0);
+            if (len > colMax) colMax = len;
+          }
+        }
+      } else if (vector.form === "constant") {
+        if (vector.value.data.layout !== "varlen") continue;
+        colMax = (vector.value.data.offsets[1] ?? 0) - (vector.value.data.offsets[0] ?? 0);
+      } else {
+        if (vector.dictionary.data.layout !== "varlen") continue;
+        const offsets = vector.dictionary.data.offsets;
+        const dLen = vector.dictionary.length;
+        for (let i = 0; i < dLen; i++) {
+          const len = (offsets[i + 1] ?? 0) - (offsets[i] ?? 0);
+          if (len > colMax) colMax = len;
+        }
+      }
+      maxSum += colMax;
+    }
+    if (maxSum <= MAX_INPUT_BYTES) return true;
+    // Exact per-row fallback only when column maxima sum above MAX_INPUT_BYTES.
+    let maxRow = 0;
+    for (let k = 0; k < count; k++) {
+      const row = rows === null ? k : (rows[k] ?? 0);
+      let rowBytes = 0;
+      for (const vector of batch.columns) {
+        if (vector.form === "flat") {
+          if (vector.data.layout === "varlen")
+            rowBytes += (vector.data.offsets[row + 1] ?? 0) - (vector.data.offsets[row] ?? 0);
+        } else if (vector.form === "constant") {
+          if (vector.value.data.layout === "varlen")
+            rowBytes += (vector.value.data.offsets[1] ?? 0) - (vector.value.data.offsets[0] ?? 0);
+        } else if (vector.dictionary.data.layout === "varlen") {
+          const code = vector.codes[row] ?? 0;
+          rowBytes +=
+            (vector.dictionary.data.offsets[code + 1] ?? 0) -
+            (vector.dictionary.data.offsets[code] ?? 0);
+        }
+      }
+      if (rowBytes > maxRow) {
+        maxRow = rowBytes;
+        if (maxRow > MAX_INPUT_BYTES) return false;
+      }
+    }
+    return true;
   }
 
   #forward(batch: Batch): void | Promise<void> {
@@ -337,10 +440,11 @@ export class ColumnarSortOperator implements Operator {
     return fallback.push(batch) === "blocked" ? fallback.ready() : undefined;
   }
 
-  #add(batch: Batch, original: Batch = batch): void | Promise<void> {
+  #add(batch: Batch, original: Batch = batch, bounded = false): void | Promise<void> {
     this.#check();
     if (this.#fallback !== null) return this.#forward(batch);
-    if (!this.#bounded(batch)) return this.#external().then(() => this.#forward(batch));
+    if (!bounded && !this.#bounded(batch))
+      return this.#external().then(() => this.#forward(original));
     const before = this.#store.rows,
       count = batch.selection?.count ?? batch.length;
     if (this.#store.append(batch.columns, batch.selection?.rows ?? null, 0, count) === count)
@@ -520,18 +624,30 @@ export class ColumnarSortOperator implements Operator {
       this.#ids = new Int32Array(0);
       return true;
     }
+    const allFixedKeys = this.spec.keys.every((key) => {
+      const type = this.spec.types[key.column];
+      return (
+        type !== undefined && (numericWordCount(type) > 0 || this.#dictionaries[key.column] != null)
+      );
+    });
+    if (!allFixedKeys) return yield* this.#orderText(n);
     let words = 0;
+    let dictScratch = 0;
     const groups: number[] = [];
     for (const key of this.spec.keys) {
       const type = this.spec.types[key.column];
       if (type === undefined) throw new TypeError("Missing key type");
-      const count = numericWordCount(type) + Number(this.#store.hasNulls(key.column));
+      const dict = this.#dictionaries[key.column];
+      const baseWords = dict != null ? 1 : numericWordCount(type);
+      const count = baseWords + Number(this.#store.hasNulls(key.column));
       words += count;
       groups.push(count);
+      if (dict != null) dictScratch = Math.max(dictScratch, dict.vector().length * 12 + 256);
     }
     const bytes =
       META_BYTES +
       (words + 2) * n * 4 +
+      dictScratch +
       // Cached chunk refs/typed views and dynamic-array growth overlap.
       this.spec.types.length * (512 + this.#store.chunkCount * 256);
     if (n > 0x7fff_ffff || !this.#charge.allocate(bytes)) return false;
@@ -541,14 +657,35 @@ export class ColumnarSortOperator implements Operator {
     this.#temporary = new Int32Array(n);
     this.#floating = new Float64Array(1);
     this.#floatingWords = new Uint32Array(this.#floating.buffer);
-    yield* encodeNumericColumns(
-      this.#store,
-      this.spec.keys,
-      this.#words,
-      this.#floating,
-      this.#floatingWords,
-      this.#slice,
-    );
+    let wordAt = 0;
+    for (let k = 0; k < this.spec.keys.length; k++) {
+      const key = this.spec.keys[k];
+      const count = groups[k] ?? 0;
+      if (key === undefined) continue;
+      const dict = this.#dictionaries[key.column];
+      if (dict != null) {
+        const d = dict.vector().length;
+        const order = new Int32Array(d);
+        const temp = new Int32Array(d);
+        const ranks = new Uint32Array(d);
+        yield* rankDictionary(dict, key.direction, order, temp, ranks, this.#slice);
+        const hasNull = this.#store.hasNulls(key.column);
+        const header = hasNull ? (this.#words[wordAt++] ?? null) : null;
+        const low = this.#words[wordAt++];
+        if (low === undefined) throw new TypeError("Missing dictionary sort word");
+        yield* encodeDictionaryKey(this.#store, key, ranks, header, low, this.#slice);
+      } else {
+        yield* encodeNumericColumns(
+          this.#store,
+          [key],
+          this.#words.slice(wordAt, wordAt + count),
+          this.#floating,
+          this.#floatingWords,
+          this.#slice,
+        );
+        wordAt += count;
+      }
+    }
     if (n >= SMALL_SORT) {
       if (this.context.columnarCompression !== false) {
         this.#compression = new SortKeyCompression(this.#charge);
@@ -605,6 +742,182 @@ export class ColumnarSortOperator implements Operator {
               return false;
           if (this.#slice.due()) yield;
         }
+    return true;
+  }
+
+  /** Columnar text sort: raw 12-byte prefix + LCP + 4-word MSD radix + partial radix select. */
+  *#orderText(n: number): SlicedJob<boolean> {
+    const key0 = this.spec.keys[0];
+    if (key0 === undefined) return false;
+    const key0Dict = this.#dictionaries[key0.column];
+    const key0IsPlainText =
+      key0Dict == null &&
+      (this.spec.types[key0.column]?.kind === "text" ||
+        this.spec.types[key0.column]?.kind === "bytes");
+    const nullable0 = this.#store.hasNulls(key0.column);
+    const stackWords = msdStackWords(n);
+    const dictScratch = key0Dict != null ? key0Dict.vector().length * 12 + 256 : 0;
+    const extraWords = key0IsPlainText ? (nullable0 ? n * 4 : 0) : 3 * n * 4;
+    const bytes =
+      META_BYTES +
+      (1 + 4 + 4) * n * 4 +
+      stackWords * 4 +
+      extraWords +
+      dictScratch +
+      this.spec.types.length * (512 + this.#store.chunkCount * 256);
+    if (n > 0x7fff_ffff || !this.#charge.allocate(bytes)) return false;
+    this.#scratchBytes = bytes;
+    for (let c = 0; c < this.spec.types.length; c++)
+      this.#columns.push(yield* gatherSource(this.#store, c, this.#slice));
+    const shift = this.#store.chunkShift;
+    const mask = this.#store.chunkMask;
+    const ids = (this.#ids = new Int32Array(n));
+    const wantLo = Math.min(n, this.spec.offset);
+    const wantHi = this.spec.limit === null ? n : Math.min(n, wantLo + this.spec.limit);
+    const tuples = new Uint32Array(n * 4);
+    const scratch = new Uint32Array(n * 4);
+    const stack = new Int32Array(stackWords);
+    this.#radix = new RadixScratch();
+    const columns = this.#columns;
+    const dictionaries = this.#dictionaries;
+    const keys = this.spec.keys;
+    if (key0IsPlainText) {
+      const col0 = columns[key0.column];
+      if (col0 === undefined) return false;
+      const desc0 = key0.direction === "desc";
+      if (nullable0) {
+        const nonNullIds = new Int32Array(n);
+        const { nullStart, nullCount, nonNullStart, nonNullCount } = yield* partitionNulls(
+          col0,
+          n,
+          key0.nulls === "first",
+          ids,
+          nonNullIds,
+          this.#slice,
+        );
+        if (
+          nullCount > 1 &&
+          keys.length > 1 &&
+          nullStart < wantHi &&
+          nullStart + nullCount > wantLo
+        ) {
+          const nullSlice = ids.subarray(nullStart, nullStart + nullCount);
+          const temp = new Int32Array(scratch.buffer, scratch.byteOffset, nullCount);
+          yield* mergeSortJob(
+            nullSlice,
+            temp,
+            (a, b) => compareColumnarRow(columns, dictionaries, keys, 1, -1, a, b, shift, mask),
+            this.#slice,
+          );
+        }
+        if (nonNullCount > 0 && nonNullStart < wantHi && nonNullStart + nonNullCount > wantLo) {
+          const lcp = yield* computeCommonPrefix(col0, this.#slice);
+          yield* extractTextTuples(
+            col0,
+            nonNullIds,
+            nonNullCount,
+            lcp,
+            desc0,
+            shift,
+            mask,
+            tuples,
+            this.#slice,
+          );
+          const localLo = Math.max(0, wantLo - nonNullStart);
+          const localHi = Math.min(nonNullCount, wantHi - nonNullStart);
+          yield* msdSort4(
+            tuples,
+            scratch,
+            nonNullCount,
+            (a, b) => compareColumnarRow(columns, dictionaries, keys, 0, lcp, a, b, shift, mask),
+            this.#slice,
+            this.#radix,
+            stack,
+            localLo,
+            localHi,
+          );
+          for (let at = localLo; at < localHi; at += SLICE_ROWS) {
+            copyTupleIds(tuples, ids, at, Math.min(localHi, at + SLICE_ROWS), nonNullStart);
+            if (this.#slice.due()) yield;
+          }
+        }
+      } else {
+        const lcp = yield* computeCommonPrefix(col0, this.#slice);
+        yield* extractTextTuples(col0, null, n, lcp, desc0, shift, mask, tuples, this.#slice);
+        yield* msdSort4(
+          tuples,
+          scratch,
+          n,
+          (a, b) => compareColumnarRow(columns, dictionaries, keys, 0, lcp, a, b, shift, mask),
+          this.#slice,
+          this.#radix,
+          stack,
+          wantLo,
+          wantHi,
+        );
+        for (let at = wantLo; at < wantHi; at += SLICE_ROWS) {
+          copyTupleIds(tuples, ids, at, Math.min(wantHi, at + SLICE_ROWS), 0);
+          if (this.#slice.due()) yield;
+        }
+      }
+    } else {
+      // Leading key is numeric or dictionary-encoded text; a later key is plain text.
+      const w0 = new Uint32Array(n);
+      const w1 = new Uint32Array(n);
+      const w2 = new Uint32Array(n);
+      if (key0Dict != null) {
+        const d = key0Dict.vector().length;
+        const ranks = new Uint32Array(d);
+        yield* rankDictionary(
+          key0Dict,
+          key0.direction,
+          new Int32Array(d),
+          new Int32Array(d),
+          ranks,
+          this.#slice,
+        );
+        if (nullable0) yield* encodeDictionaryKey(this.#store, key0, ranks, w0, w1, this.#slice);
+        else yield* encodeDictionaryKey(this.#store, key0, ranks, null, w0, this.#slice);
+      } else {
+        this.#floating = new Float64Array(1);
+        this.#floatingWords = new Uint32Array(this.#floating.buffer);
+        const type0 = this.spec.types[key0.column];
+        if (type0 === undefined) return false;
+        const count0 = numericWordCount(type0) + Number(nullable0);
+        const wordSlices = count0 === 1 ? [w0] : count0 === 2 ? [w0, w1] : [w0, w1, w2];
+        yield* encodeNumericColumns(
+          this.#store,
+          [key0],
+          wordSlices,
+          this.#floating,
+          this.#floatingWords,
+          this.#slice,
+        );
+      }
+      for (let i = 0; i < n; i++) {
+        const at = i * 4;
+        tuples[at] = w0[i] ?? 0;
+        tuples[at + 1] = w1[i] ?? 0;
+        tuples[at + 2] = w2[i] ?? 0;
+        tuples[at + 3] = i;
+        if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && this.#slice.due()) yield;
+      }
+      yield* msdSort4(
+        tuples,
+        scratch,
+        n,
+        (a, b) => compareColumnarRow(columns, dictionaries, keys, 1, -1, a, b, shift, mask),
+        this.#slice,
+        this.#radix,
+        stack,
+        wantLo,
+        wantHi,
+      );
+      for (let at = wantLo; at < wantHi; at += SLICE_ROWS) {
+        copyTupleIds(tuples, ids, at, Math.min(wantHi, at + SLICE_ROWS), 0);
+        if (this.#slice.due()) yield;
+      }
+    }
     return true;
   }
 
