@@ -19,10 +19,499 @@ import { type Operator, type PushResult, YIELD_INTERVAL_MS } from "../pipeline.j
 import { Slice, runSliced, type SlicedJob } from "../slices.js";
 import { Charged, GroupTable } from "./groups.js";
 import { orderedSetArguments } from "./ordered-set.js";
-import { selectNumber } from "./selection.js";
 
 type AggregateRel = Extract<Rel, { op: "aggregate" }>;
 const EMPTY: Batch = { length: 1, selection: null, columns: [] };
+const SELECT_STEP_BUDGET = 65536;
+
+interface SelectState {
+  lo: number;
+  hi: number;
+  depth: number;
+}
+
+/** Partition NaNs out of `(values[from .. to)` in one pass; returns the split index.
+ * Ascending places NaNs in `[split .. to)`; descending places NaNs in `[from .. split)`.
+ */
+function partitionNaNs(
+  values: Float64Array,
+  from: number,
+  to: number,
+  descending: boolean,
+): number {
+  if (descending) {
+    let split = from;
+    for (let i = from; i < to; i++) {
+      const v = values[i] ?? 0;
+      if (v !== v) {
+        values[i] = values[split] ?? 0;
+        values[split++] = v;
+      }
+    }
+    return split;
+  }
+  let split = to;
+  for (let i = from; i < split;) {
+    const v = values[i] ?? 0;
+    if (v !== v) {
+      values[i] = values[--split] ?? 0;
+      values[split] = v;
+    } else {
+      i++;
+    }
+  }
+  return split;
+}
+
+/** Synchronous insertion sort on NaN-free `(values[lo .. hi)`. */
+function insertionSortPure(
+  values: Float64Array,
+  lo: number,
+  hi: number,
+  descending: boolean,
+): void {
+  if (descending) {
+    for (let i = lo + 1; i < hi; i++) {
+      const v = values[i] ?? 0;
+      let j = i - 1;
+      while (j >= lo && (values[j] ?? 0) < v) {
+        values[j + 1] = values[j] ?? 0;
+        j--;
+      }
+      values[j + 1] = v;
+    }
+  } else {
+    for (let i = lo + 1; i < hi; i++) {
+      const v = values[i] ?? 0;
+      let j = i - 1;
+      while (j >= lo && (values[j] ?? 0) > v) {
+        values[j + 1] = values[j] ?? 0;
+        j--;
+      }
+      values[j + 1] = v;
+    }
+  }
+}
+
+/** Synchronous heapsort fallback on NaN-free `(values[lo .. hi)` with bounded-slice yielding. */
+function* heapsortPure(
+  values: Float64Array,
+  lo: number,
+  hi: number,
+  descending: boolean,
+  slice: Slice,
+): SlicedJob<void> {
+  const n = hi - lo;
+  let ticks = 0;
+  const sift = (root: number, size: number): void => {
+    if (descending) {
+      for (;;) {
+        let child = 2 * root + 1;
+        if (child >= size) return;
+        let cv = values[lo + child] ?? 0;
+        if (child + 1 < size) {
+          const rv = values[lo + child + 1] ?? 0;
+          if (rv < cv) {
+            child++;
+            cv = rv;
+          }
+        }
+        const rv = values[lo + root] ?? 0;
+        if (rv <= cv) return;
+        values[lo + root] = cv;
+        values[lo + child] = rv;
+        root = child;
+      }
+    } else {
+      for (;;) {
+        let child = 2 * root + 1;
+        if (child >= size) return;
+        let cv = values[lo + child] ?? 0;
+        if (child + 1 < size) {
+          const rv = values[lo + child + 1] ?? 0;
+          if (rv > cv) {
+            child++;
+            cv = rv;
+          }
+        }
+        const rv = values[lo + root] ?? 0;
+        if (rv >= cv) return;
+        values[lo + root] = cv;
+        values[lo + child] = rv;
+        root = child;
+      }
+    }
+  };
+  for (let i = (n >>> 1) - 1; i >= 0; i--) {
+    sift(i, n);
+    if ((++ticks & 1023) === 0 && slice.due()) yield;
+  }
+  for (let i = n - 1; i > 0; i--) {
+    const tmp = values[lo] ?? 0;
+    values[lo] = values[lo + i] ?? 0;
+    values[lo + i] = tmp;
+    sift(0, i);
+    if ((++ticks & 1023) === 0 && slice.due()) yield;
+  }
+}
+
+/** Synchronous Floyd-Rivest / Hoare introselect step on NaN-free `values[state.lo .. state.hi)`.
+ * Returns 1 when `values[rank]` is in final position, -1 when heapsort fallback is needed,
+ * or 0 when `budget` is exhausted and caller should check cooperative yield.
+ */
+function selectPureStep(
+  values: Float64Array,
+  state: SelectState,
+  rank: number,
+  descending: boolean,
+  budget: number,
+): number {
+  let left = state.lo;
+  let right = state.hi - 1;
+  let depth = state.depth;
+  let work = 0;
+  if (descending) {
+    while (right - left >= 16) {
+      if (work >= budget) {
+        state.lo = left;
+        state.hi = right + 1;
+        state.depth = depth;
+        return 0;
+      }
+      if (--depth < 0) {
+        state.lo = left;
+        state.hi = right + 1;
+        state.depth = depth;
+        return -1;
+      }
+      const n = right - left + 1;
+      if (n > 600) {
+        const m = rank - left + 1;
+        const z = Math.log(n);
+        const s = 0.5 * Math.exp((2 * z) / 3);
+        const sd = 0.5 * Math.sqrt((z * s * (n - s)) / n) * (m - n * 0.5 < 0 ? -1 : 1);
+        const newLeft = Math.max(left, Math.floor(rank - (m * s) / n + sd));
+        const newRight = Math.min(right, Math.floor(rank + ((n - m) * s) / n + sd));
+        const sub: SelectState = {
+          lo: newLeft,
+          hi: newRight + 1,
+          depth: Math.max(depth, 16),
+        };
+        const subRes = selectPureStep(values, sub, rank, true, Number.MAX_SAFE_INTEGER);
+        if (subRes !== 1) {
+          state.lo = left;
+          state.hi = right + 1;
+          state.depth = subRes === -1 ? -1 : depth;
+          return subRes;
+        }
+        work += newRight - newLeft + 1;
+        const t = values[rank] ?? 0;
+        let i = left;
+        let j = right;
+        values[rank] = values[left] ?? 0;
+        values[left] = t;
+        if ((values[right] ?? 0) < t) {
+          values[left] = values[right] ?? 0;
+          values[right] = t;
+        }
+        while (i < j) {
+          const tmp = values[i] ?? 0;
+          values[i] = values[j] ?? 0;
+          values[j] = tmp;
+          i++;
+          j--;
+          while ((values[i] ?? 0) > t) i++;
+          while ((values[j] ?? 0) < t) j--;
+        }
+        if ((values[left] ?? 0) === t) {
+          values[left] = values[j] ?? 0;
+          values[j] = t;
+        } else {
+          j++;
+          values[right] = values[j] ?? 0;
+          values[j] = t;
+        }
+        work += n;
+        if (j <= rank) left = j + 1;
+        if (rank <= j) right = j - 1;
+        continue;
+      }
+      work += n;
+      const mid = left + ((right - left) >>> 1);
+      // Order left >= mid >= right, then move median to left + 1 so left and right are sentinels.
+      let a = values[left] ?? 0;
+      let b = values[mid] ?? 0;
+      let c = values[right] ?? 0;
+      if (a < b) {
+        const t = a;
+        a = b;
+        b = t;
+      }
+      if (b < c) {
+        const t = b;
+        b = c;
+        c = t;
+        if (a < b) {
+          const t2 = a;
+          a = b;
+          b = t2;
+        }
+      }
+      values[left] = a;
+      values[mid] = values[left + 1] ?? 0;
+      values[left + 1] = b;
+      values[right] = c;
+      const pivot = b;
+      let i = left + 1;
+      let j = right;
+      for (;;) {
+        do {
+          i++;
+        } while ((values[i] ?? 0) > pivot);
+        do {
+          j--;
+        } while ((values[j] ?? 0) < pivot);
+        if (i >= j) break;
+        const t = values[i] ?? 0;
+        values[i] = values[j] ?? 0;
+        values[j] = t;
+      }
+      values[left + 1] = values[j] ?? 0;
+      values[j] = pivot;
+      if (rank < j) right = j - 1;
+      else if (rank > j) left = j + 1;
+      else {
+        state.lo = rank;
+        state.hi = rank + 1;
+        return 1;
+      }
+    }
+  } else {
+    while (right - left >= 16) {
+      if (work >= budget) {
+        state.lo = left;
+        state.hi = right + 1;
+        state.depth = depth;
+        return 0;
+      }
+      if (--depth < 0) {
+        state.lo = left;
+        state.hi = right + 1;
+        state.depth = depth;
+        return -1;
+      }
+      const n = right - left + 1;
+      if (n > 600) {
+        const m = rank - left + 1;
+        const z = Math.log(n);
+        const s = 0.5 * Math.exp((2 * z) / 3);
+        const sd = 0.5 * Math.sqrt((z * s * (n - s)) / n) * (m - n * 0.5 < 0 ? -1 : 1);
+        const newLeft = Math.max(left, Math.floor(rank - (m * s) / n + sd));
+        const newRight = Math.min(right, Math.floor(rank + ((n - m) * s) / n + sd));
+        const sub: SelectState = {
+          lo: newLeft,
+          hi: newRight + 1,
+          depth: Math.max(depth, 16),
+        };
+        const subRes = selectPureStep(values, sub, rank, false, Number.MAX_SAFE_INTEGER);
+        if (subRes !== 1) {
+          state.lo = left;
+          state.hi = right + 1;
+          state.depth = subRes === -1 ? -1 : depth;
+          return subRes;
+        }
+        work += newRight - newLeft + 1;
+        const t = values[rank] ?? 0;
+        let i = left;
+        let j = right;
+        values[rank] = values[left] ?? 0;
+        values[left] = t;
+        if ((values[right] ?? 0) > t) {
+          values[left] = values[right] ?? 0;
+          values[right] = t;
+        }
+        while (i < j) {
+          const tmp = values[i] ?? 0;
+          values[i] = values[j] ?? 0;
+          values[j] = tmp;
+          i++;
+          j--;
+          while ((values[i] ?? 0) < t) i++;
+          while ((values[j] ?? 0) > t) j--;
+        }
+        if ((values[left] ?? 0) === t) {
+          values[left] = values[j] ?? 0;
+          values[j] = t;
+        } else {
+          j++;
+          values[right] = values[j] ?? 0;
+          values[j] = t;
+        }
+        work += n;
+        if (j <= rank) left = j + 1;
+        if (rank <= j) right = j - 1;
+        continue;
+      }
+      work += n;
+      const mid = left + ((right - left) >>> 1);
+      // Order left <= mid <= right, then move median to left + 1 so left and right are sentinels.
+      let a = values[left] ?? 0;
+      let b = values[mid] ?? 0;
+      let c = values[right] ?? 0;
+      if (a > b) {
+        const t = a;
+        a = b;
+        b = t;
+      }
+      if (b > c) {
+        const t = b;
+        b = c;
+        c = t;
+        if (a > b) {
+          const t2 = a;
+          a = b;
+          b = t2;
+        }
+      }
+      values[left] = a;
+      values[mid] = values[left + 1] ?? 0;
+      values[left + 1] = b;
+      values[right] = c;
+      const pivot = b;
+      let i = left + 1;
+      let j = right;
+      for (;;) {
+        do {
+          i++;
+        } while ((values[i] ?? 0) < pivot);
+        do {
+          j--;
+        } while ((values[j] ?? 0) > pivot);
+        if (i >= j) break;
+        const t = values[i] ?? 0;
+        values[i] = values[j] ?? 0;
+        values[j] = t;
+      }
+      values[left + 1] = values[j] ?? 0;
+      values[j] = pivot;
+      if (rank < j) right = j - 1;
+      else if (rank > j) left = j + 1;
+      else {
+        state.lo = rank;
+        state.hi = rank + 1;
+        return 1;
+      }
+    }
+  }
+  if (right > left) insertionSortPure(values, left, right + 1, descending);
+  state.lo = rank;
+  state.hi = rank + 1;
+  return 1;
+}
+
+/** Synchronous extreme scan on NaN-free `(values[from .. to)`: min if ascending, max if descending. */
+function extremePure(values: Float64Array, from: number, to: number, descending: boolean): number {
+  let best = values[from] ?? 0;
+  if (descending) {
+    for (let i = from + 1; i < to; i++) {
+      const v = values[i] ?? 0;
+      if (v > best) best = v;
+    }
+  } else {
+    for (let i = from + 1; i < to; i++) {
+      const v = values[i] ?? 0;
+      if (v < best) best = v;
+    }
+  }
+  return best;
+}
+
+function countAllChunk(ids: Int32Array, counts: Int32Array, from: number, to: number): void {
+  for (let row = from; row < to; row++) {
+    const id = ids[row] ?? 0;
+    counts[id] = (counts[id] ?? 0) + 1;
+  }
+}
+
+function countValidChunk(
+  ids: Int32Array,
+  valid: Uint8Array,
+  counts: Int32Array,
+  from: number,
+  to: number,
+): void {
+  for (let row = from; row < to; row++) {
+    if (valid[row]) {
+      const id = ids[row] ?? 0;
+      counts[id] = (counts[id] ?? 0) + 1;
+    }
+  }
+}
+
+function scatterAllChunk(
+  ids: Int32Array,
+  values: Float64Array,
+  heads: Int32Array,
+  scratch: Float64Array,
+  from: number,
+  to: number,
+  checkNaN: boolean,
+): boolean {
+  let hasNaN = false;
+  if (checkNaN) {
+    for (let row = from; row < to; row++) {
+      const id = ids[row] ?? 0;
+      const head = heads[id] ?? 0;
+      const v = values[row] ?? 0;
+      if (v !== v) hasNaN = true;
+      scratch[head] = v;
+      heads[id] = head + 1;
+    }
+  } else {
+    for (let row = from; row < to; row++) {
+      const id = ids[row] ?? 0;
+      const head = heads[id] ?? 0;
+      scratch[head] = values[row] ?? 0;
+      heads[id] = head + 1;
+    }
+  }
+  return hasNaN;
+}
+
+function scatterValidChunk(
+  ids: Int32Array,
+  valid: Uint8Array,
+  values: Float64Array,
+  heads: Int32Array,
+  scratch: Float64Array,
+  from: number,
+  to: number,
+  checkNaN: boolean,
+): boolean {
+  let hasNaN = false;
+  if (checkNaN) {
+    for (let row = from; row < to; row++) {
+      if (valid[row]) {
+        const id = ids[row] ?? 0;
+        const head = heads[id] ?? 0;
+        const v = values[row] ?? 0;
+        if (v !== v) hasNaN = true;
+        scratch[head] = v;
+        heads[id] = head + 1;
+      }
+    }
+  } else {
+    for (let row = from; row < to; row++) {
+      if (valid[row]) {
+        const id = ids[row] ?? 0;
+        const head = heads[id] ?? 0;
+        scratch[head] = values[row] ?? 0;
+        heads[id] = head + 1;
+      }
+    }
+  }
+  return hasNaN;
+}
 
 export function supportsPercentile(rel: AggregateRel, input: readonly PhysicalType[]): boolean {
   return (
@@ -82,6 +571,8 @@ export class PercentileOperator implements Operator {
   readonly #batchIds: Int32Array;
   readonly #values: Float64Array[] = [];
   readonly #valid: Uint8Array[] = [];
+  readonly #hasNull: boolean[] = [];
+  readonly #isFloat: boolean[] = [];
   readonly #scratch: Float64Array;
   readonly #counts: Int32Array;
   readonly #offsets: Int32Array;
@@ -123,9 +614,14 @@ export class PercentileOperator implements Operator {
       this.#counts = this.#memory.make(Int32Array, bound.groups + 1);
       this.#offsets = this.#memory.make(Int32Array, bound.groups + 1);
       this.#heads = this.#memory.make(Int32Array, bound.groups + 1);
-      for (let remaining = rel.aggregates.length; remaining > 0; remaining--) {
+      for (const call of rel.aggregates) {
         this.#values.push(this.#memory.make(Float64Array, bound.rows));
         this.#valid.push(this.#memory.make(Uint8Array, bound.rows));
+        this.#hasNull.push(false);
+        const order = call.orderBy[0];
+        this.#isFloat.push(
+          order?.expr.op === "column" && context.input[order.expr.index]?.kind === "float64",
+        );
       }
       this.#output = rel.aggregates.map((call) => context.arena.flat(call.type));
     } catch (error) {
@@ -157,6 +653,7 @@ export class PercentileOperator implements Operator {
       this.#ids.set(this.#batchIds.subarray(0, count), this.#rows);
     else if (this.#groups)
       for (let k = 0; k < count; k++) this.#ids[this.#rows + k] = this.#batchIds[rows[k] ?? 0] ?? 0;
+    const base = this.#rows;
     for (let c = 0; c < this.rel.aggregates.length; c++) {
       const order = this.rel.aggregates[c]?.orderBy[0]?.expr;
       if (order?.op !== "column") throw new TypeError("Missing ordered percentile input");
@@ -169,25 +666,33 @@ export class PercentileOperator implements Operator {
           ? v.data.values
           : null;
       if (source && v.form === "flat" && v.validity === null && batch.selection === null) {
-        values.set(source.subarray(0, count), this.#rows);
-        valid.fill(1, this.#rows, this.#rows + count);
+        values.set(source.subarray(0, count), base);
+        if (this.#hasNull[c]) valid.fill(1, base, base + count);
         continue;
       }
+      let hasNull = this.#hasNull[c] ?? false;
       for (let k = 0; k < count; k++) {
         const row = rows[k] ?? 0;
-        if (!isValidSlot(v, row)) continue;
-        if (source) values[this.#rows + k] = source[row] ?? NaN;
+        if (!isValidSlot(v, row)) {
+          if (!hasNull) {
+            hasNull = true;
+            this.#hasNull[c] = true;
+            valid.fill(1, 0, base + k);
+          }
+          continue;
+        }
+        if (source) values[base + k] = source[row] ?? NaN;
         else {
           const [flat, at] = slotOf(v, row),
             data = flat.data;
           if (data.layout !== "i32" && data.layout !== "f64")
             throw new TypeError("Invalid percentile layout");
-          values[this.#rows + k] = data.values[at] ?? NaN;
+          values[base + k] = data.values[at] ?? NaN;
         }
-        valid[this.#rows + k] = 1;
+        if (hasNull) valid[base + k] = 1;
       }
     }
-    this.#rows += count;
+    this.#rows = base + count;
     return "ready";
   }
   async ready(): Promise<void> {
@@ -207,8 +712,33 @@ export class PercentileOperator implements Operator {
       .finally(() => this.#close());
     return this.#pending;
   }
+  *#selectPure(
+    values: Float64Array,
+    from: number,
+    to: number,
+    rank: number,
+    descending: boolean,
+  ): SlicedJob<number> {
+    if (to - from <= 1) return values[rank] ?? 0;
+    const state: SelectState = {
+      lo: from,
+      hi: to,
+      depth: 2 * Math.ceil(Math.log2(to - from + 1)),
+    };
+    for (;;) {
+      const done = selectPureStep(values, state, rank, descending, SELECT_STEP_BUDGET);
+      if (done === 1) return values[rank] ?? 0;
+      if (done === -1) {
+        yield* heapsortPure(values, state.lo, state.hi, descending, this.#slice);
+        return values[rank] ?? 0;
+      }
+      if (this.#slice.due()) yield;
+    }
+  }
   *#emit(): SlicedJob<void> {
     const groups = this.#groups?.groupCount ?? 1;
+    const totalRows = this.#rows;
+    let countsAreAllRows = false;
     for (let c = 0; c < this.rel.aggregates.length; c++) {
       const call = this.rel.aggregates[c],
         compiled = this.#fractions[c],
@@ -218,30 +748,82 @@ export class PercentileOperator implements Operator {
       if (!call || !compiled || !output || !values || !valid)
         throw new TypeError("Missing percentile state");
       const descending = call.orderBy[0]?.direction === "desc";
-      this.#counts.fill(0);
-      this.#offsets.fill(0);
-      for (let row = 0; row < this.#rows; row++) {
-        if (valid[row]) {
-          const id = this.#ids[row] ?? 0;
-          this.#counts[id] = (this.#counts[id] ?? 0) + 1;
+      const hasNull = this.#hasNull[c] ?? false;
+      const checkNaN = this.#isFloat[c] ?? true;
+      let hasNaN = false;
+      let workBuf: Float64Array;
+      if (this.#groups === null && !hasNull) {
+        // Single group without NULLs: select directly on `values` without scatter copy.
+        this.#counts[0] = totalRows;
+        this.#offsets[0] = 0;
+        this.#offsets[1] = totalRows;
+        countsAreAllRows = true;
+        workBuf = values;
+        if (checkNaN) {
+          for (let at = 0; at < totalRows; at += 8192) {
+            const end = Math.min(at + 8192, totalRows);
+            for (let row = at; row < end; row++) {
+              const v = values[row] ?? 0;
+              if (v !== v) {
+                hasNaN = true;
+                break;
+              }
+            }
+            if (hasNaN) break;
+            if (this.#slice.due()) yield;
+          }
         }
-        if ((row & 8191) === 0 && this.#slice.due()) yield;
-      }
-      for (let g = 0; g < groups; g++)
-        this.#offsets[g + 1] = (this.#offsets[g] ?? 0) + (this.#counts[g] ?? 0);
-      this.#heads.set(this.#offsets);
-      for (let row = 0; row < this.#rows; row++) {
-        if (valid[row]) {
-          const id = this.#ids[row] ?? 0,
-            head = this.#heads[id] ?? 0;
-          this.#scratch[head] = values[row] ?? NaN;
-          this.#heads[id] = head + 1;
+      } else {
+        if (!hasNull && countsAreAllRows) {
+          // Reuse identical group counts and offsets from an earlier non-null aggregate.
+        } else {
+          this.#counts.fill(0, 0, groups + 1);
+          this.#offsets.fill(0, 0, groups + 1);
+          for (let at = 0; at < totalRows; at += 8192) {
+            const end = Math.min(at + 8192, totalRows);
+            if (hasNull) countValidChunk(this.#ids, valid, this.#counts, at, end);
+            else countAllChunk(this.#ids, this.#counts, at, end);
+            if (this.#slice.due()) yield;
+          }
+          for (let g = 0; g < groups; g++)
+            this.#offsets[g + 1] = (this.#offsets[g] ?? 0) + (this.#counts[g] ?? 0);
+          countsAreAllRows = !hasNull;
         }
-        if ((row & 8191) === 0 && this.#slice.due()) yield;
+        this.#heads.set(this.#offsets.subarray(0, groups + 1));
+        for (let at = 0; at < totalRows; at += 8192) {
+          const end = Math.min(at + 8192, totalRows);
+          const chunkNaN = hasNull
+            ? scatterValidChunk(
+                this.#ids,
+                valid,
+                values,
+                this.#heads,
+                this.#scratch,
+                at,
+                end,
+                checkNaN && !hasNaN,
+              )
+            : scatterAllChunk(
+                this.#ids,
+                values,
+                this.#heads,
+                this.#scratch,
+                at,
+                end,
+                checkNaN && !hasNaN,
+              );
+          if (chunkNaN) hasNaN = true;
+          if (this.#slice.due()) yield;
+        }
+        workBuf = this.#scratch;
       }
       output.vector.length = groups;
       output.validity.fill(0);
       output.vector.validity = output.validity;
+      const outData = output.vector.data;
+      if (outData.layout !== "i32" && outData.layout !== "f64")
+        throw new TypeError("Percentile result layout");
+      const outValues = outData.values;
       for (let g = 0; g < groups; g++) {
         this.#check();
         const fraction = compiled.evaluate(EMPTY, null);
@@ -258,37 +840,47 @@ export class PercentileOperator implements Operator {
         const count = this.#counts[g] ?? 0,
           from = this.#offsets[g] ?? 0;
         if (count === 0) continue;
+        const to = from + count;
         const position = p * (count - 1),
           low =
             call.fn === "percentile_disc"
               ? Math.max(Math.ceil(p * count), 1) - 1
               : Math.floor(position),
           high = call.fn === "percentile_disc" ? low : Math.ceil(position);
-        const lower = yield* selectNumber(
-          this.#scratch,
-          from,
-          from + count,
-          from + low,
-          descending,
-          this.#slice,
-        );
-        const upper =
-          low === high
-            ? lower
-            : yield* selectNumber(
-                this.#scratch,
-                from + low + 1,
-                from + count,
-                from + high,
-                descending,
-                this.#slice,
-              );
+        const rankLow = from + low;
+        const rankHigh = from + high;
+        let lower: number;
+        let upper: number;
+        if (!hasNaN) {
+          lower = yield* this.#selectPure(workBuf, from, to, rankLow, descending);
+          upper = low === high ? lower : extremePure(workBuf, rankLow + 1, to, descending);
+        } else if (!descending) {
+          const split = partitionNaNs(workBuf, from, to, false);
+          if (rankLow >= split) {
+            lower = NaN;
+            upper = NaN;
+          } else {
+            lower = yield* this.#selectPure(workBuf, from, split, rankLow, false);
+            upper =
+              low === high
+                ? lower
+                : rankHigh >= split
+                  ? NaN
+                  : extremePure(workBuf, rankLow + 1, split, false);
+          }
+        } else {
+          const split = partitionNaNs(workBuf, from, to, true);
+          if (rankLow < split) {
+            lower = NaN;
+            upper = low === high || rankHigh < split ? NaN : extremePure(workBuf, split, to, true);
+          } else {
+            lower = yield* this.#selectPure(workBuf, split, to, rankLow, true);
+            upper = low === high ? lower : extremePure(workBuf, rankLow + 1, to, true);
+          }
+        }
         const value =
           low === high ? lower : lower + (position - Math.floor(position)) * (upper - lower);
-        const data = output.vector.data;
-        if (data.layout !== "i32" && data.layout !== "f64")
-          throw new TypeError("Percentile result layout");
-        data.values[g] = value;
+        outValues[g] = value;
         output.validity[g >>> 5] = (output.validity[g >>> 5] ?? 0) | (1 << (g & 31));
         if (this.#slice.due()) yield;
       }

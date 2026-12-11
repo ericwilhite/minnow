@@ -144,7 +144,7 @@ export function* frameBounds(
         out.fill(n - 1, 0, n);
         continue;
       case "current-row":
-        if (frame.unit === "rows") for (let i = 0; i < n; i++) out[i] = i;
+        if (frame.unit === "rows") fillIdentity(out, n);
         else out.set((end ? peers.end : peers.start).subarray(0, n));
         continue;
     }
@@ -162,10 +162,7 @@ export function* frameBounds(
     const offset = offsetOf(bound);
     const sign = bound.kind === "preceding" ? -1 : 1;
     if (frame.unit === "rows") {
-      for (let i = 0; i < n; i++) {
-        const at = i + sign * offset;
-        out[i] = end ? Math.max(-1, Math.min(n - 1, at)) : Math.max(0, Math.min(n, at));
-      }
+      fillRowsOffset(out, n, sign * offset, end);
       continue;
     }
     if (frame.unit === "groups") {
@@ -289,6 +286,8 @@ export interface NumberResult {
   /** Optional per-output transition errors, surfaced by the operator at delivery. */
   readonly errors?: Uint8Array;
   big: bigint[] | null;
+  /** True when every row in `[0, n)` has `valid[i] === 1` (caller may skip bitmap assembly). */
+  allValid?: boolean;
 }
 
 /**
@@ -544,6 +543,327 @@ export function* aggregate(
     yield* bigExtremes(kind === "max", arg, peers, exclude, starts, ends, out, slice);
 }
 
+const FLOAT_CHUNK_ROWS = WINDOW_STEP_ROWS;
+const FLOAT_WORK_BUDGET = WINDOW_STEP_ROWS;
+const FLOAT_SAFE_ELEM_LIMIT = 1e148;
+const FLOAT_SAFE_SUM_LIMIT = 1e149;
+
+function fillIdentity(out: Int32Array, n: number): void {
+  for (let i = 0; i < n; i++) out[i] = i;
+}
+
+function fillRowsOffset(out: Int32Array, n: number, delta: number, end: boolean): void {
+  if (end) {
+    const hi = n - 1;
+    for (let i = 0; i < n; i++) {
+      const at = i + delta;
+      out[i] = at < -1 ? -1 : at > hi ? hi : at;
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      const at = i + delta;
+      out[i] = at < 0 ? 0 : at > n ? n : at;
+    }
+  }
+}
+
+function isRunningChunk(starts: Int32Array, from: number, to: number): boolean {
+  for (let i = from; i < to; i++) if ((starts[i] ?? 0) !== 0) return false;
+  return true;
+}
+
+function isIdentityEndsChunk(ends: Int32Array, from: number, to: number): boolean {
+  for (let i = from; i < to; i++) if ((ends[i] ?? 0) !== i) return false;
+  return true;
+}
+
+function maxEndChunk(ends: Int32Array, from: number, to: number, current: number): number {
+  let last = current;
+  for (let i = from; i < to; i++) {
+    const e = ends[i] ?? 0;
+    if (e > last) last = e;
+  }
+  return last;
+}
+
+/** Analyze `values[from .. to)` and `valid[from .. to)`:
+ * returns `{ allValid, maxAbs }` where `maxAbs < 0` flags any non-finite or >= 1e148 element.
+ */
+function analyzeFloatChunk(
+  values: Float64Array,
+  valid: Uint8Array,
+  from: number,
+  to: number,
+  allValid: boolean,
+  maxAbs: number,
+): { allValid: boolean; maxAbs: number } {
+  let ok = allValid;
+  let max = maxAbs;
+  for (let i = from; i < to; i++) {
+    if (valid[i] === 1) {
+      if (max >= 0) {
+        const v = values[i] ?? 0;
+        const a = v < 0 ? -v : v;
+        if (!(a < FLOAT_SAFE_ELEM_LIMIT)) max = -1;
+        else if (a > max) max = a;
+      }
+    } else {
+      ok = false;
+    }
+  }
+  return { allValid: ok, maxAbs: max };
+}
+
+/** Single-pass safe running SUM/AVG when every row is valid and frame ends at row i. */
+function floatRunningIdentitySafeChunk(
+  values: Float64Array,
+  outValues: Float64Array,
+  from: number,
+  to: number,
+  sum: number,
+  isAvg: boolean,
+): number {
+  let s = sum;
+  if (isAvg) {
+    for (let i = from; i < to; i++) {
+      s += values[i] ?? 0;
+      outValues[i] = s / (i + 1);
+    }
+  } else {
+    for (let i = from; i < to; i++) {
+      s += values[i] ?? 0;
+      outValues[i] = s;
+    }
+  }
+  return s;
+}
+
+function floatRunningPrefixSafeChunk(
+  values: Float64Array,
+  valid: Uint8Array,
+  allValid: boolean,
+  prefix: Float64Array,
+  counts: Int32Array,
+  from: number,
+  to: number,
+  sum: number,
+  count: number,
+): { sum: number; count: number } {
+  let s = sum;
+  let c = count;
+  if (allValid) {
+    for (let j = from; j < to; j++) {
+      s += values[j] ?? 0;
+      c++;
+      prefix[j + 1] = s;
+      counts[j + 1] = c;
+    }
+  } else {
+    for (let j = from; j < to; j++) {
+      if (valid[j] === 1) {
+        s += values[j] ?? 0;
+        c++;
+      }
+      prefix[j + 1] = s;
+      counts[j + 1] = c;
+    }
+  }
+  return { sum: s, count: c };
+}
+
+function floatRunningEmitSafeChunk(
+  ends: Int32Array,
+  prefix: Float64Array,
+  counts: Int32Array,
+  outValues: Float64Array,
+  outValid: Uint8Array,
+  from: number,
+  to: number,
+  isAvg: boolean,
+): boolean {
+  let allOutValid = true;
+  if (isAvg) {
+    for (let i = from; i < to; i++) {
+      const end = ends[i] ?? 0;
+      const count = end < 0 ? 0 : (counts[end + 1] ?? 0);
+      if (count > 0) {
+        outValid[i] = 1;
+        outValues[i] = (prefix[end + 1] ?? 0) / count;
+      } else {
+        outValid[i] = 0;
+        outValues[i] = 0;
+        allOutValid = false;
+      }
+    }
+  } else {
+    for (let i = from; i < to; i++) {
+      const end = ends[i] ?? 0;
+      const count = end < 0 ? 0 : (counts[end + 1] ?? 0);
+      if (count > 0) {
+        outValid[i] = 1;
+        outValues[i] = prefix[end + 1] ?? 0;
+      } else {
+        outValid[i] = 0;
+        outValues[i] = 0;
+        allOutValid = false;
+      }
+    }
+  }
+  return allOutValid;
+}
+
+/** Synchronous moving-frame safe SUM/AVG (EXCLUDE NO OTHERS, finite & overflow-impossible).
+ * Processes rows starting at `from` until `n` or `work >= FLOAT_WORK_BUDGET`; stops before
+ * a single frame exceeding `FLOAT_WORK_BUDGET` so the caller can yield inside it.
+ */
+function floatMovingSafeStep(
+  values: Float64Array,
+  valid: Uint8Array,
+  allValid: boolean,
+  starts: Int32Array,
+  ends: Int32Array,
+  outValues: Float64Array,
+  outValid: Uint8Array,
+  from: number,
+  n: number,
+  isAvg: boolean,
+  allOutValid: boolean,
+): { next: number; allOutValid: boolean; huge: boolean } {
+  let work = 0;
+  let ok = allOutValid;
+  let i = from;
+  if (allValid) {
+    if (isAvg) {
+      // Fast specialization for uniform trailing ROWS window: starts[i] = max(0, i - k), ends[i] = i.
+      if (n > 0 && (ends[from] ?? 0) === from) {
+        const lastIdx = Math.min(n - 1, from + 4095);
+        const k = lastIdx - (starts[lastIdx] ?? 0);
+        if (k >= 1 && k <= 32 && (ends[lastIdx] ?? 0) === lastIdx) {
+          const w = k + 1;
+          const chunkEnd = Math.min(n, from + Math.max(64, Math.floor(FLOAT_WORK_BUDGET / w)));
+          let uniform = true;
+          for (let t = from; t < chunkEnd; t++) {
+            const wantS = t > k ? t - k : 0;
+            if ((starts[t] ?? 0) !== wantS || (ends[t] ?? 0) !== t) {
+              uniform = false;
+              break;
+            }
+          }
+          if (uniform) {
+            const headEnd = Math.min(k, chunkEnd);
+            for (let t = from; t < headEnd; t++) {
+              let sum = 0;
+              for (let j = 0; j <= t; j++) sum += values[j] ?? 0;
+              outValues[t] = sum / (t + 1);
+            }
+            const bodyStart = Math.max(from, k);
+            if (w === 10) {
+              for (let t = bodyStart; t < chunkEnd; t++) {
+                outValues[t] =
+                  (0 +
+                    (values[t - 9] ?? 0) +
+                    (values[t - 8] ?? 0) +
+                    (values[t - 7] ?? 0) +
+                    (values[t - 6] ?? 0) +
+                    (values[t - 5] ?? 0) +
+                    (values[t - 4] ?? 0) +
+                    (values[t - 3] ?? 0) +
+                    (values[t - 2] ?? 0) +
+                    (values[t - 1] ?? 0) +
+                    (values[t] ?? 0)) /
+                  10;
+              }
+            } else {
+              for (let t = bodyStart; t < chunkEnd; t++) {
+                let sum = 0;
+                for (let j = t - k; j <= t; j++) sum += values[j] ?? 0;
+                outValues[t] = sum / w;
+              }
+            }
+            outValid.fill(1, from, chunkEnd);
+            return { next: chunkEnd, allOutValid: ok, huge: false };
+          }
+        }
+      }
+      for (; i < n; i++) {
+        const s = starts[i] ?? 0;
+        const e = ends[i] ?? 0;
+        const len = e - s + 1;
+        if (len <= 0) {
+          outValid[i] = 0;
+          outValues[i] = 0;
+          ok = false;
+          work++;
+          if (work >= FLOAT_WORK_BUDGET) return { next: i + 1, allOutValid: ok, huge: false };
+          continue;
+        }
+        if (len > FLOAT_WORK_BUDGET) return { next: i, allOutValid: ok, huge: true };
+        let sum = 0;
+        for (let j = s; j <= e; j++) sum += values[j] ?? 0;
+        outValid[i] = 1;
+        outValues[i] = sum / len;
+        work += len;
+        if (work >= FLOAT_WORK_BUDGET) return { next: i + 1, allOutValid: ok, huge: false };
+      }
+    } else {
+      for (; i < n; i++) {
+        const s = starts[i] ?? 0;
+        const e = ends[i] ?? 0;
+        const len = e - s + 1;
+        if (len <= 0) {
+          outValid[i] = 0;
+          outValues[i] = 0;
+          ok = false;
+          work++;
+          if (work >= FLOAT_WORK_BUDGET) return { next: i + 1, allOutValid: ok, huge: false };
+          continue;
+        }
+        if (len > FLOAT_WORK_BUDGET) return { next: i, allOutValid: ok, huge: true };
+        let sum = values[s] ?? 0;
+        for (let j = s + 1; j <= e; j++) sum += values[j] ?? 0;
+        outValid[i] = 1;
+        outValues[i] = sum;
+        work += len;
+        if (work >= FLOAT_WORK_BUDGET) return { next: i + 1, allOutValid: ok, huge: false };
+      }
+    }
+  } else {
+    for (; i < n; i++) {
+      const s = starts[i] ?? 0;
+      const e = ends[i] ?? 0;
+      const len = e - s + 1;
+      if (len <= 0) {
+        outValid[i] = 0;
+        outValues[i] = 0;
+        ok = false;
+        work++;
+        if (work >= FLOAT_WORK_BUDGET) return { next: i + 1, allOutValid: ok, huge: false };
+        continue;
+      }
+      if (len > FLOAT_WORK_BUDGET) return { next: i, allOutValid: ok, huge: true };
+      let sum = isAvg ? 0 : -0;
+      let count = 0;
+      for (let j = s; j <= e; j++) {
+        if (valid[j] === 1) {
+          sum += values[j] ?? 0;
+          count++;
+        }
+      }
+      if (count > 0) {
+        outValid[i] = 1;
+        outValues[i] = isAvg ? sum / count : sum;
+      } else {
+        outValid[i] = 0;
+        outValues[i] = 0;
+        ok = false;
+      }
+      work += len;
+      if (work >= FLOAT_WORK_BUDGET) return { next: i + 1, allOutValid: ok, huge: false };
+    }
+  }
+  return { next: n, allOutValid: ok, huge: false };
+}
+
 /** Float prefixes are read directly, without subtracting the signed-zero identity.
  * Restart moving/excluded frames with the full PG transition, including AVG's Sxx.
  */
@@ -559,20 +879,102 @@ function* floatAggregate(
   work: AggregateScratch | null,
   narrow: boolean,
 ): SlicedJob<void> {
-  const state = new WindowFloat(kind === "avg", kind === "sum" && narrow),
-    n = peers.n;
+  const n = peers.n;
+  const isAvg = kind === "avg";
   const running = exclude === "no-others" && (yield* isRunning(starts, n, slice));
   if (running) {
+    let last = -1;
+    let identity = true;
+    for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+      const end = Math.min(at + FLOAT_CHUNK_ROWS, n);
+      last = maxEndChunk(ends, at, end, last);
+      if (identity) identity = isIdentityEndsChunk(ends, at, end);
+      if (slice.due()) yield;
+    }
+    const scanTo = last + 1;
+    let allValid = true;
+    let maxAbs = narrow ? -1 : 0;
+    for (let at = 0; at < scanTo; at += FLOAT_CHUNK_ROWS) {
+      const res = analyzeFloatChunk(
+        arg.values,
+        arg.valid,
+        at,
+        Math.min(at + FLOAT_CHUNK_ROWS, scanTo),
+        allValid,
+        maxAbs,
+      );
+      allValid = res.allValid;
+      maxAbs = res.maxAbs;
+      if (slice.due()) yield;
+    }
+    const safe = !narrow && maxAbs >= 0 && maxAbs * scanTo < FLOAT_SAFE_SUM_LIMIT;
+    if (safe) {
+      if (allValid && identity) {
+        let sum = isAvg ? 0 : -0;
+        for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+          sum = floatRunningIdentitySafeChunk(
+            arg.values,
+            out.values,
+            at,
+            Math.min(at + FLOAT_CHUNK_ROWS, n),
+            sum,
+            isAvg,
+          );
+          if (slice.due()) yield;
+        }
+        out.valid.fill(1, 0, n);
+        out.allValid = true;
+        return;
+      }
+      const prefix =
+        work !== null && work.prefix.length > n ? work.prefix : new Float64Array(n + 1);
+      const counts = work !== null && work.counts.length > n ? work.counts : new Int32Array(n + 1);
+      let sum = isAvg ? 0 : -0;
+      let count = 0;
+      prefix[0] = sum;
+      counts[0] = 0;
+      for (let at = 0; at < scanTo; at += FLOAT_CHUNK_ROWS) {
+        const res = floatRunningPrefixSafeChunk(
+          arg.values,
+          arg.valid,
+          allValid,
+          prefix,
+          counts,
+          at,
+          Math.min(at + FLOAT_CHUNK_ROWS, scanTo),
+          sum,
+          count,
+        );
+        sum = res.sum;
+        count = res.count;
+        if (slice.due()) yield;
+      }
+      let allOutValid = true;
+      for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+        if (
+          !floatRunningEmitSafeChunk(
+            ends,
+            prefix,
+            counts,
+            out.values,
+            out.valid,
+            at,
+            Math.min(at + FLOAT_CHUNK_ROWS, n),
+            isAvg,
+          )
+        )
+          allOutValid = false;
+        if (slice.due()) yield;
+      }
+      out.allValid = allOutValid;
+      return;
+    }
+    const state = new WindowFloat(isAvg, kind === "sum" && narrow);
     const prefix = work !== null && work.prefix.length > n ? work.prefix : new Float64Array(n + 1);
     const counts = work !== null && work.counts.length > n ? work.counts : new Int32Array(n + 1);
     prefix[0] = state.sum;
     counts[0] = 0;
-    let last = -1;
     let firstError = -1;
-    for (let i = 0; i < n; i++) {
-      last = Math.max(last, ends[i] ?? -1);
-      if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
-    }
     for (let j = 0; j <= last; j++) {
       if (arg.valid[j] === 1) state.add(arg.values[j] ?? 0);
       if (out.errors === undefined) state.check();
@@ -587,11 +989,83 @@ function* floatAggregate(
         sum = prefix[end + 1] ?? 0;
       out.valid[i] = count > 0 ? 1 : 0;
       if (out.errors !== undefined) out.errors[i] = firstError >= 0 && end >= firstError ? 1 : 0;
-      out.values[i] = count === 0 ? 0 : kind === "avg" ? sum / count : sum;
+      out.values[i] = count === 0 ? 0 : isAvg ? sum / count : sum;
       if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
     }
     return;
   }
+  if (exclude === "no-others" && !narrow) {
+    let allValid = true;
+    let maxAbs = 0;
+    for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+      const res = analyzeFloatChunk(
+        arg.values,
+        arg.valid,
+        at,
+        Math.min(at + FLOAT_CHUNK_ROWS, n),
+        allValid,
+        maxAbs,
+      );
+      allValid = res.allValid;
+      maxAbs = res.maxAbs;
+      if (slice.due()) yield;
+    }
+    if (maxAbs >= 0 && maxAbs * n < FLOAT_SAFE_SUM_LIMIT) {
+      let i = 0;
+      let allOutValid = true;
+      while (i < n) {
+        const step = floatMovingSafeStep(
+          arg.values,
+          arg.valid,
+          allValid,
+          starts,
+          ends,
+          out.values,
+          out.valid,
+          i,
+          n,
+          isAvg,
+          allOutValid,
+        );
+        i = step.next;
+        allOutValid = step.allOutValid;
+        if (step.huge) {
+          const s = starts[i] ?? 0;
+          const e = ends[i] ?? 0;
+          let sum = isAvg ? 0 : -0;
+          let count = 0;
+          for (let at = s; at <= e; at += FLOAT_CHUNK_ROWS) {
+            const to = Math.min(at + FLOAT_CHUNK_ROWS - 1, e);
+            if (allValid) {
+              for (let j = at; j <= to; j++) sum += arg.values[j] ?? 0;
+              count += to - at + 1;
+            } else {
+              for (let j = at; j <= to; j++) {
+                if (arg.valid[j] === 1) {
+                  sum += arg.values[j] ?? 0;
+                  count++;
+                }
+              }
+            }
+            if (slice.due()) yield;
+          }
+          if (count > 0) {
+            out.valid[i] = 1;
+            out.values[i] = isAvg ? sum / count : sum;
+          } else {
+            out.valid[i] = 0;
+            out.values[i] = 0;
+            allOutValid = false;
+          }
+          i++;
+        }
+        if (slice.due()) yield;
+      }
+      out.allValid = allOutValid;
+      return;
+    }
+  }
+  const state = new WindowFloat(isAvg, kind === "sum" && narrow);
   const ranges = new Int32Array(6);
   for (let i = 0; i < n; i++) {
     state.reset();
@@ -614,7 +1088,7 @@ function* floatAggregate(
     }
     out.valid[i] = state.count > 0 ? 1 : 0;
     if (out.errors !== undefined) out.errors[i] = state.bad ? 1 : 0;
-    out.values[i] = state.count === 0 ? 0 : kind === "avg" ? state.sum / state.count : state.sum;
+    out.values[i] = state.count === 0 ? 0 : isAvg ? state.sum / state.count : state.sum;
     if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
   }
 }
@@ -668,9 +1142,9 @@ function better(v: number, best: number, max: boolean): boolean {
 
 /** Whether every frame starts at the partition's first row. */
 function* isRunning(starts: Int32Array, n: number, slice: Slice): SlicedJob<boolean> {
-  for (let i = 0; i < n; i++) {
-    if ((starts[i] ?? 0) !== 0) return false;
-    if ((i & (WINDOW_STEP_ROWS - 1)) === WINDOW_STEP_ROWS - 1 && slice.due()) yield;
+  for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+    if (!isRunningChunk(starts, at, Math.min(at + FLOAT_CHUNK_ROWS, n))) return false;
+    if (slice.due()) yield;
   }
   return true;
 }
@@ -684,6 +1158,46 @@ export interface AggregateScratch {
 export type RankingKind =
   "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile";
 
+function rankingSimpleChunk(
+  kind: Exclude<RankingKind, "ntile">,
+  peers: Peers,
+  outValues: Float64Array,
+  from: number,
+  to: number,
+): void {
+  const n = peers.n;
+  switch (kind) {
+    case "row_number":
+      for (let i = from; i < to; i++) outValues[i] = i + 1;
+      break;
+    case "rank": {
+      const start = peers.start;
+      for (let i = from; i < to; i++) outValues[i] = (start[i] ?? 0) + 1;
+      break;
+    }
+    case "dense_rank": {
+      const group = peers.group;
+      for (let i = from; i < to; i++) outValues[i] = (group[i] ?? 0) + 1;
+      break;
+    }
+    case "percent_rank": {
+      if (n <= 1) {
+        outValues.fill(0, from, to);
+      } else {
+        const start = peers.start;
+        const denom = n - 1;
+        for (let i = from; i < to; i++) outValues[i] = (start[i] ?? 0) / denom;
+      }
+      break;
+    }
+    case "cume_dist": {
+      const end = peers.end;
+      for (let i = from; i < to; i++) outValues[i] = ((end[i] ?? 0) + 1) / n;
+      break;
+    }
+  }
+}
+
 /** A ranking function; `buckets` is ntile's argument per row (NULL where `valid` is 0). */
 export function* ranking(
   kind: RankingKind,
@@ -693,45 +1207,33 @@ export function* ranking(
   slice: Slice,
 ): SlicedJob<void> {
   const n = peers.n;
+  if (kind !== "ntile") {
+    for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+      rankingSimpleChunk(kind, peers, out.values, at, Math.min(at + FLOAT_CHUNK_ROWS, n));
+      if (slice.due()) yield;
+    }
+    out.valid.fill(1, 0, n);
+    out.allValid = true;
+    return;
+  }
   for (let i = 0; i < n; i++) {
     if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
-    out.valid[i] = 1;
-    switch (kind) {
-      case "row_number":
-        out.values[i] = i + 1;
-        break;
-      case "rank":
-        out.values[i] = (peers.start[i] ?? i) + 1;
-        break;
-      case "dense_rank":
-        out.values[i] = (peers.group[i] ?? 0) + 1;
-        break;
-      case "percent_rank":
-        out.values[i] = n <= 1 ? 0 : (peers.start[i] ?? i) / (n - 1);
-        break;
-      case "cume_dist":
-        out.values[i] = ((peers.end[i] ?? i) + 1) / n;
-        break;
-      case "ntile": {
-        if (buckets?.valid[i] !== 1) {
-          out.valid[i] = 0;
-          out.values[i] = 0;
-          break;
-        }
-        const count = buckets.values[i] ?? 0;
-        if (count <= 0)
-          throw new WindowError("argument of ntile must be greater than zero", "22014");
-        // PostgreSQL: n / count rows per bucket, the first n % count buckets one row more.
-        const size = Math.floor(n / count);
-        const larger = n % count;
-        const boundary = larger * (size + 1);
-        out.values[i] =
-          i < boundary
-            ? Math.floor(i / (size + 1)) + 1
-            : larger + Math.floor((i - boundary) / Math.max(size, 1)) + 1;
-        break;
-      }
+    if (buckets?.valid[i] !== 1) {
+      out.valid[i] = 0;
+      out.values[i] = 0;
+      continue;
     }
+    out.valid[i] = 1;
+    const count = buckets.values[i] ?? 0;
+    if (count <= 0) throw new WindowError("argument of ntile must be greater than zero", "22014");
+    // PostgreSQL: n / count rows per bucket, the first n % count buckets one row more.
+    const size = Math.floor(n / count);
+    const larger = n % count;
+    const boundary = larger * (size + 1);
+    out.values[i] =
+      i < boundary
+        ? Math.floor(i / (size + 1)) + 1
+        : larger + Math.floor((i - boundary) / Math.max(size, 1)) + 1;
   }
 }
 
@@ -740,6 +1242,46 @@ export type ValueKind = "lag" | "lead" | "first_value" | "last_value" | "nth_val
 /** Result row index meaning SQL NULL / the function's default. */
 export const NULL_ROW = -1;
 export const DEFAULT_ROW = -2;
+
+function lagLeadChunk(
+  isLag: boolean,
+  amount: NumberArg | null,
+  out: Int32Array,
+  from: number,
+  to: number,
+  n: number,
+): void {
+  if (amount === null) {
+    if (isLag) {
+      for (let i = from; i < to; i++) out[i] = i > 0 ? i - 1 : DEFAULT_ROW;
+    } else {
+      const last = n - 1;
+      for (let i = from; i < to; i++) out[i] = i < last ? i + 1 : DEFAULT_ROW;
+    }
+    return;
+  }
+  const valid = amount.valid;
+  const vals = amount.values;
+  if (isLag) {
+    for (let i = from; i < to; i++) {
+      if (valid[i] !== 1) {
+        out[i] = NULL_ROW;
+        continue;
+      }
+      const target = i - (vals[i] ?? 0);
+      out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
+    }
+  } else {
+    for (let i = from; i < to; i++) {
+      if (valid[i] !== 1) {
+        out[i] = NULL_ROW;
+        continue;
+      }
+      const target = i + (vals[i] ?? 0);
+      out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
+    }
+  }
+}
 
 /**
  * A value function's source row for each row (or NULL_ROW / DEFAULT_ROW). `amount`: lag/lead's
@@ -756,19 +1298,17 @@ export function* values(
   slice: Slice,
 ): SlicedJob<void> {
   const n = peers.n;
+  if (kind === "lag" || kind === "lead") {
+    const isLag = kind === "lag";
+    for (let at = 0; at < n; at += FLOAT_CHUNK_ROWS) {
+      lagLeadChunk(isLag, amount, out, at, Math.min(at + FLOAT_CHUNK_ROWS, n), n);
+      if (slice.due()) yield;
+    }
+    return;
+  }
   const ranges = new Int32Array(6);
   for (let i = 0; i < n; i++) {
     if ((i & (SLICE_ROWS - 1)) === SLICE_ROWS - 1 && slice.due()) yield;
-    if (kind === "lag" || kind === "lead") {
-      if (amount !== null && amount.valid[i] !== 1) {
-        out[i] = NULL_ROW;
-        continue;
-      }
-      const offset = amount === null ? 1 : (amount.values[i] ?? 1);
-      const target = kind === "lag" ? i - offset : i + offset;
-      out[i] = target >= 0 && target < n ? target : DEFAULT_ROW;
-      continue;
-    }
     const k = membersOf(
       exclude,
       i,
