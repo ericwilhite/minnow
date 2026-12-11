@@ -802,30 +802,58 @@ export function extractRawKeysSync(
   let budget = work.left;
 
   if (validity === null) {
-    for (let k = startK; k < count; k++) {
-      const row = ids === null ? from + k : (ids[from + k] ?? 0);
-      nulls[k] = 0;
-      slots[k] = row;
-      const start = offsets[row] ?? 0;
-      const end = offsets[row + 1] ?? 0;
-      const len = end - start;
-      if (len > LONG_KEY_BYTES || spent + len >= budget) {
-        if (spent > 0) {
-          const due = work.spend(spent, slice);
-          spent = 0;
-          budget = work.left;
-          if (due) return -(k + 1);
+    if (ids === null) {
+      for (let k = startK; k < count; k++) {
+        const row = from + k;
+        nulls[k] = 0;
+        slots[k] = row;
+        const start = offsets[row] ?? 0;
+        const end = offsets[row + 1] ?? 0;
+        const len = end - start;
+        if (len > LONG_KEY_BYTES || spent + len >= budget) {
+          if (spent > 0) {
+            const due = work.spend(spent, slice);
+            spent = 0;
+            budget = work.left;
+            if (due) return -(k + 1);
+          }
+          if (len > LONG_KEY_BYTES || len >= budget) return k;
         }
-        if (len > LONG_KEY_BYTES || len >= budget) return k;
+        if (len >= 16) {
+          view ??= out.rawViewOf(bytes);
+          hashes[k] = xxHash32View(view, HASH_SEED, start, end);
+        } else {
+          hashes[k] = xxHash32(bytes, HASH_SEED, start, end);
+        }
+        hashes2[k] = 0;
+        spent += len;
       }
-      if (len >= 16) {
-        view ??= out.rawViewOf(bytes);
-        hashes[k] = xxHash32View(view, HASH_SEED, start, end);
-      } else {
-        hashes[k] = xxHash32(bytes, HASH_SEED, start, end);
+    } else {
+      for (let k = startK; k < count; k++) {
+        const row = ids[from + k] ?? 0;
+        nulls[k] = 0;
+        slots[k] = row;
+        const start = offsets[row] ?? 0;
+        const end = offsets[row + 1] ?? 0;
+        const len = end - start;
+        if (len > LONG_KEY_BYTES || spent + len >= budget) {
+          if (spent > 0) {
+            const due = work.spend(spent, slice);
+            spent = 0;
+            budget = work.left;
+            if (due) return -(k + 1);
+          }
+          if (len > LONG_KEY_BYTES || len >= budget) return k;
+        }
+        if (len >= 16) {
+          view ??= out.rawViewOf(bytes);
+          hashes[k] = xxHash32View(view, HASH_SEED, start, end);
+        } else {
+          hashes[k] = xxHash32(bytes, HASH_SEED, start, end);
+        }
+        hashes2[k] = 0;
+        spent += len;
       }
-      hashes2[k] = 0;
-      spent += len;
     }
   } else {
     for (let k = startK; k < count; k++) {

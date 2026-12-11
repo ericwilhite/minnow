@@ -24,11 +24,13 @@ import type { ByteCharge } from "../vector/varlen.js";
 import type { Vector } from "../vector/vector.js";
 import { KeyBatch } from "../keys/key-encoding.js";
 import {
+  HASH_SEED,
   KEY_STEP_BYTES,
   KeyScratch,
   KeyWork,
   bytesEqual,
   equalJob,
+  fmix32,
   shortKeyCompare,
   shortKeyCompareView,
   LONG_KEY_BYTES,
@@ -237,7 +239,7 @@ export class JoinTable {
       ? Math.min(DIRECT_LIMIT, Math.max(1024, 4 * rows))
       : useBits
         ? Math.min(DIRECT_LIMIT, Math.max(65_536, 64 * rows))
-        : Math.min(DIRECT_LIMIT, Math.max(16_384, 12 * rows));
+        : Math.min(DIRECT_LIMIT, Math.max(65_536, 36 * rows));
     let min = Infinity;
     let max = -Infinity;
     // Certify the complete float build; do not use the integer scratch scan for floats.
@@ -338,26 +340,27 @@ export class JoinTable {
         }
         if (store.chunkCount === 0) return true;
       } else if (this.multiplicity) {
-        let dup = false;
+        let dup = 0;
         for (let k = 0; k < store.chunkCount; k++) {
           const vector = store.chunk(column, k);
           const values = directValues(vector, floating);
           if (values === null) break;
-          for (let i = 0; i < vector.length; i++) {
+          const len = vector.length;
+          for (let i = 0; i < len; i++) {
             const index = (values[i] ?? 0) - min;
             const prev = heads[index] ?? 0;
-            if (prev !== 0) dup = true;
+            dup |= prev;
             heads[index] = prev + 1;
           }
-          this.inserted += vector.length;
+          this.inserted += len;
           startChunk = k + 1;
           if (k === store.chunkCount - 1) {
-            if (dup) this.unique = false;
+            if (dup !== 0) this.unique = false;
             return true;
           }
           if (slice.due()) yield;
         }
-        if (dup) this.unique = false;
+        if (dup !== 0) this.unique = false;
         if (store.chunkCount === 0) return true;
       } else {
         for (let k = 0; k < store.chunkCount; k++) {
@@ -992,6 +995,43 @@ export class JoinTable {
     heads: Int32Array,
     countMatches = true,
   ): number {
+    if (this.kind === "words") {
+      if (
+        this.#level !== 0 ||
+        this.#layout.parts.length !== 1 ||
+        this.#layout.nullSafeMask !== 0 ||
+        vector.form !== "flat"
+      )
+        return -1;
+      const data = vector.data;
+      if (this.#layout.width === 1 && data.layout === "i32") {
+        return lookupWordsI32(
+          data.values,
+          vector.validity,
+          rows,
+          count,
+          this.#slots,
+          this.#mask,
+          this.#shift,
+          heads,
+          countMatches,
+        );
+      }
+      if (this.#layout.width === 2 && data.layout === "int64" && data.values.repr === "safe") {
+        return lookupWordsSafeInt64(
+          data.values.values,
+          vector.validity,
+          rows,
+          count,
+          this.#slots,
+          this.#mask,
+          this.#shift,
+          heads,
+          countMatches,
+        );
+      }
+      return -1;
+    }
     if (this.kind !== "direct") return -1;
     const floating = this.#layout.parts[0] === "w2f";
     const values = directValues(vector, floating);
@@ -1382,6 +1422,7 @@ export class JoinTable {
     let budget = work.left;
 
     if (shortOnly) {
+      let pView = probeView;
       // Process in 64-row windows when touching so prefetched slots and key bytes stay in L1.
       const windowSize = useTouch ? 64 : count - startK;
       for (let wStart = startK; wStart < count; wStart += windowSize) {
@@ -1446,16 +1487,28 @@ export class JoinTable {
                       const tView = rawViews[tc] ?? null;
                       let compared: number;
                       if (tView !== null && pLen >= 4) {
-                        probeView ??= scratch.rawViewOf(probe);
-                        compared = shortKeyCompareView(
-                          tView,
-                          tBytes,
-                          ts,
-                          probeView,
-                          probe,
-                          pStart,
-                          pLen,
-                        );
+                        pView ??= scratch.rawViewOf(probe);
+                        let i = 0;
+                        compared = pLen;
+                        for (; i + 4 <= pLen; i += 4) {
+                          if (tView.getInt32(ts + i, true) !== pView.getInt32(pStart + i, true)) {
+                            for (let j = i; j < i + 4; j++) {
+                              if (tBytes[ts + j] !== probe[pStart + j]) {
+                                compared = -(j + 1);
+                                break;
+                              }
+                            }
+                            break;
+                          }
+                        }
+                        if (compared >= 0) {
+                          for (; i < pLen; i++) {
+                            if (tBytes[ts + i] !== probe[pStart + i]) {
+                              compared = -(i + 1);
+                              break;
+                            }
+                          }
+                        }
                       } else {
                         compared = shortKeyCompare(tBytes, ts, probe, pStart, pLen);
                       }
@@ -2247,4 +2300,120 @@ function* allShortRawJob(store: ColumnStore, column: number, slice: Slice): Slic
 /** The key column vectors of store chunk k. */
 export function chunkKeys(store: ColumnStore, keyColumns: readonly number[], k: number) {
   return keyColumns.map((c) => store.chunk(c, k));
+}
+
+function lookupWordsI32(
+  values: Int32Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  slots: Int32Array,
+  mask: number,
+  shift: number,
+  heads: Int32Array,
+  countMatches: boolean,
+): number {
+  let matched = 0;
+  if (validity === null) {
+    if (rows === null) {
+      for (let k = 0; k < count; k++) {
+        const key = values[k] ?? 0;
+        let s = ((fmix32((key ^ HASH_SEED) >>> 0) << 4) >>> shift) & mask;
+        let head = 0;
+        for (;;) {
+          const slot = s << 1;
+          const h = slots[slot] ?? 0;
+          if (h === 0) break;
+          if (slots[slot + 1] === key) {
+            head = h;
+            break;
+          }
+          s = (s + 1) & mask;
+        }
+        heads[k] = head;
+        if (countMatches && head !== 0) matched++;
+      }
+    } else {
+      for (let k = 0; k < count; k++) {
+        const key = values[rows[k] ?? 0] ?? 0;
+        let s = ((fmix32((key ^ HASH_SEED) >>> 0) << 4) >>> shift) & mask;
+        let head = 0;
+        for (;;) {
+          const slot = s << 1;
+          const h = slots[slot] ?? 0;
+          if (h === 0) break;
+          if (slots[slot + 1] === key) {
+            head = h;
+            break;
+          }
+          s = (s + 1) & mask;
+        }
+        heads[k] = head;
+        if (countMatches && head !== 0) matched++;
+      }
+    }
+    return matched;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let head = 0;
+    if (((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+      const key = values[row] ?? 0;
+      let s = ((fmix32((key ^ HASH_SEED) >>> 0) << 4) >>> shift) & mask;
+      for (;;) {
+        const slot = s << 1;
+        const h = slots[slot] ?? 0;
+        if (h === 0) break;
+        if (slots[slot + 1] === key) {
+          head = h;
+          break;
+        }
+        s = (s + 1) & mask;
+      }
+    }
+    heads[k] = head;
+    if (countMatches && head !== 0) matched++;
+  }
+  return matched;
+}
+
+function lookupWordsSafeInt64(
+  values: Float64Array,
+  validity: Uint32Array | null,
+  rows: Uint16Array | null,
+  count: number,
+  slots: Int32Array,
+  mask: number,
+  shift: number,
+  heads: Int32Array,
+  countMatches: boolean,
+): number {
+  let matched = 0;
+  for (let k = 0; k < count; k++) {
+    const row = rows === null ? k : (rows[k] ?? 0);
+    let head = 0;
+    if (validity === null || ((validity[row >>> 5] ?? 0) & (1 << (row & 31))) !== 0) {
+      const v = values[row] ?? 0;
+      const hi = Math.floor(v / 4_294_967_296) | 0;
+      const lo = (v - hi * 4_294_967_296) | 0;
+      let h = Math.imul(HASH_SEED ^ lo, 0x5bd1_e995);
+      h ^= h >>> 15;
+      h = Math.imul(h ^ hi, 0x5bd1_e995);
+      h ^= h >>> 15;
+      let s = ((fmix32(h ^ 2) << 4) >>> shift) & mask;
+      for (;;) {
+        const slot = s * 3;
+        const cand = slots[slot] ?? 0;
+        if (cand === 0) break;
+        if (slots[slot + 1] === lo && slots[slot + 2] === hi) {
+          head = cand;
+          break;
+        }
+        s = (s + 1) & mask;
+      }
+    }
+    heads[k] = head;
+    if (countMatches && head !== 0) matched++;
+  }
+  return matched;
 }

@@ -43,6 +43,7 @@ export class StarBuckets {
   #usedB = 0;
   #sealed = false;
   #closed = false;
+  #hasNulls = false;
   #lastLinked = -1;
   constructor(
     readonly capacity: number,
@@ -73,6 +74,9 @@ export class StarBuckets {
   }
   get values(): Float64Array {
     return this.#values;
+  }
+  get hasNullValues(): boolean {
+    return this.#hasNulls;
   }
   isNull(row: number): boolean {
     return ((this.#links[row] ?? 0) & 1) !== 0;
@@ -106,7 +110,23 @@ export class StarBuckets {
     const row = this.#rows++;
     this.#groups[row] = cGroup;
     this.#values[row] = value ?? 0;
-    this.#links[row] = value === null ? 1 : 0;
+    if (value === null) {
+      this.#links[row] = 1;
+      this.#hasNulls = true;
+    } else {
+      this.#links[row] = 0;
+    }
+    return row;
+  }
+  /** Fast non-null staging for pre-validated StarLookups rows. */
+  stageValid(cGroup: number, value: number): number {
+    if (this.#closed || this.#sealed) throw new Error("Star buckets are not accepting input");
+    if (this.#rows >= this.capacity)
+      throw new RangeError("Star fact count exceeds its exact bound");
+    const row = this.#rows++;
+    this.#groups[row] = cGroup;
+    this.#values[row] = value;
+    this.#links[row] = 0;
     return row;
   }
   /** Link staged rows once, in original fact order; skipped A keys stay unlinked. */
@@ -190,26 +210,37 @@ export class StarBuckets {
       throw new RangeError("Invalid star replay step");
     let length = 0,
       work = 0;
-    while (length < records.length && work < maxWork && this.#b < this.#usedB) {
+    let a = this.#a;
+    let b = this.#b;
+    let at = this.#at;
+    const usedA = this.#usedA;
+    const usedB = this.#usedB;
+    const aCap = this.aCapacity;
+    const links = this.#links;
+    const heads = this.#heads;
+    const limit = records.length;
+    while (length < limit && work < maxWork && b < usedB) {
       work++;
-      if (this.#at !== 0) {
-        const row = this.#at - 1;
+      if (at !== 0) {
+        const row = at - 1;
         records[length] = row;
-        aOrdinals[length] = this.#a;
-        bOrdinals[length] = this.#b;
+        aOrdinals[length] = a;
+        bOrdinals[length] = b;
         length++;
-        this.#at = (this.#links[row] ?? 0) >>> 1;
+        at = (links[row] ?? 0) >>> 1;
       } else {
-        this.#a--;
-        if (this.#a < 0) {
-          this.#b++;
-          this.#a = this.#usedA - 1;
+        a--;
+        if (a < 0) {
+          b++;
+          a = usedA - 1;
         }
-        if (this.#b < this.#usedB && this.#a >= 0)
-          this.#at = this.#heads[this.#b * this.aCapacity + this.#a] ?? 0;
+        if (b < usedB && a >= 0) at = heads[b * aCap + a] ?? 0;
       }
     }
-    return { length, done: this.#b >= this.#usedB };
+    this.#a = a;
+    this.#b = b;
+    this.#at = at;
+    return { length, done: b >= usedB };
   }
   close(): void {
     if (this.#closed) return;
