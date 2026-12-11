@@ -476,6 +476,12 @@ function scan8(
   first: number,
 ): number {
   let count = 0;
+  if (low === high) {
+    for (let row = from; row < to; row++) {
+      if (values[row] === low) out[at + count++] = first + row;
+    }
+    return count;
+  }
   for (let row = from; row < to; row++) {
     const value = values[row] ?? 0;
     if (value >= low && value <= high) out[at + count++] = first + row;
@@ -493,6 +499,12 @@ function scan16(
   first: number,
 ): number {
   let count = 0;
+  if (low === high) {
+    for (let row = from; row < to; row++) {
+      if (values[row] === low) out[at + count++] = first + row;
+    }
+    return count;
+  }
   for (let row = from; row < to; row++) {
     const value = values[row] ?? 0;
     if (value >= low && value <= high) out[at + count++] = first + row;
@@ -510,6 +522,12 @@ function scan32(
   first: number,
 ): number {
   let count = 0;
+  if (low === high) {
+    for (let row = from; row < to; row++) {
+      if (values[row] === low) out[at + count++] = first + row;
+    }
+    return count;
+  }
   for (let row = from; row < to; row++) {
     const value = values[row] ?? 0;
     if (value >= low && value <= high) out[at + count++] = first + row;
@@ -527,6 +545,12 @@ function scanI32(
   first: number,
 ): number {
   let count = 0;
+  if (low === high) {
+    for (let row = from; row < to; row++) {
+      if (values[row] === low) out[at + count++] = first + row;
+    }
+    return count;
+  }
   for (let row = from; row < to; row++) {
     const value = values[row] ?? 0;
     if (value >= low && value <= high) out[at + count++] = first + row;
@@ -543,11 +567,105 @@ function forPage(
   out: Uint16Array,
   at: number,
 ): number {
-  const { view, compiled } = context;
+  const { view, compiled, entry } = context;
+  const values = view.unsigned;
+  if (
+    rows === null &&
+    view.validity === null &&
+    values !== null &&
+    compiled.ints.length === 1 &&
+    (view.tag === ValueTag.i32 || view.safe)
+  ) {
+    const pair = compiled.ints[0];
+    if (pair !== undefined) {
+      const base =
+        view.tag === ValueTag.i32
+          ? BigInt(view.baseLow)
+          : BigInt(view.baseHigh) * BigInt(TWO32) + BigInt(view.baseLow >>> 0);
+      const maxDelta = view.width === 0 ? 0n : (1n << BigInt(view.width * 8)) - 1n;
+      const a = pair[0] === null ? 0n : pair[0] - base;
+      const b = pair[1] === null ? maxDelta : pair[1] - base;
+      const lo = a < 0n ? 0n : a;
+      const hi = b > maxDelta ? maxDelta : b;
+      if (lo > hi) return 0;
+      const low = Number(lo);
+      const high = Number(hi);
+      const first = entry.firstRow;
+      if (values instanceof Uint8Array) return scan8(values, from, to, low, high, out, at, first);
+      if (values instanceof Uint16Array) return scan16(values, from, to, low, high, out, at, first);
+      return scan32(values, from, to, low, high, out, at, first);
+    }
+  }
   const base = BigInt(view.baseHigh) * BigInt(TWO32) + BigInt(view.baseLow >>> 0);
   const maxDelta = view.width === 0 ? 0n : 2n ** BigInt(view.width * 8) - 1n;
   const ranges = numberRanges(compiled, base, 0n, maxDelta);
-  return rangeKernel(context, rows, from, to, out, at, view.unsigned, ranges, 0);
+  return rangeKernel(context, rows, from, to, out, at, values, ranges, 0);
+}
+
+function scanDict8(
+  stored: Uint8Array,
+  codes: Uint32Array,
+  from: number,
+  to: number,
+  out: Uint16Array,
+  at: number,
+  first: number,
+): number {
+  let count = 0;
+  if (codes.length === 1) {
+    const mask = codes[0] ?? 0;
+    if (mask === 0) return 0;
+    if ((mask & (mask - 1)) === 0) {
+      const target = 31 - Math.clz32(mask);
+      for (let row = from; row < to; row++) {
+        if (stored[row] === target) out[at + count++] = first + row;
+      }
+      return count;
+    }
+    for (let row = from; row < to; row++) {
+      if (((mask >>> (stored[row] ?? 0)) & 1) !== 0) out[at + count++] = first + row;
+    }
+    return count;
+  }
+  for (let row = from; row < to; row++) {
+    const code = stored[row] ?? 0;
+    if ((((codes[code >>> 5] ?? 0) >>> (code & 31)) & 1) !== 0) out[at + count++] = first + row;
+  }
+  return count;
+}
+
+function scanDict16(
+  stored: Uint16Array,
+  codes: Uint32Array,
+  from: number,
+  to: number,
+  out: Uint16Array,
+  at: number,
+  first: number,
+): number {
+  let count = 0;
+  for (let row = from; row < to; row++) {
+    const code = stored[row] ?? 0;
+    if ((((codes[code >>> 5] ?? 0) >>> (code & 31)) & 1) !== 0) out[at + count++] = first + row;
+  }
+  return count;
+}
+
+function scanDict32(
+  stored: Uint32Array,
+  codes: Uint32Array,
+  from: number,
+  to: number,
+  out: Uint16Array,
+  at: number,
+  first: number,
+): number {
+  let count = 0;
+  for (let row = from; row < to; row++) {
+    const code = stored[row] ?? 0;
+    if ((((codes[code >>> 5] ?? 0) >>> (code & 31)) & 1) !== 0) out[at + count++] = first + row;
+  }
+  return count;
 }
 
 function dictionaryPage(
@@ -576,6 +694,11 @@ function dictionaryPage(
       if (validity === null || bit(validity, row)) out[at + count++] = first + row;
     }
     return count;
+  }
+  if (rows === null && validity === null) {
+    if (stored instanceof Uint8Array) return scanDict8(stored, codes, from, to, out, at, first);
+    if (stored instanceof Uint16Array) return scanDict16(stored, codes, from, to, out, at, first);
+    return scanDict32(stored, codes, from, to, out, at, first);
   }
   for (let k = from; k < to; k++) {
     const row = rows === null ? k : (rows[k] ?? 0) - first;

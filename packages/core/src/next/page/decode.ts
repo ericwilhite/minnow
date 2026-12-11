@@ -144,17 +144,26 @@ function nonDecreasing32(offsets: Uint32Array, rows: number): boolean {
 }
 function max8(codes: Uint8Array, rows: number): number {
   let max = 0;
-  for (let row = 0; row < rows; row++) if ((codes[row] ?? 0) > max) max = codes[row] ?? 0;
+  for (let row = 0; row < rows; row++) {
+    const v = codes[row] ?? 0;
+    if (v > max) max = v;
+  }
   return max;
 }
 function max16(codes: Uint16Array, rows: number): number {
   let max = 0;
-  for (let row = 0; row < rows; row++) if ((codes[row] ?? 0) > max) max = codes[row] ?? 0;
+  for (let row = 0; row < rows; row++) {
+    const v = codes[row] ?? 0;
+    if (v > max) max = v;
+  }
   return max;
 }
 function max32(codes: Uint32Array, rows: number): number {
   let max = 0;
-  for (let row = 0; row < rows; row++) if ((codes[row] ?? 0) > max) max = codes[row] ?? 0;
+  for (let row = 0; row < rows; row++) {
+    const v = codes[row] ?? 0;
+    if (v > max) max = v;
+  }
   return max;
 }
 
@@ -430,13 +439,16 @@ export function parsePage(
       fits(length);
       if (width > 0) {
         const codes = unsignedView(buffer, offset + start, width, rows);
-        const max =
-          codes instanceof Uint8Array
-            ? max8(codes, rows)
-            : codes instanceof Uint16Array
-              ? max16(codes, rows)
-              : max32(codes, rows);
-        check(max <= aux, "Dictionary code above the page's maximum");
+        const maxPossible = width === 1 ? 0xff : width === 2 ? 0xffff : 0xffff_ffff;
+        if (maxPossible > aux) {
+          const max =
+            codes instanceof Uint8Array
+              ? max8(codes, rows)
+              : codes instanceof Uint16Array
+                ? max16(codes, rows)
+                : max32(codes, rows);
+          check(max <= aux, "Dictionary code above the page's maximum");
+        }
         unsigned = codes;
       }
       break;
@@ -456,17 +468,22 @@ export function parsePage(
       fits(deltasAt + deltaBytes + 8);
       zeroPadding(bytes, deltasAt + rows * width, deltasAt + deltaBytes);
       // The writer's own rule (format.ts `scaledFloatSafe`) on the stored deltas, not on what
-      // the width could hold (review B2-p2i #1).
+      // the width could hold (review B2-p2i #1). When the width's maximum delta is already safe
+      // with `scaledBase`, every stored delta is provably safe without scanning them.
       if (width > 0) unsigned = unsignedView(buffer, offset + deltasAt, width, rows);
-      const maxDelta =
-        unsigned === null
-          ? 0
-          : unsigned instanceof Uint8Array
-            ? max8(unsigned, rows)
-            : unsigned instanceof Uint16Array
-              ? max16(unsigned, rows)
-              : max32(unsigned, rows);
-      check(scaledFloatSafe(scaledBase, maxDelta), "Scaled-float integers out of the safe range");
+      const maxPossible = width === 0 ? 0 : width === 1 ? 0xff : width === 2 ? 0xffff : 0xffff_ffff;
+      if (!scaledFloatSafe(scaledBase, maxPossible)) {
+        check(Number.isSafeInteger(scaledBase), "Scaled-float integers out of the safe range");
+        const maxDelta =
+          unsigned === null
+            ? 0
+            : unsigned instanceof Uint8Array
+              ? max8(unsigned, rows)
+              : unsigned instanceof Uint16Array
+                ? max16(unsigned, rows)
+                : max32(unsigned, rows);
+        check(scaledFloatSafe(scaledBase, maxDelta), "Scaled-float integers out of the safe range");
+      }
       const counts = new Uint32Array(buffer, offset + deltasAt + deltaBytes, 2);
       const count = counts[0] ?? 0;
       check(counts[1] === 0 && count <= rows, "Bad scaled-float patch count");
@@ -654,8 +671,35 @@ function widened(source: Unsigned, from: number, to: number): Uint32Array {
   return out;
 }
 
-function addBase32(out: Int32Array, at: number, count: number, base: number): void {
-  for (let k = at; k < at + count; k++) out[k] = ((out[k] ?? 0) + base) | 0;
+function forInt32_8(
+  deltas: Uint8Array,
+  from: number,
+  out: Int32Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) | 0;
+}
+function forInt32_16(
+  deltas: Uint16Array,
+  from: number,
+  out: Int32Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) | 0;
+}
+function forInt32_32(
+  deltas: Uint32Array,
+  from: number,
+  out: Int32Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) | 0;
 }
 
 function decodeInt32(view: PageView, from: number, to: number, out: Int32Array, at: number): void {
@@ -679,9 +723,10 @@ function decodeInt32(view: PageView, from: number, to: number, out: Int32Array, 
   const deltas = view.unsigned;
   if (view.checkpoints === null) {
     if (deltas === null) return;
-    // Native widening copy, then one add pass.
-    out.set(deltas.subarray(from, to), at);
-    addBase32(out, at, count, base);
+    if (base === 0) out.set(deltas.subarray(from, to), at);
+    else if (deltas instanceof Uint8Array) forInt32_8(deltas, from, out, at, count, base);
+    else if (deltas instanceof Uint16Array) forInt32_16(deltas, from, out, at, count, base);
+    else forInt32_32(deltas, from, out, at, count, base);
     return;
   }
   const checkpoints = view.checkpoints;
@@ -812,8 +857,10 @@ function decodeInt64(
     if (target.repr === "safe") {
       const out = target.values;
       const base = view.baseNumber;
-      out.set(deltas.subarray(from, to), at);
-      for (let k = at; k < at + count; k++) out[k] = (out[k] ?? 0) + base;
+      if (base === 0) out.set(deltas.subarray(from, to), at);
+      else if (deltas instanceof Uint8Array) forSafe8(deltas, from, out, at, count, base);
+      else if (deltas instanceof Uint16Array) forSafe16(deltas, from, out, at, count, base);
+      else forSafe32(deltas, from, out, at, count, base);
       return;
     }
     const words = int64Words(target.values);
@@ -1264,6 +1311,48 @@ function decodeVarlen(
     const entries = dictionary?.bytes ?? new Uint8Array(0);
     const entryOffsets = dictionary?.offsets ?? new Int32Array(1);
     const codes = view.unsigned;
+    if (rows === null && codes !== null) {
+      if (codes instanceof Uint8Array)
+        decodeDictVarlen8(
+          codes,
+          entries,
+          entryOffsets,
+          view.validity,
+          from,
+          count,
+          bytes,
+          offsets,
+          at,
+          cursor,
+        );
+      else if (codes instanceof Uint16Array)
+        decodeDictVarlen16(
+          codes,
+          entries,
+          entryOffsets,
+          view.validity,
+          from,
+          count,
+          bytes,
+          offsets,
+          at,
+          cursor,
+        );
+      else
+        decodeDictVarlen32(
+          codes,
+          entries,
+          entryOffsets,
+          view.validity,
+          from,
+          count,
+          bytes,
+          offsets,
+          at,
+          cursor,
+        );
+      return;
+    }
     for (let k = 0; k < count; k++) {
       const row = rows === null ? from + k : (rows[k] ?? 0) - base0;
       if (view.validity === null || isBit(view.validity, row)) {
@@ -1306,8 +1395,14 @@ function decodeVarlen(
     const last = pageOffsets[to] ?? 0;
     bytes.set(source.subarray(first, last), cursor);
     const shift = cursor - first;
-    const ends = widened(pageOffsets, from + 1, to + 1);
-    for (let k = 0; k < count; k++) offsets[at + k + 1] = (ends[k] ?? 0) + shift;
+    if (pageOffsets instanceof Uint16Array)
+      shiftOffsets16(pageOffsets, from + 1, offsets, at + 1, count, shift);
+    else if (pageOffsets instanceof Uint32Array)
+      shiftOffsets32(pageOffsets, from + 1, offsets, at + 1, count, shift);
+    else {
+      const ends = widened(pageOffsets, from + 1, to + 1);
+      for (let k = 0; k < count; k++) offsets[at + k + 1] = (ends[k] ?? 0) + shift;
+    }
     return;
   }
   for (let k = 0; k < count; k++) {
@@ -1374,6 +1469,10 @@ function decodeFixed16(
   if (view.allNull) return;
   const count = to - from;
   const bytes = view.bytes;
+  if (rows === null && view.kind === PageEncoding.plain) {
+    out.set(bytes.subarray(view.start + from * 16, view.start + to * 16), at * 16);
+    return;
+  }
   for (let k = 0; k < count; k++) {
     const row = rows === null ? from + k : (rows[k] ?? 0) - base0;
     let source = bytes;
@@ -1727,6 +1826,208 @@ export function gatherCodes(
 // ---------------------------------------------------------------------------------------------
 // scaledFloat
 
+function forSafe8(
+  deltas: Uint8Array,
+  from: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] ?? 0);
+}
+function forSafe16(
+  deltas: Uint16Array,
+  from: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] ?? 0);
+}
+function forSafe32(
+  deltas: Uint32Array,
+  from: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = base + (deltas[from + k] ?? 0);
+}
+function shiftOffsets16(
+  src: Uint16Array,
+  from: number,
+  dst: Int32Array,
+  at: number,
+  count: number,
+  shift: number,
+): void {
+  for (let k = 0; k < count; k++) dst[at + k] = (src[from + k] ?? 0) + shift;
+}
+function shiftOffsets32(
+  src: Uint32Array,
+  from: number,
+  dst: Int32Array,
+  at: number,
+  count: number,
+  shift: number,
+): void {
+  for (let k = 0; k < count; k++) dst[at + k] = (src[from + k] ?? 0) + shift;
+}
+function decodeDictVarlen8(
+  codes: Uint8Array,
+  entries: Uint8Array,
+  entryOffsets: Int32Array,
+  validity: Uint32Array | null,
+  from: number,
+  count: number,
+  bytes: Uint8Array,
+  offsets: Int32Array,
+  at: number,
+  cursor: number,
+): void {
+  if (validity === null) {
+    for (let k = 0; k < count; k++) {
+      const code = codes[from + k] ?? 0;
+      const start = entryOffsets[code] ?? 0;
+      const end = entryOffsets[code + 1] ?? 0;
+      const len = end - start;
+      if (len > 32) bytes.set(entries.subarray(start, end), cursor);
+      else for (let b = 0; b < len; b++) bytes[cursor + b] = entries[start + b] ?? 0;
+      cursor += len;
+      offsets[at + k + 1] = cursor;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = from + k;
+    if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0) {
+      const code = codes[row] ?? 0;
+      const start = entryOffsets[code] ?? 0;
+      const end = entryOffsets[code + 1] ?? 0;
+      const len = end - start;
+      if (len > 32) bytes.set(entries.subarray(start, end), cursor);
+      else for (let b = 0; b < len; b++) bytes[cursor + b] = entries[start + b] ?? 0;
+      cursor += len;
+    }
+    offsets[at + k + 1] = cursor;
+  }
+}
+function decodeDictVarlen16(
+  codes: Uint16Array,
+  entries: Uint8Array,
+  entryOffsets: Int32Array,
+  validity: Uint32Array | null,
+  from: number,
+  count: number,
+  bytes: Uint8Array,
+  offsets: Int32Array,
+  at: number,
+  cursor: number,
+): void {
+  if (validity === null) {
+    for (let k = 0; k < count; k++) {
+      const code = codes[from + k] ?? 0;
+      const start = entryOffsets[code] ?? 0;
+      const end = entryOffsets[code + 1] ?? 0;
+      const len = end - start;
+      if (len > 32) bytes.set(entries.subarray(start, end), cursor);
+      else for (let b = 0; b < len; b++) bytes[cursor + b] = entries[start + b] ?? 0;
+      cursor += len;
+      offsets[at + k + 1] = cursor;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = from + k;
+    if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0) {
+      const code = codes[row] ?? 0;
+      const start = entryOffsets[code] ?? 0;
+      const end = entryOffsets[code + 1] ?? 0;
+      const len = end - start;
+      if (len > 32) bytes.set(entries.subarray(start, end), cursor);
+      else for (let b = 0; b < len; b++) bytes[cursor + b] = entries[start + b] ?? 0;
+      cursor += len;
+    }
+    offsets[at + k + 1] = cursor;
+  }
+}
+function decodeDictVarlen32(
+  codes: Uint32Array,
+  entries: Uint8Array,
+  entryOffsets: Int32Array,
+  validity: Uint32Array | null,
+  from: number,
+  count: number,
+  bytes: Uint8Array,
+  offsets: Int32Array,
+  at: number,
+  cursor: number,
+): void {
+  if (validity === null) {
+    for (let k = 0; k < count; k++) {
+      const code = codes[from + k] ?? 0;
+      const start = entryOffsets[code] ?? 0;
+      const end = entryOffsets[code + 1] ?? 0;
+      const len = end - start;
+      if (len > 32) bytes.set(entries.subarray(start, end), cursor);
+      else for (let b = 0; b < len; b++) bytes[cursor + b] = entries[start + b] ?? 0;
+      cursor += len;
+      offsets[at + k + 1] = cursor;
+    }
+    return;
+  }
+  for (let k = 0; k < count; k++) {
+    const row = from + k;
+    if ((((validity[row >>> 5] ?? 0) >>> (row & 31)) & 1) !== 0) {
+      const code = codes[row] ?? 0;
+      const start = entryOffsets[code] ?? 0;
+      const end = entryOffsets[code + 1] ?? 0;
+      const len = end - start;
+      if (len > 32) bytes.set(entries.subarray(start, end), cursor);
+      else for (let b = 0; b < len; b++) bytes[cursor + b] = entries[start + b] ?? 0;
+      cursor += len;
+    }
+    offsets[at + k + 1] = cursor;
+  }
+}
+
+function scaledDiv8(
+  deltas: Uint8Array,
+  from: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+  power: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+}
+function scaledDiv16(
+  deltas: Uint16Array,
+  from: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+  power: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+}
+function scaledDiv32(
+  deltas: Uint32Array,
+  from: number,
+  out: Float64Array,
+  at: number,
+  count: number,
+  base: number,
+  power: number,
+): void {
+  for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+}
+
 /**
  * Rows `[from, to)` of a `scaledFloat` page (or the selected `rows` minus `base0`) decoded into
  * `out` from `at`: (base + delta) / 10^e, then each patched row's own 8 bytes. Bit-identical to
@@ -1741,17 +2042,28 @@ function scaledInto(
   out: Float64Array,
   at: number,
 ): void {
-  const power = 10 ** view.aux;
+  const aux = view.aux;
+  const power = aux === 0 ? 1 : 10 ** aux;
   const base = view.baseNumber;
   const deltas = view.unsigned;
   const count = to - from;
   if (rows === null) {
-    if (deltas === null) out.fill(base / power, at, at + count);
-    else for (let k = 0; k < count; k++) out[at + k] = (base + (deltas[from + k] ?? 0)) / power;
+    if (deltas === null) out.fill(aux === 0 ? base : base / power, at, at + count);
+    else if (aux === 0) {
+      if (base === 0) out.set(deltas.subarray(from, to), at);
+      else if (deltas instanceof Uint8Array) forSafe8(deltas, from, out, at, count, base);
+      else if (deltas instanceof Uint16Array) forSafe16(deltas, from, out, at, count, base);
+      else forSafe32(deltas, from, out, at, count, base);
+    } else if (deltas instanceof Uint8Array) scaledDiv8(deltas, from, out, at, count, base, power);
+    else if (deltas instanceof Uint16Array) scaledDiv16(deltas, from, out, at, count, base, power);
+    else scaledDiv32(deltas, from, out, at, count, base, power);
   } else {
-    for (let k = 0; k < count; k++) {
-      const row = (rows[k] ?? 0) - base0;
-      out[at + k] = (base + (deltas === null ? 0 : (deltas[row] ?? 0))) / power;
+    if (deltas === null) out.fill(aux === 0 ? base : base / power, at, at + count);
+    else if (aux === 0) {
+      for (let k = 0; k < count; k++) out[at + k] = base + (deltas[(rows[k] ?? 0) - base0] ?? 0);
+    } else {
+      for (let k = 0; k < count; k++)
+        out[at + k] = (base + (deltas[(rows[k] ?? 0) - base0] ?? 0)) / power;
     }
   }
   const patches = view.patches;

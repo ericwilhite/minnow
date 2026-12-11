@@ -15,6 +15,8 @@ export class GroupRead {
   #epoch = 0;
   readonly #readers: ChunkReader[] = [];
   #summaries = 0;
+  #chunkSource: readonly ColumnChunk[] | null = null;
+  #chunkMap: Map<number, ColumnChunk> | null = null;
   constructor(
     readonly ref: BlobRef,
     readonly pages: ExtentReader,
@@ -73,7 +75,20 @@ export class GroupRead {
   chunk(id: number): ColumnChunk | null {
     const facts = this.#held ?? this.#facts;
     if (facts === null) throw new TypeError("Prepare root before reading a group chunk");
-    return facts.value.columns.find((column) => column.columnId === id) ?? null;
+    const columns = facts.value.columns;
+    if (columns.length <= 8) {
+      for (const col of columns) {
+        if (col.columnId === id) return col;
+      }
+      return null;
+    }
+    if (this.#chunkSource !== columns) {
+      const map = new Map<number, ColumnChunk>();
+      for (const col of columns) map.set(col.columnId, col);
+      this.#chunkSource = columns;
+      this.#chunkMap = map;
+    }
+    return this.#chunkMap?.get(id) ?? null;
   }
   summaries(
     id: number,
@@ -115,5 +130,7 @@ export class GroupRead {
     this.#summaries = 0;
     this.#held?.release();
     this.#held = null;
+    this.#chunkSource = null;
+    this.#chunkMap = null;
   }
 }

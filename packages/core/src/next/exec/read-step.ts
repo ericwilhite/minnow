@@ -6,6 +6,7 @@ import { ReadStepBoundaryError } from "../memory/governor.js";
 import { ioLink, linkSignals, type LinkedSignal } from "../signals.js";
 
 export const READ_STEP_BYTES = MAX_READ_BYTES;
+const ONCE_PEEK = { once: true } as const;
 function dropLease(lease: ReadLease | null): void {
   lease?.release();
 }
@@ -67,7 +68,17 @@ export class ReadStep {
 
   reader(pages: SpaceReader, nonRetaining = false): SpaceReader {
     return {
-      peek: (ref, options) => pages.peek(ref, nonRetaining ? { ...options, once: true } : options),
+      peek: (ref, options) =>
+        pages.peek(
+          ref,
+          nonRetaining
+            ? options === undefined
+              ? ONCE_PEEK
+              : options.once === true
+                ? options
+                : { ...options, once: true }
+            : options,
+        ),
       parsed: (ref) => pages.parsed?.(ref) ?? null,
       attach: (ref, parsed, bytes, of) => pages.attach?.(ref, parsed, bytes, of) ?? false,
       read: (refs, options): Promise<ReadLease> => {

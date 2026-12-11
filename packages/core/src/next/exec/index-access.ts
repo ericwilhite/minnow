@@ -12,7 +12,7 @@ import { trackSizing } from "../page/read-bounds.js";
 import type { WindowSegments } from "./key-order.js";
 import { compareBytes } from "../vector/varlen.js";
 import { locatorPosition, locatorSegment } from "../vector/locator.js";
-import { BATCH_ROWS, type Batch } from "../vector/vector.js";
+import { BATCH_ROWS, type Batch, type FlatVector } from "../vector/vector.js";
 import { compileExpr, type CompileContext } from "./kernels/compile.js";
 import { OutputArena, isValidSlot } from "./kernels/vectors.js";
 import { selectedSegment } from "./late-fetch.js";
@@ -49,6 +49,9 @@ export function indexMetadata(rel: IndexRel): number {
   return 32768 + 128 * arity;
 }
 
+const ONE_ROW_EMPTY_BATCH = { length: 1, columns: [], selection: null } as const;
+const ONE_ROW_SELECTION = { length: 1, selection: null } as const;
+
 /** One key tuple (literals, parameters, casts) encoded for an index probe; null if a part is
  * NULL. Its evaluation arena lives on `grant` only for this call. */
 export function encodeIndexKey(
@@ -57,17 +60,46 @@ export function encodeIndexKey(
   grant: Grant,
   out: KeyBatch,
 ): Uint8Array | null {
+  // Fast path: bare literals and bound parameters need no OutputArena or kernel compilation.
+  let direct = true;
+  for (const expr of tuple) {
+    if (
+      expr.op !== "literal" &&
+      !(expr.op === "param" && context.params.slots[expr.slot] !== undefined)
+    ) {
+      direct = false;
+      break;
+    }
+  }
+  if (direct) {
+    const specs = new Array<{ vector: FlatVector; direction: "asc"; nulls: "last" }>(tuple.length);
+    for (let i = 0; i < tuple.length; i++) {
+      const expr = tuple[i];
+      if (expr === undefined) return null;
+      const vector =
+        expr.op === "literal"
+          ? expr.value
+          : expr.op === "param"
+            ? context.params.slots[expr.slot]
+            : undefined;
+      if (vector === undefined || !isValidSlot(vector, 0)) return null;
+      specs[i] = { vector, direction: "asc", nulls: "last" };
+    }
+    const result = encodeKeyBatch("equality", specs, ONE_ROW_SELECTION, out);
+    if (!result.done) throw new RangeError("Prepaid index key workspace did not fit");
+    return out.key(0);
+  }
   const tupleArena = new OutputArena(grant, 1);
   try {
     const scope = { ...context, arena: tupleArena, input: [] };
     const columns = tuple.map((expr) =>
-      compileExpr(expr, scope).evaluate({ length: 1, columns: [], selection: null }, null),
+      compileExpr(expr, scope).evaluate(ONE_ROW_EMPTY_BATCH, null),
     );
     if (columns.some((column) => !isValidSlot(column, 0))) return null;
     const result = encodeKeyBatch(
       "equality",
       columns.map((vector) => ({ vector, direction: "asc" as const, nulls: "last" as const })),
-      { length: 1, selection: null },
+      ONE_ROW_SELECTION,
       out,
     );
     if (!result.done) throw new RangeError("Prepaid index key workspace did not fit");
@@ -276,15 +308,43 @@ async function readLookup(
     }
     if (state.over) return null;
     // The selected locators, distinct and ascending, copied into the charged list.
-    const locators = new Float64Array(out.subarray(0, state.filled)).sort();
-    let rows = 0;
-    for (let k = 0; k < locators.length; k++)
-      if (k === 0 || locators[k] !== locators[k - 1]) locators[rows++] = locators[k] ?? 0;
+    const filled = state.filled;
+    const locators = new Float64Array(filled);
+    let strictAsc = true;
+    for (let k = 0; k < filled; k++) {
+      const v = out[k] ?? 0;
+      locators[k] = v;
+      if (k > 0 && v <= (locators[k - 1] ?? 0)) strictAsc = false;
+    }
+    let rows = filled;
+    if (!strictAsc) {
+      locators.sort();
+      rows = 0;
+      for (let k = 0; k < filled; k++)
+        if (k === 0 || locators[k] !== locators[k - 1]) locators[rows++] = locators[k] ?? 0;
+    }
     // Distinct, ascending, in place inside the charged list.
-    const window = list.subarray(0, state.filled).sort();
-    let distinct = 0;
-    for (let k = 0; k < window.length; k++)
-      if (k === 0 || window[k] !== window[k - 1]) window[distinct++] = window[k] ?? 0;
+    let distinct: number;
+    if (filled === 0) {
+      distinct = 0;
+    } else {
+      const firstSeg = list[0] ?? 0;
+      let allSame = true;
+      for (let k = 1; k < filled; k++) {
+        if (list[k] !== firstSeg) {
+          allSame = false;
+          break;
+        }
+      }
+      if (allSame) {
+        distinct = 1;
+      } else {
+        const window = list.subarray(0, filled).sort();
+        distinct = 0;
+        for (let k = 0; k < filled; k++)
+          if (k === 0 || window[k] !== window[k - 1]) window[distinct++] = window[k] ?? 0;
+      }
+    }
     let released = false;
     kept = true;
     return {
