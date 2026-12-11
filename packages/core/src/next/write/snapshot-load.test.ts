@@ -964,43 +964,40 @@ for (const seed of seedsFor("next-snapshot-catalog-refusal", [0xb269, 0xb26a]))
                 case "unresolved reference":
                   first.identitySequence = salt + 100;
                   break;
-                case "unsupported trigger":
-                  tables.push({ ...table, id: 2, name: "audit", columns: [] });
-                  (data.counters as Record<string, unknown>).nextTableId = 3;
-                  (data.counters as Record<string, unknown>).nextTriggerId = 2;
-                  data.triggers = [
+                case "unsupported check without validator":
+                  table.checks = [
                     {
                       id: 1,
-                      name: "copy",
-                      tableId: 1,
-                      event: "insert",
-                      timing: "after",
-                      dialectVersion: 1,
-                      statements: [
-                        {
-                          sql: 'INSERT INTO "audit" DEFAULT VALUES',
-                          kind: "insert",
-                          targetTableId: 2,
-                          targetName: "audit",
-                          bindings: [],
-                          columns: [],
-                          insertColumnIds: [],
-                          defaultColumnIds: [],
-                          implicitArity: null,
-                          assignedColumnIds: [],
-                          typeIds: [],
-                          sequenceIds: [],
-                        },
-                      ],
+                      name: "chk_positive",
+                      conditionSql: "n > 0",
+                      columnIds: [1],
                     },
                   ];
+                  (data.counters as Record<string, unknown>).nextConstraintId = 2;
                   break;
-                case "unsupported fts":
-                  data.fts = [ftsDef(1, 1, 2)];
+                case "unsupported non-text fts without renderer":
+                  data.fts = [ftsDef(1, 1, 1)];
                   (data.counters as Record<string, unknown>).nextFtsId = 2;
                   break;
-                case "unsupported field":
-                  table.managed = true;
+                case "unsupported index type":
+                  columns.push({
+                    ...first,
+                    id: 3,
+                    name: "doc",
+                    type: { kind: "json", binary: true },
+                    declared: column("doc", { kind: "json", binary: true }).declared,
+                  });
+                  (data.counters as Record<string, unknown>).nextColumnId = 4;
+                  (table.indexes as Array<Record<string, unknown>>).push({
+                    id: 2,
+                    name: "idx_doc",
+                    tableId: 1,
+                    columnIds: [3],
+                    unique: false,
+                    kind: "ordered",
+                    role: "secondary",
+                  });
+                  (data.counters as Record<string, unknown>).nextIndexId = 3;
                   break;
               }
             },

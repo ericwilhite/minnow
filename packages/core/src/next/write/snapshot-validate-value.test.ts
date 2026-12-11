@@ -134,3 +134,72 @@ for (const seed of seedsFor("next-snapshot-validator-lease", [0xb2bd, 0xb2be]))
     );
     reach.assertReached();
   });
+
+it("validates streaming closed-set allowedValues across part boundaries", async () => {
+  const utf8 = new TextEncoder();
+  const cases: Array<{
+    allowed: readonly string[];
+    value: string;
+    valid: boolean;
+    chunkSize: number;
+  }> = [
+    { allowed: ["open", "closed", "é🎉"], value: "é🎉", valid: true, chunkSize: 1 },
+    { allowed: ["open", "closed"], value: "open", valid: true, chunkSize: 2 },
+    { allowed: ["", "a"], value: "", valid: true, chunkSize: 1 },
+    { allowed: ["a", "ab"], value: "", valid: false, chunkSize: 1 },
+    { allowed: ["ab", "abc"], value: "a", valid: false, chunkSize: 1 },
+    { allowed: ["ab", "abc"], value: "abcd", valid: false, chunkSize: 2 },
+    { allowed: ["open", "closed"], value: "pending", valid: false, chunkSize: 3 },
+  ];
+  for (const item of cases) {
+    const governor = new Governor(16 << 20),
+      grant = await governor.admit({
+        label: "closed-set validator",
+        minimumBytes: 4 << 20,
+        spillable: false,
+      });
+    const space = new MemoryExtentSpace({ cache: false }),
+      writer = space.beginWrite("staged");
+    const encoded = utf8.encode(item.value);
+    const data = new Uint8Array(26 + encoded.length);
+    const type: PhysicalType = { kind: "text" };
+    encodeSnapshotColumnHeader(type, 1, data.subarray(0, 16));
+    data[16] = 1;
+    new DataView(data.buffer).setUint32(17, encoded.length, true);
+    data.set(encoded, 21);
+    data[21 + encoded.length] = 2;
+    const staged = new SnapshotStagedColumn(
+      {
+        id: 1,
+        name: "status",
+        type,
+        declared: column("status", type).declared,
+        nullable: true,
+        defaultSql: null,
+        generatedSql: null,
+        identitySequence: null,
+        missing: null,
+        allowedValues: item.allowed,
+      },
+      1,
+      data.length,
+      writer,
+      grant,
+      {},
+    );
+    try {
+      for (let at = 0; at < data.length; at += item.chunkSize)
+        await staged.append(data.subarray(at, at + item.chunkSize));
+      const finishing = staged.finish(space, new Uint8Array(32));
+      if (item.valid) await finishing;
+      else await expect(finishing).rejects.toMatchObject({ code: "MINNOW_SNAPSHOT_FORMAT" });
+      expect(space.leased).toBe(0);
+      expect(grant.allocated).toBe(staged.account.used);
+    } finally {
+      await staged.discard();
+      await writer.abort();
+      grant.close();
+    }
+    expect(governor.usedBytes).toBe(0);
+  }
+});

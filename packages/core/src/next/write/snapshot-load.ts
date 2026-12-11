@@ -19,8 +19,29 @@ import {
   SnapshotSourcePrefix,
   type ReplayableSnapshotInput,
 } from "./snapshot-source.js";
-import type { TableDef } from "../access/catalog.js";
+import type { CatalogView, TableDef } from "../access/catalog.js";
+import type { FtsWriteRenderer } from "../access/fts-write.js";
 import { MAX_LSN } from "../access/snapshot.js";
+import {
+  MAX_FTS_TOKENS_PER_DOCUMENT,
+  MAX_INDEXED_STRING_CHARACTERS,
+  tokenize,
+} from "../full-text.js";
+import {
+  writeFtsInsertDelta,
+  type FtsInsertDocument,
+  type FtsInsertPosting,
+} from "../format/fts-append.js";
+import {
+  FTS_JOURNAL_ENTRIES,
+  writeFtsJournal,
+  type FtsJournalEntry,
+} from "../format/fts-journal.js";
+import { layoutOf } from "../types.js";
+import { decodeUtf8 } from "../vector/varlen.js";
+import type { Batch, FlatVector, Vector } from "../vector/vector.js";
+import { FTS_PREPARE_DESCRIPTOR_BYTES } from "./fts-prepare.js";
+import { compatibleFtsRenderer } from "./fts-renderer.js";
 import {
   MANIFEST_FORMAT_VERSION,
   type ColumnTotals,
@@ -62,9 +83,15 @@ import { StoreCorruptionError } from "../storage/contract.js";
 import { DurableFormatError } from "../durable-format.js";
 import type { Catalog } from "./catalog.js";
 import { SnapshotScopeError } from "./snapshot-export.js";
-import { SnapshotNativeBuilder, snapshotBlockEnd } from "./snapshot-native.js";
+import {
+  fillSnapshotFlat,
+  SnapshotNativeBuilder,
+  snapshotBlockEnd,
+  snapshotFlat,
+} from "./snapshot-native.js";
 import {
   SnapshotAccount,
+  SnapshotColumnBytes,
   SnapshotStagedColumn,
   snapshotCheck,
   snapshotPace,
@@ -81,6 +108,30 @@ export interface SnapshotLoadTarget {
   readonly empty: boolean;
   /** Releases the exclusive owner; successful callers reopen the ordinary write path. */
   close(): Promise<void>;
+}
+export interface SnapshotTableCheckEvaluator {
+  /** Column IDs read by the table's CHECK expressions (`null` means decode every column). */
+  readonly requiredColumnIds: ReadonlySet<number> | null;
+  /** Evaluates all CHECKs over `batch` (catalog column order). Rejects FALSE/errors with SnapshotFormatError. */
+  checkBatch(batch: Batch): void;
+  close(): void;
+}
+export interface SnapshotCheckValidator {
+  /** Validates all CHECK definitions in `catalog` before target acquisition (optional fast check). */
+  validateCatalog?(catalog: CatalogView): void;
+  /** Prepares a bounded per-table CHECK evaluator charged to `budget`. */
+  prepare(
+    catalog: CatalogView,
+    table: TableDef,
+    budget: ByteBudget,
+    work: SnapshotWork,
+  ): SnapshotTableCheckEvaluator;
+}
+export interface SnapshotScopeOptions {
+  /** When true (offline load), require load-time capabilities (checkValidator / ftsRenderer). */
+  readonly requireLoadCapabilities?: boolean;
+  readonly checkValidator?: SnapshotCheckValidator;
+  readonly ftsRenderer?: FtsWriteRenderer;
 }
 export interface SnapshotLoadOptions extends SnapshotWork {
   readonly replace?: boolean;
@@ -99,18 +150,54 @@ export interface SnapshotLoadOptions extends SnapshotWork {
   readonly beforePublish?: (rootBytes: number, kept: readonly Grant[]) => void | Promise<void>;
   /** The store's durable root write, at its boundary (`PublishChange.durableWrite`). */
   readonly durableWrite?: NonNullable<PublishChange["durableWrite"]>;
+  /** Owner-supplied offline CHECK evaluator (`write/` cannot import `lower/` or `exec/`). */
+  readonly checkValidator?: SnapshotCheckValidator;
+  /** Owner-supplied FTS value renderer (`write/` renders text/enum/bool natively when omitted). */
+  readonly ftsRenderer?: FtsWriteRenderer;
 }
 
-export function validateSnapshotScope(catalog: Catalog): void {
-  // TODO(B6/B2): CHECK evaluation and FTS postings reconstruction are not wired
-  // into this offline loader. Carry nothing partially; refuse before acquiring the target.
-  if (catalog.fts.length || catalog.triggers.length)
-    throw new SnapshotScopeError("TODO(B6): portable FTS/trigger reconstruction is unsupported");
-  if (catalog.views.some((view) => view.managed === true))
-    throw new SnapshotScopeError("TODO(B6): managed view snapshot scope is unsupported");
+const CHECK_BATCH_VARLEN_BYTES = 1 << 20;
+const FTS_FALLBACK_RENDER_WORKSPACE = 256 * 1024;
+const FTS_DELTA_SCRATCH_BYTES = 512 * 1024;
+
+function canRenderFtsWithoutRenderer(kind: string): boolean {
+  return kind === "text" || kind === "enum" || kind === "bool";
+}
+
+function renderFallbackFtsValue(vector: FlatVector, row: number): string | undefined {
+  if (vector.type.kind === "bool") return undefined;
+  if (vector.validity !== null && ((vector.validity[row >>> 5] ?? 0) & (1 << (row & 31))) === 0)
+    return undefined;
+  if (vector.data.layout !== "varlen")
+    throw new SnapshotScopeError(
+      "Portable snapshot FTS reconstruction for non-text columns requires an ftsRenderer",
+    );
+  const start = vector.data.offsets[row] ?? 0,
+    end = vector.data.offsets[row + 1] ?? 0;
+  if (end - start > 4 * MAX_INDEXED_STRING_CHARACTERS)
+    throw new RangeError("Full-text values cannot exceed 16384 characters");
+  return decodeUtf8(vector.data, row);
+}
+
+export function validateSnapshotScope(catalog: Catalog, options: SnapshotScopeOptions = {}): void {
+  const requireCaps = options.requireLoadCapabilities === true;
+  if (requireCaps && catalog.fts.length > 0) {
+    const renderer = compatibleFtsRenderer(options.ftsRenderer ?? null);
+    if (options.ftsRenderer !== undefined && renderer === null)
+      throw new SnapshotScopeError("Incompatible portable FTS renderer semantics");
+    if (renderer === null) {
+      for (const def of catalog.fts) {
+        const table = catalog.table(def.tableId);
+        const column = table?.columns.find((candidate) => candidate.id === def.columnId);
+        snapshotCheck(column !== undefined, "Unresolved imported FTS column");
+        if (!canRenderFtsWithoutRenderer(column.type.kind))
+          throw new SnapshotScopeError(
+            "Portable snapshot FTS reconstruction for non-text columns requires an ftsRenderer",
+          );
+      }
+    }
+  }
   for (const table of catalog.tables) {
-    if (table.managed === true)
-      throw new SnapshotScopeError("TODO(B6): managed table snapshot scope is unsupported");
     for (const index of table.indexes) {
       snapshotCheck(
         index.role !== "primary" || (index.unique && table.primaryKey === index.id),
@@ -131,10 +218,322 @@ export function validateSnapshotScope(catalog: Catalog): void {
         "Ordered enum index cannot preserve its semantics",
       );
     }
-    if (table.checks.length)
-      throw new SnapshotScopeError("TODO(B6): offline CHECK evaluation is not wired");
-    if (table.columns.some((column) => column.allowedValues !== undefined))
-      throw new SnapshotScopeError("TODO(B6): portable closed-set validation");
+    if (requireCaps && table.checks.length > 0 && options.checkValidator === undefined)
+      throw new SnapshotScopeError("Portable snapshot CHECK validation requires a checkValidator");
+  }
+}
+
+async function checkStagedBlock(
+  table: TableDef,
+  staged: readonly SnapshotStagedColumn[],
+  blockRows: number,
+  space: ExtentSpace,
+  evaluator: SnapshotTableCheckEvaluator,
+  budget: ByteBudget,
+  work: SnapshotWork,
+): Promise<void> {
+  const byId = new Map<number, SnapshotStagedColumn>();
+  for (const column of staged) byId.set(column.column.id, column);
+  const required = evaluator.requiredColumnIds;
+  const needed = table.columns.map((column) => required === null || required.has(column.id));
+  const neededCount = needed.filter(Boolean).length;
+  const unusedAccount = new SnapshotAccount(budget);
+  const record = new Uint8Array(64);
+  try {
+    unusedAccount.take(Math.max(128, (table.columns.length - neededCount) * 256));
+    const nullScalars = table.columns.map((column, i) =>
+      needed[i] ? null : snapshotFlat(column.type, 1, 0),
+    );
+    for (let from = 0; from < blockRows;) {
+      await snapshotPace(work);
+      let to = from;
+      let totalVarlen = 0;
+      const colVarlen = new Array<number>(table.columns.length).fill(0);
+      for (; to < blockRows; to++) {
+        let rowVarlen = 0;
+        for (let i = 0; i < table.columns.length; i++) {
+          if (!needed[i]) continue;
+          const col = table.columns[i];
+          if (col === undefined || layoutOf(col.type) !== "varlen") continue;
+          const stagedCol = byId.get(col.id);
+          snapshotCheck(stagedCol !== undefined, "Missing staged CHECK column");
+          const length = stagedCol.lengths[to] ?? 0xffffffff;
+          if (length !== 0xffffffff) rowVarlen += length;
+        }
+        if (to > from && totalVarlen + rowVarlen > CHECK_BATCH_VARLEN_BYTES) break;
+        totalVarlen += rowVarlen;
+        for (let i = 0; i < table.columns.length; i++) {
+          if (!needed[i]) continue;
+          const col = table.columns[i];
+          if (col === undefined || layoutOf(col.type) !== "varlen") continue;
+          const stagedCol = byId.get(col.id);
+          if (stagedCol === undefined) continue;
+          const length = stagedCol.lengths[to] ?? 0xffffffff;
+          if (length !== 0xffffffff) colVarlen[i] = (colVarlen[i] ?? 0) + length;
+        }
+      }
+      const batchRows = to - from;
+      const batchAccount = new SnapshotAccount(budget);
+      try {
+        batchAccount.take(neededCount * 32768 + totalVarlen + 4096);
+        const columns: Vector[] = [];
+        for (let i = 0; i < table.columns.length; i++) {
+          const col = table.columns[i];
+          snapshotCheck(col !== undefined, "Missing CHECK column definition");
+          if (!needed[i]) {
+            const value = nullScalars[i];
+            snapshotCheck(value !== null && value !== undefined, "Missing constant CHECK vector");
+            columns.push({ form: "constant", type: col.type, length: batchRows, value });
+            continue;
+          }
+          const stagedCol = byId.get(col.id);
+          snapshotCheck(stagedCol !== undefined, "Missing staged CHECK column");
+          const flat = snapshotFlat(col.type, batchRows, colVarlen[i] ?? 0);
+          const source = new SnapshotColumnBytes(stagedCol, space);
+          try {
+            await fillSnapshotFlat(stagedCol, source, from, to, flat, record);
+          } finally {
+            source.close();
+          }
+          columns.push(flat);
+        }
+        evaluator.checkBatch({ length: batchRows, columns, selection: null });
+      } finally {
+        batchAccount.close();
+      }
+      from = to;
+    }
+  } finally {
+    unusedAccount.close();
+  }
+}
+
+/** Bounded offline FTS postings & journal builder for portable snapshot loads. */
+class SnapshotFtsBuilder {
+  readonly #account: SnapshotAccount;
+  readonly #entries: FtsJournalEntry[] = [];
+  readonly #invalidated = new Set<number>();
+  readonly #renderer: FtsWriteRenderer | null;
+  #preparedRef: BlobRef | null = null;
+  #ordinal = 0;
+  #entryCharge = 0;
+  constructor(
+    readonly catalog: Catalog,
+    readonly space: ExtentSpace,
+    readonly writer: ExtentWriter,
+    readonly budget: ByteBudget,
+    readonly work: SnapshotWork,
+    renderer: FtsWriteRenderer | null,
+  ) {
+    this.#renderer = compatibleFtsRenderer(renderer);
+    this.#account = new SnapshotAccount(budget);
+    this.#account.take(4096);
+  }
+  async #flushEntries(): Promise<void> {
+    if (this.#entries.length === 0) return;
+    this.#preparedRef = await writeFtsJournal(
+      {
+        kind: "prepared",
+        transaction: 1,
+        ordinal: ++this.#ordinal,
+        previous: this.#preparedRef,
+        entries: this.#entries,
+      },
+      this.budget,
+      this.writer,
+      this.work.signal,
+    );
+    this.#entries.length = 0;
+    if (this.#entryCharge > 0) {
+      this.#account.free(this.#entryCharge);
+      this.#entryCharge = 0;
+    }
+  }
+  async #putEntry(entry: FtsJournalEntry): Promise<void> {
+    this.#account.take(FTS_PREPARE_DESCRIPTOR_BYTES);
+    this.#entryCharge += FTS_PREPARE_DESCRIPTOR_BYTES;
+    this.#entries.push(entry);
+    if (this.#entries.length === FTS_JOURNAL_ENTRIES) await this.#flushEntries();
+  }
+  async append(
+    table: TableDef,
+    staged: readonly SnapshotStagedColumn[],
+    blockRows: number,
+    firstRowId: number,
+  ): Promise<void> {
+    const defs = this.catalog.fts.filter(
+      (def) => def.tableId === table.id && !this.#invalidated.has(def.id),
+    );
+    if (defs.length === 0 || blockRows === 0) return;
+    const record = new Uint8Array(64);
+    for (const def of defs) {
+      await snapshotPace(this.work);
+      const stagedCol = staged.find((col) => col.column.id === def.columnId);
+      snapshotCheck(stagedCol !== undefined, "Missing staged FTS column");
+      const identity = {
+        tableId: def.tableId,
+        schemaVersion: table.schemaVersion,
+        ftsId: def.id,
+        columnId: def.columnId,
+        generation: 1,
+        mutationEpoch: 0,
+      };
+      const blockAccount = new SnapshotAccount(this.budget);
+      const docs: FtsInsertDocument[] = [];
+      const postings: FtsInsertPosting[] = [];
+      const termUnits = new Uint16Array(128);
+      const detachTerm = (term: string): string => {
+        // Copy raw UTF-16 code units into a fresh flat string (matching format/fts-append.ts) so
+        // V8 sliced strings cannot pin NFKC-expanded row strings across a block after rowAccount
+        // closes, while preserving lone surrogates produced by 32-unit token truncation.
+        const length = term.length;
+        if (length <= termUnits.length) {
+          for (let i = 0; i < length; i++) termUnits[i] = term.charCodeAt(i);
+          return String.fromCharCode(...termUnits.subarray(0, length));
+        }
+        let copy = "";
+        for (let i = 0; i < length; i++) copy += String.fromCharCode(term.charCodeAt(i));
+        return copy;
+      };
+      let batchTokens = 0;
+      let invalid = false;
+      const flushDelta = async () => {
+        if (docs.length === 0) return;
+        postings.sort((a, b) => (a.term < b.term ? -1 : a.term > b.term ? 1 : a.id - b.id));
+        const delta = await writeFtsInsertDelta(
+          (async function* () {
+            for (const doc of docs) yield doc;
+          })(),
+          (async function* () {
+            for (const post of postings) yield post;
+          })(),
+          this.budget,
+          this.writer,
+          this.work.signal,
+        );
+        try {
+          await this.#putEntry({
+            ...identity,
+            kind: "insert",
+            documents: delta.documents,
+            terms: delta.terms,
+          });
+        } finally {
+          delta.release();
+        }
+        docs.length = 0;
+        postings.length = 0;
+        batchTokens = 0;
+      };
+      try {
+        blockAccount.take(FTS_DELTA_SCRATCH_BYTES);
+        const type = stagedCol.column.type;
+        const isVarlen = layoutOf(type) === "varlen";
+        const source = new SnapshotColumnBytes(stagedCol, this.space);
+        try {
+          for (let row = 0; row < blockRows; row++) {
+            await snapshotPace(this.work);
+            const id = firstRowId + row;
+            const length = stagedCol.lengths[row] ?? 0xffffffff;
+            if (length === 0xffffffff || type.kind === "bool") {
+              docs.push({ id, length: 0, renderable: false });
+              continue;
+            }
+            if (
+              ((type.kind === "text" || type.kind === "enum" || type.kind === "json") &&
+                length > 4 * MAX_INDEXED_STRING_CHARACTERS) ||
+              (type.kind === "bytes" && length > 8191)
+            ) {
+              invalid = true;
+              break;
+            }
+            let renderable = false;
+            let tokenCount = 0;
+            const rowPostings: Array<{ term: string; frequency: number }> = [];
+            const rowAccount = new SnapshotAccount(this.budget);
+            try {
+              const renderWorkspace =
+                this.#renderer?.workspaceBytes ?? FTS_FALLBACK_RENDER_WORKSPACE;
+              rowAccount.take(32768 + (isVarlen ? length : 0) + renderWorkspace);
+              const flat = snapshotFlat(type, 1, isVarlen ? length : 0);
+              await fillSnapshotFlat(stagedCol, source, row, row + 1, flat, record);
+              let rendered: string | undefined;
+              let tokens: string[];
+              try {
+                rendered =
+                  this.#renderer !== null
+                    ? this.#renderer.render(flat, 0)
+                    : renderFallbackFtsValue(flat, 0);
+                tokens = rendered === undefined ? [] : tokenize(rendered);
+              } catch (error) {
+                if (error instanceof RangeError) {
+                  invalid = true;
+                  break;
+                }
+                throw error;
+              }
+              renderable = rendered !== undefined;
+              tokenCount = tokens.length;
+              tokens.sort();
+              for (let k = 0; k < tokens.length;) {
+                const rawTerm = tokens[k];
+                snapshotCheck(rawTerm !== undefined, "Missing FTS token");
+                let end = k + 1;
+                while (tokens[end] === rawTerm) end++;
+                rowPostings.push({ term: detachTerm(rawTerm), frequency: end - k });
+                k = end;
+              }
+            } finally {
+              rowAccount.close();
+            }
+            if (batchTokens > 0 && batchTokens + tokenCount > MAX_FTS_TOKENS_PER_DOCUMENT) {
+              source.close();
+              await flushDelta();
+            }
+            docs.push({ id, length: tokenCount, renderable });
+            for (const entry of rowPostings)
+              postings.push({ term: entry.term, id, frequency: entry.frequency });
+            batchTokens += tokenCount;
+          }
+        } finally {
+          source.close();
+        }
+        if (invalid) {
+          docs.length = 0;
+          postings.length = 0;
+          batchTokens = 0;
+          this.#invalidated.add(def.id);
+          await this.#putEntry({ ...identity, kind: "invalidate" });
+        } else {
+          await flushDelta();
+        }
+      } finally {
+        docs.length = 0;
+        postings.length = 0;
+        blockAccount.close();
+      }
+    }
+  }
+  async finish(lsn: number): Promise<BlobRef | null> {
+    await this.#flushEntries();
+    if (this.#preparedRef === null) return null;
+    return await writeFtsJournal(
+      {
+        kind: "checkpoint",
+        transaction: 1,
+        lsn,
+        previous: null,
+        staged: this.#preparedRef,
+      },
+      this.budget,
+      this.writer,
+      this.work.signal,
+    );
+  }
+  close(): void {
+    this.#entries.length = 0;
+    this.#entryCharge = 0;
+    this.#account.close();
   }
 }
 class NativeTable {
@@ -382,6 +781,8 @@ async function loadAttempt(
     scratchWriter: ExtentWriter | undefined,
     native: SnapshotNativeBuilder | undefined,
     indexes: SnapshotIndexes | undefined,
+    fts: SnapshotFtsBuilder | undefined,
+    tableCheck: SnapshotTableCheckEvaluator | undefined,
     table: NativeTable | undefined,
     list: ExtentListKeeper | undefined,
     additions: CapturedWriterExtents | undefined;
@@ -435,7 +836,14 @@ async function loadAttempt(
             throw new SnapshotFormatError(error.message);
           throw error;
         }
-        validateSnapshotScope(catalog);
+        validateSnapshotScope(catalog, {
+          requireLoadCapabilities: true,
+          ...(options.checkValidator === undefined
+            ? {}
+            : { checkValidator: options.checkValidator }),
+          ...(options.ftsRenderer === undefined ? {} : { ftsRenderer: options.ftsRenderer }),
+        });
+        options.checkValidator?.validateCatalog?.(catalog);
         catalogReady = true;
         catalogBytes = undefined;
         account.free(catalogLength * 2 + catalogParts.length * 128);
@@ -483,6 +891,15 @@ async function loadAttempt(
           budget,
           options,
         );
+        if (catalog.fts.length > 0)
+          fts = new SnapshotFtsBuilder(
+            catalog,
+            target.space,
+            writer,
+            budget,
+            options,
+            options.ftsRenderer ?? null,
+          );
       } else if (frame.kind === SnapshotKind.tableBegin) {
         snapshotCheck(
           catalog !== undefined && writer !== undefined && table === undefined,
@@ -496,6 +913,13 @@ async function loadAttempt(
           "Table/catalog identity mismatch",
         );
         table = new NativeTable(def, writer, budget, options, account);
+        if (def.checks.length > 0) {
+          if (options.checkValidator === undefined)
+            throw new SnapshotScopeError(
+              "Portable snapshot CHECK validation requires a checkValidator",
+            );
+          tableCheck = options.checkValidator.prepare(catalog, def, budget, options);
+        }
         columnIndex = 0;
       } else if (frame.kind === SnapshotKind.columnBegin) {
         snapshotCheck(
@@ -540,7 +964,18 @@ async function loadAttempt(
         current = undefined;
         if (columnIndex === table.def.columns.length) {
           snapshotCheck(indexes !== undefined, "Missing native index builder");
+          if (tableCheck !== undefined)
+            await checkStagedBlock(
+              table.def,
+              staged,
+              blockRows,
+              target.space,
+              tableCheck,
+              budget,
+              options,
+            );
           await indexes.append(table.def.id, staged, table.rows + 1);
+          await fts?.append(table.def, staged, blockRows, table.rows + 1);
           for (let from = 0; from < blockRows;) {
             const to = snapshotBlockEnd(staged, from, blockRows);
             const group = await native.group(staged, from, to, table.rows + 1, table.groups + 1);
@@ -566,13 +1001,9 @@ async function loadAttempt(
         const expected = snapshotU53(payload, 0);
         if (table.def.columns.length === 0)
           for (let from = 0; from < expected; from += 256) {
-            const group = await native.group(
-              [],
-              0,
-              Math.min(256, expected - from),
-              table.rows + 1,
-              table.groups + 1,
-            );
+            const count = Math.min(256, expected - from);
+            tableCheck?.checkBatch({ length: count, columns: [], selection: null });
+            const group = await native.group([], 0, count, table.rows + 1, table.groups + 1);
             try {
               await table.add(group.group, [], 0, 0, group.chunks);
             } finally {
@@ -583,6 +1014,8 @@ async function loadAttempt(
         account.take(2048 + table.def.columns.length * 64);
         snapshotCheck(indexes !== undefined, "Missing native indexes");
         tables.push({ ...(await table.finish(lsn)), ...(await indexes.finishTable(table.def.id)) });
+        tableCheck?.close();
+        tableCheck = undefined;
         table.close();
         table = undefined;
       }
@@ -600,6 +1033,7 @@ async function loadAttempt(
     );
     snapshotCheck(indexes !== undefined, "Missing native index validation");
     await indexes.validate();
+    const ftsCheckpoint = (await fts?.finish(lsn)) ?? null;
     await scratchWriter.abort();
     const catalogRef = await writeCatalogStorage(writer, catalog, budget, options.signal);
     list = new ExtentListKeeper([], { reader: target.space, budget, ...options });
@@ -620,9 +1054,7 @@ async function loadAttempt(
       sequences: horizons,
       tables,
       clients: [],
-      // Portable scope rejects FTS definitions: no old native acceleration/history
-      // may follow table IDs into the replacement generation. R25 retires its pages.
-      fts: { checkpoint: null, staged: null },
+      fts: { checkpoint: ftsCheckpoint, staged: null },
       extentList: prepared.list,
     };
     account.take(4 * 1024 * 1024);
@@ -658,6 +1090,8 @@ async function loadAttempt(
   } finally {
     try {
       reader?.close();
+      tableCheck?.close();
+      fts?.close();
       indexes?.close();
       native?.close();
       table?.close();

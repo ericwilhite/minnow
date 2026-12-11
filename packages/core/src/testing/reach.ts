@@ -9571,9 +9571,9 @@ export const SNAPSHOT_CATALOG_REFUSAL_REACH = [
   "duplicate column id",
   "unsafe id",
   "unresolved reference",
-  "unsupported field",
-  "unsupported trigger",
-  "unsupported fts",
+  "unsupported check without validator",
+  "unsupported non-text fts without renderer",
+  "unsupported index type",
 ] as const;
 
 export const SNAPSHOT_RETIREMENT_REACH = [

@@ -137,6 +137,7 @@ it.each(layers)("keeps only proven bounded call spreads in rebuild layer %s", (l
     ["spill/chaos-workload.ts", new Set(["written.push"])],
     ["write/crash-sweep.test-support.ts", new Set(["kept.push"])],
     ["write/engine.ts", new Set(["write"])],
+    ["write/snapshot-load.ts", new Set(["String.fromCharCode"])],
     ["owner/fts-transaction.test-support.ts", new Set(["open"])],
     ["write/directory-publication-compat.test-support.ts", new Set(["begin"])],
     ["testing/json-group-generated-lifetime.test.fixture.ts", new Set(["decode"])],
