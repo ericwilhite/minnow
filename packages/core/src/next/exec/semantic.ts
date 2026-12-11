@@ -72,13 +72,26 @@ function compareKeys(a: string, b: string): number {
   return difference !== 0 ? Math.sign(difference) : compareCodePoints(a, b);
 }
 
+/** PostgreSQL NUMERIC total-order class: −Infinity < finite < +Infinity < NaN. */
+function decimalSpecialRank(special: DecimalKey["special"]): number {
+  if (special === undefined) return 0;
+  if (special === "-Infinity") return -1;
+  return special === "Infinity" ? 1 : 2;
+}
+
 /**
- * NUMERIC order without aligning scales (review A1-5 finding 1): every zero is the same value
- * whatever its scale; otherwise sign, then the adjusted exponent (digits − scale: where the
- * decimal point falls), then the digits with trailing zeros dropped. Nothing is multiplied, so
+ * NUMERIC total order (PostgreSQL: −Infinity < finite < +Infinity < NaN, with NaN = NaN)
+ * without aligning scales (review A1-5 finding 1): every zero is the same value whatever its
+ * scale; otherwise sign, then the adjusted exponent (digits − scale: where the decimal point
+ * falls), then the digits with trailing zeros dropped. Nothing is multiplied, so
  * `0e1073741823 = 0` costs what `0 = 0` does.
  */
 export function compareDecimals(a: DecimalKey, b: DecimalKey): number {
+  if (a.special !== undefined || b.special !== undefined) {
+    const rankA = decimalSpecialRank(a.special);
+    const rankB = decimalSpecialRank(b.special);
+    return rankA === rankB ? 0 : rankA < rankB ? -1 : 1;
+  }
   const signA = a.coefficient === 0n ? 0 : a.coefficient < 0n ? -1 : 1;
   const signB = b.coefficient === 0n ? 0 : b.coefficient < 0n ? -1 : 1;
   if (signA !== signB) return signA < signB ? -1 : 1;
@@ -216,7 +229,8 @@ function writeJsonb(writer: KeyWriter, value: JsonbValue): void {
     return;
   }
   if ("number" in (value as object)) {
-    const { coefficient, scale } = (value as JsonbNumber).number;
+    const { coefficient, scale, special } = (value as JsonbNumber).number;
+    if (special !== undefined) return writer.decimalSpecial(special);
     return writer.decimal(coefficient, scale);
   }
   const entries = (value as JsonbObject).entries;
