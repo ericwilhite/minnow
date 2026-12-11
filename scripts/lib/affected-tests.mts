@@ -18,6 +18,11 @@
  * - it shares a reach campaign with an affected or changed file
  *   (packages/core/src/testing/reach-unions.ts): a union check needs every file of its campaign.
  *
+ * `REACH` (testing/reach.ts) is a list of constants that almost every test imports and most changes
+ * add to. When a change to it touches only top-level constants (`reachChange`), it affects only the
+ * tests whose graph names one of them (`selectTests`' `reach`); any other change to it affects
+ * every test that imports it, as for any other file.
+ *
  * A change to a global input (dependencies, compiler or test configuration) affects every file.
  * Selection only narrows what runs before merge; main runs the whole suite after.
  */
@@ -26,6 +31,9 @@ import { dirname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import type { TestProject, Vitest } from "vitest/node";
 import { REACH_UNIONS } from "../../packages/core/src/testing/reach-unions.ts";
+
+/** The declared reach constants (`reachChange`). */
+export const REACH = "packages/core/src/testing/reach.ts";
 
 /** Changes to these affect every test file. */
 export const GLOBAL_INPUTS: readonly RegExp[] = [
@@ -122,11 +130,40 @@ export function isGlobalInput(file: string, inert: ReadonlySet<string> = new Set
   );
 }
 
+/** How a constants-only change to `REACH` narrows selection (`reachChange`). */
+export interface ReachChange {
+  /** The changed constants, with every constant whose value is built from one of them. */
+  readonly names: ReadonlySet<string>;
+  /** A graph file's text as it is now; null when it cannot be read, which counts as naming all. */
+  readonly text: (file: string) => string | null;
+}
+
+/** A specifier naming the reach module, up to its closing quote or query. */
+const REACH_SPECIFIER = "[\"'`][^\"'`]*/reach(?:\\.js|\\.ts)?";
+/** Imports or re-exports of named reach constants, which the name lookup sees. */
+const NAMED_REACH = new RegExp(
+  "(?:import|export)\\s+(?:type\\s+)?\\{[^}]*\\}\\s*from\\s*" + REACH_SPECIFIER + "[\"'`]",
+  "gu",
+);
+const ANY_REACH = new RegExp(REACH_SPECIFIER + "[\"'`?]", "u");
+
+/**
+ * Whether a module could read `REACH`'s constants without naming them. It fails closed: any mention
+ * of the module other than a named import or re-export counts (`import * as`, `export *`,
+ * `import(`, `vi.importActual`, `vi.mock` with its original, a `?raw` query), as does a glob. A
+ * test with one in its graph counts as naming every constant.
+ */
+function readsReachWhole(text: string): boolean {
+  return /import\.meta\.glob/u.test(text) || ANY_REACH.test(text.replace(NAMED_REACH, ""));
+}
+
 export function selectTests(
   nodes: readonly TestNode[],
   changed: readonly string[],
   /** Manifests whose only change is to `scripts` (`onlyScriptsChanged`). */
   inert: ReadonlySet<string> = new Set(),
+  /** Set when `REACH` changed only in its constants: it then affects only tests that name one. */
+  reach: ReachChange | null = null,
 ): Selection {
   const reasons = new Map<string, string>();
   const global = changed.find((file) => isGlobalInput(file, inert)) ?? null;
@@ -145,11 +182,40 @@ export function selectTests(
     return { files: [...reasons.keys()].sort(), reasons, global };
   }
   const changedSet = new Set(changed);
+  const narrow = reach !== null && changedSet.has(REACH);
+  const importsReach = new Set(
+    nodes.filter((node) => node.imports.includes(REACH)).map((node) => node.file),
+  );
+  /** The first changed reach constant a file names, or `*` when it may read any of them. */
+  const namedIn = new Map<string, string | undefined>();
+  const named = (file: string): string | undefined => {
+    if (namedIn.has(file)) return namedIn.get(file);
+    const name = nameIn(file);
+    namedIn.set(file, name);
+    return name;
+  };
+  const nameIn = (file: string): string | undefined => {
+    if (reach === null || file === REACH) return undefined;
+    const text = reach.text(file);
+    if (text === null || readsReachWhole(text)) return "*";
+    for (const name of reach.names) if (text.includes(name)) return name;
+    return undefined;
+  };
   for (const node of nodes) {
     const reason = ((): string | undefined => {
       if (changedSet.has(node.file)) return "changed";
-      const imported = node.imports.find((file) => changedSet.has(file));
+      const imported = node.imports.find(
+        (file) => changedSet.has(file) && !(narrow && file === REACH),
+      );
       if (imported !== undefined) return `imports ${imported}`;
+      if (narrow && importsReach.has(node.file))
+        for (const file of [node.file, ...node.imports]) {
+          const name = named(file);
+          if (name !== undefined)
+            return name === "*"
+              ? `imports ${REACH} whole (${file})`
+              : `names ${name} from ${REACH} (${file})`;
+        }
       for (const read of node.reads) {
         const hit = changed.find((file) => file === read || file.startsWith(`${read}/`));
         if (hit !== undefined) return `reads ${hit}`;
@@ -158,6 +224,15 @@ export function selectTests(
       return undefined;
     })();
     if (reason !== undefined) reasons.set(node.file, reason);
+  }
+  // A change can break the module's own evaluation, which fails every importer; with no selected
+  // test loading it, nothing would see that. Load it in the importer with the smallest graph.
+  if (narrow && ![...reasons.keys()].some((file) => importsReach.has(file))) {
+    const loader = nodes
+      .filter((node) => importsReach.has(node.file))
+      .sort((a, b) => a.imports.length - b.imports.length || a.file.localeCompare(b.file))[0];
+    if (loader !== undefined)
+      reasons.set(loader.file, `loads ${REACH}: no selected test names a changed constant`);
   }
   for (const [campaign, { files, union }] of Object.entries(REACH_UNIONS)) {
     const members = [...files, union];
@@ -168,6 +243,237 @@ export function selectTests(
       if (present.has(file) && !reasons.has(file)) reasons.set(file, `reach campaign ${campaign}`);
   }
   return { files: [...reasons.keys()].sort(), reasons, global };
+}
+
+/**
+ * The constants a change to `REACH` touched, given its text before and after; null when the change
+ * touches anything else (a function, a class, an import), so `REACH` affects every test importing
+ * it. A constant is touched when its statement's text, leading comments included, differs between
+ * the sides or exists on one side only (a comment can swallow a statement whose own lines never
+ * changed); and so is every constant whose value refers to a touched one, through any chain. Type
+ * declarations change no test's behaviour (the typecheck sees them) and touch nothing.
+ */
+export function reachChange(before: string, after: string): Set<string> | null {
+  const collect = (node: ts.Node, into: Set<string>) => {
+    if (ts.isIdentifier(node)) into.add(node.text);
+    ts.forEachChild(node, (child) => {
+      collect(child, into);
+    });
+  };
+  const sides: Array<{
+    /**
+     * Each constant's statement text, the identifiers its value reads, and whether computing it
+     * could change another value (`A.pop()`).
+     */
+    constants: Map<string, { text: string; refs: Set<string>; effects: boolean }>;
+    /** The text of every statement that is neither a constant nor a type, sorted. */
+    others: string[];
+    /** Identifiers those statements read: a function, a re-export. */
+    elsewhere: Set<string>;
+    /** Each statement in file order, by its constants' names or its text. */
+    order: string[];
+  }> = [];
+  for (const text of [before, after]) {
+    const file = ts.createSourceFile(REACH, text, ts.ScriptTarget.Latest, true);
+    if (!loadsWithoutHiddenCode(file)) return null;
+    const side = {
+      constants: new Map(),
+      others: [] as string[],
+      elsewhere: new Set<string>(),
+      order: [] as string[],
+    };
+    for (const statement of file.statements) {
+      if (ts.isInterfaceDeclaration(statement) || ts.isTypeAliasDeclaration(statement)) continue;
+      if (!ts.isVariableStatement(statement)) {
+        side.others.push(statement.getFullText());
+        side.order.push(`text ${statement.getFullText()}`);
+        collect(statement, side.elsewhere);
+        continue;
+      }
+      side.order.push(
+        `const ${statement.declarationList.declarations.map((d) => d.name.getText()).join(",")}`,
+      );
+      for (const declaration of statement.declarationList.declarations) {
+        // A destructured constant has no single name to select by.
+        if (!ts.isIdentifier(declaration.name)) return null;
+        const refs = new Set<string>();
+        if (declaration.initializer) collect(declaration.initializer, refs);
+        side.constants.set(declaration.name.text, {
+          text: statement.getFullText(),
+          refs,
+          effects: declaration.initializer !== undefined && hasEffects(declaration.initializer),
+        });
+      }
+    }
+    side.others.sort();
+    sides.push(side);
+  }
+  const [was, now] = sides as [(typeof sides)[0], (typeof sides)[0]];
+  if (was.others.join("\0") !== now.others.join("\0")) return null;
+  // A move can change a value without changing any text (`A.push(x)` moved past a constant that
+  // copies A), so the statements on both sides must keep their order.
+  const kept = (order: string[], other: string[]) => {
+    const both = new Set(other);
+    return order.filter((key) => both.has(key));
+  };
+  if (kept(was.order, now.order).join("\0") !== kept(now.order, was.order).join("\0")) return null;
+  const touched = new Set<string>();
+  for (const name of new Set([...was.constants.keys(), ...now.constants.keys()]))
+    if (was.constants.get(name)?.text !== now.constants.get(name)?.text) touched.add(name);
+  // Built from a touched constant: touched too.
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const { constants } of sides)
+      for (const [name, { refs }] of constants)
+        if (!touched.has(name) && [...refs].some((ref) => touched.has(ref))) {
+          touched.add(name);
+          grew = true;
+        }
+  }
+  // Its value is computed by a call or a write, which could change a constant it reads (`B =
+  // A.pop()` changes A while A's text stays), or it reads a constant holding one (a getter, an
+  // iterator, a `toString`), through any chain: no name to select by. A name another statement
+  // mentions may hold one too (a class's static getter, `Object.defineProperty`).
+  for (const { constants, elsewhere } of sides) {
+    const effects = new Set([
+      ...elsewhere,
+      ...[...constants].filter(([, c]) => c.effects).map(([name]) => name),
+    ]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [name, { refs }] of constants)
+        if (!effects.has(name) && [...refs].some((ref) => effects.has(ref))) {
+          effects.add(name);
+          grew = true;
+        }
+    }
+    if ([...touched].some((name) => effects.has(name))) return null;
+  }
+  // A function or re-export that reads a touched constant hands it out under another name (a
+  // caller of `statesFor("a")`, an importer of `OLD_REACH`): no name to select by.
+  if ([...touched].some((name) => was.elsewhere.has(name) || now.elsewhere.has(name))) return null;
+  return touched;
+}
+
+/**
+ * Whether loading the reach module runs only code a reader can see: its statements are `const`
+ * constants, types and function declarations (which run nothing at load), and its constants are
+ * built from literals, spreads, arrow functions, operators and a few calls. Nothing left can
+ * install a getter or change a built-in, so a constant that does not read a touched one cannot
+ * observe the change. Anything else counts as hidden code: an allow-list, since a list of
+ * dangerous forms can always miss one (`Array.prototype[Symbol.iterator] = …`).
+ */
+function loadsWithoutHiddenCode(file: ts.SourceFile): boolean {
+  const BUILT_INS = new Set(["String", "Array", "undefined"]);
+  /** Top-level constants: a function's name is not one, since an allowed call could run it. */
+  const declared = new Set<string>();
+  const functions = new Set<string>();
+  for (const statement of file.statements) {
+    if (ts.isVariableStatement(statement)) {
+      if (!(statement.declarationList.flags & ts.NodeFlags.Const)) return false;
+      for (const { name } of statement.declarationList.declarations)
+        if (ts.isIdentifier(name)) declared.add(name.text);
+    } else if (ts.isFunctionDeclaration(statement)) {
+      if (statement.name) functions.add(statement.name.text);
+    } else if (!ts.isInterfaceDeclaration(statement) && !ts.isTypeAliasDeclaration(statement))
+      return false;
+  }
+  // A declaration named after a built-in would run in its place.
+  if ([...BUILT_INS].some((name) => declared.has(name) || functions.has(name))) return false;
+  /** The parameters of the arrow functions around the node being checked. */
+  let parameters = new Set<string>();
+  const ARRAY_METHODS = new Set(["map", "flatMap", "filter"]);
+  const safe = (node: ts.Node): boolean => {
+    // `f<T>` is a value too: an instantiation expression, which TypeScript counts as a type node.
+    if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return true;
+    if (ts.isIdentifier(node))
+      return declared.has(node.text) || parameters.has(node.text) || BUILT_INS.has(node.text);
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      const args = node.arguments;
+      // `String(x)`, `Array.from(x, (…) => …)`, `x.map((…) => …)` and the like.
+      if (ts.isIdentifier(callee) && callee.text === "String") return args.every(safe);
+      if (!ts.isPropertyAccessExpression(callee) || !ts.isIdentifier(callee.name)) return false;
+      const method = callee.name.text;
+      if (ts.isIdentifier(callee.expression) && callee.expression.text === "Array")
+        return (
+          method === "from" &&
+          args.every((arg, i) => (i === 0 || ts.isArrowFunction(arg)) && safe(arg))
+        );
+      return (
+        ARRAY_METHODS.has(method) &&
+        safe(callee.expression) &&
+        args.every((arg) => ts.isArrowFunction(arg) && safe(arg))
+      );
+    }
+    if (ts.isArrowFunction(node)) {
+      const outside = parameters;
+      parameters = new Set(parameters);
+      for (const parameter of node.parameters) {
+        if (!ts.isIdentifier(parameter.name) || BUILT_INS.has(parameter.name.text)) return false;
+        parameters.add(parameter.name.text);
+      }
+      const body =
+        node.parameters.every((p) => !p.initializer || safe(p.initializer)) && safe(node.body);
+      parameters = outside;
+      return body;
+    }
+    if (ts.isPropertyAssignment(node))
+      return (
+        (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) && safe(node.initializer)
+      );
+    if (ts.isBinaryExpression(node))
+      return (
+        !(
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+        ) &&
+        safe(node.left) &&
+        safe(node.right)
+      );
+    if (ts.isPrefixUnaryExpression(node))
+      return node.operator === ts.SyntaxKind.MinusToken && safe(node.operand);
+    const allowed =
+      ts.isStringLiteral(node) ||
+      ts.isNumericLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      ts.isTemplateExpression(node) ||
+      ts.isTemplateSpan(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node) ||
+      ts.isArrayLiteralExpression(node) ||
+      ts.isObjectLiteralExpression(node) ||
+      ts.isSpreadElement(node) ||
+      ts.isParenthesizedExpression(node) ||
+      ts.isAsExpression(node) ||
+      ts.isSatisfiesExpression(node);
+    // Stops at, and so returns true for, the first child that is not safe.
+    return allowed && !ts.forEachChild(node, (child) => (safe(child) ? undefined : true));
+  };
+  return file.statements.every(
+    (statement) =>
+      !ts.isVariableStatement(statement) ||
+      statement.declarationList.declarations.every((d) => !d.initializer || safe(d.initializer)),
+  );
+}
+
+/** Whether evaluating an expression could change some other value: a call, a write, `new`. */
+function hasEffects(node: ts.Node): boolean {
+  if (
+    ts.isCallExpression(node) ||
+    ts.isNewExpression(node) ||
+    ts.isTaggedTemplateExpression(node) ||
+    ts.isDeleteExpression(node) ||
+    ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken)) ||
+    (ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+  )
+    return true;
+  return ts.forEachChild(node, hasEffects) ?? false;
 }
 
 /**

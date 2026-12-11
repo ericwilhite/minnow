@@ -29,6 +29,9 @@ import { createVitest } from "vitest/node";
 import {
   isGlobalInput,
   onlyScriptsChanged,
+  REACH,
+  reachChange,
+  type ReachChange,
   selectTests,
   type Selection,
   testNodes,
@@ -174,10 +177,30 @@ const inert = new Set(
 const plain = durations.plain;
 const fallback = defaultWeight(plain);
 
+/** How a constants-only change to the reach constants narrows selection, or null. */
+function reachNarrowing(): ReachChange | null {
+  if (!changed.includes(REACH) || !existsSync(resolve(root, REACH))) return null;
+  const before = atBase(REACH);
+  if (before === null) return null;
+  const names = reachChange(before, readFileSync(resolve(root, REACH), "utf8"));
+  if (names === null) return null;
+  const texts = new Map<string, string | null>();
+  const text = (file: string): string | null => {
+    if (!texts.has(file))
+      try {
+        texts.set(file, readFileSync(resolve(root, file), "utf8"));
+      } catch {
+        texts.set(file, null);
+      }
+    return texts.get(file) ?? null;
+  };
+  return { names, text };
+}
+
 /** Selects in this process: Vite's graph of every test file, held until the process exits. */
 async function select(): Promise<Selection> {
   const vitest = await createVitest("test", { watch: false, run: true }, {});
-  const selected = selectTests(await testNodes(vitest), changed, inert);
+  const selected = selectTests(await testNodes(vitest), changed, inert, reachNarrowing());
   await vitest.close();
   return selected;
 }
