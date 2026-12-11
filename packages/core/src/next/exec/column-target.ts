@@ -24,7 +24,6 @@ import { layoutOf } from "../types.js";
 import {
   newDictionaryId,
   type FlatVector,
-  type Int64Values,
   type Validity,
   type Vector,
   type VectorData,
@@ -63,61 +62,63 @@ type Typed = Uint8Array | Uint16Array | Uint32Array | Int32Array | Float32Array 
 
 /** One reusable buffer of a target: its element type and how many elements `rows` rows need. */
 interface BufferSpec<T extends Typed | BigInt64Array> {
-  readonly name: string;
-  readonly Type: { new (length: number): T; readonly BYTES_PER_ELEMENT: number };
+  readonly id: number;
+  readonly bytesPerElement: number;
   readonly elements: (rows: number) => number;
-  /** Stands in for the buffer while a decode is only being sized. */
-  readonly empty: T;
+  readonly alloc: (elements: number) => T;
+  readonly wrap: (buffer: ArrayBuffer) => T;
 }
 
 function spec<T extends Typed | BigInt64Array>(
-  name: string,
-  Type: { new (length: number): T; readonly BYTES_PER_ELEMENT: number },
+  id: number,
+  Type: {
+    new (lengthOrBuffer: number | ArrayBuffer): T;
+    readonly BYTES_PER_ELEMENT: number;
+  },
   perRow = 1,
   extra = 0,
 ): BufferSpec<T> {
-  return { name, Type, elements: (rows) => perRow * rows + extra, empty: new Type(0) };
+  return {
+    id,
+    bytesPerElement: Type.BYTES_PER_ELEMENT,
+    elements: (rows) => perRow * rows + extra,
+    alloc: (n) => new Type(n),
+    wrap: (buffer) => new Type(buffer),
+  };
 }
 
 const VALIDITY: BufferSpec<Uint32Array> = {
-  name: "validity",
-  Type: Uint32Array,
+  id: 0,
+  bytesPerElement: 4,
   elements: (rows) => (rows + 31) >>> 5,
-  empty: new Uint32Array(0),
+  alloc: (n) => new Uint32Array(n),
+  wrap: (buffer) => new Uint32Array(buffer),
 };
-const CODES = spec("codes", Int32Array);
-const U8 = spec("u8", Uint8Array);
-const I32 = spec("i32", Int32Array);
-const F32 = spec("f32", Float32Array);
-const F64 = spec("f64", Float64Array);
-const I64 = spec("i64", BigInt64Array);
-const MONTHS = spec("months", Int32Array);
-const DAYS = spec("days", Int32Array);
-const FIXED16 = spec("fixed16", Uint8Array, 16);
-const SCALES = spec("scales", Uint16Array);
-const LIMBS = spec("limbs", Uint32Array, 4);
-const SPECIALS = spec("specials", Uint8Array);
-const OFFSETS = spec("offsets", Int32Array, 1, 1);
-const NO_BYTES = new Uint8Array(0);
+const CODES = spec(1, Int32Array);
+const U8 = spec(2, Uint8Array);
+const I32 = spec(3, Int32Array);
+const F32 = spec(4, Float32Array);
+const F64 = spec(5, Float64Array);
+const I64 = spec(6, BigInt64Array);
+const MONTHS = spec(7, Int32Array);
+const DAYS = spec(8, Int32Array);
+const FIXED16 = spec(9, Uint8Array, 16);
+const SCALES = spec(10, Uint16Array);
+const LIMBS = spec(11, Uint32Array, 4);
+const SPECIALS = spec(12, Uint8Array);
+const OFFSETS = spec(13, Int32Array, 1, 1);
+const BUFFER_SPEC_COUNT = 14;
+const VARLEN_BYTES: BufferSpec<Uint8Array> = {
+  id: -1,
+  bytesPerElement: 1,
+  elements: (n) => n,
+  alloc: (n) => new Uint8Array(n),
+  wrap: (buffer) => new Uint8Array(buffer),
+};
 const EXACT_CAPACITY = (bytes: number): number => bytes;
 
 /** Fixed buffers grow to at least this many rows (fewer reallocations for small batches). */
 const MIN_ROWS = 64;
-
-/** What a decode takes from a target: its buffers (by spec) and varlen bytes. */
-interface Use {
-  buffer<T extends Typed | BigInt64Array>(spec: BufferSpec<T>): T;
-  varlen(bytes: number): Uint8Array;
-}
-
-/** What a decode of a spec produces: dictionary codes, or flat data (validity in both). */
-type Shape =
-  | {
-      readonly codes: Int32Array;
-      readonly validity: Uint32Array | null;
-      readonly dictionary: FlatVector;
-    }
-  | { readonly data: VectorData; readonly validity: Uint32Array | null };
 
 /** Fresh decode buffers, never pages/cache/pool storage. Caller returns `bytes` to the allocation memory after ownership ends.
  * A dictionary vector also borrows its immutable dictionary; its caller must retain that reader. */
@@ -128,10 +129,12 @@ export interface OwnedColumn {
 }
 export class ColumnTarget {
   readonly #memory: TargetMemory;
-  readonly #build: ShapeBuilder;
+  readonly #layout: Layout;
   #charged = 0;
-  /** Buffers by name, with the rows each was made for (at most `capacity`). */
-  readonly #buffers = new Map<string, { array: Typed | BigInt64Array; rows: number }>();
+  /** Buffers by spec id, with the rows each was made for (at most `capacity`). */
+  readonly #buffers = new Array<{ array: Typed | BigInt64Array; rows: number } | undefined>(
+    BUFFER_SPEC_COUNT,
+  );
   #bytes: Uint8Array = new Uint8Array(0);
 
   constructor(
@@ -140,7 +143,7 @@ export class ColumnTarget {
     memory: TargetMemory,
   ) {
     this.#memory = memory;
-    this.#build = SHAPE_BUILDERS[layoutOf(type)];
+    this.#layout = layoutOf(type);
   }
 
   /** Decode directly into dedicated output with full views. Logical length is independent of
@@ -159,64 +162,129 @@ export class ColumnTarget {
     if (count > this.capacity) throw new RangeError("A decode larger than its target");
     const buffers: ArrayBuffer[] = [];
     let bytes = 0;
-    const create = <T extends Typed | BigInt64Array>(
-      Type: { new (n: number): T; readonly BYTES_PER_ELEMENT: number },
-      n: number,
-    ): T => {
-      const logical = n * Type.BYTES_PER_ELEMENT;
-      const size = memory.outputSize?.(logical) ?? logical;
-      if (!Number.isSafeInteger(size) || size < logical || size % Type.BYTES_PER_ELEMENT !== 0)
+    const create = <T extends Typed | BigInt64Array>(b: BufferSpec<T>, n: number): T => {
+      const bpe = b.bytesPerElement;
+      const logical = n * bpe;
+      const size = memory.outputSize !== undefined ? memory.outputSize(logical) : logical;
+      if (!Number.isSafeInteger(size) || size < logical || size % bpe !== 0)
         throw new RangeError("Invalid dedicated output capacity");
       memory.take(size);
       bytes += size;
-      const reused = memory.reuse?.(size);
-      const array = reused
-        ? (Reflect.construct(Type, [reused]) as T)
-        : new Type(size / Type.BYTES_PER_ELEMENT);
+      const reused = memory.reuse !== undefined ? memory.reuse(size) : null;
+      const array = reused !== null ? b.wrap(reused) : b.alloc(size / bpe);
       if (!(array.buffer instanceof ArrayBuffer))
         throw new TypeError("Expected dedicated ArrayBuffer");
       buffers.push(array.buffer);
       return array;
     };
     try {
-      const shape = shapeOf(
-        this.#build,
-        pages,
-        spec,
-        { buffer: (b) => create(b.Type, b.elements(count)), varlen: (n) => create(Uint8Array, n) },
-        dictionaryCodes,
-        true,
+      const lo = "from" in spec ? spec.from : (spec.rows[0] ?? 0);
+      const hi = "from" in spec ? spec.to : (spec.rows[Math.max(0, spec.count - 1)] ?? 0) + 1;
+      const facts = pages.decodeFacts?.(lo, Math.max(hi, lo + 1));
+      const needValidity = !(
+        count > 0 &&
+        (facts === undefined
+          ? pages.isAllValid?.(lo, hi) === true
+          : (facts & DecodeFact.allValid) !== 0)
       );
-      const target: Vector =
-        "codes" in shape
-          ? {
-              form: "dictionary",
-              type: this.type,
-              length: count,
-              validity: shape.validity,
-              codes: shape.codes,
-              dictionary: shape.dictionary,
-              dictionaryId: dictionaryIdOf(shape.dictionary),
-            }
-          : {
-              form: "flat",
-              type: this.type,
-              length: count,
-              validity: shape.validity,
-              data: shape.data,
+      const validity = needValidity ? create(VALIDITY, VALIDITY.elements(count)) : null;
+      const dictionary = pages.dictionary;
+      let target: Vector;
+      if (
+        dictionaryCodes &&
+        count > 0 &&
+        dictionary !== null &&
+        (facts === undefined
+          ? pages.isDictionaryRange(lo, hi)
+          : (facts & DecodeFact.dictionary) !== 0)
+      ) {
+        const codes = create(CODES, count);
+        target = {
+          form: "dictionary",
+          type: this.type,
+          length: count,
+          validity,
+          codes,
+          dictionary,
+          dictionaryId: dictionaryIdOf(dictionary),
+        };
+        if ("from" in spec) pages.decodeCodes(spec.from, spec.to, codes, validity);
+        else pages.gatherCodes(spec.rows, codes, validity, 0, 0, spec.count);
+      } else {
+        let data: VectorData;
+        switch (this.#layout) {
+          case "bool":
+            data = { layout: "bool", values: create(U8, count) };
+            break;
+          case "i32":
+            data = { layout: "i32", values: create(I32, count) };
+            break;
+          case "f32":
+            data = { layout: "f32", values: create(F32, count) };
+            break;
+          case "f64":
+            data = { layout: "f64", values: create(F64, count) };
+            break;
+          case "int64":
+            data = {
+              layout: "int64",
+              values: isSafeSpan(pages, lo, hi, facts)
+                ? { repr: "safe", values: create(F64, count) }
+                : { repr: "int64", values: create(I64, count) },
             };
-      if (target.form === "dictionary") {
-        if ("from" in spec) pages.decodeCodes(spec.from, spec.to, target.codes, target.validity);
-        else pages.gatherCodes(spec.rows, target.codes, target.validity, 0, 0, spec.count);
-      } else if ("from" in spec) pages.decodeRange(spec.from, spec.to, target, 0);
-      else pages.gather(spec.rows, target, 0, 0, spec.count);
-      if (shape.validity !== null && allValid(shape.validity, count)) {
+            break;
+          case "interval":
+            data = {
+              layout: "interval",
+              months: create(MONTHS, count),
+              days: create(DAYS, count),
+              micros: isSafeSpan(pages, lo, hi, facts)
+                ? { repr: "safe", values: create(F64, count) }
+                : { repr: "int64", values: create(I64, count) },
+            };
+            break;
+          case "fixed16":
+            data = { layout: "fixed16", bytes: create(FIXED16, count * 16) };
+            break;
+          case "decimal": {
+            const scale = pages.directory.scale;
+            data = {
+              layout: "decimal",
+              scale,
+              scales: scale === null ? create(SCALES, count) : null,
+              coefficients: pages.needsInt128
+                ? { repr: "int128", limbs: create(LIMBS, count * 4) }
+                : isSafeSpan(pages, lo, hi, facts)
+                  ? { repr: "safe", values: create(F64, count) }
+                  : { repr: "int64", values: create(I64, count) },
+              specials: pages.hasDecimalSpecials ? create(SPECIALS, count) : null,
+            };
+            break;
+          }
+          case "varlen":
+            data = {
+              layout: "varlen",
+              bytes: create(VARLEN_BYTES, varlenBytes(pages, spec)),
+              offsets: create(OFFSETS, count + 1),
+            };
+            break;
+        }
+        target = {
+          form: "flat",
+          type: this.type,
+          length: count,
+          validity,
+          data,
+        };
+        if ("from" in spec) pages.decodeRange(spec.from, spec.to, target, 0);
+        else pages.gather(spec.rows, target, 0, 0, spec.count);
+      }
+      if (validity !== null && allValid(validity, count)) {
         target.validity = null;
-        const validity = shape.validity;
-        const at = buffers.findIndex((b) => b === validity.buffer);
+        const at = buffers.indexOf(validity.buffer as ArrayBuffer);
         if (at < 0) throw new Error("Missing owned validity buffer");
         buffers.splice(at, 1);
-        const unused = shape.validity.byteLength;
+        const unused = validity.byteLength;
         memory.give(unused);
         bytes -= unused;
       }
@@ -237,17 +305,18 @@ export class ColumnTarget {
    * Buffer `spec` with room for `rows` rows: grown (the new one charged first, then the old one
    * given back), or made on first use.
    */
-  #buffer<T extends Typed | BigInt64Array>(spec: BufferSpec<T>, rows: number): T {
-    const existing = this.#buffers.get(spec.name);
+  #buffer<T extends Typed | BigInt64Array>(b: BufferSpec<T>, rows: number): T {
+    const existing = this.#buffers[b.id];
     const held = existing?.rows ?? 0;
     const grown = this.#grownRows(held, rows);
     if (existing !== undefined && grown === 0) return existing.array as T;
-    const bytes = spec.elements(grown) * spec.Type.BYTES_PER_ELEMENT;
+    const elements = b.elements(grown);
+    const bytes = elements * b.bytesPerElement;
     this.#memory.take(bytes);
     this.#charged += bytes;
     let made: T;
     try {
-      made = new spec.Type(spec.elements(grown));
+      made = b.alloc(elements);
     } catch (error) {
       this.#memory.give(bytes);
       this.#charged -= bytes;
@@ -258,7 +327,7 @@ export class ColumnTarget {
       this.#memory.give(old);
       this.#charged -= old;
     }
-    this.#buffers.set(spec.name, { array: made, rows: grown });
+    this.#buffers[b.id] = { array: made, rows: grown };
     return made;
   }
 
@@ -272,28 +341,66 @@ export class ColumnTarget {
     return this.#bytes.length >= bytes ? 0 : this.#grownSize(bytes);
   }
 
+  /** Bytes growing `b` to hold `rows` newly takes (0 when already big enough). */
+  #bufGrowth(b: BufferSpec<Typed | BigInt64Array>, rows: number): number {
+    const existing = this.#buffers[b.id];
+    const grown = this.#grownRows(existing?.rows ?? 0, rows);
+    return existing === undefined || grown > 0 ? b.elements(grown) * b.bytesPerElement : 0;
+  }
+
   /**
    * Bytes decoding `spec` newly takes from this target's memory: every buffer it grows (the new
    * one, charged before the old one is given back) and the varlen buffer. Pages loaded.
    */
   growthFor(pages: ChunkPages, spec: DecodeSpec): number {
     const rows = rowsOf(spec);
-    let bytes = 0;
-    this.#shape(pages, spec, {
-      buffer: (b) => {
-        // As `#buffer`: made on first use, or grown.
-        const existing = this.#buffers.get(b.name);
-        const grown = this.#grownRows(existing?.rows ?? 0, rows);
-        if (existing === undefined || grown > 0)
-          bytes += b.elements(grown) * b.Type.BYTES_PER_ELEMENT;
-        return b.empty;
-      },
-      varlen: (n) => {
-        bytes += this.#varlenGrowth(n);
-        return NO_BYTES;
-      },
-    });
-    return bytes;
+    const lo = "from" in spec ? spec.from : (spec.rows[0] ?? 0);
+    const hi = "from" in spec ? spec.to : (spec.rows[Math.max(0, spec.count - 1)] ?? 0) + 1;
+    const facts = pages.decodeFacts?.(lo, Math.max(hi, lo + 1));
+    let bytes = this.#bufGrowth(VALIDITY, rows);
+    const dictionary = pages.dictionary;
+    if (
+      rows > 0 &&
+      dictionary !== null &&
+      (facts === undefined
+        ? pages.isDictionaryRange(lo, hi)
+        : (facts & DecodeFact.dictionary) !== 0)
+    ) {
+      return bytes + this.#bufGrowth(CODES, rows);
+    }
+    switch (this.#layout) {
+      case "bool":
+        return bytes + this.#bufGrowth(U8, rows);
+      case "i32":
+        return bytes + this.#bufGrowth(I32, rows);
+      case "f32":
+        return bytes + this.#bufGrowth(F32, rows);
+      case "f64":
+        return bytes + this.#bufGrowth(F64, rows);
+      case "int64":
+        return bytes + this.#bufGrowth(isSafeSpan(pages, lo, hi, facts) ? F64 : I64, rows);
+      case "interval":
+        return (
+          bytes +
+          this.#bufGrowth(MONTHS, rows) +
+          this.#bufGrowth(DAYS, rows) +
+          this.#bufGrowth(isSafeSpan(pages, lo, hi, facts) ? F64 : I64, rows)
+        );
+      case "fixed16":
+        return bytes + this.#bufGrowth(FIXED16, rows);
+      case "decimal":
+        if (pages.directory.scale === null) bytes += this.#bufGrowth(SCALES, rows);
+        bytes += this.#bufGrowth(
+          pages.needsInt128 ? LIMBS : isSafeSpan(pages, lo, hi, facts) ? F64 : I64,
+          rows,
+        );
+        if (pages.hasDecimalSpecials) bytes += this.#bufGrowth(SPECIALS, rows);
+        return bytes;
+      case "varlen":
+        return (
+          bytes + this.#varlenGrowth(varlenBytes(pages, spec)) + this.#bufGrowth(OFFSETS, rows)
+        );
+    }
   }
 
   /**
@@ -307,16 +414,10 @@ export class ColumnTarget {
     dictionaryCodes = true,
     omitAllValid = false,
   ): number {
-    return bytesForShape(
-      SHAPE_BUILDERS[layoutOf(type)],
-      pages,
-      spec,
-      dictionaryCodes,
-      omitAllValid,
-    );
+    return bytesForLayout(layoutOf(type), pages, spec, dictionaryCodes, omitAllValid);
   }
 
-  /** Sizing through the same once-selected builder as this column's reservation and decode. */
+  /** Sizing through the same once-selected layout as this column's reservation and decode. */
   outputBytes(
     pages: ChunkPages,
     spec: DecodeSpec,
@@ -324,14 +425,14 @@ export class ColumnTarget {
     omitAllValid = false,
     capacity?: (bytes: number) => number,
   ): number {
-    return bytesForShape(this.#build, pages, spec, dictionaryCodes, omitAllValid, capacity);
+    return bytesForLayout(this.#layout, pages, spec, dictionaryCodes, omitAllValid, capacity);
   }
 
   /** Gives back every buffer (after an oversized row, before its loan is repaid). */
   shrink(): void {
     if (this.#charged > 0) this.#memory.give(this.#charged);
     this.#charged = 0;
-    this.#buffers.clear();
+    this.#buffers.fill(undefined);
     this.#bytes = new Uint8Array(0);
   }
 
@@ -355,10 +456,6 @@ export class ColumnTarget {
     return next;
   }
 
-  #shape(pages: ChunkPages, spec: DecodeSpec, use: Use): Shape {
-    return shapeOf(this.#build, pages, spec, use);
-  }
-
   /** Bytes a varlen decode of `spec` needs (0 for fixed-width columns). */
   static varlenBytesOf(pages: ChunkPages, type: PhysicalType, spec: DecodeSpec): number {
     const layout = layoutOf(type);
@@ -370,14 +467,20 @@ export class ColumnTarget {
   decode(pages: ChunkPages, spec: DecodeSpec): Vector {
     const count = rowsOf(spec);
     if (count > this.capacity) throw new RangeError("A decode larger than its target");
-    const shape = this.#shape(pages, spec, {
-      buffer: (b) => this.#buffer(b, count),
-      varlen: (n) => this.#varlen(n),
-    });
-    const validity = shape.validity;
-    validity?.fill(0, 0, (count + 31) >>> 5);
-    if ("codes" in shape) {
-      const codes = shape.codes;
+    const lo = "from" in spec ? spec.from : (spec.rows[0] ?? 0);
+    const hi = "from" in spec ? spec.to : (spec.rows[Math.max(0, spec.count - 1)] ?? 0) + 1;
+    const facts = pages.decodeFacts?.(lo, Math.max(hi, lo + 1));
+    const validity = this.#buffer(VALIDITY, count);
+    validity.fill(0, 0, (count + 31) >>> 5);
+    const dictionary = pages.dictionary;
+    if (
+      count > 0 &&
+      dictionary !== null &&
+      (facts === undefined
+        ? pages.isDictionaryRange(lo, hi)
+        : (facts & DecodeFact.dictionary) !== 0)
+    ) {
+      const codes = this.#buffer(CODES, count);
       if ("from" in spec) pages.decodeCodes(spec.from, spec.to, codes, validity, 0);
       else pages.gatherCodes(spec.rows, codes, validity, 0, 0, spec.count);
       return {
@@ -386,20 +489,79 @@ export class ColumnTarget {
         length: count,
         codes,
         validity: allValid(validity, count) ? null : validity,
-        dictionary: shape.dictionary,
-        dictionaryId: dictionaryIdOf(shape.dictionary),
+        dictionary,
+        dictionaryId: dictionaryIdOf(dictionary),
       };
+    }
+    let data: VectorData;
+    switch (this.#layout) {
+      case "bool":
+        data = { layout: "bool", values: this.#buffer(U8, count) };
+        break;
+      case "i32":
+        data = { layout: "i32", values: this.#buffer(I32, count) };
+        break;
+      case "f32":
+        data = { layout: "f32", values: this.#buffer(F32, count) };
+        break;
+      case "f64":
+        data = { layout: "f64", values: this.#buffer(F64, count) };
+        break;
+      case "int64":
+        data = {
+          layout: "int64",
+          values: isSafeSpan(pages, lo, hi, facts)
+            ? { repr: "safe", values: this.#buffer(F64, count) }
+            : { repr: "int64", values: this.#buffer(I64, count) },
+        };
+        break;
+      case "interval":
+        data = {
+          layout: "interval",
+          months: this.#buffer(MONTHS, count),
+          days: this.#buffer(DAYS, count),
+          micros: isSafeSpan(pages, lo, hi, facts)
+            ? { repr: "safe", values: this.#buffer(F64, count) }
+            : { repr: "int64", values: this.#buffer(I64, count) },
+        };
+        break;
+      case "fixed16":
+        data = { layout: "fixed16", bytes: this.#buffer(FIXED16, count) };
+        break;
+      case "decimal": {
+        const scale = pages.directory.scale;
+        data = {
+          layout: "decimal",
+          scale,
+          scales: scale === null ? this.#buffer(SCALES, count) : null,
+          coefficients: pages.needsInt128
+            ? { repr: "int128", limbs: this.#buffer(LIMBS, count) }
+            : isSafeSpan(pages, lo, hi, facts)
+              ? { repr: "safe", values: this.#buffer(F64, count) }
+              : { repr: "int64", values: this.#buffer(I64, count) },
+          specials: pages.hasDecimalSpecials ? this.#buffer(SPECIALS, count) : null,
+        };
+        break;
+      }
+      case "varlen":
+        data = {
+          layout: "varlen",
+          bytes: this.#varlen(varlenBytes(pages, spec)),
+          offsets: this.#buffer(OFFSETS, count),
+        };
+        break;
     }
     const target: FlatVector = {
       form: "flat",
       type: this.type,
       length: count,
       validity,
-      data: shape.data,
+      data,
     };
     if ("from" in spec) pages.decodeRange(spec.from, spec.to, target, 0);
     else pages.gather(spec.rows, target, 0, 0, spec.count);
-    return allValid(target.validity, count) ? { ...target, validity: null } : target;
+    if (allValid(target.validity, count)) target.validity = null;
+    return target;
   }
 
   /** Bytes this target holds from its memory. */
@@ -422,110 +584,14 @@ function varlenBytes(pages: ChunkPages, spec: DecodeSpec): number {
     : pages.gatherBytes(spec.rows, 0, spec.count);
 }
 
-/** A layout's buffer recipe is selected once per scan column, not rebuilt for every phase. */
-type ShapeBuilder = (
-  pages: ChunkPages,
-  spec: DecodeSpec,
-  use: Use,
-  facts: number | undefined,
-) => VectorData;
-
-function int64Shape(
-  pages: ChunkPages,
-  spec: DecodeSpec,
-  use: Use,
-  facts: number | undefined,
-): Int64Values {
-  let safe: boolean;
-  if (facts !== undefined) safe = (facts & DecodeFact.safeInt64) !== 0;
-  else {
-    const [lo, hi] = spanOf(spec);
-    const [first, end] = pages.pagesInRange(lo, Math.max(hi, lo + 1));
-    safe = pages.isSafe(first, end);
-  }
-  return safe
-    ? { repr: "safe", values: use.buffer(F64) }
-    : { repr: "int64", values: use.buffer(I64) };
+function isSafeSpan(pages: ChunkPages, lo: number, hi: number, facts: number | undefined): boolean {
+  if (facts !== undefined) return (facts & DecodeFact.safeInt64) !== 0;
+  const [first, end] = pages.pagesInRange(lo, Math.max(hi, lo + 1));
+  return pages.isSafe(first, end);
 }
 
-const SHAPE_BUILDERS: Record<Layout, ShapeBuilder> = {
-  bool: (_pages, _spec, use) => ({ layout: "bool", values: use.buffer(U8) }),
-  i32: (_pages, _spec, use) => ({ layout: "i32", values: use.buffer(I32) }),
-  f32: (_pages, _spec, use) => ({ layout: "f32", values: use.buffer(F32) }),
-  f64: (_pages, _spec, use) => ({ layout: "f64", values: use.buffer(F64) }),
-  int64: (pages, spec, use, facts) => ({
-    layout: "int64",
-    values: int64Shape(pages, spec, use, facts),
-  }),
-  interval: (pages, spec, use, facts) => ({
-    layout: "interval",
-    months: use.buffer(MONTHS),
-    days: use.buffer(DAYS),
-    micros: int64Shape(pages, spec, use, facts),
-  }),
-  fixed16: (_pages, _spec, use) => ({ layout: "fixed16", bytes: use.buffer(FIXED16) }),
-  decimal: (pages, spec, use, facts) => {
-    const scale = pages.directory.scale;
-    return {
-      layout: "decimal",
-      scale,
-      scales: scale === null ? use.buffer(SCALES) : null,
-      coefficients: pages.needsInt128
-        ? { repr: "int128", limbs: use.buffer(LIMBS) }
-        : int64Shape(pages, spec, use, facts),
-      specials: pages.hasDecimalSpecials ? use.buffer(SPECIALS) : null,
-    };
-  },
-  varlen: (pages, spec, use) => ({
-    layout: "varlen",
-    bytes: use.varlen(varlenBytes(pages, spec)),
-    offsets: use.buffer(OFFSETS),
-  }),
-};
-
-function spanOf(spec: DecodeSpec): [number, number] {
-  return "from" in spec
-    ? [spec.from, spec.to]
-    : [spec.rows[0] ?? 0, (spec.rows[Math.max(0, spec.count - 1)] ?? 0) + 1];
-}
-
-/** Shared header facts feed sizing, growth reservation and vector construction. */
-function shapeOf(
-  build: ShapeBuilder,
-  pages: ChunkPages,
-  spec: DecodeSpec,
-  use: Use,
-  dictionaryCodes = true,
-  omitAllValid = false,
-): Shape {
-  const count = rowsOf(spec),
-    [lo, hi] = spanOf(spec);
-  const facts = pages.decodeFacts?.(lo, Math.max(hi, lo + 1));
-  const needValidity = !(
-    omitAllValid &&
-    count > 0 &&
-    (facts === undefined
-      ? pages.isAllValid?.(lo, hi) === true
-      : (facts & DecodeFact.allValid) !== 0)
-  );
-  const dictionary = pages.dictionary;
-  if (
-    dictionaryCodes &&
-    count > 0 &&
-    dictionary !== null &&
-    (facts === undefined ? pages.isDictionaryRange(lo, hi) : (facts & DecodeFact.dictionary) !== 0)
-  )
-    return {
-      codes: use.buffer(CODES),
-      validity: needValidity ? use.buffer(VALIDITY) : null,
-      dictionary,
-    };
-  const validity = needValidity ? use.buffer(VALIDITY) : null;
-  return { data: build(pages, spec, use, facts), validity };
-}
-
-function bytesForShape(
-  build: ShapeBuilder,
+function bytesForLayout(
+  layout: Layout,
   pages: ChunkPages,
   spec: DecodeSpec,
   dictionaryCodes: boolean,
@@ -533,25 +599,46 @@ function bytesForShape(
   capacity: (bytes: number) => number = EXACT_CAPACITY,
 ): number {
   const rows = rowsOf(spec);
-  let bytes = 0;
-  shapeOf(
-    build,
-    pages,
-    spec,
-    {
-      buffer: (b) => {
-        bytes += capacity(b.elements(rows) * b.Type.BYTES_PER_ELEMENT);
-        return b.empty;
-      },
-      varlen: (n) => {
-        bytes += capacity(n);
-        return NO_BYTES;
-      },
-    },
-    dictionaryCodes,
-    omitAllValid,
+  const lo = "from" in spec ? spec.from : (spec.rows[0] ?? 0);
+  const hi = "from" in spec ? spec.to : (spec.rows[Math.max(0, spec.count - 1)] ?? 0) + 1;
+  const facts = pages.decodeFacts?.(lo, Math.max(hi, lo + 1));
+  const needValidity = !(
+    omitAllValid &&
+    rows > 0 &&
+    (facts === undefined
+      ? pages.isAllValid?.(lo, hi) === true
+      : (facts & DecodeFact.allValid) !== 0)
   );
-  return bytes;
+  let bytes = needValidity ? capacity(((rows + 31) >>> 5) * 4) : 0;
+  const dictionary = pages.dictionary;
+  if (
+    dictionaryCodes &&
+    rows > 0 &&
+    dictionary !== null &&
+    (facts === undefined ? pages.isDictionaryRange(lo, hi) : (facts & DecodeFact.dictionary) !== 0)
+  )
+    return bytes + capacity(rows * 4);
+  switch (layout) {
+    case "bool":
+      return bytes + capacity(rows);
+    case "i32":
+    case "f32":
+      return bytes + capacity(rows * 4);
+    case "f64":
+    case "int64":
+      return bytes + capacity(rows * 8);
+    case "interval":
+      return bytes + capacity(rows * 4) * 2 + capacity(rows * 8);
+    case "fixed16":
+      return bytes + capacity(rows * 16);
+    case "decimal":
+      if (pages.directory.scale === null) bytes += capacity(rows * 2);
+      bytes += capacity(rows * (pages.needsInt128 ? 16 : 8));
+      if (pages.hasDecimalSpecials) bytes += capacity(rows);
+      return bytes;
+    case "varlen":
+      return bytes + capacity(varlenBytes(pages, spec)) + capacity((rows + 1) * 4);
+  }
 }
 
 function allValid(validity: Validity | null, count: number): boolean {

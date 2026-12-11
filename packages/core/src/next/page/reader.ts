@@ -391,7 +391,7 @@ export class ChunkReader {
   readonly #options: ChunkReadOptions;
   readonly #pages: Array<PageView | undefined>;
   readonly #held: Array<Held | undefined>;
-  readonly #pending = new Map<number, Promise<void>>();
+  #pending: Map<number, Promise<void>> | null = null;
   readonly #directoryCharge: number;
   readonly #int128: boolean;
   readonly #facts = {
@@ -417,28 +417,27 @@ export class ChunkReader {
   #dictionary: PageDictionary | null = null;
   #dictionaryHeld: Held | null = null;
   #dictionaryVector: FlatVector | null = null;
-  /** Loaded out-of-line values by chunk row. */
-  readonly #values = new Map<number, LoadedValue>();
-  readonly #valuesPending = new Map<number, Promise<void>>();
+  /** Loaded out-of-line values by chunk row (allocated lazily when a chunk has large values). */
+  #values: Map<number, LoadedValue> | null = null;
+  #valuesPending: Map<number, Promise<void>> | null = null;
   /**
    * Bumped when a row's pending load is released (review B2-p2b #3): a load that completes for
    * an older generation gives its holds back instead of installing.
    */
-  readonly #generations = new Map<number, number>();
+  #generations: Map<number, number> | null = null;
   /** `valueParts` streams not finished: `close` releases what they hold (review B2-p2b #2). */
-  readonly #streams = new Set<Stream>();
+  #streams: Set<Stream> | null = null;
   /** Each compiled predicate's matching dictionary codes, charged until `close`. */
-  readonly #codes = new Map<CompiledPredicate, Uint32Array>();
+  #codes: Map<CompiledPredicate, Uint32Array> | null = null;
   /** Translation maps by interner (`translationMap`), charged until `close`. */
-  readonly #translations = new Map<
-    (bytes: Uint8Array, start: number, end: number) => number,
-    Int32Array
-  >();
+  #translations: Map<(bytes: Uint8Array, start: number, end: number) => number, Int32Array> | null =
+    null;
   /** Interners whose map is being built: a callback that re-enters with one is refused. */
-  readonly #building = new Set<(bytes: Uint8Array, start: number, end: number) => number>();
+  #building: Set<(bytes: Uint8Array, start: number, end: number) => number> | null = null;
   #scratch: SelectScratch | null = null;
   #scratchCharge = 0;
   #closed = false;
+  readonly hasLarge: boolean;
 
   private constructor(
     space: ExtentReader,
@@ -465,6 +464,14 @@ export class ChunkReader {
       );
     this.#pages = new Array<PageView | undefined>(directory.pages.length);
     this.#held = new Array<Held | undefined>(directory.pages.length);
+    let anyLarge = false;
+    for (const page of directory.pages) {
+      if (page.largeRegion !== undefined) {
+        anyLarge = true;
+        break;
+      }
+    }
+    this.hasLarge = anyLarge;
   }
 
   /** Reads the chunk's directory (no pages): synchronously when it is cached. */
@@ -597,28 +604,85 @@ export class ChunkReader {
   load(pageIndices: readonly number[]): MaybePromise<void> {
     if (this.#closed) throw new ReaderClosedError();
     const pages = this.directory.pages;
-    const waits = new Set<Promise<void>>();
+    const len = pageIndices.length;
+    if (len === 0) return;
+    if (len === 1) {
+      const index = pageIndices[0] ?? -1;
+      const entry = pages[index];
+      if (entry === undefined) throw new RangeError("Page index outside the chunk");
+      const loaded = this.#pages[index] !== undefined;
+      const wantsDictionary = isDictionary(entry) && this.#dictionary === null;
+      if (loaded && !wantsDictionary) return;
+      const pendingPage = loaded ? undefined : this.#pending?.get(index);
+      const pendingDict = wantsDictionary ? (this.#dictionaryPending ?? undefined) : undefined;
+      if (pendingPage === undefined && pendingDict === undefined) {
+        if (!wantsDictionary && this.#loadCachedOne(index, entry)) return;
+        const missing = loaded ? [] : [index];
+        if (this.#loadCached(missing, wantsDictionary)) return;
+        return this.#start(missing, wantsDictionary);
+      }
+    }
+    let ordered: readonly number[] = pageIndices;
+    let sortedUnique = true;
+    for (let i = 1; i < len; i++) {
+      if ((pageIndices[i] ?? -1) <= (pageIndices[i - 1] ?? -1)) {
+        sortedUnique = false;
+        break;
+      }
+    }
+    if (!sortedUnique) ordered = [...new Set(pageIndices)].sort((a, b) => a - b);
+    let waits: Set<Promise<void>> | null = null;
     const missing: number[] = [];
     let needsDictionary = false;
-    for (const index of [...new Set(pageIndices)].sort((a, b) => a - b)) {
+    for (const index of ordered) {
       const entry = pages[index];
       if (entry === undefined) throw new RangeError("Page index outside the chunk");
       if (isDictionary(entry)) needsDictionary = true;
       if (this.#pages[index] !== undefined) continue;
-      const pending = this.#pending.get(index);
-      if (pending !== undefined) waits.add(pending);
+      const pending = this.#pending?.get(index);
+      if (pending !== undefined) (waits ??= new Set()).add(pending);
       else missing.push(index);
     }
     let wantsDictionary = false;
     if (needsDictionary && this.#dictionary === null) {
-      if (this.#dictionaryPending !== null) waits.add(this.#dictionaryPending);
+      if (this.#dictionaryPending !== null) (waits ??= new Set()).add(this.#dictionaryPending);
       else wantsDictionary = true;
     }
     if (missing.length === 0 && !wantsDictionary)
-      return waits.size === 0 ? undefined : Promise.all(waits).then(noop);
-    if (waits.size === 0 && this.#loadCached(missing, wantsDictionary)) return;
-    waits.add(this.#start(missing, wantsDictionary));
-    return waits.size === 1 ? [...waits][0] : Promise.all(waits).then(noop);
+      return waits === null ? undefined : Promise.all(waits).then(noop);
+    if (waits === null && this.#loadCached(missing, wantsDictionary)) return;
+    const run = this.#start(missing, wantsDictionary);
+    if (waits === null) return run;
+    waits.add(run);
+    return Promise.all(waits).then(noop);
+  }
+
+  /** Fast single-entry cached install (page or dictionary): avoids array/closure allocations. */
+  #loadCachedOne(page: number | null, entry: PageEntry): boolean {
+    const ref = blobOf(this.chunk, entry);
+    if (isGzip(entry)) {
+      const inflated = this.#options.inflated;
+      const bytes = inflated?.pin(ref, this.#pinning) ?? null;
+      if (bytes === null) return false;
+      if (!this.#options.budget.allocate(bytes.length)) {
+        inflated?.unpin(ref, this.#pinning);
+        return false;
+      }
+      this.#install(
+        entry,
+        page,
+        bytes,
+        { charged: bytes.length, lease: null, inflated: ref },
+        null,
+      );
+      return true;
+    }
+    const raw = this.#peek(ref);
+    if (raw === null) return false;
+    const bytes = sized(raw, entry.length);
+    if (!this.#options.budget.allocate(bytes.length)) return false;
+    this.#install(entry, page, bytes, { charged: bytes.length, lease: null, inflated: null }, ref);
+    return true;
   }
 
   /** Starts one read for `missing` (and the dictionary) and registers it as their pending load. */
@@ -640,6 +704,61 @@ export class ChunkReader {
   static loadTogether(
     loads: ReadonlyArray<{ readonly reader: ChunkReader; readonly pages: readonly number[] }>,
   ): MaybePromise<void> {
+    const first = loads[0]?.reader;
+    if (first === undefined) return;
+    if (first.#options.task === undefined) {
+      let canFast = true;
+      for (let i = 0; i < loads.length && canFast; i++) {
+        const item = loads[i];
+        if (item === undefined) continue;
+        const { reader, pages } = item;
+        if (
+          reader.#closed ||
+          reader.#dictionaryPending !== null ||
+          (reader.#pending !== null && reader.#pending.size > 0)
+        ) {
+          canFast = false;
+          break;
+        }
+        const entries = reader.directory.pages;
+        for (const index of pages) {
+          if (entries[index] === undefined) {
+            canFast = false;
+            break;
+          }
+        }
+      }
+      if (canFast) {
+        try {
+          let allSync = true;
+          for (let i = 0; i < loads.length && allSync; i++) {
+            const item = loads[i];
+            if (item === undefined) continue;
+            const { reader, pages } = item;
+            const entries = reader.directory.pages;
+            for (const index of pages) {
+              const entry = entries[index];
+              if (entry === undefined) continue;
+              if (isDictionary(entry) && reader.#dictionary === null) {
+                const dictEntry = reader.directory.dictionary;
+                if (dictEntry === null || !reader.#loadCachedOne(null, dictEntry)) {
+                  allSync = false;
+                  break;
+                }
+              }
+              if (reader.#pages[index] !== undefined) continue;
+              if (!reader.#loadCachedOne(index, entry)) {
+                allSync = false;
+                break;
+              }
+            }
+          }
+          if (allSync) return;
+        } catch (error) {
+          return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    }
     let resolve = noop;
     let reject: (error: unknown) => void = noop;
     const completion = new Promise<void>((yes, no) => {
@@ -648,9 +767,11 @@ export class ChunkReader {
     });
     const claimed = new Map<ChunkReader, number[]>();
     const finish = (failure?: { error: unknown }): void => {
-      for (const [reader, pages] of claimed)
-        for (const page of pages)
-          if (reader.#pending.get(page) === completion) reader.#pending.delete(page);
+      for (const [reader, pages] of claimed) {
+        const pending = reader.#pending;
+        if (pending === null) continue;
+        for (const page of pages) if (pending.get(page) === completion) pending.delete(page);
+      }
       if (failure === undefined) resolve();
       else reject(failure.error);
     };
@@ -727,7 +848,7 @@ export class ChunkReader {
           if (isDictionary(entry) && reader.#dictionary === null) alone = true;
           if (isGzip(entry)) alone = true;
           if (reader.#pages[index] !== undefined) continue;
-          const pending = reader.#pending.get(index);
+          const pending = reader.#pending?.get(index);
           if (pending !== undefined) watch(pending);
           else missing.push(index);
         }
@@ -746,7 +867,8 @@ export class ChunkReader {
         // Reserve every shared missing page before the first possible yield. A concurrent
         // load sees this completion, never a gap between planning and starting the read.
         missingOf.set(reader, missing);
-        for (const page of missing) reader.#pending.set(page, completion);
+        const pendingMap = (reader.#pending ??= new Map());
+        for (const page of missing) pendingMap.set(page, completion);
       }
       for (const [reader, missing] of missingOf) {
         if (reader.#isClosed()) continue;
@@ -866,11 +988,16 @@ export class ChunkReader {
 
   #start(missing: readonly number[], wantsDictionary: boolean): Promise<void> {
     const run = this.#loadRead(missing, wantsDictionary);
-    for (const index of missing) this.#pending.set(index, run);
+    if (missing.length > 0) {
+      const pending = (this.#pending ??= new Map());
+      for (const index of missing) pending.set(index, run);
+    }
     if (wantsDictionary) this.#dictionaryPending = run;
     const settle = (): void => {
-      for (const index of missing)
-        if (this.#pending.get(index) === run) this.#pending.delete(index);
+      const pending = this.#pending;
+      if (pending !== null) {
+        for (const index of missing) if (pending.get(index) === run) pending.delete(index);
+      }
       if (this.#dictionaryPending === run) this.#dictionaryPending = null;
     };
     run.then(settle, settle);
@@ -1217,15 +1344,16 @@ export class ChunkReader {
     if (this.directory.dictionary === null) return null;
     const dictionary = this.#dictionary;
     if (dictionary === null) throw new RangeError("The chunk's dictionary is not loaded");
-    const kept = this.#translations.get(intern);
+    const kept = this.#translations?.get(intern);
     if (kept !== undefined) return kept;
-    if (this.#building.has(intern)) throw new TranslationReentryError();
+    if (this.#building?.has(intern) === true) throw new TranslationReentryError();
     const bytes = dictionary.size * 4;
     if (!this.#options.budget.allocate(bytes)) throw new PageBudgetError(bytes);
     // Provisional until every entry is interned and the reader is still open: otherwise (a
     // throwing interner or allocation, review B2-p2f #1; a close from the interner, B2-p2g #1)
     // the reservation goes back and nothing is recorded.
-    this.#building.add(intern);
+    const building = (this.#building ??= new Set());
+    building.add(intern);
     let map: Int32Array;
     try {
       map = new Int32Array(dictionary.size);
@@ -1240,9 +1368,9 @@ export class ChunkReader {
       this.#options.budget.free(bytes);
       throw error;
     } finally {
-      this.#building.delete(intern);
+      building.delete(intern);
     }
-    this.#translations.set(intern, map);
+    (this.#translations ??= new Map()).set(intern, map);
     return map;
   }
 
@@ -1253,25 +1381,49 @@ export class ChunkReader {
 
   /** Drops loaded pages (all, or the named ones) and their bytes. The dictionary stays. */
   release(pageIndices?: readonly number[]): void {
-    this.#invalidateFacts();
-    if (pageIndices === undefined) this.releaseValues();
-    const indices = pageIndices ?? this.#pages.map((_, index) => index);
-    for (const index of indices) {
-      if (this.#pages[index] === undefined) continue;
-      this.#pages[index] = undefined;
+    const pages = this.#pages;
+    if (pageIndices === undefined) {
+      this.releaseValues();
+      let dropped = false;
+      for (let index = 0; index < pages.length; index++) {
+        if (pages[index] === undefined) continue;
+        dropped = true;
+        pages[index] = undefined;
+        this.#drop(this.#held[index]);
+        this.#held[index] = undefined;
+      }
+      if (dropped) this.#invalidateFacts();
+      return;
+    }
+    let dropped = false;
+    const values = this.#values;
+    const valuesPending = this.#valuesPending;
+    const hasValues = values !== null && values.size > 0;
+    const hasPending = valuesPending !== null && valuesPending.size > 0;
+    for (const index of pageIndices) {
+      if (pages[index] === undefined) continue;
+      dropped = true;
+      pages[index] = undefined;
       this.#drop(this.#held[index]);
       this.#held[index] = undefined;
+      if (!hasValues && !hasPending) continue;
       const entry = this.directory.pages[index];
       if (entry === undefined) continue;
-      const inPage = (row: number): boolean =>
-        row >= entry.firstRow && row < entry.firstRow + entry.rowCount;
-      for (const [row, value] of this.#values)
-        if (inPage(row)) {
-          this.#values.delete(row);
-          this.#dropValue(value);
-        }
-      for (const row of [...this.#valuesPending.keys()]) if (inPage(row)) this.#invalidate(row);
+      const firstRow = entry.firstRow;
+      const endRow = firstRow + entry.rowCount;
+      if (hasValues) {
+        for (const [row, value] of values)
+          if (row >= firstRow && row < endRow) {
+            values.delete(row);
+            this.#dropValue(value);
+          }
+      }
+      if (hasPending) {
+        for (const row of [...valuesPending.keys()])
+          if (row >= firstRow && row < endRow) this.#invalidate(row);
+      }
     }
+    if (dropped) this.#invalidateFacts();
   }
 
   /**
@@ -1281,17 +1433,25 @@ export class ChunkReader {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    for (const stream of this.#streams) {
-      stream.live = false;
-      this.#dropStream(stream);
+    if (this.#streams !== null) {
+      for (const stream of this.#streams) {
+        stream.live = false;
+        this.#dropStream(stream);
+      }
+      this.#streams.clear();
     }
-    this.#streams.clear();
-    for (const codes of this.#codes.values()) this.#options.budget.free(codes.byteLength);
-    this.#codes.clear();
-    for (const map of this.#translations.values()) this.#options.budget.free(map.byteLength);
-    this.#translations.clear();
-    this.#options.budget.free(this.#scratchCharge);
-    this.#scratchCharge = 0;
+    if (this.#codes !== null) {
+      for (const codes of this.#codes.values()) this.#options.budget.free(codes.byteLength);
+      this.#codes.clear();
+    }
+    if (this.#translations !== null) {
+      for (const map of this.#translations.values()) this.#options.budget.free(map.byteLength);
+      this.#translations.clear();
+    }
+    if (this.#scratchCharge > 0) {
+      this.#options.budget.free(this.#scratchCharge);
+      this.#scratchCharge = 0;
+    }
     this.#scratch = null;
     this.release();
     this.#drop(this.#dictionaryHeld);
@@ -1456,7 +1616,7 @@ export class ChunkReader {
     const entry = at_(this.directory.pages, page);
     let codes: Uint32Array | null = null;
     if (view.kind === PageEncoding.dictionary && compiled.nulls === null) {
-      codes = this.#codes.get(compiled) ?? null;
+      codes = this.#codes?.get(compiled) ?? null;
       if (codes === null) {
         const dictionary = this.#dictionary;
         if (dictionary === null)
@@ -1469,7 +1629,7 @@ export class ChunkReader {
           this.#options.budget.free(bytes);
           throw error;
         }
-        this.#codes.set(compiled, codes);
+        (this.#codes ??= new Map()).set(compiled, codes);
       }
     }
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- the getter's receiver is the context, not its owning reader
@@ -1514,7 +1674,7 @@ export class ChunkReader {
   #resolver(view: PageView, entry: PageEntry): LargeResolver | null {
     if (view.large === null) return null;
     const first = entry.firstRow;
-    return (row) => this.#values.get(first + row)?.parts ?? null;
+    return (row) => this.#values?.get(first + row)?.parts ?? null;
   }
 
   /** The out-of-line rows (chunk positions, ascending) over `[from, to)`; pages must be loaded. */
@@ -1581,29 +1741,37 @@ export class ChunkReader {
    * load in flight then gives what it reads back; a later `loadValues` reads again).
    */
   releaseValues(rows?: readonly number[]): void {
-    const named = rows ?? [...new Set([...this.#values.keys(), ...this.#valuesPending.keys()])];
+    const values = this.#values;
+    const pending = this.#valuesPending;
+    if ((values === null || values.size === 0) && (pending === null || pending.size === 0)) return;
+    const named = rows ?? [
+      ...new Set([
+        ...(values === null ? [] : values.keys()),
+        ...(pending === null ? [] : pending.keys()),
+      ]),
+    ];
     for (const row of named) {
-      if (this.#valuesPending.has(row)) this.#invalidate(row);
-      const value = this.#values.get(row);
+      if (pending?.has(row) === true) this.#invalidate(row);
+      const value = values?.get(row);
       if (value === undefined) continue;
-      this.#values.delete(row);
+      values?.delete(row);
       this.#dropValue(value);
     }
   }
 
   /** A pending load of `row` no longer installs; the next load starts afresh. */
   #invalidate(row: number): void {
-    this.#generations.set(row, this.#generation(row) + 1);
-    this.#valuesPending.delete(row);
+    (this.#generations ??= new Map()).set(row, this.#generation(row) + 1);
+    this.#valuesPending?.delete(row);
   }
 
   #generation(row: number): number {
-    return this.#generations.get(row) ?? 0;
+    return this.#generations?.get(row) ?? 0;
   }
 
   /** Whether row `row`'s out-of-line value is loaded. */
   isValueLoaded(row: number): boolean {
-    return this.#values.has(row);
+    return this.#values?.has(row) === true;
   }
 
   /** Nullable length from a loaded page; does not materialize an out-of-line value. */
@@ -1642,12 +1810,13 @@ export class ChunkReader {
   async *valueParts(row: number): AsyncGenerator<Uint8Array> {
     const stream: Stream = { live: true, lease: null, charged: 0, page: null };
     this.#live();
-    this.#streams.add(stream);
+    const streams = (this.#streams ??= new Set());
+    streams.add(stream);
     try {
       yield* this.#streamParts(row, stream);
     } finally {
       this.#dropStream(stream);
-      this.#streams.delete(stream);
+      streams.delete(stream);
     }
   }
 
@@ -1668,7 +1837,7 @@ export class ChunkReader {
     for (const [index, ref] of refs.entries()) {
       live();
       // A loaded value's parts are held by it (and released by `releaseValues` or `close`).
-      const loaded = this.#values.get(row);
+      const loaded = this.#values?.get(row);
       if (loaded !== undefined) {
         yield at(loaded.parts, index);
         continue;
@@ -1808,11 +1977,12 @@ export class ChunkReader {
   }
 
   #loadValues(rows: readonly number[]): MaybePromise<void> {
+    if (rows.length === 0) return;
     const waits = new Set<Promise<void>>();
     const jobs: ValueJob[] = [];
     for (const row of rows) {
-      if (this.#values.has(row)) continue;
-      const pending = this.#valuesPending.get(row);
+      if (this.#values?.has(row) === true) continue;
+      const pending = this.#valuesPending?.get(row);
       if (pending !== undefined) {
         waits.add(pending);
         continue;
@@ -1830,10 +2000,10 @@ export class ChunkReader {
     if (jobs.length === 0) return waits.size === 0 ? undefined : Promise.all(waits).then(noop);
     if (waits.size === 0 && this.#valuesCached(jobs)) return;
     const run = this.#readValues(jobs);
-    for (const job of jobs) this.#valuesPending.set(job.row, run);
+    const pendingMap = (this.#valuesPending ??= new Map());
+    for (const job of jobs) pendingMap.set(job.row, run);
     const settle = (): void => {
-      for (const job of jobs)
-        if (this.#valuesPending.get(job.row) === run) this.#valuesPending.delete(job.row);
+      for (const job of jobs) if (pendingMap.get(job.row) === run) pendingMap.delete(job.row);
     };
     run.then(settle, settle);
     waits.add(run);
@@ -1855,8 +2025,9 @@ export class ChunkReader {
       total += job.bytes;
     }
     if (!this.#options.budget.allocate(total)) return false;
+    const values = (this.#values ??= new Map());
     jobs.forEach((job, k) => {
-      this.#values.set(job.row, { parts: at(found, k), leases: [], charged: job.bytes });
+      values.set(job.row, { parts: at(found, k), leases: [], charged: job.bytes });
     });
     return true;
   }
@@ -1940,12 +2111,12 @@ export class ChunkReader {
    */
   #installValue(job: ValueJob, value: LoadedValue): void {
     const stale = this.#generation(job.row) !== job.generation;
-    if (this.#closed || stale || this.#values.has(job.row)) {
+    if (this.#closed || stale || this.#values?.has(job.row) === true) {
       this.#dropValue(value);
       if (this.#closed) throw new ReaderClosedError();
       return;
     }
-    this.#values.set(job.row, value);
+    (this.#values ??= new Map()).set(job.row, value);
   }
 
   #dropValue(value: LoadedValue): void {

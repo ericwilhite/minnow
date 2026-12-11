@@ -173,6 +173,7 @@ export class ProjectOperator implements Operator {
   readonly #slice = new Slice(YIELD_INTERVAL_MS);
   readonly #exprs: readonly Compiled[];
   readonly #columnsOnly: readonly number[] | null;
+  readonly #pureColumns: readonly number[] | null;
   readonly #columns: Vector[];
   readonly types: readonly PhysicalType[];
   readonly #hold = new TransferHold();
@@ -196,6 +197,13 @@ export class ProjectOperator implements Operator {
               ? expr.input.index
               : -1,
         )
+      : null;
+    this.#pureColumns = exprs.every((expr) => {
+      if (expr.op !== "column") return false;
+      const input = context.input[expr.index];
+      return input !== undefined && samePhysicalType(expr.type, input);
+    })
+      ? exprs.map((expr) => (expr.op === "column" ? expr.index : -1))
       : null;
     this.#exprs = exprs.map((expr) => compileExpr(expr, context));
     this.#columns = new Array<Vector>(exprs.length);
@@ -224,6 +232,18 @@ export class ProjectOperator implements Operator {
         return type && type.kind !== vector.type.kind ? { ...vector, type } : vector;
       });
       return this.downstream.push({ ...batch, columns }, transfer);
+    }
+    if (this.#pureColumns !== null) {
+      const cols = this.#columns;
+      const src = batch.columns;
+      const map = this.#pureColumns;
+      for (let c = 0; c < map.length; c++) {
+        const vector = src[map[c] ?? -1];
+        if (vector === undefined) throw new TypeError("Missing projected column");
+        cols[c] = vector;
+      }
+      cols.length = map.length;
+      return this.#deliver(batch, transfer);
     }
     try {
       this.#evaluate(batch);

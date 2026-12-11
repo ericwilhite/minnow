@@ -72,6 +72,8 @@ export type GroupRows = Uint16Array | Uint32Array | Int32Array;
 /** What a scan or fetch calls on one column chunk (B2's `ChunkReader`). */
 export interface ChunkPages {
   readonly rowCount: number;
+  /** Whether any page in the chunk has an out-of-line large-value region (optional O(1) hint). */
+  readonly hasLarge?: boolean;
   /** Verified metadata before payload; absent keeps the ordinary decoded route. */
   pageEntry?(page: number): PageEntry;
   /** Loaded-payload eligibility only; no transition, allocation or normalization. */
