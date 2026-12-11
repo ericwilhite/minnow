@@ -375,9 +375,7 @@ export class AggregateOperator implements Operator {
         if (sharing) shared.set(key, compiled);
       });
       this.#groups =
-        keyTypes.length === 0
-          ? null
-          : new GroupTable(keyTypes, charge, capacity, options.typedLayout !== false);
+        keyTypes.length === 0 ? null : new GroupTable(keyTypes, charge, capacity, true);
       const top = options.outputTopN;
       if (top && supportsGroupTopN(rel, context.input, top)) this.#top = new GroupTopN(top, charge);
       this.#sortPasses =
@@ -527,7 +525,11 @@ export class AggregateOperator implements Operator {
       if (!vector) throw new RangeError("Missing group key");
       this.#keyVectors[c] = vector;
     }
-    return this.#groups.growthBytes(this.#keyVectors, countIn(batch.selection, batch.length));
+    return this.#groups.growthBytes(
+      this.#keyVectors,
+      countIn(batch.selection, batch.length),
+      batch.selection,
+    );
   }
   stateGrowthBytes(batch: Batch, groups: number, scratch = 4096): number {
     let bytes = scratch;

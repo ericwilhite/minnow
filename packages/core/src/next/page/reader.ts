@@ -384,6 +384,9 @@ interface Stream {
   page: SharedLease | null;
 }
 
+const I64_MIN_BIGINT = -(1n << 63n);
+const I64_MAX_BIGINT = (1n << 63n) - 1n;
+
 export class ChunkReader {
   readonly chunk: ColumnChunk;
   readonly directory: ChunkDirectory;
@@ -459,8 +462,8 @@ export class ChunkReader {
       !(
         typeof min === "bigint" &&
         typeof max === "bigint" &&
-        min >= -(2n ** 63n) &&
-        max <= 2n ** 63n - 1n
+        min >= I64_MIN_BIGINT &&
+        max <= I64_MAX_BIGINT
       );
     this.#pages = new Array<PageView | undefined>(directory.pages.length);
     this.#held = new Array<Held | undefined>(directory.pages.length);

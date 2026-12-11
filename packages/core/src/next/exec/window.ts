@@ -52,7 +52,13 @@ import {
 import { keysEqual, markChanges, type SortColumn } from "./sort-keys.js";
 import { PartitionStream, streamable, type StreamHost } from "./window-stream.js";
 import { emptyWideChunks, WindowOwner, WindowPage } from "./window-owner.js";
-import { GroupedRows, GroupedTopK, groupedSortable, TOP_K_FAST_MAX } from "./window-sort.js";
+import {
+  GroupedRows,
+  GroupedTopK,
+  groupedSortable,
+  groupedTopKSortable,
+  TOP_K_FAST_MAX,
+} from "./window-sort.js";
 import {
   GroupTopKOperator,
   SortOperator,
@@ -319,6 +325,7 @@ export class WindowOperator implements Operator {
   #topKRowsIn = 0;
   #topKRejected = 0;
   #topKCompactions = 0;
+  #topKFinished = false;
   #pending: Promise<void> | null = null;
   #inputWork: Promise<void> | null = null;
   /** A synchronous sort push is running (an abort it causes must wait for its readiness). */
@@ -350,19 +357,19 @@ export class WindowOperator implements Operator {
     this.#context = shared;
     this.#evaluator = new Evaluator(spec, shared, context.grant, downstream);
     const call = spec.functions.length === 1 ? spec.functions[0] : undefined;
-    this.#boundedRanking =
+    const hasTopK =
       spec.topK !== undefined &&
       Number.isSafeInteger(spec.topK) &&
       spec.topK > 0 &&
-      call?.frame === null &&
-      (call.fn === "rank" || call.fn === "row_number");
+      call?.frame === null;
+    this.#boundedRanking = hasTopK && (call.fn === "rank" || call.fn === "row_number");
+    const isDenseRankTopK = hasTopK && call.fn === "dense_rank";
     if (
-      this.#boundedRanking &&
-      !spec.checkpointable &&
+      (this.#boundedRanking || isDenseRankTopK) &&
       spec.types.length > 0 &&
       spec.sortPath !== "sort" &&
       (spec.topK ?? 0) <= TOP_K_FAST_MAX &&
-      groupedSortable(spec.types, spec.partitionBy, spec.orderBy)
+      groupedTopKSortable(spec.types, spec.partitionBy, spec.orderBy)
     )
       try {
         this.#groupedTopK = new GroupedTopK(
@@ -370,7 +377,7 @@ export class WindowOperator implements Operator {
           spec.partitionBy,
           spec.orderBy,
           spec.topK ?? 1,
-          call?.fn === "rank" ? "rank" : "row_number",
+          call?.fn === "dense_rank" ? "dense_rank" : call?.fn === "rank" ? "rank" : "row_number",
           new Charge(grant),
           partitionRead(spec),
         );
@@ -379,6 +386,7 @@ export class WindowOperator implements Operator {
       }
     if (
       !this.#boundedRanking &&
+      this.#groupedTopK === null &&
       spec.sortPath !== "sort" &&
       groupedSortable(spec.types, spec.partitionBy, spec.orderBy)
     )
@@ -500,7 +508,7 @@ export class WindowOperator implements Operator {
   get profile(): WindowProfile {
     const profile = this.#evaluator.profile;
     const sortProfile = this.#sort.profile;
-    if (this.#boundedRanking) {
+    if (this.#boundedRanking || this.#groupedTopK !== null || this.#topKFinished) {
       const tk = this.#groupedTopK;
       const extraIn = tk !== null ? tk.rowsIn : this.#topKRowsIn;
       const extraRej = tk !== null ? tk.rejected : this.#topKRejected;
@@ -678,7 +686,8 @@ export class WindowOperator implements Operator {
                   transfer?.release();
                   throw error;
                 }
-                if (this.#sort.push(batch, transfer) === "blocked") return this.#sort.ready();
+                if (this.#sort.push(this.#withOrdinals(batch, start), transfer) === "blocked")
+                  return this.#sort.ready();
               },
               (error: unknown) => {
                 transfer?.release();
@@ -758,18 +767,22 @@ export class WindowOperator implements Operator {
       const topK = this.#groupedTopK;
       if (topK !== null) {
         const emitted = this.#evaluator.finishGroupedTopK(topK, () => {
-          this.#sort.abort(new Error("Window ranking route retired"));
+          if (this.#sort instanceof GroupTopKOperator)
+            this.#sort.abort(new Error("Window ranking route retired"));
+          else this.#sort.discard();
         });
         const after = (done: boolean): MaybePromise<void> => {
           if (done) {
             this.#topKRowsIn += topK.rowsIn;
             this.#topKRejected += topK.rejected;
             this.#topKCompactions += topK.compactions;
+            this.#topKFinished = true;
             this.#groupedTopK = null;
             return this.#sort.closed;
           }
           return this.#track(Promise.resolve().then(() => this.#fallbackTopK())).then(() => {
             const inner = this.#sort.finish();
+            if (!(this.#sort instanceof GroupTopKOperator)) return inner;
             const close = async () => {
               this.#evaluator.close();
               await this.closed;
@@ -990,9 +1003,11 @@ export class WindowOperator implements Operator {
   #retire(reason: unknown): Promise<void> | null {
     this.#dropOrdinals();
     this.#sort.abort(reason);
+    const grouped = this.#grouped;
+    this.#grouped = null;
+    const groupedTopK = this.#groupedTopK;
+    this.#groupedTopK = null;
     if (this.#boundedRanking) {
-      const groupedTopK = this.#groupedTopK;
-      this.#groupedTopK = null;
       return (async () => {
         try {
           await this.#sort.closed;
@@ -1005,9 +1020,15 @@ export class WindowOperator implements Operator {
         }
       })();
     }
-    const grouped = this.#grouped;
-    this.#grouped = null;
-    this.#evaluator.abort(reason, grouped === null ? undefined : () => grouped.close());
+    this.#evaluator.abort(
+      reason,
+      grouped === null && groupedTopK === null
+        ? undefined
+        : () => {
+            grouped?.close();
+            groupedTopK?.close();
+          },
+    );
     return null;
   }
 }

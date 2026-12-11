@@ -1,6 +1,7 @@
-/** A sole immutable rank upper-bound can discard rows before window materialization.
- * PostgreSQL rank counts preceding ROWS (with all boundary peers), not distinct values.
- * Keep the actual filter; this helper only provides an additional executor bound.
+/** A sole immutable ranking upper-bound can discard rows before window materialization.
+ * `row_number` keeps k rows, `rank` keeps all boundary peers at rank <= k, and `dense_rank`
+ * keeps all rows in the top k distinct peer groups. Keep the actual filter; this helper only
+ * provides an additional executor bound.
  */
 import type { Rel, ScalarExpr } from "../ir/ir.js";
 
@@ -45,7 +46,9 @@ export function rankingBounds(root: Rel): ReadonlyMap<number, number> {
           input.functions.length === 1 &&
           index === input.input.output.length &&
           input.functions[0]?.frame === null &&
-          (input.functions[0].fn === "rank" || input.functions[0].fn === "row_number")
+          (input.functions[0].fn === "rank" ||
+            input.functions[0].fn === "row_number" ||
+            input.functions[0].fn === "dense_rank")
         ) {
           const k = n - (predicate.cmp === "<" || predicate.cmp === ">" ? 1 : 0);
           if (k > 0) bounds.set(input.id, Math.min(bounds.get(input.id) ?? k, k));

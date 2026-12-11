@@ -383,42 +383,80 @@ export class GroupTopN {
       const ints = sources[1].values;
       const desc0 = keys[0]?.direction === "desc";
       const desc1 = keys[1]?.direction === "desc";
-      let rootId = this.#size === count ? (ids[0] ?? 0) : 0;
-      let root0 = this.#size === count ? (counts[rootId] ?? 0) : 0;
-      let root1 = this.#size === count ? (ints[rootId] ?? 0) : 0;
-      for (let id = first; id < end; id++) {
-        if (this.#size === count) {
+      let id = first;
+      while (id < end && this.#size < count) {
+        const slot = this.#size++;
+        ids[slot] = id++;
+        this.#repairDirect(sources, slot);
+      }
+      if (id >= end) return;
+      let rootId = ids[0] ?? 0;
+      let root0 = counts[rootId] ?? 0;
+      let root1 = ints[rootId] ?? 0;
+      if (desc0 && !desc1) {
+        // Common hot case: COUNT(*) DESC, i32 ASC (inlined max-heap sift-down).
+        for (; id < end; id++) {
           const x = counts[id] ?? 0;
-          if (desc0) {
-            if (x < root0) continue;
-            if (x === root0) {
-              const y = ints[id] ?? 0;
-              if (desc1 ? y < root1 : y > root1) continue;
-              if (y === root1 && id >= rootId) continue;
-            }
-          } else {
-            if (x > root0) continue;
-            if (x === root0) {
-              const y = ints[id] ?? 0;
-              if (desc1 ? y < root1 : y > root1) continue;
-              if (y === root1 && id >= rootId) continue;
-            }
+          if (x < root0) continue;
+          if (x === root0) {
+            const y = ints[id] ?? 0;
+            if (y > root1 || (y === root1 && id >= rootId)) continue;
           }
-          ids[0] = id;
-          this.#repairDirect(sources, 0);
-          rootId = ids[0];
+          // Sift `id` down from slot 0: worse element = smaller count, or larger int, or larger id.
+          const iy = ints[id] ?? 0;
+          let slot = 0;
+          for (;;) {
+            const left = slot * 2 + 1;
+            if (left >= count) break;
+            let worst = left;
+            let wId = ids[left] ?? 0;
+            let w0 = counts[wId] ?? 0;
+            let w1 = ints[wId] ?? 0;
+            const right = left + 1;
+            if (right < count) {
+              const rId = ids[right] ?? 0;
+              const r0 = counts[rId] ?? 0;
+              if (r0 < w0) {
+                worst = right;
+                wId = rId;
+                w0 = r0;
+                w1 = ints[rId] ?? 0;
+              } else if (r0 === w0) {
+                const r1 = ints[rId] ?? 0;
+                if (r1 > w1 || (r1 === w1 && rId > wId)) {
+                  worst = right;
+                  wId = rId;
+                  w0 = r0;
+                  w1 = r1;
+                }
+              }
+            }
+            if (w0 > x || (w0 === x && (w1 < iy || (w1 === iy && wId <= id)))) break;
+            ids[slot] = wId;
+            slot = worst;
+          }
+          ids[slot] = id;
+          rootId = ids[0] ?? 0;
           root0 = counts[rootId] ?? 0;
           root1 = ints[rootId] ?? 0;
-        } else {
-          const slot = this.#size++;
-          ids[slot] = id;
-          this.#repairDirect(sources, slot);
-          if (this.#size === count) {
-            rootId = ids[0] ?? 0;
-            root0 = counts[rootId] ?? 0;
-            root1 = ints[rootId] ?? 0;
-          }
         }
+        return;
+      }
+      for (; id < end; id++) {
+        const x = counts[id] ?? 0;
+        if (desc0) {
+          if (x < root0) continue;
+        } else if (x > root0) continue;
+        if (x === root0) {
+          const y = ints[id] ?? 0;
+          if (desc1 ? y < root1 : y > root1) continue;
+          if (y === root1 && id >= rootId) continue;
+        }
+        ids[0] = id;
+        this.#repairDirect(sources, 0);
+        rootId = ids[0];
+        root0 = counts[rootId] ?? 0;
+        root1 = ints[rootId] ?? 0;
       }
       return;
     }

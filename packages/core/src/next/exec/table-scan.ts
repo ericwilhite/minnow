@@ -524,16 +524,24 @@ export class TableScan implements BatchSource {
         ? options.transferOutputs
         : false;
     const table = options.table;
-    if (table.columns.length <= 8) {
+    const tableCols = table.columns;
+    if (tableCols.length <= 8) {
       this.#defs = options.columns.map((id) => {
-        const def = table.columns.find((column) => column.id === id);
+        const def = tableCols.find((column) => column.id === id);
         if (def === undefined) throw new RangeError(`Column ${String(id)} is not in the table`);
         return def;
       });
     } else {
-      const byId = new Map<number, ColumnDef>();
-      for (const col of table.columns) byId.set(col.id, col);
+      let byId: Map<number, ColumnDef> | null = null;
       this.#defs = options.columns.map((id) => {
+        const direct = tableCols[id - 1];
+        if (direct?.id === id) return direct;
+        const direct0 = tableCols[id];
+        if (direct0?.id === id) return direct0;
+        if (byId === null) {
+          byId = new Map<number, ColumnDef>();
+          for (const col of tableCols) byId.set(col.id, col);
+        }
         const def = byId.get(id);
         if (def === undefined) throw new RangeError(`Column ${String(id)} is not in the table`);
         return def;

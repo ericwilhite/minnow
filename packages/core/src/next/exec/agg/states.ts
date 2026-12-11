@@ -2168,7 +2168,7 @@ class DecimalSumAccumulator implements Accumulator {
     this.#scales = this.#memory.uint16(this.#scales, capacity);
     this.#flags = this.#memory.uint8(this.#flags, capacity);
     this.#counts = this.#memory.float64(this.#counts, capacity);
-    if (capacity <= FIXED_GROUPS) {
+    if (capacity > 1 && capacity <= FIXED_GROUPS) {
       this.#partials = this.#memory.float64(this.#partials, capacity);
       this.#partialWords = this.#memory.uint32(this.#partialWords, 2 * capacity);
       this.#batchCounts = this.#memory.uint16(this.#batchCounts, capacity);
