@@ -45,7 +45,7 @@ import { ProtocolClient } from "../owner/client.js";
 import { MinnowDatabaseClient } from "../owner/database-client.js";
 import { openNativeOwner, type NativeOwner } from "../owner/native-boot.js";
 import { pinBytes } from "../storage/root-pins.js";
-import type { SimBackend, SimDisk } from "../storage/sim-disk.js";
+import { SimDisk, type SimBackend, type SimDiskOptions } from "../storage/sim-disk.js";
 import type { PhysicalType } from "../types.js";
 import { setInt128 } from "../vector/int128.js";
 import {
@@ -181,11 +181,213 @@ interface Case {
 
 export type Reach = ReturnType<typeof createReach<(typeof REPLAY_ADMISSION_REACH)[number]>>;
 
-/** Table id → row id → text value: what every open must find. */
-type Model = Map<number, Map<number, string | null>>;
-/** Table id → row id → every column's value, for tables whose columns beyond (id, v) are checked
- * too (`checkRows`). */
-type Full = Map<number, Map<number, readonly unknown[]>>;
+type SimFileState = SimDisk["files"] extends Map<string, infer S> ? S : never;
+type SimOp = SimFileState["pending"][number];
+
+/** mulberry32, stream-identical to storage/sim-disk.ts `generator`. */
+function simGenerator(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+/**
+ * Drop-in honest-flush `SimDisk` avoiding full-file copies (e.g. 1.47 MiB `space-meta`) on every
+ * in-place write. Every buffer stays reachable via `disk.files` so `simDiskBytes(disk)` accounts
+ * for it accurately, and `powerLoss()` is bit-for-bit identical to `SimDisk`.
+ */
+class FastSimDisk extends SimDisk {
+  readonly #random: () => number;
+  readonly #durableCap = new WeakMap<SimFileState, Uint8Array>();
+
+  constructor(options: SimDiskOptions = {}) {
+    if (options.flush === "lying") {
+      throw new Error("FastSimDisk supports honest-flush runs only");
+    }
+    super(options);
+    this.#random = simGenerator(options.seed ?? 1);
+  }
+
+  override powerLoss(): void {
+    this.crashes += 1;
+    const random = this.#random;
+    for (const state of this.files.values()) {
+      state.append = null;
+      state.appendEnd = 0;
+      let image = state.durable;
+      let cap = this.#durableCap.get(state) ?? null;
+      if (cap !== null && (cap.buffer !== image.buffer || image.byteOffset !== 0)) cap = null;
+      const ensureCap = (needed: number): Uint8Array => {
+        if (cap?.buffer !== image.buffer || image.byteOffset !== 0 || needed > cap.length) {
+          const next = new Uint8Array(Math.max(needed, 4096, image.length * 2));
+          next.set(image);
+          cap = next;
+          image = next.subarray(0, image.length);
+        }
+        return cap;
+      };
+      for (const op of state.pending) {
+        const outcome = random();
+        if (op.kind === "truncate") {
+          if (outcome < 0.5) {
+            const curLen = image.length;
+            if (op.size > curLen) {
+              const buf = ensureCap(op.size);
+              buf.fill(0, curLen, op.size);
+              image = buf.subarray(0, op.size);
+            } else {
+              image = image.subarray(0, op.size);
+            }
+          }
+        } else if (outcome < 2 / 3) {
+          const len = op.bytes.length;
+          const end = op.at + len;
+          const curLen = image.length;
+          const nextLen = Math.max(end, curLen);
+          const buf = ensureCap(nextLen);
+          if (outcome < 1 / 3) {
+            if (op.at > curLen) buf.fill(0, curLen, op.at);
+            buf.set(op.bytes, op.at);
+          } else {
+            if (end > curLen) buf.fill(0, curLen, end);
+            const sectors = Math.ceil(len / 512);
+            const torn = Math.floor(random() * sectors);
+            for (let sector = 0; sector < sectors; sector++) {
+              const start = sector * 512;
+              const sectorEnd = Math.min(len, start + 512);
+              if (sector === torn) {
+                const cut = start + Math.floor(random() * (sectorEnd - start));
+                buf.set(op.bytes.subarray(start, cut), op.at + start);
+              } else if (random() < 0.5) {
+                buf.set(op.bytes.subarray(start, sectorEnd), op.at + start);
+              }
+            }
+          }
+          image = buf.subarray(0, nextLen);
+        }
+      }
+      state.durable = image;
+      state.current = image;
+      if (cap !== null && cap.buffer === image.buffer && image.byteOffset === 0) {
+        state.append = cap;
+        state.appendEnd = image.length;
+      }
+      this.#durableCap.delete(state);
+      state.pending = [];
+      state.queued = [];
+      for (const handle of state.handles) handle.dead = true;
+      state.handles.clear();
+    }
+  }
+
+  override step(state: SimFileState, operation: SimOp | null): void {
+    this.steps++;
+    if (operation === null) return;
+    if (operation.kind === "write") {
+      const end = operation.at + operation.bytes.length;
+      const curLen = state.current.length;
+      const nextLen = Math.max(end, curLen);
+      let buf = state.append;
+      if (
+        state.current.buffer === state.durable.buffer ||
+        buf?.buffer !== state.current.buffer ||
+        state.current.byteOffset !== 0 ||
+        end > buf.length
+      ) {
+        buf = new Uint8Array(Math.max(nextLen, 4096, curLen * 2));
+        buf.set(state.current);
+        state.append = buf;
+      }
+      if (operation.at > curLen) buf.fill(0, curLen, operation.at);
+      buf.set(operation.bytes, operation.at);
+      state.current = buf.subarray(0, nextLen);
+      state.appendEnd = nextLen;
+    } else {
+      const size = operation.size;
+      const curLen = state.current.length;
+      let buf = state.append;
+      if (
+        state.current.buffer === state.durable.buffer ||
+        buf?.buffer !== state.current.buffer ||
+        state.current.byteOffset !== 0 ||
+        size > buf.length
+      ) {
+        buf = new Uint8Array(Math.max(size, 4096));
+        buf.set(state.current.subarray(0, Math.min(size, curLen)));
+        state.append = buf;
+      } else if (size > curLen) {
+        buf.fill(0, curLen, size);
+      }
+      state.current = buf.subarray(0, size);
+      state.appendEnd = size;
+    }
+    state.pending.push(operation);
+  }
+
+  override flushFile(state: SimFileState): void {
+    this.step(state, null);
+    if (state.pending.length === 0) return;
+    let dBuf = state.durable;
+    let dCap = this.#durableCap.get(state) ?? null;
+    for (const op of state.pending) {
+      if (op.kind === "write") {
+        const end = op.at + op.bytes.length;
+        const dLen = dBuf.length;
+        const nextLen = Math.max(end, dLen);
+        if (
+          dCap?.buffer !== dBuf.buffer ||
+          dBuf.byteOffset !== 0 ||
+          dBuf.buffer === state.current.buffer ||
+          end > dCap.length
+        ) {
+          dCap = new Uint8Array(Math.max(nextLen, 4096, dLen * 2));
+          dCap.set(dBuf);
+          this.#durableCap.set(state, dCap);
+        }
+        if (op.at > dLen) dCap.fill(0, dLen, op.at);
+        dCap.set(op.bytes, op.at);
+        dBuf = dCap.subarray(0, nextLen);
+      } else {
+        const size = op.size;
+        const dLen = dBuf.length;
+        if (
+          dCap?.buffer !== dBuf.buffer ||
+          dBuf.byteOffset !== 0 ||
+          dBuf.buffer === state.current.buffer ||
+          size > dCap.length
+        ) {
+          dCap = new Uint8Array(Math.max(size, 4096));
+          dCap.set(dBuf.subarray(0, Math.min(size, dLen)));
+          this.#durableCap.set(state, dCap);
+        } else if (size > dLen) {
+          dCap.fill(0, dLen, size);
+        }
+        dBuf = dCap.subarray(0, size);
+      }
+    }
+    state.durable = dBuf;
+    state.pending = [];
+  }
+}
+
+interface CompactTable {
+  readonly size: number;
+  readonly denseMax?: number;
+  readonly get: (id: number) => string | number | null | undefined;
+}
+/** Table id → expected rows (either a Map or a compact zero-GC verifier). */
+type Model = Map<number, Map<number, string | null> | CompactTable>;
+/** Table id → expected full row verifier (zero-GC during exactPeak). */
+interface CompactFull {
+  readonly size: number;
+  readonly getRow: (id: number) => readonly unknown[] | undefined;
+}
+type Full = Map<number, Map<number, readonly unknown[]> | CompactFull>;
 /** SQL the admitted owner must answer with exactly `rows` (each cell as a string, or null). */
 interface Lookup {
   readonly sql: string;
@@ -301,7 +503,7 @@ async function writeTail(c: Case, reach: Reach) {
               : c.shape === "afterFull" && !c.large
                 ? 4
                 : undefined;
-  const h = new Harness("strict", "sim", memtableRows, undefined, {
+  const h = new Harness("strict", "sim", memtableRows, new FastSimDisk(), {
     beforeFlushPublish: () => (holding ? new Promise<never>(() => undefined) : Promise.resolve()),
     logRecycleBytes: 1 << 30,
     merges: { mode: "off" },
@@ -367,12 +569,15 @@ async function writeTail(c: Case, reach: Reach) {
             : id,
       bytes,
     );
-  const insert = async (t: number, ids: number[], bytes: number) => {
+  const insert = async (t: number, ids: number[], bytes: number, record = true) => {
     written += ids.length;
     await autocommit(path, (s) =>
       s.table(t).insert(batch(ints(ids), texts(ids.map((id) => valueOf(id, bytes)))), null),
     );
-    for (const id of ids) need(model.get(t)).set(id, valueOf(id, bytes));
+    if (record) {
+      const m = need(model.get(t)) as Map<number, string | null>;
+      for (const id of ids) m.set(id, valueOf(id, bytes));
+    }
   };
   /** A table of (id, v) and `extra` columns, with an index over each of `indexed` (or one over
    * all of them, `composite`). */
@@ -471,7 +676,8 @@ async function writeTail(c: Case, reach: Reach) {
         await autocommit(path, (s) =>
           s.table(t).delete(batch(locators(located.slice(from, from + 128), t)), null),
         );
-      for (let id = 0; id < count; id++) need(model.get(t)).delete(id);
+      const m = need(model.get(t)) as Map<number, string | null>;
+      for (let id = 0; id < count; id++) m.delete(id);
       reach.reach("delete-only tail");
       break;
     }
@@ -488,7 +694,7 @@ async function writeTail(c: Case, reach: Reach) {
         c.shape === "indexRows" ? (c.large ? 131_072 : 16_384) : Math.floor(total / bytes);
       const per = bytes < 1024 ? 2048 : 256;
       for (let from = 0; from < count; from += per)
-        await insert(t, range(from, Math.min(per, count - from)), bytes);
+        await insert(t, range(from, Math.min(per, count - from)), bytes, false);
       await path.quiesce();
       // The log holds the tail alone: the stored rows' commits are recycled.
       if (c.shape === "indexRows") await path.recycleLog();
@@ -517,10 +723,24 @@ async function writeTail(c: Case, reach: Reach) {
       if (c.shape === "indexRows") {
         // One commit: a second would find the backfilled memtable holding rows and full,
         // freeze it, and wait for a flush this tail holds.
-        await insert(t, range(1_000_000, 2048), bytes);
+        await insert(t, range(1_000_000, 2048), bytes, false);
         // Large: 13 MiB of 100-byte keys, past the memtable's 8 MiB.
         if (c.large) reach.reach("index build then rows tail");
-      } else reach.reach("index backfill tail");
+        model.set(t, {
+          size: count + 2048,
+          get: (id) =>
+            (id >= 0 && id < count) || (id >= 1_000_000 && id < 1_002_048)
+              ? valueOf(id, bytes)
+              : undefined,
+        });
+      } else {
+        reach.reach("index backfill tail");
+        model.set(t, {
+          size: count,
+          denseMax: count,
+          get: (id) => (id >= 0 && id < count ? valueOf(id, bytes) : undefined),
+        });
+      }
       break;
     }
     case "indexWide": {
@@ -531,6 +751,7 @@ async function writeTail(c: Case, reach: Reach) {
       // untyped). The model compares n (the second column) for this table.
       const bytes = c.large ? 64 * 1024 : 8 * 1024;
       const wide = "w".repeat(bytes);
+      const wideVec = texts(Array.from({ length: 32 }, () => wide));
       let t = 0;
       await autocommit(path, async (s) => {
         t =
@@ -545,20 +766,18 @@ async function writeTail(c: Case, reach: Reach) {
             })
           ).id ?? 0;
       });
-      model.set(t, new Map());
       for (let from = 0; from < 2048; from += 32) {
         const ids = range(from, 32);
         written += ids.length;
         await autocommit(path, (s) =>
-          s
-            .table(t)
-            .insert(
-              batch(ints(ids), ints(ids.map((id) => id * 7)), texts(ids.map(() => wide))),
-              null,
-            ),
+          s.table(t).insert(batch(ints(ids), ints(ids.map((id) => id * 7)), wideVec), null),
         );
-        for (const id of ids) need(model.get(t)).set(id, (id * 7) as unknown as string);
       }
+      model.set(t, {
+        size: 2048,
+        denseMax: 2048,
+        get: (id) => (id >= 0 && id < 2048 ? id * 7 : undefined),
+      });
       await path.quiesce();
       await path.recycleLog();
       holding = true;
@@ -610,7 +829,11 @@ async function writeTail(c: Case, reach: Reach) {
         await tx.commit(null)
       ).durable;
       written += rows;
-      for (const id of range(0, rows)) need(model.get(t)).set(id, value(id, 200));
+      model.set(t, {
+        size: rows,
+        denseMax: rows,
+        get: (id) => (id >= 0 && id < rows ? value(id, 200) : undefined),
+      });
       if ((path.state().root.tables.find((table) => table.tableId === t)?.staged.length ?? 0) > 0)
         reach.reach("staged commit tail");
       break;
@@ -654,8 +877,12 @@ async function writeTail(c: Case, reach: Reach) {
             .table(t)
             .insert(columnBatch([ints(ids), texts(ids.map((id) => value(id, 16))), ...keys]), null),
         );
-        for (const id of ids) need(model.get(t)).set(id, value(id, 16));
       }
+      model.set(t, {
+        size: rows,
+        denseMax: rows,
+        get: (id) => (id >= 0 && id < rows ? value(id, 16) : undefined),
+      });
       reach.reach("duplicate keys");
       if (n > 1) reach.reach("composite narrow keys");
       if (nullable) reach.reach("null keys");
@@ -717,8 +944,8 @@ async function writeTail(c: Case, reach: Reach) {
       if (!alter) await sql(`CREATE INDEX e_v ON e (v)`);
       const t = need(path.catalog.tableByName(name)).id;
       model.set(t, new Map());
-      const valueAt = (id: number) =>
-        alter ? String(id) + "v".repeat(width) : String(id % 7) + "e".repeat(width);
+      const padChar = (alter ? "v" : "e").repeat(width);
+      const valueAt = (id: number) => (alter ? String(id) + padChar : String(id % 7) + padChar);
       for (let from = 1; from <= stored; from += 250) {
         const to = Math.min(stored, from + 249);
         written += to - from + 1;
@@ -726,9 +953,8 @@ async function writeTail(c: Case, reach: Reach) {
           alter
             ? `INSERT INTO a SELECT g, g::text || $1 FROM generate_series(${String(from)}, ${String(to)}) AS s(g)`
             : `INSERT INTO e SELECT g, (g % 7)::text || $1 FROM generate_series(${String(from)}, ${String(to)}) AS s(g)`,
-          [(alter ? "v" : "e").repeat(width)],
+          [padChar],
         );
-        for (let id = from; id <= to; id++) need(model.get(t)).set(id, valueAt(id));
       }
       await path.quiesce();
       await path.recycleLog();
@@ -738,11 +964,9 @@ async function writeTail(c: Case, reach: Reach) {
         await sql("ALTER TABLE a ADD COLUMN w TEXT DEFAULT 'dflt'");
         await sql(
           `INSERT INTO a SELECT g, g::text || $1, (g % 11)::text || $2 FROM generate_series(${String(stored + 1)}, ${String(stored + more)}) AS s(g)`,
-          ["v".repeat(width), "w".repeat(300)],
+          [padChar, "w".repeat(300)],
         );
         written += more;
-        for (let id = stored + 1; id <= stored + more; id++)
-          need(model.get(t)).set(id, valueAt(id));
         await sql("CREATE INDEX a_w ON a (w)");
         await sql("ALTER TABLE a ADD COLUMN z INT");
         await sql("CREATE INDEX a_zw ON a (z, w)");
@@ -759,13 +983,21 @@ async function writeTail(c: Case, reach: Reach) {
           ]),
         );
         written += 2;
-        for (const id of [...need(model.get(t)).keys()])
-          if (id % 3 === 0) need(model.get(t)).delete(id);
+        const maxId = stored + more;
+        model.set(t, {
+          size: maxId - Math.floor(maxId / 3),
+          denseMax: maxId + 1,
+          get: (id) => (id >= 1 && id <= maxId && id % 3 !== 0 ? valueAt(id) : undefined),
+        });
         reach.reach("alter tail");
       } else {
         const deleted = c.large ? 2048 : 512;
         await sql(`DELETE FROM e WHERE id <= ${String(deleted)}`);
-        for (let id = 1; id <= deleted; id++) need(model.get(t)).delete(id);
+        model.set(t, {
+          size: stored - deleted,
+          denseMax: stored + 1,
+          get: (id) => (id > deleted && id <= stored ? valueAt(id) : undefined),
+        });
         reach.reach("shared-key deletes tail");
       }
       break;
@@ -791,19 +1023,16 @@ async function writeTail(c: Case, reach: Reach) {
             })
           ).id ?? 0;
       });
-      model.set(t, new Map());
       const memory = c.shape === "memtableDeletes";
       const rows = memory ? (c.large ? 524_288 : 131_072) : c.large ? 2_097_152 : 262_144;
       const fraction = c.deleteFraction ?? 0.5;
       if (memory) holding = true;
       const chunk = 2048;
+      const vVec = texts(Array.from({ length: chunk }, () => "v"));
       for (let from = 0; from < rows; from += chunk) {
         const ids = range(from, chunk);
         written += chunk;
-        await autocommit(path, (s) =>
-          s.table(t).insert(batch(ints(ids), texts(ids.map(() => "v"))), null),
-        );
-        for (const id of ids) need(model.get(t)).set(id, "v");
+        await autocommit(path, (s) => s.table(t).insert(batch(ints(ids), vVec), null));
       }
       if (!memory) {
         await path.quiesce();
@@ -811,7 +1040,8 @@ async function writeTail(c: Case, reach: Reach) {
       }
       const view = path.pin();
       const located: number[] = [];
-      const deleted: number[] = [];
+      const alive = new Uint8Array(rows).fill(1);
+      let deletedCount = 0;
       try {
         let first = 0;
         for (const segment of view.internalTable(t).segments) {
@@ -819,7 +1049,8 @@ async function writeTail(c: Case, reach: Reach) {
             const count = Math.min(segment.rowCount, Math.floor(segment.rowCount * fraction) + 1);
             for (let position = 0; position < count; position++) {
               located.push(segment.index * 65_536 + position);
-              deleted.push(first + position);
+              alive[first + position] = 0;
+              deletedCount++;
             }
           }
           first += segment.rowCount;
@@ -834,7 +1065,11 @@ async function writeTail(c: Case, reach: Reach) {
         await autocommit(path, (s) =>
           s.table(t).delete(batch(locators(located.slice(from, from + chunk), t)), null),
         );
-      for (const id of deleted) need(model.get(t)).delete(id);
+      model.set(t, {
+        size: rows - deletedCount,
+        denseMax: rows,
+        get: (id) => (id >= 0 && id < rows && alive[id] === 1 ? "v" : undefined),
+      });
       reach.reach(memory ? "memtable deletes tail" : "partly deleted durable groups tail");
       if (fraction === 0.5)
         reach.reach(memory ? "memtables deleted just past half" : "groups deleted just past half");
@@ -865,8 +1100,10 @@ async function writeTail(c: Case, reach: Reach) {
       });
       if (fraction === null) {
         written += ids.length * tables.length;
-        for (const t of tables)
-          for (const id of ids) need(model.get(t)).set(id, valueOf(id, bytes));
+        for (const t of tables) {
+          const m = need(model.get(t)) as Map<number, string | null>;
+          for (const id of ids) m.set(id, valueOf(id, bytes));
+        }
         reach.reach("whole multipart transaction tail");
       } else {
         expect(torn.image, "the cut was taken").not.toBeNull();
@@ -964,10 +1201,18 @@ async function writeTail(c: Case, reach: Reach) {
           ),
       );
       written += rows;
-      for (const id of ids) {
-        need(model.get(t)).set(id, value(id, 8));
-        need(full.get(t)).set(id, [id, value(id, 8), ...range(0, width).map((k) => cell(id, k))]);
-      }
+      model.set(t, {
+        size: rows,
+        denseMax: rows,
+        get: (id) => (id >= 0 && id < rows ? value(id, 8) : undefined),
+      });
+      full.set(t, {
+        size: rows,
+        getRow: (id) =>
+          id >= 0 && id < rows
+            ? [id, value(id, 8), ...range(0, width).map((k) => cell(id, k))]
+            : undefined,
+      });
       if (kind === "bigint") {
         reach.reach(`${repr} bigint columns tail`);
         if (width === 1024) reach.reach("a thousand bigint columns");
@@ -1011,7 +1256,8 @@ async function writeTail(c: Case, reach: Reach) {
       const ids = range(0, vs.length);
       written += ids.length;
       await autocommit(path, (s) => s.table(t).insert(batch(ints(ids), texts(vs)), null));
-      ids.forEach((id, k) => need(model.get(t)).set(id, vs[k] ?? null));
+      const m = need(model.get(t)) as Map<number, string | null>;
+      ids.forEach((id, k) => m.set(id, vs[k] ?? null));
       reach.reach("mixed-validity text tail");
       if (c.nullFirst !== false && c.textBytes === 8 * MiB + 16)
         reach.reach("NULL before a value past an arena growth point");
@@ -1077,13 +1323,15 @@ async function writeTail(c: Case, reach: Reach) {
       model.set(t, new Map());
       let state = 12345;
       const ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const alphabetBytes = new Uint8Array(64);
+      for (let i = 0; i < 64; i++) alphabetBytes[i] = ALPHABET.charCodeAt(i);
+      const randBuf = Buffer.allocUnsafe(bytes);
       const random = (id: number) => {
-        const chars: string[] = [String(id), ":"];
         for (let i = 0; i < bytes; i++) {
           state = (Math.imul(state, 1103515245) + 12345) >>> 0;
-          chars.push(ALPHABET[state & 63] ?? "A");
+          randBuf[i] = alphabetBytes[state & 63] ?? 65;
         }
-        return chars.join("");
+        return `${String(id)}:${randBuf.toString("latin1")}`;
       };
       // These commits are recycled before the crash tail. Publish the same small groups in
       // larger transactions; the backfill still has to visit each of them on reopen.
@@ -1095,9 +1343,13 @@ async function writeTail(c: Case, reach: Reach) {
             .table(t)
             .insert(batch(ints(ids), ints(ids.map((id) => id * 7)), texts(ids.map(random))), null),
         );
-        for (const id of ids) need(model.get(t)).set(id, (id * 7) as unknown as string);
         await path.quiesce();
       }
+      model.set(t, {
+        size: rows,
+        denseMax: rows,
+        get: (id) => (id >= 0 && id < rows ? id * 7 : undefined),
+      });
       await path.recycleLog();
       const table = need(path.state().root.tables.find((entry) => entry.tableId === t));
       expect(table.groupCount, "the backfill's durable groups").toBe(rows / (c.groupRows ?? 8));
@@ -1145,7 +1397,11 @@ async function writeTail(c: Case, reach: Reach) {
             null,
           ),
       );
-      for (const id of ids) need(model.get(t)).set(id, value(id, 16));
+      model.set(t, {
+        size: rows,
+        denseMax: rows,
+        get: (id) => (id >= 0 && id < rows ? value(id, 16) : undefined),
+      });
       await autocommit(path, async (s) => {
         await s.changeCatalog({
           kind: "createIndex",
@@ -1187,14 +1443,9 @@ async function writeTail(c: Case, reach: Reach) {
         const span = `generate_series(${String(from)}, ${String(to)}) AS s(k)`;
         await sql(`INSERT INTO g SELECT k, 'g' || k::text, (k % 13)::text FROM ${span}`);
         await sql(`INSERT INTO q SELECT k, 'q' || k::text FROM ${span}`);
-        for (let id = from; id <= to; id++) {
-          need(model.get(g)).set(id, `g${String(id)}`);
-          need(model.get(q)).set(id, `q${String(id)}`);
-        }
       }
       await path.quiesce();
       await sql("DELETE FROM g WHERE id % 4 = 0");
-      for (let id = 4; id <= stored; id += 4) need(model.get(g)).delete(id);
       await path.quiesce();
       await path.recycleLog();
       // The deletes are in stored groups' bitmaps (what the backfill reads), not in a memtable.
@@ -1212,12 +1463,13 @@ async function writeTail(c: Case, reach: Reach) {
       for (let k = 0; k < 3; k++) {
         await sql(`CREATE TABLE p${String(k)} (id INT PRIMARY KEY, v TEXT)`);
         const p = need(path.catalog.tableByName(`p${String(k)}`)).id;
-        model.set(p, new Map());
+        const pm = new Map<number, string | null>();
+        model.set(p, pm);
         for (let id = 1; id <= pads; id++) {
           written++;
           const padded = String(id).padEnd(MiB, "p");
           await sql(`INSERT INTO p${String(k)} VALUES (${String(id)}, $1)`, [padded]);
-          need(model.get(p)).set(id, padded);
+          pm.set(id, padded);
         }
       }
       await sql("CREATE INDEX g_v ON g (v)");
@@ -1226,8 +1478,19 @@ async function writeTail(c: Case, reach: Reach) {
         ["x".repeat(2000)],
       );
       written += 500;
-      for (let id = stored + 1; id <= stored + 500; id++)
-        need(model.get(g)).set(id, `g${String(id)}`);
+      model.set(g, {
+        size: stored - Math.floor(stored / 4) + 500,
+        denseMax: stored + 501,
+        get: (id) =>
+          (id >= 1 && id <= stored && id % 4 !== 0) || (id > stored && id <= stored + 500)
+            ? `g${String(id)}`
+            : undefined,
+      });
+      model.set(q, {
+        size: stored,
+        denseMax: stored + 1,
+        get: (id) => (id >= 1 && id <= stored ? `q${String(id)}` : undefined),
+      });
       await sql("CREATE INDEX g_vw ON g (v, w)");
       await sql("CREATE INDEX q_v ON q (v)");
       reach.reach("index backfill past the row floor");
@@ -1259,14 +1522,14 @@ async function writeTail(c: Case, reach: Reach) {
       for (const pad of ["pad1", "pad2", "pad3"])
         await sql(`CREATE TABLE ${pad}(id INT PRIMARY KEY, v TEXT)`);
       const k = need(path.catalog.tableByName("k")).id;
-      model.set(k, new Map());
+      const tPad = "t".repeat(W);
+      const vPad = "v".repeat(W);
+      const pPad = "p".repeat(MiB);
       const ins = async (from: number, to: number) => {
         written += to - from + 1;
         await sql(
           `INSERT INTO k(id, t, u, n, m, body) SELECT g, (g % 13)::text || repeat('t', ${String(W)}), CASE WHEN g % 3 = 0 THEN NULL ELSE (g % 5)::text || repeat('u', ${String(W)}) END, CASE WHEN g % 4 = 0 THEN NULL ELSE g % 17 END, g, g::text || repeat(' alpha beta', 30) FROM generate_series(${String(from)}, ${String(to)}) AS s(g)`,
         );
-        for (let id = from; id <= to; id++)
-          need(model.get(k)).set(id, String(id % 13) + "t".repeat(W));
       };
       for (let from = 1; from <= N; from += 500) await ins(from, Math.min(N, from + 499));
       await path.quiesce();
@@ -1274,11 +1537,12 @@ async function writeTail(c: Case, reach: Reach) {
       holding = true;
       for (const pad of ["pad1", "pad2", "pad3"]) {
         const p = need(path.catalog.tableByName(pad)).id;
-        model.set(p, new Map());
+        const pm = new Map<number, string | null>();
+        model.set(p, pm);
         for (let id = 0; id < pads; id++) {
           written++;
           await sql(`INSERT INTO ${pad} SELECT ${String(id)}, repeat('p', ${String(MiB)})`);
-          need(model.get(p)).set(id, "p".repeat(MiB));
+          pm.set(id, pPad);
         }
       }
       await sql("ALTER TABLE k ADD COLUMN w TEXT DEFAULT 'dflt'");
@@ -1298,16 +1562,23 @@ async function writeTail(c: Case, reach: Reach) {
       await sql("DELETE FROM k2 WHERE id <= 600");
       await sql("DELETE FROM k WHERE id <= 900 AND id % 5 <> 0");
       const k2 = need(path.catalog.tableByName("k2")).id;
-      model.set(k2, new Map());
-      for (let id = 601; id <= 1000; id++)
-        need(model.get(k2)).set(id, String(id % 3) + "v".repeat(W));
-      for (const id of [...need(model.get(k)).keys()])
-        if (id % 5 === 0 || id <= 900) need(model.get(k)).delete(id);
+      model.set(k2, {
+        size: 400,
+        denseMax: 1001,
+        get: (id) => (id >= 601 && id <= 1000 ? String(id % 3) + vPad : undefined),
+      });
+      const kMax = N + 1500;
+      const live: number[] = [];
+      for (let id = 901; id <= kMax; id++) if (id % 5 !== 0) live.push(id);
+      model.set(k, {
+        size: live.length,
+        denseMax: kMax + 1,
+        get: (id) => (id > 900 && id <= kMax && id % 5 !== 0 ? String(id % 13) + tPad : undefined),
+      });
       // #70 round 16 review (P2): the columns replay changed (w's default and update, z's
       // update after its ALTER) and selective lookups through the rebuilt secondary indexes,
       // among them keys the updates and deletes made obsolete: `w = 'dflt'` of an updated row,
       // `t` of a deleted one. The model above sees only id and t.
-      const live = [...need(model.get(k)).keys()].sort((a, b) => a - b);
       const ids = (keep: (id: number) => boolean) => live.filter(keep).map((id) => [String(id)]);
       lookups.push(
         {
@@ -1340,12 +1611,19 @@ async function writeTail(c: Case, reach: Reach) {
       break;
     }
   }
+  const disk = h.disk;
   await h.abandon();
+  // Return a fresh Harness holding only `disk`, severing writeTail's abandoned WritePath,
+  // ExtentSpace, and beforeFlushPublish closure so exactPeak's full GCs do not trace them.
+  const fresh = new Harness("strict", "sim", undefined, disk, {
+    logRecycleBytes: 1 << 30,
+    merges: { mode: "off" },
+  });
   if (c.shape !== "tornTail")
-    return { h, model, full, lookups, written, reference: null, torn: null, tornFrames: 0 };
+    return { h: fresh, model, full, lookups, written, reference: null, torn: null, tornFrames: 0 };
   // The torn store is the case's (its first open replays the prefix and discards it).
   return {
-    h: torn.image === null ? h : forkStore(torn.image),
+    h: torn.image === null ? fresh : forkStore(torn.image),
     model,
     full,
     lookups,
@@ -1358,7 +1636,17 @@ async function writeTail(c: Case, reach: Reach) {
 
 /** A harness over a copy of `disk` as a power loss leaves it: a fresh store each call. */
 function forkStore(disk: SimDisk): Harness {
-  return new Harness("strict", "sim", undefined, powerLossImage(disk), {
+  const image = powerLossImage(disk);
+  const fast = new FastSimDisk({ seed: 0x86 });
+  fast.epoch = image.epoch;
+  for (const [name, file] of image.files)
+    fast.files.set(name, {
+      ...file,
+      handles: new Set(),
+      append: null,
+      appendEnd: 0,
+    });
+  return new Harness("strict", "sim", undefined, fast, {
     logRecycleBytes: 1 << 30,
     merges: { mode: "off" },
   });
@@ -1389,18 +1677,77 @@ async function checkView(path: WritePath, model: Model, full: Full): Promise<voi
     for (const [t, rows] of model) {
       // id and v: an altered table's added columns are not in its stored rows' groups.
       const found = await rowsOf(view, t, 2);
-      expect(found, `table ${String(t)} row count`).toHaveLength(rows.size);
-      expect(new Map(found.map((row) => [Number(row[0]), row[1]])), `table ${String(t)}`).toEqual(
-        rows,
-      );
+      if (found.length !== rows.size)
+        expect(found, `table ${String(t)} row count`).toHaveLength(rows.size);
+      if (rows instanceof Map) {
+        const seen = new Set<number>();
+        let ok = true;
+        for (const row of found) {
+          const id = Number(row[0]);
+          if (seen.has(id) || !rows.has(id) || !Object.is(row[1], rows.get(id))) {
+            ok = false;
+            break;
+          }
+          seen.add(id);
+        }
+        if (!ok)
+          expect(
+            new Map(found.map((row) => [Number(row[0]), row[1]])),
+            `table ${String(t)}`,
+          ).toEqual(rows);
+      } else {
+        const denseMax = rows.denseMax;
+        const seenBits = denseMax !== undefined ? new Uint8Array(denseMax) : null;
+        const seenSet = seenBits === null ? new Set<number>() : null;
+        for (const row of found) {
+          const id = Number(row[0]);
+          const expected = rows.get(id);
+          if (expected === undefined) {
+            expect(expected, `table ${String(t)}: unexpected row id ${String(id)}`).toBeDefined();
+          }
+          if (seenBits !== null && denseMax !== undefined) {
+            if (id < 0 || id >= denseMax || seenBits[id] !== 0)
+              expect(seenBits[id], `table ${String(t)}: duplicate row id ${String(id)}`).toBe(0);
+            seenBits[id] = 1;
+          } else if (seenSet !== null) {
+            if (seenSet.has(id))
+              expect(seenSet.has(id), `table ${String(t)}: duplicate row id ${String(id)}`).toBe(
+                false,
+              );
+            seenSet.add(id);
+          }
+          if (!Object.is(row[1], expected))
+            expect(row[1], `table ${String(t)} row ${String(id)}`).toEqual(expected);
+        }
+      }
     }
     for (const [t, rows] of full) {
       const found = await rowsOf(view, t);
-      expect(found, `table ${String(t)} row count`).toHaveLength(rows.size);
-      expect(
-        new Map(found.map((row) => [Number(row[0]), row.map(cellOf)])),
-        `table ${String(t)}, every column`,
-      ).toEqual(new Map([...rows].map(([id, row]) => [id, row.map(cellOf)])));
+      if (found.length !== rows.size)
+        expect(found, `table ${String(t)} row count`).toHaveLength(rows.size);
+      const seen = new Set<number>();
+      for (const row of found) {
+        const id = Number(row[0]);
+        if (seen.has(id))
+          expect(seen.has(id), `table ${String(t)}: duplicate row id ${String(id)}`).toBe(false);
+        seen.add(id);
+        const want = rows instanceof Map ? rows.get(id) : rows.getRow(id);
+        if (want === undefined)
+          expect(want, `table ${String(t)}: unexpected row id ${String(id)}`).toBeDefined();
+        let match = want?.length === row.length;
+        if (match && want !== undefined) {
+          for (let col = 0; col < row.length; col++) {
+            if (!Object.is(cellOf(row[col]), cellOf(want[col]))) {
+              match = false;
+              break;
+            }
+          }
+        }
+        if (!match)
+          expect(row.map(cellOf), `table ${String(t)} row ${String(id)}, every column`).toEqual(
+            want?.map(cellOf),
+          );
+      }
     }
   } finally {
     view.release();
@@ -2404,7 +2751,11 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
         ).toBeLessThanOrEqual(QUOTE_FACTOR * step.used + stated);
   const controller = new AbortController();
   // A holder: the callback's write is invisible to narrowing.
-  const crash = { done: false, backstop: false };
+  const crash: { done: boolean; backstop: boolean; timer: ReturnType<typeof setTimeout> | null } = {
+    done: false,
+    backstop: false,
+    timer: null,
+  };
   const watched = watchRefusals();
   const opened = await nativeOpen(
     h,
@@ -2417,7 +2768,8 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
         controller.abort(new Error("open cancelled while replaying"));
         // Backstop: an open that ignores its signal would wait for this holder forever.
         // The holder leaves later, and the open must not have completed (checked below).
-        setTimeout(() => {
+        crash.timer = setTimeout(() => {
+          crash.timer = null;
           crash.backstop = true;
           release();
         }, 2000);
@@ -2433,6 +2785,7 @@ async function replayCase(c: Case, reach: Reach, signal: AbortSignal): Promise<v
     controller.signal,
     c.holderMs,
   );
+  if (crash.timer !== null) clearTimeout(crash.timer);
   unsettled.push(opened.settle);
   watched.stop();
   // A read attempt that was denied past its admission (its capped budget refused it:
@@ -2690,6 +3043,46 @@ export function replayAdmissionPart(part: 13 | 14 | 15 | 16): void {
  * replays as before) and each replays only its own runs: fast-check draws every run's case from the
  * seed's one stream, so skipping a run's work changes no other run's case.
  */
+function shapeWeight(c: Case): number {
+  switch (c.shape) {
+    case "groups":
+      return c.large ? 16 : 4;
+    case "kitchen":
+      return c.large ? 12 : 4;
+    case "markGroups":
+    case "memtableDeletes":
+    case "indexWide":
+    case "indexRows":
+    case "staged":
+      return c.large ? 8 : 3;
+    case "deleteIndexes":
+    case "padIndex":
+    case "alter":
+    case "index":
+    case "deletes":
+      return c.large ? 5 : 2;
+    default:
+      return c.large ? 2 : 1;
+  }
+}
+
+/** Partition a seed's 64 drawn indices into 4 balanced quarters by shape weight. */
+function drawQuarters(seed: number): ReadonlyArray<readonly number[]> {
+  const samples = fc.sample(caseArb, { seed, numRuns: DRAWS });
+  const indexed = samples.map((c, idx) => ({ idx, weight: shapeWeight(c) }));
+  indexed.sort((a, b) => b.weight - a.weight || a.idx - b.idx);
+  const quarters: number[][] = [[], [], [], []];
+  const loads = [0, 0, 0, 0];
+  for (const item of indexed) {
+    let best = 0;
+    for (let q = 1; q < 4; q++) if ((loads[q] ?? 0) < (loads[best] ?? 0)) best = q;
+    need(quarters[best]).push(item.idx);
+    loads[best] = (loads[best] ?? 0) + item.weight;
+  }
+  for (const quarter of quarters) quarter.sort((a, b) => a - b);
+  return quarters;
+}
+
 export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach): void {
   beforeEach(() => running, 1_800_000);
   afterEach(settlePrevious);
@@ -2697,60 +3090,95 @@ export function replayAdmissionSeed(slot: 1 | 2, which: SeedPart, reach: Reach):
   // record into the same reach, and draws always come from the original 64-run stream.
   const corners = which.startsWith("corners");
   const index = Number(which.slice(-1));
-  const first = corners ? (index - 1) * SECOND_CORNERS : ((index - 1) * DRAWS) / 4;
-  const end = corners ? (index === 1 ? SECOND_CORNERS : CORNERS.length) : first + DRAWS / 4;
   const groupSize = 4;
   const seeds = slotSeeds(slot);
   // Under `MINNOW_SEED` the other slot's files run nothing; say so rather than fail to collect.
   if (seeds.length === 0)
     it.skip(`seed slot ${String(slot)} runs no seed under MINNOW_SEED`, () => undefined);
-  for (const seed of seeds)
-    for (let from = first; from < end; from += groupSize) {
-      const to = Math.min(end, from + groupSize);
-      it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which}, ${String(from + 1)}–${String(to)})`, async ({
-        signal,
-      }) => {
-        // Each corner its own seed, derived from the seed's: the same seed would draw every
-        // corner's other dimensions alike (all, say, a crash at 27 MiB with no competition). A hash,
-        // not `seed + 1 + i`, so no corner shares a stream with another seed's corners or draws.
-        const draws: Array<[fc.Arbitrary<Case>, number, number]> = corners
-          ? CORNERS.slice(from, to).map((corner, i): [fc.Arbitrary<Case>, number, number] => [
+  const firstCorner = (index - 1) * SECOND_CORNERS;
+  const endCorner = index === 1 ? SECOND_CORNERS : CORNERS.length;
+  for (const seed of seeds) {
+    if (corners) {
+      for (let from = firstCorner; from < endCorner; from += groupSize) {
+        const to = Math.min(endCorner, from + groupSize);
+        it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which}, ${String(from + 1)}–${String(to)})`, async ({
+          signal,
+        }) => {
+          const draws: Array<[fc.Arbitrary<Case>, number, number]> = CORNERS.slice(from, to).map(
+            (corner, i): [fc.Arbitrary<Case>, number, number] => [
               cornerArb(corner),
               1,
               (Math.imul(seed, 0x9e3779b1) + 1 + from + i) | 0,
-            ])
-          : [[caseArb, DRAWS, seed]];
-        let replayed = 0;
-        for (const [arbitrary, numRuns, runSeed] of draws) {
+            ],
+          );
+          let replayed = 0;
+          for (const [arbitrary, numRuns, runSeed] of draws) {
+            const property = fc.assert(
+              fc.asyncProperty(arbitrary, async (c) => {
+                replayed += 1;
+                await replayCase(c, reach, signal);
+              }),
+              { seed: runSeed, numRuns, endOnFailure: true },
+            );
+            running = property.catch(() => undefined);
+            await property;
+          }
+          expect(replayed, "histories this test replayed").toBe(to - from);
+        }, 900_000);
+      }
+    } else {
+      const mine = drawQuarters(seed)[index - 1] ?? [];
+      for (let offset = 0; offset < mine.length; offset += groupSize) {
+        const slice = mine.slice(offset, offset + groupSize);
+        const target = new Set(slice);
+        it(`replays generated crash tails through the native open (seed ${String(seed)}, ${which}, ${String(offset + 1)}–${String(offset + slice.length)})`, async ({
+          signal,
+        }) => {
+          let replayed = 0;
           let run = 0;
           const property = fc.assert(
-            fc.asyncProperty(arbitrary, async (c) => {
-              const mine = corners || (run >= from && run < to);
+            fc.asyncProperty(caseArb, async (c) => {
+              const isMine = target.has(run);
               run += 1;
-              if (!mine) return;
+              if (!isMine) return;
               replayed += 1;
               await replayCase(c, reach, signal);
             }),
-            { seed: runSeed, numRuns, endOnFailure: true },
+            { seed, numRuns: DRAWS, endOnFailure: true },
           );
           running = property.catch(() => undefined);
           await property;
-        }
-        // The union sees only each file's total, so each test counts its own share.
-        expect(replayed, "histories this test replayed").toBe(to - from);
-      }, 900_000);
+          expect(replayed, "histories this test replayed").toBe(slice.length);
+        }, 900_000);
+      }
     }
+  }
 }
+
+/** Partition `EXAMPLES` across 4 balanced slots by shape weight. */
+const PINNED_SLOTS: ReadonlyArray<ReadonlyArray<readonly [number, Case]>> = (() => {
+  const indexed = EXAMPLES.map(([c], i) => ({ entry: [i, c] as const, weight: shapeWeight(c) }));
+  indexed.sort((a, b) => b.weight - a.weight || a.entry[0] - b.entry[0]);
+  const slots: Array<Array<readonly [number, Case]>> = [[], [], [], []];
+  const loads = [0, 0, 0, 0];
+  for (const item of indexed) {
+    let best = 0;
+    for (let s = 1; s < 4; s++) if ((loads[s] ?? 0) < (loads[best] ?? 0)) best = s;
+    need(slots[best]).push(item.entry);
+    loads[best] = (loads[best] ?? 0) + item.weight;
+  }
+  return slots;
+})();
 
 /** Slot `slot` (1 to 4) of the pinned examples: the reviews' reproducers, each a test of its own. */
 function pinnedTails(slot: number): void {
-  EXAMPLES.forEach(([c], i) => {
-    if (i % 4 !== slot - 1) return;
+  const entries = PINNED_SLOTS[slot - 1] ?? [];
+  for (const [i, c] of entries) {
     it(`replays pinned crash tail ${String(i)} (${c.shape})`, async ({ signal }) => {
       const reach = createReach("replay admission (pinned)", REPLAY_ADMISSION_REACH);
       await replayCase(c, reach, signal);
     }, 900_000);
-  });
+  }
 }
 
 /** Tails pinned with their own checks (the reviews' reproducers). */

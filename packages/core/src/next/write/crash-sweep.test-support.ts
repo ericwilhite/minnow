@@ -8,7 +8,7 @@
  */
 import { expect } from "vitest";
 import { encodeKeyBatch, KeyBatch } from "../keys/key-encoding.js";
-import { SimDisk } from "../storage/sim-disk.js";
+import { SimDisk, SimFile, SimulatedCrash, type SimDiskOptions } from "../storage/sim-disk.js";
 import type { WritePathImpl } from "./engine.js";
 import {
   autocommit,
@@ -42,6 +42,13 @@ export interface Outcome {
   readonly replacements?: Array<{ readonly before: number[]; readonly after: number[] }>;
 }
 
+let probeScratchBusy = false;
+const probeScratch = {
+  probes: new Int32Array(4096),
+  locators: new Float64Array(4096),
+  count: 0,
+};
+
 export async function probe(
   path: WritePathImpl,
   t: number,
@@ -49,6 +56,12 @@ export async function probe(
   keys: number[],
 ): Promise<number[]> {
   const view = path.pin();
+  const useScratch = !probeScratchBusy;
+  if (useScratch) probeScratchBusy = true;
+  const out = useScratch
+    ? probeScratch
+    : { probes: new Int32Array(4096), locators: new Float64Array(4096), count: 0 };
+  out.count = 0;
   try {
     const encoded = new KeyBatch(FREE);
     encodeKeyBatch(
@@ -57,11 +70,11 @@ export async function probe(
       { length: keys.length, selection: null },
       encoded,
     );
-    const out = { probes: new Int32Array(4096), locators: new Float64Array(4096), count: 0 };
     await view.index(t, indexId).probe(encoded, out);
     encoded.close();
     return Array.from(out.locators.subarray(0, out.count));
   } finally {
+    if (useScratch) probeScratchBusy = false;
     view.release();
   }
 }
@@ -250,13 +263,22 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
   view.release();
   for (const [id, state] of outcome.acked) {
     if (outcome.uncertain.has(id)) continue;
-    if (state === "deleted")
-      expect(rows.has(id), `acknowledged delete of ${String(id)}`).toBe(false);
-    else expect(rows.get(id), `acknowledged row ${String(id)}`).toBe(state);
+    if (state === "deleted") {
+      if (rows.has(id)) expect(rows.has(id), `acknowledged delete of ${String(id)}`).toBe(false);
+    } else {
+      const actual = rows.get(id);
+      if (actual !== state) expect(actual, `acknowledged row ${String(id)}`).toBe(state);
+    }
   }
   for (const [id, value] of rows) {
-    const allowed = outcome.uncertain.get(id) ?? [outcome.acked.get(id) ?? "absent"];
-    expect(allowed, `row ${String(id)} = ${String(value)}`).toContain(value);
+    const uncertain = outcome.uncertain.get(id);
+    if (uncertain !== undefined) {
+      if (!uncertain.includes(value))
+        expect(uncertain, `row ${String(id)} = ${String(value)}`).toContain(value);
+    } else if (outcome.acked.get(id) !== value) {
+      const allowed = [outcome.acked.get(id) ?? "absent"];
+      expect(allowed, `row ${String(id)} = ${String(value)}`).toContain(value);
+    }
   }
   for (const group of outcome.atomic ?? []) {
     const present = group.filter((id) => rows.has(id)).length;
@@ -288,18 +310,23 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
     ).toEqual([]);
   const secondary = def?.indexes.find((index) => index.name === "v_idx");
   if (secondary !== undefined) {
-    const candidates = new Set<number>(rows.values());
+    const valueCounts = new Map<number, number>();
+    const candidates = new Set<number>();
+    for (const value of rows.values()) {
+      candidates.add(value);
+      valueCounts.set(value, (valueCounts.get(value) ?? 0) + 1);
+    }
     for (const value of outcome.acked.values()) if (value !== "deleted") candidates.add(value);
     for (const states of outcome.uncertain.values())
       for (const value of states) if (typeof value === "number") candidates.add(value);
     const all = [...candidates];
     for (let from = 0; from < all.length; from += 60) {
       const values = all.slice(from, from + 60);
-      const expected = [...rows.values()].filter((value) => values.includes(value)).length;
-      expect(
-        (await probe(path, t, secondary.id, values)).length,
-        "secondary-index entries match the present rows",
-      ).toBe(expected);
+      let expected = 0;
+      for (const value of values) expected += valueCounts.get(value) ?? 0;
+      const actual = (await probe(path, t, secondary.id, values)).length;
+      if (actual !== expected)
+        expect(actual, "secondary-index entries match the present rows").toBe(expected);
     }
   }
   await path.quiesce();
@@ -313,12 +340,272 @@ export async function verify(harness: Harness, outcome: Outcome): Promise<void> 
   await harness.close();
 }
 
+type SimFileState = SimDisk["files"] extends Map<string, infer S> ? S : never;
+type SimOp = SimFileState["pending"][number];
+
+/** mulberry32, stream-identical to storage/sim-disk.ts `generator`. */
+function simGenerator(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+class FastSimFile extends SimFile {
+  override write(buffer: Uint8Array, options: { at: number }): number {
+    // Once crashed (during verify), powerLoss will not run again so we avoid cloning `buffer`.
+    if (this.disk.crashes > 0) {
+      if (this.dead) return super.write(buffer, options);
+      this.disk.step(this.state, { kind: "write", at: options.at, bytes: buffer });
+      return buffer.length;
+    }
+    return super.write(buffer, options);
+  }
+}
+
+/**
+ * Drop-in `SimDisk` for honest-flush crash sweeps that avoids copying the entire file
+ * (e.g. the 1.47 MiB `space-meta` journal) on every in-place write and during `powerLoss()`.
+ * Keeps `current`, `durable`, `pending`, `steps`, and `powerLoss()` bit-for-bit identical to
+ * `SimDisk`.
+ */
+class FastSimDisk extends SimDisk {
+  readonly #crashAt: number | undefined;
+  readonly #onCrash: (() => void) | undefined;
+  readonly #random: () => number;
+  readonly #durableCap = new WeakMap<SimFileState, Uint8Array>();
+  #armedLocal = true;
+
+  constructor(options: SimDiskOptions = {}) {
+    if (options.flush === "lying") {
+      throw new Error("FastSimDisk supports honest-flush sweeps only");
+    }
+    const { crashAtStep, onCrash, ...rest } = options;
+    super(rest);
+    this.#crashAt = crashAtStep;
+    this.#onCrash = onCrash;
+    this.#random = simGenerator(options.seed ?? 1);
+  }
+
+  override open(name: string, exclusive: boolean): SimFile {
+    const base = super.open(name, exclusive);
+    const fast = new FastSimFile(this, base.state, exclusive);
+    base.state.handles.delete(base);
+    base.state.handles.add(fast);
+    return fast;
+  }
+
+  override powerLoss(): void {
+    if (this.crashes > 0) {
+      throw new Error("FastSimDisk supports at most one powerLoss()");
+    }
+    this.#armedLocal = false;
+    this.crashes += 1;
+    const random = this.#random;
+    for (const state of this.files.values()) {
+      state.append = null;
+      state.appendEnd = 0;
+      let image = state.durable;
+      let cap = this.#durableCap.get(state) ?? null;
+      if (cap !== null && (cap.buffer !== image.buffer || image.byteOffset !== 0)) cap = null;
+      const ensureCap = (needed: number): Uint8Array => {
+        if (cap?.buffer !== image.buffer || image.byteOffset !== 0 || needed > cap.length) {
+          const nextCap = Math.max(needed, 4096, image.length * 2);
+          const next = new Uint8Array(nextCap);
+          next.set(image);
+          cap = next;
+          image = next.subarray(0, image.length);
+        }
+        return cap;
+      };
+      const applyInPlace = (op: SimOp) => {
+        if (op.kind === "truncate") {
+          const curLen = image.length;
+          if (op.size > curLen) {
+            const buf = ensureCap(op.size);
+            buf.fill(0, curLen, op.size);
+            image = buf.subarray(0, op.size);
+          } else {
+            image = image.subarray(0, op.size);
+          }
+          return;
+        }
+        const end = op.at + op.bytes.length;
+        const curLen = image.length;
+        const nextLen = Math.max(end, curLen);
+        const buf = ensureCap(nextLen);
+        if (op.at > curLen) buf.fill(0, curLen, op.at);
+        buf.set(op.bytes, op.at);
+        image = buf.subarray(0, nextLen);
+      };
+      const applyTornInPlace = (op: Extract<SimOp, { kind: "write" }>) => {
+        const len = op.bytes.length;
+        const end = op.at + len;
+        const curLen = image.length;
+        const nextLen = Math.max(end, curLen);
+        const buf = ensureCap(nextLen);
+        if (end > curLen) buf.fill(0, curLen, end);
+        const sectors = Math.ceil(len / 512);
+        const torn = Math.floor(random() * sectors);
+        for (let sector = 0; sector < sectors; sector++) {
+          const start = sector * 512;
+          const sectorEnd = Math.min(len, start + 512);
+          if (sector === torn) {
+            const cut = start + Math.floor(random() * (sectorEnd - start));
+            buf.set(op.bytes.subarray(start, cut), op.at + start);
+          } else if (random() < 0.5) {
+            buf.set(op.bytes.subarray(start, sectorEnd), op.at + start);
+          }
+        }
+        image = buf.subarray(0, nextLen);
+      };
+      let survived = true;
+      if (state.queued.length > 0) {
+        const kept = Math.floor(random() * (state.queued.length + 1));
+        for (const op of state.queued.slice(0, kept)) applyInPlace(op);
+        survived = kept === state.queued.length;
+      }
+      if (survived) {
+        for (const op of state.pending) {
+          const outcome = random();
+          if (op.kind === "truncate") {
+            if (outcome < 0.5) applyInPlace(op);
+          } else if (outcome < 2 / 3) {
+            if (outcome < 1 / 3) applyInPlace(op);
+            else applyTornInPlace(op);
+          }
+        }
+      }
+      state.durable = image;
+      state.current = image;
+      if (cap !== null && cap.buffer === image.buffer && image.byteOffset === 0) {
+        state.append = cap;
+        state.appendEnd = image.length;
+      }
+      this.#durableCap.delete(state);
+      state.pending = [];
+      state.queued = [];
+      for (const handle of state.handles) handle.dead = true;
+      state.handles.clear();
+    }
+  }
+
+  override step(state: SimFileState, operation: SimOp | null): void {
+    const step = this.steps++;
+    if (operation !== null) {
+      const postCrash = this.crashes > 0;
+      if (operation.kind === "write") {
+        const end = operation.at + operation.bytes.length;
+        const curLen = state.current.length;
+        const nextLen = Math.max(end, curLen);
+        let buf = state.append;
+        if (
+          (!postCrash && state.current.buffer === state.durable.buffer) ||
+          buf?.buffer !== state.current.buffer ||
+          state.current.byteOffset !== 0 ||
+          end > buf.length
+        ) {
+          const cap = Math.max(nextLen, 4096, curLen * 2);
+          buf = new Uint8Array(cap);
+          buf.set(state.current);
+          state.append = buf;
+        }
+        if (operation.at > curLen) buf.fill(0, curLen, operation.at);
+        buf.set(operation.bytes, operation.at);
+        state.current = buf.subarray(0, nextLen);
+        state.appendEnd = nextLen;
+      } else {
+        const size = operation.size;
+        const curLen = state.current.length;
+        let buf = state.append;
+        if (
+          (!postCrash && state.current.buffer === state.durable.buffer) ||
+          buf?.buffer !== state.current.buffer ||
+          state.current.byteOffset !== 0 ||
+          size > buf.length
+        ) {
+          const cap = Math.max(size, 4096);
+          buf = new Uint8Array(cap);
+          buf.set(state.current.subarray(0, Math.min(size, curLen)));
+          state.append = buf;
+        } else if (size > curLen) {
+          buf.fill(0, curLen, size);
+        }
+        state.current = buf.subarray(0, size);
+        state.appendEnd = size;
+      }
+      if (!postCrash) state.pending.push(operation);
+    }
+    if (this.#armedLocal && step === this.#crashAt) {
+      this.#onCrash?.();
+      this.powerLoss();
+      throw new SimulatedCrash();
+    }
+  }
+
+  override flushFile(state: SimFileState): void {
+    this.step(state, null);
+    if (this.crashes > 0) {
+      state.durable = state.current;
+      state.pending = [];
+      return;
+    }
+    if (state.pending.length === 0) return;
+    let dBuf = state.durable;
+    let dCap = this.#durableCap.get(state) ?? null;
+    for (const op of state.pending) {
+      if (op.kind === "write") {
+        const end = op.at + op.bytes.length;
+        const dLen = dBuf.length;
+        const nextLen = Math.max(end, dLen);
+        if (
+          dCap?.buffer !== dBuf.buffer ||
+          dBuf.byteOffset !== 0 ||
+          dBuf.buffer === state.current.buffer ||
+          end > dCap.length
+        ) {
+          const cap = Math.max(nextLen, 4096, dLen * 2);
+          dCap = new Uint8Array(cap);
+          dCap.set(dBuf);
+          this.#durableCap.set(state, dCap);
+        }
+        if (op.at > dLen) dCap.fill(0, dLen, op.at);
+        dCap.set(op.bytes, op.at);
+        dBuf = dCap.subarray(0, nextLen);
+      } else {
+        const size = op.size;
+        const dLen = dBuf.length;
+        if (
+          dCap?.buffer !== dBuf.buffer ||
+          dBuf.byteOffset !== 0 ||
+          dBuf.buffer === state.current.buffer ||
+          size > dCap.length
+        ) {
+          const cap = Math.max(size, 4096);
+          dCap = new Uint8Array(cap);
+          dCap.set(dBuf.subarray(0, Math.min(size, dLen)));
+          this.#durableCap.set(state, dCap);
+        } else if (size > dLen) {
+          dCap.fill(0, dLen, size);
+        }
+        dBuf = dCap.subarray(0, size);
+      }
+    }
+    state.durable = dBuf;
+    state.pending = [];
+  }
+}
+
 /** Crashes `make(disk)`'s scenario at every step of a clean run's step count. */
 export async function sweep(
   make: (disk?: SimDisk) => Harness,
   run: (harness: Harness, outcome: Outcome) => Promise<void> = scenario,
 ): Promise<void> {
-  const clean = make();
+  const clean = make(new FastSimDisk());
   await run(clean, { acked: new Map(), uncertain: new Map() });
   const steps = clean.disk.steps;
   // The scenario really crosses flushes: the clean store holds several published groups.
@@ -333,7 +620,7 @@ export async function sweep(
   await clean.close();
   let crashes = 0;
   for (let at = Number(process.env.MINNOW_CRASH_STEP ?? 0); at < steps; at++) {
-    const disk = new SimDisk({ seed: at, crashAtStep: at });
+    const disk = new FastSimDisk({ seed: at, crashAtStep: at });
     const outcome: Outcome = {
       acked: new Map(),
       uncertain: new Map(),
