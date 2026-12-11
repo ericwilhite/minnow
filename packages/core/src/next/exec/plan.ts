@@ -752,7 +752,8 @@ function pageReduction(rel: Extract<Rel, { op: "aggregate" }>, ftsEnabled: boole
       return (
         call.fn === "count" ||
         (arg.type.kind === "int32" && (call.fn === "sum" || call.fn === "avg")) ||
-        (arg.type.kind === "float64" && call.fn === "sum")
+        (arg.type.kind === "float64" && call.fn === "sum") ||
+        (arg.type.kind === "decimal" && (call.fn === "sum" || call.fn === "avg"))
       );
     }) &&
     pageSource(rel.input, ftsEnabled)

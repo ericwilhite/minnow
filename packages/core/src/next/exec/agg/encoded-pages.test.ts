@@ -17,7 +17,18 @@ import type { AggregateCall, Rel } from "../../ir/ir.js";
 import { ChunkReader } from "../../page/reader.js";
 import { defined, writeGroup } from "../../page/test-support.js";
 import { ColumnTarget } from "../column-target.js";
-import { F64, I32, I64, TEXT, col, cmp, lit, numbers, valueAt } from "../kernels/test-support.js";
+import {
+  F64,
+  I32,
+  I64,
+  TEXT,
+  col,
+  cmp,
+  decimal,
+  lit,
+  numbers,
+  valueAt,
+} from "../kernels/test-support.js";
 import { OutputArena } from "../kernels/vectors.js";
 import { PAGE_CONSUMER_METADATA_BYTES } from "../page-consumer.js";
 import { drive, type Operator } from "../pipeline.js";
@@ -334,3 +345,155 @@ it.each(seedsFor("next-encoded-scan-count", [0xb4e1, 0xb4e2]))(
   },
   120_000,
 );
+
+it("consumes projected dec64 pages for SUM/AVG(numeric) without ColumnTarget.decode and falls back on dec128", async () => {
+  const decType = decimal(18, 2);
+  const runCase = async (tier: "int64" | "int128") => {
+    const count = 400;
+    const values = Array.from({ length: count }, (_, r) =>
+      r % 17 === 0
+        ? null
+        : {
+            coefficient:
+              tier === "int64"
+                ? BigInt(10_000 + (r % 97) * 13)
+                : 10_000_000_000_000_000_000_000n + BigInt(r * 17),
+            special: 0,
+            scale: 2,
+          },
+    );
+    const fixture = await writeGroup(
+      [
+        { type: I32, values: Array.from({ length: count }, (_, r) => r) },
+        { type: decType, values, vector: { scale: 2, tier } },
+      ],
+      { gzip: false, pageBytes: 1024, rawPageBytes: 8192 },
+    );
+    const colDefs: ColumnDef[] = [I32, decType].map((type, k) => ({
+      id: k + 1,
+      name: `c${String(k)}`,
+      type,
+      declared: { name: "x" } as never,
+      nullable: true,
+      defaultSql: null,
+      generatedSql: null,
+      identitySequence: null,
+      missing: null,
+    }));
+    const segment: GroupSegment = {
+      kind: "group",
+      index: 0,
+      rowCount: count,
+      liveRowCount: count,
+      staged: false,
+      group: {} as GroupSegment["group"],
+      root: () => ({}) as Awaited<ReturnType<GroupSegment["root"]>>,
+      chunk: (id) => fixture.group.columns[id - 1] ?? null,
+      deletions: () => null,
+      statistics: () => null,
+      pages: () => [],
+    };
+    const table: TableSnapshot = {
+      tableId: 2,
+      schemaVersion: 1,
+      columns: colDefs,
+      liveRowCount: count,
+      segments: [segment],
+    };
+    const budget = new Budget(false);
+    const arena = new OutputArena(budget, 2048);
+    const answers: unknown[][] = [];
+    const sink: Operator = {
+      push(batch) {
+        answers.push(batch.columns.map((column) => valueAt(column, 0)));
+        return "ready";
+      },
+      ready: () => Promise.resolve(),
+      finish: () => undefined,
+      abort: () => undefined,
+    };
+    const calls: AggregateCall[] = [
+      {
+        fn: "sum",
+        type: decimal(null, null),
+        args: [col(0, decType)],
+        distinct: false,
+        filter: null,
+        orderBy: [],
+      },
+      {
+        fn: "avg",
+        type: decimal(null, null),
+        args: [col(0, decType)],
+        distinct: false,
+        filter: null,
+        orderBy: [],
+      },
+    ];
+    const rel: Extract<Rel, { op: "aggregate" }> = {
+      id: 1,
+      op: "aggregate",
+      input: { id: 0, op: "values", output: [], rows: [] },
+      output: calls.map((call, k) => ({ name: `a${String(k)}`, type: call.type, nullable: true })),
+      groupBy: [],
+      groupingSets: null,
+      aggregates: calls,
+    };
+    const context = { arena, input: [I32, decType], params: { slots: [] } };
+    const aggregate = new AggregateOperator(rel, { ...context, input: [decType] }, budget, sink);
+    const consumer = new PageProjectOperator([col(1, decType)], context, aggregate);
+    const decode = vi.spyOn(ColumnTarget.prototype, "decode");
+    const scan = new EncodedTableScan({
+      table,
+      pages: fixture.space.view({ cache: true }),
+      reads: { open: (_pages, chunk, options) => ChunkReader.open(fixture.space, chunk, options) },
+      budget,
+      columns: [1, 2],
+      filter: null,
+      emitLocator: false,
+      context,
+      targetBytes: 8192,
+      get pageConsumer() {
+        budget.metadataRequest = true;
+        return consumer;
+      },
+    });
+    try {
+      await drive(scan, consumer);
+      const pgValues = values
+        .map((v) =>
+          v === null
+            ? "(NULL::numeric)"
+            : `(${String(v.coefficient / 100n)}.${String(v.coefficient % 100n).padStart(2, "0")}::numeric)`,
+        )
+        .join(",");
+      const expected = await pg.query<{ s: string; a: string }>(
+        `SELECT SUM(n)::text s, AVG(n)::text a FROM (VALUES ${pgValues}) v(n)`,
+      );
+      const row = defined(expected.rows[0]);
+      const formatDec = (v: unknown) => {
+        if (typeof v === "string") return v;
+        const [coefficient, scale] = Array.isArray(v)
+          ? (v as [bigint, number])
+          : [(v as { coefficient: bigint }).coefficient, (v as { scale: number }).scale];
+        const digits = (coefficient < 0n ? -coefficient : coefficient)
+          .toString()
+          .padStart(scale + 1, "0");
+        return `${coefficient < 0n ? "-" : ""}${digits.slice(0, digits.length - scale)}.${digits.slice(digits.length - scale)}`;
+      };
+      expect(answers.length).toBe(1);
+      expect(formatDec(answers[0]?.[0])).toBe(row.s);
+      expect(formatDec(answers[0]?.[1])).toBe(row.a);
+      if (tier === "int64") expect(decode).not.toHaveBeenCalled();
+      else expect(decode).toHaveBeenCalled();
+    } finally {
+      decode.mockRestore();
+      scan.close();
+      consumer.abort(undefined);
+      arena.close();
+    }
+    expect(budget.used).toBe(0);
+  };
+  await runCase("int64");
+  await runCase("int128");
+}, 60_000);

@@ -178,6 +178,7 @@ interface CallState {
   totalExtreme: number;
   totalSeen: boolean;
   /** Value functions: the partition's first rows (nth / first) and its last row. */
+  readonly headLimit: number;
   head: ColumnStore | null;
   last: ColumnStore | null;
 }
@@ -286,6 +287,7 @@ export class PartitionStream {
   /** The current page's peer changes (`markChanges`), charged as it grows. */
   #changed: WindowOwner<Uint8Array> | null = null;
   readonly #orderColumns: readonly number[];
+  readonly #maxHeadLimit: number;
   readonly #gathers: Array<ColumnStore | null>;
   readonly #out: ColumnStore;
 
@@ -304,17 +306,28 @@ export class PartitionStream {
       host.charge,
       { chunkRows: 1, varlenBytes: 64 },
     );
-    this.#out = new ColumnStore(spec.types, host.pool, { targetBytes: 1 << 20 });
+    // Leave headroom in the 1 MiB spill pool for value gathers and decoded pages.
+    this.#out = new ColumnStore(spec.types, host.pool, { targetBytes: 256 << 10 });
     this.#calls = spec.functions.map((call) => {
       const type = call.arg === null ? undefined : spec.types[call.arg];
-      const value = VALUE.has(call.fn) && call.arg !== null;
+      const frame = effective(call, this.#ordered);
+      const headLimit =
+        call.arg === null
+          ? 0
+          : call.fn === "first_value"
+            ? 1
+            : call.fn === "nth_value" && typeof call.amount === "number" && call.amount > 0
+              ? Math.min(NTH_LIMIT, call.amount)
+              : 0;
+      const needsLast =
+        call.fn === "last_value" && call.arg !== null && frame.end.kind === "unbounded-following";
       const decimal = isDecimalWindow(call.fn, type?.kind) ? call.fn : null;
       const floating =
         (call.fn === "sum" || call.fn === "avg") && !integral(type) && decimal === null;
       return {
         call,
         decimal,
-        frame: effective(call, this.#ordered),
+        frame,
         exact: call.fn === "count" || call.fn === "count_star" || integral(type),
         sums: call.fn === "sum" || call.fn === "avg",
         extremes: call.fn === "min" || call.fn === "max",
@@ -350,14 +363,20 @@ export class PartitionStream {
         totalCount: 0,
         totalExtreme: Number.NaN,
         totalSeen: false,
-        head: value
-          ? new ColumnStore([type ?? call.type], host.charge, { varlenBytes: 4096 })
-          : null,
-        last: value
+        headLimit,
+        head:
+          headLimit > 0
+            ? new ColumnStore([type ?? call.type], host.charge, {
+                chunkRows: headLimit === 1 ? 1 : 2048,
+                varlenBytes: headLimit === 1 ? 64 : 4096,
+              })
+            : null,
+        last: needsLast
           ? new ColumnStore([type ?? call.type], host.charge, { chunkRows: 1, varlenBytes: 64 })
           : null,
       };
     });
+    this.#maxHeadLimit = this.#calls.reduce((max, state) => Math.max(max, state.headLimit), 0);
     const notAhead = (bound: FrameBound): boolean =>
       bound.kind === "unbounded-preceding" ||
       bound.kind === "current-row" ||
@@ -371,7 +390,9 @@ export class PartitionStream {
         notAhead(frame.end),
     );
     this.#gathers = spec.functions.map((call) =>
-      VALUE.has(call.fn) ? new ColumnStore([call.type], host.pool, { varlenBytes: 4096 }) : null,
+      VALUE.has(call.fn)
+        ? new ColumnStore([call.type], host.pool, { targetBytes: 256 << 10, varlenBytes: 4096 })
+        : null,
     );
   }
 
@@ -395,6 +416,8 @@ export class PartitionStream {
     this.#keyOk = new Uint8Array(0);
     this.#groupStarts.length = 0;
     for (const state of this.#calls) {
+      if (state.head !== null) emptyWideChunks(state.head);
+      if (state.last !== null) emptyWideChunks(state.last);
       state.head?.close();
       state.last?.close();
     }
@@ -519,13 +542,18 @@ export class PartitionStream {
             }
           }
           if (state.last !== null && arg !== null && page.rows > 0) {
-            state.last.reset();
-            state.last.append(
-              [page.columns[arg] ?? nullConstant(state.call.type, 1)],
-              null,
-              page.rows - 1,
-              1,
-            );
+            const vector =
+              page.columns[arg] ?? (state.nullValue ??= nullConstant(state.call.type, 1));
+            state.last.reset(true);
+            if (state.last.append([vector], null, page.rows - 1, 1) === 0) {
+              const need = state.last.appendNeed([vector], page.rows - 1);
+              if (need > 0 && this.host.charge.grant.reclaimRoom !== undefined)
+                yield this.host.charge.grant
+                  .reclaimRoom(need, this.host.io.context.signal)
+                  .then(() => undefined);
+              if (state.last.append([vector], null, page.rows - 1, 1) !== 1)
+                throw new RangeError("A window last value does not fit the grant");
+            }
           }
         }
         // Peer groups (the last group's end is then known without reading ahead).
@@ -775,11 +803,7 @@ export class PartitionStream {
         s.count[at] = ++s.runCount;
         continue;
       }
-      if (VALUE.has(s.call.fn)) {
-        if (s.head !== null && j < NTH_LIMIT)
-          s.head.append([columns[arg] ?? nullConstant(s.call.type, 1)], null, r, 1);
-        continue;
-      }
+      if (VALUE.has(s.call.fn)) continue;
       const x = numberAt(columns[arg] ?? nullConstant(s.call.type, 1), r);
       s.v[at] = x.value;
       s.ok[at] = x.ok ? 1 : 0;
@@ -1141,6 +1165,18 @@ export class PartitionStream {
     let outRows = 0;
     let p = 0;
     const ranges: number[] = [0, 0, 0, 0, 0, 0];
+    let unpinStep: (() => void) | null = null;
+    const releaseStepPin = (): void => {
+      const release = unpinStep;
+      unpinStep = null;
+      release?.();
+    };
+    const resetEmpty = (): void => {
+      this.#out.reset(true);
+      for (const gather of this.#gathers) gather?.reset(true);
+      for (let f = 0; f < bigs.length; f++) bigs[f] = null;
+      this.#releaseDecimalResults();
+    };
     const flush = function* (this: PartitionStream): SlicedJob<void> {
       if (outRows === 0) return;
       // A variable-width result may end the batch before all staged input rows were evaluated.
@@ -1158,6 +1194,10 @@ export class PartitionStream {
         const gather = this.#gathers[f];
         if (gather !== null && gather !== undefined) {
           if (gather.rows > outRows) gather.truncate(outRows);
+          if (gather.rows !== outRows)
+            throw new RangeError(
+              `A window value gather lost rows (have ${String(gather.rows)}, expected ${String(outRows)})`,
+            );
           const vector = gather.vectors()[0];
           if (vector !== undefined) columns.push(vector);
           continue;
@@ -1174,131 +1214,265 @@ export class PartitionStream {
         );
       }
       yield* this.host.push(columns, outRows);
-      this.#out.reset(true);
-      for (const gather of this.#gathers) gather?.reset(true);
-      for (let f = 0; f < bigs.length; f++) bigs[f] = null;
-      this.#releaseDecimalResults();
+      resetEmpty();
+      releaseStepPin();
       outRows = 0;
     }.bind(this);
-    for (;;) {
-      if (this.host.stopped?.()) return;
-      // Read ahead until the next row to output is ready (or the run is over).
-      while (next >= this.#read || !this.#ready(next)) {
-        if (p >= run.pages.length) {
-          this.#ended = true;
-          if (this.#n < 0) this.#n = this.#read;
-          break;
-        }
-        const page = yield* this.#readPage(run, p++, this.#read);
-        this.#next = next;
-        const keep = this.#keepFrom(next);
-        const { columns, rows } = page;
-        const changed = this.#pageChanges(columns, rows);
-        for (let r = 0; r < rows; r++) {
-          this.#take(columns, changed, rows, r, keep);
-          if ((r & 511) === 511 && this.host.slice.due()) yield;
-        }
-        if (this.host.slice.due()) yield;
-      }
-      if (next >= this.#read) break;
-      // Once the run is read every row is ready: anything else is a stall, not a wait.
-      if (this.#ended && !this.#ready(next)) throw new RangeError(this.#stall(next));
-      // Output every ready row, in order.
-      while (next < this.#read && this.#ready(next)) {
-        if (usesDefault(next)) yield* flush();
+    let singleRow = false;
+    let borrowedRow = -1;
+    let borrowedNeed = 0;
+    let borrowedDecimalBytes = 0;
+    let knownDefaults: Map<number, number> | null = null;
+    try {
+      for (;;) {
         if (this.host.stopped?.()) return;
-        const page = this.#pageOf(next);
-        if (page === null) throw new RangeError("A window row's page is gone");
-        // A run of ready rows of one page goes into the output chunk at once.
-        const pageEnd = page.start + page.rows;
-        let end = next + 1;
-        while (
-          !usesDefault(next) &&
-          !usesDefault(end) &&
-          end < this.#read &&
-          end < pageEnd &&
-          end - next < BATCH_ROWS - outRows &&
-          this.#ready(end)
-        )
-          end++;
-        const taken = this.#out.append(page.columns, null, next - page.start, end - next);
-        if (taken === 0) {
-          // The output chunk is full of bytes: flush it; an empty one makes room for one row.
-          if (outRows > 0) yield* flush();
-          else yield this.host.io.need(this.#out.appendNeed(page.columns, next - page.start));
-          continue;
-        }
-        let j = next;
-        const past = next + taken;
-        for (; j < past; j++) {
-          try {
-            for (let f = 0; f < this.#calls.length; f++) {
-              const s = this.#calls[f];
-              if (s === undefined) continue;
-              const frame = decimalFrames[f];
-              if (frame != null) {
-                const bounds = this.#bounds(s, j);
-                if (bounds === null) throw new RangeError("A numeric frame is not ready");
-                const value = yield* frame.evaluate(
-                  ranges,
-                  this.#members(s, j, bounds[0], bounds[1], ranges),
-                );
-                const bytes = 48 + (value === null ? 0 : 64 + bigintBytes(value.coefficient));
-                if (!this.host.pool.allocate(bytes)) {
-                  yield this.host.io.need(bytes);
-                  if (!this.host.pool.allocate(bytes))
-                    throw new RangeError("A numeric frame result does not fit");
-                }
-                const owner = (this.#decimalResults ??= new WindowOwner<
-                  Array<Array<DecimalResult | null> | undefined>
-                >([], this.host.pool, 0));
-                const results = owner.value;
-                if (results === null) throw new RangeError("Numeric window results were released");
-                owner.addCharge(bytes);
-                (results[f] ??= [])[outRows] = value;
-                continue;
-              }
-              const computation = this.#compute(
-                s,
-                f,
-                j,
-                outRows,
-                values[f] ?? new Float64Array(0),
-                valid[f] ?? new Uint8Array(0),
-                bigs,
-                ranges,
-              );
-              if (computation !== undefined) yield* computation;
-            }
-          } catch (error) {
-            if (!(error instanceof NumericOutOfRangeError)) throw error;
-            yield* flush();
-            if (this.host.stopped?.()) return;
-            throw error;
-          }
-          outRows++;
-          if (this.host.slice.due()) yield;
-          // Retire a chunk before its variable-width coefficients come to dominate the pool.
-          if ((this.#decimalResults?.byteLength ?? 0) >= 128 * 1024) {
-            j++;
+        // Read ahead until the next row to output is ready (or the run is over).
+        while (next >= this.#read || !this.#ready(next)) {
+          if (p >= run.pages.length) {
+            this.#ended = true;
+            if (this.#n < 0) this.#n = this.#read;
             break;
           }
+          const page = yield* this.#readPage(run, p++, this.#read);
+          this.#next = next;
+          const keep = this.#keepFrom(next);
+          const { columns, rows } = page;
+          const changed = this.#pageChanges(columns, rows);
+          for (let r = 0; r < rows; r++) {
+            const rowIndex = this.#read;
+            this.#take(columns, changed, rows, r, keep);
+            if (rowIndex < this.#maxHeadLimit) {
+              for (const s of this.#calls) {
+                if (s.head === null || rowIndex >= s.headLimit || s.call.arg === null) continue;
+                const vector =
+                  columns[s.call.arg] ?? (s.nullValue ??= nullConstant(s.call.type, 1));
+                if (s.head.append([vector], null, r, 1) === 0) {
+                  if (outRows > 0) {
+                    yield* flush();
+                    if (s.head.append([vector], null, r, 1) === 1) continue;
+                  }
+                  const need = s.head.appendNeed([vector], r);
+                  if (need > 0 && this.host.charge.grant.reclaimRoom !== undefined)
+                    yield this.host.charge.grant
+                      .reclaimRoom(need, this.host.io.context.signal)
+                      .then(() => undefined);
+                  if (s.head.append([vector], null, r, 1) !== 1)
+                    throw new RangeError("A window head value does not fit the grant");
+                }
+              }
+            }
+            if ((r & 511) === 511 && this.host.slice.due()) yield;
+          }
+          if (this.host.slice.due()) yield;
         }
-        const usedDefault = usesDefault(next);
-        next = j;
-        if (
-          outRows === BATCH_ROWS ||
-          usedDefault ||
-          (this.#decimalResults?.byteLength ?? 0) >= 128 * 1024
-        )
-          yield* flush();
-        if (this.host.slice.due()) yield;
+        if (next >= this.#read) break;
+        // Once the run is read every row is ready: anything else is a stall, not a wait.
+        if (this.#ended && !this.#ready(next)) throw new RangeError(this.#stall(next));
+        // Output every ready row, in order.
+        while (next < this.#read && this.#ready(next)) {
+          if (usesDefault(next)) yield* flush();
+          if (this.host.stopped?.()) return;
+          const page = this.#pageOf(next);
+          if (page === null) throw new RangeError("A window row's page is gone");
+          // A run of ready rows of one page goes into the output chunk at once.
+          const pageEnd = page.start + page.rows;
+          let end = next + 1;
+          while (
+            !singleRow &&
+            !usesDefault(next) &&
+            !usesDefault(end) &&
+            end < this.#read &&
+            end < pageEnd &&
+            end - next < BATCH_ROWS - outRows &&
+            this.#ready(end)
+          )
+            end++;
+          const taken = this.#out.append(page.columns, null, next - page.start, end - next);
+          if (taken === 0) {
+            // The output chunk is full of bytes: flush it; an empty one makes room for one row.
+            if (outRows > 0) yield* flush();
+            else {
+              resetEmpty();
+              releaseStepPin();
+              if (borrowedRow !== next) {
+                knownDefaults = null;
+                borrowedDecimalBytes = 0;
+              }
+              const need = Math.max(
+                this.#out.appendNeed(page.columns, next - page.start) +
+                  this.#valueRowNeed(next, ranges, knownDefaults) +
+                  borrowedDecimalBytes,
+                64 << 10,
+              );
+              const totalNeed = this.host.pool.used + need;
+              if (borrowedRow === next && totalNeed <= borrowedNeed)
+                throw new RangeError("A window output row did not fit");
+              singleRow = true;
+              borrowedRow = next;
+              borrowedNeed = totalNeed;
+              yield this.host.io.need(need);
+              unpinStep = this.host.pool.pinStep();
+            }
+            continue;
+          }
+          let j = next;
+          const past = next + taken;
+          let gatherNeed = -1;
+          let refusedCall = -1;
+          let refusedDecimal = false;
+          for (; j < past; j++) {
+            try {
+              for (let f = 0; f < this.#calls.length; f++) {
+                const s = this.#calls[f];
+                if (s === undefined) continue;
+                const frame = decimalFrames[f];
+                if (frame != null) {
+                  const bounds = this.#bounds(s, j);
+                  if (bounds === null) throw new RangeError("A numeric frame is not ready");
+                  const value = yield* frame.evaluate(
+                    ranges,
+                    this.#members(s, j, bounds[0], bounds[1], ranges),
+                  );
+                  const bytes = 48 + (value === null ? 0 : 64 + bigintBytes(value.coefficient));
+                  if (!this.host.pool.allocate(bytes)) {
+                    gatherNeed = bytes;
+                    refusedCall = -1;
+                    refusedDecimal = true;
+                    break;
+                  }
+                  const owner = (this.#decimalResults ??= new WindowOwner<
+                    Array<Array<DecimalResult | null> | undefined>
+                  >([], this.host.pool, 0));
+                  const results = owner.value;
+                  if (results === null)
+                    throw new RangeError("Numeric window results were released");
+                  owner.addCharge(bytes);
+                  (results[f] ??= [])[outRows] = value;
+                  continue;
+                }
+                if (VALUE.has(s.call.fn)) {
+                  const need = this.#value(s, f, j, ranges);
+                  if (need >= 0) {
+                    gatherNeed = need;
+                    refusedCall = f;
+                    break;
+                  }
+                  continue;
+                }
+                const computation = this.#compute(
+                  s,
+                  f,
+                  j,
+                  outRows,
+                  values[f] ?? new Float64Array(0),
+                  valid[f] ?? new Uint8Array(0),
+                  bigs,
+                  ranges,
+                );
+                if (computation !== undefined) yield* computation;
+              }
+            } catch (error) {
+              if (!(error instanceof NumericOutOfRangeError)) throw error;
+              yield* flush();
+              if (this.host.stopped?.()) return;
+              throw error;
+            }
+            if (gatherNeed >= 0) break;
+            outRows++;
+            if (this.host.slice.due()) yield;
+            // Retire a chunk before its variable-width coefficients come to dominate the pool.
+            if ((this.#decimalResults?.byteLength ?? 0) >= 128 * 1024) {
+              j++;
+              break;
+            }
+          }
+          if (gatherNeed >= 0) {
+            if (outRows > 0) {
+              next = j;
+              yield* flush();
+            } else {
+              // Row `j` could not fit its value gather into an empty batch.
+              // If `#out` pre-staged multiple rows, retrying row `j` alone frees their bytes;
+              // otherwise borrow one combined step for `#out` and every value gather of row `j`.
+              const hadMultiple = taken > 1;
+              const hadLoan = this.host.pool.loaned;
+              const outUsed = taken === 1 ? this.#out.retainedBytes : 0;
+              const rowDecimalBytes =
+                (this.#decimalResults?.byteLength ?? 0) + (refusedDecimal ? gatherNeed : 0);
+              let defaults: Map<number, number> | null = borrowedRow === j ? knownDefaults : null;
+              for (let f = 0; f < this.#calls.length; f++) {
+                const s = this.#calls[f];
+                if (s?.call.defaultValue === undefined) continue;
+                const gather = this.#gathers[f];
+                const used =
+                  f === refusedCall
+                    ? gatherNeed
+                    : (gather?.rows ?? 0) > 0
+                      ? (gather?.retainedBytes ?? 0)
+                      : 0;
+                if (used > 0) {
+                  defaults ??= new Map();
+                  defaults.set(f, Math.max(defaults.get(f) ?? 0, used));
+                }
+              }
+              resetEmpty();
+              releaseStepPin();
+              if (hadMultiple && !hadLoan) {
+                singleRow = true;
+              } else {
+                knownDefaults = defaults;
+                borrowedDecimalBytes =
+                  borrowedRow === j
+                    ? Math.max(borrowedDecimalBytes, rowDecimalBytes)
+                    : rowDecimalBytes;
+                const outNeed = Math.max(
+                  outUsed,
+                  this.#out.appendNeed(page.columns, j - page.start),
+                );
+                const need = Math.max(
+                  outNeed + this.#valueRowNeed(j, ranges, knownDefaults) + borrowedDecimalBytes,
+                  64 << 10,
+                );
+                const totalNeed = this.host.pool.used + need;
+                if (borrowedRow === j && totalNeed <= borrowedNeed)
+                  throw new RangeError(
+                    refusedDecimal
+                      ? "A numeric frame result does not fit"
+                      : "A window value row did not fit",
+                  );
+                singleRow = true;
+                borrowedRow = j;
+                borrowedNeed = totalNeed;
+                yield this.host.io.need(need);
+                unpinStep = this.host.pool.pinStep();
+              }
+            }
+            continue;
+          }
+          singleRow = false;
+          borrowedRow = -1;
+          borrowedNeed = 0;
+          borrowedDecimalBytes = 0;
+          knownDefaults = null;
+          const usedDefault = usesDefault(next);
+          next = j;
+          if (
+            outRows === BATCH_ROWS ||
+            usedDefault ||
+            this.host.pool.owes ||
+            (this.#decimalResults?.byteLength ?? 0) >= 128 * 1024
+          )
+            yield* flush();
+          if (this.host.slice.due()) yield;
+        }
+        // Release what no future row needs.
+        this.#release(Math.min(next, this.#keepFrom(next)));
       }
-      // Release what no future row needs.
-      this.#release(Math.min(next, this.#keepFrom(next)));
+      yield* flush();
+      if (this.#n >= 0 && next !== this.#n) throw new RangeError("A window stream lost rows");
+    } finally {
+      releaseStepPin();
     }
-    yield* flush();
-    if (this.#n >= 0 && next !== this.#n) throw new RangeError("A window stream lost rows");
   }
 
   /** Which call could not be computed at row i after the run was read (a defect). */
@@ -1378,10 +1552,6 @@ export class PartitionStream {
             : larger + Math.floor((i - boundary) / Math.max(size, 1)) + 1;
         return;
       }
-    }
-    if (VALUE.has(fn)) {
-      this.#value(s, f, i, ranges);
-      return;
     }
     const bounds = this.#bounds(s, i);
     if (bounds === null) throw new RangeError("A window row was computed before it was ready");
@@ -1607,34 +1777,44 @@ export class PartitionStream {
     return -1;
   }
 
-  /** A value function's result row for row i, appended to its gather store. */
-  #value(s: CallState, f: number, i: number, ranges: number[]): void {
+  /**
+   * A value function's result row for row i, appended to its gather store.
+   * Returns -1 on success, or the byte need (>= 0) when the gather refused growth.
+   */
+  #value(s: CallState, f: number, i: number, ranges: number[]): number {
     const gather = this.#gathers[f];
-    if (gather === null || gather === undefined) return;
+    if (gather === null || gather === undefined) return -1;
     const fn = s.call.fn;
     const arg = s.call.arg ?? 0;
     const type = s.call.type;
-    const fromRow = (row: number) => {
+    const appendVector = (vector: Vector, row: number): number => {
+      const src = [vector];
+      if (gather.append(src, null, row, 1) === 1) return -1;
+      return gather.appendNeed(src, row);
+    };
+    const appendFromStore = (source: ColumnStore, row: number): number => {
+      if (gather.appendFrom(source, [0], [row], 0, 1) === 1) return -1;
+      return gather.appendFromNeed(source, [0], row);
+    };
+    const fromRow = (row: number): number => {
       // The partition's first rows are in `head`, later rows in the pages, the last in `last`.
       const page = this.#pageOf(row);
       if (page !== null)
-        gather.append(
-          [page.columns[arg] ?? (s.nullValue ??= nullConstant(type, 1))],
-          null,
+        return appendVector(
+          page.columns[arg] ?? (s.nullValue ??= nullConstant(type, 1)),
           row - page.start,
-          1,
         );
-      else if (s.head !== null && row < s.head.rows) gather.appendFrom(s.head, [0], [row], 0, 1);
-      else if (s.last !== null && row === this.#n - 1 && s.last.rows === 1)
-        gather.appendFrom(s.last, [0], [0], 0, 1);
-      else throw new RangeError("A window value row is gone");
+      if (s.head !== null && row < s.head.rows) return appendFromStore(s.head, row);
+      if (s.last !== null && row === this.#n - 1 && s.last.rows === 1)
+        return appendFromStore(s.last, 0);
+      throw new RangeError("A window value row is gone");
     };
-    const nul = () => gather.append([(s.nullValue ??= nullConstant(type, 1))], null, 0, 1);
+    const nul = (): number => appendVector((s.nullValue ??= nullConstant(type, 1)), 0);
     if (fn === "lag" || fn === "lead") {
       const k = typeof s.call.amount === "number" ? s.call.amount : 1;
       const target = fn === "lag" ? i - k : i + k;
-      if (target >= 0 && target < this.#total()) fromRow(target);
-      else if (s.call.defaultValue !== undefined) {
+      if (target >= 0 && target < this.#total()) return fromRow(target);
+      if (s.call.defaultValue !== undefined) {
         const page = this.#pageOf(i);
         if (page === null) throw new RangeError("A default's current row is gone");
         const row = i - page.start;
@@ -1651,45 +1831,98 @@ export class PartitionStream {
           columns: page.columns,
           selection: { rows: selection, count: 1 },
         });
-        if (gather.append([vector], null, row, 1) !== 1)
-          throw new RangeError("A window default did not fit");
-      } else if (s.call.fallback !== undefined && s.call.fallback !== null)
-        gather.append([s.call.fallback], null, 0, 1);
-      else nul();
-      return;
+        return appendVector(vector, row);
+      }
+      if (s.call.fallback !== undefined && s.call.fallback !== null)
+        return appendVector(s.call.fallback, 0);
+      return nul();
     }
     const bounds = this.#bounds(s, i);
     if (bounds === null) throw new RangeError("A window row was computed before it was ready");
     const k = this.#members(s, i, bounds[0], bounds[1], ranges);
-    if (k === 0) {
-      nul();
-      return;
-    }
-    if (fn === "first_value") {
-      fromRow(ranges[0] ?? 0);
-      return;
-    }
-    if (fn === "last_value") {
-      fromRow(ranges[2 * k - 1] ?? 0);
-      return;
-    }
+    if (k === 0) return nul();
+    if (fn === "first_value") return fromRow(ranges[0] ?? 0);
+    if (fn === "last_value") return fromRow(ranges[2 * k - 1] ?? 0);
     const nth = typeof s.call.amount === "number" ? s.call.amount : null;
-    if (nth === null) {
-      nul();
-      return;
-    }
+    if (nth === null) return nul();
     if (nth <= 0) throw new WindowError("argument of nth_value must be greater than zero", "22016");
     let left = nth - 1;
     for (let r = 0; r < k; r++) {
       const a = ranges[2 * r] ?? 0;
       const b = ranges[2 * r + 1] ?? -1;
-      if (left <= b - a) {
-        fromRow(a + left);
-        return;
-      }
+      if (left <= b - a) return fromRow(a + left);
       left -= b - a + 1;
     }
-    nul();
+    return nul();
+  }
+
+  /** Upper bound on gather bytes needed for all value functions on row i (empty-batch retry). */
+  #valueRowNeed(
+    i: number,
+    ranges: number[],
+    knownDefaults: ReadonlyMap<number, number> | null = null,
+  ): number {
+    let total = 0;
+    for (let f = 0; f < this.#calls.length; f++) {
+      const s = this.#calls[f];
+      const gather = this.#gathers[f];
+      if (s === undefined || gather === null || gather === undefined) continue;
+      const fn = s.call.fn;
+      const arg = s.call.arg ?? 0;
+      const type = s.call.type;
+      const nulNeed = (): number => gather.appendNeed([(s.nullValue ??= nullConstant(type, 1))], 0);
+      const fromRowNeed = (row: number): number => {
+        const page = this.#pageOf(row);
+        if (page !== null)
+          return gather.appendNeed(
+            [page.columns[arg] ?? (s.nullValue ??= nullConstant(type, 1))],
+            row - page.start,
+          );
+        if (s.head !== null && row < s.head.rows) return gather.appendFromNeed(s.head, [0], row);
+        if (s.last !== null && row === this.#n - 1 && s.last.rows === 1)
+          return gather.appendFromNeed(s.last, [0], 0);
+        return 0;
+      };
+      let need = 0;
+      if (fn === "lag" || fn === "lead") {
+        const k = typeof s.call.amount === "number" ? s.call.amount : 1;
+        const target = fn === "lag" ? i - k : i + k;
+        if (target >= 0 && target < this.#total()) need = fromRowNeed(target);
+        else if (s.call.defaultValue !== undefined) need = knownDefaults?.get(f) ?? 0;
+        else if (s.call.fallback !== undefined && s.call.fallback !== null)
+          need = gather.appendNeed([s.call.fallback], 0);
+        else need = nulNeed();
+      } else {
+        const bounds = this.#bounds(s, i);
+        if (bounds !== null) {
+          const k = this.#members(s, i, bounds[0], bounds[1], ranges);
+          if (k === 0) need = nulNeed();
+          else if (fn === "first_value") need = fromRowNeed(ranges[0] ?? 0);
+          else if (fn === "last_value") need = fromRowNeed(ranges[2 * k - 1] ?? 0);
+          else {
+            const nth = typeof s.call.amount === "number" ? s.call.amount : null;
+            if (nth === null || nth <= 0) need = nulNeed();
+            else {
+              let left = nth - 1;
+              let found = false;
+              for (let r = 0; r < k; r++) {
+                const a = ranges[2 * r] ?? 0;
+                const b = ranges[2 * r + 1] ?? -1;
+                if (left <= b - a) {
+                  need = fromRowNeed(a + left);
+                  found = true;
+                  break;
+                }
+                left -= b - a + 1;
+              }
+              if (!found) need = nulNeed();
+            }
+          }
+        }
+      }
+      total += Math.max(need, knownDefaults?.get(f) ?? 0);
+    }
+    return total;
   }
 }
 

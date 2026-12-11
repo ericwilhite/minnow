@@ -9,6 +9,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { seedsFor } from "../../testing/seeds.js";
 import { createReach, ENCODED_COST_REACH } from "../../testing/reach.js";
 import { AggregateOperator } from "../exec/agg/aggregate.js";
+import { ColumnTarget } from "../exec/column-target.js";
 import { StorageCore } from "./storage-core.js";
 import { oracleRows } from "./differential-adapter.js";
 
@@ -20,8 +21,8 @@ const CASES = [
   "expression",
   "distinct",
   "filter",
-  "numeric",
-  "mixed",
+  "float avg",
+  "numeric minmax",
   "limited",
   "residual",
   "partial residual",
@@ -51,10 +52,10 @@ function sql(mode: Case, table: string, threshold: number): string {
       return `SELECT COUNT(DISTINCT i)::text n FROM ${table}`;
     case "filter":
       return `SELECT COUNT(*) FILTER (WHERE i < ${String(threshold)})::text n FROM ${table}`;
-    case "numeric":
-      return `SELECT SUM(n)::text s FROM ${table}`;
-    case "mixed":
-      return `SELECT COUNT(*)::text c,SUM(n)::text s FROM ${table}`;
+    case "float avg":
+      return `SELECT AVG(f)::text a FROM ${table}`;
+    case "numeric minmax":
+      return `SELECT COUNT(*)::text c,MIN(n)::text m FROM ${table}`;
     case "limited":
       return `SELECT COUNT(*)::text n FROM (SELECT id FROM ${table} LIMIT 7) q`;
     case "residual":
@@ -84,13 +85,14 @@ it.each(seedsFor("next-encoded-no-cost", [0xb4fd, 0xb4fe]))(
                 i: nullable && id % 7 === 0 ? null : value,
                 t: nullable && id % 11 === 0 ? null : `k-${String(value)}`,
                 n: `${String(id - count)}.25`,
+                f: nullable && id % 5 === 0 ? null : (value - 11) * 0.5,
               };
             }),
             threshold = 1 + ((salt >>> 0) % 22),
             source = rows
               .map(
                 (row) =>
-                  `(${String(row.id)},${row.i === null ? "NULL::int4" : String(row.i)},${row.t === null ? "NULL::text" : `'${row.t}'`},${row.n}::numeric(12,2))`,
+                  `(${String(row.id)},${row.i === null ? "NULL::int4" : String(row.i)},${row.t === null ? "NULL::text" : `'${row.t}'`},${row.n}::numeric(12,2),${row.f === null ? "NULL::float8" : `${String(row.f)}::float8`})`,
               )
               .join(","),
             query = sql(mode, "cost_input", threshold);
@@ -101,14 +103,14 @@ it.each(seedsFor("next-encoded-no-cost", [0xb4fd, 0xb4fe]))(
             capability = vi.spyOn(AggregateOperator.prototype, "pageConsumer", "get");
           try {
             await core.execute(
-              "CREATE TABLE cost_input (id INTEGER PRIMARY KEY,i INTEGER,t TEXT,n NUMERIC(12,2))",
+              "CREATE TABLE cost_input (id INTEGER PRIMARY KEY,i INTEGER,t TEXT,n NUMERIC(12,2),f DOUBLE PRECISION)",
             );
             await core.writeBatch("insertBatch", "cost_input", rows.slice(0, count));
             await core.harness.path.recycleLog();
             await core.harness.path.quiesce();
             if (withTail) await core.writeBatch("insertBatch", "cost_input", rows.slice(count));
             const expected = await pg.query(
-              `WITH cost_input(id,i,t,n) AS (VALUES ${source}) ${query}`,
+              `WITH cost_input(id,i,t,n,f) AS (VALUES ${source}) ${query}`,
             );
             Object.defineProperty(Object.prototype, "pageConsumer", {
               configurable: true,
@@ -168,3 +170,109 @@ it.each(seedsFor("next-encoded-no-cost", [0xb4fd, 0xb4fe]))(
   },
   180_000,
 );
+
+it("routes scalar SUM/AVG(numeric) through encoded dec64 page sums and falls back cleanly on specials, mixed scales, and dec128/wide values", async () => {
+  const core = await new StorageCore(4096).open();
+  const consume = vi.spyOn(AggregateOperator.prototype, "consumePages");
+  const decode = vi.spyOn(ColumnTarget.prototype, "decode");
+  try {
+    // 1. Supported FOR / constant / delta dec64 pages: zero ColumnTarget.decode calls.
+    await core.execute(
+      "CREATE TABLE dec_fast (id INTEGER PRIMARY KEY, n_for NUMERIC(12,2), n_const NUMERIC(12,2), n_delta NUMERIC(12,2))",
+    );
+    const fastRows = Array.from({ length: 300 }, (_, id) => ({
+      id,
+      n_for:
+        id % 19 === 0 ? null : `${String((id * 7) % 1000)}.${String(id % 100).padStart(2, "0")}`,
+      n_const: "42.50",
+      n_delta: `${String(1000 + id * 3)}.10`,
+    }));
+    await core.writeBatch("insertBatch", "dec_fast", fastRows);
+    await core.harness.path.recycleLog();
+    await core.harness.path.quiesce();
+    const fastValues = fastRows
+      .map(
+        (r) =>
+          `(${String(r.id)},${r.n_for === null ? "NULL::numeric(12,2)" : `${r.n_for}::numeric(12,2)`},${r.n_const}::numeric(12,2),${r.n_delta}::numeric(12,2))`,
+      )
+      .join(",");
+    const fastQuery =
+      "SELECT COUNT(*)::text c, SUM(n_for)::text sf, AVG(n_for)::text af, SUM(n_const)::text sc, AVG(n_const)::text ac, SUM(n_delta)::text sd, AVG(n_delta)::text ad FROM dec_fast";
+    consume.mockClear();
+    decode.mockClear();
+    const fastActual = await core.execute(fastQuery);
+    expect(consume).toHaveBeenCalled();
+    expect(decode).not.toHaveBeenCalled();
+    const fastExpected = await pg.query(
+      `WITH dec_fast(id,n_for,n_const,n_delta) AS (VALUES ${fastValues}) ${fastQuery}`,
+    );
+    if (!("batches" in fastActual)) throw new Error("Expected SELECT rows");
+    expect(oracleRows(fastActual)).toEqual(fastExpected.rows);
+
+    // 1b. Same table with an unrecycled log tail appended on top of the encoded segment.
+    const tailRows = Array.from({ length: 40 }, (_, k) => {
+      const id = 300 + k;
+      return {
+        id,
+        n_for: k % 5 === 0 ? null : `${String(id * 3)}.${String(k % 100).padStart(2, "0")}`,
+        n_const: "42.50",
+        n_delta: `${String(1000 + id * 3)}.10`,
+      };
+    });
+    await core.writeBatch("insertBatch", "dec_fast", tailRows);
+    const allFastValues = [...fastRows, ...tailRows]
+      .map(
+        (r) =>
+          `(${String(r.id)},${r.n_for === null ? "NULL::numeric(12,2)" : `${r.n_for}::numeric(12,2)`},${r.n_const}::numeric(12,2),${r.n_delta}::numeric(12,2))`,
+      )
+      .join(",");
+    consume.mockClear();
+    const tailActual = await core.execute(fastQuery);
+    expect(consume).toHaveBeenCalled();
+    const tailExpected = await pg.query(
+      `WITH dec_fast(id,n_for,n_const,n_delta) AS (VALUES ${allFastValues}) ${fastQuery}`,
+    );
+    if (!("batches" in tailActual)) throw new Error("Expected SELECT rows");
+    expect(oracleRows(tailActual)).toEqual(tailExpected.rows);
+
+    // 2. Fallback cases: specials (NaN / Inf / -Inf), mixed scales, and dec128/wide values.
+    await core.execute(
+      "CREATE TABLE dec_fallback (id INTEGER PRIMARY KEY, n_special NUMERIC, n_mixed NUMERIC, n_wide NUMERIC(30,2))",
+    );
+    const fallbackRows = [
+      { id: 1, n_special: "10.25", n_mixed: "1.2", n_wide: "12345678901234567890123.45" },
+      { id: 2, n_special: "NaN", n_mixed: "3.456", n_wide: "98765432109876543210987.55" },
+      { id: 3, n_special: "Infinity", n_mixed: "7", n_wide: "-11111111111111111111111.00" },
+      { id: 4, n_special: "-Infinity", n_mixed: "0.0005", n_wide: "50000000000000000000000.25" },
+      { id: 5, n_special: null, n_mixed: null, n_wide: null },
+    ];
+    await core.writeBatch("insertBatch", "dec_fallback", fallbackRows);
+    await core.harness.path.recycleLog();
+    await core.harness.path.quiesce();
+    const fallbackValues = fallbackRows
+      .map(
+        (r) =>
+          `(${String(r.id)},${r.n_special === null ? "NULL::numeric" : `'${r.n_special}'::numeric`},${r.n_mixed === null ? "NULL::numeric" : `${r.n_mixed}::numeric`},${r.n_wide === null ? "NULL::numeric(30,2)" : `${r.n_wide}::numeric(30,2)`})`,
+      )
+      .join(",");
+    for (const q of [
+      "SELECT SUM(n_special)::text s, AVG(n_special)::text a FROM dec_fallback",
+      "SELECT SUM(n_special)::text s, AVG(n_special)::text a FROM dec_fallback WHERE id IN (1, 3)",
+      "SELECT SUM(n_mixed)::text s, AVG(n_mixed)::text a FROM dec_fallback",
+      "SELECT SUM(n_wide)::text s, AVG(n_wide)::text a FROM dec_fallback",
+    ]) {
+      const actual = await core.execute(q);
+      const expected = await pg.query(
+        `WITH dec_fallback(id,n_special,n_mixed,n_wide) AS (VALUES ${fallbackValues}) ${q}`,
+      );
+      if (!("batches" in actual)) throw new Error("Expected SELECT rows");
+      expect(oracleRows(actual), q).toEqual(expected.rows);
+    }
+  } finally {
+    consume.mockRestore();
+    decode.mockRestore();
+    await core.close();
+  }
+  expect(core.harness.governor.usedBytes).toBe(0);
+  expect(core.spill.bytesInUse).toBe(0);
+}, 120_000);
