@@ -9,7 +9,7 @@ import {
 } from "../storage/contract.js";
 import type { Grant } from "../memory/governor.js";
 import { Governor, holderChain } from "../memory/governor.js";
-import type { CacheMemory, ExtentSpace } from "../storage/extents.js";
+import { SpaceFailedError, type CacheMemory, type ExtentSpace } from "../storage/extents.js";
 import { openExtentSpace } from "../storage/space.js";
 import { listedRootExtents, reachableExtents } from "../format/reachable.js";
 import { openWritePath } from "../write/engine.js";
@@ -22,6 +22,7 @@ import { SCRATCH_CONTROL_BYTES } from "../spill/scratch-ranges.js";
 import type { SpillService } from "../spill/contract.js";
 import { composeEngine } from "./compose.js";
 import type { OwnerEngine } from "./engine.js";
+import { isFatalWriteFailure } from "./errors.js";
 import { OwnerServer, type ServerPort } from "./server.js";
 import { PROTOCOL_VERSION } from "./protocol.js";
 import {
@@ -61,8 +62,56 @@ interface Resources {
   readonly engine: OwnerEngine;
   readonly governor: Governor;
   readonly spill: SpillService;
+  healthError(): Error | null;
+  onFailure(listener: (error: Error) => void): () => void;
   closeStorage(): Promise<void>;
   close(): Promise<void>;
+}
+
+const MUTATING_SESSION_METHODS = new Set<PropertyKey>([
+  "publish",
+  "writeData",
+  "releaseData",
+  "appendLog",
+  "writeLogHeader",
+  "flushLog",
+  "truncateLog",
+  "resetLog",
+]);
+
+/**
+ * Observes mutating `StoreSession` rejections without altering `this` binding, `rootWriterToken`,
+ * `keepsWrites`, or any synchronous/async semantics. On a rejection, invokes `onRejection` so the
+ * owner can inspect `WritePath.failure` / `ExtentSpace.failed` on the next turn with zero idle timers.
+ */
+function watchSession(session: StoreSession, onRejection: () => void): StoreSession {
+  const bound = new Map<PropertyKey, unknown>();
+  return new Proxy(session, {
+    get(target, prop) {
+      if (bound.has(prop)) return bound.get(prop);
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value !== "function") return value;
+      const fn = value as (...args: unknown[]) => unknown;
+      const wrapped = MUTATING_SESSION_METHODS.has(prop)
+        ? (...args: unknown[]) => {
+            try {
+              const result = fn.apply(target, args);
+              if (result instanceof Promise) {
+                result.then(undefined, () => {
+                  onRejection();
+                });
+              }
+              return result;
+            } catch (error) {
+              onRejection();
+              throw error;
+            }
+          }
+        : fn.bind(target);
+      bound.set(prop, wrapped);
+      return wrapped;
+    },
+  });
 }
 async function cleanup(steps: ReadonlyArray<() => unknown>): Promise<void> {
   const errors: unknown[] = [];
@@ -90,9 +139,40 @@ async function openResources(
     path: WritePath | null = null,
     spill: SpillService | null = null,
     engine: OwnerEngine | null = null,
-    storageClosing: Promise<void> | null = null;
+    storageClosing: Promise<void> | null = null,
+    healthTimer: ReturnType<typeof setTimeout> | null = null,
+    notified = false;
+  const failureListeners = new Set<(error: Error) => void>();
+  const healthError = (): Error | null =>
+    path?.failure ?? (space?.failed ? new SpaceFailedError(space.failed) : null);
+  const clearHealthTimer = () => {
+    if (healthTimer !== null) {
+      clearTimeout(healthTimer);
+      healthTimer = null;
+    }
+  };
+  const notifyIfFailed = () => {
+    if (notified || storageClosing !== null || failureListeners.size === 0) return;
+    const failure = healthError();
+    if (failure === null) return;
+    notified = true;
+    for (const listener of [...failureListeners]) listener(failure);
+  };
+  const scheduleHealthCheck = () => {
+    if (notified || storageClosing !== null || healthTimer !== null) return;
+    // Defer to the next macrotask so foreground request handlers finish posting their typed error
+    // reply and reporting fatal failure first; background flush/merge/recycle failures surface here.
+    healthTimer = setTimeout(() => {
+      healthTimer = null;
+      notifyIfFailed();
+    }, 0);
+  };
   const closeStorage = () =>
     (storageClosing ??= cleanup([
+      () => {
+        clearHealthTimer();
+        failureListeners.clear();
+      },
       () => (spill instanceof ScratchSpillService ? spill.close() : spill?.sweep()),
       () => {
         unregisterScratch?.();
@@ -108,7 +188,7 @@ async function openResources(
   try {
     options.signal?.throwIfAborted();
     checkLease(lease);
-    session = await backend.open(lease);
+    session = watchSession(await backend.open(lease), scheduleHealthCheck);
     startup = await governor.admit({
       label: "owner startup",
       minimumBytes: 0,
@@ -196,6 +276,18 @@ async function openResources(
       engine: opened,
       governor,
       spill,
+      healthError,
+      onFailure(listener) {
+        failureListeners.add(listener);
+        const existing = healthError();
+        if (existing !== null && !notified) {
+          notified = true;
+          listener(existing);
+        }
+        return () => {
+          failureListeners.delete(listener);
+        };
+      },
       closeStorage,
       close: () => (closing ??= cleanup([() => opened.close(), closeStorage])),
     };
@@ -230,6 +322,13 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
     throw error;
   }
   const server = new OwnerServer(resources.engine, {
+    onFatal: (error) => {
+      console.error("Native owner fatal storage/write-path failure; closing", error);
+      void close().catch((closeError: unknown) => {
+        console.error("Native owner close after fatal storage failure failed", closeError);
+      });
+    },
+    healthError: () => resources.healthError(),
     ownerId: crypto.randomUUID(),
     epoch: lease.epoch,
     build: "native-internal",
@@ -237,9 +336,11 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
       ? {}
       : { transactionIdleTimeoutMs: options.transactionIdleTimeoutMs }),
   });
+  let unwatchFailure: (() => void) | null = null;
   let closing: Promise<void> | null = null;
   const close = () =>
     (closing ??= (async () => {
+      unwatchFailure?.();
       ownedSignal(lease.signal).removeEventListener("abort", lost);
       const drain = server.quiesce("closing");
       try {
@@ -255,6 +356,11 @@ export async function openNativeOwner(input: NativeBootOptions): Promise<NativeO
     });
   };
   ownedSignal(lease.signal).addEventListener("abort", lost, { once: true });
+  const isClosing = () => closing !== null;
+  unwatchFailure = resources.onFailure((error) => {
+    server.reportFatal(error, "write-path: background storage failure; stepping down");
+  });
+  if (isClosing()) unwatchFailure();
   if (lease.signal.aborted) {
     await close();
     checkLease(lease);
@@ -320,17 +426,20 @@ export async function startNativeOwnerHost(
     },
     closeSession: (fence) => fence.resources?.closeStorage() ?? Promise.resolve(),
     async closeFence(fence) {
+      const wasFatal = fence.resources?.healthError() !== null;
       let failure: { error: unknown } | null = null;
       try {
         await fence.resources?.close();
       } catch (error) {
-        failure = { error };
+        if (!wasFatal || !isFatalWriteFailure(error)) failure = { error };
       }
       const report = await fence.lease.release();
       if (failure !== null) throw failure.error;
       return report;
     },
     epochOf: (fence) => fence.lease.epoch,
+    healthError: (fence) => fence.resources?.healthError() ?? null,
+    onFatalFailure: (fence, listener) => fence.resources?.onFailure(listener) ?? (() => undefined),
   };
   return startOwnerHost(
     { ...init, settings: { ...supplied, ...settings, protocol: PROTOCOL_VERSION } },

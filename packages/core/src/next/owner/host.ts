@@ -56,7 +56,7 @@ import {
   type SkewSignal,
 } from "./election.js";
 import type { OwnerEngine } from "./engine.js";
-import { OwnerUnreachableError, toWireError } from "./errors.js";
+import { OwnerUnreachableError, isFatalWriteFailure, toWireError } from "./errors.js";
 import { PROTOCOL_VERSION, type StepDown } from "./protocol.js";
 import { OwnerServer } from "./server.js";
 import { watchLock, webLocks, type WebLockManager } from "./web-locks.js";
@@ -120,6 +120,16 @@ export interface OwnerEngineFactory<F> {
    * `OwnerLease.epoch`). Announced to clients, which act only on a newer one. Absent: 1.
    */
   epochOf?(fence: F): number;
+  /**
+   * Optional sticky fatal storage/write-path failure check for this opened fence (background
+   * flush, merge, recycle, or extent-space failure). Returns the fatal error or null if healthy.
+   */
+  healthError?(fence: F): Error | null;
+  /**
+   * Optional asynchronous notification fired when a background storage/write-path failure wedges
+   * this opened fence while no request is reporting it directly. Returns an unsubscribe callback.
+   */
+  onFatalFailure?(fence: F, listener: (error: Error) => void): () => void;
 }
 
 export interface OwnerHost {
@@ -289,9 +299,11 @@ async function startHost<F>(
   const epoch = factory.epochOf?.(fence) ?? 1;
   const idle = init.settings.transactionIdleTimeoutMs;
   const server = new OwnerServer(engine, {
-    onFatal: () => {
-      void stop("closing", true);
+    onFatal: (error) => {
+      console.error("Owner fatal storage/write-path failure; stepping down", error);
+      void stop("closing", true, true);
     },
+    healthError: () => factory.healthError?.(fence) ?? null,
     ownerId,
     epoch,
     build: init.build,
@@ -406,7 +418,7 @@ async function startHost<F>(
   const isReleasing = () => fenceClosing !== null;
   /** Removes the locks' loss listeners when the owner lets them go (#84 round 5 review, P2). */
   const lossWatches: Array<() => void> = [];
-  const stop = (reason: StepDown["reason"], graceful: boolean): Promise<void> => {
+  const stop = (reason: StepDown["reason"], graceful: boolean, fatal = false): Promise<void> => {
     if (stopped !== null) {
       if (!graceful)
         void closeFence().catch((error: unknown) => {
@@ -428,7 +440,12 @@ async function startHost<F>(
             // continuation must not start another storage flush on that released lease.
             quiescence.drained.then(async () => {
               if (isReleasing()) return;
-              await engine.close();
+              try {
+                await engine.close();
+              } catch (error) {
+                if (!fatal || !isFatalWriteFailure(error)) throw error;
+                console.error("Owner fatal close reported write-path failure", error);
+              }
               if (!isReleasing()) await factory.closeSession?.(fence);
             }),
             new Promise<never>((_, reject) => {
@@ -467,6 +484,11 @@ async function startHost<F>(
         failure = error;
       }
       if (failure !== undefined) console.error("Owner release failed; reload this page", failure);
+      if (fatal) {
+        // Let queued error and maintenance diagnostic frames on client MessagePorts deliver before
+        // stepDown / lock release / minnow:stopped trigger immediate host replacement.
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
       try {
         quiescence?.finish(failure);
       } catch (error) {
@@ -516,6 +538,10 @@ async function startHost<F>(
     followAbort(lock.lost, () => void stop("lockLost", false)),
     followAbort(heldHostLock.lost, () => void stop("lockLost", false)),
   );
+  const unwatchHealth = factory.onFatalFailure?.(fence, (error) => {
+    server.reportFatal(error, "write-path: background storage failure; stepping down");
+  });
+  if (unwatchHealth !== undefined) lossWatches.push(unwatchHealth);
 
   // Announce this owner, now registered: a client connected to a previous owner (idle, its port
   // dead without a word) learns of the change at once and reconnects (connector.ts "Losing the
