@@ -902,50 +902,112 @@ export class QueryRuntime {
     return this.#laneBytes(rel, slot, this.operatorStep(rel), this.#parameterSlotBytes);
   }
 
+  #jsonDocumentSizing: {
+    readonly slots: ReadonlyMap<number, number>;
+    readonly paramSlots: ReadonlySet<number>;
+    readonly literalBytes: number;
+    readonly baseWidth: number;
+    readonly progressColumns: number;
+    readonly onWidth: (width: number) => void;
+  } | null = null;
+  jsonDocumentSizing(
+    slots: ReadonlyMap<number, number>,
+    paramSlots: ReadonlySet<number>,
+    literalBytes: number,
+    baseWidth: number,
+    progressColumns: number,
+    onWidth: (width: number) => void,
+  ): void {
+    this.#jsonDocumentSizing = {
+      slots,
+      paramSlots,
+      literalBytes,
+      baseWidth,
+      progressColumns,
+      onWidth,
+    };
+  }
+  #jsonParameterWidth(
+    slotBytes: readonly number[] | undefined,
+    largestSlot: number,
+  ): { readonly extraWidth: number; readonly width: number; readonly minProgress: number } {
+    const sizing = this.#jsonDocumentSizing;
+    if (sizing === null || sizing.paramSlots.size === 0)
+      return { extraWidth: 0, width: 0, minProgress: 0 };
+    let paramBytes = 0;
+    if (slotBytes && slotBytes.length > 0) {
+      // Max across document slots suffices for the initial workspace bound; multi-parameter
+      // constructors that expand beyond one document grow by cutting into a larger phase.
+      for (const slot of sizing.paramSlots) paramBytes = Math.max(paramBytes, slotBytes[slot] ?? 0);
+    } else paramBytes = largestSlot;
+    const width = Math.max(sizing.baseWidth, paramBytes + 1);
+    const minProgress = 4 * Math.max(sizing.literalBytes, paramBytes) * sizing.progressColumns;
+    return { extraWidth: Math.max(0, width - sizing.baseWidth), width, minProgress };
+  }
   minimumBytes(
     entries: ReadonlyArray<{ rel: OperatorIdentity; minimum: number; loanSlots?: number }>,
     inputs = 0,
     largestInput = 0,
     slots: readonly number[] = [],
   ): number {
+    const jsonSizing = this.#jsonDocumentSizing;
+    const jsonParams =
+      slots.length > 0 || largestInput > 0
+        ? this.#jsonParameterWidth(slots, largestInput)
+        : { extraWidth: 0, width: 0, minProgress: 0 };
+    const extraFor = (id: number) =>
+      jsonParams.extraWidth > 0 && jsonSizing !== null
+        ? (jsonSizing.slots.get(id) ?? 0) * jsonParams.extraWidth
+        : 0;
     if (this.#atomicResult === null)
-      return inputs + entries.reduce((sum, entry) => sum + entry.minimum, 0);
-    let protectedBytes = 0;
-    for (const entry of entries) {
-      const canBorrow =
-        (entry.loanSlots ?? 0) > 0 ||
-        this.#stepOwners.has(entry.rel.id) ||
-        ["sort", "aggregate", "join", "window", "setOp", "modify"].includes(entry.rel.op);
-      if (!canBorrow) continue;
-      const progress = this.#operatorStepBytes(entry.rel, inputs, largestInput, slots);
-      const lanes = Array.from({ length: entry.loanSlots ?? 0 }, (_, slot) =>
-        this.#laneBytes(entry.rel, slot, progress, slots, largestInput, entry.minimum),
+      return (
+        inputs + entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0)
       );
-      const recipe = this.#aggregateLanes.get(entry.rel.id);
-      const shared = recipe ? aggregateSharedBytes(recipe.layout, recipe.kind, slots, lanes) : null;
-      protectedBytes +=
-        this.#laneBytes(entry.rel, undefined, progress, slots, largestInput, entry.minimum) +
-        (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0));
+    const priorProgress = this.#progressBytes;
+    if (jsonParams.minProgress > this.#progressBytes) this.#progressBytes = jsonParams.minProgress;
+    try {
+      let protectedBytes = 0;
+      for (const entry of entries) {
+        const minimum = entry.minimum + extraFor(entry.rel.id);
+        const canBorrow =
+          (entry.loanSlots ?? 0) > 0 ||
+          this.#stepOwners.has(entry.rel.id) ||
+          ["sort", "aggregate", "join", "window", "setOp", "modify"].includes(entry.rel.op);
+        if (!canBorrow) continue;
+        const progress = this.#operatorStepBytes(entry.rel, inputs, largestInput, slots);
+        const lanes = Array.from({ length: entry.loanSlots ?? 0 }, (_, slot) =>
+          this.#laneBytes(entry.rel, slot, progress, slots, largestInput, minimum),
+        );
+        const recipe = this.#aggregateLanes.get(entry.rel.id);
+        const shared = recipe
+          ? aggregateSharedBytes(recipe.layout, recipe.kind, slots, lanes)
+          : null;
+        protectedBytes +=
+          this.#laneBytes(entry.rel, undefined, progress, slots, largestInput, minimum) +
+          (shared ?? lanes.reduce((sum, bytes) => sum + bytes, 0));
+      }
+      let result = 0;
+      if (this.plan.root.op === "modify" && this.#spools()) {
+        // The spooled row's step sits beside the window, not inside it: count both lanes as the
+        // reservation admits them.
+        const lanes = this.#resultLanes(inputs, largestInput, slots);
+        result = lanes.window + lanes.progress;
+      } else if (entries.length > 0 || this.plan.root.op === "modify")
+        result = Math.max(
+          this.#resultWindow(),
+          this.#resultStep(inputs, largestInput, slots) +
+            (this.#resultOwnedMinimum ? resultFrameMetadataBytes(this.plan.columns.length) : 0),
+        );
+      return (
+        inputs +
+        entries.reduce((sum, entry) => sum + entry.minimum + extraFor(entry.rel.id), 0) +
+        protectedBytes +
+        this.#readBytes +
+        result
+      );
+    } finally {
+      this.#progressBytes = priorProgress;
     }
-    let result = 0;
-    if (this.plan.root.op === "modify" && this.#spools()) {
-      // The spooled row's step sits beside the window, not inside it: count both lanes as the
-      // reservation admits them.
-      const lanes = this.#resultLanes(inputs, largestInput, slots);
-      result = lanes.window + lanes.progress;
-    } else if (entries.length > 0 || this.plan.root.op === "modify")
-      result = Math.max(
-        this.#resultWindow(),
-        this.#resultStep(inputs, largestInput, slots) +
-          (this.#resultOwnedMinimum ? resultFrameMetadataBytes(this.plan.columns.length) : 0),
-      );
-    return (
-      inputs +
-      entries.reduce((sum, entry) => sum + entry.minimum, 0) +
-      protectedBytes +
-      this.#readBytes +
-      result
-    );
   }
 
   /** Reserve all operator and nested loan slots in the same atomic minimum. */
@@ -1020,6 +1082,13 @@ export class QueryRuntime {
     idleCredit?: Grant,
   ): MaybePromise<void> {
     this.#parameterSlotBytes = binding.slotBytes;
+    const jsonSizing = this.#jsonDocumentSizing;
+    const jsonParams = this.#jsonParameterWidth(binding.slotBytes, binding.largestSlot);
+    if (jsonSizing !== null && jsonSizing.paramSlots.size > 0) {
+      jsonSizing.onWidth(jsonParams.width);
+      if (jsonParams.minProgress > this.#progressBytes)
+        this.#progressBytes = jsonParams.minProgress;
+    }
     const atomic = this.#atomicResult !== null;
     const progress = (rel: OperatorIdentity) =>
       atomic
@@ -1102,6 +1171,11 @@ export class QueryRuntime {
     }
     this.#sharedAggregateSteps = new Set(sharedParts.keys());
     const operators = entries.map((entry) => {
+      const entryMinimum =
+        entry.minimum +
+        (entry.loanSlot === undefined && jsonParams.extraWidth > 0 && jsonSizing !== null
+          ? (jsonSizing.slots.get(entry.rel.id) ?? 0) * jsonParams.extraWidth
+          : 0);
       // A selected-row source's minimum already funds its complete read step
       // (page/read-bounds.ts `stepCovered`): its own lane funds nothing again. The shared
       // envelope (`#operatorProgress`, `#progressBytes`) is unchanged for every other operator.
@@ -1114,13 +1188,13 @@ export class QueryRuntime {
               this.#operatorProgress.get(entry.rel.id) ?? 0,
               binding.slotBytes,
               binding.largestSlot,
-              entry.minimum,
+              entryMinimum,
             )
           : 0;
       return {
         entry,
         capacity,
-        base: add(`${key(entry)}/minimum`, entry.minimum),
+        base: add(`${key(entry)}/minimum`, entryMinimum),
         progress: add(`${key(entry)}/progress`, sharedParts.has(entry.rel.id) ? 0 : capacity),
         extra: add(`${key(entry)}/growth`, 0, true),
       };

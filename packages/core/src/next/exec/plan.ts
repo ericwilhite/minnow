@@ -74,6 +74,7 @@ import {
   exceptMinimumBytes,
   type ExceptCheckpoint,
 } from "./except.js";
+import { UnionAllOperator, unionAllMinimumBytes, type UnionAllCheckpoint } from "./set.js";
 import {
   readValue,
   boundSource,
@@ -943,6 +944,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const starRel = (runtime: QueryRuntime, rel: Rel): Rel =>
     starChoices.get(runtime)?.shape.typed.get(rel.id) ?? rel;
   const jsonWorkspaces = new Map<number, number>();
+  const jsonParamSlots = new Map<number, ReadonlySet<number>>();
   const jsonWidths = new WeakMap<QueryRuntime, number>();
 
   // Late sort gives the logical scan's ID to its narrow key reader; the identity projection's
@@ -994,46 +996,42 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
   const jsonFrontier = new WeakMap<QueryRuntime, number | null>();
   const nativeParentIds = new Set<number>();
   const jsonDescendants = new Set<number>();
-  const findJson = (rel: Rel): boolean => {
-    let found =
+  const hybridDescendants = new Set<number>();
+  const findPhases = (rel: Rel): { readonly json: boolean; readonly hybrid: boolean } => {
+    let json =
       (rel.op === "project" && rel.exprs.some(expandingJsonExpression)) ||
       (rel.op === "filter" && expandingJsonExpression(rel.predicate)) ||
       (rel.op === "aggregate" && rel.aggregates.some(isJsonAggregate));
-    if ("input" in rel) found = findJson(rel.input) || found;
-    if ("left" in rel && "right" in rel) {
-      const left = findJson(rel.left),
-        right = findJson(rel.right);
-      found = left || right || found;
+    let hybrid = potentialHybridIds.has(rel.id);
+    if ("input" in rel) {
+      const child = findPhases(rel.input);
+      json = child.json || json;
+      hybrid = child.hybrid || hybrid;
     }
-    if ("inputs" in rel) for (const input of rel.inputs) found = findJson(input) || found;
-    if (found) jsonDescendants.add(rel.id);
-    return found;
-  };
-  findJson(plan.root);
-  // Rels inside a UNION ALL arm: a phase producer there is refused (see the UNION ALL recipe).
-  const unionArms = new Set<number>();
-  const markUnionArms = (rel: Rel, inArm: boolean): void => {
-    if (inArm) unionArms.add(rel.id);
-    const arm = inArm || (rel.op === "setOp" && rel.kind === "union" && rel.all);
-    if ("input" in rel) markUnionArms(rel.input, arm);
     if ("left" in rel && "right" in rel) {
-      markUnionArms(rel.left, arm);
-      markUnionArms(rel.right, arm);
+      const left = findPhases(rel.left),
+        right = findPhases(rel.right);
+      json = left.json || right.json || json;
+      hybrid = left.hybrid || right.hybrid || hybrid;
     }
-    if ("inputs" in rel) for (const input of rel.inputs) markUnionArms(input, arm);
+    if ("inputs" in rel)
+      for (const input of rel.inputs) {
+        const child = findPhases(input);
+        json = child.json || json;
+        hybrid = child.hybrid || hybrid;
+      }
+    if (json) jsonDescendants.add(rel.id);
+    if (hybrid) hybridDescendants.add(rel.id);
+    return { json, hybrid };
   };
-  markUnionArms(plan.root, false);
-  const unionArmPhase = (): UnsupportedPlanError =>
-    new UnsupportedPlanError(
-      "an expression evaluated in producer phases (text concatenation, JSON expansion or a JSON aggregate) inside a UNION ALL arm (ROLLUP, CUBE and GROUPING SETS run as UNION ALL arms)",
-      { construct: "setOp" },
-    );
+  findPhases(plan.root);
   // Ordinary plans without possible JSON/hybrid cuts need no retention metadata.
   const {
     supported: phaseParents,
     excepts: exceptParents,
     joins: joinParents,
     windows: windowParents,
+    unions: unionParents,
   } = jsonDescendants.size > 0 || potentialHybridIds.size > 0
     ? phaseRetainingParents(plan.root)
     : {
@@ -1041,7 +1039,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         excepts: new Map<number, ReadonlySet<number>>(),
         joins: new Map<number, ReadonlySet<number>>(),
         windows: new Map<number, ReadonlySet<number>>(),
+        unions: new Map<number, ReadonlySet<number>>(),
       };
+  const unionAllRecipes = new Set<number>();
   const checkpointableWindows = new Set<number>();
   const registerPhaseProducer = (id: number): void => {
     for (const window of windowParents.get(id) ?? []) checkpointableWindows.add(window);
@@ -1053,10 +1053,52 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
     readonly retained: Map<number, ExceptCheckpoint>;
     readonly joins: Map<number, HashJoin>;
     readonly windows: Map<number, WindowOperator>;
+    readonly unions: Map<number, UnionAllOperator>;
     readonly savedJoins: Map<number, JoinCheckpoint>;
     readonly savedWindows: Map<number, WindowCheckpoint>;
+    readonly savedUnions: Map<number, UnionAllCheckpoint>;
   }
   const phases = new WeakMap<QueryRuntime, Phases>();
+  const armCanCut = (runtime: QueryRuntime, node: Rel): boolean => {
+    const live = indexActive.get(runtime);
+    if (live !== undefined && !live.has(node.id)) return false;
+    const state = phases.get(runtime);
+    const cut = state?.resume ?? null;
+    if (node.id === cut?.rel) return cut.kind === "json" ? !cut.phase.emit : false;
+    if (jsonPlanners.has(node.id)) return true;
+    if (aggregateChoices.get(runtime)?.get(node.id)?.kind === "hybrid") return true;
+    if ("inputs" in node) {
+      const unionAll = node.kind === "union" && node.all;
+      const start = unionAll
+        ? (state?.unions.get(node.id)?.completedArms ??
+          state?.savedUnions.get(node.id)?.completedArms ??
+          0)
+        : 0;
+      for (let i = start; i < node.inputs.length; i++) {
+        if (
+          !unionAll &&
+          i === 0 &&
+          (state?.excepts.get(node.id)?.leftComplete || state?.retained.get(node.id)?.leftDone)
+        )
+          continue;
+        const child = node.inputs[i];
+        if (child && armCanCut(runtime, child)) return true;
+      }
+      return false;
+    }
+    if ("left" in node && "right" in node) {
+      if (
+        !(
+          state?.joins.get(node.id)?.buildComplete || state?.savedJoins.get(node.id)?.buildComplete
+        ) &&
+        armCanCut(runtime, node.right)
+      )
+        return true;
+      return armCanCut(runtime, node.left);
+    }
+    if ("input" in node) return armCanCut(runtime, node.input);
+    return false;
+  };
   const checkpointRetainingParents = async (state: Phases, cutRelId: number): Promise<void> => {
     for (const [id, parent] of state.excepts) {
       // A descendant may still be returning from finish(), awaiting this
@@ -1081,6 +1123,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const saved = await parent.checkpoint(),
         prior = state.savedWindows.get(id);
       state.savedWindows.set(id, saved);
+      await prior?.close();
+    }
+    for (const [id, parent] of state.unions) {
+      if (!unionParents.get(cutRelId)?.has(id)) continue;
+      const saved = await parent.checkpoint(),
+        prior = state.savedUnions.get(id);
+      state.savedUnions.set(id, saved);
       await prior?.close();
     }
   };
@@ -1870,10 +1919,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             throw new UnsupportedPlanError("JSON expressions mixed with volatile evaluation", {
               construct: "function",
             });
+          const paramSlots = new Set<number>();
           if (
             rel.op === "project"
-              ? (exprs as readonly ScalarExpr[]).some((expr) => !jsonInputsBounded(expr, rel.input))
-              : !jsonInputsBounded(exprs as ScalarExpr, rel.input)
+              ? (exprs as readonly ScalarExpr[]).some(
+                  (expr) => !jsonInputsBounded(expr, rel.input, paramSlots),
+                )
+              : !jsonInputsBounded(exprs as ScalarExpr, rel.input, paramSlots)
           )
             throw new UnsupportedPlanError("JSON document without a bounded source envelope", {
               construct: "function",
@@ -1900,7 +1952,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             const deliveryCopies = nativeTextOutput
               ? checkpointDeliveryCopies(plan.root, rel)
               : undefined;
-            if (unionArms.has(rel.id)) throw unionArmPhase();
             if (!phaseParents.has(rel.id))
               throw new UnsupportedPlanError(
                 "expanding JSON under a join/window retaining parent (checkpoint seam pending)",
@@ -2004,6 +2055,7 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           }
           fixed(rel, Math.max(4096, minimum));
           jsonWorkspaces.set(rel.id, slots);
+          if (paramSlots.size > 0) jsonParamSlots.set(rel.id, paramSlots);
           return (runtime, downstream, stops, rowsNeeded) =>
             instantiate(
               runtime,
@@ -2197,7 +2249,6 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           jsonAggregateRecipes.set(rel.id, { minimum, loans, rel: aggregate, input });
           registerPhaseProducer(rel.id);
           fixed(rel, minimum, rel.id, loans);
-          if (unionArms.has(rel.id)) throw unionArmPhase();
           if (!phaseParents.has(rel.id))
             throw new UnsupportedPlanError("JSON aggregate phase parent", {
               construct: "aggregate",
@@ -2238,7 +2289,8 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 const retaining =
                   (exceptParents.get(rel.id)?.size ?? 0) +
                     (joinParents.get(rel.id)?.size ?? 0) +
-                    (windowParents.get(rel.id)?.size ?? 0) >
+                    (windowParents.get(rel.id)?.size ?? 0) +
+                    (unionParents.get(rel.id)?.size ?? 0) >
                   0;
                 const admitted = retaining
                   ? {
@@ -3196,11 +3248,11 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           });
         if (rel.kind === "union" && rel.all) {
           // UNION ALL: every arm in order into one consumer; an arm's end is not the union's.
-          // Lowering conforms each arm to the union's column types. Arms are not phase parents
-          // (json-plan.ts phaseRetainingParents): an earlier arm's rows would already be
-          // downstream when a later arm cut a phase, so such plans stay refused there.
+          // Lowering conforms each arm to the union's column types. When any arm can cut a
+          // producer phase, UnionAllOperator tracks completed arms and checkpoints earlier arms
+          // until no remaining arm can cut, preventing replay or loss in non-checkpointing parents.
           const arms = rel.inputs.map((input) => prepare(input));
-          return async (runtime, downstream, stops, rowsNeeded) => {
+          const streamAll: Recipe = async (runtime, downstream, stops, rowsNeeded) => {
             const out = counted(runtime, rel, downstream);
             const arm: Operator = {
               get reclassifiesTransfers() {
@@ -3219,6 +3271,97 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             }
             if (runtime.handingOff) return;
             await out.finish();
+          };
+          if (!jsonDescendants.has(rel.id) && !hybridDescendants.has(rel.id)) return streamAll;
+          const input = types(rel);
+          const minimum = unionAllMinimumBytes(input);
+          nativeParentIds.add(rel.id);
+          unionAllRecipes.add(rel.id);
+          compoundColumns.set(rel.id, variableColumns(input));
+          fixed(rel, minimum);
+          return (runtime, downstream, stops, rowsNeeded) => {
+            const state = phases.get(runtime);
+            if (!state) return streamAll(runtime, downstream, stops, rowsNeeded);
+            const saved = state.savedUnions.get(rel.id);
+            return instantiate(
+              runtime,
+              rel,
+              input,
+              minimum + (saved?.minimumBytes ?? 0),
+              1,
+              (_context, grant) =>
+                new UnionAllOperator(
+                  input,
+                  {
+                    grant,
+                    spill: runtime.request.spill,
+                    queryId: runtime.request.queryId,
+                    signal: runtime.signal,
+                    stopped: () => stops.some((stop) => stop()),
+                    ...(rowsNeeded === undefined ? {} : { rowsNeeded }),
+                  },
+                  counted(runtime, rel, downstream),
+                ),
+              (operator) => {
+                runtime.onAbort((reason) => operator.abort(reason));
+                runtime.dispose(() => operator.closed);
+                return (async () => {
+                  state.unions.set(rel.id, operator);
+                  try {
+                    const checkpoint = state.savedUnions.get(rel.id);
+                    if (checkpoint) {
+                      operator.restore(checkpoint);
+                      if (state.savedUnions.get(rel.id) === checkpoint)
+                        state.savedUnions.delete(rel.id);
+                    }
+                    const handingOff = () => runtime.handingOff;
+                    for (let i = operator.completedArms; i < arms.length; i++) {
+                      if (stops.some((stop) => stop()) || operator.stopped || handingOff()) break;
+                      let laterCanCut = false;
+                      for (let j = i; j < rel.inputs.length; j++) {
+                        const armRel = rel.inputs[j];
+                        if (armRel && armCanCut(runtime, armRel)) {
+                          laterCanCut = true;
+                          break;
+                        }
+                      }
+                      if (!laterCanCut && !operator.flushed) {
+                        await operator.flushToDownstream();
+                        if (stops.some((stop) => stop()) || handingOff()) break;
+                      }
+                      const armRecipe = arms[i];
+                      if (!armRecipe) continue;
+                      if (operator.flushed) {
+                        await armRecipe(runtime, operator.streamSink, stops, rowsNeeded);
+                      } else {
+                        const armStops = [...stops, () => operator.stopped];
+                        const armDemand =
+                          rowsNeeded === undefined
+                            ? undefined
+                            : () => Math.max(0, rowsNeeded() - operator.bufferedRows);
+                        await armRecipe(runtime, operator.armSink, armStops, armDemand);
+                      }
+                      if (handingOff()) break;
+                      await operator.completeArm();
+                    }
+                    if (handingOff()) {
+                      await operator.retire();
+                      return;
+                    }
+                    await operator.finish();
+                    const profile = runtime.profile(rel);
+                    profile.spilledBytes = operator.profile.spilledBytes;
+                    profile.spillPasses = operator.profile.spillPasses;
+                  } catch (error) {
+                    operator.abort(error);
+                    await operator.closed.catch(() => undefined);
+                    throw error;
+                  } finally {
+                    state.unions.delete(rel.id);
+                  }
+                })();
+              },
+            );
           };
         }
         // EXCEPT, INTERSECT and distinct UNION: one hash-count operator (exec/except.ts).
@@ -3968,6 +4111,30 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             ? entry.minimum
             : entry.minimum(runtime.sizingBytes, runtime),
       }));
+    const activeJsonParamSlots = new Set<number>();
+    if (hasInputSizedJson)
+      for (const [id, slots] of jsonWorkspaces) {
+        if (slots <= 0 || !active.has(id)) continue;
+        for (const slot of jsonParamSlots.get(id) ?? []) activeJsonParamSlots.add(slot);
+      }
+    let hasUnionLimit = false;
+    if (unionAllRecipes.size > 0) {
+      const findUnionLimit = (node: Rel, underLimit: boolean): void => {
+        if (!active.has(node.id) || hasUnionLimit) return;
+        if (underLimit && unionAllRecipes.has(node.id)) {
+          hasUnionLimit = true;
+          return;
+        }
+        const limited = underLimit || node.op === "limit";
+        if (node.op === "join") {
+          findUnionLimit(node.left, limited);
+          findUnionLimit(node.right, limited);
+        } else if ("inputs" in node) {
+          for (const input of node.inputs) findUnionLimit(input, limited);
+        } else if ("input" in node) findUnionLimit(node.input, limited);
+      };
+      findUnionLimit(plan.root, false);
+    }
     // At most one unfinished JSON producer is active. Completed children are delivered
     // from files, while unopened ancestors/EXCEPT siblings have no native JSON buffers.
     const chooseJsonFrontier = (cut: Cut | null): number | null => {
@@ -3977,7 +4144,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         if (node.id === cut?.rel) return cut.kind === "json" && !cut.phase.emit ? node.id : null;
         const children =
           "inputs" in node
-            ? node.inputs.filter((_, i) => i !== 0 || !state?.retained.get(node.id)?.leftDone)
+            ? node.kind === "union" && node.all
+              ? node.inputs.slice(state?.savedUnions.get(node.id)?.completedArms ?? 0)
+              : node.inputs.filter((_, i) => i !== 0 || !state?.retained.get(node.id)?.leftDone)
             : "left" in node && "right" in node
               ? state?.savedJoins.get(node.id)?.buildComplete
                 ? [node.left]
@@ -3998,7 +4167,9 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const frontier = chooseJsonFrontier(cut);
       jsonFrontier.set(runtime, frontier);
       if (jsonPlanners.size > 0)
-        runtime.resultProgressEnvelope(frontier !== null ? 0 : (cut?.phase.progressBytes ?? null));
+        runtime.resultProgressEnvelope(
+          frontier !== null && !hasUnionLimit ? 0 : (cut?.phase.progressBytes ?? null),
+        );
       for (const entry of list) {
         const base = jsonPlanners.get(entry.rel.id);
         if (base === undefined) continue;
@@ -4030,7 +4201,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       const state = phases.get(runtime);
       let progress = 0;
       for (const entry of list) {
-        const saved = state?.savedJoins.get(entry.rel.id) ?? state?.savedWindows.get(entry.rel.id);
+        const saved =
+          state?.savedJoins.get(entry.rel.id) ??
+          state?.savedWindows.get(entry.rel.id) ??
+          state?.savedUnions.get(entry.rel.id);
         if (!nativeParentIds.has(entry.rel.id)) continue;
         const base = nativeBase.get(entry.rel.id);
         if (!base) throw new Error("Missing retained-parent admission");
@@ -4342,8 +4516,13 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
             (choice) => choice.kind === "hybrid",
           ) &&
           ![...jsonPlanners.keys()].some((id) => active.has(id))
-        )
-          return then(runtime.reserve(entries), () => recipe(runtime, sink, []));
+        ) {
+          const direct =
+            unionAllRecipes.size === 0
+              ? entries
+              : entries.filter((entry) => !unionAllRecipes.has(entry.rel.id));
+          return then(runtime.reserve(direct), () => recipe(runtime, sink, []));
+        }
         runtime.enablePhases();
         const state: Phases = {
           resume: null,
@@ -4352,8 +4531,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
           retained: new Map(),
           joins: new Map(),
           windows: new Map(),
+          unions: new Map(),
           savedJoins: new Map(),
           savedWindows: new Map(),
+          savedUnions: new Map(),
         };
         phases.set(runtime, state);
         const guarded: Operator = {
@@ -4388,8 +4569,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                   tablesRead.add(node.tableId);
                 if (node.id === cut.rel) return;
                 if ("inputs" in node) {
-                  for (let i = 0; i < node.inputs.length; i++) {
-                    if (i === 0 && state.retained.get(node.id)?.leftDone) continue;
+                  const unionAll = node.kind === "union" && node.all;
+                  const start = unionAll ? (state.savedUnions.get(node.id)?.completedArms ?? 0) : 0;
+                  for (let i = start; i < node.inputs.length; i++) {
+                    if (!unionAll && i === 0 && state.retained.get(node.id)?.leftDone) continue;
                     const input = node.inputs[i];
                     if (input) visitRemaining(input);
                   }
@@ -4463,21 +4646,29 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
                 }
               runtime.readMinimum(io, progress, Math.max(cut.phase.progressBytes, parentProgress));
               if (jsonPlanners.size > 0) {
-                const owned = cut.kind === "json" && cut.phase.ownedDelivery;
                 const frontier = jsonFrontier.get(runtime) !== null;
-                runtime.resultProgressEnvelope(
-                  owned
-                    ? Math.max(
-                        frontier
-                          ? cut.phase.retainedBytes
-                          : (cut.phase.deliveryBytes ?? 2 * cut.phase.retainedBytes),
-                        frontier ? 0 : parentProgress,
-                      )
-                    : frontier
-                      ? 0
-                      : Math.max(cut.phase.progressBytes, parentProgress),
-                  owned,
-                );
+                const suppressResult = frontier && !hasUnionLimit;
+                if (cut.kind === "json" && cut.phase.ownedDelivery) {
+                  const delivery =
+                    unionAllRecipes.size > 0 && hasUnionLimit && frontier
+                      ? Math.max(
+                          cut.phase.deliveryBytes ?? 2 * cut.phase.retainedBytes,
+                          cut.phase.progressBytes,
+                        )
+                      : (cut.phase.deliveryBytes ?? 2 * cut.phase.retainedBytes);
+                  runtime.resultProgressEnvelope(
+                    Math.max(
+                      suppressResult ? cut.phase.retainedBytes : delivery,
+                      suppressResult ? 0 : parentProgress,
+                    ),
+                    true,
+                  );
+                } else {
+                  runtime.resultProgressEnvelope(
+                    suppressResult ? 0 : Math.max(cut.phase.progressBytes, parentProgress),
+                    false,
+                  );
+                }
               }
               const binding = cut.phase.parameters.phaseBinding(runtime.signal);
               const logicalInputs = binding.logicalBytes ?? binding.bytes;
@@ -4496,6 +4687,10 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               await runtime.restorePhase(next, binding, idle.pool);
               sink.resumeBudget();
               await recipe(runtime, guarded, []);
+              // Close the resumed phase before dropping it from state.resume: a parent LIMIT
+              // satisfied while replaying buffered UNION ALL arms can stop before the cutting
+              // arm's producer restarts to consume and close its spill files.
+              await closePhase(cut.phase);
               state.resume = null;
             }
           } catch (error) {
@@ -4513,12 +4708,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
               ...[...state.retained.values()].map((saved) => saved.records.close()),
               ...[...state.savedJoins.values()].map((saved) => saved.close()),
               ...[...state.savedWindows.values()].map((saved) => saved.close()),
+              ...[...state.savedUnions.values()].map((saved) => saved.close()),
             ]);
             state.retained.clear();
             state.savedJoins.clear();
             state.savedWindows.clear();
+            state.savedUnions.clear();
             state.joins.clear();
             state.windows.clear();
+            state.unions.clear();
             phases.delete(runtime);
             idle.release();
             const errors = cleanup
@@ -4537,6 +4735,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
       // Literal documents also bound result copies; no storage read contributes that size.
       runtime.readMinimum(0, hasInputSizedJson ? 4 * jsonConstants * jsonProgressColumns : 0);
       jsonWidths.set(runtime, width);
+      if (hasInputSizedJson && activeJsonParamSlots.size > 0)
+        runtime.jsonDocumentSizing(
+          jsonWorkspaces,
+          activeJsonParamSlots,
+          jsonConstants,
+          width,
+          jsonProgressColumns,
+          (boundWidth) => jsonWidths.set(runtime, boundWidth),
+        );
       for (const entry of entries) entry.minimum += (jsonWorkspaces.get(entry.rel.id) ?? 0) * width;
       return execute();
     }
@@ -4844,6 +5051,15 @@ function compileRecipe(plan: PhysicalPlan, options: CompileOptions, inputOnly: b
         fts.size(runtime, ftsSourceBytes);
         const jsonWidth = Math.max(jsonConstants, progress) + 1;
         if (hasJson) jsonWidths.set(runtime, jsonWidth);
+        if (hasInputSizedJson && activeJsonParamSlots.size > 0)
+          runtime.jsonDocumentSizing(
+            jsonWorkspaces,
+            activeJsonParamSlots,
+            jsonConstants,
+            jsonWidth,
+            jsonProgressColumns,
+            (boundWidth) => jsonWidths.set(runtime, boundWidth),
+          );
         for (const [index, entry] of entries.entries())
           entry.minimum =
             (fixedMinimums[index] ?? 0) +

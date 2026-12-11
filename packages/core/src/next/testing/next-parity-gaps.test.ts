@@ -15,8 +15,6 @@ const REFUSED: Readonly<Record<string, readonly string[]>> = {
     "INSERT INTO c VALUES (1, 'q')",
     "INSERT INTO g (id, v) VALUES (1, 'q')",
   ],
-  "union-all-phase-arm": ["SELECT 'a' || 'b' AS c UNION ALL SELECT 'c'"],
-  "json-parameter-document": ["INSERT INTO j SELECT 1, ($1::text)::jsonb"],
 };
 
 it("every listed gap names a refusal the engine raises", async () => {

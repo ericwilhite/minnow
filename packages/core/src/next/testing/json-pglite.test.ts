@@ -188,13 +188,19 @@ it("retains document bytes through stored, VALUES, view and CASE sources", async
   await expect(pg.query(invalid)).rejects.toMatchObject({ code: "22P02" });
   await expect(core.execute(invalid)).rejects.toMatchObject({ sqlState: "22P02" });
   for (const sql of [
-    "SELECT $1::text::json ->> 'n'",
-    "SELECT j ->> 'n' FROM (SELECT $1::text::json AS j) q",
-    "SELECT (doc || doc)::json ->> 'n' FROM json_source",
-  ])
-    expect(() => core.prepare(sql), sql).toThrow(
-      expect.objectContaining({ sqlState: "0A000", stage: "execute", construct: "function" }),
-    );
+    "SELECT $1::text::json ->> 'n' AS j",
+    "SELECT j ->> 'n' AS j FROM (SELECT $1::text::json AS j) q",
+  ]) {
+    const paramResult = await core.execute(sql, ['{"n":42.00}']);
+    if (!("batches" in paramResult)) throw new Error(`Expected JSON parameter rows: ${sql}`);
+    expect(oracleRows(paramResult), sql).toEqual((await pg.query(sql, ['{"n":42.00}'])).rows);
+  }
+  expect(
+    () => core.prepare("SELECT (doc || doc)::json ->> 'n' FROM json_source"),
+    "unbounded concat document",
+  ).toThrow(
+    expect.objectContaining({ sqlState: "0A000", stage: "execute", construct: "function" }),
+  );
   const binarySql = "SELECT '{\"n\":1}'::jsonb ->> 'n' AS j";
   const binaryResult = await core.execute(binarySql);
   if (!("batches" in binaryResult)) throw new Error("Expected JSONB rows");
@@ -400,7 +406,7 @@ it.each(seedsFor("next-json-key-types", [0xb64e, 0xb64f]))(
 );
 
 it.each(seedsFor("next-json-parameter-envelope", [0xb650, 0xb651]))(
-  "keeps unbounded document parameters refused through projection aliases (seed %i)",
+  "evaluates bound document parameters through projection aliases and keeps unbounded sources refused (seed %i)",
   async (seed) => {
     const reach = createReach<string>("JSON parameter provenance", JSON_PARAMETER_ENVELOPE_REACH);
     const examples: Array<[number, number, boolean]> = [
@@ -426,8 +432,13 @@ it.each(seedsFor("next-json-parameter-envelope", [0xb650, 0xb651]))(
                   : "SELECT j::json ->> 'n' AS j FROM (VALUES ($1::text)) q(j)";
           const text = String(value) + ".00",
             document = isNull ? null : '{"n":' + text + "}";
-          expect((await pg.query(source, [document])).rows).toEqual([{ j: isNull ? null : text }]);
-          expect(() => core.prepare(source)).toThrow(
+          const expected = (await pg.query(source, [document])).rows;
+          expect(expected).toEqual([{ j: isNull ? null : text }]);
+          const result = await core.execute(source, [document]);
+          if (!("batches" in result)) throw new Error(`Expected JSON parameter rows: ${source}`);
+          expect(oracleRows(result), source).toEqual(expected);
+          // Unbounded expanding expressions (text concat cast to raw JSON) remain refused.
+          expect(() => core.prepare("SELECT (doc || doc)::json ->> 'n' FROM json_source")).toThrow(
             expect.objectContaining({
               name: "UnsupportedPlanError",
               stage: "execute",

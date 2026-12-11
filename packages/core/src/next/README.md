@@ -69,10 +69,11 @@ Expanding JSON uses bounded native spill fragments, retires its producer, then w
 for complete re-admission through the shared idle pool. Completed rows are delivered once from
 files using a separately funded row buffer. JSON and eligible hybrid-aggregate producers use
 one ancestor registry, admission/restore controller and shared idle account through unary, EXCEPT,
-join and window parents. Consumed build siblings are not reopened. Window initial and additional
-restore workspace are fully admitted before construction or reads.
-Document parameters, unbounded foreign document producers, front-end materialized JSON/JSONB
-without source spelling, JSON paths, construction and aggregation remain typed refusals.
+UNION ALL, join and window parents. Consumed build siblings and completed UNION ALL arms are not
+reopened. Window and UNION ALL initial and additional restore workspaces are fully admitted before
+construction or reads. Bound document parameters are accepted and sized from their bound byte
+extents; unbounded foreign document producers, front-end materialized JSON/JSONB without source
+spelling, and JSON paths remain typed refusals.
 Canonical traversal is iterative and charged, with quadratic CPU for wide objects.
 
 ## Write-path measurements
@@ -3910,12 +3911,13 @@ not require a home cache directory.
   executor retains its separate sole-FULL-join rewrite and NATURAL FULL refusal.
 - Set operations resolve each pair's column types as PostgreSQL does: an unknown-typed constant
   (NULL, a string literal) takes the other arm's type, and two unknowns are text. UNION ALL runs
-  each arm in order into one consumer, holding no rows of its own; a stop (LIMIT) between arms
-  ends it early, and each arm sees the consumer's remaining demand. An expression evaluated in
-  producer phases (text concatenation, JSON expansion, a JSON aggregate) inside a UNION ALL arm
-  is refused (0A000): earlier arms' rows would already be downstream when a later arm cut a
-  phase. ROLLUP, CUBE and GROUPING SETS with several sets lower to a UNION ALL of grouped
-  aggregates over the same input, so such an expression in their input is refused too. EXCEPT, INTERSECT and distinct UNION share one hash-count operator (exec/except.ts) that
+  each arm in order into one consumer, holding no rows of its own when no arm can cut a producer
+  phase; a stop (LIMIT) between arms ends it early, and each arm sees the consumer's remaining
+  demand. When any arm contains a producer-phase expression (text concatenation, JSON expansion, a
+  JSON aggregate, or a hybrid aggregate) — including ROLLUP, CUBE and GROUPING SETS lowered to a
+  UNION ALL of grouped aggregates — `UnionAllOperator` (`exec/set.ts`) checkpoints completed arms
+  and skips them across phase cuts so earlier arms are neither replayed nor lost in
+  non-checkpointing parents. EXCEPT, INTERSECT and distinct UNION share one hash-count operator (exec/except.ts) that
   counts every distinct row's copies on each side and emits PostgreSQL's count for the kind;
   their arms are phase parents, so such expressions run there. They compare rows, so json arms
   are refused with PostgreSQL's 42883 and blank-padded CHAR arms with 0A000.
