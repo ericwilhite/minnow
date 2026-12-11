@@ -24,6 +24,7 @@ import {
   ROOT_SLOT_PAYLOAD_OFFSET,
   ROOT_SLOT_OVERHEAD,
   ROOT_SLOT_EXTENSION_TAG,
+  ROOT_SLOT_MAX_BYTES,
   DurableFormatError,
   requireHeader,
 } from "../durable-format.js";
@@ -60,9 +61,10 @@ export function writeRootVersion(view: DataView): void {
   view.setUint32(20, DURABLE_WRITER_VERSION, true);
 }
 
-/** Empty/torn slots return null; an intact unsupported identity/version refuses before fencing. */
+/** Empty/torn/oversized slots return null; an intact unsupported identity/version refuses before fencing. */
 export function decodeRootSlot(bytes: Uint8Array | null, borrow = false): RootSlot | null {
-  if (bytes === null || bytes.length < HEADER + 4) return null;
+  if (bytes === null || bytes.length < HEADER + 4 || bytes.length > ROOT_SLOT_MAX_BYTES)
+    return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const length = view.getUint32(12, true);
   if (HEADER + length + 4 > bytes.length) return null;
@@ -87,14 +89,15 @@ export function decodeRootSlot(bytes: Uint8Array | null, borrow = false): RootSl
 export function chooseRoot(
   first: Uint8Array | null,
   second: Uint8Array | null,
+  borrow = false,
 ): {
   readonly current: RootSlot | null;
   readonly previous: RootSlot | null;
   readonly nextSlot: 0 | 1;
   readonly nextSequence: number;
 } {
-  const a = decodeRootSlot(first);
-  const b = decodeRootSlot(second);
+  const a = decodeRootSlot(first, borrow);
+  const b = decodeRootSlot(second, borrow);
   if (a !== null && (b === null || a.sequence > b.sequence))
     return { current: a, previous: b, nextSlot: 1, nextSequence: a.sequence + 1 };
   if (b !== null)
@@ -104,5 +107,12 @@ export function chooseRoot(
       nextSlot: 0,
       nextSequence: b.sequence + 1,
     };
+  if (
+    (first !== null && first.length > ROOT_SLOT_MAX_BYTES) ||
+    (second !== null && second.length > ROOT_SLOT_MAX_BYTES)
+  )
+    throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+  if (first !== null && first.length > 0 && second !== null && second.length > 0)
+    throw new StoreCorruptionError("Both root slots are corrupt");
   return { current: null, previous: null, nextSlot: 0, nextSequence: 1 };
 }

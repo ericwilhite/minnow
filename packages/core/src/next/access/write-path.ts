@@ -263,6 +263,11 @@ export interface WritePath {
   flush(): Promise<void>;
   stats(): WritePathStats;
   /**
+   * Verifies storage and catalog/index integrity (runs `space.audit()` and checks catalog index
+   * validity). Returns a structured report without mutating durable state.
+   */
+  checkIntegrity?(options?: { readonly signal?: AbortSignal }): Promise<IntegrityReport>;
+  /**
    * The planning summary of a committed table (ruling R17.7), synchronously, or null for a table
    * the committed catalog lacks. Maintained at flush (from the chunks' exact statistics) plus the
    * memtables' row counts; lowering's `PlanningStatistics` reads it (lower/statistics.ts).
@@ -384,6 +389,32 @@ export interface WritePathStats {
   readonly oldestPin: { readonly label: string; readonly ageMs: number } | null;
   /** True while any debt is over its bound (writers are being slowed). */
   readonly backpressure: boolean;
+  /** Space's retained metadata/map/root/pin bytes (optional for legacy test doubles). */
+  readonly retainedBytes?: number;
+  /** Space's resident encoded-blob cache bytes (optional for legacy test doubles). */
+  readonly cacheResidentBytes?: number;
+}
+
+export interface InvalidIndexReport {
+  readonly table: string;
+  readonly index: string;
+  readonly tableId: number;
+  readonly indexId: number;
+}
+
+export interface IntegrityReport {
+  /** True when physical/storage audit succeeded and no catalog/index defects were found. */
+  readonly ok: boolean;
+  /** Physical and extent-space audit result (`space.audit()`). */
+  readonly storageOk: boolean;
+  /** Error message when `storageOk` is false, else null. */
+  readonly storageError: string | null;
+  /** Secondary indexes marked invalid in the catalog (e.g. oversized non-unique key). */
+  readonly invalidIndexes: readonly InvalidIndexReport[];
+  /** Human-readable summary of every detected issue (empty when `ok` is true). */
+  readonly issues: readonly string[];
+  readonly checkedTables: number;
+  readonly checkedIndexes: number;
 }
 
 export interface WritePathOptions {

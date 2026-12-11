@@ -300,6 +300,11 @@ export interface StoreSession {
    * absent meaning false).
    */
   readonly keepsWrites?: boolean;
+  /**
+   * True when `releaseData` reclaims interior byte ranges (IndexedDB deletes the records and
+   * returns quota), false/absent when only a free tail can be truncated (OPFS / file stores).
+   */
+  readonly reclaimsInterior?: boolean;
 
   /** The durable root, or null for a new store. */
   readRoot(): Promise<Uint8Array | null>;

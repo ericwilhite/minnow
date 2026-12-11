@@ -14,7 +14,7 @@
  */
 import type { PublicationGate } from "./fence.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import { chooseRoot, encodeRootSlot } from "./root-slot.js";
+import { chooseRoot, decodeRootSlot, encodeRootSlot } from "./root-slot.js";
 import { preparedRoot } from "./root-memory.js";
 import {
   DATA_ALIGN,
@@ -73,6 +73,7 @@ function writeAll(file: SyncFile, bytes: Uint8Array, at: number): void {
 export class FileStoreSession implements StoreSession {
   readonly epoch: number;
   readonly rootWriterToken = {};
+  readonly reclaimsInterior = false;
   readonly #files: FileSet;
   readonly #guard: () => void;
   #logLength: number;
@@ -118,10 +119,21 @@ export class FileStoreSession implements StoreSession {
   }
 
   async readRootSlot(slot: 0 | 1): Promise<Uint8Array | null> {
-    const file = this.#live().roots[slot],
+    const roots = this.#live().roots;
+    const file = roots[slot],
       length = file.getSize();
-    if (length > ROOT_SLOT_MAX_BYTES)
-      throw new StoreCorruptionError("Root slot exceeds1MiB payload");
+    if (length > ROOT_SLOT_MAX_BYTES) {
+      // An oversized torn slot falls back to an intact sibling; if both are unusable, refuse.
+      const sibling = roots[slot === 0 ? 1 : 0];
+      const siblingLength = sibling.getSize();
+      if (
+        siblingLength === 0 ||
+        siblingLength > ROOT_SLOT_MAX_BYTES ||
+        decodeRootSlot(readExact(sibling, 0, siblingLength), true) === null
+      )
+        throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+      return null;
+    }
     return length === 0 ? null : readExact(file, 0, length);
   }
 
@@ -130,8 +142,22 @@ export class FileStoreSession implements StoreSession {
   }
 
   #chooseRoot() {
-    const [first, second] = this.#live().roots.map((file) => readExact(file, 0, file.getSize()));
-    return chooseRoot(first ?? null, second ?? null);
+    let oversized = false;
+    const roots = this.#live().roots;
+    const slots: [Uint8Array | null, Uint8Array | null] = [null, null];
+    for (const index of [0, 1] as const) {
+      const file = roots[index];
+      const size = file.getSize();
+      if (size > ROOT_SLOT_MAX_BYTES) {
+        oversized = true;
+      } else if (size > 0) {
+        slots[index] = readExact(file, 0, size);
+      }
+    }
+    const chosen = chooseRoot(slots[0], slots[1]);
+    if (chosen.current === null && oversized)
+      throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+    return chosen;
   }
 
   async publish(root: Uint8Array): Promise<void> {

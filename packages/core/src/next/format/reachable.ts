@@ -42,6 +42,8 @@ import {
   type CatalogRoot,
   type CatalogPage,
 } from "./catalog-pages.js";
+import { DurableFormatError } from "../durable-format.js";
+import { StoreCorruptionError } from "../storage/contract.js";
 import { sortedListedExtents } from "../storage/extent-list.js";
 import type {
   BlobRef,
@@ -50,7 +52,7 @@ import type {
   ExtentRef,
   ReachableExtents,
 } from "../storage/extents.js";
-import { valid } from "./bytes.js";
+import { ManifestCorruptionError, valid } from "./bytes.js";
 import {
   decodeGroupIndex,
   decodeGroupPage,
@@ -430,6 +432,67 @@ export function listedRootExtents(
           }
         },
       };
+    },
+    canRollback(current: Uint8Array, previous: Uint8Array, budget: ByteBudget): boolean {
+      const sameBlobOrNull = (x: BlobRef | null, y: BlobRef | null): boolean =>
+        x === null
+          ? y === null
+          : y !== null &&
+            x.extent.offset === y.extent.offset &&
+            x.extent.length === y.extent.length &&
+            x.checksum === y.checksum;
+      const isDecodeError = (error: unknown): boolean =>
+        error instanceof ManifestCorruptionError ||
+        error instanceof StoreCorruptionError ||
+        error instanceof DurableFormatError;
+      let a: Parsed<ManifestRoot>;
+      try {
+        a = codecs.decodeRoot(current, budget);
+      } catch (error) {
+        if (isDecodeError(error)) return false;
+        throw error;
+      }
+      try {
+        let b: Parsed<ManifestRoot>;
+        try {
+          b = codecs.decodeRoot(previous, budget);
+        } catch (error) {
+          if (isDecodeError(error)) return false;
+          throw error;
+        }
+        try {
+          if (
+            a.value.log.salt !== b.value.log.salt ||
+            a.value.log.firstLsn !== b.value.log.firstLsn ||
+            a.value.log.rootSequence !== b.value.log.rootSequence
+          )
+            return false;
+          if (
+            !sameBlobOrNull(a.value.fts.staged, b.value.fts.staged) ||
+            !sameBlobOrNull(a.value.fts.checkpoint, b.value.fts.checkpoint)
+          )
+            return false;
+          for (const table of a.value.tables) {
+            if (table.staged.length === 0) continue;
+            const prevTable = b.value.tables.find((t) => t.tableId === table.tableId);
+            if (prevTable === undefined) return false;
+            for (const entry of table.staged) {
+              if (
+                !prevTable.staged.some(
+                  (p) =>
+                    p.transaction === entry.transaction && sameBlobOrNull(p.groups, entry.groups),
+                )
+              )
+                return false;
+            }
+          }
+          return true;
+        } finally {
+          budget.free(b.charge);
+        }
+      } finally {
+        budget.free(a.charge);
+      }
     },
   });
 }

@@ -51,8 +51,10 @@ import type { RootPin } from "./reclaim.js";
 import { RootPins } from "./root-pins.js";
 import { ExtentReservation, type SealPlan } from "./reservation.js";
 import { MAX_SLAB } from "./slabs.js";
+import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
 import { RootMemory, type RootFrame } from "./root-memory.js";
 import { decodeRootSlot } from "./root-slot.js";
+import { logHeaderRootSequence } from "./durable-header.js";
 import { MetadataMutex } from "./metadata-mutex.js";
 import {
   prepareRetirementInventory,
@@ -70,13 +72,14 @@ import type {
   RetirementInventory,
 } from "./retirement-contract.js";
 import { captureAudit, clearCapture, flattenCapture, type AuditCapture } from "./audit-capture.js";
-import { MetadataJournal, MetadataWorkspace } from "./metadata-journal.js";
+import { MetadataJournal, MetadataWorkspace, type ChainPosition } from "./metadata-journal.js";
 import {
   saveNativeList,
   saveExtentInput,
   reconstructState,
   reconstructNativeState,
   disposeSnapshot,
+  type ReconstructedState,
 } from "./extent-snapshot.js";
 import { RetirementTickets } from "./retirement-tickets.js";
 import { pairPhase, type MetadataWork } from "./metadata-work.js";
@@ -216,102 +219,251 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     // S is charged but its slab buffers do not exist yet: one native root response at a time
     // borrows that allowance. Copy into C, drop the response, then request the other slot.
     const readSlot = async (slot: 0 | 1) => {
-      const raw = await session.readRootSlot?.(slot),
-        value = decodeRootSlot(raw ?? null, true);
-      return value === null
-        ? null
-        : {
-            sequence: value.sequence,
-            frame: await rootMemory.copy(value.root, options.budget, options),
-          };
+      const raw = await session.readRootSlot?.(slot);
+      if (raw !== null && raw !== undefined && raw.length > ROOT_SLOT_MAX_BYTES)
+        return { decoded: null, oversized: true, nonEmptyInvalid: true };
+      const value = decodeRootSlot(raw ?? null, true);
+      if (value === null)
+        return {
+          decoded: null,
+          oversized: false,
+          nonEmptyInvalid: raw !== null && raw !== undefined && raw.length > 0,
+        };
+      return {
+        decoded: {
+          slot,
+          sequence: value.sequence,
+          frame: await rootMemory.copy(value.root, options.budget, options),
+        },
+        oversized: false,
+        nonEmptyInvalid: false,
+      };
     };
-    const first = await readSlot(0);
+    const slot0 = await readSlot(0);
+    const first = slot0.decoded;
     currentFrame = first?.frame ?? null;
-    const second = await readSlot(1);
+    const slot1 = await readSlot(1);
+    const second = slot1.decoded;
+    const oversizedRoot = slot0.oversized || slot1.oversized;
+    const nonEmptyInvalidRoots = (slot0.nonEmptyInvalid ? 1 : 0) + (slot1.nonEmptyInvalid ? 1 : 0);
+    let currentSlot: {
+      readonly slot: 0 | 1;
+      readonly sequence: number;
+      readonly frame: RootFrame;
+    } | null = null;
+    let previousSlot: {
+      readonly slot: 0 | 1;
+      readonly sequence: number;
+      readonly frame: RootFrame;
+    } | null = null;
     if (first !== null && (second === null || first.sequence > second.sequence)) {
+      currentSlot = first;
+      previousSlot = second;
+      currentFrame = first.frame;
       previousFrame = second?.frame ?? null;
       nextSlot = 1;
       nextSequence = first.sequence + 1;
     } else if (second !== null) {
+      currentSlot = second;
+      previousSlot = first !== null && first.sequence < second.sequence ? first : null;
       currentFrame = second.frame;
-      previousFrame = first !== null && first.sequence < second.sequence ? first.frame : null;
-      if (first !== null && previousFrame === null) first.frame.release();
+      previousFrame = previousSlot?.frame ?? null;
+      if (first !== null && previousSlot === null) first.frame.release();
+      nextSlot = 0;
       nextSequence = second.sequence + 1;
+    } else if (oversizedRoot) {
+      throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+    } else if (nonEmptyInvalidRoots === 2) {
+      throw new StoreCorruptionError("Both root slots are corrupt");
     }
     cache.activateReadSlab();
-    const root = currentFrame?.bytes ?? null,
-      previousRoot = previousFrame?.bytes ?? null,
-      dataLength = await session.dataLength();
+    const dataLength = await session.dataLength();
     workspace = MetadataWorkspace.create(options.budget);
     // No cursor frames are live during the paged physical audit; its native index page uses W.
     if (options.verifyAtOpen === true) await session.audit?.(options.signal);
     const backing = session.metadata?.();
     if (backing === undefined || backing === null)
       throw new TypeError("Extent space needs fenced private metadata backing");
-    await backing.reset();
-    const journal = new MetadataJournal(backing, workspace);
     const reader = {
       dataLength,
       read: (refs: readonly BlobRef[], read: ReadOptions) => cache.read(refs, read),
       peek: (ref: BlobRef, peek?: PeekOptions) => cache.peek(ref, peek),
     };
-    initialCurrent = retainedListLease(root, options.reachable, options.budget, rootMemory);
-    initialPrevious = retainedListLease(
-      previousRoot,
-      options.reachable,
-      options.budget,
-      rootMemory,
-    );
-    let current = 0,
-      previous = 0;
-    let initialLists: readonly [ListLease, ListLease] | null = null;
-    let reconstruction: Awaited<ReturnType<typeof reconstructState>>;
-    if (initialCurrent !== null && initialPrevious !== null) {
-      initialLists = [initialCurrent, initialPrevious];
-      reconstruction = await reconstructNativeState(
-        journal,
-        cache,
-        initialCurrent.list,
-        initialPrevious.list,
-        dataLength,
-        options.budget,
-        options,
-      );
-    } else {
-      initialCurrent?.release();
-      initialCurrent = null;
-      initialPrevious?.release();
-      initialPrevious = null;
-      current = await snapshotRoot(
-        root,
-        options.reachable,
-        reader,
-        options.budget,
-        dataLength,
-        journal,
-        cache,
-        options,
-      );
-      previous = await snapshotRoot(
-        previousRoot,
-        options.reachable,
-        reader,
-        options.budget,
-        dataLength,
-        journal,
-        cache,
-        options,
-      );
-      reconstruction = await reconstructState(
-        journal,
-        cache,
-        current,
-        previous,
-        dataLength,
-        options.budget,
-        options,
-      );
+    const recordOrphans = session.reclaimsInterior === true;
+    const activeWorkspace = workspace;
+    const reconstructPair = async (
+      activeCurrent: RootFrame | null,
+      activePrevious: RootFrame | null,
+    ): Promise<{
+      readonly journal: MetadataJournal;
+      readonly current: number;
+      readonly previous: number;
+      readonly initialLists: readonly [ListLease, ListLease] | null;
+      readonly reconstruction: ReconstructedState;
+    }> => {
+      await backing.reset();
+      const attemptJournal = new MetadataJournal(backing, activeWorkspace);
+      let attemptCurrentLease: ListLease | null = null,
+        attemptPreviousLease: ListLease | null = null,
+        attemptCurrent = 0,
+        attemptPrevious = 0;
+      try {
+        attemptCurrentLease = retainedListLease(
+          activeCurrent?.bytes ?? null,
+          options.reachable,
+          options.budget,
+          rootMemory,
+        );
+        attemptPreviousLease = retainedListLease(
+          activePrevious?.bytes ?? null,
+          options.reachable,
+          options.budget,
+          rootMemory,
+        );
+        let attemptLists: readonly [ListLease, ListLease] | null = null;
+        let attemptReconstruction: ReconstructedState;
+        if (attemptCurrentLease !== null && attemptPreviousLease !== null) {
+          attemptLists = [attemptCurrentLease, attemptPreviousLease];
+          attemptReconstruction = await reconstructNativeState(
+            attemptJournal,
+            cache,
+            attemptCurrentLease.list,
+            attemptPreviousLease.list,
+            dataLength,
+            options.budget,
+            options,
+            recordOrphans,
+          );
+        } else {
+          attemptCurrentLease?.release();
+          attemptCurrentLease = null;
+          attemptPreviousLease?.release();
+          attemptPreviousLease = null;
+          attemptCurrent = await snapshotRoot(
+            activeCurrent?.bytes ?? null,
+            options.reachable,
+            reader,
+            options.budget,
+            dataLength,
+            attemptJournal,
+            cache,
+            options,
+          );
+          attemptPrevious = await snapshotRoot(
+            activePrevious?.bytes ?? null,
+            options.reachable,
+            reader,
+            options.budget,
+            dataLength,
+            attemptJournal,
+            cache,
+            options,
+          );
+          attemptReconstruction = await reconstructState(
+            attemptJournal,
+            cache,
+            attemptCurrent,
+            attemptPrevious,
+            dataLength,
+            options.budget,
+            options,
+            recordOrphans,
+          );
+        }
+        return {
+          journal: attemptJournal,
+          current: attemptCurrent,
+          previous: attemptPrevious,
+          initialLists: attemptLists,
+          reconstruction: attemptReconstruction,
+        };
+      } catch (error) {
+        try {
+          attemptCurrentLease?.release();
+        } finally {
+          attemptPreviousLease?.release();
+        }
+        throw error;
+      }
+    };
+    const discardAttempt = (attempt: Awaited<ReturnType<typeof reconstructPair>>): void => {
+      try {
+        attempt.initialLists?.[0].release();
+      } finally {
+        try {
+          attempt.initialLists?.[1].release();
+        } finally {
+          attempt.reconstruction.map.close();
+        }
+      }
+    };
+    let built: Awaited<ReturnType<typeof reconstructPair>>;
+    try {
+      built = await reconstructPair(currentFrame, previousFrame);
+    } catch (error) {
+      if (!(error instanceof StoreCorruptionError) || currentSlot === null || previousSlot === null)
+        throw error;
+      let previousValid = false;
+      try {
+        const probePrevious = await reconstructPair(previousSlot.frame, null);
+        discardAttempt(probePrevious);
+        previousValid = true;
+      } catch (previousError) {
+        if (!(previousError instanceof StoreCorruptionError)) throw previousError;
+      }
+      if (!previousValid) {
+        // Isolate a corrupt previousRoot when currentRoot reconstructs cleanly.
+        built = await reconstructPair(currentSlot.frame, null);
+        previousSlot.frame.release();
+        previousSlot = null;
+        previousFrame = null;
+      } else {
+        // previousRoot is intact; check whether currentRoot is itself damaged or whether both
+        // roots are individually valid and contradict each other across roots.
+        let currentError: StoreCorruptionError | null = null;
+        try {
+          const probeCurrent = await reconstructPair(currentSlot.frame, null);
+          discardAttempt(probeCurrent);
+        } catch (probeError) {
+          if (!(probeError instanceof StoreCorruptionError)) throw probeError;
+          currentError = probeError;
+        }
+        if (currentError === null) throw error;
+        // currentRoot's extent-list is corrupt. Fall back to previousRoot only when canRollback
+        // proves both roots share the same log incarnation and currentRoot holds no new staged
+        // table/FTS state absent from previousRoot (so loadSnapshot, recycleLog, and staged bulk
+        // commits never roll back or truncate data before WAL replay), AND positive log-header
+        // evidence confirms no writes were acknowledged past previousRoot.
+        if (
+          options.reachable.canRollback?.(
+            currentSlot.frame.bytes,
+            previousSlot.frame.bytes,
+            options.budget,
+          ) !== true
+        )
+          throw currentError;
+        const headers = await session.readLogHeaders();
+        let evidence = false;
+        for (const slot of headers) {
+          const seq = logHeaderRootSequence(slot, StoreCorruptionError);
+          if (seq !== null && seq > previousSlot.sequence) throw currentError;
+          if (seq !== null) evidence = true;
+        }
+        if (!evidence) throw currentError;
+        built = await reconstructPair(previousSlot.frame, null);
+        const corruptSlot = currentSlot;
+        currentSlot = previousSlot;
+        previousSlot = null;
+        currentFrame = currentSlot.frame;
+        previousFrame = null;
+        corruptSlot.frame.release();
+        nextSlot = corruptSlot.slot;
+        nextSequence = Math.max(corruptSlot.sequence, currentSlot.sequence) + 1;
+      }
     }
+    const { journal, current, previous, initialLists, reconstruction } = built;
+    initialCurrent = initialLists?.[0] ?? null;
+    initialPrevious = initialLists?.[1] ?? null;
     map = reconstruction.map;
     workspace.transfer(options.registerCache);
     map.transfer(options.registerCache);
@@ -338,7 +490,11 @@ export const openExtentSpace: OpenExtentSpace = async (session, options) => {
     // Semantic verification precedes every release/truncate. A structurally valid but incomplete
     // list must not destroy the very extent whose full walk proves it incomplete.
     if (options.verifyAtOpen === true && options.walk !== undefined) await space.audit();
-    await space.initialize(reconstruction.previousOnlyBytes);
+    await space.initialize(
+      reconstruction.previousOnlyBytes,
+      reconstruction.trackedOrphans,
+      reconstruction.untrackedOrphans,
+    );
     const pending = pauseIfDue(options);
     if (pending !== undefined) await pending;
     return space;
@@ -444,11 +600,17 @@ class Space implements ExtentSpace {
     this.#previousSnapshot = previousSnapshot;
   }
 
-  async initialize(previousOnlyBytes: number): Promise<void> {
+  async initialize(
+    previousOnlyBytes: number,
+    trackedOrphans = 0,
+    untrackedOrphans = 0,
+  ): Promise<void> {
     this.#initialRetiredBytes = previousOnlyBytes;
     this.#initialized = true;
     if (this.initialLists === null) await this.#metadata.run(() => this.#prepareInitialTicket());
     await this.mutate((guard) => this.#releaseTail(guard));
+    if (trackedOrphans !== 0 || untrackedOrphans !== 0)
+      this.#scheduleOrphanReclaim(trackedOrphans, untrackedOrphans);
   }
 
   async #prepareInitialTicket(): Promise<void> {
@@ -977,6 +1139,140 @@ class Space implements ExtentSpace {
     } catch (error) {
       this.fail(error);
     }
+  }
+
+  /**
+   * Reclaims startup-discovered interior crash-orphan gaps in bounded 256-range batches on
+   * backends where `releaseData` deletes interior records (IndexedDB). Tracked gaps are claimed
+   * via `allocateAt` under the mutation barrier so concurrent writers cannot overwrite them mid-
+   * release; untracked gaps overflowed the 256 KiB free-run arena and are never allocated.
+   */
+  #scheduleOrphanReclaim(tracked: number, untracked: number): void {
+    const run = (async () => {
+      try {
+        if (tracked !== 0) await this.#drainOrphanHandle(tracked, true);
+        if (untracked !== 0) await this.#drainOrphanHandle(untracked, false);
+      } finally {
+        await this.#metadata
+          .run(() => discardPrepared(this.journal, [tracked, untracked], this.#failed !== null))
+          .catch(() => undefined);
+      }
+    })();
+    this.#background_(run);
+  }
+
+  #orphanReclaimStopped(): boolean {
+    return this.#closing || this.#closed || this.#failed !== null;
+  }
+
+  async #drainOrphanHandle(handle: number, tracked: boolean): Promise<void> {
+    let position: ChainPosition | undefined;
+    let pageOffset = 0;
+    for (;;) {
+      if (this.#orphanReclaimStopped()) return;
+      const { batch, done } = await this.#metadata.run(() =>
+        this.journal.workspace.run("release", async () => {
+          const ranges: DataRange[] = [];
+          const cursor = await this.journal.cursor(handle, 1, true, position);
+          try {
+            const page = await cursor.next();
+            if (page === null) return { batch: ranges, done: true };
+            const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+            const total = page.byteLength;
+            while (pageOffset < total && ranges.length < 256) {
+              ranges.push({
+                offset: view.getFloat64(pageOffset, true),
+                length: view.getFloat64(pageOffset + 8, true),
+              });
+              pageOffset += 16;
+            }
+            if (pageOffset >= total) {
+              position = cursor.position;
+              pageOffset = 0;
+            }
+            return { batch: ranges, done: false };
+          } finally {
+            await cursor.close();
+          }
+        }),
+      );
+      if (batch.length > 0) {
+        if (this.#orphanReclaimStopped()) return;
+        await this.mutate((guard) => this.#releaseStartupOrphans(batch, guard, tracked));
+      }
+      if (done) return;
+      const pending = pauseIfDue();
+      if (pending !== undefined) await pending;
+    }
+  }
+
+  #freeSubranges(start: number, end: number): DataRange[] {
+    const count = this.#map.runCount;
+    let low = 0,
+      high = count;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (this.#map.runOffset(mid) + this.#map.runLength(mid) <= start) low = mid + 1;
+      else high = mid;
+    }
+    const ranges: DataRange[] = [];
+    for (let i = low; i < count; i++) {
+      const runStart = this.#map.runOffset(i);
+      if (runStart >= end) break;
+      const runEnd = runStart + this.#map.runLength(i);
+      const subStart = Math.max(start, runStart);
+      const subEnd = Math.min(end, runEnd);
+      if (subEnd > subStart) ranges.push({ offset: subStart, length: subEnd - subStart });
+    }
+    return ranges;
+  }
+
+  async #releaseStartupOrphans(
+    ranges: readonly DataRange[],
+    guard: MutationGuard,
+    tracked: boolean,
+  ): Promise<void> {
+    this.#guard(guard);
+    if (this.#closing || this.#closed || this.#failed !== null) return;
+    if (!tracked) {
+      let bytes = 0;
+      for (const range of ranges) {
+        this.#cache.dropExtent(range.offset);
+        bytes += range.length;
+      }
+      this.#releasingBytes += bytes;
+      try {
+        await this.#session.releaseData(ranges);
+      } catch (error) {
+        this.fail(error);
+      } finally {
+        this.#releasingBytes -= bytes;
+      }
+      return;
+    }
+    const claimed: DataRange[] = [];
+    let bytes = 0;
+    for (const range of ranges) {
+      for (const sub of this.#freeSubranges(range.offset, range.offset + range.length)) {
+        if (this.#map.allocateAt(sub.offset, sub.length)) {
+          this.#cache.dropExtent(sub.offset);
+          claimed.push(sub);
+          bytes += sub.length;
+        }
+      }
+    }
+    if (claimed.length === 0) return;
+    this.#releasingBytes += bytes;
+    try {
+      await this.#session.releaseData(claimed);
+    } catch (error) {
+      this.fail(error);
+      this.#releasingBytes -= bytes;
+      return;
+    }
+    this.#releasingBytes -= bytes;
+    for (const range of claimed) this.#map.releaseKnownAllocated(range.offset, range.length);
+    await this.#releaseTail(guard);
   }
 
   /** Tracks a release in flight; a failure fails the space (its space stays allocated). */

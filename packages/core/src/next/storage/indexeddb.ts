@@ -57,7 +57,7 @@
  */
 import { followAbort } from "../signals.js";
 import { ROOT_SLOT_MAX_BYTES } from "../durable-format.js";
-import { validLogHeaderEnvelope } from "./durable-header.js";
+import { checkLogHeaderSlots } from "./durable-header.js";
 import {
   LOG_HEADER_SLOT_BYTES,
   METADATA_PAGE_BYTES,
@@ -622,6 +622,8 @@ class IdbSession implements StoreSession {
   readonly epoch: number;
   /** Relaxed writes are queued until their batch commits (`transfer` saves the copy). */
   readonly keepsWrites = true;
+  /** Interior `releaseData` deletes records and returns quota to IndexedDB. */
+  readonly reclaimsInterior = true;
   readonly #lease: IdbLease;
   readonly #data: ByteStore;
   readonly #log: ByteStore;
@@ -838,10 +840,24 @@ class IdbSession implements StoreSession {
   async readRootSlot(slot: 0 | 1): Promise<Uint8Array | null> {
     let bytes: Uint8Array | null = null;
     await this.#read(["roots"], (tx) => {
-      tx.store("roots").get(`slot-${String(slot)}`, (value) => {
-        bytes = slotBytes(value);
-        if (bytes !== null && bytes.length > ROOT_SLOT_MAX_BYTES)
-          throw new StoreCorruptionError("Root slot exceeds1MiB payload");
+      const roots = tx.store("roots");
+      roots.get(`slot-${String(slot)}`, (value) => {
+        const current = slotBytes(value);
+        if (current !== null && current.length > ROOT_SLOT_MAX_BYTES) {
+          // An oversized torn slot falls back to an intact sibling; if both are unusable, refuse.
+          roots.get(`slot-${String(slot === 0 ? 1 : 0)}`, (sibling) => {
+            const other = slotBytes(sibling);
+            if (
+              other === null ||
+              other.length > ROOT_SLOT_MAX_BYTES ||
+              decodeRootSlot(other, true) === null
+            )
+              throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+            bytes = null;
+          });
+          return;
+        }
+        bytes = current;
       });
     });
     return bytes;
@@ -1476,13 +1492,19 @@ function validateNativeHeaders(
   tx: IdbTransactionLike,
   checked: () => void = () => undefined,
 ): void {
-  for (const slot of [0, 1]) {
+  const roots: [Uint8Array | null, Uint8Array | null] = [null, null];
+  const headers: [Uint8Array | null, Uint8Array | null] = [null, null];
+  let rootsRead = 0;
+  let headersRead = 0;
+  for (const slot of [0, 1] as const) {
     tx.store("roots").get(`slot-${String(slot)}`, (value) => {
-      decodeRootSlot(slotBytes(value), true);
+      roots[slot] = slotBytes(value);
+      if (++rootsRead === 2) chooseRoot(roots[0], roots[1], true);
       checked();
     });
     tx.store("meta").get(`header-${String(slot)}`, (value) => {
-      validLogHeaderEnvelope(slotBytes(value));
+      headers[slot] = slotBytes(value);
+      if (++headersRead === 2) checkLogHeaderSlots(headers);
       checked();
     });
   }

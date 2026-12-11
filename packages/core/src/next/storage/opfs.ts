@@ -48,7 +48,7 @@ import {
   DURABLE_WRITER_VERSION,
 } from "../durable-format.js";
 import { decodeRootSlot } from "./root-slot.js";
-import { validLogHeaderEnvelope } from "./durable-header.js";
+import { checkLogHeaderSlots } from "./durable-header.js";
 import {
   OwnershipLostError,
   OwnerUnresponsiveError,
@@ -445,6 +445,9 @@ async function existingUnused(directory: OpfsDirectoryLike): Promise<boolean> {
  * Payload roots stay opaque to storage; taking the owner fence still precedes semantic replay.
  */
 async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void> {
+  let oversizedRoot = false;
+  let validRoots = 0;
+  let nonEmptyInvalidRoots = 0;
   for (const name of ["root-0", "root-1", "log", "epoch"]) {
     let handle: OpfsFileHandleLike;
     try {
@@ -456,20 +459,34 @@ async function checkExistingFormats(directory: OpfsDirectoryLike): Promise<void>
     if (handle.getFile === undefined) continue; // Trusted raw storage-kit adapters.
     const file = await handle.getFile();
     if (name.startsWith("root-")) {
-      if (file.size > ROOT_SLOT_MAX_BYTES)
-        throw new StoreCorruptionError("Root slot exceeds1MiB payload");
-      decodeRootSlot(new Uint8Array(await file.arrayBuffer()), true);
-    } else
+      if (file.size > ROOT_SLOT_MAX_BYTES) {
+        oversizedRoot = true;
+        nonEmptyInvalidRoots++;
+        continue;
+      }
+      if (file.size === 0) continue;
+      if (decodeRootSlot(new Uint8Array(await file.arrayBuffer()), true) !== null) validRoots++;
+      else nonEmptyInvalidRoots++;
+    } else if (name === "epoch") {
       for (const slot of [0, 1]) {
         const start = slot * EPOCH_SLOT_BYTES;
         const bytes = new Uint8Array(
-          await file
-            .slice(start, start + (name === "epoch" ? OWNER_IDENTITY_BYTES : 512))
-            .arrayBuffer(),
+          await file.slice(start, start + OWNER_IDENTITY_BYTES).arrayBuffer(),
         );
-        if (name === "epoch") decodeOwnerIdentity(bytes);
-        else validLogHeaderEnvelope(bytes);
+        decodeOwnerIdentity(bytes);
       }
+    } else {
+      const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
+      for (const slot of [0, 1] as const) {
+        const start = slot * EPOCH_SLOT_BYTES;
+        logSlots[slot] = new Uint8Array(await file.slice(start, start + 512).arrayBuffer());
+      }
+      checkLogHeaderSlots(logSlots);
+    }
+  }
+  if (validRoots === 0) {
+    if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+    if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
   }
 }
 
@@ -488,6 +505,9 @@ async function openFiles(
   const handles: SyncFile[] = [];
   try {
     const existing = new Map<string, SyncFile>();
+    let oversizedRoot = false;
+    let validRoots = 0;
+    let nonEmptyInvalidRoots = 0;
     // Own and validate existing files BEFORE creating missing files. A departing owner may
     // have replaced a root since the Blob snapshot; a partial future tree must stay partial.
     for (const name of OPFS_FILE_NAMES) {
@@ -503,23 +523,40 @@ async function openFiles(
       existing.set(name, handle);
       if (name.startsWith("root-")) {
         const length = handle.getSize();
-        if (length > ROOT_SLOT_MAX_BYTES)
-          throw new StoreCorruptionError("Root slot exceeds1MiB payload");
-        decodeRootSlot(readAll(handle, 0, length), true);
-      } else if (name === "log" || name === "epoch")
+        if (length > ROOT_SLOT_MAX_BYTES) {
+          oversizedRoot = true;
+          nonEmptyInvalidRoots++;
+          continue;
+        }
+        if (length === 0) continue;
+        if (decodeRootSlot(readAll(handle, 0, length), true) !== null) validRoots++;
+        else nonEmptyInvalidRoots++;
+      } else if (name === "epoch") {
         for (const slot of [0, 1]) {
           const start = slot * EPOCH_SLOT_BYTES;
           const bytes = readAll(
             handle,
             start,
-            Math.min(
-              name === "epoch" ? OWNER_IDENTITY_BYTES : 512,
-              Math.max(0, handle.getSize() - start),
-            ),
+            Math.min(OWNER_IDENTITY_BYTES, Math.max(0, handle.getSize() - start)),
           );
-          if (name === "epoch") decodeOwnerIdentity(bytes);
-          else validLogHeaderEnvelope(bytes);
+          decodeOwnerIdentity(bytes);
         }
+      } else if (name === "log") {
+        const logSlots: [Uint8Array | null, Uint8Array | null] = [null, null];
+        for (const slot of [0, 1] as const) {
+          const start = slot * EPOCH_SLOT_BYTES;
+          logSlots[slot] = readAll(
+            handle,
+            start,
+            Math.min(512, Math.max(0, handle.getSize() - start)),
+          );
+        }
+        checkLogHeaderSlots(logSlots);
+      }
+    }
+    if (validRoots === 0) {
+      if (oversizedRoot) throw new StoreCorruptionError("Root slot exceeds 1 MiB payload");
+      if (nonEmptyInvalidRoots === 2) throw new StoreCorruptionError("Both root slots are corrupt");
     }
     const unused = ["log", "data", "root-0", "root-1"].every(
       (name) => (existing.get(name)?.getSize() ?? 0) === 0,
