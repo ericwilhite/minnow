@@ -282,6 +282,8 @@ interface Pending {
   signal: AbortSignal | undefined;
   /** Set once from the caller's options, after the request is registered (`#request`). */
   mutation: boolean;
+  /** Whether liveness acquisition has already been attempted for this request (prevents retry loop if locks reject). */
+  livenessAttempted: boolean;
   cancelCleanup: (() => void) | null;
   cancelRequested: boolean;
   /** Caller got unknown; retain the wire identity, but no longer retain result payloads. */
@@ -416,6 +418,8 @@ export class ProtocolClient {
   readonly #lostCauses = new Map<number, number[]>();
   /** Whether the connector holds the liveness lock (re-announced on every new connection). */
   #livenessHeld = false;
+  /** The front outbox request awaiting `ensureLiveness()` before posting (`BEGIN` / cursor). */
+  #livenessWaiter: Pending | null = null;
   #cursors = 0;
   readonly #pending = new Map<number, Pending>();
   readonly #live = new Set<ClientLiveState>();
@@ -469,6 +473,8 @@ export class ProtocolClient {
   onSessionAborted: ((session: number) => void) | null = null;
   /** Called whenever requests in flight or pins change (the connector's liveness and watcher). */
   onActivity: (() => void) | null = null;
+  /** Acquires the liveness lock and announces `liveness { held: true }` before posting pins. */
+  ensureLiveness: (() => Promise<boolean>) | null = null;
   onStepDown: ((reason: StepDown["reason"]) => void) | null = null;
   /** Stops reconnecting: replacement requires a fresh client, never transparent replay. */
   onDatabaseReplaced: ((error: DatabaseReplacedError) => void) | null = null;
@@ -831,6 +837,7 @@ export class ProtocolClient {
     this.#lostCauses.clear();
     this.#preparedKinds.clear();
     this.#heldReleases.clear();
+    this.#livenessWaiter = null;
     this.#outbox = [];
     this.#session0.transaction = "idle";
   }
@@ -1447,6 +1454,10 @@ export class ProtocolClient {
   liveness(held: boolean): void {
     this.#livenessHeld = held;
     if (this.connected) this.#port?.postMessage({ t: "liveness", held });
+    if (held && this.#livenessWaiter !== null) {
+      this.#livenessWaiter = null;
+      this.#pump();
+    }
   }
 
   /** What `body` does to its session's transaction (sequence.ts "Statement kinds"). */
@@ -1538,6 +1549,7 @@ export class ProtocolClient {
       cursor,
       signal: undefined,
       mutation: body.t === "write" || kind === "commit",
+      livenessAttempted: false,
       cancelCleanup: null,
       cancelRequested: false,
       abandoned: false,
@@ -1588,14 +1600,42 @@ export class ProtocolClient {
     this.#pumping = true;
     try {
       while (this.#outbox.length > 0 && this.#ready()) {
-        const next = this.#outbox.shift();
-        if (next === undefined) continue;
+        const next = this.#outbox[0];
+        if (next === undefined) break;
         if (next.pending === null) {
+          this.#outbox.shift();
           if (this.#port !== null) next.post(this.#port);
           continue;
         }
         // Settled meanwhile (cancelled before it was sent, the client closed): not sent.
-        if (this.#pending.get(next.pending.seq) !== next.pending) continue;
+        if (this.#pending.get(next.pending.seq) !== next.pending) {
+          this.#outbox.shift();
+          if (this.#livenessWaiter === next.pending) this.#livenessWaiter = null;
+          continue;
+        }
+        // Protocol contract (protocol.ts "Liveness"): opening a transaction or cursor pins a
+        // snapshot and waits for the liveness lock so a tab crash releases the slot at once.
+        if (
+          this.ensureLiveness !== null &&
+          !this.#livenessHeld &&
+          !next.pending.livenessAttempted &&
+          (next.pending.cursor !== null ||
+            next.pending.kind === "begin" ||
+            (next.pending.kind === "unknown" && !readOnly(next.pending.body)))
+        ) {
+          const waiter = next.pending;
+          if (this.#livenessWaiter !== waiter) {
+            this.#livenessWaiter = waiter;
+            const resume = () => {
+              waiter.livenessAttempted = true;
+              if (this.#livenessWaiter === waiter) this.#livenessWaiter = null;
+              this.#pump();
+            };
+            void this.ensureLiveness().then(resume, resume);
+          }
+          return;
+        }
+        this.#outbox.shift();
         this.#post(next.pending, next.retry);
       }
     } finally {
@@ -1649,7 +1689,7 @@ export class ProtocolClient {
       seq: pending.seq,
       sentAtMs: pending.sentAtMs,
       resolvedThrough: this.#sequencer.resolvedThrough,
-      live: false,
+      live: this.#livenessHeld,
       resendable: pending.resendable,
       retry,
       generation: pending.generation,
@@ -1708,6 +1748,8 @@ export class ProtocolClient {
       const at = this.#outbox.findIndex((entry) => entry.pending === pending);
       if (at >= 0) this.#outbox.splice(at, 1);
     }
+    const unblocked = this.#livenessWaiter === pending;
+    if (unblocked) this.#livenessWaiter = null;
     pending.cancelCleanup?.();
     pending.cancelCleanup = null;
     for (const [id, uses] of this.#heldReleases)
@@ -1718,6 +1760,7 @@ export class ProtocolClient {
     this.#sequencer.resolve(seq);
     if (pending.control && pending.session === 0) this.#session0.unresolvedControl--;
     pending.retire();
+    if (unblocked && !this.#closed) this.#pump();
     queueMicrotask(() => this.onActivity?.());
   }
 

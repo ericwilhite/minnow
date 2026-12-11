@@ -127,6 +127,14 @@ export const NO_BROKER_HOST_WAIT_MS = 2 * STEP_DOWN_BOUND_MS;
 export const STEP_DOWN_DRAIN_MS = 500;
 /** How long a client waits for `welcome` before abandoning the connection and starting over. */
 export const HANDSHAKE_TIMEOUT_MS = 5_000;
+/**
+ * Short handshake probe timeout when the broker hands back a port to an owner already proven
+ * silent past `SILENT_PROBES_LIMIT`: lets a live owner whose old port dropped welcome at once,
+ * and gives Chromium's ~2 s forcible worker termination (`WorkerThread::kForcibleTerminationDelay`)
+ * room to release `hostLock` when the hosting tab terminates its own hung worker, without spinning
+ * 3 × `HANDSHAKE_TIMEOUT_MS` (15 s) against a remote hung owner.
+ */
+export const DEAD_OWNER_HANDSHAKE_MS = 3_000;
 /** Idle time after which a client releases its liveness lock. */
 export const LIVENESS_IDLE_RELEASE_MS = 1_000;
 /** A live subscription whose update is unacknowledged this long is dropped (`liveEnded`). */

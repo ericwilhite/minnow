@@ -3513,8 +3513,11 @@ not require a home cache directory.
   fallback termination bound is 3 s, including owner drain and scheduling margin. A release
   failure (including `ReleaseUnsettledError`) or an owner drain timeout is logged and reported
   to pending calls as `SessionLostError` with effect `unknown`, with a reload suggestion.
-  A stolen fence still forces immediate shutdown. Abrupt page destruction may prevent graceful
-  shutdown; the storage backend's serialized chain remains the defense against that kill.
+  A stolen fence still forces immediate shutdown. Similarly, if this page hosts an owner worker
+  that fails `SILENT_PROBES_LIMIT` consecutive silence probes, the connector terminates the worker
+  immediately without step-down and releases its host lock so another owner can be elected at once.
+  Abrupt page destruction may prevent graceful shutdown; the storage backend's serialized chain
+  remains the defense against that kill.
 - Every request has a per-client `seq` (the ledger sequence) and exactly one terminal reply.
   Cancellation is acknowledged by that reply; the write path's `commit()` call is the point of no
   return.
@@ -3621,11 +3624,17 @@ not require a home cache directory.
   connection once and in issue order: one queue and one sender (`ProtocolClient` `#outbox`,
   `#pump`) post every request in issue order once the connection's welcome came and the requests
   issued before it were queued, also those issued while another is being posted and across a
-  reconnect. Only a request that was sent on the old connection can lose its session. After the first `unreachable` status, `unresponsiveAfterMs` (10 s by default) bounds
-  waiting requests: `OwnerUnreachableError` reports effect `none` for a never-sent request and
-  for a sent read proven to run outside any transaction (a `query()` or `cursor()` issued while
-  session 0 was known idle; rows it already returned are incomplete), and `unknown` for any other
-  unanswered sent request, including a read whose effect depends on a transaction. A sent BEGIN or unknown statement keeps its session
+  reconnect. Only a request that was sent on the old connection can lose its session. After the
+  first `unreachable` status, `unresponsiveAfterMs` (10 s by default) bounds waiting requests
+  (when silence probing already proved the sole held owner hung, elapsed silence is deducted so
+  hung-owner recovery does not stack another full 10 s grace window): sent classified mutations —
+  including any `execute()` statement (`queryOnly: false`) — reject with `OutcomeUnknownError` and
+  keep their wire seq unresolved for late terminal collection; `OwnerUnreachableError` reports
+  effect `none` for a never-sent request and for a sent `queryOnly` read proven to run outside any
+  transaction (a `query()` or `cursor()` issued while session 0 was known idle; rows it already
+  returned are incomplete), and `unknown` for any other unanswered sent non-mutation request,
+  including a read whose effect depends on a transaction. A sent BEGIN or unknown statement keeps
+  its session
   lost until an explicit end. After the deadline, new requests fail immediately with `none` and
   trigger another connection attempt. A successful connection clears the deadline; closing cancels it.
   A continuously disconnected request therefore waits at most 15 s plus 10 s at defaults,
@@ -3652,12 +3661,14 @@ not require a home cache directory.
   transactions). Unanswered: the client compares the host lock's holder with its owner's
   (`Welcome.lockHolder`). Another or none: it reconnects and resends; reads stay at-least-once
   and writes go through the ledger, as on any reconnect. Hidden holders: it rediscovers, and the
-  same owner resumes. The same holder: it waits. Each probe waits up to 1 s for its answer, and
-  each unanswered one doubles the next deadline (2.5 s, 5 s, then 10 s, counted from when the
-  last probe went unanswered). After `SILENT_PROBES_LIMIT` (3) unanswered probes the
-  connection is dead. At the production deadline: a ping at 2.5 s, unanswered at 3.5 s; a ping
-  at 8.5 s, unanswered at 9.5 s; a ping at 19.5 s, and the connection is replaced at 20.5 s.
-  That is about 20.5 s plus scheduling, lock-query and broker delays, while the client gets
+  same owner resumes. The same holder: it waits. Each probe waits up to 1 s for its answer;
+  per-round wait doubles (`× 1, 2, 4`) only below `MAX_SILENCE_BACKOFF_MS` (2.5 s), so at
+  production defaults every round waits 2.5 s from when the last probe went unanswered (no
+  doubling at defaults). After `SILENT_PROBES_LIMIT` (3) unanswered probes the connection is dead.
+  At the production deadline: a ping at 2.5 s, unanswered at 3.5 s; a ping at 6.0 s, unanswered at
+  7.0 s; a ping at 9.5 s, and the connection is replaced at 10.5 s.
+  That is about 10.5 s plus scheduling, lock-query and broker delays (about 13–14 s total with
+  the 3 s dead-owner handshake probe), while the client gets
   execution time. The connection is dead whatever the lock or the broker says: a live owner is
   not a live connection, so the client opens a new generation and resolves through the ledger.
   Before this (B5-p2d review 2, D2), a resume left the deadline expired and rediscovery ran with

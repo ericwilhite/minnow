@@ -40,7 +40,17 @@ export function callResult<TRow = Row>(
   // Cloning can run the caller's code (a getter on its parameters), which may abort: the request
   // takes the signal, so it is refused unsent if that happened, and is cancelled through it after
   // (#84 round 4 review: an INSERT aborted during the clone was sent, and committed).
-  const task = client.send(input, signal === undefined ? {} : { signal });
+  const mutation = input.t === "statement" && input.queryOnly === false;
+  const task = client.send(
+    input,
+    signal === undefined
+      ? mutation
+        ? { mutation: true }
+        : {}
+      : mutation
+        ? { signal, mutation: true }
+        : { signal },
+  );
   return task.promise.then(decodeResult<TRow>, (error: unknown) => {
     throw cancelledReason(error, signal);
   });

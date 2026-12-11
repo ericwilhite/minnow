@@ -40,10 +40,13 @@ import { validateStoreName } from "../store-name.js";
  *   once). Answered: alive and only slow (throttled, or a WebKit owner running a long statement
  *   sends no `alive` of its own); the count restarts. Unanswered: it compares the host lock's
  *   holder with its owner's (`Welcome.lockHolder`). Another or none: reconnect and resend. Hidden:
- *   rediscover (the same owner resumes). The same: wait. Each unanswered probe doubles the next
- *   deadline (× 1, 2, 4), and after `SILENT_PROBES_LIMIT` of them the connection is dead
- *   whatever the lock or the broker says (a live owner is not a live connection): a new
- *   generation, resolved through the ledger. Any message from the owner resets the count.
+ *   rediscover (the same owner resumes). The same: wait. Per-round wait doubles (`× 1, 2, 4`) only
+ *   below `MAX_SILENCE_BACKOFF_MS` (2.5 s), so at defaults production probes every 2.5 s (pings at
+ *   2.5, 6.0 and 9.5 s; dead at 10.5 s). After `SILENT_PROBES_LIMIT` unanswered probes the
+ *   connection is dead whatever the lock or the broker says (a live owner is not a live
+ *   connection): if this page hosts that worker, it terminates the worker and releases its host
+ *   lock immediately without step-down; otherwise it starts a new generation, resolved through the
+ *   ledger. Any message from the owner resets the count.
  *
  * ## Liveness
  * The client's liveness lock is held while it has requests in flight or pins (open transactions,
@@ -65,6 +68,7 @@ import {
   BROKER_PROTOCOL,
   BROKER_REQUEST_BOUND_MS,
   BROKER_REQUEST_TIMEOUT_MS,
+  DEAD_OWNER_HANDSHAKE_MS,
   HANDSHAKE_TIMEOUT_MS,
   LIVENESS_IDLE_RELEASE_MS,
   NO_BROKER_HOST_WAIT_MS,
@@ -90,6 +94,7 @@ import type { OwnerHostCommand, OwnerHostInit, OwnerHostStatus } from "./host.js
 import {
   ALIVE_INTERVAL_MS,
   DEFAULT_UNRESPONSIVE_AFTER_MS,
+  MAX_SILENCE_BACKOFF_MS,
   SILENCE_DEADLINE_MS,
   SILENT_PROBES_LIMIT,
   type StepDown,
@@ -226,6 +231,8 @@ export class OwnerConnector {
   readonly #closedWait: Promise<never>;
   #rejectClosed: (error: Error) => void = () => undefined;
   #registered: Array<() => void> = [];
+  /** Incremented on every broker `registered` or replacement `instance` announcement. */
+  #registeredEpoch = 0;
   #hosting: { readonly handle: OwnerHandle; readonly lock: HeldLock } | null = null;
   #silenceTimer: ReturnType<typeof setTimeout> | null = null;
   /** The unresponsive deadline, armed when connecting first gives up, until a connection. */
@@ -233,12 +240,17 @@ export class OwnerConnector {
   /**
    * The silence backstop's state for the current connection. `rounds`: probes unanswered since the
    * owner last spoke (at `messageAt`, the client's `lastMessageAt`). `roundAt`: when the last
-   * round ended, the earliest point the next deadline counts from. `probeAt`: a `ping` awaiting
-   * its answer.
+   * round ended, the earliest point the next deadline counts from. `startedAt`: when continuous
+   * silence began for the current in-flight stretch (`Date.now()` clock). `probeAt`: a `ping`
+   * awaiting its answer.
    */
-  #silence = { rounds: 0, messageAt: 0, roundAt: 0, probeAt: null as number | null };
+  #silence = { rounds: 0, messageAt: 0, roundAt: 0, startedAt: 0, probeAt: null as number | null };
   /** The next connection must be a new generation, never a resume (the old one is dead). */
   #fresh = false;
+  /** Owner id proven silent past `SILENT_PROBES_LIMIT`, cleared once any owner welcomes us. */
+  #deadOwnerId: string | null = null;
+  /** When continuous silence began against `#deadOwnerId` (`Date.now()` clock). */
+  #deadOwnerSince: number | null = null;
   /** Owner announcements on the database's channel (host.ts), or null without BroadcastChannel. */
   readonly #announcements: BroadcastChannel | null;
   /** An owner this context is starting (not yet ready), or the host-lock wait before it. */
@@ -259,11 +271,11 @@ export class OwnerConnector {
   #watchIdle: ReturnType<typeof setTimeout> | null = null;
   #liveness: {
     lock: HeldLock | null;
-    acquiring: boolean;
+    acquiring: Promise<boolean> | null;
     idleTimer: ReturnType<typeof setTimeout> | null;
   } = {
     lock: null,
-    acquiring: false,
+    acquiring: null,
     idleTimer: null,
   };
 
@@ -292,6 +304,7 @@ export class OwnerConnector {
     this.#client.onActivity = () => {
       this.#activity();
     };
+    this.#client.ensureLiveness = () => this.#acquireLiveness();
   }
 
   get status(): ConnectorStatus {
@@ -431,11 +444,16 @@ export class OwnerConnector {
 
   /**
    * The unresponsive deadline: armed once, at the first `unreachable` since the last connection;
-   * retries in between do not restart it. A connection clears it (`#attach`), and so does close.
+   * retries in between do not restart it. When silence probing already proved the sole held owner
+   * hung, elapsed silence is deducted so waiting requests do not stack another full grace period.
+   * A connection clears it (`#attach`), and so does close.
    */
   #armUnresponsive(): void {
     if (this.#unresponsiveTimer !== null || this.#client.gaveUp) return;
     const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
+    const elapsed =
+      this.#deadOwnerSince === null ? 0 : Math.max(0, Date.now() - this.#deadOwnerSince);
+    const wait = Math.max(0, ms - elapsed);
     this.#unresponsiveTimer = setTimeout(() => {
       this.#unresponsiveTimer = null;
       if (this.#status === "closed" || this.#status === "connected") return;
@@ -447,7 +465,7 @@ export class OwnerConnector {
           (last === null ? "" : `; the last attempt failed: ${last.detail}`),
         new OwnerUnresponsiveError(ms),
       );
-    }, ms);
+    }, wait);
   }
 
   #disarmUnresponsive(): void {
@@ -519,6 +537,8 @@ export class OwnerConnector {
     this.#announcements?.close();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
     this.#silenceTimer = null;
+    this.#deadOwnerId = null;
+    this.#deadOwnerSince = null;
     this.#disarmUnresponsive();
     const starting = this.#starting;
     this.#starting = null;
@@ -528,8 +548,7 @@ export class OwnerConnector {
         this.#stepDown({ handle: starting.handle, lock: starting.lock }, "closing");
       else starting.lock?.release();
     }
-    this.#watch?.stop();
-    if (this.#watchIdle !== null) clearTimeout(this.#watchIdle);
+    this.#stopWatch();
     this.#releaseLiveness();
     // Settle every wait of startup and discovery: start() rejects with ClientClosedError.
     this.#rejectClosed(new ClientClosedError());
@@ -566,6 +585,7 @@ export class OwnerConnector {
       this.#throwIfClosed();
       if (this.#status === "superseded") return;
       this.#status = "connecting";
+      const registeredEpoch = this.#registeredEpoch;
       const answer =
         this.#options.openBroker === null
           ? ({ t: "noOwner" } as const)
@@ -589,27 +609,56 @@ export class OwnerConnector {
           this.#activity();
           return;
         }
-        if (await this.#attach(answer.port)) return;
+        const dead = this.#deadOwnerId !== null && answer.ownerId === this.#deadOwnerId;
+        if (!dead) {
+          this.#deadOwnerId = null;
+          this.#deadOwnerSince = null;
+        }
+        const handshakeMs = dead
+          ? Math.min(
+              this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+              DEAD_OWNER_HANDSHAKE_MS,
+            )
+          : undefined;
+        if (await this.#attach(answer.port, handshakeMs)) return;
+        // Same hung owner still holds the host lock and ignored a fresh-port handshake probe past
+        // the unresponsive budget: fail promptly instead of spinning 3 x 5 s handshakes.
+        if (dead && !this.#attachOwnerGone && this.#deadOwnerUnresponsive())
+          throw new OwnerUnreachableError("the database owner is not responding");
         continue;
       }
       if (answer.t === "unreachable") {
+        this.#deadOwnerId = null;
+        this.#deadOwnerSince = null;
+        if (this.#registeredEpoch !== registeredEpoch) continue;
         await this.#untilClosed(this.#settleSkew());
+        if (this.#registeredEpoch !== registeredEpoch) continue;
         await this.#untilClosed(this.#nextRegistration(retryMs));
         continue;
       }
       // No live owner.
+      this.#deadOwnerId = null;
+      this.#deadOwnerSince = null;
       if (this.#options.startOwner === null || !canHost(this.#options.context())) {
         if (this.#options.openBroker === null)
           throw new OwnerUnreachableError("this context cannot host and has no broker");
+        if (this.#registeredEpoch !== registeredEpoch) continue;
         await this.#untilClosed(this.#nextRegistration(retryMs));
         continue;
       }
+      if (this.#registeredEpoch !== registeredEpoch) continue;
       if (await this.#host()) return;
     }
   }
 
+  #deadOwnerUnresponsive(): boolean {
+    if (this.#deadOwnerSince === null) return false;
+    const ms = this.#options.unresponsiveAfterMs ?? DEFAULT_UNRESPONSIVE_AFTER_MS;
+    return Date.now() - this.#deadOwnerSince >= ms;
+  }
+
   /** Connects the client on `port`; false when it must try again (skew handled). */
-  async #attach(port: MessagePort): Promise<boolean> {
+  async #attach(port: MessagePort, handshakeTimeoutMs?: number): Promise<boolean> {
     // The owner holds the host lock: a grant to this watch means it died mid-handshake.
     const abandon = ownedController();
     const watch = watchLock(this.#options.locks, hostLockName(this.#options.database));
@@ -620,7 +669,10 @@ export class OwnerConnector {
     const signal = this.#attempt?.signal;
     ownedOrNone(signal)?.addEventListener("abort", onGone, { once: true });
     if (signal?.aborted) onGone();
-    const timer = setTimeout(onGone, this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS);
+    const timer = setTimeout(
+      onGone,
+      handshakeTimeoutMs ?? this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+    );
     const done = () => {
       clearTimeout(timer);
       ownedSignal(watch.gone).removeEventListener("abort", onGone);
@@ -636,11 +688,14 @@ export class OwnerConnector {
       this.#everConnected = true;
       this.#ownerProtocol = welcome.protocol;
       this.#fresh = false;
+      this.#deadOwnerId = null;
+      this.#deadOwnerSince = null;
       this.#disarmUnresponsive();
       this.#silence = {
         rounds: 0,
         messageAt: this.#client.lastMessageAt,
         roundAt: 0,
+        startedAt: 0,
         probeAt: null,
       };
       this.#status = "connected";
@@ -837,12 +892,14 @@ export class OwnerConnector {
       this.#brokerInstance = message.instance;
       if (previous === null || previous === message.instance) return;
       // A replaced broker also lost every registration and everyone waiting for one.
+      this.#registeredEpoch++;
       for (const wake of this.#registered.splice(0)) wake();
       this.#retryIfUnreachable();
       return;
     }
     if (message.t === "registered") {
       if (message.db !== this.#options.database) return;
+      this.#registeredEpoch++;
       for (const wake of this.#registered.splice(0)) wake();
       this.#retryIfUnreachable();
       return;
@@ -994,11 +1051,13 @@ export class OwnerConnector {
         finished = true;
         clearTimeout(timer);
         ownedSignal(signal).removeEventListener("abort", cancel);
+        this.#registered = this.#registered.filter((wake) => wake !== cancel);
         channel.close();
         resolve(owner);
       };
       const cancel = () => finish(null);
       const timer = setTimeout(cancel, 200);
+      this.#registered.push(cancel);
       // close() aborts the attempt synchronously. Cancelling its outer race alone would leave
       // this timer and channel alive until the discovery timeout.
       ownedSignal(signal).addEventListener("abort", cancel, { once: true });
@@ -1021,7 +1080,7 @@ export class OwnerConnector {
   #superseded(): void {
     if (this.#status === "superseded") return;
     this.#status = "superseded";
-    this.#watch?.stop();
+    this.#stopWatch();
     if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
     this.#silenceTimer = null;
     this.#disarmUnresponsive();
@@ -1041,6 +1100,7 @@ export class OwnerConnector {
       this.#superseded();
       return;
     }
+    this.#stopWatch();
     this.#status = "connecting";
     void this.start().catch(() => undefined);
   }
@@ -1087,8 +1147,11 @@ export class OwnerConnector {
       if (this.#silenceTimer !== null) clearTimeout(this.#silenceTimer);
       this.#silenceTimer = null;
       this.#silence.probeAt = null;
+      if (this.#client.pendingCount === 0 && this.#client.liveCount === 0)
+        this.#silence.startedAt = 0;
       return;
     }
+    if (this.#silence.startedAt === 0) this.#silence.startedAt = Date.now();
     if (this.#silenceTimer === null) this.#armSilence(this.#silenceDueAt() - Date.now());
   }
 
@@ -1096,11 +1159,16 @@ export class OwnerConnector {
     return this.#options.silenceDeadlineMs ?? SILENCE_DEADLINE_MS;
   }
 
-  /** The deadline, doubled per unanswered probe (× 1, 2, 4, capped), from the later baseline. */
+  /**
+   * The deadline, doubled per unanswered probe (× 1, 2, 4, capped at `MAX_SILENCE_BACKOFF_MS` or
+   * the configured deadline if larger), from the later baseline.
+   */
   #silenceDueAt(): number {
     const { rounds, roundAt } = this.#silence;
     const from = Math.max(this.#client.lastHeardAt, roundAt);
-    return from + this.#silenceDeadlineMs() * 2 ** Math.min(rounds, 2);
+    const base = this.#silenceDeadlineMs();
+    const cap = Math.max(base, MAX_SILENCE_BACKOFF_MS);
+    return from + Math.min(base * 2 ** Math.min(rounds, 2), cap);
   }
 
   #armSilence(wait: number): void {
@@ -1127,6 +1195,7 @@ export class OwnerConnector {
         rounds: 0,
         messageAt: this.#client.lastMessageAt,
         roundAt: 0,
+        startedAt: Math.min(Date.now(), this.#client.lastHeardAt),
         probeAt: null,
       };
     }
@@ -1151,6 +1220,22 @@ export class OwnerConnector {
     if (state.rounds >= SILENT_PROBES_LIMIT) {
       // Dead, whoever holds the lock: a new generation, never a resume.
       this.#fresh = true;
+      this.#deadOwnerId = this.#client.ownerId;
+      this.#deadOwnerSince = state.startedAt > 0 ? state.startedAt : now;
+      const hosting = this.#hosting;
+      if (hosting !== null) {
+        // This page hosts the hung worker: terminate it at once so hostLock + storage handles are
+        // released and this page (or another tab) can elect a fresh owner immediately.
+        this.#hosting = null;
+        this.#stopWatch();
+        try {
+          hosting.handle.terminate();
+        } finally {
+          hosting.lock.release();
+          this.#ownerLeft("closing");
+        }
+        return;
+      }
       this.#ownerLeft("closing");
       return;
     }
@@ -1185,6 +1270,13 @@ export class OwnerConnector {
     } catch {
       return null;
     }
+  }
+
+  #stopWatch(): void {
+    this.#watch?.stop();
+    this.#watch = null;
+    if (this.#watchIdle !== null) clearTimeout(this.#watchIdle);
+    this.#watchIdle = null;
   }
 
   /**
@@ -1228,32 +1320,45 @@ export class OwnerConnector {
     }, LIVENESS_IDLE_RELEASE_MS);
   }
 
+  #acquireLiveness(): Promise<boolean> {
+    const state = this.#liveness;
+    if (state.idleTimer !== null) {
+      clearTimeout(state.idleTimer);
+      state.idleTimer = null;
+    }
+    if (state.lock !== null) return Promise.resolve(true);
+    if (state.acquiring !== null) return state.acquiring;
+    if (this.#status === "closed") return Promise.resolve(false);
+    const acquiring = webLocks(this.#options.locks)
+      .request(clientLockName(this.#options.database, this.#client.clientId), {})
+      .then(
+        (lock) => {
+          if (state.acquiring === acquiring) state.acquiring = null;
+          if (this.#status === "closed") {
+            lock.release();
+            return false;
+          }
+          state.lock = lock;
+          this.#client.liveness(true);
+          // Granted late, after the client went idle: start the idle release now.
+          this.#updateLiveness();
+          return true;
+        },
+        () => {
+          if (state.acquiring === acquiring) state.acquiring = null;
+          return false;
+        },
+      );
+    state.acquiring = acquiring;
+    return acquiring;
+  }
+
   #updateLiveness(): void {
     const state = this.#liveness;
     const busy =
       this.#client.pendingCount > 0 || this.#client.liveCount > 0 || this.#client.hasPins;
     if (busy) {
-      if (state.idleTimer !== null) clearTimeout(state.idleTimer);
-      state.idleTimer = null;
-      if (state.lock === null && !state.acquiring) {
-        state.acquiring = true;
-        void webLocks(this.#options.locks)
-          .request(clientLockName(this.#options.database, this.#client.clientId), {})
-          .then((lock) => {
-            state.acquiring = false;
-            if (this.#status === "closed") {
-              lock.release();
-              return;
-            }
-            state.lock = lock;
-            this.#client.liveness(true);
-            // Granted late, after the client went idle: start the idle release now.
-            this.#updateLiveness();
-          })
-          .catch(() => {
-            state.acquiring = false;
-          });
-      }
+      void this.#acquireLiveness();
       return;
     }
     if (state.lock !== null && state.idleTimer === null)

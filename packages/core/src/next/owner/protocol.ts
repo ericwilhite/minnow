@@ -180,10 +180,11 @@ import type { SnapshotOp } from "./snapshot-api.js";
  * - The owner sends an overdue `alive` from the request and frame paths too, not only its timer.
  * - A silent connection is probed: past the deadline the client sends `ping`, which the owner
  *   answers with `alive` at once from its message handler (it runs between a statement's
- *   yields). Unanswered, the client checks the host lock or rediscovers; it backs off
- *   (`SILENCE_DEADLINE_MS` × 1, 2, 4, each from the previous unanswered probe), and after
- *   `SILENT_PROBES_LIMIT` unanswered probes it ends the connection and opens a new generation,
- *   resolving through the ledger.
+ *   yields). Unanswered, the client checks the host lock or rediscovers; per-round wait doubles
+ *   (`SILENCE_DEADLINE_MS` × 1, 2, 4) only below `MAX_SILENCE_BACKOFF_MS` (2.5 s), so at defaults
+ *   production probes every 2.5 s (pings at 2.5, 6.0 and 9.5 s; connection replaced at 10.5 s).
+ *   After `SILENT_PROBES_LIMIT` unanswered probes it ends the connection and opens a new
+ *   generation, resolving through the ledger.
  *
  * ## Version skew
  * - `PROTOCOL_VERSION` changes with any change to these messages or to frame.ts. The owner refuses
@@ -259,12 +260,19 @@ export const SILENCE_DEADLINE_MS = 2_500;
 /**
  * Unanswered `ping`s after which a client treats its connection as dead, even when its owner still
  * holds the host lock or is the one rediscovery returns: a broker's answer, or a held lock, shows
- * the owner lives, not that the connection does. With the backoff and each probe's wait (up to
- * `ALIVE_INTERVAL_MS`): pings at 2.5 s, 8.5 s and 19.5 s of silence, replacement at 20.5 s. About
- * 20.5 s plus overhead (scheduling, lock queries, the broker), while the client gets execution
- * time.
+ * the owner lives, not that the connection does. Per-round wait doubles (`× 1, 2, 4`) only below
+ * `MAX_SILENCE_BACKOFF_MS` (or the configured deadline if larger). At defaults (`2.5 s` deadline
+ * and `2.5 s` cap), production probes every 2.5 s with no doubling: pings at 2.5 s, 6.0 s and
+ * 9.5 s of silence, replacement/failover at 10.5 s.
  */
 export const SILENT_PROBES_LIMIT = 3;
+/**
+ * Upper bound on the per-round wait between silence probes: equals `SILENCE_DEADLINE_MS` (2.5 s),
+ * so production probes every 2.5 s (replacing at ~10.5 s, well above a healthy busy owner's < 3 s
+ * reply gap) while `× 1, 2, 4` doubling applies only below the cap (e.g. shorter configured
+ * deadlines in tests).
+ */
+export const MAX_SILENCE_BACKOFF_MS = 2_500;
 /**
  * How long a client may stay `unreachable` (connector.ts `ConnectorStatus`: no broker answer
  * within `BROKER_REQUEST_BOUND_MS`, or no way to host) with no connection since, before every
